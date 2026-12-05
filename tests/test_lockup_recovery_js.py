@@ -41,7 +41,8 @@ def test_chart_worker_bounds_stalled_reads_and_processes_the_current_selection()
                 assert.equal(results[1].id, 3);
                 assert.ok(results[1].result);
                 await context.self.onmessage({data: {id: 4, filters: {...filters, window: 'custom'}}});
-                assert.match(results[2].error, /Choose valid dates/);
+                assert.ok(results[2].result);
+                assert.equal(results[2].result.end, '2026-11-04');
                 assert.equal(calls, 3);
             } finally {clearInterval(keepAlive);}
         })().catch(error => {console.error(error); process.exitCode = 1;});

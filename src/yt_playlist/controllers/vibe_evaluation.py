@@ -30,7 +30,7 @@ class VibeEvaluation:
         identities = self.repository.video_recordings(sorted(videos))
         for item in revisions:
             recordings = {identities[video] for video in item['videos'] if video in identities}
-            # Every upload must resolve to the same exact recording.
+            # Every YouTube source must resolve to the same exact recording.
             item['recording'] = next(iter(recordings)) if len(recordings) == 1 and all(
                 video in identities for video in item['videos']) else None
         return {'format': 'typed-vibe-annotations-1', 'revisions': revisions, 'video_recordings': identities}

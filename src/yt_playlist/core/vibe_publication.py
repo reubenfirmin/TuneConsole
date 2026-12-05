@@ -3,9 +3,18 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 
-from . import fao, vibe_model_files
+from . import fao
 from .audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, POOLED_SOURCES
 from .evidence_ledger import canonical
+
+PUBLICATION_COLUMNS = ('recording_id', 'vibe', 'score', 'support', 'source', 'measurement_id',
+                       'prediction_id', 'inputs_version', 'artist_key', 'subgenre_key',
+                       'recordings', 'variance')
+
+
+def _same_publication(old, values):
+    return old is not None and all(old[name] == value for name, value in zip(PUBLICATION_COLUMNS, values)
+                                   if name != 'inputs_version')
 
 
 @dataclass
@@ -20,7 +29,6 @@ class PreparedVibes:
     staged: list = field(default_factory=list)
     markers: list = field(default_factory=list)
     roots: list = field(default_factory=list)
-    generations: list = field(default_factory=list)
     file_records: list = field(default_factory=list)
     classifier_inputs: list = field(default_factory=list)
     deleted_inputs: list = field(default_factory=list)
@@ -40,13 +48,6 @@ def _same_inputs(facts, pid, inputs):
     if state != 'ready':
         raise fao.CorruptFile('Current calculation provenance expired while referenced')
     return fingerprint == hashlib.sha256(canonical(sorted(inputs))).digest()
-
-
-def _same_receipt(facts, pid, receipt):
-    saved = facts.get(pid)
-    return bool(saved and saved[1] == 'ready'
-                and saved[0] == hashlib.sha256(canonical(receipt)).digest()
-                and saved[2] == receipt['generation'])
 
 
 def prepare(tracks, resolved, touched, now, facts, genre_axes):
@@ -93,49 +94,22 @@ def prepare(tracks, resolved, touched, now, facts, genre_axes):
         if track['genre'] and genre_axes.get(track['genre'], (None, None))[1] != track['genre']:
             raise ValueError('Prediction conditioning requires a canonical specific genre key')
         for vibe, fit in fits.items():
-            if fit.get('retain'):
-                continue
             source, mid, pid = fit['source'], mids.get((key, vibe)), None
             if source == ACOUSTICBRAINZ_ESTIMATE:
                 estimate = fit['score'], fit['inputs_version']
-                if classifier_input != previous_input or estimate != previous_estimates.get(vibe):
+                prior = previous_estimates.get(vibe)
+                if (classifier_input != previous_input or prior is None or prior[0] != estimate[0]
+                        or not prior[1].endswith('/' + estimate[1].rsplit('/', 1)[-1])):
                     plan.estimates.append((rid, vibe, *estimate))
                 continue
             if source in POOLED_SOURCES:
-                model, old = fit.get('generation'), previous.get(vibe)
-                if model:
-                    artists = json.loads(track['artist'] or '[]')
-                    if any(artist not in facts['artists'] for artist in artists):
-                        raise ValueError('Unknown conditioning artist')
-                    conditioning = fit.get('conditioning')
-                    receipt = vibe_model_files.receipt(model, artists, fit['mean_variance'], fit['new_track_variance'],
-                                                       conditioning=conditioning)
-                    if conditioning is not None and conditioning['genre'] != track['genre']:
-                        raise ValueError('Joint target genre differs from publication conditioning')
-                    stamp = track['version'] + '/' + fit['model_version']
-                    if (old and old['prediction_id'] is not None and old['source'] == source
-                            and old['score'] == fit['score'] and old['support'] == fit['support']
-                            and old['artist_key'] == track['artist'] and old['subgenre_key'] == track['genre']
-                            and old['inputs_version'] == stamp
-                            and _same_receipt(facts['provenance'], old['prediction_id'], receipt)):
-                        pid = old['prediction_id']
-                    else:
-                        pid, next_pid = next_pid, next_pid + 1
-                        plan.predictions.append((pid, rid, vibe, fit['score'], fit['support'],
-                            track['genre'] if source != 'artist' else None, source, stamp, now))
-                        plan.provenance.append((pid, receipt, artists))
-                        plan.generations.append((pid, bytes.fromhex(model)))
-                    values = (rid, vibe, fit['score'], fit['support'], source, None, pid, stamp,
-                              track['artist'], track['genre'], fit.get('recordings'), None)
-                    if vibe not in previous or tuple(previous[vibe].values()) != values:
-                        plan.publications.append(values)
-                    continue
+                old = previous.get(vibe)
                 inputs = {mids.get((identity, vibe), original) for identity, original in fit['inputs'].items()}
                 if not inputs or None in inputs:
                     raise ValueError('A prediction requires original measurement inputs')
                 if (old and old['prediction_id'] is not None and old['source'] == source
                         and old['score'] == fit['score'] and old['support'] == fit['support']
-                        and old['inputs_version'] == track['version'] and old['artist_key'] == track['artist']
+                        and old['artist_key'] == track['artist']
                         and old['subgenre_key'] == track['genre']
                         and _same_inputs(facts['provenance'], old['prediction_id'], inputs)):
                     pid = old['prediction_id']
@@ -158,7 +132,7 @@ def prepare(tracks, resolved, touched, now, facts, genre_axes):
                 mid = None
             values = (rid, vibe, fit['score'], fit['support'], source, mid, pid, track['version'],
                       track['artist'], track['genre'], fit.get('recordings'), fit.get('variance'))
-            if vibe not in previous or tuple(previous[vibe].values()) != values:
+            if not _same_publication(previous.get(vibe), values):
                 plan.publications.append(values)
     return plan
 

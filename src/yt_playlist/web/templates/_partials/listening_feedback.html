@@ -1,0 +1,27 @@
+<div class="listening-portrait" x-data='listeningFeedback({{ listening_edition.feedback|tojson }})' data-listening-feedback>
+  <section class="lp-card lp-affection" aria-label="Hearts and skulls">
+    <h3 class="section section-flush">Hearts and skulls</h3>
+    <p class="section-note">Songs you had already liked when they played, and choices you made later.</p>
+    <div class="lp-feedback-grid">
+      <div x-show="result.total.rated">
+        <div class="lp-feedback-stat"><strong x-text="percent(result.total.liked,result.total.rated)"></strong><span>of plays with a known rating were songs you had already liked</span></div>
+        <svg class="lp-feedback-chart" viewBox="0 0 600 180" role="img" aria-label="Plays over time by rating captured at playback: already liked or not liked">
+          <path class="lp-reference" d="M0 158H600"/>
+          <g x-html="feedbackMarkup"></g>
+        </svg>
+        <div class="lp-time-axis lp-standalone-axis"><template x-for="tick in axis" :key="tick.i"><span :style="{left:tick.x+'%'}" x-text="tick.label"></span></template></div>
+        <div class="lp-legend"><span><i class="lp-liked"></i>Already liked</span><span><i class="lp-known"></i>Not liked</span></div>
+        <p class="lp-caption" x-text="count(result.total.rated) + ' plays with a saved rating.'"></p>
+      </div>
+      <div class="lp-retained" x-show="result.total.hearts || result.total.skulls || result.total.clears">
+        <template x-for="row in feedbackHistories" :key="row.key">
+          <div class="lp-rating-row" :class="'lp-rating-' + row.key" x-show="row.total">
+            <div class="lp-strip-label"><span x-text="row.key === 'hearts' ? 'Hearts given' : 'Skulls given'"></span><strong x-text="count(row.total)"></strong></div>
+            <svg viewBox="0 0 600 35" preserveAspectRatio="none" role="img" :aria-label="row.key + ' given in the selected dates'"><path class="lp-spark-area" :d="row.area"/><path class="lp-spark-line" :d="row.path"/></svg>
+          </div>
+        </template>
+        <p class="lp-caption" x-text="'You removed a rating ' + count(result.total.clears) + ' times in these dates.'"></p>
+      </div>
+    </div>
+  </section>
+</div>

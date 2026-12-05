@@ -1,15 +1,17 @@
 """Release checking and desktop update commands with explicit collaborators."""
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
+from contextlib import nullcontext
 from yt_playlist.core.update_rules import CHECK_INTERVAL_S, check_due, update_offer
 
 
 class UpdateChecks:
-    def __init__(self, state, settings, latest_release, *, current_version, install_kind):
+    def __init__(self, state, settings, latest_release, *, current_version, install_kind, worker_run=None):
         self.state = state
         self.settings = settings
         self.latest_release = latest_release
         self.current_version = current_version
         self.install_kind = install_kind
+        self.worker_run = worker_run or (lambda job: nullcontext())
 
     def schedule_first(self, now):
         if self.state.release_check() == (None, None, None):
@@ -19,17 +21,20 @@ class UpdateChecks:
         checked, deadline, _ = self.state.release_check()
         if not check_due(checked, deadline, now, interval_s):
             return
-        try:
-            latest = self.latest_release()
-        except (WorkClosing, WorkBudgetExceeded):
-            raise
-        except Exception:
-            latest = None
-        self.state.record_release_check(now, latest)
+        with self.worker_run('update_check') as execution:
+            try:
+                latest = self.latest_release()
+            except (WorkClosing, WorkBudgetExceeded):
+                raise
+            except Exception:
+                latest = None
+                if execution is not None:
+                    execution.status = 'failed'
+            self.state.record_release_check(now, latest)
 
     def tick(self, now):
         self.schedule_first(now)
-        self.check(now)
+        return self.check(now)
 
     def offer(self):
         kind = self.install_kind()

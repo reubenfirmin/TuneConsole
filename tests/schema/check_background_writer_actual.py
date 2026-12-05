@@ -1,6 +1,5 @@
 """Opt-in writer-admission overlap on a disposable actual-library cohort."""
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, ExitStack
 import hashlib
 import json
 from pathlib import Path
@@ -13,8 +12,9 @@ import pytest
 
 from tests.schema.actual_library import copy_readonly_library
 from tests.library_image.fixtures import report_file
-from yt_playlist.core import radio_storage
-from yt_playlist.core.activity import check_cancellable_work, work_budget
+from yt_playlist.repos import radio_storage
+from yt_playlist.core.activity import Activity, work_budget
+from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.store import Store
 from yt_playlist.rec import choice_evidence
 
@@ -37,7 +37,7 @@ def test_actual_library_background_writers_remain_useful_and_serve_reads(request
     report = {'source': str(path), 'source_access': 'SQLite mode=ro; files read only',
               'python': sys.version, 'sqlite': sqlite3.sqlite_version, 'status': 'copying',
               'latencies_seconds': {}, 'workers': {}, 'source_hashes': {}}
-    for name in ('core/db_writes.py', 'core/db_snapshot.py', 'rec/group_roots.py',
+    for name in ('core/db_writes.py', 'core/db_snapshot.py', 'repos/sqlite_lifecycle.py', 'rec/group_roots.py',
                  'repos/enrichment_state.py', 'core/store.py', 'rec/choice_evidence.py'):
         source = Path(__file__).resolve().parents[2] / 'src/yt_playlist' / name
         report['source_hashes'][name] = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -47,7 +47,7 @@ def test_actual_library_background_writers_remain_useful_and_serve_reads(request
         store = Store(destination)
         store.init_schema()
         before = {table: fingerprint(store.conn, table) for table in ('recordings', 'play_events')}
-        history = list(map(tuple, store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')))
+        history = list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version')))
         radio = radio_storage.load(store.conn)
         report['recordings'] = before['recordings'][0]
         report['radio_tracks'] = len((radio[0] or {}).get('tracks', []))
@@ -58,24 +58,28 @@ def test_actual_library_background_writers_remain_useful_and_serve_reads(request
         attempted = threading.Event()
         store.conn.set_trace_callback(lambda sql: attempted.set() if sql == 'BEGIN IMMEDIATE' else None)
         report['status'] = 'running'
+        work = Activity()
+        work.coordinator.writer = store
         def run(name, callback):
             started = time.monotonic()
-            with store.priority.background(check_cancellable_work), work_budget(120):
+            with background_reads(), work_budget(120):
                 result = callback()
             report['workers'][name] = {'seconds': time.monotonic() - started, 'result': result}
             return result
         def serve(phase):
             started = time.monotonic()
-            with store._lock:
-                assert store.conn.execute('SELECT count(*) FROM enrichment_provider_config').fetchone()[0]
-                assert store.conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] == len(history)
+            with store.read_view() as reader:
+                assert reader.conn.execute('SELECT count(*) FROM enrichment_provider_config').fetchone()[0]
+                assert reader.conn.execute('SELECT count(*) FROM schema_changes').fetchone()[0] == len(history)
             report['latencies_seconds'].setdefault(phase, []).append(time.monotonic() - started)
-        with closing(sqlite3.connect(destination)) as blocker, ThreadPoolExecutor(2) as workers:
+        with closing(sqlite3.connect(destination)) as blocker, ExitStack() as runner:
+            runner.callback(work.coordinator.join, 5)
+            runner.callback(work.coordinator.shutdown)
             blocker.execute('BEGIN IMMEDIATE')
-            enrichment = workers.submit(run, 'reconciliation',
-                lambda: store.enrichment_state.reconcile_provider_configuration(configuration))
-            maintenance = workers.submit(run, 'evidence-maintenance',
-                lambda: choice_evidence.maintain_storage(store, time.time()))
+            enrichment = work.start_worker(run, args=('reconciliation',
+                lambda: store.enrichment_state.reconcile_provider_configuration(configuration)))
+            maintenance = work.start_worker(run, args=('evidence-maintenance',
+                lambda: choice_evidence.maintain_storage(store, time.time())))
             try:
                 assert attempted.wait(3)
                 for _ in range(8):
@@ -95,7 +99,7 @@ def test_actual_library_background_writers_remain_useful_and_serve_reads(request
         report['provider_jobs'] = store.conn.execute(
             'SELECT count(*) FROM enrichment_provider_state WHERE provider=? AND queued=1', (provider,)).fetchone()[0]
         assert before == {table: fingerprint(store.conn, table) for table in before}
-        assert history == list(map(tuple, store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')))
+        assert history == list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version')))
         assert radio_storage.load(store.conn) == radio
         assert not store.conn.in_transaction
         assert store.conn.execute('PRAGMA busy_timeout').fetchone()[0] == 5000

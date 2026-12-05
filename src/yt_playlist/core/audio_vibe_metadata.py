@@ -8,14 +8,11 @@ normalization and regularization as it does to captured audio features.
 import json
 import math
 
-from . import metadata_native
+from yt_playlist.core.audio_vibe_contract import METADATA_NUMERIC as NUMERIC
+from yt_playlist.repos import audio_vibe_inputs
 from yt_playlist.util import genre_catalog
 
 VERSION = 'catalog-audio-3/subgenres-only-1/' + genre_catalog.REVISION
-NUMERIC = ('bpm', 'danceability', 'mood_happy', 'mood_sad', 'mood_relaxed',
-           'mood_acoustic', 'instrumental', 'loudness', 'dynamic_complexity',
-           'mood_aggressive', 'mood_party', 'year')
-SELECTED = NUMERIC[:-3] + ('music_key', 'music_scale', 'genre', 'mb_year')
 KEYS = ('C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B')
 SCALES = ('major', 'minor')
 # Broad families and umbrella names have no predictor, including no presence
@@ -46,7 +43,7 @@ def subgenre(metadata=None, *, conn=None, genre_axes=None):
         key = genre_axes.get(name, ('', None))[1]
         return key if key is not None and key not in BROAD_GENRES else None
     if conn is not None:
-        from yt_playlist.core import genre_identity
+        from yt_playlist.repos import genre_identity
         key, _ = genre_identity.resolve(conn,name)
         return key if key is not None and key not in BROAD_GENRES else None
     label = genre_catalog.catalog()[1].get(genre_catalog.normalize(name))
@@ -60,28 +57,12 @@ def vocabulary(feature_names):
 
 def read(conn, video_id):
     """Read metadata for offline training from the current library."""
-    from . import metadata_delivery_files, metadata_runtime_files
+    from . import metadata_runtime_files
     from .audio_metadata_files import AudioMetadataFiles
-    files = AudioMetadataFiles(metadata_runtime_files.directory(conn), metadata_delivery_files.directory(conn))
+    files = AudioMetadataFiles(metadata_runtime_files.directory(conn))
     with files.retained():
-        inputs = read_facts(conn, video_id)
+        inputs = audio_vibe_inputs.read_facts(conn, video_id)
         return assemble(inputs, (files.source_values(reference) for reference in inputs['sources']))
-
-
-def read_facts(conn, video_id):
-    """Bounded catalog values and source references, with no file reads or inference."""
-    row = conn.execute('SELECT id,identity_key,recording_id,' + ','.join(SELECTED)
-                       + ' FROM catalog_tracks WHERE video_id=?', (video_id,)).fetchone()
-    if row is None:
-        return {'metadata': {}, 'choices': {}, 'sources': []}
-    result = dict(zip(('entry_id', 'identity_key', 'recording_id', *SELECTED), row, strict=True))
-    # These native classifiers are supplied by provider observations.
-    sources = conn.execute('SELECT s.source_key FROM rec_musical_links l '
-        'JOIN rec_musical_sources s ON s.source_key=l.source_key '
-        "WHERE l.recording_id=? AND s.scope='recording' ORDER BY s.source_key LIMIT 64",
-        (result['recording_id'],))
-    references = [metadata_native.source_reference(conn, source) for source, in sources]
-    return {'metadata': result, 'choices': {}, 'sources': references}
 
 
 def assemble(inputs, payloads):

@@ -4,7 +4,8 @@ import json
 import pytest
 
 from tests.test_undo_recovery import RecoveryClient
-from yt_playlist.library import executor, playlist_mutation
+from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot, PlaylistBrowseShell
+from yt_playlist.library import executor, playlist_deletion, playlist_mutation
 from yt_playlist.library.playlist_deletion import reconcile_deletion
 
 
@@ -148,6 +149,35 @@ def test_unacknowledged_delete_that_did_not_commit_keeps_local_playlist(store, p
         _run("delete", store, playlist, client)
     assert store.playlists.get_playlist(playlist[1]) is not None
     assert store.actions.get_actions()[0].status == "delete_failed" and client.writes == 1
+
+
+@pytest.mark.parametrize('listing', [[], PlaylistSnapshot([{'playlistId': 'SOURCE'}])],
+                         ids=['uncertified-library', 'still-listed'])
+def test_retry_reconciles_a_saved_failed_delete_only_after_library_confirms_absence(
+        store, playlist, monkeypatch, listing):
+    client = MutationClient(None, apply=False)
+    monkeypatch.setattr(playlist_deletion, 'with_retry', lambda read, **options: read())
+    with pytest.raises(ValueError, match='not confirmed'):
+        _run('delete', store, playlist, client)
+    action, = store.actions.get_actions()
+    assert action.status == 'delete_failed'
+
+    def missing_detail(*args, **kwargs):
+        raise PlaylistBrowseShell('playlist', 'browse returned only page metadata', {}, 1)
+
+    monkeypatch.setattr(client, 'get_playlist', missing_detail)
+    monkeypatch.setattr(client, 'get_library_playlists', lambda limit: listing)
+    with pytest.raises(ValueError, match='still unconfirmed'):
+        _run('delete', store, playlist, client)
+    assert store.actions.get_action(action.id).status == 'delete_pending'
+    assert store.playlists.get_playlist(playlist[1]) is not None
+    assert client.writes == 1
+
+    monkeypatch.setattr(client, 'get_library_playlists', lambda limit: PlaylistSnapshot())
+    _run('delete', store, playlist, client)
+    assert [(item.id, item.status) for item in store.actions.get_actions()] == [(action.id, 'executed')]
+    assert store.playlists.get_playlist(playlist[1]) is None
+    assert client.writes == 1
 
 
 def test_missing_reorder_destination_cannot_turn_into_move_to_end(store, playlist):

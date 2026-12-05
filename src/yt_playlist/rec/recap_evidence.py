@@ -5,14 +5,10 @@ from zoneinfo import ZoneInfo
 QUARANTINE_GROUP = 'Generated'
 CREATION_SOURCES = ('local', 'youtube')
 CALENDAR_MARGIN_SECONDS = 86400
-TASTE_FILTER = """COALESCE(is_generated,0)=0 AND NOT EXISTS (
-    SELECT 1 FROM quarantined_playlists q JOIN playlist_scopes s ON s.id=q.playlist_scope_id
-    WHERE q.name=? AND s.provider_playlist_id=pe.playlist_ytm_id
-    AND (s.account_id IS NULL OR s.account_id=pe.account_id))"""
 
 
 def metadata(rows, releases, credits):
-    """Choose fields independently across uploads; ambiguous release context stays unknown."""
+    """Choose fields independently across YouTube sources; ambiguous release context stays unknown."""
     result = {}
     for row in rows:
         card = result.setdefault(row['identity_key'], {})

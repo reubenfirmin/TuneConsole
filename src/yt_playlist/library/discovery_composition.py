@@ -3,7 +3,7 @@ import time
 
 from yt_playlist.controllers.discovery_catalog import DiscoveryCatalog
 from yt_playlist.controllers.discovery_preparation import DiscoveryArtists, DiscoveryPreparation
-from yt_playlist.library import artist_neighbors
+from yt_playlist.library import album_catalog, artist_neighbors
 from yt_playlist.providers import lastfm, genres
 from yt_playlist.rec import artist_model, artist_bridges, embedding_vectors, rec_params
 from yt_playlist.core.accounts import catalog_client, main_client
@@ -14,13 +14,17 @@ from yt_playlist.util import net
 
 
 def catalog(ctx):
+    if (command := getattr(ctx, 'discovery_catalog', None)) is not None:
+        return command
     store = ctx.store
-    return DiscoveryCatalog(catalog=lambda: YouTubeMusicAccess.for_client(catalog_client(ctx.client_provider())),
+    ctx.discovery_catalog = DiscoveryCatalog(catalog=lambda: YouTubeMusicAccess.for_client(catalog_client(ctx.client_provider())),
         radio_client=lambda: YouTubeMusicAccess.for_client(main_client(store, ctx.client_provider())),
         collection=store.collection,
         discovery=store.discovery, query=store.rec_query, tracks=store.tracks, charts=store.charts,
         settings=store.settings, rebuild=lambda: embedding_vectors.build_discovered_content_vectors(store),
+        remember_album=lambda browse, data, fallback: album_catalog.remember_album(store, browse, data, fallback),
         now=getattr(ctx, 'now_fn', time.time), logger=ctx.logger)
+    return ctx.discovery_catalog
 
 
 def artists(ctx):

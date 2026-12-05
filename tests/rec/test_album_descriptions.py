@@ -13,6 +13,7 @@ from yt_playlist.core.store import Store
 from yt_playlist.integrations.deepseek import DeepSeekIAO
 from yt_playlist.providers import deepseek
 from yt_playlist.rec import album_descriptions as copy
+from yt_playlist.rec.paid_description_policy import REQUEST_ORDER, prompt_key
 
 ALBUM = {'browse_id': 'first-id', 'artist': 'Patrice Bäumel',
          'title': 'Global Underground #42: Berlin (DJ Mix)', 'year': '2019'}
@@ -175,12 +176,12 @@ def test_atomic_lease_prevents_overlapping_workers_and_expired_claim_cannot_eras
     owner = store.album_descriptions
     album_id = owner.album_id(ALBUM)
     other_id = owner.album_id(other_album(store, 'Other release'))
-    policy = deepseek.description_policy()
-    claim = owner.claim(album_id, policy, 'key-id', 20, 100)
+    configuration = deepseek.description_configuration()
+    claim = owner.claim(album_id, configuration, 'key-id', 20, 100)
     assert claim['status'] == 'reserved'
-    assert owner.claim(album_id, policy, 'key-id', 20, 101)['status'] == 'busy'
-    assert owner.claim(other_id, policy, 'key-id', 20, 101)['status'] == 'busy'
-    new_claim = owner.claim(album_id, policy, 'key-id', 20, 161)
+    assert owner.claim(album_id, configuration, 'key-id', 20, 101)['status'] == 'busy'
+    assert owner.claim(other_id, configuration, 'key-id', 20, 101)['status'] == 'busy'
+    new_claim = owner.claim(album_id, configuration, 'key-id', 20, 161)
     good = {'description': 'Saved copy.', 'model': deepseek.MODEL, 'status': 'ready'}
     assert owner.authorize(new_claim['request_id'], new_claim['token'], 'key-id', 20, 162)
     assert owner.finish(new_claim['request_id'], new_claim['token'], good, 162)
@@ -197,8 +198,8 @@ def test_two_database_connections_share_the_reservation(file_backed_store):
         second.init_schema()
         own_album(first)
         album_id = first.album_descriptions.album_id(ALBUM)
-        first.album_descriptions.claim(album_id, deepseek.description_policy(), 'key-id', 20, 100)
-        assert second.album_descriptions.claim(album_id, deepseek.description_policy(),
+        first.album_descriptions.claim(album_id, deepseek.description_configuration(), 'key-id', 20, 100)
+        assert second.album_descriptions.claim(album_id, deepseek.description_configuration(),
                                                'key-id', 20, 101)['status'] == 'busy'
         assert second.album_descriptions.requests_today(101) == 1
     finally:
@@ -208,7 +209,7 @@ def test_two_database_connections_share_the_reservation(file_backed_store):
 def test_reservation_uses_current_clock_after_earlier_worker_work(store, generated):
     copy.get(store, ALBUM, 1, now_fn=lambda: 10000 + (2 if generated else 0))
     owner = store.album_descriptions
-    record = owner.cached(owner.album_id(ALBUM), owner.policy_version(deepseek.description_policy()))
+    record = owner.cached(owner.album_id(ALBUM), deepseek.description_configuration())
     assert owner.requests_today(10002) == 1 and record['at'] == 10002
 
 
@@ -265,7 +266,9 @@ def test_disabled_missing_key_or_zero_limit_never_requests_provider(store, gener
     assert copy.get(store, ALBUM, 100)[1]['status'] == 'not_configured'
     assert generated == []
     assert store.album_descriptions.requests_today(100) == 0
-    assert not store.conn.execute('SELECT 1 FROM album_description_requests').fetchone()
+    requests = store.album_descriptions
+    assert requests.repository.request_for(requests.album_id(ALBUM),
+        prompt_key(deepseek.description_configuration()), REQUEST_ORDER) is None
 
 
 def test_usage_and_generated_records_do_not_contain_credentials(store, generated):
@@ -274,7 +277,8 @@ def test_usage_and_generated_records_do_not_contain_credentials(store, generated
     assert store.conn.execute('SELECT 1 FROM album_description_requests WHERE usage_id IS NOT NULL').fetchone()
     assert store.conn.execute("SELECT 1 FROM album_description_requests WHERE outcome_json IS NOT NULL").fetchone()
     assert 'secret-key' not in json.dumps(rows)
-    assert not store.conn.execute("SELECT 1 FROM rec_proposals WHERE surface LIKE 'album_description%'").fetchone()
+    assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='recommendation_policies'").fetchone()
+    assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='rec_proposals'").fetchone()
 
 
 def test_worker_prepares_refreshed_menu_instead_of_buying_copy_for_previous_menu(
@@ -283,7 +287,8 @@ def test_worker_prepares_refreshed_menu_instead_of_buying_copy_for_previous_menu
     from fastapi.testclient import TestClient
     from yt_playlist.web import app as webapp
     from yt_playlist.web.routes import app_update, audio_vibes, home
-    from yt_playlist.rec import album_choices, album_notes, home_prepared
+    from yt_playlist.core import album_choice_capture, playback_feedback
+    from yt_playlist.rec import album_choices, album_notes, choice_evidence, home_prepared
     from yt_playlist.rec.worker_tasks import ServingTasks
     store = album_worker_store
     # This worker consumes an earned Albums destination. Foundation preparation
@@ -295,13 +300,17 @@ def test_worker_prepares_refreshed_menu_instead_of_buying_copy_for_previous_menu
     app = webapp.create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
     albums = [{'browse_id': f'record-{i}', 'artist': f'Artist {i}', 'title': f'Album {i}',
                'score': 1 - i / 20, 'classification': 'discovery'} for i in range(12)]
-    payload = {'items': albums, 'context': {}, 'built_at': 1}
-    store.rec_proposals.put_proposals('album_prepared', payload, 1)
+    publication = {'album_pool': store.rec_ledger.evidence().artifact(album_choice_capture.pool(albums)),
+                   'context': choice_evidence.freeze_context(store, {}), 'built_at': 1}
+    payload = {**publication, 'items': albums}
+    store.rec_proposals.put_proposals('album_prepared', publication, 1)
     with TestClient(app, base_url='http://127.0.0.1') as client:
         assert client.get('/home/album-choices').status_code == 200
+        app.state.ctx.work.command(playback_feedback.drain, store)
         initial, = store.rec_ledger.evidence().records('opportunity')
         response = client.post('/home/album-choices/refresh', data={'opportunity_id': initial['id']})
         assert response.status_code == 200
+        app.state.ctx.work.command(playback_feedback.drain, store)
         offers = store.rec_ledger.evidence().records('opportunity')
         current = next(offer for offer in offers if offer['id'] != initial['id'])
         expected = {option['browse_id'] for option in current['options']}
@@ -311,11 +320,6 @@ def test_worker_prepares_refreshed_menu_instead_of_buying_copy_for_previous_menu
     def stage(name, target, *args, **kwargs):
         if target is album_choices.prepare_cached:
             return payload
-        if target is home_prepared.prepare_mixes:
-            return {'menus': [{'protos': [
-                {'lane': lane, 'tracks': [{'key': lane}]}
-                for lane in ('comfort', 'wheelhouse', 'explore', 'fresh')]}],
-                'modes': [], 'play_exposure': []}
         if target is home_prepared.prepare_discovery:
             return {}
         if target is home_prepared.prepare_revisit:

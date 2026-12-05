@@ -1,9 +1,10 @@
 <div class="setup-status" data-setup-pending="{{ 'true' if setup_pending else 'false' }}"
+     data-local-folders="{{ 'true' if has_local_folders is defined and has_local_folders() else 'false' }}"
      x-data="initialSetup()" @setup-status.window="apply($event.detail)"
      @setup-progress.window="applyProgress($event.detail)"
      @setup-needed.window="if ($event.detail) { complete = false; window.setupStatus.start(); }"
      @bridge-status.window="connected = $event.detail.connected">
-  <div class="setup-banner" role="status" x-show="!complete || running" x-cloak>
+  <div class="setup-banner" role="status" x-show="(!complete || running) && !localOnly" x-cloak>
     <strong>Setting up your music</strong>
     <span class="setup-banner-step" x-text="summary"></span>
     <button type="button" @click="openDetails()">Details</button>

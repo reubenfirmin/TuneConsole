@@ -1,20 +1,26 @@
 {% from "_macros.html" import sort_indicator %}
 <div class="card library-table-card table-scroll" style="--table-min:0">
-  <table class="track-table album-track-table" x-data="rowSort(0)">
+  <table class="track-table album-track-table{% if show_variants %} track-variants-table{% endif %}"{% if show_variants %} aria-label="Versions"{% else %} x-data="rowSort(0)"{% endif %}>
     <thead><tr>
-      <th class="num col-thumb">#</th><th class="col-thumb"></th>
+      {% if not show_variants %}<th class="num col-thumb">#</th>{% endif %}<th class="col-thumb"></th>
       <th class="liked-col col-like"></th>
+      {% if show_variants %}
+      <th>Song</th><th>Artist</th><th>Variation</th><th class="col-musicbrainz" title="MusicBrainz recording ID">MB ID</th>
+      <th class="num col-year">Year</th><th class="col-last">Genre</th>
+      <th class="num col-count">Plays</th><th class="num col-length">Length</th>
+      {% else %}
       <th class="sorth" tabindex="0" role="button" @click="sortBy('title')" @keydown.enter.space.prevent="sortBy('title')">Song{{ sort_indicator('title') }}</th>
       <th class="sorth" tabindex="0" role="button" @click="sortBy('artist')" @keydown.enter.space.prevent="sortBy('artist')">Artist{{ sort_indicator('artist') }}</th>
       <th class="sorth num col-year" tabindex="0" role="button" @click="sortBy('year')" @keydown.enter.space.prevent="sortBy('year')">Year{{ sort_indicator('year') }}</th>
       <th class="sorth col-last" tabindex="0" role="button" @click="sortBy('genre')" @keydown.enter.space.prevent="sortBy('genre')">Genre{{ sort_indicator('genre') }}</th>
       <th class="sorth num col-count" tabindex="0" role="button" @click="sortBy('plays')" @keydown.enter.space.prevent="sortBy('plays')">Plays{{ sort_indicator('plays') }}</th>
       <th class="sorth num col-length" tabindex="0" role="button" @click="sortBy('len')" @keydown.enter.space.prevent="sortBy('len')">Length{{ sort_indicator('len') }}</th>
+      {% endif %}
       <th class="col-action"></th>
     </tr></thead>
     <tbody x-ref="body">
       {% for t in table_tracks %}{% set idx = loop.index %}{% include "_partials/album_track_row.html" %}
-      {% else %}<tr><td colspan="10" class="empty">This album has no listed tracks.</td></tr>{% endfor %}
+      {% else %}<tr><td colspan="{{ 11 if show_variants else 10 }}" class="empty">This album has no listed tracks.</td></tr>{% endfor %}
     </tbody>
   </table>
 </div>

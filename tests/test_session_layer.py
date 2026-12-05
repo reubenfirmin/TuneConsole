@@ -22,12 +22,13 @@ def inputs(plays=(), *, min_events=2, radio=()):
     store.settings = Mock(spec_set=['get_setting'])
     store.settings.get_setting.side_effect = {
         'rec_param:now_min_events': str(min_events), 'rec_param:session_halflife_h': '4'}.get
-    store.history = Mock(spec_set=['play_events_since', 'listening_calendars', 'live_play_activity'])
+    store.history = Mock(spec_set=['listening_window_plays', 'listening_calendars', 'live_play_activity'])
     store.history.listening_calendars.return_value = {None: 'UTC'}
     store.history.live_play_activity.return_value = []
-    store.player_events = Mock(spec_set=['playback_activity'])
+    store.player_events = Mock(spec_set=['playback_activity', 'completion_events'])
     store.player_events.playback_activity.return_value = []
-    store.history.play_events_since.return_value = [
+    store.player_events.completion_events.return_value = []
+    store.history.listening_window_plays.return_value = [
         {'identity_key': key, 'played_at': at} for key, at in plays]
     store.rec_eligibility = Mock(spec_set=['generated_only_keys'])
     store.rec_eligibility.generated_only_keys.return_value = set()
@@ -117,18 +118,18 @@ def test_keys_absent_from_idx_do_not_contribute():
     assert tilt is None, "tilt should be None when gate=3 but only 2 keys are in idx"
 
 
-def test_session_tilt_passes_radio_exclusion_to_play_events_since():
-    """#93v2 pin: session_tilt must resolve the radio playlist ids (layers._radio_list_ids) and pass
-    them as exclude_list_ids to store.history.play_events_since, so radio's own machine-queued plays cannot
-    feed this layer. Behavior is covered end-to-end by test_now_layer.py's equivalent test for the
-    NOW layer (same underlying mechanism); this pins the parameter-passing contract for THIS call
-    site specifically."""
+def test_session_tilt_drops_radio_starts_without_completion():
     store = inputs(radio=['PLRADIO', 'PLRADIO_A'])
 
-    layers.session_tilt(store, 1000.0, np.zeros((1, 1)), {})
+    store.history.listening_window_plays.return_value = [
+        {'id': 1, 'account_id': 1, 'identity_key': 'x', 'video_id': 'vx', 'played_at': 990.,
+         'playlist_ytm_id': 'PLRADIO', 'live': True, 'track_duration': 180.},
+        {'id': 2, 'account_id': 1, 'identity_key': 'y', 'video_id': 'vy', 'played_at': 995.,
+         'playlist_ytm_id': 'RDAMPLPLRADIO_A', 'live': True, 'track_duration': 180.},
+    ]
 
-    store.history.play_events_since.assert_called_once_with(
-        0., exclude_list_ids=['PLRADIO', 'PLRADIO_A'], taste_only=True)
+    assert layers.session_tilt(store, 1000., np.eye(2), {'x': 0, 'y': 1}) is None
+    store.history.listening_window_plays.assert_called_once_with(0., 1000.)
 
 
 def test_zero_norm_contribution_returns_none():

@@ -1,0 +1,122 @@
+// All hearts share immediate intent and one ordered capture queue.
+window.tcRatings = (() => {
+  const storageKey = 'tuneconsole-rating-captures';
+  let queue = [], running = null, retry = null;
+  try {
+    const saved = JSON.parse(window.localStorage?.getItem(storageKey) || '[]');
+    if (Array.isArray(saved)) queue = saved.filter(action => action && typeof action.id === 'string' &&
+      ['LIKE', 'DISLIKE', 'INDIFFERENT'].includes(action.likeStatus) &&
+      (Number.isInteger(action.recordingId) || typeof action.videoId === 'string'));
+  }
+  catch (error) { console.debug('[Rating] pending captures unavailable', error); }
+  const waiters = new Map();
+  const chosen = new Map();
+  const key = ({recordingId, videoId}) => recordingId ? `recording:${recordingId}` : videoId;
+  for (const action of queue) chosen.set(key(action), action);
+  const publish = detail => window.dispatchEvent(new CustomEvent('track-like-changed', {
+    detail: {...detail, liked: detail.likeStatus === 'LIKE'},
+  }));
+  const save = () => {
+    try { window.localStorage?.setItem(storageKey, JSON.stringify(queue)); }
+    catch (error) { console.debug('[Rating] pending capture storage unavailable', error); }
+  };
+  const read = action => fetch(action.recordingId
+    ? `/track/recording/${action.recordingId}/rating`
+    : `/track/rating?video_id=${encodeURIComponent(action.videoId)}`, {
+      cache: 'no-store', signal: AbortSignal.timeout(5000),
+    });
+  const flush = (reconcileCaptured = false) => {
+    if (running) return running;
+    running = Promise.resolve().then(async () => {
+      for (const action of [...queue]) {
+        if (action.captured && !reconcileCaptured) continue;
+        let accepted = false;
+        let reconciled = false;
+        try {
+          // A lost reply may already have captured this desired state. Read it
+          // before retrying, and never resend an older uncertain choice over a
+          // later click on the same recording.
+          if (action.uncertain || action.captured) {
+            if (queue.some(next => key(next) === key(action) && queue.indexOf(next) > queue.indexOf(action))) {
+              accepted = true;
+              reconciled = true;
+            } else {
+              const response = await read(action);
+              if (!response.ok) throw new Error('Rating state unavailable');
+              const status = (await response.json()).status;
+              accepted = action.captured || status === action.likeStatus;
+              if (action.captured) action.likeStatus = status;
+              reconciled = accepted;
+            }
+          }
+          if (!accepted && !action.captured) {
+            action.uncertain = true;
+            save();
+            const response = action.recordingId
+              ? await fetch(`/track/recording/${action.recordingId}/rating`, {
+                method: 'POST', body: new URLSearchParams({status: action.likeStatus,
+                  advance: String(action.advance), listening_choice: action.listeningChoice}),
+                signal: AbortSignal.timeout(15000),
+              })
+              : await fetch('/now-playing/rate', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({videoId: action.videoId, likeStatus: action.likeStatus,
+                  advance: action.advance, action: action.likeStatus === 'DISLIKE' ? 'dislike' : 'like'}),
+                signal: AbortSignal.timeout(15000),
+              });
+            accepted = response.ok && (await response.json()).ok === true;
+          }
+        } catch (error) {
+          console.debug('[Rating] capture response unavailable', error);
+        }
+        if (accepted) {
+          if (reconciled) {
+            queue = queue.filter(pending => pending.id !== action.id);
+            if (chosen.get(key(action))?.id === action.id) {
+              publish(action);
+              chosen.delete(key(action));
+            }
+          } else {
+            // Keep the acknowledged choice across navigation: HTML may have
+            // started loading before the backend captured it. The next page
+            // mounts with this intent, then reads current state without replay.
+            action.captured = true;
+          }
+          save();
+        }
+        waiters.get(action.id)?.(accepted);
+        waiters.delete(action.id);
+      }
+    }).finally(() => {
+      running = null;
+      if (queue.some(action => !action.uncertain && !action.captured)) flush();
+      else if (queue.some(action => !action.captured) && !retry)
+        retry = window.setTimeout?.(() => { retry = null; flush(); }, 3000);
+    });
+    return running;
+  };
+  window.addEventListener('online', () => flush());
+  window.addEventListener('pageshow', () => flush(true));
+  window.addEventListener('app-page-changed', () => flush(true));
+  // Restored intent must reach the page's hearts before reconciliation can
+  // remove it. pageshow follows component initialization, including Alpine.
+  return {
+    flush,
+    current(subject) { return chosen.get(key(subject))?.likeStatus; },
+    pending(subject) {
+      const action = chosen.get(key(subject));
+      return action && !action.captured ? action.likeStatus : undefined;
+    },
+    enqueue({recordingId, videoId, likeStatus, advance = true, listeningChoice = ''}) {
+      const action = {id: crypto.randomUUID(), recordingId, videoId, likeStatus, advance, listeningChoice};
+      queue = queue.filter(previous => !previous.captured || key(previous) !== key(action));
+      chosen.set(key(action), action);
+      queue.push(action);
+      save();
+      publish(action);
+      const result = new Promise(resolve => waiters.set(action.id, resolve));
+      flush();
+      return result;
+    },
+  };
+})();

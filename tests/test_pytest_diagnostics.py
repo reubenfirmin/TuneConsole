@@ -256,7 +256,9 @@ import json
 import os
 import signal
 from pathlib import Path
+import pytest
 import pytest_time_limit
+from _pytest.terminal import TerminalReporter
 
 clock = pytest_time_limit._monotonic
 start_timer = pytest_time_limit.SessionLimit.start_timer
@@ -268,7 +270,13 @@ def bounded_timer(self, delay, interval=0):
         # The blocked probe arms the actual alarm after the parent has read
         # both live progress receipts, independent of worker startup speed.
         signal.setitimer(signal.ITIMER_REAL, 0)
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    def interrupt_summary(self, excinfo):
+        self._keyboardinterrupt_memo = excinfo.getrepr(style='line')
+    # Only the exception summary is shown in this probe. Avoid rendering
+    # every stack frame and argument for the deliberately delivered alarm.
+    TerminalReporter.pytest_keyboard_interrupt = interrupt_summary
     # These probes block in Python, SQLite and coverage. They never create a
     # browser; installing Playwright's transport adapters is an unrelated input.
     pytest_time_limit.SessionLimit.protect_browser_transport = lambda self: None
@@ -361,7 +369,9 @@ def test_unstarted():
                "--cov-report=", "--cov-config=" + str(tmp_path / "coverage.ini"),
                "--fixture-root=" + str(tmp_path / "fixtures")]
     if workers:
-        command.extend(["-p", "xdist.plugin", "-n", str(workers), "--dist=loadfile"])
+        # Each probe deliberately interrupts the run. Let both actual workers
+        # drain, with no replacement process collecting an already stopped run.
+        command.extend(["-p", "xdist.plugin", "-n", str(workers), "--dist=loadfile", "--max-worker-restart=0"])
     if interruption.startswith("deadline"):
         command.append("--test-time-limit=2")
     elif interruption.startswith("pace"):

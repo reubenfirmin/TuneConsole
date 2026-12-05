@@ -2,21 +2,23 @@
 from heapq import nlargest
 
 from yt_playlist.rec import journeys, musical_character, radio_rotation, radio_tuning
+from yt_playlist.rec.radio_identity import excluded as track_excluded
 from yt_playlist.util import genre_map
 
 SEQUENCING_LOOKAHEAD = 8
 SEQUENCING_SCORE_RANGE = .18
 ENERGY_ARC_SPAN = 6
+TIE_BREAK_SPAN = .02
 
 
 def eligible_page(rows, seen, excluded, allowed, limit):
-    """Select a page from supplied eligibility and exact recording/upload facts."""
+    """Select a page from supplied eligibility and exact recording/YouTube source facts."""
     if limit <= 0:
         return []
     selected, used = [], set(seen)
     for row in rows:
         track = dict(row)
-        if track['key'] in used or track['video_id'] in excluded or not allowed(track):
+        if track['key'] in used or track_excluded(track, excluded) or not allowed(track):
             continue
         used.add(track['key'])
         selected.append(track)
@@ -54,17 +56,35 @@ def _sequence_features(track, axes):
 
 
 def select_next(eligible, history, *, comfort, now, score, similarity, other_anchors, rng,
-                journey=None, axes=None):
+                journey=None, axes=None, draw_key=None, intensity=False):
     """Select within the eligible listening rotation, with bounded tie-breaking."""
     source = radio_rotation.source(eligible, history, comfort)
+    jitter = {}
+
     def rank(track):
+        token = draw_key(track['key']) if draw_key else track['key']
+        if token not in jitter:
+            jitter[token] = rng.random() * TIE_BREAK_SPAN
+        # Confidence nudges otherwise similar choices; it never excludes an
+        # estimate or weakens the session's raw-intensity range checks.
+        confidence = ((track['_radio_intensity_confidence'] if '_radio_intensity_confidence' in track
+                       else musical_character.intensity_confidence(track)) if intensity else None)
         return (score(track) - radio_rotation.repetition(track, now)
                 - .8 * max((similarity(track, anchor) for anchor in other_anchors), default=0)
-                + rng.random() * .02)
+                + TIE_BREAK_SPAN * (confidence or 0)
+                + jitter[token])
 
     if journey:
-        ranked = nlargest(SEQUENCING_LOOKAHEAD, ((rank(track), track) for track in source),
-                          key=lambda row: row[0])
+        if draw_key:
+            preferred = {}
+            for track in source:
+                token, value = draw_key(track['key']), rank(track)
+                if token not in preferred or value > preferred[token][0]:
+                    preferred[token] = value, track
+            ranking = preferred.values()
+        else:
+            ranking = ((rank(track), track) for track in source)
+        ranked = nlargest(SEQUENCING_LOOKAHEAD, ranking, key=lambda row: row[0])
         floor = ranked[0][0] - SEQUENCING_SCORE_RANGE
         shortlist = [track for value, track in ranked if value >= floor]
         feat = lambda track: _sequence_features(track, axes or {})

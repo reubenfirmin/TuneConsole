@@ -1,16 +1,11 @@
-"""Contract tests for the htmx Save/Unsave album actions (/collection/save-album|unsave-album).
-
-The routes now do their YouTube/store work and return an empty 200 with HX-Refresh: true
-(htmx reloads, keeping both album tables + the saved column in sync, parity with the old
-location.reload()), and surface failures via the standard 422 OOB error toast, instead of
-the old JSON payloads.
-"""
+"""Account-scoped album controls, committed reads, and quiet recovery on failure."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 from fastapi.testclient import TestClient
 import pytest
 
+from yt_playlist.core.config import AccountConfig
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import without_metadata_providers
@@ -37,8 +32,8 @@ def _client(store, provider):
     return TestClient(create_app(store, provider, now_fn=lambda: 1.0), base_url="http://127.0.0.1")
 
 
-def _refreshes(r):
-    return r.status_code == 200 and r.headers.get("hx-refresh") == "true"
+def _confirmed(r):
+    return r.status_code == 200 and 'hx-refresh' not in r.headers and r.json()['outcome'] == 'confirmed'
 
 
 def test_artists_page_includes_saved_albums_without_playlists(store):
@@ -48,7 +43,7 @@ def test_artists_page_includes_saved_albums_without_playlists(store):
 
     response = client.get("/artists")
     assert response.status_code == 200
-    assert "across your playlists and saved albums" in response.text
+    assert "<h1>Artists</h1>" in response.text
     artist, = response.context["artists"]
     assert (artist["artist"], artist["songs"], artist["n_albums"], artist["n_pls"]) == (
         "Album artist", 1, 1, 0)
@@ -62,7 +57,7 @@ def test_artists_read_deadline_defers_without_background_error(store, monkeypatc
 
     from yt_playlist.core.activity import check_stopping, work_budget
 
-    def exhausted():
+    def exhausted(**_options):
         with work_budget(0):
             check_stopping()
 
@@ -139,7 +134,7 @@ def test_saved_album_listing_and_owners_read_while_writer_is_held(
           ThreadPoolExecutor(1) as worker):
         with store._lock, store.conn:
             store.conn.execute('UPDATE albums SET title=? WHERE title=?', ('Uncommitted', album['title']))
-            response_future = worker.submit(client.get, '/albums')
+            response_future = worker.submit(client.get, '/albums?view=saved')
             completed_while_locked = reads_finished.wait(2)
             store.conn.rollback()
         response = response_future.result(timeout=3)
@@ -147,7 +142,8 @@ def test_saved_album_listing_and_owners_read_while_writer_is_held(
     assert response.status_code == 200
     assert [(row['browse'], row['title']) for row in response.context['saved']] == [
         (album['browse'], album['title'])]
-    assert f'<input type="hidden" name="identity_id" value="{owner}">' in response.text
+    assert response.context['saved_owners']['MPRE_saved'][0]['account_id'] == owner
+    assert f'"account_id": {owner}' in response.text
 
 
 @pytest.fixture
@@ -202,18 +198,18 @@ def test_home_card_deadline_preserves_the_board_and_recovers(deadline_library, d
         assert recovered.status_code == 200 and 'id="gen-wheelhouse"' in recovered.text
 
 
-def test_save_album_likes_and_refreshes(store):
+def test_save_album_likes_and_returns_confirmed_state_without_refresh(store):
     iid = store.accounts.upsert_account("main", None, True)
     fc = AlbumClient()
     c = _client(store, lambda: {iid: fc})
 
     r = c.post("/collection/save-album", data={"browse_id": "MPREb_x"})
-    assert _refreshes(r) and r.text == ""
+    assert _confirmed(r) and r.json()['saved'] is True
     assert any(a["browse"] == "MPREb_x" for a in store.collection.get_saved_albums())   # mirrored locally
     assert fc.rated == [("PLAUDIO", "LIKE")]                                  # liked on YouTube
 
 
-def test_unsave_album_unlikes_and_refreshes(store):
+def test_unsave_album_unlikes_and_returns_confirmed_state_without_refresh(store):
     iid = store.accounts.upsert_account("main", None, True)
     store.collection.add_saved_album({"browse": "MPREb_x", "title": "The Album", "artist": "Artist X",
                            "year": "2001", "thumbnail": ""},account_id=iid)
@@ -221,7 +217,7 @@ def test_unsave_album_unlikes_and_refreshes(store):
     c = _client(store, lambda: {iid: fc})
 
     r = c.post("/collection/unsave-album", data={"browse_id": "MPREb_x"})
-    assert _refreshes(r)
+    assert _confirmed(r) and r.json()['saved'] is False
     assert all(a["browse"] != "MPREb_x" for a in store.collection.get_saved_albums())
     assert fc.rated == [("PLAUDIO", "INDIFFERENT")]
 
@@ -232,36 +228,90 @@ def test_unsave_targets_unique_non_main_owner_and_carries_owner_in_both_views(st
     store.collection.add_saved_album({"browse": "B", "title": "Album", "artist": "Artist X"}, account_id=other)
     clients = {main: AlbumClient(), other: AlbumClient()}
     c = _client(store, lambda: clients)
-    for path in ("/albums", "/artist?name=Artist%20X"):
+    for path in ("/albums?view=saved", "/artist?name=Artist%20X"):
         html = c.get(path).text
-        assert f'name="identity_id" value="{other}"' in html
+        assert 'Unsave album</h3>' not in html
         assert "Other" in html
     response = c.post("/collection/unsave-album", data={"browse_id": "B"})
-    assert _refreshes(response)
+    assert _confirmed(response)
     assert clients[main].rated == []
     assert clients[other].rated == [("PLAUDIO", "INDIFFERENT")]
     assert store.collection.get_saved_albums(account_id=other) == []
 
 
-@pytest.mark.parametrize("selected", ["main", "other"])
-def test_multiple_owners_require_choice_and_remove_only_selected_membership(store, selected):
+@pytest.mark.parametrize('pin_accounts', [False, True])
+def test_one_unsave_removes_all_album_memberships_without_a_dialog(store, pin_accounts):
     main = store.accounts.upsert_account("Main", None, True)
     other = store.accounts.upsert_account("Other", "other", False)
     for owner in (main, other):
         store.collection.add_saved_album({"browse": "B", "title": "Album", "artist": "Artist X"}, account_id=owner)
     clients = {main: AlbumClient(), other: AlbumClient()}
     c = _client(store, lambda: clients)
-    html = c.get("/albums").text
-    assert "Unsave from Main" in html and "Unsave from Other" in html
-    assert c.post("/collection/unsave-album", data={"browse_id": "B"}).status_code == 422
-    assert all(client.rated == [] for client in clients.values())
-    chosen, retained = (main, other) if selected == "main" else (other, main)
-    response = c.post("/collection/unsave-album", data={"browse_id": "B", "identity_id": chosen})
-    assert _refreshes(response)
-    assert clients[chosen].rated == [("PLAUDIO", "INDIFFERENT")]
-    assert clients[retained].rated == []
-    assert store.collection.get_saved_albums(account_id=chosen) == []
-    assert [a['browse'] for a in store.collection.get_saved_albums(account_id=retained)] == ['B']
+    html = c.get("/albums?view=saved").text
+    assert '"label": "Main"' in html and '"label": "Other"' in html
+    assert 'Unsave album</h3>' not in html and 'Unsave from ' not in html
+    data = {'browse_id': 'B'}
+    if pin_accounts:
+        data['identity_id'] = [main, other]
+    response = c.post('/collection/unsave-album', data=data)
+    assert _confirmed(response) and response.json()['saved'] is False
+    assert response.json()['owners'] == []
+    assert all(client.rated == [('PLAUDIO', 'INDIFFERENT')] for client in clients.values())
+    assert store.collection.get_saved_albums() == []
+
+
+@pytest.mark.parametrize('failure', ['unavailable', 'rejected', 'uncertain'])
+def test_unsave_keeps_completed_removals_and_continues_after_an_account_failure(store, failure):
+    main = store.accounts.upsert_account('Main', None, True)
+    other = store.accounts.upsert_account('Other', 'other', False)
+    for owner in (main, other):
+        store.collection.add_saved_album({'browse': 'B', 'title': 'Album'}, account_id=owner)
+    failed, completed = AlbumClient(), AlbumClient()
+    clients = {other: completed}
+    if failure != 'unavailable':
+        clients[main] = failed
+
+        def fail(playlist, rating):
+            failed.rated.append((playlist, rating))
+            if failure == 'uncertain':
+                raise TimeoutError('Reply lost')
+            return False
+
+        failed.rate_playlist = fail
+    client = _client(store, lambda: clients)
+    response = client.post('/collection/unsave-album',
+                           data={'browse_id': 'B', 'identity_id': [main, other]})
+    assert response.status_code == (202 if failure == 'uncertain' else 422)
+    assert completed.rated == [('PLAUDIO', 'INDIFFERENT')]
+    assert [owner['account_id'] for owner in store.collection.saved_album_owners('B')['B']] == [main]
+    # A completed target stays complete after disconnection; readback never
+    # repeats the mutation or substitutes a new main account.
+    del clients[other]
+    checked = client.get('/collection/album-state',
+                         params={'browse_id': 'B', 'saved': 'false', 'identity_id': other})
+    assert checked.json()['outcome'] == 'confirmed'
+    assert checked.json()['saved'] is True
+    assert completed.rated == [('PLAUDIO', 'INDIFFERENT')]
+
+
+def test_uncertain_removal_is_not_reported_as_rejected_when_another_account_rejects(store):
+    main = store.accounts.upsert_account('Main', None, True)
+    other = store.accounts.upsert_account('Other', 'other', False)
+    for owner in (main, other):
+        store.collection.add_saved_album({'browse': 'B', 'title': 'Album'}, account_id=owner)
+    rejected, uncertain = AlbumClient(), AlbumClient()
+    rejected.rate_playlist = lambda *args: False
+
+    def lost_reply(playlist, rating):
+        uncertain.rated.append((playlist, rating))
+        raise TimeoutError('Reply lost after dispatch')
+
+    uncertain.rate_playlist = lost_reply
+    client = _client(store, lambda: {main: rejected, other: uncertain})
+    response = client.post('/collection/unsave-album', data={'browse_id': 'B'})
+    assert response.status_code == 202 and response.json()['outcome'] == 'pending'
+    assert uncertain.rated == [('PLAUDIO', 'INDIFFERENT')]
+    assert len(store.collection.saved_album_owners('B')['B']) == 2
 
 
 @pytest.mark.parametrize("owner_state", ["unavailable", "inactive"])
@@ -271,12 +321,11 @@ def test_unavailable_album_owner_never_falls_back_to_main(store, owner_state):
     store.collection.add_saved_album({"browse": "B", "title": "Album"}, account_id=other)
     clients = {main: AlbumClient()}
     if owner_state == "inactive":
-        with store.conn:
-            store.conn.execute('UPDATE accounts SET active=0 WHERE id=?', (other,))
+        store.accounts.replace_accounts([AccountConfig("Main", None, True, main)])
         clients[other] = AlbumClient()
     c = _client(store, lambda: clients)
     response = c.post("/collection/unsave-album", data={"browse_id": "B", "identity_id": other})
-    assert response.status_code == 422 and "not connected" in response.text
+    assert response.status_code == 422 and response.json()['outcome'] == 'rejected'
     assert all(client.rated == [] for client in clients.values())
     assert [a['browse'] for a in store.collection.get_saved_albums(account_id=other)] == ['B']
     assert store.collection.saved_album_owners('B')['B'][0]['account_id'] == other
@@ -296,24 +345,22 @@ def test_album_unsave_rejects_non_owner_and_unknown_legacy_ownership(store):
     assert store.collection.saved_album_ids() == {'owned', 'legacy'}
 
 
-def test_save_album_without_id_returns_toast(store):
+def test_save_album_without_id_rejects_quietly(store):
     iid = store.accounts.upsert_account("main", None, True)
     c = _client(store, lambda: {iid: AlbumClient()})
     r = c.post("/collection/save-album", data={})
     assert r.status_code == 422
-    assert r.headers.get("hx-reswap") == "none"
-    assert 'hx-swap-oob="afterbegin:#toasts"' in r.text
-    assert "no album id" in r.text
+    assert r.json() == {'outcome': 'rejected'}
     assert store.collection.get_saved_albums() == []
 
 
-def test_save_album_client_error_returns_toast(store):
+def test_save_album_client_error_rejects_without_global_alert(store):
     iid = store.accounts.upsert_account("main", None, True)
     fc = AlbumClient(album={})                       # no audioPlaylistId -> ValueError path
     c = _client(store, lambda: {iid: fc})
     r = c.post("/collection/save-album", data={"browse_id": "X"})
     assert r.status_code == 422
-    assert 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.json()['outcome'] == 'rejected' and r.json()['saved'] is False
     assert store.collection.get_saved_albums() == []           # nothing saved on failure
     assert fc.rated == []
 
@@ -337,7 +384,7 @@ def test_rejected_album_change_preserves_account_memberships(store, ack, saved):
     response = client.post('/collection/' + ('save-album' if saved else 'unsave-album'),
                            data={'browse_id': 'B', 'identity_id': main})
     assert response.status_code == 422
-    assert 'did not confirm' in response.text
+    assert response.json()['outcome'] == 'rejected'
     assert 'hx-refresh' not in response.headers
     assert store.collection.saved_album_owners('B') == before
     assert fc.rated == [('PLAUDIO', 'LIKE' if saved else 'INDIFFERENT')]
@@ -356,9 +403,9 @@ def test_manual_and_import_album_saves_share_confirmation_and_metadata(store, ac
 
     fc = Confirmed()
     client = _client(store, lambda: {iid: fc})
-    assert _refreshes(client.post('/collection/save-album', data={'browse_id': 'B'}))
+    assert _confirmed(client.post('/collection/save-album', data={'browse_id': 'B'}))
     manual = store.collection.get_saved_albums(account_id=iid)
-    assert _refreshes(client.post('/collection/unsave-album', data={'browse_id': 'B'}))
+    assert _confirmed(client.post('/collection/unsave-album', data={'browse_id': 'B'}))
     assert store.collection.get_saved_albums(account_id=iid) == []
     _save_album(store, fc, {'browse_id': 'B', 'title': 'Fallback'}, iid)
     assert store.collection.get_saved_albums(account_id=iid) == manual
@@ -374,3 +421,43 @@ def test_import_album_rejection_does_not_publish_membership(store, ack):
     with pytest.raises(ValueError, match='did not confirm'):
         _save_album(store, fc, {'browse_id': 'B', 'title': 'Fallback'}, iid)
     assert store.collection.get_saved_albums(account_id=iid) == []
+
+
+@pytest.mark.parametrize('saved', [True, False])
+def test_unconfirmed_album_write_is_read_back_on_original_account_without_replay(store, saved):
+    main = store.accounts.upsert_account('Main', None, True)
+    other = store.accounts.upsert_account('Other', 'other', False)
+    if not saved:
+        store.collection.add_saved_album({'browse': 'B', 'title': 'Album'}, account_id=main)
+    fc = AlbumClient()
+    fc._album['likeStatus'] = 'INDIFFERENT' if saved else 'LIKE'
+
+    def lost_reply(playlist, rating):
+        fc.rated.append((playlist, rating))
+        raise TimeoutError('Reply lost after dispatch')
+
+    fc.rate_playlist = lost_reply
+    clients = {main: fc, other: AlbumClient()}
+    client = _client(store, lambda: clients)
+    prepared = client.get('/collection/album-state?browse_id=B')
+    assert prepared.json()['account_id'] == main
+    assert prepared.headers['cache-control'] == 'no-store'
+    store.accounts.upsert_account('Main', None, False)
+    store.accounts.upsert_account('Other', 'other', True)
+    response = client.post('/collection/' + ('save-album' if saved else 'unsave-album'),
+                           data={'browse_id': 'B', 'identity_id': main})
+    assert response.status_code == 202 and response.json()['outcome'] == 'pending'
+    params = dict(browse_id='B', saved=str(saved).lower(), identity_id=main)
+    # An old/opposite provider value cannot confirm a still-running mutation.
+    assert client.get('/collection/album-state', params=params).json()['outcome'] == 'pending'
+    assert ('B' in store.collection.saved_album_ids()) != saved
+    del clients[main]
+    assert client.get('/collection/album-state', params=params).json()['outcome'] == 'pending'
+    assert clients[other].rated == []
+    clients[main] = fc
+    fc._album['likeStatus'] = 'LIKE' if saved else 'INDIFFERENT'
+    confirmed = client.get('/collection/album-state', params=params).json()
+    assert confirmed['outcome'] == 'confirmed' and confirmed['saved'] is saved
+    assert ('B' in store.collection.saved_album_ids()) is saved
+    assert fc.rated == [('PLAUDIO', 'LIKE' if saved else 'INDIFFERENT')]
+    assert clients[other].rated == []

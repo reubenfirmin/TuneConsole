@@ -74,14 +74,19 @@ export class AudioVibeCards {
   }
 
   async restore() {
+    if (this.stopped || this.restoring || document.hidden) return;
+    this.restoring = true;
+    try { await this.restoreCards(); }
+    finally { this.restoring = false; }
+  }
+
+  async restoreCards() {
     // Only the small card index and pending clicks live in localStorage. Full
     // measurements are already durable on the server, not duplicated per card.
     for (const record of this.records()) {
-      if (this.stopped) return;
-      const load = this.loads.get(record.id) || {pending: false, failures: 0, retryAt: 0};
-      if (record.dismissed || this.restored.has(record.id) || load.pending || Date.now() < load.retryAt) continue;
-      load.pending = true;
-      this.loads.set(record.id, load);
+      if (this.stopped || document.hidden) return;
+      const load = this.loads.get(record.id) || {failures: 0, retryAt: 0};
+      if (record.dismissed || this.restored.has(record.id) || Date.now() < load.retryAt) continue;
       try {
         if (record.playback && !this.cards.has(record.id)) {
           await this.accept({run_id: record.id, playback: record.playback,
@@ -100,7 +105,8 @@ export class AudioVibeCards {
         // checks loaded. Retry failures independently, with a bounded backoff.
         load.failures += 1;
         load.retryAt = Date.now() + Math.min(30000, 2000 * 2 ** Math.min(load.failures - 1, 4));
-      } finally { load.pending = false; }
+        this.loads.set(record.id, load);
+      }
     }
   }
 
@@ -182,9 +188,11 @@ export class AudioVibeCards {
       !['analysing', 'saving', 'saved'].includes(phase) || saved.has(point));
     const finished = !run || settled || (run.sampling_complete && delivered);
     const hasScores = Object.keys(prediction?.suitability || {}).length > 0;
+    const label = prediction?.label;
     // Older extensions can supply diagnostic strings. Use the app's own status copy.
-    card.find('prediction').textContent = hasScores
-      ? `${finished ? 'Prediction' : 'Prediction so far'}: ${prediction.label || 'No clear fit'}`
+    card.find('prediction').textContent = label
+      ? `${finished ? 'Prediction' : 'Prediction so far'}: ${label}`
+      : hasScores ? (finished ? 'Prediction: Not enough sampled songs to compare' : 'Vibe scores so far')
       : status?.update ? 'Update to TuneConsole extension 0.1.24 or later to resume audio checks.'
       : status?.phase === 'unavailable' ? 'Audio checks are paused. You can still label this song.'
       : finished && samples.length ? 'No Vibe prediction available'
@@ -445,9 +453,6 @@ export class AudioVibeCards {
     this.compactHistory();
     this.flush();
     if (!this.restoring && this.records().some(row => !row.dismissed && !this.restored.has(row.id)
-        && Date.now() >= (this.loads.get(row.id)?.retryAt || 0))) {
-      this.restoring = true;
-      this.restore().finally(() => { this.restoring = false; });
-    }
+        && Date.now() >= (this.loads.get(row.id)?.retryAt || 0))) this.restore();
   }
 }

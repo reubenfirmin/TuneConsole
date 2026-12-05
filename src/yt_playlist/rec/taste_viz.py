@@ -2,7 +2,7 @@
 from yt_playlist.library import listening_composition as layers
 from yt_playlist.library.taste_reading_composition import read
 from yt_playlist.rec import embedding_vectors as vectors, scoring, transient
-from yt_playlist.rec.taste_display import _axis_rows, _graduation_change, _attach_graduation, _breadth_word, _ribbon_segments, _permanent_mode_shares
+from yt_playlist.rec.taste_display import _axis_rows, _graduation_change, _attach_graduation, _ribbon_segments, _permanent_mode_shares
 
 
 def mix_choices(store, now=None):

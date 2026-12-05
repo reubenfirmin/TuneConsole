@@ -12,6 +12,61 @@ from yt_playlist.core.bridge import Bridge
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
 
+@pytest.mark.parametrize('failure', ['media_decode', 'media_unsupported', 'youtube_unplayable'])
+def test_explicit_failure_is_scoped_to_verified_player_and_exposed_to_startup(failure):
+    from yt_playlist.controllers.playback_observations import player_snapshot
+
+    frame = dict(videoId='song', videoVerified=True, outputReady=False,
+                 playbackFailure=failure, playbackId='a' * 32)
+    snapshot = player_snapshot(frame)
+    assert snapshot['playback_failure'] == failure
+    for invalid in ({'videoVerified': False}, {'bindingConflict': True},
+                    {'playbackFailure': 'buffering'}, {'playbackFailure': []}):
+        assert 'playback_failure' not in player_snapshot({**frame, **invalid})
+    bridge = Bridge()
+    bridge.now_playing = snapshot
+    bridge.now_playing_seen_at = time.monotonic()
+    with TestClient(_app(bridge)) as client:
+        assert client.get('/bridge/track-end').json()['playing']['playback_failure'] == failure
+
+
+@pytest.mark.parametrize('reply,accepted', [
+    ({'ok': True, 'videoId': 'song', 'position': 45}, True),
+    ({'ok': True, 'videoId': 'other', 'position': 45}, False),
+    ({'ok': False}, False),
+    ({'ok': True, 'videoId': 'song'}, False),
+])
+def test_seek_requires_confirmation_for_the_selected_song_and_occurrence(reply, accepted):
+    bridge = Bridge()
+    client = TestClient(_app(bridge))
+    with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        bridge.now_playing = {'video_id': 'song', 'paused': True,
+                              'playlist_ytm_id': 'PL', 'queue_item': {'index': 3}}
+        responses = []
+        call = threading.Thread(target=lambda: responses.append(client.post(
+            '/now-playing/seek?videoId=song&position=45')))
+        call.start()
+        frame = ws.receive_json()
+        assert frame == {'id': frame['id'], 'type': 'playpause', 'action': 'seek',
+                         'videoId': 'song', 'position': 45, 'playlist': 'PL', 'queueIndex': 3}
+        assert call.is_alive()
+        ws.send_json({'id': frame['id'], 'status': 200, 'body': json.dumps(reply)})
+        call.join(timeout=3)
+        assert not call.is_alive()
+        assert responses[0].json()['ok'] is accepted
+        assert bridge.now_playing['paused'] is True
+
+
+@pytest.mark.parametrize('query', ['videoId=other&position=45', 'videoId=song&position=-1',
+                                 'videoId=song&position=nan', 'videoId=song&position=inf'])
+def test_seek_rejects_changed_songs_and_invalid_positions_without_sending(query):
+    bridge = Bridge()
+    bridge.now_playing = {'video_id': 'song', 'paused': False}
+    client = TestClient(_app(bridge))
+    assert client.post('/now-playing/seek?' + query).json()['ok'] is False
+    assert bridge._pending == {}
+
+
 @pytest.mark.parametrize("reply", [
     {"ok": True, "paused": True, "videoId": "song"},
     {"ok": False, "error": "Music control is unavailable"},
@@ -104,7 +159,7 @@ def test_current_or_unknown_worker_cannot_bypass_native_confirmation_with_a_hear
             {"ok": False, "error": "Playback is stalled"})})
         call.join(timeout=3)
         assert not call.is_alive()
-        assert responses[0].json() == {"ok": False, "error": "Playback is stalled"}
+        assert responses[0].json() == {"ok": False, "error": "Playback is stalled", "control_rejected": True}
     assert bridge.playback_confirmation is None
 
 
@@ -122,6 +177,53 @@ def test_stale_state_cannot_turn_uncertain_delivery_into_success(monkeypatch):
         bridge.now_playing_seen_at = time.monotonic() - 1
         result = client.post("/now-playing/toggle?action=pause&videoId=song&confirm=true").json()
         assert result["ok"] is False
+
+
+@pytest.mark.parametrize('confirmed', [True, False])
+def test_resume_verification_survives_older_worker_heartbeats(confirmed):
+    bridge = Bridge()
+    client = TestClient(_app(bridge))
+    with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        ws.send_json({'type': 'sensor-health', 'playbackConfirmation': True})
+        deadline = time.monotonic() + 2
+        while bridge.playback_confirmation is not True and time.monotonic() < deadline:
+            time.sleep(.01)
+        bridge.now_playing = {'video_id': 'song', 'paused': True}
+        responses = []
+        call = threading.Thread(target=lambda: responses.append(client.post(
+            '/now-playing/toggle?action=play&videoId=song&confirm=true')))
+        call.start()
+        frame = ws.receive_json()
+        # The installed worker can report an advancing clock without relaying
+        # the receiver's resumeUnverified field. It is still awaiting proof.
+        ws.send_json({'type': 'now-heartbeat', 'title': 'Song', 'videoId': 'song',
+                      'paused': False, 'position': 12, 'outputReady': True, 'videoVerified': True})
+        deadline = time.monotonic() + 2
+        while (bridge.now_playing or {}).get('position') != 12 and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert bridge.now_playing['resume_unverified'] is True
+        ws.send_json({'id': frame['id'], 'status': 200, 'body': json.dumps({
+            'ok': confirmed, 'paused': False, 'videoId': 'song'})})
+        call.join(timeout=3)
+        assert not call.is_alive()
+        assert responses[0].json()['ok'] is confirmed
+        assert bridge.now_playing['resume_unverified'] is (not confirmed)
+        assert bridge.resumable_player['resume_unverified'] is (not confirmed)
+
+
+@pytest.mark.parametrize('change', [
+    {'videoId': 'other'}, {'playbackId': 'b' * 32}, {'playlist': 'OTHER'},
+    {'queueItem': {'videoId': 'song', 'playlist': 'PL', 'index': 8}},
+    {'resumeUnverified': False},
+])
+def test_resume_verification_does_not_leak_into_another_output(change):
+    from yt_playlist.controllers.playback_observations import player_snapshot
+
+    before = {'video_id': 'song', 'playback_id': 'a' * 32, 'playlist_ytm_id': 'PL',
+              'queue_item': {'index': 7}, 'resume_unverified': True}
+    frame = {'videoId': 'song', 'playbackId': 'a' * 32, 'playlist': 'PL',
+             'queueItem': {'videoId': 'song', 'playlist': 'PL', 'index': 7}, **change}
+    assert player_snapshot(frame, before)['resume_unverified'] is False
 
 
 @pytest.mark.parametrize("query", [

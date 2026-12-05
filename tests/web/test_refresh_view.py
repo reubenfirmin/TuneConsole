@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from yt_playlist.web.app import create_app
+from yt_playlist.library.playlist_deletion import run_playlist_delete
 from tests.conftest import FakeClient, _track
 from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
@@ -135,12 +136,17 @@ def test_delete_posts_refresh_view_for_removed_playlist(store, monkeypatch, tmp_
     with caplog.at_level('DEBUG', logger='yt_playlist.web'):
         r = c.post("/playlists/delete", data={"ids": str(a)})
 
-    assert r.status_code == 200 and r.json()['status'] == 'complete'
-    assert r.headers.get("hx-redirect", "").startswith("/playlists?result=")
-    assert store.playlists.get_playlist(a) is None
+    assert r.status_code == 200 and r.headers.get('hx-refresh') == 'true'
+    assert store.playlists.get_playlist(a) is not None
+    assert store.playlists.get_playlist(a).playlist_scope_id in store.playlists.get_hidden_playlists()
+    assert fc.deleted == []
     assert bridge.calls == ([] if disconnected else [{"type": "refresh-view", "playlist": "PL1"}])
     if disconnected:
         assert 'refresh-view control not sent for PL1' in caplog.text
+    action, = store.actions.playlist_deletions('delete_pending')
+    run_playlist_delete(store, action.id, {iid: fc}, 2.0)
+    assert store.playlists.get_playlist(a) is None
+    assert fc.deleted == ['PL1']
 
 
 def test_delete_of_system_playlist_hides_only_and_does_not_fire(store, monkeypatch, tmp_path):
@@ -155,7 +161,7 @@ def test_delete_of_system_playlist_hides_only_and_does_not_fire(store, monkeypat
 
     r = c.post("/playlists/delete", data={"ids": str(lm)})
 
-    assert r.headers.get("hx-redirect", "").startswith("/playlists?result=")
+    assert r.headers.get("hx-refresh") == 'true'
     assert bridge.calls == []
 
 

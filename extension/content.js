@@ -7,13 +7,16 @@
 (() => {
   const SENSOR_VERSION = 4;
   const MIN_SENSOR_REVISION = 8;
-  const RECEIVER_REVISION = 20;
+  const RECEIVER_REVISION = 31;
   const previous = window.__tcBridgeLoaded;
   if (Number.isSafeInteger(previous?.revision) && previous.revision >= RECEIVER_REVISION && !previous.stopped) return;
   // A legacy boolean guard owns anonymous listeners that cannot be removed safely. Let the
   // worker keep playback connected while withholding unsupported native rating commands.
   if (previous && typeof previous.stop !== "function") return;
   if (previous) previous.stop();
+  // A Music SPA route change must not relabel an event from this document.
+  const navigationUrl = window.performance?.getEntriesByType("navigation")[0]?.name || globalThis.location?.href;
+  const playbackId = /[?&]tcPlayback=([0-9a-f]{32})(?:[&#]|$)/.exec(navigationUrl)?.[1];
   const cleanups = [];
   const receiver = window.__tcBridgeLoaded = {revision: RECEIVER_REVISION, stopped: false,
     get checkingPlaybackAudio() { return !!stopPlaybackMeter; },
@@ -150,7 +153,8 @@
     const dislike = r.querySelector("#button-shape-dislike button");
     if (like && like.getAttribute("aria-pressed") === "true") return "LIKE";
     if (dislike && dislike.getAttribute("aria-pressed") === "true") return "DISLIKE";
-    return "INDIFFERENT";
+    return like?.getAttribute("aria-pressed") === "false" &&
+      dislike?.getAttribute("aria-pressed") === "false" ? "INDIFFERENT" : "";
   };
   const clickRate = (action, videoId, snapshot, desiredStatus) => {
     const bar = domNowPlaying();
@@ -214,7 +218,9 @@
         control.getAttribute("aria-disabled") === "true" || button.getAttribute("aria-disabled") === "true") {
       return {ok: false, error: "The player has no next song available."};
     }
-    button.click();
+    // MAIN can accept this Skip while a saved queue refresh is still pending.
+    // Otherwise the native Next button owns the transition.
+    if (window.dispatchEvent(new CustomEvent('tc-next', {cancelable: true}))) button.click();
     return {ok: true};
   };
 
@@ -239,7 +245,7 @@
     const current = () => !receiver.stopped && serial === playbackCommandSerial;
     const sample = () => new Promise(resolve => probePlayer(resolve));
     const action = msg.action || "toggle";
-    if (!["toggle", "play", "pause"].includes(action)) return {ok: false, error: "Invalid playback action"};
+    if (!["toggle", "play", "pause", "seek"].includes(action)) return {ok: false, error: "Invalid playback action"};
     const before = msg.videoId || msg.resumeOnly ? await sample() : null;
     const matches = snapshot => snapshot?.videoId === msg.videoId &&
       (!msg.playlist || snapshot.playlist === msg.playlist) &&
@@ -252,6 +258,21 @@
     if (!current()) return {ok: false, error: "Playback command was superseded"};
     const video = nativeVideo();
     if (!video) return {ok: false, error: "No YouTube Music player is available"};
+    if (action === 'seek') {
+      if (!msg.videoId || !Number.isFinite(msg.position) || msg.position < 0 ||
+          !Number.isFinite(video.duration) || before.bindingConflict) return {ok: false};
+      const target = Math.min(msg.position, video.duration);
+      video.currentTime = target;
+      const deadline = performance.now() + 2000;
+      while (current() && nativeVideo() === video && performance.now() < deadline) {
+        const snapshot = await sample();
+        if (!current() || !matches(snapshot) || !matchesPlayback(snapshot, before)) return {ok: false};
+        if (!video.seeking && Math.abs(video.currentTime - target) < 1)
+          return {ok: true, videoId: msg.videoId, position: video.currentTime};
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      return {ok: false};
+    }
     if (nativeStart && (video !== nativeStart || video.paused))
       return {ok: false, error: "Native playback did not continue"};
     const paused = action === "pause" || (action === "toggle" && !video.paused);
@@ -404,15 +425,21 @@
     const matches = () => {
       const state = identity();
       const playlist = value => (value || '').replace(/^RDAMPL/, '');
-      if ((target.videoId && state.videoId !== target.videoId) ||
+    // A token-preserving redirect may replace the requested video. Require
+      // its actual URL and player to agree before starting that output, so an
+      // old player still visible during loading cannot be resumed instead.
+      const redirected = target.playbackId && target.playbackId === playbackId &&
+        page.searchParams.get('tcPlayback') === playbackId &&
+        !!state.videoId && page.searchParams.get('v') === state.videoId;
+      if ((target.videoId && state.videoId !== target.videoId && !redirected) ||
           (target.playlist && playlist(state.playlist) !== playlist(target.playlist))) return false;
       // A browse URL has no song/queue identity until its header starts playback.
       // The previous player can remain audible while the album is loading.
       return !pageStart || !!target.playlist || !!(state.videoId &&
         (state.videoId !== pageStart.previous.videoId || state.playlist !== pageStart.previous.playlist));
     };
-    const result = playing => ({playing, ...identity()});
-    if (!current()) return result(false);
+    const result = playing => ({playing, ...identity(), ...(playbackId ? {playbackId} : {})});
+    if (!current() || (target.playbackId && target.playbackId !== playbackId)) return result(false);
     if (browse && !target.videoId) {
       // Starting a browse page must precede the player-identity check: the new
       // album cannot be the player's queue until its own Play button is clicked.
@@ -556,6 +583,11 @@
             sendResponse({ok: false, error: "Player account is unavailable or different"});
             return;
           }
+          if ((msg.playlist !== undefined && snapshot?.playlist !== msg.playlist) ||
+              (msg.queueIndex !== undefined && snapshot?.queueItem?.index !== msg.queueIndex)) {
+            sendResponse({ok: false});
+            return;
+          }
           const result = clickNext(msg.videoId, snapshot, msg.ratingAdvance === true);
           if (result.ok) confirmNext(msg.videoId, sendResponse);
           else sendResponse(result);
@@ -666,11 +698,26 @@
   let lastNowPlaying = previous?.lastNowPlaying || "";
   let lastNowPlayingPlaylist = previous?.lastNowPlayingPlaylist || "";
   let lastNowPlayingAlbum = previous?.lastNowPlayingAlbum || "";
+  let endedPlayback = null;
+  let replayAwaitingOutput = null;
   let lastAccount = null; // null means unknown; an empty brandId means the verified main account.
   const report = (np) => {
     if (!np || !np.title) return;
     const vid = np.videoId || "";
     const lst = np.playlist || "";
+    if (endedPlayback && vid && vid !== endedPlayback.videoId && np.videoVerified && !np.paused)
+      endedPlayback = null;
+    if (replayAwaitingOutput) {
+      if (vid !== replayAwaitingOutput.videoId || lst !== replayAwaitingOutput.playlist ||
+          (np.brandId || "") !== replayAwaitingOutput.brandId) {
+        replayAwaitingOutput = null;
+      } else if (!np.paused && !np.muted && np.outputReady === true) {
+        lastNowPlaying = "";
+        receiver.lastNowPlaying = "";
+        replayAwaitingOutput = null;
+      }
+    }
+    const replayPending = replayAwaitingOutput !== null;
     const position = Number.isFinite(np.position) && np.position >= 0 ? np.position : null;
     const duration = Number.isFinite(np.duration) && np.duration > 0 ? np.duration : null;
     if (np.videoVerified && resumeAttempt && vid !== resumeAttempt.before.videoId) resumeAttempt = null;
@@ -684,11 +731,11 @@
     const albumBrowseId = matches ? bar.albumBrowseId || "" : "";
     // The MediaSession and DOM can format the same title/artist differently. Use the video id
     // when available so switching sources does not re-report a play. Account/rating changes still do.
-    // A known native upload may already be recordable without trusted credits. Retry
-    // when those credits arrive as well, so a previously unknown upload can be learned.
+    // A known native video may already be recordable without trusted credits. Retry
+    // when those credits arrive as well, so a previously unknown video can be learned.
     const key = JSON.stringify([np.brandId, vid || [np.title, np.artist], likeStatus,
       np.metadataVerified === true]);
-    // Only the player can verify which queue owns the same upload after a new launch.
+    // Only the player can verify which queue owns the same video after a new launch.
     const changedQueue = np.videoVerified === true && (lst
       ? lst !== lastNowPlayingPlaylist : albumBrowseId && albumBrowseId !== lastNowPlayingAlbum);
     // The backend ages this card out when the YTM tab disappears. Keep its presence fresh when
@@ -696,16 +743,18 @@
     // background tab, causing them to take turns reporting the same paused track.
     if (np.paused || !vid || !np.brandKnown ||
         (np.metadataVerified !== true && np.videoVerified !== true) || np.bindingConflict ||
-        resumeUnverified || (key === lastNowPlaying && !changedQueue)) {
+        resumeUnverified || replayPending || (key === lastNowPlaying && !changedQueue)) {
       // Carry the current snapshot as well as presence. Chrome can suspend/throttle this page while
       // audio devices change; if that gap exceeds the backend's stale-card timeout, a presence-only
       // heartbeat cannot rebuild Now Playing and the UI stays blank until the next track. This frame
       // is still a heartbeat (never a persisted play), but is now self-healing.
       try { chrome.runtime.sendMessage({
-        type: "now-heartbeat", title: np.title, artist: np.artist, thumbnail: np.thumbnail,
+        type: "now-heartbeat", title: np.title, artist: np.artist, thumbnail: np.thumbnail, playbackId,
         metadataVerified: np.metadataVerified === true,
         videoVerified: np.videoVerified === true,
+        outputReady: np.outputReady === true, ended: np.ended === true, playbackFailure: np.playbackFailure,
         likeStatus, videoId: vid, playlist: lst, queueItem: np.queueItem, albumBrowseId, position, duration, paused: !!np.paused,
+        durationVideoId: np.durationVideoId,
         muted: !!np.muted, bindingConflict: !!np.bindingConflict, resumeUnverified,
         brandKnown: !!np.brandKnown, brandId: np.brandId || "",
       }); } catch (e) {}
@@ -718,10 +767,13 @@
     lastNowPlayingPlaylist = lst;
     receiver.lastNowPlayingPlaylist = lst;
     chrome.runtime.sendMessage({
-      type: "play", title: np.title, artist: np.artist, thumbnail: np.thumbnail,
+      type: "play", title: np.title, artist: np.artist, thumbnail: np.thumbnail, playbackId,
       metadataVerified: np.metadataVerified === true,
       videoVerified: np.videoVerified === true,
+      outputReady: np.outputReady === true, ended: np.ended === true, playbackFailure: np.playbackFailure,
       likeStatus, videoId: vid, playlist: lst, queueItem: np.queueItem, albumBrowseId, position, duration,
+      durationVideoId: np.durationVideoId, bindingConflict: !!np.bindingConflict,
+      listeningId: np.listeningId,
       brandId: np.brandId || "", brandKnown: true,
       paused: !!np.paused, muted: !!np.muted, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     });
@@ -737,15 +789,32 @@
     if ((ev.data.__tcPlayer || ev.data.__tcNow) && ev.data.__tcSensorVersion !== SENSOR_VERSION) return;
     if (ev.data.__tcPlayer) {
       const p = ev.data.__tcPlayer;
+      if (p.kind === "ended" && p.outputEnded === true && !unverifiedResume(p.videoId)) {
+        if (p.brandKnown && p.videoId) endedPlayback = {
+          videoId: p.videoId, playlist: p.playlist, brandId: p.brandId || ""
+        };
+        try {
+          chrome.runtime.sendMessage({type: "pevent", kind: "mixed-ended", videoId: p.videoId, playbackId}).catch(() => {});
+        } catch {}
+      }
       lastAccount = p.brandKnown ? { brandId: p.brandId || "" } : null;
       if (!p.brandKnown) return; // Unknown account must not become main-account playback history.
+      if (p.kind === "native-playing") {
+        if (endedPlayback && p.videoId === endedPlayback.videoId &&
+            p.playlist === endedPlayback.playlist && (p.brandId || "") === endedPlayback.brandId &&
+            ["media-event", "media-sample"].includes(p.playingSource)) {
+          replayAwaitingOutput = endedPlayback;
+        }
+        endedPlayback = null;
+      }
       if (p.kind !== "native-playing") {
-        lastPlayer = { videoId: p.videoId, position: p.position, duration: p.duration, brandId: p.brandId };
+        lastPlayer = { videoId: p.videoId, playlist: p.playlist, position: p.position,
+          duration: p.duration, brandId: p.brandId };
       }
       if (unverifiedResume(p.videoId) && (p.kind === "tick" || p.kind === "ended" || p.kind === "track_exit" ||
-          p.kind === "native-playing" ||
+          p.kind === "native-playing" || p.kind === "listening" ||
           p.kind === "state" && p.state === "playing")) return;
-      try { chrome.runtime.sendMessage(Object.assign({ type: "pevent" }, p)); } catch (e) {}
+      try { chrome.runtime.sendMessage({...p, type: "pevent", playbackId}); } catch (e) {}
       return;
     }
     if (ev.data.__tcCuration) {
@@ -779,11 +848,11 @@
   const onPageHide = () => {
     playbackCommandSerial += 1;
     stopPlaybackMeter?.();
-    // #91 goodbye: close the session and the last track's record when the tab goes away.
+    // Report the departing document with the last track's playback details.
     try {
       if (lastPlayer) {
         const player = unverifiedResume(lastPlayer.videoId) ? {brandId: lastPlayer.brandId} : lastPlayer;
-        chrome.runtime.sendMessage(Object.assign({ type: "pevent", kind: "bye" }, player));
+        chrome.runtime.sendMessage({...player, type: "pevent", kind: "bye", playbackId});
       }
     } catch (e) {}
   };

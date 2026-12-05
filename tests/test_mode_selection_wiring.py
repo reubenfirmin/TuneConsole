@@ -56,14 +56,23 @@ def test_cards_render_logs_impressions(store, monkeypatch):
 
 @pytest.fixture
 def completed_generated_playlist(store, monkeypatch):
-    from yt_playlist.library import playlist_generated
+    from yt_playlist.core.action_errors import ActionInputError
+    from yt_playlist.web.context import Ctx
 
-    # The route owns mode-pick logging. Remote creation, item ingestion and
-    # quarantine have their own generated-playlist owners.
+    # Keep the current controller's confirmed-save effects, including mode-pick
+    # logging, while avoiding remote playlist creation in this route check.
     account = store.accounts.upsert_account('main', None, True)
     playlist = store.playlists.upsert_playlist(account, 'created-mix', 'My Mix', 1, 'hash', 1000)
-    create = Mock(return_value={'new_ytm': 'created-mix', 'pid': playlist, 'added': 1})
-    monkeypatch.setattr(playlist_generated, 'create_generated_playlist', create)
+    create = Mock(return_value=playlist)
+    original = Ctx.generated_playlists
+
+    def prepared(ctx):
+        controller = original(ctx)
+        controller.save_playlist = create
+        controller.access.resolve = Mock(side_effect=ActionInputError('main_account_required'))
+        return controller
+
+    monkeypatch.setattr(Ctx, 'generated_playlists', prepared)
     return create
 
 

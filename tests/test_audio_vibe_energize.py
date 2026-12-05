@@ -4,10 +4,11 @@ import json
 
 import pytest
 
-from tests.audio_vibe_fixture_support import assert_only_playback_annotations, disable_periodic_library_sync, specialist_store
+from tests.audio_vibe_fixture_support import assert_only_playback_annotations, disable_periodic_library_sync, scored_fits, specialist_store
 from tests.rec.test_vibe_prediction import catalog_track as track, drain, fits
 from tests.test_audio_vibe_cruise import samples
-from yt_playlist.core import catalog, features
+from yt_playlist.core import features
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
 from yt_playlist.rec import audio_vibe_cruise as cruise, audio_vibe_release as release, audio_vibe_relax as relax
 from yt_playlist.rec import audio_vibe_uplift as uplift, audio_vibe_energize as energize
@@ -215,14 +216,16 @@ def test_bounded_refresh_preserves_intensity_lineage_feedback_and_rollback(speci
     assert fits(store, own)['energize']['score'] == pytest.approx(.9)
     assert fits(store, own)['energize']['source'] == 'audio_measurement'
     assert fits(store, own)['energize']['support'] == 1
-    assert fits(store, neighbour) == before[neighbour]
+    assert fits(store, neighbour)['energize']['source'] == 'artist_genre'
+    assert fits(store, neighbour)['energize']['score'] == pytest.approx(.9)
     for key in keys:
         after = fits(store, key)
-        assert {vibe: fit for vibe, fit in after.items() if vibe != 'energize'} == before[key]
+        assert scored_fits(after, exclude=('energize',)) == scored_fits(before[key])
         if key == own:
             assert active[key]['vibes']['intensity_fits']['energize']['score'] == after['energize']['score']
             assert musical_character.provenance({'musical': active[key]})['intensity_ensemble']['components']['energize']['score'] == after['energize']['score']
-        assert home_vibe.affinity({'key': key}, 'energize', active) == (.9 if key == own else .5)
+        expected = .9 if key == own else .5 + (.9 - .5) / 3
+        assert home_vibe.affinity({'key': key}, 'energize', active) == pytest.approx(expected)
     measured = vibe_preparation.measured({'samples': rows, 'metadata': {}}, [], {})['fits']
     shared_scores = {r['vibe']: r['score'] for r in predictor.predict(rows)['ranking']}
     for channel, vibe in INTENSITY_CHANNELS.items():
@@ -235,7 +238,8 @@ def test_bounded_refresh_preserves_intensity_lineage_feedback_and_rollback(speci
     for now, row in enumerate(samples(), 10):
         store.audio_vibes.save_sample(row, now)
     drain(store, batch=1).close()
-    assert fits(store, neighbour) == before[neighbour]
+    assert fits(store, neighbour)['energize']['source'] == 'artist_genre'
+    assert fits(store, neighbour)['energize']['score'] == pytest.approx(.3)
     history = {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     monkeypatch.setenv(energize.MODE_KEY, 'off')
     drain(store, batch=1).close()
@@ -243,7 +247,7 @@ def test_bounded_refresh_preserves_intensity_lineage_feedback_and_rollback(speci
     restored = musical_character.load(store, keys)
     for key in keys:
         assert fits(store, key) == before[key]
-        assert home_vibe.affinity({'key': key}, 'energize', restored) == .5
+        assert home_vibe.affinity({'key': key}, 'energize', restored) is None
     store.conn.set_trace_callback(None)
     assert store.audio_vibes.feedback(rows[0]['run_id']) == feedback
     assert_only_playback_annotations(statements)

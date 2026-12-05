@@ -1,7 +1,11 @@
-"""A durable, coalesced notification that recommendation inputs changed."""
+"""Record changed inputs for the next scheduled recommendation grooming pass.
+
+This is evidence state, not a scheduling signal. Never add a worker wakeup,
+request-time refresh or callback here; RecWorker reads it on its fixed cadence.
+"""
 from yt_playlist.core.content_preparation_state import ACKNOWLEDGED, FIT_VERSION, REFRESH_REVISION
-from yt_playlist.core.recommendation_invalidation import queue_refresh
-from yt_playlist.core.worker_settings import number, numbers, read, save
+from yt_playlist.repos.recommendation_invalidation import queue_refresh
+from yt_playlist.repos.worker_settings import number, numbers, read, save
 from yt_playlist.repos.base import Repo, synchronized
 
 

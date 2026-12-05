@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from yt_playlist.controllers.genres import Genres
-from yt_playlist.rec import measurement, radio_tuning
+from yt_playlist.rec import radio_tuning
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
@@ -52,7 +52,7 @@ def store(spacing_schema, tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def completed_spacing_genres(spacing_schema, monkeypatch):
-    from yt_playlist.core import genre_identity
+    from yt_playlist.repos import genre_identity
 
     # Artist spacing varies history and candidates against one fixed taxonomy.
     # Resolve its actual lower-layer meanings once, keeping the complete
@@ -89,12 +89,7 @@ def prepare(store, groups):
     seed_publication_subjects(store, [{**track, 'album': '', 'year': '2002', 'duration_s': 200}
                                      for tracks in pools for track in tracks])
     store.modes.replace_modes(modes, [], 1)
-    # Spacing consumes a completed candidate policy; model fingerprinting is
-    # below the history and artist-selection behavior exercised here.
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(measurement, 'serving_policy', lambda *args, **kwargs:
-                      ('spacing-input', {'schema': 4, 'algorithm': 'spacing-input'}))
-        publish_bundles(store, bundles)
+    publish_bundles(store, bundles)
     return pools
 
 

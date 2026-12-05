@@ -8,7 +8,6 @@ from yt_playlist.core.activity import activity_for
 from yt_playlist.web.cluster_projection import search_results
 from yt_playlist.web.context import Ctx
 
-
 def build(ctx) -> APIRouter:
     router = APIRouter()
     commands = Ctx.cluster_commands(ctx)
@@ -19,7 +18,13 @@ def build(ctx) -> APIRouter:
 
     @router.get('/clusters/search')
     def search(q: str = ''):
-        return JSONResponse(search_results(commands.search(q)))
+        results = search_results(commands.search(q))
+        keys = {key for row in results if row['kind'] == 'song' for key in row['keys']}
+        sources = commands.playable_sources(keys)
+        for row in results:
+            if row['kind'] == 'song' and (source := sources.get(row['keys'][0])):
+                row.update(source)
+        return JSONResponse(results)
 
     @router.get('/clusters/state/{ytm}')
     def canvas(ytm: str):
@@ -32,9 +37,13 @@ def build(ctx) -> APIRouter:
     def genres():
         return JSONResponse(commands.genres())
 
-    @router.post('/clusters/uploads')
-    def playable_uploads(keys: list[str]):
-        return JSONResponse(commands.playable_uploads(keys))
+    @router.post('/clusters/sources')
+    def playable_sources(keys: list[str]):
+        return JSONResponse(commands.playable_sources(keys))
+
+    @router.get('/clusters/playback')
+    def playback(key: str):
+        return {'entry': commands.play(key)}
 
     @router.post('/clusters/expand')
     async def expand(request: Request):
@@ -47,7 +56,6 @@ def build(ctx) -> APIRouter:
     @router.post('/clusters/save')
     async def save(request: Request):
         form = await request.form()
-        intent = commands.admit_save()
         try:
             keep = list(json.loads(form.get('keep_keys') or '[]'))
             central = list(json.loads(form.get('central_keys') or '[]'))
@@ -61,7 +69,8 @@ def build(ctx) -> APIRouter:
         except (ValueError, TypeError):
             canvas = None
         model = await activity_for(ctx).to_thread(commands.save, (form.get('name') or '').strip(),
-            keep, central, labels, families, (form.get('journey') or 'auto').strip(), canvas, intent)
+            keep, central, labels, families, (form.get('journey') or 'auto').strip(), canvas,
+            membership_revision=form.get('membership_revision') or None)
         response = ctx.templates.TemplateResponse(request, '_partials/generated_result.html', model)
         if not model.get('error'):
             response.headers['HX-Trigger'] = 'cluster-saved'

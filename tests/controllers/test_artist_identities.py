@@ -238,11 +238,11 @@ def test_exact_credit_context_and_delivery_are_preserved_in_observation(artists)
     artists.repository.credit_observation_inputs.return_value = dict(entry_id=3, credits=existing)
     artists.repository.credit_subject_candidates.return_value = {7}
     artists.repository.identity_inputs.return_value = identity(7, provisional=True, identified=False)
-    artists.observe(99, 'Artist', [{'name': 'Artist', 'id': 'channel'}], metadata_delivery_id=10, now=20)
+    artists.observe(99, 'Artist', [{'name': 'Artist', 'id': 'channel'}], delivery_key='youtube:10', now=20)
     args, kwargs = artists.repository.store_credit.call_args
     assert args[0] == 3 and args[1].members[0].artist_id == 7
     assert args[2:] == ('youtube', 20)
-    assert kwargs == dict(delivery_key=None, metadata_delivery_id=10)
+    assert kwargs == dict(delivery_key='youtube:10')
 
 
 @pytest.mark.parametrize('browse_id,candidates', [(None, {7}), ('channel', set()), ('channel', {7, 8})])

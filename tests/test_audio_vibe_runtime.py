@@ -47,6 +47,22 @@ def test_coefficient_arithmetic_has_a_distinct_immutable_measurement_identity(mo
     assert runtime.identity('routing-1', 'active', 'artifact', lambda path: {'sha256': artifact}) != identity
 
 
+def test_background_refresh_tracks_artifacts_and_modes_without_code_labels(monkeypatch):
+    from yt_playlist.controllers.vibe_prediction import PredictionValues
+
+    model = {'sha256': 'a' * 64, 'header': {'embedding_signature': 'sample-input'}}
+    def identity(mode='active', selected=model):
+        return PredictionValues([('relax', mode, selected, relax.score)]).input_identity()
+
+    original = identity()
+    monkeypatch.setattr(runtime, 'ARITHMETIC_VERSION', 'new-code-label')
+    monkeypatch.setattr(relax, 'VERSION', 'new-routing-label')
+    assert identity() == original
+    assert identity('shadow') != original
+    assert identity(selected={**model, 'sha256': 'b' * 64}) != original
+    assert PredictionValues().input_identity() != original
+
+
 @pytest.mark.parametrize('module', SPECIALISTS, ids=VIBES)
 @pytest.mark.parametrize('compressed', [False, True])
 def test_logical_artifact_digest_and_cache_follow_replacement(module, compressed, tmp_path):

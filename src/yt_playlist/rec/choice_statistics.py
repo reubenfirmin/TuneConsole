@@ -1,18 +1,22 @@
 """Compile and replay detached listening observations without application acquisition."""
 import hashlib
+from datetime import date
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core import mix_choices
+from yt_playlist.core import mix_choice_policy as mix_choices
 from yt_playlist.core.choice_capture_contract import FORMATS
-from yt_playlist.rec import choice_attribution, choice_summary, home_format_rules, permanent_taste
-from yt_playlist.rec.choice_learning import interest_key
+from yt_playlist.core.choice_learning_state import INTEREST_CONTEXTS_PER_LAYER
+from yt_playlist.rec import choice_attribution, choice_patterns, choice_summary, home_format_rules, permanent_taste
+from yt_playlist.rec.choice_learning import has_standing_support, interest_key
 
-INTEREST_POLICY = 'listener-layer-contexts-v6'
+INTEREST_POLICY = 'listener-layer-contexts-v7'
+INTENT_REPORT = 2
 
 
 def compile_facts(all_offers, all_responses, now, *, halflife, attribution, album_ids,
-                  timezone=None, calendars=None, playback_episodes=None, listener_support=None):
+                  timezone=None, calendars=None, playback_episodes=None, listener_support=None,
+                  mix_descriptor=None, heart_recordings=None):
     offers = {row['id']: row for row in all_offers if row['observed_at'] <= now and row['at'] <= now}
     responses = sorted((r for r in all_responses if r['observed_at'] <= now and r['at'] <= now),
                        key=lambda r: (r['at'], r['kind'] != 'visible', r['id']))
@@ -64,16 +68,25 @@ def compile_facts(all_offers, all_responses, now, *, halflife, attribution, albu
     watermark = hashlib.sha256(canonical([sorted(offers), [r['id'] for r in responses]])).hexdigest()
     report = dict(schema=1, at=now, watermark=watermark, formats=rows, status='observational',
         promotion_supported=False, source_opportunities=len(offers), source_responses=len(responses),
-        home_format=home_format_rules.compile_usage(offers, eligible, now, halflife))
+        home_format=home_format_rules.compile_usage(offers, eligible, now, halflife),
+        patterns=choice_patterns.summarize(actions, eligible, offers, mix_descriptor=mix_descriptor))
+    report['intent'] = listening_intent(actions, eligible, offers, now,
+        timezone=timezone, calendars=calendars, heart_recordings=heart_recordings or {})
     moments = [(row.get('choice_account_id'), row.get('choice_start_at')) for row in provenance]
     playback = playback_episodes({(account, at) for account, at in moments
                                  if account is not None and at is not None}) if playback_episodes else {}
     dated = [(action, facts, playback.get(moment, action['offer']['episode_id']))
-             for action, facts, moment in zip(actions, provenance, moments)]
+             for action, facts, moment in zip(actions, provenance, moments)
+             if action['offer']['format'] != 'search']
     compiled = _interests(dated, album_ids, timezone, calendars)
     if listener_support is not None:
         listener_support.update(_facet_support(dated, timezone, calendars))
-    contexts = sorted(compiled, key=lambda row: -row['at'])[:128]
+    standing, temporary = [], []
+    for row in sorted(compiled, key=lambda row: -row['at']):
+        (standing if has_standing_support(row) else temporary).append(row)
+    standing.sort(key=lambda row: -min(row['days'], row['episodes']))
+    contexts = sorted(standing[:INTEREST_CONTEXTS_PER_LAYER] + temporary[:INTEREST_CONTEXTS_PER_LAYER],
+                      key=lambda row: -row['at'])
     projection = dict(schema=3, policy=INTEREST_POLICY, at=now, watermark=watermark,
                       contexts_total=len(compiled), contexts=contexts)
     album_days = choice_summary.attributed_album_track_days(actions, choice_days, album_ids=album_ids)
@@ -82,6 +95,40 @@ def compile_facts(all_offers, all_responses, now, *, halflife, attribution, albu
     projection['interest_version'] = hashlib.sha256(canonical([
         INTEREST_POLICY, contexts, projection['album_track_days']])).hexdigest()
     return report, projection, offers, eligible
+
+
+def listening_intent(actions, responses, offers, now, *, timezone, calendars, heart_recordings):
+    rows = {format: dict(chosen=0, played=0, liked=0)
+            for format in ('albums', 'mixes', 'radio', 'search')}
+    dates, liked = [], {format: set() for format in rows}
+    for action in actions:
+        event = action['choice']
+        # A heart is an outcome, never an additional choice of music.
+        if event['kind'] == 'save' and event['id'].startswith('rating:'):
+            continue
+        row = rows[action['offer']['format']]
+        row['chosen'] += 1
+        row['played'] += int(any(outcome['kind'] == 'start' and
+            not outcome['details'].get('continuation') for outcome in action['outcomes']))
+    for event in responses:
+        offer = offers.get(event['opportunity_id'])
+        if not offer or event['at'] < offer['at']:
+            continue
+        details = event.get('details') or {}
+        dates.append(choice_attribution.calendar_day(event['at'],
+            {'choice_account_id': details.get('account_id')}, timezone, calendars))
+        if event['kind'] == 'save' and event['id'].startswith('rating:'):
+            video = details.get('video_id')
+            recording = heart_recordings.get(event['id'], details.get('recording_id'))
+            identity = ('recording', recording) if recording is not None else ('video', video)
+            if recording is not None or video:
+                liked[offer['format']].add(identity)
+    for format, row in rows.items():
+        row['liked'] = len(liked[format])
+    end = choice_attribution.calendar_day(now, {}, timezone, calendars) if dates else None
+    return dict(rows=rows, start=min(dates) if dates else None, end=end,
+        dates=(date.fromisoformat(min(dates)).strftime('%b %d, %Y') + ' – ' +
+               date.fromisoformat(end).strftime('%b %d, %Y')) if dates else None)
 
 
 def _interests(decisions, album_ids, timezone, calendars):

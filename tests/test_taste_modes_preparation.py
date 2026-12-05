@@ -1,6 +1,6 @@
 import numpy as np
 from yt_playlist.rec import embedding_vectors as embed, taste_modes as tm
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from tests.model_support import publish_modes
 
 

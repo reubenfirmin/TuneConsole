@@ -6,7 +6,7 @@ import weakref
 
 import pytest
 
-from yt_playlist.core import catalog
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.db_revisions import Revisions, column_group_reads
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.repos.base import GENERATED_GROUP
@@ -26,7 +26,7 @@ def test_unrelated_settings_and_analytics_do_not_invalidate_catalog_snapshot(dat
         assert snapshot.store.conn.execute("SELECT COUNT(*) FROM catalog_tracks WHERE id IN (SELECT id FROM track_sources WHERE library_origin IS NOT NULL)").fetchone()[0] == 1
         assert snapshot.store.settings.get_setting("model-input") == "old"
         store.settings.set_setting("sync-watermark", "new")
-        store.rec_ledger.record_serving_policy("new", {}, 10)
+        store.rec_ledger.record_served_impressions("new", "home", [], 10)
         assert snapshot.publish(lambda: published.append(True))
     assert published == [True]
 
@@ -267,7 +267,7 @@ def test_declared_catalog_read_guards_data_but_not_enrichment_schedule(database,
                 store.conn.commit()
         else:
             with store.conn:
-                store.conn.execute('UPDATE recordings SET first_enriched_at=1,last_enriched_at=2')
+                store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"first\",1,0],[\"repeat\",2,1]]'")
         assert snapshot.publish(lambda: None) is (change in ('timestamps', 'rollback'))
 
 
@@ -277,9 +277,9 @@ def test_catalog_scope_does_not_weaken_unannotated_reads(database):
     with store.read_snapshot() as snapshot:
         with column_group_reads(snapshot.store, 'recordings', 'catalog'):
             snapshot.store.rec_query.track_content()
-        snapshot.store.conn.execute('SELECT last_enriched_at FROM recordings').fetchall()
+        snapshot.store.conn.execute('SELECT enrichment_run_history FROM recordings').fetchall()
         with store.conn:
-            store.conn.execute('UPDATE recordings SET last_enriched_at=2')
+            store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",2,0]]'")
         assert not snapshot.publish(lambda: None)
 
 

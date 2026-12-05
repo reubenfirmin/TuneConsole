@@ -3,7 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.recommendation_support import mark_video_unavailable
+from tests.store_fixture_support import file_consumer_store
 from tests.vibe_menu_support import disable_periodic_library_sync, vibe_selection
+from yt_playlist.core.vibe_publication import PreparedVibes
 from yt_playlist.rec import group_home, home_vibe, musical_character, rec_params, stored_groups, vibe_pools, vibe_serving
 
 
@@ -13,8 +16,8 @@ from yt_playlist.rec import group_home, home_vibe, musical_character, rec_params
 def test_group_vibe_refill_preserves_variety_when_possible(
         monkeypatch, artist_cap, album_cap, has_compatible_reserve, equivalent_reserves):
     same_edit = {'orig_title': 'Song (Beat Edit)', 'artist_browse_id': 'channel', 'duration': 233}
-    first = {'key': 'first-upload', 'artist_ids': [1], 'album': 'album-1', **same_edit}
-    duplicate = {'key': 'duplicate-upload', 'artist_ids': [2 if artist_cap == 1 else 1],
+    first = {'key': 'first-video', 'artist_ids': [1], 'album': 'album-1', **same_edit}
+    duplicate = {'key': 'duplicate-video', 'artist_ids': [2 if artist_cap == 1 else 1],
                  'album': 'album-2', **same_edit}
     others = [{'key': f'track-{index}', 'artist_ids': [index], 'album': f'album-{index}'}
               for index in range(3, 13)]
@@ -29,29 +32,31 @@ def test_group_vibe_refill_preserves_variety_when_possible(
     if has_compatible_reserve:
         candidates.append(compatible)
     elif equivalent_reserves:
-        candidates.append({**blocked, 'key': 'second-blocked-upload'})
+        candidates.append({**blocked, 'key': 'second-blocked-video'})
     for rank, candidate in enumerate(candidates):
         candidate['pool_rank'] = rank
 
-    group = {'version': 1, 'group_id': 1, 'name': 'Group', 'leaf': True, 'display': True, 'parent_version': None}
+    group = {'id': 1, 'group_id': 1, 'name': 'Group', 'display': True}
     data = {'by_version': {1: group}, 'meta': {}, 'vibe_rank': SimpleNamespace(preset='uplift'),
-            'preview': {'generation': 1, 'groups': [group]}, 'allocation': {1: 1.0}}
+            'preview': {'groups': [group]}, 'recommendation_generation': 1,
+            'allocation': {1: 1.0}, 'adjacency': {}}
     selection = SimpleNamespace(
         preset='uplift',
+        reader=SimpleNamespace(conn=None),
         affinities={candidate['key']: .8 for candidate in candidates},
         load_lanes=lambda *_args, **_kwargs: ({'wheelhouse': candidates}, {}),
         lane_eligibility=lambda _ranks: None,
         lane_groups=lambda *_args, **_kwargs: {1: candidates},
         hydrate=lambda _cards: None,
     )
-    selection.vibe_tracks = stored_groups.Selection.vibe_tracks.__get__(selection)
-    assert selection.vibe_tracks(candidates, artist_cap, album_cap) == preferred
+    selection.vibe_order = stored_groups.Selection.vibe_order.__get__(selection)
+    monkeypatch.setattr(group_home.live_group_queries, 'adjacent_groups', lambda *_args: [])
     monkeypatch.setattr(group_home, 'library_lanes', lambda *_args: ['wheelhouse'])
     monkeypatch.setattr(rec_params, 'get_param',
                         lambda _store, name: {'modes_artist_cap': artist_cap, 'modes_album_cap': album_cap}[name])
 
-    card, = group_home._assemble(None, 0, data, (), (), selection, None)
-    assert card['group_version'] == 1
+    card, = group_home._assemble(None, 0, data, (), (), selection, None, boundary=.8)
+    assert card['group_id'] == 1
     refill = compatible if has_compatible_reserve else blocked
     assert card['tracks'] == [first, *others, refill]
 
@@ -93,7 +98,7 @@ def test_deep_dive_reuses_pinned_plays_and_rechecks_later_listening(file_backed_
     monkeypatch.setattr(RecommendationPublicationsRepo, 'candidate_play_counts', play_counts)
     expected_keys = {item['key'] for item in items}
     first = expected(counts)
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         for _ in range(4):
             actual = home_cards._order_by_journey(reader, [dict(item) for item in items], 'deep_dive', 7, catalog)
             assert [item['key'] for item in actual] == first
@@ -104,15 +109,14 @@ def test_deep_dive_reuses_pinned_plays_and_rechecks_later_listening(file_backed_
     counts[items[-1]['key']] = 4
     second = expected(counts)
     assert second != first
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         actual = home_cards._order_by_journey(reader, [dict(item) for item in items], 'deep_dive', 7, catalog)
         assert [item['key'] for item in actual] == second
     assert calls == [expected_keys, expected_keys]
 
 
-@pytest.mark.parametrize('tracked', [False, True])
 def test_rediscovery_batches_cards_and_shadows_without_reusing_changed_history(
-        file_backed_store, monkeypatch, tracked):
+        file_backed_store, monkeypatch):
     from yt_playlist.rec import home_cards, journeys
     from yt_playlist.repos.rec_query import RecQueryRepo
 
@@ -140,10 +144,9 @@ def test_rediscovery_batches_cards_and_shadows_without_reusing_changed_history(
 
     def check():
         # Derive the ordering from retained evidence, including never-played keys.
-        last = dict(store.conn.execute('SELECT identity_key,MAX(at) FROM listening_activity '
-                                       'GROUP BY identity_key').fetchall())
+        last = dict(store.history.recent_plays_with_ts())
         orders = []
-        with store.read_view(tracked=tracked) as reader:
+        with store.read_view(pinned=True) as reader:
             selection = {'journey_catalog': home_cards._completion_catalog(reader, cards)}
             assert set(selection['journey_catalog']['keys']) == {item['key'] for item in items}
             for source in (items[:12], items[12:], items[6:18]):
@@ -216,10 +219,17 @@ def test_all_presets_match_full_profile_selection_and_only_open_selected_profile
     assert len(signatures) > 1
 
 
-def test_missing_relational_score_ranks_neutrally(store, monkeypatch, vibe_menus):
-    with store.conn:
-        store.conn.execute("UPDATE recordings SET acousticbrainz_estimates=json_remove(acousticbrainz_estimates,'$.relax') "
-                           "WHERE json_type(acousticbrainz_estimates,'$.relax') IS NOT NULL")
+def _retract_relax_estimates(store):
+    estimates = store.vibe_predictions.acousticbrainz_estimate_page(0, store.tracks.repository.source_count())
+    removed = [(row['recording_id'], row['vibe']) for row in estimates if row['vibe'] == 'relax']
+    assert removed
+    store.vibe_predictions.publish_prepared(PreparedVibes(
+        measurements=[], samples=[], predictions=[], publications=[], deleted=[], cohorts=set(),
+        deleted_estimates=removed))
+
+
+def test_missing_relational_score_preserves_full_profile_order(store, monkeypatch, vibe_menus):
+    _retract_relax_estimates(store)
     stored = vibe_pools._stored_pools
     expected = vibe_serving.assemble(store, 1000, 'relax')
     def full(reader, preset, lanes, include, avoid, **options):
@@ -239,8 +249,7 @@ def test_retained_comfort_rechecks_current_evidence(file_backed_store, vibe_menu
         assert vibe_readiness.ready(reader, 1000, 0)
         assert any(card['lane'] == 'comfort' for card in vibe_serving.assemble(reader, 1000, 'relax'))
     if change == 'removed_favorites':
-        account = store.conn.execute("SELECT id FROM accounts WHERE label='prepared favorites'").fetchone()[0]
-        playlist = store.playlists.get_playlist_for_account(account, 'LM')
+        playlist, = (row for row in store.playlists.get_playlists() if row.provider_playlist_id == 'LM')
         store.playlists.set_playlist_tracks(playlist.id, [])
     else:
         account = store.accounts.upsert_account('Listening', None, True)
@@ -256,34 +265,47 @@ def test_retained_comfort_rechecks_current_evidence(file_backed_store, vibe_menu
     assert store.recommendations.head('home')['id'] == head
 
 
-def test_retained_menus_follow_current_fits_without_republication(file_backed_store, vibe_menu_template):
-    from tests.test_growth_readiness import record_vibe_menu_observations
-    from yt_playlist.rec import musical_preparation, vibe_preparation, vibe_readiness
-    from yt_playlist.rec.progressive import Preparation
+@pytest.mark.usefixtures('native_sql_calls')
+def test_retained_menus_follow_current_fits_without_republication(file_consumer_store, monkeypatch):
+    from tests.genre_catalog_support import bound_catalog
+    from tests.musical_support import publish_measured_vibes
+    from tests.recommendation_support import publish_bundles
+    from tests.test_growth_readiness import vibe_menu_inputs
+    from yt_playlist.rec import musical_profiles, vibe_readiness
 
-    store = file_backed_store
-    vibe_menus = vibe_menu_template.restore(store)
+    store = file_consumer_store
+    bound_catalog(monkeypatch, entries=(('jazz', 'Jazz'),))
+    rec_params.set_param(store, 'comfort_min_pool', 6)
+    # The first library card can draw twelve from both lanes. Leave at least
+    # four library tracks for the second card and keep independent reserves.
+    vibe_menus, inputs = vibe_menu_inputs(store, lane_count=8, fresh_count=6, comfort_count=6)
+
+    def publish_fits(inputs, now):
+        profiles = {key: musical_profiles.resolve([], overrides={**attrs, 'intensity': 1 - attrs['mood_relaxed']})
+                    for key, attrs in inputs.items()}
+        store.musical_profiles.publish_recordings([
+            (key, musical_profiles.canonical(profile), profile['version'], musical_profiles.digest(profile))
+            for key, profile in profiles.items()], now)
+        for preset in home_vibe.PRESETS:
+            publish_measured_vibes(store, preset, {
+                key: home_vibe.heuristic_affinity(profile, preset) for key, profile in profiles.items()}, now)
+
+    # The worker and its use of measured inputs have their own tests. Start
+    # with real persisted fits and change them without replacing the menu.
+    publish_fits(inputs, 1000)
+    publish_bundles(store, {'all': vibe_menus, '_meta': {'comfort_pool': 6}},
+                    vibes=True, genre_reserves=False, retain_payload=False)
     head = store.recommendations.head('home')['id']
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         assert vibe_readiness.ready(reader, 1000, 0)
         original = vibe_serving.assemble(reader, 1000, 'relax')
-    entries = dict(store.conn.execute('SELECT r.identity_key,e.id FROM track_sources e '
-                                     'JOIN recordings r ON r.id=e.recording_id'))
     changed_inputs = {track['key']: {'mood_relaxed': .1 if index % 2 == 0 else .9,
                                     'mood_happy': .2 if index % 2 == 0 else .8}
                       for lane, tracks in vibe_menus.items() if lane != 'fresh'
                       for index, track in enumerate(tracks)}
-    record_vibe_menu_observations(store, entries, changed_inputs, now=1001)
-    worker = Preparation(store)
-    for turn in range(1000):
-        if (not store.prepared_content.has_pending() and not musical_preparation.due(store)
-                and not vibe_preparation.due(store)):
-            break
-        worker.capture(1002 + turn * 5)
-    else:
-        pytest.fail('Normal profile/Vibe preparation did not drain')
+    publish_fits(changed_inputs, 1001)
     changed = False
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         assert vibe_readiness.ready(reader, 1000, 0)
         for preset in home_vibe.PRESETS:
             actual = vibe_serving.assemble(reader, 1000, preset)
@@ -341,9 +363,7 @@ def test_cached_readiness_document_is_immutable_and_rechecks_current_profiles(st
     assert first is not None
     with pytest.raises(TypeError):
         first['tracks'][0]['order']['relax'] = (0, 0, 0)
-    with store.conn:
-        store.conn.execute("UPDATE recordings SET acousticbrainz_estimates=json_remove(acousticbrainz_estimates,'$.relax') "
-                           "WHERE json_type(acousticbrainz_estimates,'$.relax') IS NOT NULL")
+    _retract_relax_estimates(store)
     current = vibe_readiness.load(store, (), ())
     assert current is not None
     assert all('relax' not in track['supported'] for track in current['tracks'])
@@ -354,42 +374,34 @@ def test_cached_readiness_document_is_immutable_and_rechecks_current_profiles(st
         current['tracks'][0]['order']['relax'] = (0, 0, 0)
 
 
-def test_retained_menu_checks_each_presets_current_evidence_policy(file_backed_store, vibe_menu_template):
+def test_retained_menu_keeps_scores_when_estimate_label_changes(file_backed_store, vibe_menu_template):
     from yt_playlist.rec import vibe_readiness
 
     store = file_backed_store
     vibe_menu_template.restore(store)
     head = store.recommendations.head('home')['id']
-    original = [tuple(row) for row in store.conn.execute(
-        "SELECT acousticbrainz_estimates->>'$.release[1]',id FROM recordings "
-        "WHERE json_type(acousticbrainz_estimates,'$.release') IS NOT NULL")]
+    estimates = store.vibe_predictions.acousticbrainz_estimate_page(0, store.tracks.repository.source_count())
+    original = [(row['score'], row['inputs_version'], row['recording_id'], row['vibe'])
+                for row in estimates if row['vibe'] == 'release']
     assert original
-    with store.read_view(tracked=True) as before:
+    with store.read_view(pinned=True) as before:
         assert vibe_readiness.ready(before, 1000, 0)
         saved = vibe_readiness.load(before, (), ())
-        with store.conn:
-            store.conn.execute('BEGIN IMMEDIATE')
-            store.conn.executemany("UPDATE recordings SET acousticbrainz_estimates="
-                "json_set(acousticbrainz_estimates,'$.release[1]','obsolete-fit-policy') WHERE id=?",
-                [(identity,) for _, identity in original])
-        with store.read_view(tracked=True) as obsolete:
+        store.vibe_predictions.publish_acousticbrainz_page(
+            [(score, 'obsolete-fit-policy', recording, vibe) for score, _, recording, vibe in original], None)
+        with store.read_view(pinned=True) as obsolete:
             value = vibe_readiness.load(obsolete, (), ())
             assert value is not None
             assert any('relax' in track['supported'] for track in value['tracks'])
-            assert all('release' not in track['supported'] for track in value['tracks'])
+            assert any('release' in track['supported'] for track in value['tracks'])
             # Check the warmed key and a cold key, plus an uncached reader.
-            assert not vibe_readiness.ready(obsolete, 1000, 0)
-            assert not vibe_readiness.ready(obsolete, 1001, 0)
+            assert vibe_readiness.ready(obsolete, 1000, 0)
+            assert vibe_readiness.ready(obsolete, 1001, 0)
             with store.read_view() as uncached:
-                assert not vibe_readiness.ready(uncached, 1000, 0)
-            assert not vibe_readiness.ready(before, 1000, 0)
-            with store.conn:
-                store.conn.execute('BEGIN IMMEDIATE')
-                store.conn.executemany(
-                    "UPDATE recordings SET acousticbrainz_estimates="
-                    "json_set(acousticbrainz_estimates,'$.release[1]',?) WHERE id=?",
-                    original)
-            with store.read_view(tracked=True) as restored:
+                assert vibe_readiness.ready(uncached, 1000, 0)
+            assert vibe_readiness.ready(before, 1000, 0)
+            store.vibe_predictions.publish_acousticbrainz_page(original, None)
+            with store.read_view(pinned=True) as restored:
                 assert vibe_readiness.ready(restored, 1000, 0)
                 assert vibe_readiness.load(restored, (), ()) == saved
                 assert vibe_readiness.ready(obsolete, 1000, 0)
@@ -415,7 +427,7 @@ def test_explicit_selection_overrides_only_its_own_pinned_reader(store, monkeypa
             assert home_vibe.current(reader, 1000) == ''
 
 
-def test_tracked_catalog_reuse_rechecks_changed_membership_and_live_feedback(store, monkeypatch, vibe_menus):
+def test_new_catalog_reads_recheck_changed_membership_and_live_feedback(store, monkeypatch, vibe_menus):
     from tests.derived_rating_support import seed_dislike
     from yt_playlist.repos.rec_query import RecQueryRepo
     original_read = RecQueryRepo.group_candidates
@@ -425,24 +437,21 @@ def test_tracked_catalog_reuse_rechecks_changed_membership_and_live_feedback(sto
         return original_read(repo, keys)
     monkeypatch.setattr(RecQueryRepo, 'group_candidates', read)
     def select(now):
-        with store.read_view(tracked=True) as reader:
+        with store.read_view(pinned=True) as reader:
             return vibe_serving.assemble(reader, now, 'relax')
     original = select(1000)
     first = original[0]['tracks'][0]
     assert select(1001) == original
     catalog_keys = catalog_reads[0]
     catalog_count = catalog_reads.count(catalog_keys)
-    with store.conn:
-        store.conn.execute('UPDATE recordings SET last_enriched_at=1002')
+    recording = store.tracks.track_detail(first['video_id'])['recording_id']
+    store.enrichment_queue.mark_recordings_enriched([recording], 1002)
     assert select(1002) == original
-    # The eligibility catalog remains reusable when only enrichment's
-    # bookkeeping advances; feedback and availability still stay live below.
-    assert catalog_reads.count(catalog_keys) == catalog_count
+    assert catalog_reads.count(catalog_keys) == catalog_count + 1
     seed_dislike(store, first['key'], until=1003, now=1001)
     assert first['key'] not in {item['key'] for card in select(1002) for item in card['tracks']}
     assert first['key'] in {item['key'] for card in select(1004) for item in card['tracks']}
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE video_id=?', (first['video_id'],))
+    mark_video_unavailable(store, first['video_id'], now=1004)
     assert first['key'] not in {item['key'] for card in select(1005) for item in card['tracks']}
 
 
@@ -506,9 +515,9 @@ def test_vibe_selection_fills_past_the_same_edit_and_keeps_distinct_edits():
     assert [track['key'] for track in selected] == [track['key'] for track in tracks if track is not tracks[1]][:12]
 
 
-def test_batched_catalog_matches_separate_upload_metadata_after_corrections(store):
+def test_batched_catalog_matches_separate_video_metadata_after_corrections(store):
     from tests.conftest import seed_catalog_track
-    from yt_playlist.core import metadata
+    from yt_playlist.repos import metadata_writes as metadata
 
     entry = seed_catalog_track(store, 'owned|artist', 'Owned', 'Artist', video_id='owned',
                                genre='Jazz', duration_s=120)
@@ -520,20 +529,70 @@ def test_batched_catalog_matches_separate_upload_metadata_after_corrections(stor
     items = [{'key': 'owned|artist', 'genre': 'Jazz'}, {'key': 'new|other', 'genre': 'Soul'}]
     keys = [item['key'] for item in items]
     for change in ('original', 'genre', 'availability'):
-        with store.conn:
-            if change == 'genre':
+        if change == 'genre':
+            with store.conn:
                 metadata.select(store.conn, entry, 'genre', 'Ambient', 'correction')
-            elif change == 'availability':
-                store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='owned'")
+        elif change == 'availability':
+            mark_video_unavailable(store, 'owned', now=1000)
         owned = store.rec_query.tracks_by_keys(keys)
         discoveries = store.discovery.candidate_tracks_by_keys(keys)
         separate = store.rec_eligibility.offer_metadata(
             [row['video_id'] for row in [*owned.values(), *discoveries.values()]])
-        with store.read_view(tracked=True) as reader:
+        with store.read_view(pinned=True) as reader:
             actual = vibe_pools.eligibility_inputs(reader, items, 1000)
-        assert actual[3] == separate
+        assert actual[3] == {key: separate[row['video_id']]
+                             for key, row in {**discoveries, **owned}.items()}
         assert {key: {field: row[field] for field in owned[key]} for key, row in actual[1].items()} == owned
         assert actual[2] == discoveries
+
+
+@pytest.mark.parametrize('hydrated', [False, True])
+def test_local_only_vibe_candidates_keep_their_own_duration(store, tmp_path, hydrated):
+    from tests.test_local_source_storage import snapshot
+
+    local = snapshot(tmp_path)
+    local['files']['local-file-0']['duration'] = 60
+    local['files']['local-file-1']['duration'] = 600
+    store.tracks.publish_local_music(local, 10)
+    songs = store.rec_query.library_songs()
+    items = [{**song, '_radio_fresh': False} for song in songs]
+    store.settings.set_setting('rec_param:max_track_minutes', '5')
+
+    with store.read_view() as reader:
+        inputs = vibe_pools.eligibility_inputs(reader, items, 1000, hydrated=hydrated)
+        eligible = list(vibe_pools.iter_eligible(reader, items, 1000, 'wheelhouse', inputs=inputs))
+
+    assert sorted(song['duration' if hydrated else 'duration_s'] for song in inputs[1].values()) == [60, 600]
+    assert {song['key'] for song in eligible} == {
+        song['key'] for song in songs if song['title'] == 'Song 0'}
+
+
+@pytest.mark.parametrize('hydrated', [False, True])
+def test_local_vibe_genres_and_sources_follow_each_recording(store, tmp_path, hydrated):
+    from tests.test_local_source_storage import snapshot
+
+    store.tracks.publish_local_music(snapshot(tmp_path), 10)
+    for local_id, genre in [('local-file-0', 'Jazz'), ('local-file-1', 'Rock')]:
+        entry = store.conn.execute('SELECT id FROM track_sources WHERE local_id=?', (local_id,)).fetchone()[0]
+        store.tracks.set_track_genre(entry, genre)
+    songs = store.rec_query.library_songs()
+    items = ([{**song, '_radio_fresh': False} for song in songs] if hydrated
+             else [{'key': song['key'], 'genre': song['genre']} for song in songs])
+    expected = {song['key']: song for song in songs}
+
+    with store.read_view() as reader:
+        inputs = vibe_pools.eligibility_inputs(reader, items, 1000, hydrated=hydrated)
+        def select(**filters):
+            return list(vibe_pools.iter_eligible(reader, items, 1000, 'wheelhouse', inputs=inputs, **filters))
+
+        selected = select()
+        assert {song['key'] for song in selected} == set(expected)
+        assert {song['local_id'] for song in selected} == {'local-file-0', 'local-file-1'}
+        assert all(song['recording_id'] == expected[song['key']]['recording_id'] for song in selected)
+        assert {song['key'] for song in select(include_genres={'jazz'})} == {
+            song['key'] for song in songs if song['genre'] == 'Jazz'}
+        assert {song['key'] for song in select(avoid_genres={'jazz'})} == {
+            song['key'] for song in songs if song['genre'] == 'Rock'}
 
 
 def test_cached_catalog_cannot_be_changed_by_a_selection_reader(store):
@@ -541,31 +600,31 @@ def test_cached_catalog_cannot_be_changed_by_a_selection_reader(store):
     seed_catalog_track(store, 'owned|artist', 'Owned', 'Artist', video_id='owned',
                        genre='Jazz', duration_s=120)
     items = [{'key': 'owned|artist', 'genre': 'Jazz'}]
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         first = vibe_pools.eligibility_inputs(reader, items, 1000)
         with pytest.raises(TypeError):
             first[1]['owned|artist']['title'] = 'Changed'
         with pytest.raises(TypeError):
-            first[3]['owned'] = {}
-    with store.read_view(tracked=True) as reader:
+            first[3]['owned|artist'] = {}
+    with store.read_view(pinned=True) as reader:
         second = vibe_pools.eligibility_inputs(reader, items, 1001)
         assert second[1]['owned|artist']['title'] == 'Owned'
-        assert second[3]['owned']['duration'] == 120
+        assert second[3]['owned|artist']['duration'] == 120
 
 
-def test_library_recordings_keep_their_lane_when_playback_uses_another_upload(store, monkeypatch):
+def test_library_recordings_keep_their_lane_when_playback_uses_another_video(store, monkeypatch):
     from tests.conftest import seed_catalog_track
-    from yt_playlist.core import metadata
+    from yt_playlist.repos import metadata_writes as metadata
     from yt_playlist.repos.discovery import DiscoveryRepo
 
     key = 'shared|artist'
-    rid = seed_catalog_track(store, key, 'Shared', 'Artist', video_id='owned-upload',
+    rid = seed_catalog_track(store, key, 'Shared', 'Artist', video_id='owned-video',
                              genre='Jazz', duration_s=120)
-    # Two uploads of one explicitly established recording, with independent
+    # Two YouTube videos of one explicitly established recording, with independent
     # owned and discovery membership. A title match alone is not identity.
     with store.conn:
-        entry = store.conn.execute('INSERT INTO track_sources(video_id,recording_id,title,artist) '
-                                   "VALUES ('discovery-upload',?,'Shared','Artist')", (rid,)).lastrowid
+        entry = store.conn.execute('INSERT INTO track_sources(source_type,video_id,recording_id,title,artist) '
+                                   "VALUES ('youtube','discovery-video',?,'Shared','Artist')", (rid,)).lastrowid
         store.conn.execute('UPDATE recordings SET discovery_entry_id=?,discovery_found_at=1 WHERE id=?',
                            (entry, rid))
         metadata.select(store.conn, entry, 'genre', 'Rock', 'fixture')
@@ -579,29 +638,26 @@ def test_library_recordings_keep_their_lane_when_playback_uses_another_upload(st
     monkeypatch.setattr(DiscoveryRepo, 'candidate_tracks_by_keys', read)
     with store.read_view() as reader:
         inputs = vibe_pools.eligibility_inputs(reader, items, 1000)
-        assert inputs[1][key]['video_id'] == 'owned-upload'
+        assert inputs[1][key]['video_id'] == 'owned-video'
         assert inputs[2] == {}
         assert list(vibe_pools.iter_eligible(reader, items, 1000, 'fresh', inputs=inputs)) == []
         assert [item['key'] for item in vibe_pools.iter_eligible(
             reader, items, 1000, 'wheelhouse', inputs=inputs)] == [key]
     assert calls == [[]]
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='owned-upload'")
+    mark_video_unavailable(store, 'owned-video', now=1001)
     with store.read_view() as reader:
         inputs = vibe_pools.eligibility_inputs(reader, items, 1001)
-        assert inputs[1][key]['video_id'] == 'discovery-upload'
+        assert inputs[1][key]['video_id'] == 'discovery-video'
         assert inputs[2] == {}
         assert list(vibe_pools.iter_eligible(reader, items, 1001, 'fresh', inputs=inputs)) == []
         assert [item['video_id'] for item in vibe_pools.iter_eligible(
-            reader, items, 1001, 'wheelhouse', inputs=inputs)] == ['discovery-upload']
+            reader, items, 1001, 'wheelhouse', inputs=inputs)] == ['discovery-video']
     assert calls == [[], []]
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET library_origin=NULL,library_added_at=NULL "
-                           "WHERE video_id='owned-upload'")
+    assert store.tracks.remove_song_library_membership('owned-video')
     with store.read_view() as reader:
         inputs = vibe_pools.eligibility_inputs(reader, items, 1002)
         assert inputs[1] == {}
-        assert inputs[2][key]['video_id'] == 'discovery-upload'
+        assert inputs[2][key]['video_id'] == 'discovery-video'
         current_items = [{'key': key, 'genre': inputs[2][key]['genre']}]
         assert [item['key'] for item in vibe_pools.iter_eligible(
             reader, current_items, 1002, 'fresh', inputs=inputs)] == [key]
@@ -611,7 +667,7 @@ def test_library_recordings_keep_their_lane_when_playback_uses_another_upload(st
 def test_shared_completion_metadata_matches_separate_cards_and_invalidates_after_corrections(store, monkeypatch):
     from copy import deepcopy
     from tests.conftest import seed_catalog_track
-    from yt_playlist.core import metadata
+    from yt_playlist.repos import metadata_writes as metadata
     from yt_playlist.rec import home_cards, journeys, recipes
     from yt_playlist.repos.rec_query import RecQueryRepo
 
@@ -623,7 +679,7 @@ def test_shared_completion_metadata_matches_separate_cards_and_invalidates_after
             genre='Jazz' if index % 2 else 'Ambient', mb_year=str(1980 + index)))
         items.append({'key': key, 'title': title, 'artist': artist, 'video_id': f'video-{index}',
                       'genre': 'Old tag', 'year': 2020 if index % 3 else None, 'musical': None})
-    # An alternate upload's metadata and an out-of-corpus artist fallback must
+    # An alternate video's metadata and an out-of-corpus artist fallback must
     # keep the same interpretation as the original per-card queries.
     alternate = store.tracks.upsert_track('alternate', 'Song 0', 'Artist 0', '', 180)
     with store.conn:
@@ -646,7 +702,7 @@ def test_shared_completion_metadata_matches_separate_cards_and_invalidates_after
             with store.conn:
                 metadata.select(store.conn, entries[25], 'genre', 'Soul', 'correction')
                 metadata.select(store.conn, entries[25], 'mb_year', '1951', 'correction')
-        with store.read_view(tracked=True) as reader:
+        with store.read_view(pinned=True) as reader:
             catalog_reads = []
             for journey in journeys.JOURNEYS:
                 monkeypatch.setattr(recipes, 'roll_recipe', lambda *_, **__: {

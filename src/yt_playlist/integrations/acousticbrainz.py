@@ -105,6 +105,17 @@ class AcousticBrainzIAO:
                 probabilities = data['highlevel'].get(model, {}).get('all', {})
                 if label in probabilities:
                     _number(probabilities[label], probability=True)
+            for name, model in data['highlevel'].items():
+                if not name.startswith('genre_'):
+                    continue
+                probabilities = model.get('all', {})
+                for probability in probabilities.values():
+                    _number(probability, probability=True)
+                if 'value' in model and (not isinstance(model['value'], str)
+                                         or model['value'] not in probabilities):
+                    raise ValueError('AcousticBrainz genre winner has no classifier probability')
+                if 'probability' in model:
+                    _number(model['probability'], probability=True)
         else:
             for section, field in (('rhythm', 'bpm'), ('lowlevel', 'average_loudness'),
                                    ('lowlevel', 'dynamic_complexity')):

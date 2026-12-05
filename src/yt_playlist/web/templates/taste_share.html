@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+{% block title %}Share your collection · TuneConsole{% endblock %}
+{% block page_class %}taste-share-page{% endblock %}
+{% block page_assets %}
+<script defer src="/static/taste-share.js?v={{ asset_v }}"></script>
+{% endblock %}
+{% block body %}
+{% macro import_form() %}
+  <div>
+    <h2>Open a share</h2>
+    <p>Open a .tctaste profile, or a playlist or album .txt file downloaded from TuneConsole.</p>
+  </div>
+  <form action="/share/open" method="post" enctype="multipart/form-data" x-data="{ fname: '' }">
+    <div class="takeout-file">
+      <label class="btn btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
+             @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
+        Choose file
+        <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
+               accept=".tctaste,.txt" required
+               @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
+      </label>
+      <span class="setup-selected-file" x-show="fname" x-cloak>
+        <span class="mono" x-text="fname"></span>
+        <button type="button" class="setup-file-clear" aria-label="Clear selected file"
+                @click="$refs.file.value = ''; fname = ''">×</button>
+      </span>
+    </div>
+    <label x-show="fname.toLowerCase().endsWith('.txt')" x-cloak>Text file type <select name="kind"><option value="playlist">Playlist</option><option value="album">Album</option></select></label>
+    <button type="submit" class="btn" :disabled="!fname">Open as guest</button>
+  </form>
+{% endmacro %}
+{% macro song_row(song, cover, selectable=false) %}
+<li>
+  {% if selectable %}<label class="taste-share-song-choice"><input type="checkbox" name="selected" value="{{ song.video_id }}">{% endif %}
+  <span class="taste-share-song-identity">
+    {% from '_partials/thumbnails.html' import track_thumbnail, play_icon %}
+    {% call track_thumbnail(cover, song.title, css='taste-share-art') %}
+      <button type="button" class="pl-play" data-play-video="{{ song.video_id }}" aria-label="Play {{ song.title }}">{{ play_icon() }}</button>
+    {% endcall %}
+    <span class="taste-share-song-title">{{ song.title }} <small>{{ song.artist }}</small></span>
+  </span>
+  {% if selectable %}</label>{% endif %}
+  <span class="taste-share-song-actions"><button type="button" data-play-video="{{ song.video_id }}">Play</button><button type="button" data-like-video="{{ song.video_id }}">Like</button><button type="button" data-add-video="{{ song.video_id }}">Add</button></span>
+</li>
+{% endmacro %}
+<div class="taste-share-head">
+  <div>
+    <h1>{% if guest %}Guest music{% else %}Share your collection{% endif %}</h1>
+    <p>{% if guest %}Listen through a friend's taste and keep what you discover. Your own music stays available when you leave.{% else %}Send your playlists, albums and music preferences in one file.{% endif %}</p>
+  </div>
+  {% if guest %}<form action="/share/leave" method="post"><button class="btn btn-primary">Switch back to my music</button></form>{% else %}<a class="btn btn-primary" href="/share/download" download>Download my collection</a>{% endif %}
+</div>
+{% if message %}<p class="taste-share-message" role="status">{{ message }}</p>{% endif %}
+{% if guest %}<details class="taste-share-import taste-share-import-compact"><summary>Open another share</summary><div class="taste-share-import-body">{{ import_form() }}</div></details>
+{% else %}<section class="taste-share-import">{{ import_form() }}</section>{% endif %}
+{% if guest %}
+  <p class="taste-share-guest-note">Guest music is read only. Play it here, then save songs and collections to your own YouTube account.</p>
+  <div class="taste-share-steering">
+  {% if interests %}
+  <form class="taste-share-focus" action="/share/focus" method="post">
+    <label>Explore an interest <select name="interest"><option value="">All interests</option>{% for title in interests %}<option value="{{ title }}" {{ 'selected' if guest.focus == title else '' }}>{{ title }}</option>{% endfor %}</select></label>
+    <button>Apply</button>
+  </form>
+  {% endif %}
+  <form class="taste-share-focus" action="/share/vibe" method="post">
+    <label>Mix Vibe <select name="vibe"><option value="">Any Vibe</option>{% for preset in vibe_presets %}<option value="{{ preset }}" {{ 'selected' if guest.vibe == preset else '' }}>{{ preset|replace('_', ' ')|title }}</option>{% endfor %}</select></label>
+    <button>Apply</button>
+  </form>
+  </div>
+  {% if mix %}
+  <div class="taste-share-grid" id="guest-listening">
+    <section class="taste-share-card">
+      <div class="taste-share-section-head"><div><h2>Guest mixes</h2></div><div><button type="button" data-play-source="mix">Play mix</button><button type="button" data-copy-source="mix" data-copy-title="Guest mix">Copy mix</button></div></div>
+      <ol class="taste-share-songs">{% for song in mix %}{{ song_row(song, artwork.get(song.video_id)) }}{% endfor %}</ol>
+    </section>
+    <section class="taste-share-card">
+      <div class="taste-share-section-head"><div><h2>On Air</h2></div><div><button type="button" data-play-source="on_air">Play On Air</button><button type="button" data-copy-source="on_air" data-copy-title="Guest On Air">Copy set</button><form action="/share/next" method="post"><button>Next set</button></form></div></div>
+      <ol class="taste-share-songs">{% for song in on_air %}{{ song_row(song, artwork.get(song.video_id)) }}{% endfor %}</ol>
+    </section>
+  </div>
+  {% endif %}
+  <section class="taste-share-card taste-share-collections" id="guest-collections">
+    <div class="taste-share-section-head"><div><h2>Find a collection</h2><p>Search, open and keep a playlist or album from this share.</p></div></div>
+    <div class="taste-share-collection-tools">
+      <label for="taste-share-collection-search">Search playlists and albums<input id="taste-share-collection-search" type="search" placeholder="Name or artist" autocomplete="off"></label>
+      <div class="taste-share-filters" role="group" aria-label="Collection type">
+        <button type="button" data-collection-filter="all" aria-pressed="true">All</button>
+        <button type="button" data-collection-filter="playlist" aria-pressed="false">Playlists</button>
+        <button type="button" data-collection-filter="album" aria-pressed="false">Albums</button>
+        <button type="button" data-collection-filter="liked" aria-pressed="false">Liked Songs</button>
+      </div>
+    </div>
+    <p id="taste-share-collection-count" class="taste-share-collection-count" aria-live="polite"></p>
+    <div class="taste-share-collection-grid">
+      {% for collection in collections %}
+      <details class="taste-share-collection-card" data-collection-source="{{ collection.source }}" data-collection-type="{{ collection.kind }}">
+        <summary>
+          {% from '_partials/thumbnails.html' import album_thumbnail, playlist_thumbnail, play_icon %}
+          {% set thumbnail = album_thumbnail if collection.kind == 'album' else playlist_thumbnail %}
+          {% call thumbnail(collection.thumbnail, collection.title, css='taste-share-art taste-share-cover') %}
+            <button type="button" class="pl-play" data-play-source="{{ collection.source }}" aria-label="Play {{ collection.title }}">{{ play_icon() }}</button>
+          {% endcall %}
+          <span class="taste-share-collection-name"><strong>{{ collection.title }}</strong><small>{% if collection.artist %}{{ collection.artist }} · {% endif %}{{ collection.kind|title }} · {{ collection.count }} songs</small></span>
+        </summary>
+        <div class="taste-share-collection-actions">
+          <button type="button" data-play-source="{{ collection.source }}">Play</button>
+          <button type="button" data-copy-source="{{ collection.source }}" data-copy-title="{{ collection.title if collection.kind != 'liked' else 'Shared Liked Songs' }}">{{ 'Copy playlist' if collection.kind == 'playlist' else 'Copy as playlist' }}</button>
+          {% if collection.kind == 'album' and collection.browse %}<button type="button" data-save-album="{{ collection.browse }}">Save album to my Collection</button>{% endif %}
+        </div>
+        <ol class="taste-share-songs"></ol>
+      </details>
+      {% else %}<p>No collections in this share.</p>{% endfor %}
+    </div>
+    <p id="taste-share-collection-empty" hidden>No collections match this search.</p>
+    <button type="button" id="taste-share-collection-more" hidden>Show more collections</button>
+  </section>
+  <section class="taste-share-card taste-share-catalog">
+    <div class="taste-share-section-head"><div><h2>Pick songs to keep</h2></div></div>
+    <form method="get" action="/share" class="taste-share-search"><input type="search" name="q" value="{{ query }}" placeholder="Search titles or artists"><button>Search</button></form>
+    <div id="taste-share-selection"><ol class="taste-share-songs">{% for song in catalog_rows %}{{ song_row(song, artwork.get(song.video_id), true) }}{% else %}<li>No songs found.</li>{% endfor %}</ol></div>
+    <div class="taste-share-collection-actions"><button type="button" id="taste-share-copy-selection">Copy selected songs</button>{% if catalog_rows|length == 60 %}<a href="/share?page={{ catalog_page + 1 }}{% if query %}&q={{ query|urlencode }}{% endif %}">More songs</a>{% endif %}</div>
+  </section>
+  <section class="taste-share-card taste-share-copy" id="taste-share-copy" hidden>
+    <h2>Keep music in my playlists</h2>
+    <p id="taste-share-copy-label"></p>
+    <form id="taste-share-copy-form" action="/share/copy" method="post">
+      <input type="hidden" name="source" id="taste-share-copy-source">
+      <label>Destination <select name="target" id="taste-share-copy-target"><option value="new">New private playlist</option>{% for playlist in destinations %}<option value="{{ playlist.id }}">{{ playlist.title }}</option>{% endfor %}</select></label>
+      <label id="taste-share-copy-name-label">Name <input name="name" id="taste-share-copy-name" maxlength="150"></label>
+      <button type="submit">Copy songs</button>
+    </form>
+    <div id="taste-share-copy-result" role="status"></div>
+  </section>
+  <p id="taste-share-action-result" role="status"></p>
+{% endif %}
+{% endblock %}

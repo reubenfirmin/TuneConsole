@@ -2,6 +2,7 @@
 from threading import RLock
 
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class TVPreparation:
@@ -12,12 +13,14 @@ class TVPreparation:
     def state(self):
         return self.repository.state()
 
+    @finalizer
     def record(self, failed, now):
         self.repository.record(failed, now)
 
     def draw(self):
         return self.repository.draw()
 
+    @finalizer
     def record_draw(self, videos):
         self.repository.record_draw(videos)
 

@@ -25,7 +25,7 @@ def main(argv=None):
             conn.execute('PRAGMA foreign_keys=ON')
             if args.operation == 'audit':
                 result = audit(conn)
-                print(f'Integrity audit passed at schema {result.version} ({result.elapsed:.3f}s)')
+                print(f'Integrity audit passed at schema change {result.version} ({result.elapsed:.3f}s)')
             else:
                 regular.migrate(conn)
                 version = conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0]

@@ -120,7 +120,8 @@ def test_accounts_import_once_and_setup_uses_sqlite_after_restart(store, monkeyp
 
     assert [(i.id, i.label) for i in store.accounts.get_accounts()] == [(main, 'New main'), (brand, 'New brand')]
     assert store.accounts.get_master_account().id == brand
-    assert tuple(store.conn.execute('SELECT active,auth_expired FROM accounts WHERE id=?', (removed,)).fetchone()) == (0, 1)
+    inactive = store.accounts.repository.account_by_label('Previously removed')
+    assert inactive['id'] == removed and not inactive['active'] and inactive['auth_expired']
     assert rt.credentials_present and set(rt.clients()) == {main, brand}
     assert store.accounts.bindings_saved()
     assert store.settings.get_setting('account_bindings_imported') is None

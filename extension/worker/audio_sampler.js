@@ -64,7 +64,7 @@ class AudioVibeSampler {
     this.run.last_position = position;
     if (Number.isFinite(raw.duration) && raw.duration > 0) this.run.duration = raw.duration;
     if (this.clock() - this.lastSaved >= 2500) this.persist();
-    // Playback identity and human feedback keep advancing even when uploads
+    // Playback identity and human feedback keep advancing even when sample deliveries
     // are backed up. Only reserving another audio excerpt needs queue capacity.
     if (!collect || !playing || !this.session.port) return;
     const points = samplingPoints(this.run.duration);

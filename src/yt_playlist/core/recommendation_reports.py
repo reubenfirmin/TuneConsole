@@ -9,7 +9,7 @@ import json
 import math
 
 from . import recommendation_outputs as files
-from . import publication_files
+from yt_playlist.repos import publication_files
 
 SURFACES = frozenset({'listening_choices', 'choice_daily', 'model_health'})
 FORMATS = ('mixes', 'albums', 'radio')

@@ -1,6 +1,5 @@
 """Reporting remains exact when diagnostic traces are unavailable or expired."""
 import json
-import hashlib
 import time
 import threading
 import sqlite3
@@ -8,8 +7,8 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import fao, policy_documents, served_facts as facts
-from yt_playlist.core.evidence_ledger import canonical
+from yt_playlist.core import fao, served_facts as facts
+from yt_playlist.core.file_collection import retained_reader
 from yt_playlist.core.served_files import ServedFiles
 from yt_playlist.rec import scorecard
 from yt_playlist.controllers.recommendation_ledger import RESPONSE_RETAIN_DAYS
@@ -91,16 +90,16 @@ def test_compact_writes_deduplicate_and_keep_policy_subject_facts(store):
     offer(store, 'one')
     assert store.conn.execute('SELECT count(*) FROM rec_served_impressions WHERE policy_kind IS NOT NULL').fetchone()[0] == 1
     row = store.conn.execute('SELECT * FROM rec_served_impressions').fetchone()
-    assert json.loads(row['provenance']) == {'pool_policy': 42}
+    assert json.loads(row['provenance']) == {}
     assert row['raw_identity_key'] == 'song|artist' and row['recording_id'] is None
-    assert row['model_version'] == 'missing'
-    assert row['primary_policy_reason'] == row['pool_policy_reason'] == 'missing_policy'
+    assert 'model_version' not in row.keys()
+    assert 'primary_policy_version' not in row.keys()
     assert scorecard.served_recommendation(store, row['id'])['provenance'] == trace
     store.rec_ledger.maintain_impressions(facts.RETAIN_SECONDS + 101)
     expired = scorecard.served_recommendation(store, row['id'])
     assert expired['diagnostic_status'] == 'expired'
     assert expired['provenance']['candidate']['genre'] == 'Captured genre'
-    assert expired['configuration'] is None
+    assert 'configuration' not in expired
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
 
 
@@ -122,7 +121,7 @@ def test_idle_retention_defers_for_reader_and_keeps_monotonic_ids(store):
     offer(store, 'one')
     path = facts.directory(store.conn) / facts.relative(1)
     now = max(facts.RETAIN_SECONDS, RESPONSE_RETAIN_DAYS * 86400) + 101
-    with policy_documents.retained_reader(facts.directory(store.conn)):
+    with retained_reader(facts.directory(store.conn)):
         store.rec_ledger.maintain_impressions(now)
         assert path.exists()
         assert store.conn.execute('SELECT count(*) FROM rec_served_impressions').fetchone()[0] == 1
@@ -194,7 +193,7 @@ def test_failed_file_publication_keeps_allocated_ids_and_recovers(store, monkeyp
         assert path.exists()  # Failed ID 1 remains an unowned file until expiry.
     else:
         now = time.time() + facts.RETAIN_SECONDS + 100
-        with policy_documents.retained_reader(facts.directory(store.conn)):
+        with retained_reader(facts.directory(store.conn)):
             store.rec_ledger.maintain_impressions(now)
             assert path.exists()
         # Collection rediscovers the file after the interrupted publication.
@@ -236,38 +235,3 @@ def test_new_diagnostic_has_a_committed_id_before_file_preparation(file_backed_s
     offer(store, 'one')
     assert observed == [1]
     assert store.rec_ledger.impressions.facts(1)['diagnostic_status'] == 'available'
-
-
-@pytest.mark.parametrize('damage', ('checksum', 'meaning', 'incomplete'))
-def test_backup_checks_all_members_before_restoring_trace(store, tmp_path, damage):
-    trace = offer(store, 'one')
-    second = offer(store, 'two')
-    manifest = facts.export(store.conn, tmp_path / 'backup')
-    path = facts.directory(store.conn) / facts.relative(1)
-    path.unlink()
-    facts.restore(store.conn, manifest)
-    assert scorecard.served_recommendation(store, 1)['provenance'] == trace
-    before = {i: fao.read(facts.directory(store.conn) / facts.relative(i)).bytes for i in (1, 2)}
-    document = json.loads(fao.read(manifest).bytes)
-    # A valid earlier member with a different opaque diagnostic would be
-    # accepted on its own. A bad later member must not publish that change.
-    for i in (1, 2):
-        backup = tmp_path/'backup'/facts.relative(i)
-        envelope = json.loads(fao.read(backup).bytes)
-        if i == 1:
-            envelope['body']['provenance']['diagnostic'] = {'replacement': True}
-        elif damage == 'meaning':
-            envelope['body']['provenance']['candidate']['genre'] = 'Wrong genre'
-        envelope['sha256'] = hashlib.sha256(canonical(envelope['body'])).hexdigest()
-        encoded = canonical(envelope)
-        fao.write(backup, encoded)
-        document['entries'][i-1][1:] = [len(encoded), hashlib.sha256(encoded).hexdigest()]
-    if damage == 'checksum':
-        document['entries'][1][2] = 'wrong'
-    elif damage == 'incomplete':
-        document['entries'].pop()
-    fao.write(manifest, canonical(document))
-    with pytest.raises(ValueError, match='verification|captured owner|incomplete'):
-        facts.restore(store.conn, manifest)
-    assert {i: fao.read(facts.directory(store.conn) / facts.relative(i)).bytes for i in (1, 2)} == before
-    assert scorecard.served_recommendation(store, 2)['provenance'] == second

@@ -39,19 +39,21 @@ def test_unverified_metadata_does_not_write_track_history_or_rating(store):
     s = _configure_accounts(store)
     assert live_plays.handle_play_event(_ctx(s), _msg(metadataVerified=False, likeStatus="LIKE"), 1000) is False
     assert s.history.play_events_since(0) == []
-    assert s.conn.execute("SELECT COUNT(*) FROM listening_observations").fetchone()[0] == 0
+    assert s.history.latest_dated_listening() is None
+    assert s.history.listening_day_counts() == {}
+    assert s.rec_model.recent_liked_keys() == []
     assert s.tracks.identity_key_for_video("v1") is None
     assert s.settings.get_setting("last_plays_sync_at") is None
     assert live_plays.handle_play_event(_ctx(s), _msg(metadataVerified=True), 1001) is True
 
 
-def test_native_upload_proof_records_known_song_without_importing_unverified_credits_or_rating(store):
+def test_native_video_proof_records_known_song_without_importing_unverified_credits_or_rating(store):
     s = _configure_accounts(store)
     video = 'FDuJmIOtT7I'
     title = "Most Precious Love (DF's Future 3000 Extended Mix) (feat. Barbara Tucker)"
     s.tracks.upsert_track(video, title, 'Blaze', 'Most Precious Love', 480)
     before = s.tracks.track_detail(video)
-    msg = _msg(videoId=video, title='An uploader title', artist='Uploader channel',
+    msg = _msg(videoId=video, title='A video title', artist='Video channel',
                metadataVerified=False, videoVerified=True, likeStatus='DISLIKE')
     assert live_plays.handle_play_event(_ctx(s), msg, 1000)
     assert s.tracks.track_detail(video) == before
@@ -66,11 +68,26 @@ def test_native_upload_proof_records_known_song_without_importing_unverified_cre
     assert len(s.history.play_events_since(0)) == 1
 
 
+def test_generated_mixed_play_requires_native_audio_and_stays_with_its_account(store):
+    _configure_accounts(store, with_brand=True)
+    generated = _msg(brandId='10345', brandKnown=True, videoVerified=True, outputReady=True,
+                     generatedSelection=True)
+    assert live_plays.handle_play_event(_ctx(store), generated, 1000)
+    assert not live_plays.handle_play_event(_ctx(store), generated, 1001)
+    assert live_plays.handle_play_event(_ctx(store), _msg(videoId='v2', title='Other recording',
+                                                        generatedSelection=True), 1100)
+    plays = store.history.listening_window_plays(0, 1200)
+    assert {(row['account_id'], row['identity_key'], row['generated']) for row in plays} == {
+        (2, identity_key('Song', 'Artist'), 1),
+        (1, identity_key('Other recording', 'Artist'), 0),
+    }
+
+
 @pytest.mark.parametrize('overrides', [
     {'videoVerified': False}, {'videoId': 'unknown'}, {'brandKnown': False},
     {'brandId': 'unknown'}, {'muted': True}, {'tabMuted': True}, {'paused': True}, {'volume': 0},
 ])
-def test_unverified_native_play_requires_known_upload_account_and_audible_playback(store, overrides):
+def test_unverified_native_play_requires_known_video_account_and_audible_playback(store, overrides):
     s = _configure_accounts(store)
     s.tracks.upsert_track('v1', 'Canonical title', 'Canonical artist', '', 180)
     msg = _msg(**{'metadataVerified': False, 'videoVerified': True, **overrides})
@@ -154,8 +171,8 @@ def test_live_play_and_history_backfill_share_browser_date(store):
     assert live_plays.handle_play_event(_ctx(s), _msg(timeZone="America/Costa_Rica"), now)
     assert s.history.record_history_plays(1, now + 3600, [("song|artist", "Today")],
                                   source_timezone="America/Costa_Rica") == 0
-    want = datetime.datetime(2026, 10, 20, 12, tzinfo=datetime.timezone.utc).timestamp()
-    assert s.conn.execute("SELECT day_ts FROM listening_days").fetchone()[0] == want
+    assert s.history.latest_dated_listening() == '2026-10-20'
+    assert s.history.listening_day_counts(1) == {'song|artist': 1}
     assert s.history.play_events_since(0)[0]["played_at"] == now
 
 
@@ -163,7 +180,7 @@ def test_live_play_and_history_backfill_share_browser_date(store):
 @pytest.mark.parametrize('browse_only', [False, True])
 def test_selected_album_playback_is_context_evidence_not_organic_track_learning(
         store, already_in_history, browse_only):
-    from yt_playlist.core import album_playback_context
+    from yt_playlist.repos import album_playback_context
     from yt_playlist.library import listening_composition as layers, player_events
     from yt_playlist.rec import choice_evidence, choice_learning, transient
 
@@ -183,8 +200,10 @@ def test_selected_album_playback_is_context_evidence_not_organic_track_learning(
     event, = s.history.play_events_since(0)
     assert event['played_at'] == 1000
     assert event['playlist_ytm_id'] == (None if browse_only else 'OLAK-album')
-    assert s.conn.execute('SELECT is_generated FROM play_events').fetchone()[0] == 1
-    assert layers._plays(s, 0) == []
+    ledger, _ = s.tracks.track_play_ledger(s.tracks.track_detail('v1')['recording_id'])
+    recorded, = [row for row in ledger if row['kind'] == 'play']
+    assert recorded['is_generated'] == 1
+    assert layers.eligible_plays(s, 0, 1001) == []
     assert dict(transient.recent_sources(s, 1001)[1]) == {}
     assert choice_evidence.compile_report(s, 1001)['formats']['albums']['starts'] == 1
     interest, = choice_learning.contexts(s, 1001)
@@ -212,10 +231,11 @@ def test_selected_album_playback_is_context_evidence_not_organic_track_learning(
         assert episodes['unknown_ending_episodes'] == 0
     # Album continuation stays quarantined even though it contains multiple tracks.
     assert live_plays.handle_play_event(_ctx(s), _msg(**queue, title='Next', videoId='v2'), 1200)
-    assert layers._plays(s, 0) == []
+    recent = {'song|artist': transient.CompletedPlay(1000, .5)} if browse_only else {}
+    assert dict(transient.recent_sources(s, 1200)[1]) == recent
     # A later independent direct choice has its own organic evidence.
     assert live_plays.handle_play_event(_ctx(s), _msg(), 5000)
-    assert [row['identity_key'] for row in layers._plays(s, 0)] == ['song|artist']
+    assert dict(transient.recent_sources(s, 5000)[1]) == {'song|artist': 5000}
     if browse_only:
         assert player_events.handle_player_event(_ctx(s), {**ending, 'kind': 'track_exit', 'position': 2}, 5002)
         outcomes = list(s.rec_ledger.evidence().records('response'))
@@ -225,7 +245,7 @@ def test_selected_album_playback_is_context_evidence_not_organic_track_learning(
 def test_album_attribution_reads_committed_context_during_another_write(file_backed_store):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from yt_playlist.core import album_playback_context
+    from yt_playlist.repos import album_playback_context
     from yt_playlist.rec import choice_evidence
 
     store = file_backed_store

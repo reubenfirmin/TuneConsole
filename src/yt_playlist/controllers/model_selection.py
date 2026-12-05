@@ -1,8 +1,9 @@
 """Model selection, retention and restoration over explicit persistence owners."""
 import json
 
-from yt_playlist.core import recommendation_work
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos import recommendation_work
+from yt_playlist.repos.model_state import RecordingModelUpdate
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class ModelSelection:
@@ -17,11 +18,13 @@ class ModelSelection:
         state = self.repository.schedule_state()
         return (state or {}).get('next_at', 0)
 
+    @finalizer
     def schedule_daily(self, next_at, now):
         value = {'next_at': next_at}
         recommendation_work.parse('daily_model_schedule', value, now)
         self.repository.publish_schedule(next_at, now)
 
+    @finalizer
     def maintain_selection(self, now):
         with self.guard():
             facts = self.repository.retention_facts(12, now - 180 * 86400)
@@ -39,6 +42,7 @@ class ModelSelection:
     def save_selection(self, run_id, result, *, rows=None):
         return self.publish_selection(run_id, json.dumps(result), rows, result['selected'])
 
+    @finalizer
     def publish_selection(self, run_id, encoded, rows, selected):
         with self.guard(), self.vectors.retained():
             if rows is not None:
@@ -54,12 +58,14 @@ class ModelSelection:
                                       'rec_selection_active_run': str(run_id)})
             self.repository.write_result(run_id, encoded)
 
+    @finalizer
     def save_model_forecast(self, run_id, now, forecast):
         run = self.selection_run(run_id)
         if run and (run.get('followup') or {}).get('frozen_at') is not None:
             return
         self.repository.insert_forecast(run_id, now, json.dumps(forecast))
 
+    @finalizer
     def restore_model_selection(self, run_id, now):
         with self.guard(), self.vectors.retained():
             facts = self.repository.restore_facts(run_id)
@@ -74,7 +80,6 @@ class ModelSelection:
             publication = self.vectors.prepare('rec_vectors', rows, replace=True,
                                                model_version=f'selection-restore:{run_id}')
             self.vectors.publish([publication])
-            self.repository.retire_model_display()
             self.settings.publish_values({'rec_embed_method': result['previous']['method'],
                 'rec_dim': str(result['previous']['dim']), 'rec_selection_paused': '1',
                 'rec_selection_restore': '', 'rec_selection_active_run': '', 'rec_selection_display_run': str(run_id)})
@@ -87,9 +92,6 @@ class ModelSelection:
                 self.repository.write_result(last['id'], json.dumps(last))
             return True
 
-    def retire_model_display(self):
-        return self.repository.retire_model_display()
-
     def latest_daily_selection(self):
         return self.repository.latest_daily_selection()
 
@@ -99,6 +101,7 @@ class ModelSelection:
     def selection_run(self, run_id):
         return self.repository.selection_run(run_id)
 
+    @finalizer
     def start_selection(self, now, result):
         return self.repository.start_selection(now, result)
 

@@ -27,7 +27,7 @@ def public_url(value):
 
 
 def _mb_matches(row, album):
-    return musicbrainz._matches_recording(row, album['title'], album['artist'])
+    return musicbrainz.matches_recording(row, album['title'], album['artist'])
 
 
 def _discogs_matches(row, album):

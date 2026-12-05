@@ -144,7 +144,7 @@ class Manager:
             raise ValueError('Prepared generation has a different schema')
         return result
 
-    def container_args(self, library, report, name, *, readonly=False, donor=None):
+    def container_args(self, library, report, name, *, readonly=False, donor=None, media_root=None):
         return [
             'podman', 'run', '--rm', '--name', name, '--pull=never', '--userns=keep-id',
             '--network=none', '--read-only', '--cap-drop=all', '--security-opt=label=disable',
@@ -156,6 +156,7 @@ class Manager:
             '--volume', str(library) + ':/library:' + ('ro' if readonly else 'rw'),
             '--volume', str(report) + ':/reports:rw',
             *(['--volume', str(donor.parent) + ':' + str(donor.parent) + ':ro'] if donor else []),
+            *(['--volume', str(media_root) + ':' + str(media_root) + ':ro'] if media_root else []),
             '--workdir', '/worktree', '--env', 'PYTHONPATH=/worktree:/worktree/src',
             '--env', 'TUNECONSOLE_IMAGE_RUN=1', '--env', 'TUNECONSOLE_TEST_LIBRARY=/library/state.db',
             '--env', 'TUNECONSOLE_BENCH_DB=/library/state.db',
@@ -296,11 +297,12 @@ class Manager:
                         self.destroy(path)
                     (self.volume / 'runs' / (identity + '.json')).unlink(missing_ok=True)
 
-    def execute(self, arguments, *, report, readonly=False, **selection):
+    def execute(self, arguments, *, report, readonly=False, media_root=None, **selection):
         with self.workspace(report=report, readonly=readonly, **selection) as run:
             started = time.monotonic()
             with (run['report'] / 'output.log').open('wb') as output:
-                with subprocess.Popen(self.container_args(run['path'], run['report'], run['name'], readonly=readonly)
+                with subprocess.Popen(self.container_args(run['path'], run['report'], run['name'], readonly=readonly,
+                                                         media_root=media_root)
                                       + list(arguments), pass_fds=run['fds'], stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT) as child:
                     try:

@@ -11,26 +11,34 @@
       <p>{% if vectors %}The track similarity model is built. The checks below show how well it works with your data.{% else %}No track similarity model has been built yet. Sync your library to build one.{% endif %}</p>
     </div>
     <dl class="model-health-facts">
-      <div class="model-health-fact model-health-fact--lead"><dt>Tracks modeled</dt><dd><strong>{{ '{:,}'.format(vectors) }}</strong>
-        <p>Tracks the model can compare by learned similarity.</p>
+      <div class="model-health-fact model-health-fact--lead"><dt>Library recordings modeled</dt><dd><strong>{{ '{:,}'.format(vectors) }}</strong>
+        <p>of {{ '{:,}'.format(tracks_total) }} Library recordings. {{ '{:,}'.format(unmodeled) }} {{ 'is' if unmodeled == 1 else 'are' }} not yet placed in the song similarity map.</p>
+        {% if model_built_at_iso %}<p>Published <time datetime="{{ model_built_at_iso }}">{{ model_built_at_label }}</time>. New Library recordings may wait for the next build.</p>{% endif %}
         <svg class="model-health-network" viewBox="0 0 240 84" fill="none" aria-hidden="true">
           <path d="m14 55 47-30 47 37 53-44 61 31M14 55l94 7 114-13M61 25l100-7M61 25l47 37"/>
           <circle cx="14" cy="55" r="5"/><circle cx="61" cy="25" r="8"/><circle cx="108" cy="62" r="6"/><circle cx="161" cy="18" r="5"/><circle cx="222" cy="49" r="8"/>
         </svg>
       </dd></div>
-      <div class="model-health-fact model-health-fact--method"><dt>Learning method</dt><dd><strong>{{ {'svd': 'SVD', 'item2vec': 'Item2Vec', 'auto': 'Automatic'}.get(method, method) }}</strong>
-        <p>{{ {'svd': 'Finds patterns in your playlists and albums.', 'item2vec': 'Learns from sequences of tracks in your listening.', 'auto': 'Automatic model selection chooses how track similarity is learned.'}.get(method, 'Learns which songs belong together.') }}</p></dd></div>
-      <div class="model-health-fact model-health-fact--size"><dt>Model size</dt><dd><strong>{{ dim }}<small> dimensions</small></strong>
-        <p>Learned features per track.</p></dd></div>
-      <div class="model-health-fact model-health-fact--groups"><dt>Training groups</dt><dd><strong>{{ '{:,}'.format(baskets) }}</strong>
-        <p>Groups of tracks used to learn which songs belong together.</p></dd></div>
+      <div class="model-health-fact model-health-fact--method"><dt>How songs are compared</dt><dd><strong>{{ {'svd': 'Shared song patterns', 'item2vec': 'Listening order', 'auto': 'Automatic'}.get(method, method) }}</strong>
+        <p>{{ {'svd': 'Finds connections across playlists, albums, artists, listening days, and shared music details.', 'item2vec': 'Finds connections in the order you listen to songs.', 'auto': 'Chooses how to find connections between songs.'}.get(method, 'Finds connections between songs.') }}</p></dd></div>
+      <div class="model-health-fact model-health-fact--size"><dt>Comparison detail</dt><dd><strong>{{ dim }}<small> numbers per song</small></strong>
+        <p>These numbers help compare modeled songs; they do not decide which songs qualify.</p></dd></div>
+      <div class="model-health-fact model-health-fact--groups"><dt>Song sets compared</dt><dd><strong>{{ '{:,}'.format(baskets) }}</strong>
+        <p>Sets of at least two songs linked by a playlist, album, artist, listening day, or shared music details.</p></dd></div>
       <div class="model-health-fact model-health-fact--coverage"><dt>Genre coverage</dt><dd><strong>{% if tracks_total %}{{ '%.0f'|format(coverage * 100) }}%{% else %}—{% endif %}</strong>
         {% if tracks_total %}<span class="model-health-meter" aria-hidden="true"><i style="width: {{ '%.1f'|format(coverage * 100) }}%"></i></span>{% endif %}
-        <p>{{ '{:,}'.format(tagged) }} of {{ '{:,}'.format(tracks_total) }} library tracks have a genre tag.</p></dd></div>
-      <div class="model-health-fact model-health-fact--variety"><dt>Listening variety</dt><dd><strong>{% if breadth_tagged %}{{ '%.0f'|format(breadth * 100) }}<small>/100</small>{% else %}—{% endif %}</strong>
-        {% if breadth_tagged %}<div class="model-health-variety" aria-hidden="true"><span class="model-health-spectrum"><i style="left: {{ '%.1f'|format(breadth * 100) }}%"></i></span><span>Focused</span><span>Varied</span></div>{% endif %}
-        <p>{% if breadth_tagged %}Based on {{ breadth_families }} genre {{ 'family' if breadth_families == 1 else 'families' }} in your listening. 0 is focused; 100 is evenly spread.{% else %}Needs listening to genre-tagged tracks.{% endif %} This describes your taste, not model quality.</p></dd></div>
+        <p>{{ '{:,}'.format(tagged) }} of {{ '{:,}'.format(tracks_total) }} Library recordings have a genre tag. A tag describes a song; the similarity map needs a connection to other songs.</p></dd></div>
     </dl>
+    {% if unmodeled %}
+    <div class="model-health-gap">
+      <p>Why {{ '{:,}'.format(unmodeled) }} Library {{ 'recording is' if unmodeled == 1 else 'recordings are' }} not in the similarity map: each song needs a usable connection to another song the model can compare. Sharing an album, playlist, artist, listening day, or a sufficiently common genre or era can provide one. A genre tag on one song alone does not show what else belongs with it.</p>
+      <ul>
+        <li><strong>{{ '{:,}'.format(model_gap.excluded) }}</strong> cannot be used by this model, such as very long recordings, user-generated videos, or songs found only in generated playlists.</li>
+        <li><strong>{{ '{:,}'.format(model_gap.no_group) }}</strong> {{ 'qualifies' if model_gap.no_group == 1 else 'qualify' }} as {{ 'a song' if model_gap.no_group == 1 else 'songs' }} but {{ 'does' if model_gap.no_group == 1 else 'do' }} not yet have a usable link to another eligible song, for example in a playlist or album with only one eligible song.</li>
+        <li><strong>{{ '{:,}'.format(model_gap.awaiting_model) }}</strong> {{ 'has' if model_gap.awaiting_model == 1 else 'have' }} a usable link now, but no place in the last published model. The next build can evaluate {{ 'it' if model_gap.awaiting_model == 1 else 'them' }}.</li>
+      </ul>
+    </div>
+    {% endif %}
   </section>
 
   <div id="model-health-checks" hx-get="/taste/recall" hx-trigger="intersect once, taste-retry" hx-swap="outerHTML"

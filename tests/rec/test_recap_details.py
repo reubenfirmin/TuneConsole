@@ -225,7 +225,7 @@ def test_new_album_metadata_cannot_fabricate_a_change_in_album_listening(data):
 
 
 def _exact(store,account,key,timestamp,playlist=None):
-    from yt_playlist.core import listening
+    from yt_playlist.repos import listening_writes as listening
     with store.conn:
         listening.calendar(store.conn,account,'UTC')
         event = listening.append_event(store.conn,account,key,timestamp,playlist_ytm_id=playlist,

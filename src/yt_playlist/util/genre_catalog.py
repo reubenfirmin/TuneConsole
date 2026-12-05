@@ -13,7 +13,7 @@ from pathlib import Path
 from yt_playlist.core import fao
 
 _DATA = Path(__file__).parent.parent / "data"
-REVISION = "2026-10-20.2"
+REVISION = "2026-11-28.1"
 
 _FAMILY_LABELS = {
     "dnb": "Drum & Bass", "electro-synth": "Electronic & Synth",
@@ -24,7 +24,7 @@ _FAMILY_LABELS = {
 
 _GENRES = [
     # --- rock ---
-    ("Rock", []),
+    ("Rock", ["rock music"]),
     ("Classic Rock", []),
     ("Hard Rock", []),
     ("Soft Rock", []),
@@ -85,7 +85,9 @@ _GENRES = [
     ("Baroque Pop", []),
     ("Teen Pop", []),
     # --- electronic ---
-    ("Electronic", ["electronica", "electro"]),
+    # Wikidata P136 calls the same broad style "electronic music"; an exact
+    # recording claim also has independent MusicBrainz electronic evidence.
+    ("Electronic", ["electronica", "electro", "electronic music"]),
     ("House", []),
     ("Deep House", []),
     ("Tech House", []),
@@ -217,9 +219,14 @@ def legacy_entries():
     return _GENRES
 
 
+def family_label(value):
+    """Expand abbreviated family names for display, preserving other supplied labels."""
+    return _FAMILY_LABELS.get(value.casefold(), value)
+
+
 def family_labels():
     families = json.loads(fao.read(_DATA / "genre_families.json").bytes)["families"]
-    return {key: _FAMILY_LABELS.get(key, key.title()) for key in families}
+    return {key: family_label(key.title()) for key in families}
 
 
 # Reviewed equivalences where MusicBrainz uses a different primary name. In particular, electro,

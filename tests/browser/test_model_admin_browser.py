@@ -1,4 +1,5 @@
 """Inspect the force canvas, model chains, popup navigation and wheel zoom."""
+import json
 from pathlib import Path
 from statistics import median
 
@@ -44,11 +45,280 @@ def visible_ids(page):
     return inspect(page, 'ids')
 
 
+@pytest.mark.parametrize('model,sections', [
+    ('Metadata reconciliation', (
+        ('filename-version', 'Filename formats can capture {version} separately from {title}'),
+        ('version-identity', "MusicBrainz's recording disambiguation can corroborate a version omitted from its title"),
+        ('performer-identity', 'Catalog association compares complete provider-backed performer identities'),
+        ('work', 'Work claims retain work scope'),
+        ('work-version', 'Identified remixes, covers, live performances, medleys and partial performances are excluded using relationship attributes, title qualifiers and recording disambiguation'),
+        ('saved-work', "MusicBrainz's retained work relationships, title, artist and disambiguation, including a completed absence"),
+        ('priority', 'Deferred priority songs yield to due ordinary work'),
+        ('conflicts', 'The worker also grooms every addressable open conflict'),
+    )),
+    ('Discovered-track pool', (
+        ('offers', 'returning or reloading does not add another count'),
+        ('playback', 'without adding to the shown count'),
+        ('visibility', 'CSS-hidden preparing sessions and unseen queues do not count'),
+    )),
+    ('Group placement proposals', (
+        ('balance-first', 'Balance takes precedence over perfect coherence'),
+        ('captured', 'Every completed pass publishes its captured evidence'),
+        ('next-pass', 'Later listens, playlist edits and measurements feed subsequent passes'),
+        ('guards', 'Publication checks that recording IDs remain canonical and group writes remain valid'),
+        ('size-priority', 'Current membership and group sizes prioritize whole-group joins and large-group splits before individual fit improvements'),
+    )),
+    ('Likeness groups', (
+        ('balance-first', 'Balancing is its dominant requirement'),
+        ('partial-evidence', 'Complete measurements and perfect coherence are not prerequisites'),
+        ('budget', '120 seconds of cumulative grooming per ten minutes'),
+        ('next-pass', 'Every completed pass publishes; later listens and metadata feed subsequent passes'),
+    )),
+    ('Confirmed song versions', (
+        ('mix-labels', 'Explicit album segments such as Continuous DJ Mix by Anthony Pappa classify source mix context'),
+        ('listener', 'Listener classifications and contradictory-label handling retain precedence'),
+    )),
+    ('Taste dashboard & controls', (
+        ('groups', 'A compact card pairs a canvas heatmap with readable names'),
+        ('palette', 'Orange heat marks dense neighborhoods of supported relationships'),
+        ('support', 'isolated strong pairs stay gray'),
+        ('ordering', 'order the matrix and related groups by supported resemblance'),
+        ('missing-comparisons', 'stripes distinguish missing comparisons'),
+    )),
+    ('Mix Tape assembly', (
+        ('foreground', 'Home expires temporary tuning before reading on its own connection, independently of background preparation'),
+        ('notices', 'Needs attention reads notices and reminder dates directly'),
+    )),
+    ('Vibe artist evidence rule', (
+        ('iterative', 'Completed scores publish while listening and metadata continue changing'),
+        ('queued', 'newer inputs stay queued for the next pass'),
+        ('owners', 'Publication checks canonical recording owners, and vectors require their original encoder'),
+    )),
+    ('On Air ranker', (
+        ('rest', 'Automatic starter suggestions exclude recordings heard at least twice during the past seven days'),
+        ('sources', 'including generated playback and exact local or YouTube listens'),
+        ('saved', 'Recheck saved offers against current listening; an explicitly requested song remains playable'),
+    )),
+    ('Charts, listening insights & trends', (
+        ('start', 'when this installation first ran Discovery'),
+        ('empty', 'Completed runs in the worker execution ledger include passes that found no songs'),
+        ('retained', 'retained app-generated discoveries preserve earlier local activity when the ledger began later'),
+    )),
+])
+def test_metadata_provider_and_priority_copy_is_actually_visible(live_app, page, request, model, sections):
+    """Static definition rendering; provider/data acceptance runs separately."""
+    destination = Path(request.config.getoption('output'))
+    prefix = {'Metadata reconciliation': 'metadata', 'Discovered-track pool': 'discovery-counts',
+              'Group placement proposals': 'group-placement',
+              'Likeness groups': 'group-grooming',
+              'Confirmed song versions': 'song-version-labels',
+              'Taste dashboard & controls': 'taste-groups',
+              'Mix Tape assembly': 'home-foreground',
+              'Vibe artist evidence rule': 'vibe-iteration',
+              'On Air ranker': 'starter-rest',
+              'Charts, listening insights & trends': 'analytics-start'}[model]
+    report = {'data': 'controlled browser fixture; model definitions do not depend on Library contents',
+              'entry_point': f'Enrichment > Tools > Audit > Model map > {model}',
+              'visible_sections': []}
+    page.set_viewport_size({'width': 1440, 'height': 1100})
+    response = page.goto(live_app + '/enrich')
+    assert response.status == 200
+    report['asset_version'] = page.locator('meta[name="app-asset-version"]').get_attribute('content')
+    page.get_by_role('button', name='Tools', exact=True).click()
+    menu = page.locator('.tools-pop')
+    expect(menu).to_have_css('opacity', '1')
+    expect(menu.get_by_role('link', name='Audit', exact=True)).to_be_visible()
+    page.screenshot(path=str(destination / f'{prefix}-tools-audit.png'))
+    menu.get_by_role('link', name='Audit', exact=True).click()
+    page.locator('.audit-tabs').get_by_role('link', name='Model map', exact=True).click()
+    settled(page)
+    page.get_by_role('combobox', name='Find a model or feature').fill(model)
+    page.locator('#mm-results').get_by_role('button', name=model, exact=False).click()
+    panel = page.get_by_role('dialog', name=model, exact=True)
+    if model in ('Group placement proposals', 'Likeness groups'):
+        page.screenshot(path=str(destination / f'{prefix}-overview-1440.png'))
+    for width in (1440, 1024):
+        page.set_viewport_size({'width': width, 'height': 1100})
+        for label, phrase in sections:
+            references = panel.locator('.mm-sources')
+            if phrase in references.text_content() and references.get_attribute('open') is None:
+                references.get_by_text('Implementation references', exact=True).click()
+            bounds = panel.evaluate("""async (dialog, phrase) => {
+                const walker = document.createTreeWalker(dialog, NodeFilter.SHOW_TEXT);
+                let node;
+                while (node = walker.nextNode()) {
+                    const at = node.textContent.indexOf(phrase);
+                    if (at < 0) continue;
+                    const range = document.createRange();
+                    range.setStart(node, at);
+                    range.setEnd(node, at + phrase.length);
+                    const view = dialog.getBoundingClientRect();
+                    const before = range.getBoundingClientRect();
+                    dialog.scrollBy({top: before.top - view.top - view.height / 2,
+                                     behavior: 'instant'});
+                    await new Promise(requestAnimationFrame);
+                    const after = range.getBoundingClientRect();
+                    return {top: after.top, bottom: after.bottom,
+                            visible: after.top >= view.top && after.bottom <= view.bottom,
+                            left: after.left, right: after.right};
+                }
+                throw new Error('Requested definition text is missing');
+            }""", phrase)
+            assert bounds['visible'], bounds
+            assert panel.evaluate('(dialog) => dialog.scrollWidth <= dialog.clientWidth')
+            page.screenshot(path=str(destination / f'{prefix}-{label}-visible-{width}.png'))
+            report['visible_sections'].append({'width': width, 'section': label,
+                                              'text': phrase, 'bounds': bounds})
+    (destination / f'{prefix}-definition-visible.json').write_text(json.dumps(report, indent=2))
+
+
+def test_song_version_grooming_explains_unreadable_response_recovery(live_app, page, request):
+    page.set_viewport_size({'width': 1440, 'height': 1050})
+    page.goto(live_app + '/playlists')
+    page.get_by_role('button', name='Tools', exact=True).click()
+    audit = page.locator('.tools-pop').get_by_role('link', name='Audit', exact=True)
+    expect(audit).to_be_visible()
+    expect(page.locator('.tools-pop')).to_have_css('opacity', '1')
+    destination = Path(request.config.getoption('output'))
+    page.screenshot(path=str(destination / 'song-versions-tools-menu.png'))
+    audit.click()
+    page.locator('.audit-tabs').get_by_role('link', name='Model map', exact=True).click()
+    settled(page)
+    page.screenshot(path=str(destination / 'song-versions-model-map.png'))
+    page.get_by_role('combobox', name='Find a model or feature').fill('Confirmed song versions')
+    page.locator('#mm-results').get_by_role('button', name='Confirmed song versions', exact=False).click()
+    panel = page.get_by_role('dialog', name='Confirmed song versions', exact=True)
+    expect(panel).to_be_visible()
+    expect(panel.locator('.mm-detail-summary')).to_contain_text('Give related versions one place')
+    page.screenshot(path=str(destination / 'song-versions-definition.png'))
+    references = panel.locator('.mm-sources')
+    references.get_by_text('Implementation references', exact=True).click()
+    expect(references).to_contain_text('malformed video details, duration and credit sections')
+    expect(references).to_contain_text('Missing catalog access, temporary provider failures')
+    expect(references).to_contain_text('an hourly retry while the forward sweep processes later independent recordings')
+    expect(references).to_contain_text('both survive restarts')
+    expect(references).to_contain_text('so a credits 404 can finish as a miss')
+    expect(references).to_contain_text("the SDK's completed empty watch renderer")
+    expect(references).to_contain_text('Other server errors, gated access and transport failures retain the pending provider lookup')
+    panel.evaluate('''dialog => {
+        const phrase = 'The YouTube access object preserves explicit SDK HTTP statuses';
+        const walker = document.createTreeWalker(dialog, NodeFilter.SHOW_TEXT);
+        let node;
+        while (node = walker.nextNode()) {
+            const start = node.textContent.indexOf(phrase);
+            if (start < 0) continue;
+            const range = document.createRange();
+            range.setStart(node, start);
+            range.setEnd(node, start + phrase.length);
+            const rect = range.getBoundingClientRect();
+            const view = dialog.getBoundingClientRect();
+            dialog.scrollBy({top: rect.top - view.top - view.height / 2, behavior: 'instant'});
+            return;
+        }
+        throw new Error('SDK HTTP status explanation is missing');
+    }''')
+    page.screenshot(path=str(destination / 'song-versions-sdk404-visible.png'))
+    references.scroll_into_view_if_needed()
+    page.screenshot(path=str(destination / 'song-versions-recovery.png'))
+
+
+def test_analytics_explains_installation_discovery_start(live_app, page, request):
+    page.set_viewport_size({'width': 1440, 'height': 1050})
+    page.goto(live_app + '/model-admin#analytics')
+    panel = page.get_by_role('dialog', name='Charts, listening insights & trends', exact=True)
+    expect(panel).to_be_visible()
+    expect(panel).to_contain_text('when this installation first ran Discovery')
+    expect(panel).to_contain_text('independently of imported listening history')
+    expect(panel).to_contain_text('Songs remain in those charts after joining the Library')
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'analytics-discovery-start.png'))
+
+
+def test_joint_vibe_maintenance_explains_updates_in_the_rendered_map(live_app, page, request):
+    page.set_viewport_size({'width': 1440, 'height': 1050})
+    page.goto(live_app + '/model-admin#joint-vibe')
+    panel = page.get_by_role('dialog', name='Vibe artist evidence rule', exact=True)
+    expect(panel).to_be_visible()
+    expect(panel.get_by_text('Changed direct audio scores refresh affected artists', exact=False)).to_be_visible()
+    expect(panel.get_by_text('reuses a read-only evidence index', exact=False)).to_be_visible()
+    expect(panel.get_by_text('compare its last two saved pre-audio predictions', exact=False)).to_be_visible()
+    expect(panel.get_by_text('Heuristic updates automatically queue recalculation at normal app startup', exact=False)).to_be_visible()
+    expect(panel.get_by_role('definition').nth(1)).to_contain_text('Store their weighted mean without a catalog prior or confidence shrinkage')
+    assert panel.evaluate('(element) => element.scrollWidth <= element.clientWidth')
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'model-joint-vibe-maintenance.png'),
+                    full_page=True)
+
+
+@pytest.mark.parametrize('width', [1440, 1024])
+def test_joint_vibe_explanation_and_reference_controls(live_app, page, request, width):
+    page.set_viewport_size({'width': width, 'height': 1050})
+    page.goto(live_app + '/model-admin#joint-vibe')
+    panel = page.get_by_role('dialog', name='Vibe artist evidence rule', exact=True)
+    expect(panel).to_be_visible()
+    example = panel.get_by_role('figure', name='Example of how this model works')
+    expect(example).to_be_visible()
+    expect(example.get_by_role('listitem')).to_have_count(3)
+    expect(panel.get_by_text('Not tied to listening time', exact=True)).to_be_visible()
+    expect(panel.locator('.mm-definition')).to_contain_text('Without a sampled artist match, the score stays unknown')
+    expect(panel.locator('.mm-definition')).to_contain_text('Direct audio takes priority')
+    expect(panel.locator('.mm-definition')).to_contain_text('excerpt support, shared artist credit, specific subgenre and album')
+    expect(panel.locator('.mm-caveat')).to_contain_text('Vibe fit and confidence are separate')
+    expect(panel.locator('.mm-caveat')).to_contain_text('not a calibrated probability')
+    destination = Path(request.config.getoption('output'))
+    page.screenshot(path=str(destination / f'model-vibe-explanation-{width}.png'))
+    panel.locator('.mm-caveat').scroll_into_view_if_needed()
+    page.screenshot(path=str(destination / f'model-vibe-updates-{width}.png'))
+
+    references = panel.locator('.mm-sources')
+    expect(references.locator('p')).not_to_be_visible()
+    references.get_by_text('Implementation references', exact=True).click()
+    expect(references.locator('p')).to_be_visible()
+    expect(references).to_contain_text('weighted by the usable fraction of three audio excerpts')
+    expect(references).to_contain_text('src/yt_playlist/rec/vibe_heuristic.py')
+    references.scroll_into_view_if_needed()
+    page.screenshot(path=str(destination / f'model-vibe-references-{width}.png'))
+    assert panel.evaluate('(element) => element.scrollWidth <= element.clientWidth')
+
+    panel.get_by_role('region', name='Inputs from').locator('[data-inspect="vibe-relax"]').click()
+    specialist = page.get_by_role('dialog', name='Relax specialist', exact=True)
+    expect(specialist).to_be_visible()
+    specialist.get_by_role('region', name='Used by').locator('[data-inspect="joint-vibe"]').click()
+    expect(panel).to_be_visible()
+    panel.get_by_role('region', name='Used by').locator('[data-inspect="musical-profile"]').click()
+    profile = page.get_by_role('dialog', name='Musical character profile', exact=True)
+    expect(profile).to_be_visible()
+    profile.get_by_role('region', name='Inputs from').locator('[data-inspect="joint-vibe"]').click()
+    panel.get_by_role('button', name='Focus this flow', exact=True).click()
+    expect(panel).not_to_be_visible()
+    expect(page.get_by_label('Focus connections', exact=True)).to_be_checked()
+    expect(page.locator('#model-map')).to_have_attribute('data-selected', 'joint-vibe')
+
+
+def test_sparse_neighbors_shows_direct_measured_vibe_retrieval(live_app, page, request):
+    page.set_viewport_size({'width': 1440, 'height': 1050})
+    page.goto(live_app + '/model-admin#sparse-neighbors')
+    panel = page.get_by_role('dialog', name='Sparse musical neighbors', exact=True)
+    expect(panel).to_be_visible()
+    inputs = panel.get_by_role('region', name='Inputs from')
+    for key in ('relax', 'focus', 'cruise', 'energize', 'uplift', 'release'):
+        source = inputs.locator(f'[data-inspect="vibe-{key}"]')
+        expect(source).to_contain_text('Retrieve bounded nearby measured Vibe fit buckets')
+    expect(inputs.locator('[data-inspect="recording-likeness"]')).to_contain_text(
+        'Score only the bounded retrieved candidate pairs')
+    inputs.scroll_into_view_if_needed()
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'model-sparse-neighbors-inputs.png'))
+
+
 @pytest.mark.parametrize('identity,title,description,sources', [
-    ('groups', 'Musical group hierarchy', 'retained listening, or a tracklist on a Collection album',
+    ('groups', 'Likeness groups', 'Canonical Library recordings, current sparse neighbor edges',
      ('listening-evidence', 'curated-collections')),
     ('enrichment', 'Library enrichment & corrections', 'prefers the library input when both apply',
      ('listening-evidence', 'curated-collections', 'discovered-track-pool')),
+    ('taste-page', 'Taste dashboard & controls', 'Select Taste Model, then Vibes',
+     ('vibe-relax', 'vibe-focus', 'vibe-cruise', 'vibe-energize', 'vibe-uplift', 'vibe-release',
+      'joint-vibe', 'acousticbrainz-vibes', 'listening-evidence', 'curated-collections', 'discovered-track-pool',
+      'recurring-now')),
+    ('recurring-now', 'Listening patterns', 'More than one sound can fit the same situation',
+     ('choice-response', 'listening-evidence', 'metadata', 'taxonomy', 'musical-profile', 'groups')),
 ])
 def test_catalog_scope_is_visible_to_its_consumers(live_app, page, request, identity, title, description, sources):
     page.set_viewport_size({'width': 1440, 'height': 1050})
@@ -76,9 +346,14 @@ def test_on_air_ranker_explains_intensity_and_genre_search(live_app, page, reque
     page.screenshot(path=str(destination / f'model-feature-on-air-{width}.png'))
     on_air.get_by_role('region', name='Inputs from').locator('[data-inspect="on-air-ranker"]').click()
     ranker = page.get_by_role('dialog', name='On Air ranker', exact=True)
-    search = ranker.get_by_text('the Energy slider sets the share of upcoming picks', exact=False)
-    expect(search).to_contain_text('search the strongest available intensity bands first')
-    expect(search).to_contain_text('variety picks favor the closest softer band to the preceding song')
+    search = ranker.get_by_text('Energy controls the mix balance', exact=False)
+    expect(search).to_contain_text('The middle means Both: calm and energetic songs')
+    expect(search).to_contain_text('it is never a minimum song score or a target score')
+    expect(search).to_contain_text('allocate familiar, unplayed Library and unheard unowned opportunities before drawing an intensity band')
+    expect(search).to_contain_text('Choose a band with a smooth preference')
+    expect(search).to_contain_text('one rested alternative preserves its ordinary chance')
+    expect(search).to_contain_text('compare bounded alternatives from nearby groups')
+    expect(search).to_contain_text("Having more songs does not increase a band's chance")
     search.scroll_into_view_if_needed()
     expect(search).to_be_in_viewport()
     page.screenshot(path=str(destination / f'model-force-on-air-ranker-{width}.png'))
@@ -93,11 +368,25 @@ def test_on_air_ranker_explains_intensity_and_genre_search(live_app, page, reque
     intensity = page.get_by_role('dialog', name='On Air intensity', exact=True)
     evidence = intensity.get_by_text('Energize and Release specialist measurements from captured audio', exact=False)
     expect(evidence).to_be_visible()
-    expect(evidence).to_contain_text('neutral midpoint')
-    maintenance = intensity.get_by_text('On Air reads current scores on Apply', exact=False)
-    expect(maintenance).to_contain_text('during background fill and during tuned automatic continuation')
-    expect(maintenance).to_contain_text('Untuned queue replenishment uses search bands')
+    expect(evidence).to_contain_text('Relax alone can supply positive evidence for Chill')
+    expect(evidence).to_contain_text('missing activation scores never count as measured zeroes')
+    maintenance = intensity.get_by_role('definition').nth(2)
+    expect(maintenance).to_contain_text('Apply, background fill, automatic continuation, exploration and fallback selection')
+    expect(maintenance).to_contain_text('confidence*(1-score)')
+    expect(maintenance).to_contain_text('without a confidence cutoff')
+    expect(intensity.get_by_role('definition').nth(0)).to_contain_text('A strong Energize or Release score still rules out a song beyond the session range, even with high Relax')
     page.screenshot(path=str(destination / f'model-on-air-intensity-{width}.png'))
+
+    intensity.get_by_role('region', name='Used by').locator('[data-inspect="on-air-ranker"]').click()
+    versions = ranker.get_by_role('region', name='Inputs from').locator('[data-inspect="version-groups"]')
+    expect(versions).to_contain_text('using the current queue')
+    versions.click()
+    groups = page.get_by_role('dialog', name='Confirmed song versions', exact=True)
+    consumers = groups.get_by_role('region', name='Used by')
+    expect(consumers.locator('[data-inspect="road-trip-ranker"]')).to_be_visible()
+    expect(consumers.locator('[data-inspect="completion"]')).to_be_visible()
+    consumers.scroll_into_view_if_needed()
+    page.screenshot(path=str(destination / f'model-version-groups-{width}.png'))
     assert errors == []
 
 
@@ -105,7 +394,7 @@ def model_map_overview_bounds(page, width):
     bounds = page.locator('#mm-canvas').bounding_box()
     assert bounds['x'] == 216
     assert bounds['x'] + bounds['width'] == width
-    assert bounds['y'] < 80 and bounds['y'] + bounds['height'] == 1050
+    assert bounds['y'] < 120 and bounds['y'] + bounds['height'] == 1050
     assert not inspect(page, 'viewport')['overflowX']
     assert not inspect(page, 'viewport')['overflowY']
     layers = [canvas_node(page, layer) for layer in ('now', 'session', 'recent', 'durable')]
@@ -124,7 +413,13 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     page.on('pageerror', lambda error: errors.append(str(error)))
     destination = Path(request.config.getoption('output'))
     page.set_viewport_size({'width': 1920, 'height': 1050})
-    page.goto(live_app + '/model-admin')
+    page.goto(live_app + '/playlists')
+    page.get_by_role('button', name='Tools', exact=True).click()
+    expect(page.locator('.tools-pop')).to_have_css('opacity', '1')
+    audit = page.locator('.tools-pop').get_by_role('link', name='Audit', exact=True)
+    expect(audit).to_be_visible()
+    page.screenshot(path=destination / 'model-map-discovery-menu-1920.png')
+    audit.click()
     settled(page)
     wait_for(page, 'stableView')
     model_map_overview_bounds(page, 1920)
@@ -420,7 +715,7 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     root.get_by_role('button', name='Reset', exact=True).click()
     root.get_by_label('Find a model or feature').fill('DeepSeek')
     root.locator('#mm-results').get_by_role('button', name='DeepSeek album descriptions', exact=False).click()
-    expect(root.locator('#mm-dialog')).to_contain_text('Outside the stack')
+    expect(root.locator('#mm-dialog')).to_contain_text('Outside the taste stack')
     root.locator('#mm-dialog [data-inspect="album-notes"]').click()
     expect(page.get_by_role('dialog', name='Album notes', exact=True)).to_be_visible()
     expect(page).to_have_url(live_app + '/model-admin#album-notes')
@@ -497,7 +792,7 @@ def test_listening_evidence_shows_the_selected_media_requirement(live_app, page)
     details = page.get_by_role('dialog', name='Listening evidence', exact=True)
     expect(details).to_contain_text('check the displayed playlist occurrence when available')
     expect(details).to_contain_text('verify playback progress and audio from the selected native media')
-    expect(details).to_contain_text('a new native start of the same upload can earn credit after the same checks')
+    expect(details).to_contain_text('a new native start of the same video can earn credit after the same checks')
     details.get_by_text('Implementation references', exact=True).click()
     expect(details.get_by_text('src/yt_playlist/controllers/playback_commands.py', exact=True)).to_be_visible()
     expect(details.get_by_text('extension/content.js', exact=True)).to_be_visible()
@@ -617,6 +912,7 @@ def test_feature_preparation_and_trace_depth(live_app, page, request):
 
     routing = inspect(page, 'featureRouting')
     assert not any(routing.values()), routing
+    relationships = []
     for producer, downstream in (
         ('mix-tape-preparation', 'mixtapes'),
         ('prepared-radio-pools', 'on-air-ranker'), ('on-air-ranker', 'on-air'),
@@ -632,9 +928,19 @@ def test_feature_preparation_and_trace_depth(live_app, page, request):
         source, target = canvas_node(page, producer), canvas_node(page, downstream)
         assert 0 < target['x'] - source['x'] < source['width'] + 1.6 * target['width'], (producer, downstream)
         assert abs(source['y'] - target['y']) < 2.5 * target['height'], (producer, downstream)
+        relationships.append({'producer': producer, 'consumer': downstream,
+                              'horizontal_gap': target['x'] - source['x'],
+                              'maximum_gap': source['width'] + 1.6 * target['width'],
+                              'vertical_gap': abs(source['y'] - target['y'])})
 
     destination = Path(request.config.getoption('output'))
-    for identity in ('discovered-track-pool', 'vibe-mixes', 'clusters', 'road-trip', 'albums', 'taste-page'):
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / 'model-map-review-runtime.json').write_text(json.dumps({
+        'relationships': relationships,
+        'browser': page.context.browser.version,
+        'asset_version': page.locator('meta[name="app-asset-version"]').get_attribute('content'),
+    }, indent=2))
+    for identity in ('discovered-track-pool', 'vibe-mixes', 'clusters', 'road-trip', 'similar-songs', 'albums', 'taste-page'):
         root.evaluate('''(root, id) => {
           const graph = root.modelGraph;
           const node = graph.graphData().nodes.find(item => item.id === id);
@@ -680,12 +986,20 @@ def test_new_track_discovery_traces_both_prepared_fresh_sources(live_app, page, 
     page.screenshot(path=str(destination / 'model-force-track-discovery-fresh-details-1440.png'))
 
 
-def test_force_graph_survives_navigation_and_keyboard_inspection(live_app, page):
+def test_force_graph_survives_navigation_and_keyboard_inspection(live_app, page, request):
+    audit_bounds = []
+
+    def record_audit_bounds():
+        audit_bounds.append(page.locator('.audit-tabs').bounding_box())
+
     def open_tool(name):
+        if not page.locator('.audit-tabs').count():
+            tools = page.get_by_role('button', name='Tools', exact=True)
+            if tools.get_attribute('aria-expanded') != 'true':
+                tools.click()
+            page.locator('.tools-pop').get_by_role('link', name='Audit', exact=True).click()
+        page.locator('.audit-tabs').get_by_role('link', name=name, exact=True).click()
         tools = page.get_by_role('button', name='Tools', exact=True)
-        if tools.get_attribute('aria-expanded') != 'true':
-            tools.click()
-        page.get_by_role('link', name=name, exact=True).click()
         expect(tools).to_have_attribute('aria-expanded', 'false')
         expect(page.locator('.tools-pop')).to_be_hidden()
 
@@ -693,11 +1007,19 @@ def test_force_graph_survives_navigation_and_keyboard_inspection(live_app, page)
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.goto(live_app + '/network')
+    record_audit_bounds()
     inspect(page, 'rememberDocument')
     open_tool('Model map')
     expect(page.locator('#mm-canvas canvas')).to_have_count(1)
     settled(page)
     assert inspect(page, 'sameDocument')
+    record_audit_bounds()
+    page.screenshot(path=Path(request.config.getoption('output')) / 'audit-model-map.png')
+    open_tool('Schema map')
+    expect(page.locator('#schema-map')).to_be_visible()
+    record_audit_bounds()
+    page.screenshot(path=Path(request.config.getoption('output')) / 'audit-schema-map.png')
+    open_tool('Model map')
     page.get_by_label('Find a model or feature').fill('MusiCNN')
     page.keyboard.press('ArrowDown')
     page.keyboard.press('Enter')
@@ -705,6 +1027,14 @@ def test_force_graph_survives_navigation_and_keyboard_inspection(live_app, page)
     page.keyboard.press('Escape')
     open_tool('Network')
     expect(page.get_by_role('heading', name='Network log', exact=True)).to_be_visible()
+    record_audit_bounds()
+    page.screenshot(path=Path(request.config.getoption('output')) / 'audit-network.png')
+    open_tool('Action Log')
+    expect(page.get_by_role('heading', name='Action Log', exact=True)).to_be_visible()
+    record_audit_bounds()
+    page.screenshot(path=Path(request.config.getoption('output')) / 'audit-action-log.png')
+    assert all(abs(bounds[key] - audit_bounds[0][key]) <= 1
+               for bounds in audit_bounds[1:] for key in ('x', 'y', 'width')), audit_bounds
     open_tool('Model map')
     expect(page.locator('#mm-canvas canvas')).to_have_count(1)
     page.get_by_label('Find a model or feature').fill('DeepSeek')
@@ -717,10 +1047,10 @@ def test_force_graph_survives_navigation_and_keyboard_inspection(live_app, page)
     search.fill('Complete this playlist')
     search.press('Enter')
     completion = page.get_by_role('dialog', name='Complete a playlist', exact=True)
-    expect(completion.get_by_text('Open a playlist and scroll below its tracks to Complete this playlist.', exact=True)).to_be_visible()
+    expect(completion.get_by_text('Open a playlist and scroll to Complete this playlist.', exact=True)).to_be_visible()
     page.keyboard.press('Escape')
     search.fill('Comfort listening')
-    search.press('Enter')
+    page.locator('#mm-results').get_by_role('button', name='Ranked library pools').click()
     pools = page.get_by_role('dialog', name='Ranked library pools', exact=True)
     expect(pools).to_be_visible()
     for label in ('More in your wheelhouse', 'From your catalog', 'Comfort listening',

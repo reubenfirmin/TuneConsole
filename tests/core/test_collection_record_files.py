@@ -83,21 +83,17 @@ def test_collection_interruption_retains_the_prior_checkpoint_and_pending_record
         assert read(restarted, workflow) == prior
         save(restarted, workflow, second, 30)
         assert read(restarted, workflow)['marker'] == 'second'
-        reference = next(row for row in collection_recovery.references(restarted.conn)
-                         if row[2] == {'radio': 'radio-session', 'playlist': 'playlist-recipe',
-                                       'sync': 'library-sync'}[workflow])
         selected = restarted.conn.execute('SELECT * FROM collection_file_writes ORDER BY id DESC LIMIT 1').fetchone()
         assert selected['file_status'] == 'ready'
-        assert Path(reference[3]).stem == str(selected['id'])
-        assert reference[4] == selected['content_digest']
-        assert Path(reference[3]).stem != selected['content_digest']
+        path = root / 'by-id' / f"{selected['id'] % 256:02x}" / f"{selected['id']}.json"
+        assert path.is_file()
+        assert path.stem != selected['content_digest']
         assert not restarted.conn.execute('PRAGMA foreign_key_check').fetchone()
     finally:
         restarted.conn.close()
 
 
-def test_collection_backup_restores_record_paths_and_legacy_reads_remain_writable(
-        file_consumer_store, tmp_path):
+def test_installed_collection_document_remains_writable_after_restart(file_consumer_store):
     store = file_consumer_store
     account = store.accounts.upsert_account('Owner', None, True)
     save(store, 'radio', dict(version=2, phase='playing', episode_id='episode', identity=account, tracks=[]), 10)
@@ -118,29 +114,15 @@ def test_collection_backup_restores_record_paths_and_legacy_reads_remain_writabl
                            (*installed, recipe))
     assert read(store, 'playlist')['marker'] == 'installed'
     save(store, 'playlist', dict(media='video', marker='updated'), 20)
-    before = list(collection_recovery.references(store.conn))
-    identities = {(row[0], row[1]): collection_recovery.record_id(row[3]) for row in before}
-    assert all(identities.values())
-    ages = {(row[0], row[1]): fao.read(row[3]).info.ctime_ns for row in before}
-
-    store.conn.execute('BEGIN')
-    try:
-        manifest = collection_recovery.export(store.conn, tmp_path / 'backup')
-    finally:
-        store.conn.rollback()
-    clone_path = tmp_path / 'restored.db'
-    with closing(sqlite3.connect(clone_path)) as destination:
-        store.conn.backup(destination)
-    restored = Store(clone_path)
+    before = [tuple(row) for row in store.conn.execute(
+        'SELECT file_address,content_digest,file_status,selected FROM collection_file_writes ORDER BY id')]
+    restored = Store(store._db_path)
     try:
         restored.init_schema()
-        collection_recovery.restore(restored.conn, manifest)
         assert all(read(restored, name) == read(store, name) for name in ('radio', 'playlist', 'sync'))
         assert restored.road_trip.get_road_trip_draft(trip) == draft
-        for table, identity, _, filename, _, _ in collection_recovery.references(restored.conn):
-            assert collection_recovery.record_id(filename) == identities[table, identity]
-            assert Path(filename).is_relative_to(collection_recovery.directory(restored.conn))
-            assert fao.read(filename).info.ctime_ns == ages[table, identity]
+        assert [tuple(row) for row in restored.conn.execute(
+            'SELECT file_address,content_digest,file_status,selected FROM collection_file_writes ORDER BY id')] == before
         assert not restored.conn.execute('PRAGMA foreign_key_check').fetchone()
     finally:
         restored.conn.close()

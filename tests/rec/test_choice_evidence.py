@@ -11,7 +11,7 @@ def offer(store, identity="menu", episode="episode", now=100):
 
 
 def test_mix_menu_publication_owns_the_serving_connection(store, monkeypatch):
-    from yt_playlist.core import mix_choices
+    from yt_playlist.repos import mix_choices
 
     observed = []
     original = mix_choices.insert_menu
@@ -167,11 +167,12 @@ def test_prepared_context_reference_survives_maintenance_and_issues_exact_captur
     assert changed != reference
     artifacts = store.rec_ledger.evidence().records('artifact')
     assert len(artifacts) == 3  # Two small manifests share one large basis component.
+    radio = {'tuning': {'theme': .5}}
     oid = choices.issue(store, 'radio', [{'id': 'branch', 'score': 1}], 101,
-        context={**reference, 'radio': {'fingerprint': 'actual-direction-pool'}})
+        context={**reference, 'radio': radio})
     ledger = store.rec_ledger.evidence()
     capture = choices.resolve_context(store, {'artifact': ledger.get('opportunity', oid)['context']})
-    assert capture == {**context, 'radio': {'fingerprint': 'actual-direction-pool'}}
+    assert capture == {**context, 'radio': radio}
 
 
 def test_unchanged_home_retry_skips_inventory_and_preserves_memo_dependencies(store, monkeypatch):

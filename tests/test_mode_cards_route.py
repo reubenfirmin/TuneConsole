@@ -6,7 +6,7 @@ from html import unescape
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from yt_playlist.rec import home_cards, home_prepared, journeys, mode_surfaces
+from yt_playlist.rec import home_cards, journeys, mode_surfaces, taste_analysis
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
@@ -37,14 +37,7 @@ def prepare_home(store, now=1000.0):
     if (not store.recommendations.head('home') and not store.recommendations.head('fresh')
             and store.rec_query.library_keys()):
         assert mode_surfaces.prepare_bundles(store, now) is not None
-    # The worker continues bounded preparation slices. A cold slice can finish
-    # its reusable inputs without yet publishing a menu, especially during
-    # tuning expiry; give the fixture the same bounded continuation.
-    for _ in range(3):
-        if home_prepared.prepare(store, now) is not None:
-            break
-    else:
-        raise AssertionError('Home did not publish after three preparation slices')
+    taste_analysis.prepare_library_summary(store, now)
 
 
 def _seed_bundles(store):
@@ -113,7 +106,7 @@ def test_cards_route_renders_mode_cards(store, home_routes_only, monkeypatch):
     responses = store.rec_ledger.evidence().records('response')
     assert len(responses) == 1 and responses[0]['kind'] == 'visible'
     assert responses[0]['option_id'] == recipes[0]['option_id']
-    assert not store.conn.execute('SELECT 1 FROM rec_served_impressions').fetchone()
+    assert store.rec_ledger.repository.impression_count() == 0
     discoveries = store.discovery.get_discovered_tracks()
     assert discoveries and all(row['offered_count'] == 0 for row in discoveries)
 
@@ -138,31 +131,22 @@ def test_mix_choice_capture_failure_keeps_playable_cards_and_logs(
     assert calls[0][1] and all(option['id'] for option in calls[0][1])
     assert response.status_code == 200
     assert 'Song' in response.text and 'class="gen-play"' in response.text
-    assert re.findall(r'data-vid="([^"]+)"', response.text)
+    from html import unescape
+    selections = re.findall(r"data-tracks='([^']+)'", response.text)
+    assert selections and all(json.loads(unescape(selected)) for selected in selections)
     assert 'controlled mix-choice capture failure' not in response.text
     failures = [record for record in caplog.records if record.message == 'Mix choice capture failed']
     assert len(failures) == 1
     assert isinstance(failures[0].exc_info[1], OSError)
-    assert not store.conn.execute('SELECT 1 FROM rec_served_impressions').fetchone()
-
-
-def _publish_mode_menu(store, now, monkeypatch):
-    # HTTP consumers use the full original pools and actual card completion.
-    # Enumerating every alternative menu belongs to worker preparation tests.
-    cards = mode_surfaces.assemble_cards(store, now, 0)
-    protos = [home_cards._complete_card(store, card, now, 0, None, None) for card in cards]
-    result = home_cards.CardsResult(protos, [{'proto': proto, 'pool': None} for proto in protos],
-                                   None, None, [], [], 0, None)
-    publish_cards(store, result, now)
-    serve_ranked_result(monkeypatch, protos)
-    return cards
+    assert store.rec_ledger.repository.impression_count() == 0
 
 
 def test_mix_regeneration_submits_and_closes_the_requesting_views_offer(store, monkeypatch):
     from html import unescape
     from yt_playlist.rec import choice_evidence
-    _seed_bundles(store)
-    _publish_mode_menu(store, 1000, monkeypatch)
+    seed_modes(store, 1, 2)
+    payload = publish_menu(store, prefix='song', count=2, mode_ids=(1, 2))
+    serve_ranked_result(monkeypatch, payload['menus'][0]['protos'])
     with prepared_client(store, background_work=False) as client:
         first = client.get('/home/cards')
         match = re.search(r'hx-vals=\'([^\']*opportunity_id[^\']*)\'', first.text)
@@ -212,20 +196,20 @@ def test_mode_card_recipe_carries_a_journey(store, monkeypatch):
 
 
 def test_fresh_mode_card_recipe_retains_lane(store, monkeypatch):
-    bundles = _seed_bundles(store)
-    publish_bundles(store, {
-        **{mid: {'fresh': bucket['fresh']} for mid, bucket in bundles.items()},
-        '_meta': {'full_pools': True},
-    }, 1)
-    # Preserve real mode selection, recipe completion and HTTP serialization.
-    # Preparing every Home menu is a separate worker obligation.
-    cards = _publish_mode_menu(store, 1, monkeypatch)
-    assert cards and all(card['lane'] == 'fresh' for card in cards)
+    fresh = [{'key': f'fresh {i}|artist {i}', 'video_id': f'v{i}',
+              'title': f'Fresh {i}', 'artist': f'Artist {i}', 'genre': 'house'}
+             for i in range(4)]
+    seed_publication_subjects(store, fresh, discoveries=[track['key'] for track in fresh])
+    proto = home_cards._complete_card(store, {
+        'lane': 'fresh', 'group_id': 'house-group', 'mode_id': 1,
+        'label': 'Fresh songs', 'ranker': 'lane', 'tracks': fresh}, 1, 0, None, None)
+    serve_ranked_result(monkeypatch, [proto])
     with prepared_client(store, now=1, background_work=False) as client:
         response = client.get("/home/cards")
     assert response.status_code == 200
     recipe = json.loads(re.search(r"data-recipe='([^']*)'", response.text)[1])
-    assert recipe["model"] == "mode" and recipe["lane"] == "fresh"
+    assert recipe["model"] == "musical-group" and recipe["lane"] == "fresh"
+    assert recipe["group_id"] == "house-group"
 
 
 def test_cards_route_ok_when_empty(store):
@@ -239,7 +223,8 @@ def test_live_tuning_renders_object_tracks_and_captures_the_offer(store, monkeyp
     from yt_playlist.rec import choice_evidence, stored_home
     from yt_playlist.rec.surfaces import ForYouItem
     proto = {"lane": "wheelhouse", "label": "More in your wheelhouse", "name": "Mix", "note": "",
-             "tracks": [ForYouItem(f"Song {i}", f"Artist {i}", "", f"v{i}", None, 0, "reason", key=f"k{i}")
+             "tracks": [ForYouItem(f"Song {i}", f"Artist {i}", "", f"v{i}", "artwork" if i == 0 else None,
+                                  0, "reason", key=f"k{i}")
                         for i in range(4)],
              "feedback_surface": None}
     seed_publication_subjects(store, [dict(key=f'k{i}', title=f'Song {i}', artist=f'Artist {i}',
@@ -261,12 +246,14 @@ def test_live_tuning_renders_object_tracks_and_captures_the_offer(store, monkeyp
         assert r.status_code == 200
         assert "Song" in r.text and "Mix" in r.text
         assert calls == ['wheelhouse', 'wheelhouse']
-        assert re.findall(r'data-key="([^"]+)"', r.text) == [f'k{i}' for i in range(4)]
+        selection = json.loads(unescape(re.search(r"data-tracks='([^']+)'", r.text)[1]))
+        assert [track['key'] for track in selection] == [f'k{i}' for i in range(4)]
         recipe = json.loads(unescape(re.search(r"data-recipe='([^']*)'", r.text)[1]))
         offered = choice_evidence.opportunity(store, recipe['opportunity_id'])
         assert recipe['option_id'] == recipe['experiment_id']
         assert [option['id'] for option in offered['options']] == [recipe['experiment_id']]
         assert offered['options'][0]['assignment'] is None
+        assert offered['recurring']['options'][recipe['option_id']]['artwork'] == ['artwork', 'v1', 'v2', 'v3']
         r = client.get("/home/cards")
         assert r.status_code == 200
         assert "Song" in r.text and "Mix" in r.text
@@ -292,29 +279,17 @@ def test_prepared_mode_card_copies_keep_sql_and_files_private(
         template.restore(other)
         assert len({id(owner.conn) for owner in (store, other, template.source)}) == 3
         assert len({owner._evidence_key for owner in (store, other, template.source)}) == 3
-        expected = template.source.rec_proposals.get_proposals(home_prepared.SURFACE)
-        assert home_prepared._valid(expected)
-        assert store.rec_proposals.get_proposals(home_prepared.SURFACE) == expected
-        assert other.rec_proposals.get_proposals(home_prepared.SURFACE) == expected
+        expected = taste_analysis.library_summary(template.source)
+        assert taste_analysis.library_summary(store) == expected
+        assert taste_analysis.library_summary(other) == expected
         assert {mode['mode_id'] for mode in store.modes.list_modes()} == {1, 2}
 
-        def bodies(owner):
-            return {tuple(row[:3]): Path(row[3]) for row in owner.conn.execute(
-                "SELECT p.value->>'id',p.value->>'surface',f.value->>2,f.value->>3 "
-                "FROM prepared_display_manifests p,json_each(p.value,'$.files') f WHERE p.key GLOB 'prepared_home:*'")}
-
-        original, first, second = (bodies(owner) for owner in (template.source, store, other))
-        assert original and original.keys() == first.keys() == second.keys()
-        before = {key: path.read_bytes() for key, path in original.items()}
-        for key, path in original.items():
-            assert first[key].read_bytes() == second[key].read_bytes() == before[key]
-            assert not path.samefile(first[key]) and not path.samefile(second[key])
-            assert not first[key].samefile(second[key])
+        heads = template.source.recommendations.heads()
+        assert heads == store.recommendations.heads() == other.recommendations.heads()
         store.settings.set_setting('mode_cards_private', 'changed')
-        store.rec_proposals.put_proposals(home_prepared.SURFACE, {**expected, 'built_at': 1001}, 1001)
-        assert store.rec_proposals.get_proposals(home_prepared.SURFACE)['built_at'] == 1001
+        store.rec_proposals.publish_library_taste_summary({**expected, 'private': True}, 1001)
+        assert taste_analysis.library_summary(store)['private']
         for owner in (other, template.source):
             assert owner.settings.get_setting('mode_cards_private') is None
-            assert owner.rec_proposals.get_proposals(home_prepared.SURFACE) == expected
-        assert {key: path.read_bytes() for key, path in original.items()} == before
-        assert {key: path.read_bytes() for key, path in second.items()} == before
+            assert taste_analysis.library_summary(owner) == expected
+        assert template.source.recommendations.heads() == other.recommendations.heads() == heads

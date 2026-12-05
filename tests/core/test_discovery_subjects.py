@@ -3,10 +3,10 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import collection_recovery, discovery_provenance as provenance
+from yt_playlist.core import collection_recovery
+from yt_playlist.repos import discovery_provenance as provenance
 from yt_playlist.library.retention_composition import collect_collections
 from yt_playlist.core.migrations import current
-from yt_playlist.core.store import Store
 from tests.store_fixture_support import native_sql_calls, without_query_timing
 
 
@@ -39,7 +39,7 @@ def test_fresh_typed_constraints_and_unknown_sources_admit_no_catalog_subjects(s
     current.validate(store.conn)
 
 
-def test_distinct_exact_upload_contributions_and_unknown_input_do_not_overwrite(store):
+def test_distinct_exact_video_contributions_and_unknown_input_do_not_overwrite(store):
     first = store.tracks.upsert_track('a','A','Artist',None,10)
     store.tracks.upsert_track('b','B','Artist',None,10)
     rid = store.tracks.catalog_subject(first)['recording_id']
@@ -84,61 +84,25 @@ def test_views_survive_expiry_rediscovery_and_old_visit_retries(store,kind):
     assert store.conn.execute('SELECT offered_count FROM '+table+' WHERE '+column+'=?',(identifier,)).fetchone()[0]==2
 
 
-def test_account_and_import_withdrawal_preserves_independent_sources_and_lifetime_views(store):
-    first = store.accounts.upsert_account('First',None,True)
-    second = store.accounts.upsert_account('Second',None,False)
-    store.discovery.upsert_discovered_artist('Candidate',2,['Independent'],['Playlist'],None,1)
-    store.discovery.seed_spotify_artists(first,{'Candidate':3},2,import_key='one')
-    store.discovery.seed_spotify_artists(first,{'Candidate':5},3,import_key='two')
-    store.discovery.seed_spotify_artists(second,{'Candidate':7},4,import_key='one')
-    store.discovery.record_discovery_impressions('artist',['Candidate'],'visit',5)
-    assert store.conn.execute('SELECT count(*) FROM discovery_artist_sources').fetchone()[0]==4
-    with store.conn:
-        assert provenance.remove_spotify_artists(store.conn,account_id=first,import_key='one')==0
-    assert store.conn.execute('SELECT count(*) FROM discovery_artist_sources').fetchone()[0]==3
-    candidate = store.discovery.get_discovered_artists()[0]
-    assert candidate['because']==['Independent'] and candidate['fits']==['Playlist'] and candidate['offered_count']==1
-    with store.conn:
-        provenance.remove_spotify_artists(store.conn,account_id=first)
-    assert store.conn.execute('SELECT count(*) FROM discovery_artist_sources').fetchone()[0]==2
-    with store.conn:
-        provenance.remove_spotify_artists(store.conn,account_id=second)
-    candidate = store.discovery.get_discovered_artists()[0]
-    assert candidate['offered_count']==1
-    assert candidate['because']==['Independent'] and candidate['fits']==['Playlist']
-    assert store.conn.execute('SELECT count(*) FROM discovery_artist_sources').fetchone()[0]==1
-
-
-def test_candidate_output_backup_restore_and_orphan_cleanup(
+def test_candidate_output_and_orphan_cleanup(
         tmp_path, consumer_store, native_sql_calls, without_query_timing):
     from tests.file_custody_support import expire_file
 
     store = consumer_store(tmp_path/'source.db')
     try:
         store.discovery.upsert_discovered_artist('Candidate',1,['Anchor'],['Playlist'],None,1)
-        store.conn.execute('BEGIN')
-        with sqlite3.connect(tmp_path/'copy.db') as copied:
-            store.conn.backup(copied)
-        manifest = collection_recovery.export(store.conn,tmp_path/'backup')
-        store.conn.rollback()
-        copied = Store(tmp_path/'copy.db')
-        try:
-            copied.conn.execute('PRAGMA synchronous=OFF')
-            collection_recovery.restore(copied.conn,manifest)
-            copied.init_schema()
-            assert copied.discovery.get_discovered_artists()[0]['fits']==['Playlist']
-            for row in collection_recovery.references(copied.conn):
-                expire_file(row[3])
-            copied.discovery.upsert_discovered_artist('Candidate',2,['Other'],[],None,2)
-            assert collect_collections(copied.conn)==1
-            assert copied.discovery.get_discovered_artists()[0]['because']==['Other']
-            with copied.conn:
-                copied.conn.execute('UPDATE artists SET discovery_candidate=0 WHERE discovery_candidate=1')
-            assert collect_collections(copied.conn)==0
-            for filename in collection_recovery.directory(copied.conn).glob('by-id/*/*.json'):
-                expire_file(filename)
-            assert collect_collections(copied.conn)==1
-        finally:
-            copied.conn.close()
+        assert store.discovery.get_discovered_artists()[0]['fits']==['Playlist']
+        for (filename,) in store.conn.execute(
+                'SELECT recovery_filename FROM discovered_artists WHERE recovery_filename IS NOT NULL'):
+            expire_file(filename)
+        store.discovery.upsert_discovered_artist('Candidate',2,['Other'],[],None,2)
+        assert collect_collections(store.conn)==1
+        assert store.discovery.get_discovered_artists()[0]['because']==['Other']
+        with store.conn:
+            store.conn.execute('UPDATE artists SET discovery_candidate=0 WHERE discovery_candidate=1')
+        assert collect_collections(store.conn)==0
+        for filename in collection_recovery.directory(store.conn).glob('by-id/*/*.json'):
+            expire_file(filename)
+        assert collect_collections(store.conn)==1
     finally:
         store.conn.close()

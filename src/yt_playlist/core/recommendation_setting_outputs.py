@@ -2,7 +2,10 @@
 import json
 import math
 
-from . import home_outputs, recommendation_outputs as files, policy_documents, radio_policy_roots, worker_settings
+from yt_playlist.core import recommendation_outputs as files
+from yt_playlist.core.file_collection import retained_reader
+from yt_playlist.repos import worker_settings
+from yt_playlist.repos import radio_reads
 
 KEYS = frozenset({'radio_seed_offer', 'rec_autotune_result'})
 OWNERS = {surface: owner for owner, (_, surface) in files.SAVED_OUTPUTS.items()}
@@ -21,10 +24,17 @@ def prepare(key, raw):
     if key == 'radio_seed_offer':
         if not isinstance(value, dict) or not isinstance(value.get('tracks', []), list) or len(value.get('tracks', [])) > 1000:
             raise ValueError('Invalid saved Radio seed offer')
-        if any(not isinstance(track, dict) or not isinstance(track.get('video_id'), str) or not track['video_id']
-               for track in value.get('tracks', [])):
-            raise ValueError('Radio seed has no exact video reference')
-        home_outputs.policy_references(value)
+        for track in value.get('tracks', []):
+            if not isinstance(track, dict):
+                raise ValueError('Invalid Radio seed')
+            recording = track.get('recording_id')
+            canonical = (type(recording) is int and 0 < recording < 2 ** 63
+                         and isinstance(track.get('key'), str) and bool(track['key']))
+            # Installed offers can still identify a YouTube source. New offers carry
+            # the recording, including songs with no YouTube source.
+            video = track.get('video_id')
+            if not canonical and not (isinstance(video, str) and video):
+                raise ValueError('Radio seed has no recording identity')
         menu = value.get('menu_id')
         if menu is not None and (not isinstance(menu, str) or not 0 < len(menu.encode()) <= 4096):
             raise ValueError('Invalid saved seed menu identity')
@@ -42,8 +52,7 @@ def prepare(key, raw):
 
 def prepare_record(key, raw):
     value, observed, encoded = prepare(key, raw)
-    return {'value': value, 'observed': observed, 'encoded': encoded,
-            'policies': home_outputs.policy_references(value) if key == 'radio_seed_offer' else ()}
+    return {'value': value, 'observed': observed, 'encoded': encoded}
 
 
 def put(conn, values):
@@ -52,7 +61,7 @@ def put(conn, values):
     if set(values) - KEYS:
         raise ValueError('Unknown saved recommendation owner')
     prepared = {key: prepare_record(key, raw) if raw else None for key, raw in values.items()}
-    with policy_documents.retained_reader(files.directory(conn)):
+    with retained_reader(files.directory(conn)):
         durable = {key: files.publish(files.directory(conn), output['encoded'])
                    for key, output in prepared.items() if output is not None}
         register(conn, prepared, durable)
@@ -71,17 +80,17 @@ def register(conn, prepared, durable):
         if key == 'radio_seed_offer':
             menu = value.get('menu_id')
             run = (value.get('comparison') or {}).get('run_id')
-            known = run is not None and conn.execute('SELECT 1 FROM rec_model_selection_runs WHERE id=?', (run,)).fetchone()
-            roots = radio_policy_roots.encode(conn, output['policies'])
+            known = run is not None and radio_reads.selection_run_exists(conn, run)
             subjects = []
             for position, track in enumerate(value.get('tracks', [])):
-                video = track['video_id']
-                row = conn.execute('SELECT id FROM track_sources WHERE video_id=? ORDER BY id LIMIT 1', (video,)).fetchone()
-                subjects.append(dict(position=position, video_id=video, entry_id=row[0] if row else None,
-                                     resolution_reason=None if row else 'missing_entry'))
+                video = track.get('video_id')
+                source_id = radio_reads.seed_source_id(conn, video) if video else None
+                subjects.append(dict(position=position, video_id=video, entry_id=source_id,
+                                     recording_id=track.get('recording_id'),
+                                     resolution_reason=None if source_id is not None else 'missing_entry'))
             document.update(menu_id=menu, comparison_run_id=run, run_ref=run if known else None,
                             run_resolution=None if run is None or known else 'missing_run',
-                            policy_roots=json.loads(roots), seed_subjects=subjects)
+                            seed_subjects=subjects)
         else:
             document['observed_at'] = observed
         worker_settings.save(conn, setting, json.dumps(document, allow_nan=False))
@@ -93,7 +102,7 @@ def reference(conn, key):
 
 
 def get(conn, key, default=None):
-    with policy_documents.retained_reader(files.directory(conn)):
+    with retained_reader(files.directory(conn)):
         row = reference(conn, key)
         if row is None:
             return default

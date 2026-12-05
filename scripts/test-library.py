@@ -35,13 +35,16 @@ def check_runtime(manager):
         raise ValueError('Local runtime does not match uv.lock; run build-runtime explicitly')
 
 
-def pytest_checks(manager, arguments, report, selection):
+def pytest_checks(manager, arguments, report, selection, *, media_root=None):
     collection = report / 'collection'
     extra = ['-p', 'tests.library_image.pytest_plugin', '-n', '0', '-o', 'cache_dir=/tmp/pytest-cache',
              '--fixture-root=/tmp/pytest-fixtures', '--junitxml=/reports/pytest.xml']
+    if not any(arg == '--output' or arg.startswith('--output=') for arg in arguments):
+        # Each container has its own disposable /tmp; /worktree is read-only.
+        extra.append('--output=/tmp/playwright-output')
     code = manager.execute(['-m', 'pytest', *arguments, *extra, '--collect-only',
                             '--library-collection-report=/reports/nodes.json'], report=collection,
-                           readonly=True, **selection)
+                           readonly=True, media_root=media_root, **selection)
     if code:
         return code
     nodes = json.loads((collection / 'nodes.json').read_text())
@@ -52,7 +55,7 @@ def pytest_checks(manager, arguments, report, selection):
         print(f'[{index + 1}/{len(nodes)}] {node}', flush=True)
         destination = report / f'test-{index + 1:04}'
         code = manager.execute(['-m', 'pytest', *arguments, *extra, '--library-node-id=' + node],
-                               report=destination, **selection)
+                               report=destination, media_root=media_root, **selection)
         results.append(dict(nodeid=node, returncode=code, report=str(destination)))
         (report / 'tests.json').write_text(json.dumps(results, indent=2) + '\n')
         if code:
@@ -75,6 +78,7 @@ def main(argv=None):
     run.add_argument('--schema', type=int, help='Select by installed regular schema version')
     run.add_argument('--report', type=Path)
     run.add_argument('--readonly', action='store_true')
+    run.add_argument('--media-root', type=Path, help='Mount this local music folder read-only at its host path')
     run.add_argument('arguments', nargs=argparse.REMAINDER)
     gc = actions.add_parser('gc', help='Preview abandoned work and old unpinned generations')
     gc.add_argument('--delete', action='store_true')
@@ -115,15 +119,19 @@ def main(argv=None):
                 parser.error('Select test files instead of directories')
         check_runtime(manager)
         report = (args.report or ROOT / 'build/test-reports/library-images' / ('run-' + uuid.uuid4().hex)).resolve()
+        media_root = args.media_root.resolve(strict=True) if args.media_root else None
+        if media_root is not None and not media_root.is_dir():
+            parser.error('--media-root must name a directory')
         selection = dict(baseline=args.baseline, source=args.source, schema=args.schema)
         # Select one baseline for the run. An explicit refresh can replace it.
         with manager.pinned(**selection) as (metadata, _held):
             selection = dict(baseline=metadata['id'])
             if arguments[0] == 'pytest':
-                return pytest_checks(manager, arguments[1:], report, selection)
+                return pytest_checks(manager, arguments[1:], report, selection, media_root=media_root)
             if arguments[0] in ('python', 'python3'):
                 arguments = arguments[1:]
-            return manager.execute(arguments, report=report, readonly=args.readonly, **selection)
+            return manager.execute(arguments, report=report, readonly=args.readonly,
+                                   media_root=media_root, **selection)
     return 0
 
 

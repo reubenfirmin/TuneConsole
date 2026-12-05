@@ -9,13 +9,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
-from tests.genre_catalog_support import bound_shipped_catalog
 from tests.home_fixture_support import home_routes_only, install_home_routes
 from tests.prepared_fixture_support import capture_template, prepared_template
 from tests.recommendation_support import publish_bundles, seed_library_favorites, seed_publication_subjects
-from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, native_sql_calls
-from yt_playlist.core import genre_identity
-from yt_playlist.rec import choice_evidence, home_cache, home_prepared, home_themes, measurement, mode_surfaces
+from tests.store_fixture_support import bounded_consumer_schema
+from yt_playlist.rec import choice_evidence, home_prepared, home_themes, measurement, mode_surfaces, taste_analysis
 from yt_playlist.util import genre_map
 from yt_playlist.util.matching import identity_key
 from yt_playlist.rec import home_cards as home
@@ -24,12 +22,11 @@ pytestmark = pytest.mark.usefixtures('unlocked_home_controls')
 
 
 @pytest.fixture(autouse=True)
-def disable_periodic_library_sync(request, monkeypatch):
-    if 'backfill_library' not in request.fixturenames:
-        from yt_playlist.web import app as webapp
-
-        monkeypatch.setattr(webapp, '_background_sync_loop', lambda *args, **kwargs: None)
-        monkeypatch.setattr(webapp, 'BACKGROUND_WORK', False)
+def disable_periodic_library_sync(monkeypatch):
+    from yt_playlist.web import app as webapp
+    from yt_playlist.web.background_jobs import BackgroundJobs
+    monkeypatch.setattr(BackgroundJobs, '_sync', lambda *_: None)
+    monkeypatch.setattr(webapp, 'BACKGROUND_WORK', False)
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -42,11 +39,10 @@ def isolated_template_home(tmp_path_factory):
 
 
 def test_http_genre_input_keeps_current_schema_and_snapshot_guards(_pristine_current_schema):
-    from yt_playlist.core.migrations import current, regular
+    from yt_playlist.core.migrations import regular
 
     conn = _pristine_current_schema
     assert conn.execute('PRAGMA query_only').fetchone()[0] == 1
-    assert conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == current.VERSION
     assert regular.validate(conn) == len(regular.CHANGES)
     assert 'CREATE TEMP TRIGGER' in conn._revision_script
 
@@ -97,7 +93,7 @@ def genre_control_candidates(genre_controls_schema):
 def test_genre_control_candidates_keep_all_four_lanes_and_the_real_typed_head(genre_control_candidates):
     template = genre_control_candidates
     assert template.source.recommendations.head('home')
-    assert template.source.rec_proposals.get_proposals(home_prepared.SURFACE) is None
+    assert template.source.rec_proposals.get_proposals('home_prepared') is None
     assert template.source.conn.execute('SELECT count(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 24
     for mid in map(str, range(6)):
         assert set(template.bundles[mid]) == set(mode_surfaces.CARD_SURFACES)
@@ -113,7 +109,8 @@ def genre_controls_template(genre_control_candidates):
 
 def test_genre_controls_input_keeps_four_real_recordings_per_family_and_prepared_menu(genre_controls_template):
     template = genre_controls_template
-    assert home_prepared._valid(home_cache.read(template.source, home_prepared.SURFACE))
+    assert template.source.recommendations.head('home')
+    assert template.source.rec_proposals.library_taste_summary()
     assert template.source.conn.execute('SELECT count(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 24
     assert len(template.source.modes.list_modes(active_only=True)) == 6
     for mid in map(str, range(6)):
@@ -135,9 +132,6 @@ def template_bytecode(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def genre_routes(request, monkeypatch):
-    if 'backfill_library' in request.fixturenames:
-        yield
-        return
     request.getfixturevalue('home_routes_only')
     with genre_route_context(monkeypatch, request.getfixturevalue('template_bytecode')):
         yield
@@ -176,28 +170,20 @@ def genre_route_context(monkeypatch, template_bytecode):
 
 
 def _publish_menu(store, now):
-    # Publish the real genre selection once. Worker snapshot coordination,
-    # discovery summaries and alternative-menu enumeration belong to
-    # test_home_prepared, rather than every HTTP genre-control scenario.
+    # The request assembles cards from these ranks and the current summary.
+    taste_analysis.prepare_library_summary(store, now)
     with store.read_view() as reader:
-        result = home.HomeCards(reader, home_prepared._NoJobs(), logging.getLogger(__name__)).cards(
+        result = home.HomeCards.live(reader, home_prepared._NoJobs(), logging.getLogger(__name__),
+                                     taste_analysis.library_summary(reader)).cards(
             home.CardsRequest(now, record=False))
-        tuning = home_prepared.tuning_key(reader, now)
-    home_prepared.remember(store, None, result, now, tuning=tuning)
-    payload = home_cache.read(store, 'home_tuned')
-    assert home_prepared._valid(payload)
-    home_cache.put(store, home_prepared.SURFACE, payload, now)
-    home_cache.put(store, 'home_tuned', {}, now)
-    home_cache.put(store, 'home_choice', {}, now)
-    store.rec_proposals.publish_library_taste_summary({**payload['fingerprint'],
-        'genre_options': payload['genre_options'], 'genre_plays': {}}, now)
+    return {'menus': [{'protos': result.protos, 'slots': result.slots}]}
 
 
 def _client(store, now=1000.0, *, prepare=True):
     from yt_playlist.web.app import create_app
 
     identity = store.accounts.upsert_account('main', None, True)
-    if prepare and not home_prepared._valid(home_cache.read(store, home_prepared.SURFACE)):
+    if prepare and not store.rec_proposals.library_taste_summary():
         _publish_menu(store, now)
     return TestClient(create_app(store, lambda: {identity: FakeClient()},
                                 now_fn=lambda: now, background_work=False),
@@ -225,9 +211,6 @@ def install_genre_http_inputs(monkeypatch):
 
     monkeypatch.setattr(home, '_complete_card', complete)
     monkeypatch.setattr(choice_evidence, 'present', lambda *args, **kwargs: None)
-    monkeypatch.setattr(measurement, 'serving_policy', lambda owner, now, **kwargs:
-        ('genre-http-inputs', {'schema': 4, 'algorithm': 'genre-http-fixture',
-                             'genres': owner.rec_proposals.get_proposals('home_genre_request')}))
 
 
 def seed_genres(store, *, genres=None, tracks_per_lane=20, fresh=True, publish=True):
@@ -243,26 +226,6 @@ def seed_genres(store, *, genres=None, tracks_per_lane=20, fresh=True, publish=T
     if publish:
         publish_bundles(store, bundles, 1.0)
     return bundles
-
-
-@pytest.fixture(scope='module')
-def backfill_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
-
-
-@pytest.fixture
-def backfill_library(tmp_path, monkeypatch, backfill_schema, native_sql_calls):
-    # Keep all six modes, four lanes and twenty distinct recordings per lane.
-    # Each case publishes its modified pools itself; an earlier publication
-    # and a second Store/template/file copy are unrelated consumer setup.
-    bound_shipped_catalog(monkeypatch, ('jazz', 'techno', 'trance', 'indie rock', 'ambient', 'classical'))
-    with _file_consumer_store(tmp_path, backfill_schema) as store:
-        with store.conn:
-            genre_identity.seed_catalog(store.conn)
-        bundles = seed_genres(store, publish=False)
-        assert store.conn.execute('SELECT count(*) FROM recordings').fetchone()[0] == 480
-        yield store, bundles
 
 
 def genre_bundles(store, *, genres=None, tracks_per_lane=20, fresh=True):
@@ -306,7 +269,9 @@ def test_no_alternative_genres_keeps_usable_mixes_and_explains(store):
         assert {lane for lane, _ in cards} == {'wheelhouse', 'explore', 'fresh', 'comfort'}
         for lane, card in cards:
             assert 'hx-post="/home/generate"' in card, lane
-            assert re.search(r'\bdata-vid="[^"]+"', card), lane
+            match = re.search(r"\bdata-tracks='([^']+)'", card)
+            assert match and any(track.get('video_id') or track.get('local_id')
+                                 for track in json.loads(html.unescape(match.group(1)))), lane
 
 
 def test_invalid_genre_request_does_not_advance_rotation(store):
@@ -324,33 +289,6 @@ def test_genre_filter_uses_families_and_artist_fallback(store, monkeypatch):
     assert home_themes.matching_genres(store, items, avoid={genre_map.family("Jazz")}) == [items[-1]]
 
 
-def test_other_genres_never_backfills_the_previous_genres(backfill_library):
-    store, bundles = backfill_library
-    for mid in range(1, 6):
-        bundles[str(mid)] = {}
-    # Thin new-genre buckets used to be topped up with arbitrary general-pool genres.
-    for lane in mode_surfaces.CARD_SURFACES:
-        bundles["0"][lane] = bundles["0"][lane][:4]
-    publish_bundles(store, bundles, 1.0)
-    avoid = {genre_map.family(g) for g in ["Techno", "Trance", "Indie Rock", "Ambient", "Classical"]}
-    cards = mode_surfaces.assemble_cards(store, 1000, 1, avoid_genres=avoid)
-    assert cards
-    assert all(len(card['tracks']) >= 4 for card in cards)
-    assert all(t["genre"] == "Jazz" for c in cards for t in c["tracks"])
-
-
-def test_other_genres_does_not_attribute_a_rethemed_card_to_the_old_mode(backfill_library):
-    store, bundles = backfill_library
-    # The jazz-led mode has enough techno in its bucket to survive a track-only filter.
-    # Showing those leftovers under the jazz mode would teach the wrong theme on a pick.
-    for lane in mode_surfaces.CARD_SURFACES:
-        bundles["0"][lane] += bundles["1"][lane]
-    publish_bundles(store, bundles, 1.0)
-    cards = mode_surfaces.assemble_cards(store, 1000, 1, avoid_genres={genre_map.family("Jazz")})
-    assert cards and all(c["mode_id"] != 0 for c in cards)
-    assert all(t["genre"] != "Jazz" for c in cards for t in c["tracks"])
-
-
 def test_other_genres_uses_current_library_genres_before_rendering(store, genre_controls):
     bundles = genre_controls
     # The worker cached Techno; enrichment has since corrected these tracks to Jazz.
@@ -358,11 +296,9 @@ def test_other_genres_uses_current_library_genres_before_rendering(store, genre_
     generation = store.recommendations.head('home')
     for item in {item['key']: item for items in bundles["1"].values() for item in items}.values():
         assert item['genre'] == 'Techno'
-        entry = store.conn.execute(
-            'SELECT e.id FROM track_sources e JOIN recordings r ON r.id=e.recording_id '
-            'WHERE r.identity_key=?', (item['key'],)).fetchone()
-        assert entry is not None
-        store.tracks.set_track_genre(entry[0], 'Jazz')
+        entry = store.tracks.track_detail(item['video_id'])
+        assert entry['identity_key'] == item['key']
+        store.tracks.set_track_genre(entry['id'], 'Jazz')
     # Do not republish: the real mode and general pools must still carry the
     # stale Techno payload while selection resolves the corrected catalog.
     client = _client(store)
@@ -386,20 +322,6 @@ def test_genre_filter_resolves_library_metadata_without_mutating_candidates(stor
 
     assert len(result) == 1 and result[0]["genre"] == "Techno"
     assert items[0]["genre"] == "Jazz"
-
-
-def test_chosen_genres_filter_backfill_and_keep_mode_attribution(backfill_library):
-    store, bundles = backfill_library
-    for lane in mode_surfaces.CARD_SURFACES:
-        # A jazz-led mode contains techno; a techno-led mode needs general backfill.
-        bundles["0"][lane] += bundles["1"][lane]
-        bundles["1"][lane] = bundles["1"][lane][:4]
-    publish_bundles(store, bundles, 1.0)
-    cards = mode_surfaces.assemble_cards(store, 1000, 1, include_genres={"techno"})
-    assert cards
-    assert all(len(card['tracks']) >= 4 for card in cards)
-    assert all(c["mode_id"] == 1 for c in cards)
-    assert all(t["genre"] == "Techno" for c in cards for t in c["tracks"])
 
 
 def test_chosen_genres_validate_before_advancing_the_menu(store, monkeypatch):
@@ -461,13 +383,13 @@ def skeleton_menu(skeleton_template):
     with skeleton_template.open(':memory:') as store:
         with pytest.MonkeyPatch.context() as patch:
             install_genre_http_inputs(patch)
-            _publish_menu(store, 1000)
-        yield capture_template(store, home_cache.read(store, home_prepared.SURFACE))
+            result = _publish_menu(store, 1000)
+        yield capture_template(store, result)
 
 
 def test_skeleton_menu_keeps_usable_techno_and_the_unfilled_fresh_slot(skeleton_menu):
     payload = skeleton_menu.result
-    assert home_prepared._valid(payload)
+    assert payload['menus']
     assert any(proto['tracks'] and all(t['genre'] == 'Techno' for t in proto['tracks'])
                for menu in payload['menus'] for proto in menu['protos'])
     assert any(slot.get('pool', {}).get('lane') == 'fresh'

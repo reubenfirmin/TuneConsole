@@ -35,7 +35,7 @@ def playlist_rows(playlists, *, labels, groups, recipe_dates, stats, thumbnails,
                     except ValueError:
                         pass
         rows.append(dict(id=p.id, ytm=p.provider_playlist_id, title=p.title,
-            identity=labels.get(p.account_id, '?'), thumbnail=thumbnails.get(p.id), count=p.track_count,
+            identity=labels.get(p.account_id, ''), thumbnail=thumbnails.get(p.id), count=p.track_count,
             kind=kinds[p.id], is_video=(recipes.get(scope) or {}).get('media') == 'video',
             group=groups.get(scope, ''), is_generated=generated, last=last, listens=listens,
             created=p.created_at, generated_created=created,
@@ -52,9 +52,12 @@ class PlaylistQueries:
         self.measure, self.facets, self.mood, self.moods = measure, facets, mood, moods
         self.pending, self.initial_setup, self.gc_days = pending, initial_setup, gc_days
 
-    def listing(self, result_id=''):
+    def listing(self, result_id='', *, playlist_ids=None):
         with self.read_view() as reader:
             playlists = reader.playlists.get_playlists()
+            if playlist_ids is not None:
+                ids = set(playlist_ids)
+                playlists = [playlist for playlist in playlists if playlist.id in ids]
             result = playlist_rows(playlists,
                 labels={a.id: a.label for a in reader.accounts.get_accounts()},
                 groups=reader.playlists.get_playlist_groups(),
@@ -77,9 +80,12 @@ class PlaylistQueries:
             if pl is None:
                 return None
             tracks = reader.charts.playlist_tracks_detail(pid)
+            editable = reader.playlists.device_playlist(pid)
             generated = reader.playlists.is_quarantined_playlist(pl.playlist_scope_id)
             recipe = reader.playlist_recipes.get_recipe(pl.playlist_scope_id)
-            result = dict(pl=pl, tracks=tracks, is_generated=generated, build_recipe=recipe,
+            result = dict(pl=pl, tracks=tracks, edit_revision=editable['content_hash'] if editable else None,
+                source_editable=editable is not None,
+                is_generated=generated, build_recipe=recipe,
                 recipe=recipe if generated else None,
                 show_playlist_radio=not generated or not self.initial_setup(reader, self.now()),
                 facets=self.facets(reader, pid) if generated else None,
@@ -103,20 +109,29 @@ class PlaylistQueries:
         return dict(cells=[dict(video_id=t['video_id'], genre=t.get('genre') or '', year=t.get('year') or '') for t in tracks],
             pending=sum(not (t.get('genre') and t.get('year')) for t in tracks), feedback_version=feedback_version(tracks))
 
-    def metadata(self, video, *, proposed_genre=None):
+    def metadata(self, video=None, *, recording_id=None, local_id=None, file_metadata=None, proposed_genre=None):
         with self.read_view() as reader:
-            track = reader.tracks.metadata_for_video(video)
-            provenance = reader.enrichment_reports.genre_provenance(track['track_id']) if track else None
+            if local_id is not None:
+                linked = reader.tracks.metadata_for_local(local_id)
+                track = {**(linked or {}), **file_metadata}
+            else:
+                track = reader.tracks.recording_detail(recording_id) if recording_id is not None else reader.tracks.metadata_for_video(video)
+            if track and recording_id is not None:
+                track = {**track, 'track_id': track['id']}
+            provenance = reader.enrichment_reports.genre_provenance(track['track_id']) if track and track.get('track_id') else None
             if track:
                 track = {**track, 'artist_links': artist_credit_links(
-                    reader.artists.navigation(name=track.get('artist') or '', video=video))}
+                    reader.artists.navigation(name=track.get('artist') or '', video=track.get('video_id') or video))}
             result = dict(metadata=track, genre_options=provenance['options'] if provenance else [],
                 genres=sorted(set(reader.genres.get_genre_whitelist()) | set(reader.genres.all_genres()), key=str.casefold))
             if track and proposed_genre is not None:
-                proposed_key, _ = reader.genres.resolve(proposed_genre)
-                saved_key = reader.tracks.effective_genre_key(track['track_id'])
-                result['genre_matches'] = proposed_key == saved_key and (
-                    proposed_key is not None or proposed_genre == track['genre'])
+                if local_id is not None:
+                    result['genre_matches'] = proposed_genre == track['genre']
+                else:
+                    proposed_key, _ = reader.genres.resolve(proposed_genre)
+                    saved_key = reader.tracks.effective_genre_key(track['track_id'])
+                    result['genre_matches'] = proposed_key == saved_key and (
+                        proposed_key is not None or proposed_genre == track['genre'])
             return result
 
     def row(self, video, *, pid=None, album=None):
@@ -127,6 +142,7 @@ class PlaylistQueries:
             for index, track in enumerate(tracks, 1):
                 if track['video_id'] == video:
                     return dict(t=track, idx=index, pl=pl, is_generated=generated,
+                        source_editable=reader.playlists.device_playlist(pid) is not None,
                         mood_states=self.moods(reader, self.now()) if generated else {})
 
     def feedback(self, pid):

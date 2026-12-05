@@ -2,6 +2,10 @@
 // (not localStorage: it's session-scoped, not worth persisting across targeted bar-list swaps).
 // Family name comes from
 // data-fam (safe for any name; no string interpolation into the expression).
+var homeTuningEvents;
+homeTuningEvents?.abort();
+homeTuningEvents = new AbortController();
+
 function fpGenre() {
   return {
     open: false,
@@ -28,13 +32,13 @@ document.addEventListener('input', function (e) {
     var pct = (s.value - s.min) / (s.max - s.min) * 100;
     s.style.setProperty('--p', pct + '%');
   }
-});
+}, {signal: homeTuningEvents.signal});
 
 // Read actual displayed themes, including a single-card refresh, instead of inferring them from
 // the preference sliders or a different browser tab's last request.
 function homePoolExclusions() {
-  return JSON.stringify(Array.from(
-    document.querySelectorAll('#home-mode-cards .gen-row[data-key]'), row => row.dataset.key));
+  return JSON.stringify(Array.from(document.querySelectorAll('#home-mode-cards [data-tracks]'))
+    .flatMap(card => JSON.parse(card.dataset.tracks).map(track => track.key).filter(Boolean)));
 }
 
 function homeOfferedGenres() {
@@ -49,10 +53,10 @@ function homeOfferedGenres() {
   return [...genres].sort();
 }
 
-let mixTuningDeadline = 0;
-let mixTuningTimer;
-let mixTuningPanel;
-let mixTuningRefreshing = false;
+var mixTuningDeadline = mixTuningDeadline || 0;
+var mixTuningTimer;
+var mixTuningPanel;
+var mixTuningRefreshing = mixTuningRefreshing || false;
 
 function syncMixTuningIndicator(active = null) {
   const panel = document.getElementById('fingerprint');
@@ -93,15 +97,15 @@ function syncMixTuningExpiry() {
   scheduleMixTuningExpiry(Number(panel?.dataset.tuningRemaining || 0));
 }
 
-document.addEventListener('DOMContentLoaded', syncMixTuningExpiry);
+document.addEventListener('DOMContentLoaded', syncMixTuningExpiry, {signal: homeTuningEvents.signal});
 document.addEventListener('htmx:beforeCleanupElement', event => {
   if (event.detail.elt !== mixTuningPanel) return;
   clearTimeout(mixTuningTimer);
   mixTuningPanel = null;
   mixTuningDeadline = 0;
-});
-document.addEventListener('home:mix-settled', syncHomeThemes);
-document.addEventListener('htmx:afterSettle', syncMixTuningExpiry);
+}, {signal: homeTuningEvents.signal});
+document.addEventListener('home:mix-settled', syncHomeThemes, {signal: homeTuningEvents.signal});
+document.addEventListener('htmx:afterSettle', syncMixTuningExpiry, {signal: homeTuningEvents.signal});
 document.addEventListener('htmx:afterRequest', event => {
   syncMixTuningIndicator(event.detail.xhr?.getResponseHeader('X-Mix-Tuning-Active') ?? null);
   const raw = event.detail.xhr?.getResponseHeader('X-Mix-Tuning-Remaining');
@@ -117,11 +121,11 @@ document.addEventListener('htmx:afterRequest', event => {
     // means there are no remaining adjustments, rather than an unseen expiry.
     scheduleMixTuningExpiry(remaining);
   }
-});
+}, {signal: homeTuningEvents.signal});
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshExpiredMixTuning();
-});
-window.addEventListener('focus', refreshExpiredMixTuning);
+}, {signal: homeTuningEvents.signal});
+window.addEventListener('focus', refreshExpiredMixTuning, {signal: homeTuningEvents.signal});
 
 function syncHomeThemes() {
   syncHomeVibe();
@@ -201,29 +205,29 @@ function updateHomeGenreSelection() {
     : 'Room for a happy accident.';
   syncMixTuningIndicator();
 }
-document.addEventListener('DOMContentLoaded', syncHomeThemes);
-document.addEventListener('htmx:afterSettle', syncHomeThemes);
+document.addEventListener('DOMContentLoaded', syncHomeThemes, {signal: homeTuningEvents.signal});
+document.addEventListener('htmx:afterSettle', syncHomeThemes, {signal: homeTuningEvents.signal});
 document.addEventListener('change', event => {
   if (event.target.matches('#home-genre-options input')) {
     document.getElementById('home-genre-options').dataset.draft = 'true';
     updateHomeGenreSelection();
     filterHomeGenres();
   }
-});
+}, {signal: homeTuningEvents.signal});
 document.addEventListener('htmx:configRequest', event => {
   if (event.detail.elt?.id !== 'home-mix-form') return;
   if (!event.detail.elt.querySelector('input[name="genres"]:checked')) {
     event.detail.path = '/home/other-genres';
     event.detail.parameters.genres = JSON.stringify(homeOfferedGenres());
   }
-});
+}, {signal: homeTuningEvents.signal});
 document.addEventListener('htmx:beforeRequest', event => {
   if (event.detail.elt?.id !== 'home-mix-form') return;
   document.getElementById('fp-mixes-panel')?.setAttribute('aria-busy', 'true');
   delete document.getElementById('home-theme-summary').dataset.failed;
   updateHomeGenreSelection();
   document.getElementById('home-theme-summary').textContent = '';
-});
+}, {signal: homeTuningEvents.signal});
 document.addEventListener('htmx:afterRequest', event => {
   if (event.detail.elt?.id !== 'home-mix-form') return;
   document.getElementById('fp-mixes-panel')?.removeAttribute('aria-busy');
@@ -243,9 +247,9 @@ document.addEventListener('htmx:afterRequest', event => {
   if (applied) {
     window.dispatchEvent(new CustomEvent('home-mixes-applied'));
   }
-});
+}, {signal: homeTuningEvents.signal});
 
-let homeVibeUpdate = null;
+var homeVibeUpdate;
 
 function dismissHomeVibeFeedback() {
   homeVibeUpdate?.feedback?.setAttribute('hidden', '');
@@ -274,7 +278,7 @@ function syncHomeVibe() {
 }
 
 function holdsVibeSwap(row) {
-  return row.querySelector('.gen-card.is-focused, [data-generation-pending]');
+  return row.querySelector('[data-generation-pending]');
 }
 
 function showDeferredLiveVibe() {
@@ -285,9 +289,8 @@ function showDeferredLiveVibe() {
   htmx.swap(row, update.html, {swapStyle: 'outerHTML'}, {afterSettleCallback: syncHomeVibe});
 }
 
-document.addEventListener('mix-board-unfocused', showDeferredLiveVibe);
-document.addEventListener('mix-save-settled', showDeferredLiveVibe);
-document.addEventListener('htmx:afterSettle', showDeferredLiveVibe);
+document.addEventListener('mix-save-settled', showDeferredLiveVibe, {signal: homeTuningEvents.signal});
+document.addEventListener('htmx:afterSettle', showDeferredLiveVibe, {signal: homeTuningEvents.signal});
 
 document.addEventListener('htmx:beforeSend', event => {
   const detail = event.detail;
@@ -316,14 +319,14 @@ document.addEventListener('htmx:beforeSend', event => {
     syncHomeVibe();
   }, {once: true});
   window.dispatchEvent(new CustomEvent('home-vibe-saving'));
-});
+}, {signal: homeTuningEvents.signal});
 document.addEventListener('htmx:afterRequest', event => {
   if (event.detail.elt?.matches('.fp-slider, .fp-breadth-slider')) {
     const status = document.getElementById('home-preference-status');
     if (status) status.textContent = event.detail.successful ? 'Freshly adjusted. Find your next mix.'
       : 'Couldn’t update your mixes. Try that adjustment again.';
   }
-});
+}, {signal: homeTuningEvents.signal});
 
 document.addEventListener('htmx:beforeSwap', event => {
   const detail = event.detail;
@@ -331,7 +334,7 @@ document.addEventListener('htmx:beforeSwap', event => {
     homeVibeUpdate.html = detail.serverResponse;
     detail.shouldSwap = false;
   }
-});
+}, {signal: homeTuningEvents.signal});
 
 // Remember the taste panel's open/closed state across page loads and fragment swaps.
 function fpPanel() {
@@ -340,8 +343,7 @@ function fpPanel() {
     collapsed: localStorage.getItem('fp_collapsed') !== '0',
     tab: ['vibe', 'mixes', 'preferences'].includes(sessionStorage.getItem('fp_tuning_tab')) ? sessionStorage.getItem('fp_tuning_tab') : 'vibe',
     vibe: '', pendingVibeTab: false,
-    get vibesAvailable() { return this.growth?.vibes_ready === true ||
-      this.growth?.nodes.some(node => node.id === 'vibes' && node.unlocked); },
+    get vibesAvailable() { return this.growth?.vibes_access === true; },
     init() {
       this.vibe = this.$el.dataset.vibe || '';
       if (this.tab === 'vibe' && !this.vibesAvailable) this.tab = 'mixes';
@@ -433,12 +435,12 @@ function fpPanel() {
       if (!await this.loadDialog() || !this._showDialog || !this.$el.isConnected) return;
       preferred ??= sessionStorage.getItem('fp_tuning_tab') || 'vibe';
       if (preferred === 'vibe' && this.vibesAvailable) this.selectTab('vibe');
-      this.pendingVibeTab = preferred === 'vibe' && this.growth?.vibes_ready === null && !this.vibesAvailable;
+      this.pendingVibeTab = preferred === 'vibe' && !this.vibesAvailable;
       this.collapsed = false;
       localStorage.setItem('fp_collapsed', '0');
       if (!this.$refs.dialog.open) this.$refs.dialog.showModal();
       this.$refs[this.tab + 'Tab'].focus();
-      if (this.growth?.vibes_ready === null) this.$dispatch('home-growth-request');
+      if (!this.vibesAvailable) this.$dispatch('home-vibes-access-request');
     },
     close() {
       this._showDialog = false;

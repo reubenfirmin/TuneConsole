@@ -223,14 +223,16 @@ def test_observation_waiting_for_provider_reply_does_not_block_socket_pump(monke
         task = asyncio.create_task(endpoint(socket))
         try:
             await asyncio.wait_for(socket.waiting.wait(), 1)
-            await deliver(socket, dict(type='play', videoId='exact-upload', title='Song', brandKnown=True))
+            await deliver(socket, dict(type='play', videoId='exact-video', title='Song', brandKnown=True))
             assert await asyncio.to_thread(finished.wait, 2), 'Observation blocked its own provider response'
-            assert results == [('exact-upload', 200, 'confirmed')]
+            assert results == [('exact-video', 200, 'confirmed')]
             assert bridge.connected
         finally:
             socket.incoming.put_nowait(None)
             await asyncio.wait_for(task, 2)
-            activity_for(ctx).stop_executor()
+            work = activity_for(ctx)
+            work.coordinator.shutdown()
+            assert work.coordinator.join(5)
 
     asyncio.run(scenario())
 

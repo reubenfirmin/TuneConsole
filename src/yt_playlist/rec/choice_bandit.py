@@ -14,7 +14,6 @@ import numpy as np
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.library.listen_derive import classify_exit
 from yt_playlist.rec import rec_params
-from yt_playlist.core import mix_choices
 
 WEIGHTS = ('choice', 'open', 'start', 'completion', 'promotion', 'early_exit')
 POLICY = 'theme-raw-genre-response-v2'
@@ -43,7 +42,8 @@ def _decisions(offers, visible, selections):
             yield oid, offer, chosen, seen, at, start, end
 
 
-def admitted_decisions(offers, responses, now, excluded, *, params):
+def admitted_decisions(offers, responses, now, excluded, *, params, formats=('mixes',),
+                       choice_implies_visible=False):
     """Check clocks and visibility before a controller resolves retained descriptors."""
     since = now - params['window_d'] * 86400
     visible, selections, actions = {}, {}, {}
@@ -52,7 +52,7 @@ def admitted_decisions(offers, responses, now, excluded, *, params):
     for event in sorted(responses, key=lambda e: (e['at'], e['kind'] != 'visible', e['observed_at'], e['id'])):
         check_cancellable_work()
         offer = offers.get(event['opportunity_id'])
-        if (not offer or offer['format'] != 'mixes' or not since < offer['at'] <= now
+        if (not offer or offer['format'] not in formats or not since < offer['at'] <= now
                 or offer['observed_at'] > now or event['observed_at'] > now or event['at'] > now
                 or event['at'] < offer['at'] or event['id'] in withdrawn or event['kind'] == 'withdraw'):
             continue
@@ -60,11 +60,15 @@ def admitted_decisions(offers, responses, now, excluded, *, params):
         if event['kind'] == 'visible':
             visible.setdefault(oid, set()).update(event['visible'])
         elif event['kind'] == 'choice':
+            if choice_implies_visible:
+                # A click establishes exposure to the chosen heading, even when
+                # the browser's separate visibility report did not arrive.
+                visible.setdefault(oid, set()).add(event['option_id'])
             selections.setdefault(oid, []).append((event['option_id'], set(visible.get(oid, ())), event['at']))
         if event['option_id'] is not None:
             actions.setdefault((oid, event['option_id']), []).append(event)
     for oid, offer, chosen, seen, at, start, end in _decisions(offers, visible, selections):
-        if offer['format'] != 'mixes' or not since < offer['at'] <= now:
+        if offer['format'] not in formats or not since < offer['at'] <= now:
             continue
         check_cancellable_work()
         if offer.get('context_at', offer['at']) > offer['at']:
@@ -76,18 +80,20 @@ def admitted_decisions(offers, responses, now, excluded, *, params):
         yield oid, offer, chosen, seen, at, start, end, actions
 
 
-def observations(decisions, excluded, *, params, expanded_options, rating_advances=frozenset()):
+def observations(decisions, excluded, *, params, expanded_options, rating_advances=frozenset(),
+                 rough_composition=False):
     """Detached outcome attribution over admitted decisions and verified descriptors."""
     for oid, offer, chosen, seen, at, start, end, actions in decisions:
         options = expanded_options[oid]
         def signature(option):
-            return (option.get('intent'), option.get('label'), option.get('note'), tuple(option['genres']))
+            return (option.get('intent'), option.get('label'), option.get('note'),
+                    tuple(option['genres']), option.get('group_id'))
         chosen_option = next((option for option in options if str(option['id']) == chosen), None)
         for option in options:
             option_id = str(option['id'])
             if option_id not in seen:
                 continue
-            if not option.get('genres_complete') or not option['genres']:
+            if not rough_composition and (not option.get('genres_complete') or not option['genres']):
                 excluded['missing_context'] += 1
                 continue
             events = [event for event in actions.get((oid, option_id), []) if start <= event['at'] < end]

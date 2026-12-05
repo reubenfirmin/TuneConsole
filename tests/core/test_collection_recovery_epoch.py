@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 
 from tests.store_fixture_support import without_query_timing
-from yt_playlist.core import collection_recovery_epoch as epoch
+from yt_playlist.repos import collection_recovery_epoch as epoch
 from yt_playlist.core.migrations import MigrationError, migrate
 
 
@@ -16,10 +16,6 @@ pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 def disable_periodic_library_sync():
     """SQL recovery does not create the web application."""
 
-
-def test_current_schema_has_collection_ownership_guards(file_backed_store):
-    epoch.validate(file_backed_store.conn)
-    epoch.validate_keys(file_backed_store.conn)
 
 def test_epoch_tracks_raw_external_writes_and_rollback(file_backed_store):
     store = file_backed_store

@@ -6,86 +6,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}TuneConsole{% endblock %}</title>
+  <meta name="app-asset-version" content="{{ asset_v }}">
   <!-- Vendored from npm (see package.json); refresh with `npm run sync-assets`. Served locally
        so nothing is fetched from a third-party CDN at runtime. -->
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ asset_v }}"
         data-playing-href="/static/favicon-playing.svg?v={{ asset_v }}">
-  <!-- Token layer first, then shared components and feature modules in cascade order. -->
-  {% if path == '/' %}
-  <link rel="stylesheet" href="/static/home-shell.css?v={{ asset_v }}">
-  {% else %}
-  <link rel="stylesheet" href="/static/tokens.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/app.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/components.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/tables.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/song-actions.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/genre-controls.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/visualization-tooltips.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/playback.css?v={{ asset_v }}" data-persistent>
-  <link rel="stylesheet" href="/static/album-listening.css?v={{ asset_v }}" data-persistent>
-  <link rel="stylesheet" href="/static/onboarding-playback.css?v={{ asset_v }}" data-persistent>
-  <link rel="stylesheet" href="/static/storage-maintenance.css?v={{ asset_v }}">
-  {% endif %}
+  <link rel="stylesheet" href="/static/app-styles.css?v={{ asset_v }}">
   <script defer src="/static/storage-maintenance.js?v={{ asset_v }}"></script>
-  {% if path.startswith(('/playlist', '/album', '/artist', '/charts', '/generated', '/move', '/cleanup', '/merge', '/compare', '/dupe', '/taste', '/road_trip')) %}
-  <link rel="stylesheet" href="/static/library-controls.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith(('/playlist', '/album', '/artist', '/generated', '/taste', '/road_trip')) %}
-  <link rel="stylesheet" href="/static/generated-mixes.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/mix-feedback.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith(('/playlist', '/album', '/artist')) %}
-  <link rel="stylesheet" href="/static/home-discovery.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith('/clusters') %}
-  <link rel="stylesheet" href="/static/genre-combo.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith('/setup') %}
-  <link rel="stylesheet" href="/static/onboarding.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith('/taste') %}
-  {# Panels arrive through HTMX, so their styles belong to the initial Taste document. #}
-  <link rel="stylesheet" href="/static/visualizations.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/taste-primitives.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/taste-controls.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/taste-learning.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/taste-evidence.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/taste-profile.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/taste-health.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path == '/album' or path.startswith(('/enrich', '/playlist/', '/album/', '/artist/')) %}
-  <link rel="stylesheet" href="/static/enrichment-conflicts.css?v={{ asset_v }}">
-  {% endif %}
   {% if path.startswith('/enrich') %}
-  <link rel="stylesheet" href="/static/enrichment.css?v={{ asset_v }}">
+  <script src="/static/enrichment-runs.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith('/road_trip') %}
-  <link rel="stylesheet" href="/static/road-trip.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith(('/playlist', '/album', '/artist', '/charts', '/generated', '/track/')) %}
-  <link rel="stylesheet" href="/static/library.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/library-tables.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path in ('/artist', '/album') or path.startswith(('/playlist/', '/track/')) %}
-  <link rel="stylesheet" href="/static/library-entities.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith('/charts') %}
-  <link rel="stylesheet" href="/static/charts.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith(('/cleanup', '/move', '/merge', '/compare', '/dupe', '/enrich', '/actions', '/network', '/setup', '/taste', '/discovery')) %}
-  <link rel="stylesheet" href="/static/workflows.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith('/discovery') %}
-  <link rel="stylesheet" href="/static/discovery.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith(('/merge', '/compare', '/dupe')) %}
-  <link rel="stylesheet" href="/static/merge.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path.startswith('/clusters') %}
-  <link rel="stylesheet" href="/static/clusters.css?v={{ asset_v }}">
-  {% endif %}
-  {% if path != '/' %}<link rel="stylesheet" href="/static/artwork.css?v={{ asset_v }}">{% endif %}
-  {% block page_styles %}{% endblock %}
+  {% block page_assets %}{% endblock %}
   <script type="application/json" id="detail-link-config">{{ detail_link_config|tojson }}</script>
   {% if path != '/' %}
   <script src="/static/detail-links.js?v={{ asset_v }}"></script>
@@ -94,69 +25,75 @@
   {% if path.startswith(('/playlist', '/album', '/merge', '/compare', '/dupe', '/setup', '/move')) %}
   <script src="/static/vendor/sortable.min.js"></script>
   {% endif %}
-  {# d3-force graph layout for the Clusters canvas. Order matters: d3-force reads its deps off the
+  {# d3-force graph layout for the Clusters canvas and Taste map. Order matters: d3-force reads its deps off the
      global `d3`, so dispatch/quadtree/timer must load first. #}
-  {% if path.startswith(('/clusters', '/model-admin')) %}
+  {% if path.startswith(('/clusters', '/model-admin', '/taste')) %}
   <script src="/static/vendor/d3-dispatch.min.js"></script>
   <script src="/static/vendor/d3-quadtree.min.js"></script>
   <script src="/static/vendor/d3-timer.min.js"></script>
   <script src="/static/vendor/d3-force.min.js"></script>
+  {% if path.startswith(('/clusters', '/model-admin')) %}
   {# Clusters canvas renderer (global `ForceGraph`); bundles its own d3-force, draws on demand. #}
   <script src="/static/vendor/force-graph.min.js"></script>
+  {% endif %}
   {% endif %}
   <!-- CSS token -> canvas bridge; must load before any script that paints. -->
   {% if path != '/' %}
   <script src="/static/theme.js?v={{ asset_v }}"></script>
   <script src="/static/read-recovery.js?v={{ asset_v }}"></script>
   <script src="/static/playback-status.js?v={{ asset_v }}"></script>
+  <script src="/static/playback-controller.js?v={{ asset_v }}"></script>
+  <script src="/static/music-client-player.js?v={{ asset_v }}"></script>
   {% endif %}
   <script type="module"{% if path == '/' %} async{% endif %} src="/static/audio-vibe-collection.js?v={{ asset_v }}"></script>
-  {% if audio_vibes_enabled is defined and audio_vibes_enabled() %}
-  <link rel="stylesheet" href="/static/audio-vibe-banner.css?v={{ asset_v }}">
-  {% endif %}
   {% set setup_pending = false if read_recovery else initial_setup_pending() %}
-  <link rel="stylesheet" href="/static/setup-status.css?v={{ asset_v }}" data-persistent>
   {% if path != '/' %}
   <script src="/static/setup-status.js?v={{ asset_v }}"></script>
   <script src="/static/playback-controls.js?v={{ asset_v }}"></script>
   <script src="/static/album-player.js?v={{ asset_v }}"></script>
-  {% if path.startswith('/playlist/') %}<script src="/static/playlist-player.js?v={{ asset_v }}"></script>{% endif %}
+  <script src="/static/album-library.js?v={{ asset_v }}"></script>
+  {% if path.startswith('/playlist/') %}<script src="/static/playlist-player.js?v={{ asset_v }}"></script>
+  <script defer data-page-script src="/static/home-discovery.js?v={{ asset_v }}"></script>{% endif %}
   <script src="/static/app.js?v={{ asset_v }}"></script>
+  {% if path.startswith('/merge') %}
+  <script src="/static/merge-editor.js?v={{ asset_v }}"></script>
+  {% endif %}
   <script src="/static/music-search.js?v={{ asset_v }}"></script>
   {% endif %}
-  <link rel="stylesheet" href="/static/music-search.css?v={{ asset_v }}">
   {% if path != '/' %}
   <script src="/static/app-navigation.js?v={{ asset_v }}"></script>
   {% if path.startswith('/album') %}<script src="/static/listening-choices.js?v={{ asset_v }}"></script>{% endif %}
+  <script src="/static/rating-actions.js?v={{ asset_v }}"></script>
   <script src="/static/player-card.js?v={{ asset_v }}"></script>
   <script src="/static/album-listening.js?v={{ asset_v }}"></script>
   <script defer src="/static/onboarding-playback.js?v={{ asset_v }}"></script>
   <script src="/static/song-actions.js?v={{ asset_v }}"></script>
-  {% if path.startswith('/track/') %}
-  <link rel="stylesheet" href="/static/track-detail.css?v={{ asset_v }}">
+  <script src="/static/custom-commands.js?v={{ asset_v }}"></script>
+  {% if path.startswith(('/track/', '/playlist', '/album', '/artist', '/taste')) or path == '/library/local' %}
   <script src="/static/track-detail.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path == '/enrich' %}<script src="/static/genre-editor.js?v={{ asset_v }}"></script>{% endif %}
+  {% if path == '/enrich' %}
+  <script src="/static/genre-editor.js?v={{ asset_v }}"></script>
+  {% endif %}
   <script src="/static/visualization-tooltips.js?v={{ asset_v }}"></script>
-  {% if path.startswith(('/playlist', '/album', '/artist', '/cleanup', '/taste')) %}
+  {% if path.startswith(('/track/', '/playlist', '/album', '/artist', '/cleanup', '/taste', '/discovery', '/worker-audit')) %}
   <script src="/static/table-controls.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith(('/playlist', '/move')) %}
+  {% if path.startswith(('/track/', '/playlist', '/move')) %}
   <script src="/static/library-playlists.js?v={{ asset_v }}"></script>
   {% endif %}
   {% if path.startswith(('/playlist/', '/album')) %}
   <script src="/static/enrichment-panel.js?v={{ asset_v }}"></script>
   {% endif %}
-  {% if path.startswith(('/playlist/', '/album', '/artist', '/taste')) %}
+  {% if path.startswith(('/track/', '/playlist/', '/album', '/artist', '/taste', '/discovery')) %}
   <script src="/static/track-tables.js?v={{ asset_v }}"></script>
   {% endif %}
   {% endif %}
-  <script>{% include "_partials/mix_launch_view.html" %}</script>
+  <template id="mix-launch-loader">{% include "_partials/mix_launch_loader.html" %}</template>
   {% if path == '/' %}
-  <script defer src="/static/home-shell.js?v={{ asset_v }}" data-includes="{{ home_shell_scripts }}"></script>
+  <script defer src="/static/home-shell.js?v={{ asset_v }}" data-includes="{{ home_shell_scripts }}" data-page-scripts="home"></script>
   {% else %}
   <script src="/static/playlist-generation.js?v={{ asset_v }}"></script>
-  <script src="/static/generated-playback.js?v={{ asset_v }}"></script>
   {% endif %}
   {% if path.startswith('/road_trip') %}
   <script src="/static/road-trip.js?v={{ asset_v }}"></script>
@@ -171,19 +108,14 @@
   <script src="/static/cluster-renderer.js?v={{ asset_v }}"></script>
   <script src="/static/cluster.js?v={{ asset_v }}"></script>
   {% endif %}
+  {% if path.startswith('/taste') %}
+  <script data-page-script src="/static/taste-eclecticism.js?v={{ asset_v }}"></script>
+  <script data-page-script src="/static/taste-liked-heatmap.js?v={{ asset_v }}"></script>
+  {% endif %}
   <script defer src="/static/vendor/alpine.min.js"></script>
 </head>
 <body data-player-tour-dismissed="{{ 'true' if player_tour_dismissed() else 'false' }}">
-  <template id="mix-launch-loader">
-    <link rel="stylesheet" href="/static/tokens.css?v={{ asset_v }}">
-    <link rel="stylesheet" href="/static/app.css?v={{ asset_v }}">
-    <link rel="stylesheet" href="/static/components.css?v={{ asset_v }}">
-    <link rel="stylesheet" href="/static/clusters.css?v={{ asset_v }}">
-    <link rel="stylesheet" href="/static/generating.css?v={{ asset_v }}">
-    <script defer src="/static/theme.js?v={{ asset_v }}"></script>
-    <script defer src="/static/generating.js?v={{ asset_v }}"></script>
-    {% include "_partials/mix_launch_loader.html" %}
-  </template>
+  {% from '_partials/thumbnails.html' import track_template %}{{ track_template() }}
   {% include "_partials/setup_status.html" %}
   <div id="storage-maintenance" class="storage-maintenance"
        data-warning="false"
@@ -204,43 +136,56 @@
       </div>
     </form>
     {% endif %}
-    {% set tools_active = path.startswith(('/cleanup', '/move', '/actions', '/setup', '/network', '/enrich', '/discovery', '/model-admin', '/schema-admin')) %}
-    <nav>
-      <div class="nav-sections">
-        <div class="nav-group">
-          <span class="nav-group-label">Library</span>
-          <a href="/" class="{{ 'active' if path == '/' else '' }}">Home</a>
-          <a href="/playlists" class="{{ 'active' if path.startswith('/playlist') else '' }}">Playlists</a>
-          <a href="/artists" class="{{ 'active' if path.startswith('/artists') or path.startswith('/artist') else '' }}">Artists</a>
-          <a href="/albums" class="{{ 'active' if path.startswith('/albums') else '' }}">Albums</a>
-          <a href="/charts" class="{{ 'active' if path.startswith('/charts') else '' }}">Charts</a>
+    {% set tools_active = path.startswith(('/cleanup', '/move', '/actions', '/setup', '/network', '/enrich', '/discovery', '/model-admin', '/schema-admin', '/share', '/commands', '/mcp')) %}
+    <nav aria-label="Main navigation" data-guest-active="{{ 'true' if guest_active() else 'false' }}"
+         x-data="{ menuOpen: false }" @click.outside="menuOpen = false"
+         @keydown.escape.window="if (menuOpen) { menuOpen = false; $refs.menuButton.focus() }">
+      <a href="/share" class="guest-nav-link {{ 'active' if guest_active() else '' }}" {% if not guest_active() %}hidden{% endif %}>Guest music</a>
+      <a href="/" class="compact-home {{ 'active' if path == '/' else '' }}">Home</a>
+      <button type="button" class="nav-menu-toggle" aria-label="Navigation menu"
+              aria-controls="app-navigation-menu" :aria-expanded="menuOpen"
+              x-ref="menuButton" @click="menuOpen = !menuOpen">
+        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+          <path d="M4 6h16M4 12h16M4 18h16"/>
+        </svg>
+      </button>
+      <div id="app-navigation-menu" class="nav-menu-panel" :class="{ 'is-open': menuOpen }"
+           @click="if ($event.target.closest('a[href]')) menuOpen = false">
+        <div class="nav-sections">
+          <div class="nav-group">
+            <span class="nav-group-label">Library</span>
+            <a href="/" class="nav-home {{ 'active' if path == '/' else '' }}">Home</a>
+            <a href="/playlists" class="{{ 'active' if path.startswith('/playlist') else '' }}">Playlists</a>
+            <a href="/artists" class="{{ 'active' if path.startswith('/artists') or path.startswith('/artist') else '' }}">Artists</a>
+            <a href="/albums" class="{{ 'active' if path.startswith('/albums') else '' }}">Albums</a>
+            {% with local_folders_configured=has_local_folders is defined and has_local_folders(), local_library_active=path == '/library/local' %}
+              {% include "_partials/local_library_link.html" %}
+            {% endwith %}
+            <a href="/charts" class="{{ 'active' if path.startswith('/charts') else '' }}">Charts</a>
+          </div>
+          <div class="nav-group">
+            <span class="nav-group-label">Explore</span>
+            <a href="/clusters" class="{{ 'active' if path.startswith('/clusters') else '' }}">Clusters</a>
+            <a href="/road_trip" class="{{ 'active' if path.startswith('/road_trip') else '' }}">Road Trip</a>
+          </div>
         </div>
-        <div class="nav-group">
-          <span class="nav-group-label">Explore</span>
-          <a href="/clusters" class="{{ 'active' if path.startswith('/clusters') else '' }}">Clusters</a>
-          <a href="/road_trip" class="{{ 'active' if path.startswith('/road_trip') else '' }}">Road Trip</a>
+        <div class="tools-menu" x-data="{ open: false }" @click.outside="open = false" @keydown.escape.window="open = false">
+          <button type="button" class="tools-btn {{ 'active' if tools_active else '' }}"
+                  @click="open = !open" :aria-expanded="open">Tools <span class="caret" :class="{ up: open }">{{ arrow_icon('disclosure') }}</span></button>
+          <div class="tools-pop" x-show="open" x-cloak x-transition.opacity.scale.origin.top.right
+               @click="if ($event.target.closest('a[href]')) open = false">
+            <a href="/setup" class="{{ 'active' if path.startswith('/setup') else '' }}">Setup</a>
+            <a href="/cleanup" class="{{ 'active' if path.startswith(('/cleanup', '/move')) else '' }}">Playlist organizer</a>
+            <a href="/enrich" class="{{ 'active' if path.startswith('/enrich') else '' }}">Enrichment</a>
+            <a href="/taste" class="{{ 'active' if path.startswith('/taste') else '' }}">Taste model</a>
+            <a href="/share" class="{{ 'active' if path.startswith('/share') else '' }}">Share your collection</a>
+            <a href="/discovery" class="{{ 'active' if path.startswith('/discovery') else '' }}">Discovery pools</a>
+            <a href="{{ '/model-admin' if model_map_available else '/network' }}" class="{{ 'active' if path.startswith(('/model-admin', '/schema-admin', '/worker-audit', '/network', '/actions')) else '' }}">Audit</a>
+            <a href="/commands" class="{{ 'active' if path.startswith('/commands') else '' }}">Custom commands</a>
+            <a href="/mcp" class="{{ 'active' if path == '/mcp' else '' }}">Local MCP</a>
+          </div>
         </div>
-      </div>
-      <div class="tools-menu" x-data="{ open: false }" @click.outside="open = false" @keydown.escape.window="open = false">
-        <button type="button" class="tools-btn {{ 'active' if tools_active else '' }}"
-                @click="open = !open" :aria-expanded="open">Tools <span class="caret" :class="{ up: open }">{{ arrow_icon('disclosure') }}</span></button>
-        <div class="tools-pop" x-show="open" x-cloak x-transition.opacity.scale.origin.top.right
-             @click="if ($event.target.closest('a[href]')) open = false">
-          <a href="/setup" class="{{ 'active' if path.startswith('/setup') else '' }}">Setup</a>
-          <a href="/cleanup" class="{{ 'active' if path.startswith('/cleanup') else '' }}">Cleanup</a>
-          {% if not read_recovery and has_multiple_identities() %}
-          <a href="/move" class="{{ 'active' if path.startswith('/move') else '' }}">Move</a>
-          {% endif %}
-          <a href="/enrich" class="{{ 'active' if path.startswith('/enrich') else '' }}">Enrichment</a>
-          <a href="/taste" class="{{ 'active' if path.startswith('/taste') else '' }}">Taste Model</a>
-          {% if model_map_available %}
-          <a href="/model-admin" class="{{ 'active' if path.startswith('/model-admin') else '' }}">Model map</a>
-          <a href="/schema-admin" class="{{ 'active' if path.startswith('/schema-admin') else '' }}">Schema map</a>
-          {% endif %}
-          <a href="/discovery" class="{{ 'active' if path.startswith('/discovery') else '' }}">Discovery Pools</a>
-          <a href="/network" class="{{ 'active' if path.startswith('/network') else '' }}">Network</a>
-          <a href="/actions" class="{{ 'active' if path.startswith('/actions') else '' }}">Action Log</a>
-        </div>
+        <a class="nav-menu-privacy {{ 'active' if path == '/privacy' else '' }}" href="/privacy">Privacy</a>
       </div>
     </nav>
     <div class="sidebar-dock-slot" aria-label="Now playing"></div>
@@ -269,6 +214,7 @@
      page's own body block, where main's transform captured it and opened it off-screen (#104). #}
   <div id="similar-modal"></div>
   {% include "_partials/song_actions.html" %}
+  {% include "_partials/command_run.html" %}
   {% include "_partials/music_search.html" %}
   <div id="toasts" class="toasts" aria-live="polite">{% block toasts %}{% endblock %}</div>
   <div hidden data-audio-vibe-collection

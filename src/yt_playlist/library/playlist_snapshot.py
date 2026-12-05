@@ -1,33 +1,68 @@
 """Shared completeness contract for cached membership and remote mutations."""
-import re
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError, PlaylistSnapshot
+from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.util.retry import with_retry
 
-from ytmusicapi.exceptions import YTMusicServerError
 
-from yt_playlist.core.album_snapshot import LibrarySnapshotError, _check_response
+def read_playlist(client, playlist_id):
+    """Retry incomplete provider reads as well as unavailable requests."""
+    client = YouTubeMusicAccess.for_client(client)
+    return with_retry(lambda: validate_playlist(client.get_playlist(playlist_id, limit=None)))
+
+
+def saved_video(track):
+    """Saved identity of this occurrence; videoId can be Music's playback substitute.
+
+    The complete provider reader retains the original from explicit row evidence.
+    This is not a global equivalence between the two YouTube videos.
+    """
+    return track.get('playlistVideoId') or track['videoId']
 
 
 def http_status(exc):
-    """Read a structured HTTP status or ytmusicapi's fixed HTTP error prefix."""
+    """Read the application's structured provider failure status."""
     if isinstance(exc, LibrarySnapshotError):
         return exc.status_code if exc.resource == 'playlist' and exc.page == 1 else None
     status = getattr(getattr(exc, 'response', None), 'status_code', None)
-    if status is None and isinstance(exc, YTMusicServerError):
-        match = re.match(r'Server returned HTTP (\d{3}):', str(exc))
-        status = int(match[1]) if match else None
-    return status
+    return status if status is not None else getattr(exc, 'code', None)
 
 
 def playlist_if_present(client, playlist_id):
-    """Only an explicit 404 proves absence; every present playlist must be complete."""
+    """Return None for a 404; callers decide whether a missing read is conclusive."""
+    client = YouTubeMusicAccess.for_client(client)
     try:
         detail = client.get_playlist(playlist_id, limit=None)
-        if isinstance(detail, dict) and 'error' in detail:
-            _check_response(detail, 'playlist', 1)
     except Exception as exc:
         if http_status(exc) == 404:
             return None
         raise
     return validate_playlist(detail)
+
+
+class PlaylistAbsenceUncertain(ValueError):
+    """A missing detail read conflicts with other current provider evidence."""
+
+
+def playlist_in_library(client, playlist_id, *, certified=False):
+    """Read the same account's complete playlist listing."""
+    listing = YouTubeMusicAccess.for_client(client).get_library_playlists(limit=None)
+    if (not isinstance(listing, list) or (certified and not isinstance(listing, PlaylistSnapshot))
+            or any(not isinstance(row, dict) or not isinstance(row.get('playlistId'), str)
+                   for row in listing)):
+        raise ValueError('YouTube playlist listing is incomplete')
+    return any(row['playlistId'] == playlist_id.removeprefix('VL') for row in listing)
+
+
+def absence_after_missing_detail(client, playlist_id):
+    """Return (confirmed absent, second detail) after an initial detail 404.
+
+    A listed playlist or a successful second detail read contradicts that 404.
+    Callers keep their saved operation pending until the contradiction clears.
+    """
+    if playlist_in_library(client, playlist_id):
+        return False, None
+    detail = playlist_if_present(client, playlist_id)
+    return detail is None, detail
 
 
 def is_complete_playlist(detail):

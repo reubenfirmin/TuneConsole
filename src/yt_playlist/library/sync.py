@@ -1,6 +1,6 @@
 """Compatibility entry points for the reusable synchronization controller."""
 from yt_playlist.controllers.library_synchronization import (
-    _artist_id, _album_id, _complete_rating_context, _is_auth_error, _first_playlist_order,
+    _complete_rating_context, _is_auth_error, _first_playlist_order,
 )
 
 

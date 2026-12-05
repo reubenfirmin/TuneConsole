@@ -17,5 +17,10 @@ def thumbnail(album_url):
         return None
 
 
+def track_metadata(uri):
+    """Return public source facts; an outage remains retryable, never a miss."""
+    return _iao.track_metadata(uri)
+
+
 def clear_cache():
     _iao.clear_cache()

@@ -4,7 +4,6 @@ This owner has playback and policy ports, never a reference to the radio control
 It updates the supplied session under its shared state lock; playlist transactions
 and their receipt journal remain exclusively in RadioMutations.
 """
-import json
 import logging
 import time
 from contextlib import nullcontext
@@ -13,23 +12,24 @@ from dataclasses import replace
 from uuid import uuid4
 
 from yt_playlist.core.activity import WorkClosing, check_stopping, cancellable_work
-from yt_playlist.rec import choice_evidence, choice_outcomes, home_cache, measurement, musical_character
-from yt_playlist.rec.radio_candidates import POLICY_VERSION
+from yt_playlist.core.rec_model_policy import SESSION_IDLE_S
+from yt_playlist.rec import choice_evidence, choice_outcomes, measurement, musical_character, radio_tuning
 from yt_playlist.rec.radio_restored import RestoredCandidates
 from yt_playlist.web.radio_playback import PlaybackObservation, PlaybackRequest, PlaybackUnavailable
 from yt_playlist.web.radio_playlist_io import PlaylistPending
+from yt_playlist.web.radio_projection import history_tracks, upcoming_tracks
 from yt_playlist.web.radio_state import selected_slot
 from yt_playlist.web.radio_recovery import native_position, observed_queue, playback_position
 
 logger = logging.getLogger(__name__)
 
 
-def _track_group_evidence(context, version):
-    group = next((group for group in context.get('musical_groups', ()) if group.get('version') == version), None)
+def _track_group_evidence(context, group_key):
+    group = next((group for group in context.get('musical_groups', ())
+                  if group.get('group_id') == group_key), None)
     if group:
-        return {'group_id': group['group_id'], 'group_version': version,
-                'group_generation': context['group_generation']}
-    return {'mode_id': version} if version and version != 'local' else {}
+        return {'group_id': group_key}
+    return {'mode_id': group_key} if group_key and group_key != 'local' else {}
 
 
 class RadioListening:
@@ -70,6 +70,8 @@ class RadioListening:
             raise PlaylistPending() from exc
         result = observation.state
         with self.lock:
+            if s.stop.is_set() or planning_cancelled is not None and planning_cancelled():
+                return
             s.observer_error = None
             if not s.halted:
                 s.error = None
@@ -95,7 +97,7 @@ class RadioListening:
                     s.edits.previously_saved(video) and self.native_selected(s, result, video)):
                 if s.position == -1 and s.observed_video == video:
                     return
-                track = self.upload(s, video)
+                track = self.youtube_source(s, video)
                 if track is not None:
                     self.record(s, -1, track=track)
                     if not s.seeded_launch:
@@ -103,9 +105,9 @@ class RadioListening:
                     return
             position = native_position(s.tracks, s.heard, s.playlist, result)
             if position is not None:
-                # Read exact-upload metadata; queue evidence establishes only the
+                # Read exact-video metadata; queue evidence establishes only the
                 # occurrence. The saved playlist and mutation journal stay intact.
-                track = self.upload(s, video)
+                track = self.youtube_source(s, video)
                 if track is not None:
                     track = {**track, '_radio_queue_video_id': s.tracks[position]['video_id']}
                     with self.lock:
@@ -140,7 +142,7 @@ class RadioListening:
                 return video, s.furthest
         return None
 
-    def upload(self, s, video):
+    def youtube_source(self, s, video):
         track = s.candidates.by_video.get(video) or self.store.radio_catalog.details([video]).get(video)
         if track is not None:
             return track
@@ -149,8 +151,8 @@ class RadioListening:
                 or playing.get('metadata_verified') is not True or not playing.get('title')
                 or getattr(self.store, 'activity_paused', False)):
             return None
-        # Admit the exact observed upload as its own catalog entry. Matching
-        # titles never establish that it is the saved upload's recording.
+        # Admit the exact observed video as its own catalog entry. Matching
+        # titles never establish that it is the saved video's recording.
         self.store.tracks.observe_track(video, playing['title'], playing.get('artist') or '',
             thumbnail=playing.get('thumbnail'), now=self.now_fn())
         return self.store.radio_catalog.details([video]).get(video)
@@ -189,7 +191,7 @@ class RadioListening:
     def record_player(self, s, position, player):
         video = player.get('video_id')
         track = next((t for t in reversed(s.heard) if t['video_id'] == video), s.tracks[position])
-        # Also record a return to the saved upload, replacing an earlier native
+        # Also record a return to the saved video, replacing an earlier native
         # occurrence mapping while retaining both actual listens in history.
         self.record(s, position, track={**track, '_radio_queue_video_id': s.tracks[position]['video_id']})
 
@@ -234,7 +236,7 @@ class RadioListening:
         explicit_play = (s.requested_direction and s.requested_direction.get('play')
                          or s.replacement and s.replacement.play)
         return PlaybackObservation(s.browser or {}, s.browser_seen_at).player(
-            s.playlist, allow_paused=bool(allow_paused or s.skip_requested or explicit_play))
+            s.playlist, allow_paused=bool(allow_paused or explicit_play))
 
     def record(self, s, position, *, track=None):
         track = track if track is not None else s.tracks[position]
@@ -243,7 +245,7 @@ class RadioListening:
             s.edits.observe_song(track.get('_radio_queue_video_id', video))
             s.position, s.furthest = position, max(s.furthest, position)
             if s.directions:
-                s.directions.retired = {t["video_id"] for t in s.tracks[:s.furthest + 1] + s.heard} | {video}
+                s.directions.retired = {t['key'] for t in s.tracks[:s.furthest + 1] + s.heard} | {track['key']}
             if s.observed_video == video:
                 return
             if s.observed_video:
@@ -265,32 +267,43 @@ class RadioListening:
         else:
             choice_outcomes.continue_playback(self.store, s.identity, s.playlist, video, now)
 
+    def _set_offer_context(self, planned, s, history):
+        planned.offer_time = self.now_fn()
+        planned.session_started_at = s.started_at
+        cutoff = planned.offer_time - SESSION_IDLE_S
+        planned.observed_plays = len({track['key'] for track in history.heard
+            if s.starts.get(track['key'] if s.app_owned else track['video_id'], 0.) > cutoff})
+
     def update(self, s, *, force=False, cancelled=None):
         # Planning reads the catalog and cooperatively yields to requests. Never
         # retain the session lock during that work: status and Stop need it too.
         with self.lock:
             if s.stop.is_set() or s.directions is None:
-                return
+                return False
             view, history = s.candidate_view(), s.history_view()
             source, dirty = s.directions, s.feedback_dirty
             if source.filling:
                 previous = source.context[0] if source.context else ()
                 if (view.candidates.tuning['theme'] != 1 or not history.heard
-                        or previous and previous[-1] == history.heard[-1]['video_id']):
-                    return
+                        or previous and previous[-1] == history.heard[-1]['key']):
+                    # Defer until the fill completes; acknowledging this as
+                    # finished would discard the playback update and its expiry.
+                    return False
             requested, replacement = s.requested_direction, s.replacement
             before = source.snapshot()
             planned = before.snapshot()
+            self._set_offer_context(planned, s, history)
         with cancellable_work(cancelled) if cancelled is not None else nullcontext():
-            self.policy.update_directions(replace(view, directions=planned), history, force=force or dirty)
+            self.policy.update_directions(replace(view, directions=planned), history, force=force)
         with self.lock:
             if (s.stop.is_set() or cancelled is not None and cancelled()
                     or s.candidate_view() != view or s.history_view() != history
                     or s.requested_direction is not requested or s.replacement is not replacement
                     or s.feedback_dirty != dirty or vars(source) != vars(before)):
-                return
+                return False
             s.directions = planned
             s.feedback_dirty = False
+            return True
 
     def initial_directions(self, s):
         """Plan an unpublished first menu without blocking status or Stop."""
@@ -304,43 +317,89 @@ class RadioListening:
     def reject(self, s, track):
         s.rejected = set(self.policy.reject(s.candidate_view(), track))
         if s.directions:
-            s.directions.blocked.add(track['video_id'])
+            s.directions.blocked.add(track.get('video_id') or track['key'])
 
     def seed_offer(self, candidates):
         tracks = candidates.seed_offer()
         if not tracks:
             return [], None
+        context = getattr(candidates, 'choice_context', None) or {}
+        from yt_playlist.rec import recurring_choices
+        fit = getattr(candidates, 'seed_recurring', None)
+        recurring = None
+        if fit:
+            captured, applied = fit
+            recurring = recurring_choices.snapshot('radio_seed', captured, {
+                track['video_id']: {'cues': recurring_choices.track_cues(track, candidates.axes),
+                                    'baseline': track.get('_recurring_baseline'),
+                                    'projected': track.get('_recurring_projected')}
+                for track in tracks}, applied)
+        prior = getattr(candidates, 'prior', {})
+        return self._publish_seed_offer(tracks, context, recurring, candidates.tuning,
+                                       lambda t: prior.get(t.get('_radio_mode'), {}).get(t['key']))
+
+    def starter_offer(self):
+        from yt_playlist.rec.radio_startup import starter_tracks
+
+        with self.store.read_view() as reader:
+            tracks, context, recurring = starter_tracks(reader, self.now_fn())
+        check_stopping()
+        if not tracks:
+            return [], None
+        return self._publish_seed_offer(tracks, context, recurring, radio_tuning.DEFAULTS,
+                                       lambda track: track.get('score'))
+
+    def _publish_seed_offer(self, tracks, context, recurring, tuning, score):
         menu_id = uuid4().hex
         tracks = [{**track, 'serving_context': {**track.get('serving_context', {}),
-                   'ordering_ranker': POLICY_VERSION, **musical_character.provenance(track)}} for track in tracks]
+                   **musical_character.provenance(track)}} for track in tracks]
         measurement.record_recommendations(self.store, 'radio_seed', tracks,
             self.now_fn(), request_id=menu_id, ranker='radio-seed',
-            provenance={'menu_id': menu_id, 'fingerprint': candidates.fingerprint,
-                        'choice_unit': 'radio_session'})
-        if not getattr(self.store, 'activity_paused', False):
-            self.store.settings.set_setting('radio_seed_offer', json.dumps({'tracks': tracks, 'menu_id': menu_id}))
-        context = getattr(candidates, 'choice_context', None) or (home_cache.read(self.store, 'home_prepared') or {}).get("choice_context", {})
-        choice_evidence.safe_issue(self.store, "radio", [{"id": t["video_id"], "position": i + 1,
+            provenance={'menu_id': menu_id, 'choice_unit': 'radio_session'})
+        choice_evidence.safe_issue(self.store, "radio", [{"id": t.get("video_id") or t["key"], "position": i + 1,
             "tracks": [t], **_track_group_evidence(context, t.get('_radio_mode')), "intent": "seed",
-            "score": getattr(candidates, "prior", {}).get(t.get("_radio_mode"), {}).get(t["key"])}
-            for i, t in enumerate(tracks)], self.now_fn(), opportunity_id=menu_id,
-            context={**context, "radio": {"fingerprint": candidates.fingerprint, "tuning": candidates.tuning,
-                                        'ordering_ranker': POLICY_VERSION, 'musical_policy': musical_character.VERSION}})
+            "score": score(t)}
+            for i, t in enumerate(tracks)], self.now_fn(), opportunity_id=menu_id, recurring=recurring,
+            context={**context, "radio": {"tuning": tuning, 'musical_policy': musical_character.VERSION}})
         return tracks, menu_id
 
     def capture_menu(self, s):
-        branches = s.directions.public([])
+        branches = s.directions.public([], transition=s.transition)
         if not branches:
             return
         menu_id = s.directions.exposure_id
-        context = getattr(s.candidates, 'choice_context', None) or (home_cache.read(self.store, 'home_prepared') or {}).get("choice_context", {})
+        context = getattr(s.candidates, 'choice_context', None) or {}
+        from yt_playlist.rec import recurring_choices
+        fit = getattr(s.directions, 'recurring_offer', None)
+        recurring = None
+        if fit:
+            planned_menu, captured, applied, scored_heads = fit
+            if planned_menu != s.directions.menu_id:
+                applied, scored_heads = None, {}
+            axes = getattr(s.candidates, 'axes', {})
+            options = {}
+            for branch in branches:
+                if not branch['tracks']:
+                    continue
+                head = branch['tracks'][0]
+                option = {'cues': recurring_choices.track_cues(head, axes), 'label': branch['label'],
+                          'artists': branch['artists'], 'head': head['key'],
+                          'baseline': None, 'projected': None}
+                scored_head, baseline, projected = scored_heads.get(branch['id'], (None, None, None))
+                # A retained heading or a changed first song can carry an old
+                # score on the track. Only use scores from this planning pass.
+                if scored_head == head['key']:
+                    option.update(baseline=baseline, projected=projected, score_offer=menu_id)
+                options[branch['id']] = option
+            recurring = recurring_choices.snapshot('radio_switch', captured, options, applied)
+            recurring['source'] = next((branch['id'] for branch in branches if branch['active']), None)
         choice_evidence.safe_issue(self.store, "radio", [{"id": branch["id"],
             "position": branch["slot"] + 1, "active": branch["active"], "tracks": branch["tracks"],
             **_track_group_evidence(context, branch.get('cluster_id') or (branch['tracks'] or [{}])[0].get('_radio_mode')),
             "intent": "direction"}
             for branch in branches], self.now_fn(), opportunity_id=menu_id, episode_id=s.episode_id, reuse=True,
-            context={**context, "radio": {"fingerprint": s.candidates.fingerprint, "tuning": s.candidates.tuning,
-                'ordering_ranker': POLICY_VERSION, 'musical_policy': musical_character.VERSION,
+            recurring=recurring,
+            context={**context, "radio": {"tuning": s.candidates.tuning, 'musical_policy': musical_character.VERSION,
                 "now": s.candidates.now_posterior, "now_sampled_at": s.candidates.now_sampled_at,
                 "history": [t["key"] for t in s.heard]}})
 
@@ -359,6 +418,7 @@ class RadioListening:
                 metadata_revision = s.metadata_revision
                 before = source.snapshot()
                 planned = before.snapshot()
+                self._set_offer_context(planned, s, history)
                 selected = selected_slot(s)
                 choice = requested['choice'] if requested else replacement.choice_id if replacement else None
                 requested_play = requested.get('play') if requested else None
@@ -470,9 +530,11 @@ class RadioListening:
             return {'ok': False, 'stale': True, 'reason': 'The next songs changed. Choose a direction again.'}, False
         if video_id is None and slot == selected_slot(s):
             return {'ok': True}, False
-        if not branch['tracks']:
+        tracks = upcoming_tracks(branch['tracks'], history_tracks(s.tracks, s.heard, s.position, s.furthest),
+                                 s.tracks[max(0, s.furthest) + 1:])
+        if not tracks:
             return {'ok': False, 'reason': 'No more library songs are available in that direction.'}, False
-        index = next((i for i, track in enumerate(branch['tracks']) if track['video_id'] == video_id), None)
+        index = next((i for i, track in enumerate(tracks) if track['video_id'] == video_id), None)
         if video_id is not None and index is None:
             return {'ok': False, 'stale': True, 'reason': 'That song left the stream. Choose a current song.'}, False
         index = index or 0
@@ -481,11 +543,11 @@ class RadioListening:
         choice_evidence.safe_respond(self.store, exposure_id, "choice", self.now_fn(), option_id=branch["id"],
             details={"episode_id": s.episode_id, "slot": slot,
                      **({'video_id': video_id, 'sequence_position': index + 1} if video_id else {})})
-        request = {'slot': slot, 'tracks': list(branch['tracks'][index:]),
+        request = {'slot': slot, 'tracks': list(tracks[index:]),
                    'choice': {'id': branch['id'], 'menu_id': exposure_id}}
         if video_id is not None:
             request['play'] = {'video_id': video_id, 'intent': intent}
-            request['excluded'] = [t['video_id'] for t in branch['tracks'][:index]]
+            request['excluded'] = [t['video_id'] for t in tracks[:index]]
         s.edits.handoff = None
         s.edits.queue(request)
         s.error = None
@@ -496,7 +558,7 @@ class RadioListening:
         """Return response fields and bounded enrichment work for a newly visible menu."""
         if not s or not s.directions or menu_id != s.directions.menu_id:
             return {"ok": False, "stale": True}, ()
-        branches = s.directions.public([])
+        branches = s.directions.public([], transition=s.transition)
         if not branches:
             return {"ok": True}, ()
         exposure_id = s.directions.exposure_id
@@ -504,17 +566,16 @@ class RadioListening:
             return {"ok": True}, ()
         self.capture_menu(s)
         choice_evidence.safe_respond(self.store, exposure_id, "visible", self.now_fn(),
-                                    visible=[branch["id"] for branch in branches])
+                                    visible=[branch["id"] for branch in branches], details={'panel_only': True})
         items = [{**track, "lane": branch["id"], "serving_context": {**track.get('serving_context', {}),
-            'ordering_ranker': POLICY_VERSION, **musical_character.provenance(track),
+            **musical_character.provenance(track),
             "proposal_id": branch["id"], "slot": branch["slot"],
             "sequence_position": index + 1, "active": branch["active"]}}
             for branch in branches for index, track in enumerate(branch["tracks"])]
         measurement.record_recommendations(self.store, "radio_directions", items,
             self.now_fn(), request_id=exposure_id, ranker="radio-session",
             provenance={"episode_id": s.episode_id, "menu_id": menu_id,
-                "radio_policy": "saved-playlist-v1", "tuning": s.candidates.tuning,
-                "revision": s.directions.revision, "fingerprint": s.candidates.fingerprint,
+                "tuning": s.candidates.tuning, "revision": s.directions.revision,
                 "history": [t["key"] for t in s.heard], "choice_unit": "radio_session"})
         s.seen_menus.add(exposure_id)
         keys = tuple(dict.fromkeys(t["key"] for t in self.policy.metadata_tracks(

@@ -111,6 +111,9 @@ def test_collaboration_and_live_provider_credits_keep_each_artist_identity(store
         credits=[{'name': 'Matador', 'id': 'UC_matador'}, {'name': 'Guest', 'id': 'UC_guest'}])
     store.playlists.set_playlist_tracks(playlist, [collab])
     guest = store.artists.track_credits(collab)[1]['artist_id']
+    with store.artists.repository.transaction():
+        store.artists.repository.add_provider(matador, 'youtube', 'UC_matador_other')
+        store.artists.repository.add_provider(guest, 'youtube', 'UC_guest_other')
     client = TestClient(create_app(store, lambda: {}, background_work=False), base_url='http://127.0.0.1')
     assert artist_hrefs(client.get(f'/playlist/{playlist}')) == [
         f'/artist?artist_id={matador}', f'/artist?artist_id={guest}']

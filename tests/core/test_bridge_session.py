@@ -1,7 +1,7 @@
 import json
 import pytest
 from yt_playlist.core.bridge import BridgeError
-from yt_playlist.core.bridge_session import BridgeSession
+from yt_playlist.integrations.youtube_music_session import BridgeSession
 
 
 class FakeBridge:

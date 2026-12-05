@@ -62,34 +62,45 @@ def provider_wins(field, value, provider, previous, current_genre, providers):
     return refinement or previous not in rank or rank[previous] >= rank.get(provider, len(rank))
 
 
-def refreshed_genre(previous, answers, providers):
-    if not previous or previous not in answers or answers[previous]:
-        return None
-    genre, source = None, None
+def selected_genre(answers, providers):
+    """Choose from ranked track tags, with provider order breaking equal support.
+
+    A provider supports a broad label when it reports that label or a documented
+    subgenre. A label must have been reported by at least one provider; we do not
+    synthesize an ancestor as a provider claim.
+    """
+    ranked = {}
     for name in providers:
-        candidate = answers.get(name)
-        if candidate and (genre is None or genre_catalog.is_subgenre(candidate, genre)):
-            genre, source = candidate, name
-    return (genre, source) if genre else None
+        values = answers.get(name)
+        if isinstance(values, str):
+            values = (values,)
+        seen = set()
+        for value in values or ():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            label = genre_catalog.canonical_name(value)
+            key = genre_catalog.normalize(label)
+            if key and key not in seen:
+                ranked.setdefault(name, []).append((label, value))
+                seen.add(key)
+    if not ranked:
+        return None
+    options = list(dict.fromkeys(label for name in providers for label, _ in ranked.get(name, ())))
+    def support(option):
+        return sum(any(label == option or genre_catalog.is_subgenre(label, option)
+                       for label, _ in ranked.get(name, ())) for name in providers)
+    best = max(support(option) for option in options)
+    for name in providers:
+        for label, original in ranked.get(name, ()):
+            if support(label) == best:
+                return original, name
+    return None
 
 
 def validate_fields(supplied, fields):
     encode = lambda value: json.dumps(value, sort_keys=True, allow_nan=False)
     if any(field not in supplied or encode(supplied[field]) != encode(value) for field, value in fields.items()):
         raise ValueError('Provider fields differ from their supplying result')
-
-
-def delivery_fields(body):
-    if isinstance(body, dict) and body.get('format') == 'enrichment-result-1':
-        fields = body.get('fields')
-    elif (isinstance(body, dict) and body.get('format') == 'legacy-metadata-record-1'
-          and body.get('owner') in ('provider_attempts', 'enrichment_provider_state')):
-        fields = json.loads(body['row']['fields_json'])
-    else:
-        raise ValueError('Provider fields have a different retained delivery owner')
-    if not isinstance(fields, dict):
-        raise ValueError('Invalid retained provider result')
-    return fields
 
 
 def scoped_fields(subject, data):
@@ -126,3 +137,20 @@ def reusable_recording_fields(inputs):
     return tuple(field for field in RECORDING_FIELDS
         if inputs['before'].get(field) not in (None, '') and inputs['after'].get(field) in (None, '')
         and field not in inputs['selected'])
+
+
+def reused_recording_selection(inputs, field):
+    """Carry a selected identity, rather than resolve its historical label again."""
+    from yt_playlist.core import metadata_values
+    before = inputs['before']
+    source = inputs['sources'].get(field) or 'catalog_merge'
+    history = inputs['history'].get(field)
+    if history and history[3] == source:
+        value, genre, at = history[5], history[6], history[7]
+        evidence = {'recording_id': before['id'], 'selection_id': history[0]}
+    else:
+        value, genre, at = before[field], before['genre_key'] if field == 'genre' else None, None
+        evidence = {'recording_id': before['id']}
+    prepared = metadata_values.prepare_value(field, value, genre=genre,
+        unit=metadata_values.DEFAULT_UNIT.get(field) if value not in (None, '') else None)
+    return value, prepared, source, at, evidence

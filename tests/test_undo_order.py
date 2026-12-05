@@ -6,6 +6,7 @@ from tests.conftest import FakeClient, _track
 from yt_playlist.core import paths
 from yt_playlist.library.playlist_undo import undo_action
 from yt_playlist.library.playlist_mutation import restore_playlist_sequence
+from yt_playlist.library.sync import refresh_playlist
 from yt_playlist.util.action_kinds import APPLY_MERGE
 
 
@@ -41,7 +42,8 @@ class OccurrenceClient(FakeClient):
 
 def _action(store, before, current):
     iid = store.accounts.upsert_account("Main", None, True)
-    pid = store.playlists.upsert_playlist(iid, "KEEP", "Kept playlist", len(current), "", 1)
+    refresh_playlist(store, iid, OccurrenceClient(current), 'KEEP', 'Kept playlist', 1)
+    pid = store.playlists.get_playlist_for_account(iid, 'KEEP').id
     aid = store.actions.record_action(APPLY_MERGE, "{}", "{}", "executed", json.dumps({
         "restored": [{"ytm": "KEEP", "identity": iid, "prev": before, "post": current}],
     }), 1)
@@ -59,8 +61,8 @@ def test_undo_restores_exact_order_and_refreshes_keeper(store, before, current):
     client = OccurrenceClient(current)
     undo_action(store, aid, {iid: client}, 2)
     assert [t["videoId"] for t in client._tracks["KEEP"]] == before
-    # The local catalog displays each video once; recovery still preserves remote repeats.
-    assert [row[1] for row in store.playlists.get_playlist_tracks_with_meta(pid)] == list(dict.fromkeys(before))
+    # The authoritative local order must retain deliberate repeated occurrences.
+    assert [item['primary_video_id'] for item in store.playlists.device_playlist(pid)['entries']] == before
     assert store.actions.get_action(aid).status == "undone"
 
 

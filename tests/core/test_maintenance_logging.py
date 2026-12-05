@@ -196,10 +196,10 @@ def test_bundle_failure_preserves_traceback_retry_and_last_good_pool(store, monk
     def failed(*args):
         raise RuntimeError('forced preparation failure')
 
-    monkeypatch.setattr(mode_composition, 'preparation', lambda owner:
+    monkeypatch.setattr(mode_composition, 'preparation', lambda owner, *, checkpoint=None:
         SimpleNamespace(prepare=failed))
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
-                                      logger=logging.getLogger('test')), debounce_s=0)
+                                      logger=logging.getLogger('test')))
     try:
         assert worker._refresh_bundles() is None
         warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]

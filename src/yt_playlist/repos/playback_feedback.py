@@ -32,6 +32,10 @@ class PlaybackFeedbackRepo(Repo):
         return bool(row[0]) if row is not None else None
 
     @synchronized
+    def receipt_count(self):
+        return self.conn.execute('SELECT COUNT(*) FROM playback_feedback_receipts').fetchone()[0]
+
+    @synchronized
     def record_receipt(self, row, result):
         self.conn.execute('INSERT INTO playback_feedback_receipts VALUES (?,?,?,?,?)',
             (row['capture_id'], row['account_id'], row['kind'], row['observed_at'], result))

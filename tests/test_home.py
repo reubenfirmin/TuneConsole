@@ -62,6 +62,15 @@ def _publish_existing_listener_mix(store):
     taste_analysis.prepare_library_summary(store, 1000)
 
 
+def _rendered_mix_selections(markup):
+    from html import unescape
+    import json
+    import re
+
+    return {lane: json.loads(unescape(payload)) for lane, payload in re.findall(
+        r"id=\"gen-body-([\w-]+)\"[^>]*\bdata-tracks='([^']*)'", markup)}
+
+
 @pytest.mark.parametrize('route', ['/?panel=mixes', '/home/cards'])
 def test_live_fresh_uses_published_genre_and_era_summary(store, monkeypatch, route):
     import re
@@ -85,8 +94,12 @@ def test_live_fresh_uses_published_genre_and_era_summary(store, monkeypatch, rou
     assert response.status_code == 200
     cards = dict(re.findall(r'<section[^>]+id="gen-([\w-]+)"[^>]*>(.*?)</section>', response.text, re.S))
     assert set(cards) == {'wheelhouse', 'explore', 'fresh', 'comfort'}
-    videos = {lane: re.findall(r'data-vid="([^"]+)"', card) for lane, card in cards.items()}
-    assert all(len(items) == 12 for items in videos.values())
+    # Cards submit their complete selection through genTracks' data-tracks
+    # payload; the poster displays only the first four artworks.
+    selections = _rendered_mix_selections(response.text)
+    videos = {lane: [track['video_id'] for track in selection] for lane, selection in selections.items()}
+    assert {lane: len(items) for lane, items in videos.items()} == {
+        'wheelhouse': 12, 'explore': 12, 'fresh': 12, 'comfort': 12}
     assert len({video for items in videos.values() for video in items}) == 48
     assert set(videos['fresh']) == {track['video_id'] for track in tracks if track['video_id'].startswith('live-fresh-')}
 
@@ -229,8 +242,8 @@ def test_home_does_not_call_unheard_saved_albums_a_rediscovery(store):
     html = c.get("/").text
     assert '<section id="rediscover">' not in html
     from yt_playlist.rec import home_prepared
-    prepared = store.rec_proposals.get_proposals(home_prepared.SURFACE)
-    assert prepared['rediscover_albums'] == []
+    assert home_prepared.prepare_revisit(store, 1000)
+    assert home_prepared.revisit(store, 1000)['rediscover_albums'] == []
 
 
 def test_revisit_shows_full_current_playlist_in_saved_order(store):
@@ -241,11 +254,11 @@ def test_revisit_shows_full_current_playlist_in_saved_order(store):
 
     iid = store.accounts.upsert_account("main", None, True)
     pid = store.playlists.upsert_playlist(iid, "quiet-list", "Quiet mix", 9, None, 1000)
-    seed_publication_subjects(store, [{'key': f'song {i}|artist', 'video_id': f'v{9-i}',
-        'title': f'Song {i}', 'artist': 'Artist'} for i in range(8)])
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET thumbnail='/static/icon.png'")
-    tracks = [row[0] for row in store.conn.execute('SELECT id FROM track_sources ORDER BY id')]
+    videos = [f'v{9-i}' for i in range(8)]
+    seed_publication_subjects(store, [{'key': f'song {i}|artist', 'video_id': video,
+        'title': f'Song {i}', 'artist': 'Artist', 'thumbnail': '/static/icon.png'}
+        for i, video in enumerate(videos)])
+    tracks = sorted(store.tracks.track_ids_for_videos(videos).values())
     from tests.conftest import seed_catalog_track
     tracks.append(seed_catalog_track(store, "offline|artist", "Offline song", "Artist"))
     store.playlists.set_playlist_tracks(pid, tracks)
@@ -305,11 +318,12 @@ def test_home_renders_for_you_and_no_sync_elsewhere(store):
 
     cards = c.get("/home/cards").text
     assert "More in your wheelhouse" in cards    # the wheelhouse card heading
-    assert "Gem" in cards                        # the track appears in the card row
-    assert 'data-key="gem|x"' in cards
+    assert "Gem" in cards
+    expected = {track['key'] for track in wheelhouse}
+    assert {track['key'] for track in _rendered_mix_selections(cards)['wheelhouse']} == expected
 
     home = c.get("/").text
-    assert 'data-key="gem|x"' in home
+    assert {track['key'] for track in _rendered_mix_selections(home)['wheelhouse']} == expected
     assert 'class="home-status card card--status is-live global-now-playing"' in home
 
     # Now Playing belongs to the shared layout, not Home, so it follows the user across the app.
@@ -507,9 +521,9 @@ def test_fingerprint_renders_pinned_genre_beyond_top6():
     lands past index 6: (a) a zero-play niche appended at the end; (b) a low-share PLAYED family the
     user added (e.g. 'rock-post', the family post-rock lives under) -- this one has share>0, so the old
     `share == 0.0` filter dropped it ('select rock-post, nothing happens'). Both must show now."""
-    from jinja2 import Environment, FileSystemLoader
+    from tests.template_support import web_templates
     from yt_playlist.web.icons import arrow_icon
-    env = Environment(loader=FileSystemLoader("src/yt_playlist/web/templates"))
+    env = web_templates().env
     env.globals['arrow_icon'] = arrow_icon
     families = [{"name": f"fam{i}", "share": 1.0 - i * 0.1, "weight": 1.0, "effective": 1.0,
                  "pinned": False} for i in range(7)]                 # 7 played, un-pinned families
@@ -578,3 +592,4 @@ def test_home_genres_taxonomy(store):
     kinds = {o["kind"] for o in opts}
     assert "minimal techno" in names           # a known subgenre is searchable
     assert kinds == {"family", "genre"}         # both kinds are tagged for the dropdown
+    assert {'name': 'electro-synth', 'label': 'Electronic & Synth', 'kind': 'family'} in opts

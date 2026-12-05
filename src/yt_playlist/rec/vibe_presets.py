@@ -52,7 +52,7 @@ def axis_fit(preset, name, value):
 
 
 def heuristic_affinity(profile, preset):
-    """Compute the weak catalog prior used during Bayesian preparation."""
+    """Compute the weak metadata cue used by the artist evidence heuristic."""
     weights = PRESETS[preset]["weights"]
     if not profile:
         return .5

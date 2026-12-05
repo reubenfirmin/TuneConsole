@@ -33,8 +33,8 @@ def seed(conn):
         "INSERT INTO artists(id,name,provisional) VALUES (1,'Artist',0)",
         "INSERT INTO albums(id,title,metadata_rank) VALUES (1,'Album',0)",
         "INSERT INTO recordings(id,identity_key) VALUES (1,'recording')",
-        "INSERT INTO track_sources(id,recording_id,video_id,available) VALUES (1,1,'video',1)",
-        "INSERT INTO track_sources(id,recording_id,source_ref) VALUES (2,1,'unknown')",
+        "INSERT INTO track_sources(id,recording_id,source_type,video_id,available) VALUES (1,1,'youtube','video',1)",
+        "INSERT INTO track_sources(id,recording_id,source_type,source_ref) VALUES (2,1,'unresolved','unknown')",
         "INSERT INTO entry_artists VALUES (1,0,1,'Artist','test')",
         "INSERT INTO album_artists VALUES (1,0,1,'Artist')",
         "INSERT INTO playlist_scopes(id,provider_playlist_id,kind) VALUES ('PL','PL','shared')",
@@ -47,7 +47,7 @@ def seed(conn):
         "UPDATE artists SET discovery_candidate=1 WHERE id=1",
         "UPDATE recordings SET discovery_views=json_object('view',-1) WHERE id=1",
         "INSERT INTO rec_response_events(event_id,kind,identity_key,at) VALUES ('event','historical_kind','recording',-1)",
-        "INSERT INTO rec_served_impressions(request_id,surface,lane,identity_key,rank,model_version,provenance,served_at) VALUES ('request','home','lane','recording',0,'model','{}',-1)",
+        "INSERT INTO rec_served_impressions(request_id,surface,lane,identity_key,rank,provenance,served_at) VALUES ('request','home','lane','recording',0,'{}',-1)",
         "INSERT INTO rec_musical_sources(source_key,provider,scope,entity_id) VALUES ('test','test','recording','recording')",
         "INSERT OR IGNORE INTO rec_vibe_pending(group_key) VALUES ('*')",
     )
@@ -163,7 +163,7 @@ def captured(conn):
 
 @pytest.mark.parametrize('value',[2,-1,1.5,'1'])
 def test_catalog_availability_rejects_coercion_before_admitting_an_owner(store,value):
-    from yt_playlist.core import catalog
+    from yt_playlist.repos import catalog_writes as catalog
     before = captured(store.conn)
     with pytest.raises(ValueError,match='Availability'):
         catalog.upsert(store.conn,'new','Title','Artist',available=value)

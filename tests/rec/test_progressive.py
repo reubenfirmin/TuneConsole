@@ -16,16 +16,16 @@ from tests.store_fixture_support import (
     initialize_consumer, mock_snapshot_coordinator, native_sql_calls,
     reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import catalog as catalog_writes
-from yt_playlist.core.model_state import ArtistModelUpdate, RecordingModelUpdate
+from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.core.store import Store
 from yt_playlist.rec import artist_model, content_model, embedding_training, embedding_vectors, mode_discovery, model_refresh, rec_params
-from yt_playlist.rec import musical_preparation, vibe_preparation, vibe_joint_state
+from yt_playlist.rec import musical_preparation, vibe_preparation
 from yt_playlist.rec.progressive import BASIS_STATE, Budget, Preparation
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.rec.worker_queue import Job
 from yt_playlist.controllers.prepared_content import PreparedContent
+from yt_playlist.controllers.vibe_predictions import VibePredictions
 
 
 @pytest.fixture(autouse=True)
@@ -60,7 +60,6 @@ def live_metadata_library(native_sql_calls, svd_cache_store, monkeypatch):
     bound_catalog(monkeypatch, entries=entries)
     # test_vibe_prediction's ordinary qualified-release case owns joint-audio
     # fitting; this case owns the content basis while metadata keeps changing.
-    monkeypatch.setattr(vibe_joint_state, 'qualified', lambda *args, **kwargs: False)
     return svd_cache_store
 
 
@@ -71,9 +70,8 @@ def catalog(store, n=12):
     items = [dict(key=f'song {i:04}|artist {i}', title=f'Song {i:04}',
                   artist=f'Artist {i}', video_id=f'v{i}',
                   genre=('Techno', 'Jazz', 'Rock')[i % 3]) for i in range(n)]
-    seed_publication_subjects(store, items)
-    ids = [store.conn.execute('SELECT id FROM recordings WHERE identity_key=?',
-                             (item['key'],)).fetchone()[0] for item in items]
+    recordings = seed_publication_subjects(store, items)
+    ids = [recordings[item['key']] for item in items]
     first_artist = store.conn.execute('SELECT coalesce(max(id),0)+1 FROM artists').fetchone()[0]
     with store.conn:
         store.conn.executemany('UPDATE recordings SET bpm=?,danceability=?,music_key=? WHERE id=?',
@@ -85,15 +83,12 @@ def catalog(store, n=12):
                                [(first_artist + i, item['artist'].lower()) for i, item in enumerate(items)])
         store.conn.executemany("INSERT INTO entry_artists VALUES (?,0,?,?,'fixture')",
                                [(rid, first_artist + i, items[i]['artist']) for i, rid in enumerate(ids)])
-    return ids
+    entries = store.tracks.track_ids_for_videos(item['video_id'] for item in items)
+    return [entries[item['video_id']] for item in items]
 
 
 def audio(store, tid, bpm):
-    # Re-enrichment may replace a selected finding. The provider convenience
-    # setter is deliberately fill-only and would leave an existing BPM intact.
-    with store.conn:
-        store.conn.execute('UPDATE recordings SET bpm=? WHERE id IN '
-                           '(SELECT recording_id FROM track_sources WHERE id=?)', (bpm, tid))
+    store.metadata_choices.select(tid, 'bpm', bpm, 'acousticbrainz', now=1001)
 
 
 def drain(preparation, now=1000):
@@ -136,7 +131,7 @@ def test_unrelated_enrichment_does_not_discard_captured_batch(store, monkeypatch
     assert p.status()['pending'] == 9
 
 
-def test_hot_recording_yields_without_losing_its_pending_revision(store, monkeypatch):
+def test_hot_recording_publishes_then_revisits_its_newer_pending_revision(store, monkeypatch):
     ids = catalog(store, 3)
     p = Preparation(store, budget=replace(Budget(), batch=1))
     capture = PreparedContent.capture_with_previous
@@ -148,12 +143,90 @@ def test_hot_recording_yields_without_losing_its_pending_revision(store, monkeyp
 
     with monkeypatch.context() as patch:
         patch.setattr(PreparedContent, 'capture_with_previous', write_same)
-        assert not p.capture(1000)
-    assert p.status()['prepared'] == 0 and p.status()['pending'] == 3
-    assert p.capture(1001)
-    assert store.prepared_content.pending(3)[-1][0] == store.tracks.identity_key_for_video('v0')
+        assert p.capture(1000)
+    key = store.tracks.identity_key_for_video('v0')
+    assert p.status()['prepared'] == 1 and p.status()['pending'] == 3
+    payloads = {key: payload for key, payload, _digest in store.prepared_content.corpus(10)}
+    assert payloads[key]['library']['audio']['bpm'] == 80
     drain(p)
     assert p.status()['prepared'] == 3
+    payloads = {key: payload for key, payload, _digest in store.prepared_content.corpus(10)}
+    assert payloads[key]['library']['audio']['bpm'] == 200
+
+
+def test_completed_content_capture_is_published_before_later_metadata(store, monkeypatch):
+    ids = catalog(store, 3)
+    p = Preparation(store)
+    original_ids = list(store.conn.execute('SELECT id,identity_key FROM recordings ORDER BY id'))
+    capture = PreparedContent.capture_with_previous
+    changed = []
+
+    def newer_metadata(repo, pending):
+        rows = capture(repo, pending)
+        if not changed:
+            audio(store, ids[0], 200)
+            changed.append(ids[0])
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PreparedContent, 'capture_with_previous', newer_metadata)
+        assert p.capture(1000), 'Completed captured work must publish before the next evidence pass'
+    assert list(store.conn.execute('SELECT id,identity_key FROM recordings ORDER BY id')) == original_ids
+    assert p.status()['prepared'] == 3
+    assert store.prepared_content.has_pending(), 'The newer input must remain queued for its next pass'
+    drain(p, 1001)
+    assert not store.prepared_content.has_pending()
+
+
+def test_capture_does_not_publish_into_a_redirected_recording(store, monkeypatch):
+    catalog(store, 2)
+    p = Preparation(store)
+    keys = [key for key, _revision in store.prepared_content.pending()]
+    owners = store.prepared_content.recording_owners(keys)
+    capture = PreparedContent.capture_with_previous
+
+    def redirected(repo, pending):
+        rows = capture(repo, pending)
+        with store.conn:
+            store.conn.execute("UPDATE recordings SET redirect_recording_id=?,"
+                               "redirect_source='fixture',redirect_evidence='{}' WHERE id=?",
+                               (owners[keys[1]], owners[keys[0]]))
+        return rows
+
+    monkeypatch.setattr(PreparedContent, 'capture_with_previous', redirected)
+    assert not p.capture(1000)
+    assert p.status()['prepared'] == 0
+    assert store.prepared_content.has_pending()
+    assert store.conn.execute('SELECT COUNT(*) FROM recordings '
+        'WHERE musical_profile_prepared_at IS NOT NULL').fetchone()[0] == 0
+
+
+def test_capture_accepts_inputs_without_replacing_a_newer_encoder(store, monkeypatch):
+    ids = catalog(store)
+    p = Preparation(store)
+    drain(p)
+    assert p.fit(1000)
+    before = store.rec_model.content_generation()
+    audio(store, ids[0], 200)
+    prepare = VibePredictions.prepare_publication
+
+    def replaced(controller, *args):
+        plan = prepare(controller, *args)
+        # A simultaneous model reset invalidates these vectors, but the
+        # completed evidence still belongs in the accepted input corpus.
+        store.rec_model.publish_model_state(recording=RecordingModelUpdate(
+            encoder=None, generation='replacement'))
+        return plan
+
+    monkeypatch.setattr(VibePredictions, 'prepare_publication', replaced)
+    assert p.capture(1001)
+    assert store.rec_model.recording_encoder() is None
+    assert store.rec_model.recording_state().generation == 'replacement'
+    assert store.rec_model.get_rec_content_vectors() == before['library']
+    key = store.tracks.identity_key_for_video('v0')
+    payloads = {key: payload for key, payload, _digest in store.prepared_content.corpus(20)}
+    assert payloads[key]['library']['audio']['bpm'] == 200
+    assert not store.prepared_content.has_pending()
 
 
 def test_repeated_unrelated_enrichment_keeps_advancing_bounded_batches(store, monkeypatch):
@@ -190,11 +263,9 @@ def test_basis_publishes_accepted_inputs_while_live_metadata_keeps_changing(live
     writes = []
 
     def enrich_during_fit(inputs, *, genre_axes=None):
-        for i, rid in enumerate(ids):
-            with store.conn:
-                store.conn.execute('UPDATE recordings SET music_key=? WHERE id=?',
-                                   (('D', 'C')[i % 2], rid))
-            writes.append(rid)
+        for i, entry in enumerate(ids):
+            store.metadata_choices.select(entry, 'music_key', ('D', 'C')[i % 2], 'acousticbrainz', now=1001)
+            writes.append(entry)
         return build(inputs,genre_axes=genre_axes)
 
     monkeypatch.setattr(content_model, 'build_library_content', enrich_during_fit)
@@ -219,8 +290,7 @@ def test_delta_uses_exact_published_basis_and_preserves_other_vectors(store, mon
     assert p.fit(1000)
     before = store.rec_model.content_generation()
     key = store.tracks.identity_key_for_video('v0')
-    with store.conn:
-        store.conn.execute("UPDATE recordings SET music_key='D' WHERE id=?", (ids[0],))
+    store.metadata_choices.select(ids[0], 'music_key', 'D', 'acousticbrainz', now=1001)
     writes, prepare = [], fao.prepare
 
     def off_lock(path, *args, **kwargs):
@@ -267,8 +337,8 @@ def test_pending_and_accepted_work_survive_restart_and_timestamp_only_reenrichme
             drain(p)
             assert p.fit(1000)
             generation = store.rec_model.content_generation()
-            with store.conn:
-                store.conn.execute('UPDATE recordings SET last_enriched_at=1100')
+            recordings = [store.tracks.catalog_subject(entry)['recording_id'] for entry in ids]
+            store.enrichment_queue.mark_recordings_enriched(recordings, 1100)
             assert not p.due(1100)
             assert store.rec_model.content_generation() == generation
             # A provider re-read with the same values retains every accepted row.
@@ -346,15 +416,15 @@ def test_larger_fit_waits_for_accumulated_changes_or_aged_evidence(svd_cache_sto
     assert p.full_due(1002)
 
 
-def test_worker_polls_basis_retry_without_new_writes(store, monkeypatch):
+def test_scheduled_grooming_retries_basis_without_new_writes(store, monkeypatch):
     catalog(store, 1)
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1060,
-                                      logger=logging.getLogger(__name__)), debounce_s=0)
+                                      logger=logging.getLogger(__name__)))
     drain(worker.preparation)
     scheduled = []
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: scheduled.append(kwargs))
-    worker._poll_refresh()
-    assert {'full': False, 'prepare': True} in scheduled
+    worker._groom()
+    assert len(scheduled) == 1 and scheduled[0]['prepare']
     assert worker.jobs.retry[Job.PREPARE].minimum_interval == 5
 
 
@@ -386,18 +456,17 @@ def test_bootstrap_never_replaces_a_larger_published_cohort_with_partial_inputs(
 
 
 def test_removed_library_membership_retracts_its_content_vector(store):
-    ids = catalog(store, 12)
+    catalog(store, 12)
     p = Preparation(store)
     drain(p)
     assert p.fit(1000)
     key = store.tracks.identity_key_for_video('v0')
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (ids[0],))
+    assert store.tracks.remove_song_library_membership('v0')
     assert p.capture(1001)
     assert key not in dict(store.rec_model.content_generation()['library'])
 
 
-def test_external_writer_still_invalidates_capture(tmp_path, monkeypatch):
+def test_external_metadata_writer_does_not_discard_completed_capture(tmp_path, monkeypatch):
     import sqlite3
     store = Store(tmp_path / 'external.db')
     store.init_schema()
@@ -411,8 +480,8 @@ def test_external_writer_still_invalidates_capture(tmp_path, monkeypatch):
         return rows
     monkeypatch.setattr(PreparedContent, 'capture_with_previous', external)
     try:
-        assert not Preparation(store).capture(1000)
-        assert store.prepared_content.progress()['pending'] == 2
+        assert Preparation(store).capture(1000)
+        assert store.prepared_content.progress()['prepared'] == 2
     finally:
         store.conn.close()
 
@@ -436,7 +505,6 @@ def test_legacy_grouping_settings_do_not_trigger_content_fits(
     assert _pristine_current_schema._revision_script
     assert not _pristine_current_schema.execute('PRAGMA foreign_key_check').fetchone()
     # Joint audio-model qualification is independent of grouping scheduling.
-    monkeypatch.setattr(vibe_joint_state, 'qualified', lambda: False)
     clustering = Mock(side_effect=AssertionError('fixed-mode fit'))
     monkeypatch.setattr(mode_discovery, 'discover_from_inputs', clustering)
     catalog(store, 96)
@@ -503,8 +571,7 @@ def test_unresolved_metadata_capture_notifies_full_models_without_eager_rebuild(
     drain(p)
     assert model_refresh.rebuild(store, 1000)
     p.completed_full(p.full_checkpoint(1000))
-    with store.conn:
-        store.conn.execute("UPDATE unresolved_items SET mb_year='1995' WHERE entry_id=?", (tid,))
+    store.metadata_choices.select(tid, 'mb_year', '1995', 'musicbrainz', now=1001)
     assert not store.rec_refresh.has_pending_changes()
     assert p.capture(1001)
     assert store.rec_refresh.has_pending_changes()
@@ -517,10 +584,8 @@ def test_reassociation_retracts_old_identity_and_matches_full_recording_aggregat
     drain(p)
     assert p.fit(1000)
     old, target = [store.tracks.identity_key_for_video(f'v{i}') for i in range(2)]
-    rid = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (ids[1],)).fetchone()[0]
-    with store._lock, store.conn:
-        catalog_writes.associate_item(store.conn, 'v0', rid, source='verified',
-                                      evidence={'review': 'same recording'}, now=1001)
+    rid = store.tracks.catalog_subject(ids[1])['recording_id']
+    store.tracks.associate_youtube_item('v0', rid, source='verified', evidence={'review': 'same recording'}, now=1001)
     # The sources share the recording's genre and keep their respective dates.
     store.tracks.set_track_year(ids[0], '1985')
     store.tracks.set_track_year(ids[1], '1995')
@@ -541,6 +606,7 @@ def test_discovery_delta_preserves_separate_pool_provenance(store):
     before = dict(store.rec_model.content_generation()['library'])
     key = store.discovery.upsert_discovered_track('guest|guest', 'guest', 'Guest', 'Guest', '', None,
                                                  'Techno', None, None, 1001)
+    store.tracks.set_track_genre(store.tracks.track_ids_for_videos(['guest'])['guest'], 'Techno')
     drain(p, 1001)
     generation = store.rec_model.content_generation()
     assert key in dict(generation['discovered']) and key not in dict(generation['library'])

@@ -1,5 +1,7 @@
 """Space controls playback while respecting search and focused buttons."""
 import json
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import expect
@@ -8,6 +10,28 @@ from websockets.sync.client import connect
 from tests.home_fixture_support import returning_listener
 from tests.onboarding_support import publish_personal_mix
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
+
+
+def test_source_link_survives_a_source_free_player_transition(live_app, page):
+    status = {'connected': True, 'now_playing': {
+        'video_id': 'playing', 'title': 'Sourced song', 'artist': 'Artist', 'paused': False,
+        'source': {'kind': 'album', 'title': 'An album', 'url': '/album?browse=MPRE'}}}
+    page.route('**/bridge/status', lambda route: route.fulfill(json=status))
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.goto(live_app + '/artists')
+    source = page.locator('.global-now-playing .hs-source')
+    expect(source).to_have_attribute('href', '/album?browse=MPRE')
+    page.evaluate("""() => window.dispatchEvent(new CustomEvent('playback-state', {detail: {
+      entry: {videoId: 'local-song', title: 'Source-free song', artist: 'Artist'}, paused: false
+    }}))""")
+    expect(page.locator('.global-now-playing .hs-now-title')).to_have_text('Source-free song')
+    expect(source).to_have_count(0)
+    page.evaluate("""() => window.dispatchEvent(new CustomEvent('playback-state', {
+      detail: {entry: null}
+    }))""")
+    expect(source).to_have_attribute('href', '/album?browse=MPRE')
+    assert not errors
 
 
 def test_now_playing_retains_the_song_during_a_status_read_failure(live_app, page):
@@ -32,7 +56,7 @@ def test_now_playing_retains_the_song_during_a_status_read_failure(live_app, pag
     expect(card.get_by_role('progressbar', name='Track progress')).to_be_hidden()
     expect(card.get_by_role('button', name='Play or pause')).to_be_disabled()
     expect(card.get_by_role('button', name='Next / skip')).to_be_disabled()
-    assert page.evaluate("window.playbackControls.command('toggle')") is False
+    assert page.evaluate("window.playbackController.command('toggle')") is False
     assert not commands
 
     status = {'connected': True, 'now_playing': {**song, 'video_id': 'next', 'title': 'Next song'}}
@@ -56,8 +80,8 @@ def test_space_pauses_and_resumes_radio_while_home_tab_keeps_focus(live_app, pag
     store.settings.set_setting('radio_seed_offer', json.dumps({'tracks': tracks, 'menu_id': 'keyboard'}))
 
     requests = []
-    page.on('request', lambda request: requests.append(request.url.removeprefix(live_app))
-            if request.method == 'POST' and request.url.endswith(('/home/format', '/now-playing/toggle'))
+    page.on('request', lambda request: requests.append(urlsplit(request.url).path)
+            if request.method == 'POST' and urlsplit(request.url).path in ('/home/format', '/now-playing/toggle')
             else None)
 
     with connect(live_app.replace('http://', 'ws://') + '/bridge/ws',
@@ -81,16 +105,20 @@ def test_space_pauses_and_resumes_radio_while_home_tab_keeps_focus(live_app, pag
         expect(tab).to_have_attribute('aria-selected', 'true')
 
         for paused in (True, False):
-            with page.expect_response('**/now-playing/toggle', timeout=3000):
+            with page.expect_response('**/now-playing/toggle?*') as response:
                 if paused:
                     page.keyboard.down('Space')
                     page.keyboard.down('Space')  # A held key repeats before release.
                     page.keyboard.up('Space')
                 else:
                     page.keyboard.press('Space')
-            frame = json.loads(extension.recv(timeout=5))
-            assert frame['type'] == 'playpause' and frame.get('action', 'toggle') == 'toggle'
-            heartbeat(paused)
+                frame = json.loads(extension.recv(timeout=5))
+                assert frame['type'] == 'playpause' and frame['action'] == ('pause' if paused else 'play')
+                assert frame['videoId'] == 'radio-song'
+                heartbeat(paused)
+                extension.send(json.dumps({'id': frame['id'], 'status': 200,
+                    'body': json.dumps({'ok': True, 'paused': paused, 'videoId': 'radio-song'})}))
+            assert response.value.json() == {'ok': True, 'paused': paused}
             page.evaluate('window.playbackStatus.refresh()')
             expect(player.get_by_role('button', name='Play' if paused else 'Pause', exact=True)).to_be_visible()
             expect(tab).to_be_focused()
@@ -110,6 +138,100 @@ def test_space_pauses_and_resumes_radio_while_home_tab_keeps_focus(live_app, pag
             page.keyboard.press('Space')
         expect(tab).to_have_attribute('aria-selected', 'true')
         assert requests[3:] == ['/home/format', '/home/format']
+
+
+def test_space_after_pointer_skip_pauses_new_song_instead_of_skipping_again(live_app, page, pytestconfig):
+    # Use the real queue/controller with a connected, controlled YouTube output.
+    # Queue-backed Next stays enabled while the song changes, unlike native Next.
+    entries = [{'source': 'youtube', 'videoId': video, 'title': title, 'artist': 'Artist',
+                'playlistId': 1, 'occurrenceId': 11 + index, 'radio': {'episode_id': 'episode'}}
+               for index, (video, title) in enumerate([
+                   ('white-lies', 'White Lies'), ('radiohead', 'Radiohead'),
+                   ('third-song', 'Third song'), ('fourth-song', 'Fourth song')])]
+    remote = {'playing': None}
+    launches, continuations, controls = [], [], []
+
+    def resolve(route):
+        occurrence = int(urlsplit(route.request.url).path.rsplit('/', 1)[1])
+        route.fulfill(json={'entry': entries[occurrence - 11]})
+
+    def launch(route):
+        video = parse_qs(urlsplit(route.request.post_data_json['url']).query)['v'][0]
+        launches.append(video)
+        song = next(entry for entry in entries if entry['videoId'] == video)
+        remote['playing'] = {'video_id': video, 'playback_id': video + '-playback', 'paused': False,
+                             'output_ready': True, 'snapshot_age': 0,
+                             'title': song['title'], 'artist': song['artist']}
+        route.fulfill(json={'ok': True, 'playback_id': video + '-playback'})
+
+    def continuation(route):
+        data = route.request.post_data_json
+        continuations.append(data)
+        route.fulfill(json={'ok': True, 'episode_id': 'episode',
+                            'entries': [entries[data['occurrence_id'] - 10]]})
+
+    def toggle(route):
+        data = parse_qs(urlsplit(route.request.url).query)
+        assert data['videoId'] == [remote['playing']['video_id']]
+        controls.append(data['action'][0])
+        remote['playing']['paused'] = data['action'] == ['pause']
+        route.fulfill(json={'ok': True})
+
+    def release_source(route):
+        remote['playing']['paused'] = True
+        route.fulfill(json={'ok': True})
+
+    page.route('**/bridge/status', lambda route: route.fulfill(
+        json={'connected': True, 'now_playing': remote['playing']}))
+    page.route('**/bridge/track-end', lambda route: route.fulfill(
+        json={'connected': True, 'playing': remote['playing'], 'seen_at': len(launches), 'last_end': None}))
+    page.route('**/playback/playlist/**', resolve)
+    page.route('**/play', launch)
+    page.route('**/radio/continue', continuation)
+    page.route('**/radio/playing', lambda route: route.fulfill(json={'ok': True}))
+    page.route('**/now-playing/toggle?*', toggle)
+    page.route('**/home/tv/takeover', release_source)
+    page.goto(live_app + '/artists')
+    card = page.locator('.global-now-playing')
+    page.evaluate('entries => window.playbackController.play(entries)', entries[:2])
+    expect(card.locator('.hs-now-title')).to_have_text('White Lies')
+    next_button = card.get_by_role('button', name='Next / skip')
+    next_button.click()
+    page.wait_for_function('window.playbackController.state()?.entry.occurrenceId === 12 && '
+                           '!window.playbackController.state().starting')
+    expect(card.locator('.hs-now-title')).to_have_text('Radiohead')
+    expect(next_button).not_to_be_focused()
+    # The outgoing source's pause belongs to Next; Space must only control Radiohead.
+    controls.clear()
+    for paused in (True, False):
+        with page.expect_response('**/now-playing/toggle?*'):
+            if paused:
+                page.keyboard.down('Space')
+                page.keyboard.down('Space')
+                page.keyboard.up('Space')
+            else:
+                page.keyboard.press('Space')
+        expect(card.get_by_role('button', name='Play' if paused else 'Pause', exact=True)).to_be_visible()
+        assert remote['playing']['paused'] is paused
+        assert page.evaluate('window.playbackController.state().paused') is paused
+        assert launches == ['white-lies', 'radiohead']
+        assert continuations == [{'episode_id': 'episode', 'occurrence_id': 11,
+                                 'skip_video_id': 'white-lies', 'skip_playback_id': 'white-lies-playback'}]
+    assert controls == ['pause', 'play']
+    page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'next-space-resumed.png')
+    # Deliberate keyboard focus still activates Next with both Space and Enter.
+    next_button.focus()
+    for key, occurrence in (('Space', 13), ('Enter', 14)):
+        page.keyboard.press(key)
+        page.wait_for_function('occurrence => window.playbackController.state()?.entry.occurrenceId === occurrence && '
+                               '!window.playbackController.state().starting', arg=occurrence)
+        expect(card.locator('.hs-now-title')).to_have_text(entries[occurrence - 11]['title'])
+        expect(next_button).to_be_focused()
+    assert launches == [entry['videoId'] for entry in entries]
+    assert continuations == [
+        {'episode_id': 'episode', 'occurrence_id': 11 + index,
+         'skip_video_id': entry['videoId'], 'skip_playback_id': entry['videoId'] + '-playback'}
+        for index, entry in enumerate(entries[:-1])]
 
 
 def test_space_controls_playback_without_intercepting_search_or_focused_buttons(live_app, page, store):
@@ -148,9 +270,15 @@ def test_space_controls_playback_without_intercepting_search_or_focused_buttons(
               for video in ('keyboard', 'other')]
     store.playlists.set_playlist_tracks(pid, tracks)
     ratings = []
+    current_recording = store.tracks.recording_for_source('keyboard')
 
     def rate(route):
         ratings.append(route.request.post_data)
+        if '/recording/' in route.request.url:
+            if int(route.request.url.split('/')[-2]) == current_recording:
+                status['now_playing']['likeStatus'] = parse_qs(route.request.post_data)['status'][0]
+            route.fulfill(json={'ok': True})
+            return
         if route.request.url.endswith('/now-playing/rate'):
             status['now_playing']['likeStatus'] = route.request.post_data_json['likeStatus']
             route.fulfill(json={'ok': True})
@@ -159,11 +287,12 @@ def test_space_controls_playback_without_intercepting_search_or_focused_buttons(
 
     page.route('**/track/like', rate)
     page.route('**/now-playing/rate', rate)
+    page.route('**/track/recording/*/rating', rate)
     page.goto(f'{live_app}/playlist/{pid}')
     for video in ('keyboard', 'other'):
         heart = page.locator(f'tr[data-vid="{video}"] .like-btn')
         for pressed in ('true', 'false'):
-            with page.expect_request(lambda request: request.url.endswith(('/track/like', '/now-playing/rate'))):
+            with page.expect_request(lambda request: request.url.endswith(('/track/like', '/now-playing/rate', '/rating'))):
                 heart.click()
             expect(heart).to_have_attribute('aria-pressed', pressed)
             before = len(ratings)
@@ -178,7 +307,7 @@ def test_space_controls_playback_without_intercepting_search_or_focused_buttons(
         heart.focus()
         toggles = len(commands)
         for key, pressed in (('Space', 'true'), ('Enter', 'false')):
-            with page.expect_request(lambda request: request.url.endswith(('/track/like', '/now-playing/rate'))):
+            with page.expect_request(lambda request: request.url.endswith(('/track/like', '/now-playing/rate', '/rating'))):
                 page.keyboard.press(key)
             expect(heart).to_have_attribute('aria-pressed', pressed)
             expect(heart).to_be_focused()

@@ -33,7 +33,7 @@ if (filtered[1].state!=='neutral' || !filtered[2].gpruned || filtered[3].gpruned
 const cleared = ClusterGraph.genrePrune(filtered,[2],[]);
 if (cleared[2].state!=='neutral' || cleared[3].state!=='pruned') throw Error('manual prune survives genre reset');
 const next = ClusterGraph.addChildren({nodes,nextId:5,subHues:{},subHueN:0},a,
-  [{key:'new',title:'New',artist:'Artist',video_id:'upload',out_of_corpus:true}],215);
+  [{key:'new',title:'New',artist:'Artist',video_id:'video',out_of_corpus:true}],215);
 if (next.nextId!==6 || next.subHueN!==1 || next.nodes[4].parentId!==2 || !next.nodes[4].newMusic) throw Error('ring metadata');
 if (Math.abs(Math.hypot(next.nodes[4].x-a.x,next.nodes[4].y-a.y)-215)>1e-8) throw Error('ring geometry');
 if (JSON.stringify(nodes)!==before) throw Error('input graph mutated');
@@ -70,7 +70,7 @@ def test_search_survives_first_autosave_but_rejects_canvas_replacement():
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const data = new Map(), pending = [];
 const context = vm.createContext({
-  pending, console, process,
+  pending, console, process, URLSearchParams,
   localStorage: {getItem:k=>data.get(k)||null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)},
   fetch: () => new Promise(resolve => pending.push(resolve)),
 });

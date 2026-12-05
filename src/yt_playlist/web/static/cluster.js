@@ -12,15 +12,14 @@
 // node objects. State set through the reactive proxy (prune/boost) shares storage with the raw object.
 function rawColl(o) { try { Object.defineProperty(o, '__v_skip', { value: true }); } catch (e) {} return o; }
 
-function clusterCanvas() {
+function clusterCanvas(familyLabels = {}) {
   // force-graph centers the graph at the ORIGIN (0,0) — there is no fixed "world" like the old DOM
   // canvas had. The central node is pinned at CENTER, so CENTER must be 0; pinning it at WORLD/2 (the
   // old value) stranded it ~5000px from its own cluster, forcing zoom-to-fit to zoom way out (tiny cards).
   const WORLD = 8000, CENTER = 0;
   const LINK_D = 215, NODE_R = 128;          // spoke length; collision radius
   const {CARD_W, CARD_H, CEN_W} = ClusterGeometry;
-  let repaint = () => {};
-  const renderer = createClusterRenderer(() => repaint());
+  const renderer = createClusterRenderer();
   const canvasStorage = ClusterCanvases.open(localStorage);
   return {
     WORLD,
@@ -29,10 +28,11 @@ function clusterCanvas() {
     editingSeeds: false, seedBusy: false, randomSeed: Math.floor(Math.random() * 0x100000000),
     clusterError: '', retryAction: null, _seedChangeToken: null, _canvasRevision: 0,
     _searchToken: null, _deepLinkToken: null, _loadStateToken: null,
-    _uploadLookup: null, _uploadRetry: null,
+    _sourceLookup: null, _sourceRetry: null,
     _centerHeight: 90,
     _pendingView: null,
     playlistName: '', saveMode: 'all',
+    membershipRevision: '', versionNotice: '',
     journey: 'auto', journeyName: 'Pick for me', journeyOpen: false,
     explain: null,            // {childId, loading, data} "why this edge?" popover
     hovered: null,            // node id whose action menu (HTML overlay) is showing
@@ -44,9 +44,9 @@ function clusterCanvas() {
 
     init() {
       const el = this.$refs.graph;
-      repaint = () => this._kick();
       const fg = renderer.mount(el, () => this._renderView(), {
         hover: n => this._onHover(n), click: (n, e) => this._click(n, e),
+        play: n => this.play(n),
         dragEnd: n => { n.fx = n.x; n.fy = n.y; n._userPinned = true; this._canvasRevision++; this.persist(); },
         frame: () => this._positionOverlays(), zoomEnd: () => this.persist(),
         tick: graph => {
@@ -116,7 +116,8 @@ function clusterCanvas() {
     },
     destroy() {
       this._flushState();
-      this._cancelUploadLookup();
+      this._cancelSourceLookup();
+      this._playRequest?.abort();
       this._searchToken = this._deepLinkToken = this._loadStateToken = this._seedChangeToken = null;
       this._canvasRevision++;
       this._layoutObserver?.disconnect();
@@ -291,7 +292,7 @@ function clusterCanvas() {
          subHues: this.subHues, subHueN: this._subHueN},
         {allowedFamilies: this.allowedFamilies, boosted: this.boosted,
         playlistName: this.playlistName, saveMode: this.saveMode, journey: this.journey, journeyName: this.journeyName,
-         randomSeed: this.randomSeed},
+         randomSeed: this.randomSeed, membershipRevision: this.membershipRevision},
         this._fg ? {z: this._fg.zoom(), cx: (this._fg.centerAt() || {}).x, cy: (this._fg.centerAt() || {}).y} : null);
     },
     clusterStateJSON() { return this.nodes.length ? JSON.stringify(this._stateBlob()) : ''; },
@@ -308,6 +309,8 @@ function clusterCanvas() {
       this.subHues = s.subHues; this._subHueN = s.subHueN;
       this.allowedFamilies = s.allowedFamilies; this.boosted = s.boosted;
       this.playlistName = s.playlistName; this.saveMode = s.saveMode;
+      this.membershipRevision = s.membershipRevision;
+      this.versionNotice = '';
       // Older canvases used only the first seed for their automatic name.
       this._syncSeedName((this.centralSeeds()[0]?.label || '') + ' cluster');
       this.journey = s.journey; this.journeyName = s.journeyName;
@@ -318,7 +321,7 @@ function clusterCanvas() {
       for (const n of this.nodes) { if (n.x != null) { n.fx = n.x; n.fy = n.y; } }
       const restored = this.nodes;
       this._feed();
-      this._refreshRestoredUploads();
+      this._refreshRestoredSources();
       this.$nextTick(() => {
         if (this.nodes !== restored) return;
         setTimeout(() => {
@@ -329,46 +332,57 @@ function clusterCanvas() {
       });
       return true;
     },
-    _cancelUploadLookup() {
-      if (this._uploadRetry != null) clearTimeout(this._uploadRetry);
-      this._uploadRetry = null;
-      this._uploadLookup?.abort();
-      this._uploadLookup = null;
+    _cancelSourceLookup() {
+      if (this._sourceRetry != null) clearTimeout(this._sourceRetry);
+      this._sourceRetry = null;
+      this._sourceLookup?.abort();
+      this._sourceLookup = null;
     },
-    _refreshRestoredUploads() {
-      this._cancelUploadLookup();
-      const keys = new Set();
+    _refreshRestoredSources() {
+      this._cancelSourceLookup();
+      const keys = new Set(this.centralSongKeys());
       for (const node of this.nodes) {
         if (!node.key) continue;
         keys.add(node.key);
         node.vid = null;
+        node.localId = null;
+      }
+      for (const seed of this.centralSeeds()) {
+        if (seed.kind === 'song') seed.localId = null;
       }
       if (!keys.size) return;
 
-      const lookup = this._uploadLookup = new AbortController();
-      const refresh = async delay => {
-        this._uploadRetry = null;
+      const lookup = this._sourceLookup = new AbortController();
+      const refresh = async (delay, attempts) => {
+        this._sourceRetry = null;
         try {
-          const response = await fetch('/clusters/uploads', {
+          const response = await fetch(this.sourceUrl('/clusters/sources'), {
             method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify([...keys]), signal: lookup.signal,
+            body: JSON.stringify([...keys]),
+            signal: AbortSignal.any([lookup.signal, AbortSignal.timeout(3500)]),
           });
-          if (!response.ok) throw Object.assign(new Error('Upload lookup failed'), {status: response.status});
-          const uploads = await response.json();
+          if (!response.ok) throw Object.assign(new Error('Source lookup failed'), {status: response.status});
+          const sources = await response.json();
           if (lookup.signal.aborted) return;
           for (const node of this.nodes) {
-            if (keys.has(node.key)) node.vid = Object.hasOwn(uploads, node.key) ? uploads[node.key] : null;
+            if (!keys.has(node.key)) continue;
+            node.vid = sources[node.key]?.videoId ?? null;
+            node.localId = sources[node.key]?.localId ?? null;
+            node.recordingId = sources[node.key]?.recordingId ?? null;
           }
-          this._uploadLookup = null;
+          for (const seed of this.centralSeeds()) {
+            if (seed.kind === 'song') seed.localId = sources[seed.keys[0]]?.localId ?? null;
+          }
+          this._sourceLookup = null;
         } catch (error) {
           if (lookup.signal.aborted || error.name === 'AbortError') return;
-          console.debug('[Clusters] Could not refresh saved uploads', error);
-          if (!error.status || error.status >= 500 || error.status === 429) {
-            this._uploadRetry = setTimeout(() => refresh(Math.min(delay * 2, 30000)), delay);
-          } else this._uploadLookup = null;
+          console.debug('[Clusters] Could not refresh saved sources', error);
+          if (attempts && (!error.status || error.status >= 500 || error.status === 429)) {
+            this._sourceRetry = setTimeout(() => refresh(delay * 2, attempts - 1), delay);
+          } else this._sourceLookup = null;
         }
       };
-      refresh(1000);
+      refresh(1000, 3);
     },
     // --- multi-canvas storage (bottom-right switcher) ---------------------------------------------
     // localStorage layout: tc:canvases -> [{id,label}], tc:active -> id, tc:canvas:<id> -> state blob.
@@ -376,12 +390,13 @@ function clusterCanvas() {
     _setActive(id) { this.activeId = id; canvasStorage.setActive(id); },
     _refreshSwitcher() { this.canvases = canvasStorage.list(); this.activeId = canvasStorage.active(); },
     _resetMem() {
-      this._cancelUploadLookup();
+      this._cancelSourceLookup();
       this._canvasRevision++;
       this.nodes = []; this.nextId = 1; this.rootId = null; this.trunk = [];
       this.subHues = {}; this._subHueN = 0; this.exhaustedIds = []; this.boosted = [];
       this.allowedFamilies = []; this.genreQuery = ''; this.genreOpen = false;
       this.query = ''; this.results = []; this.playlistName = ''; this.saveMode = 'all';
+      this.membershipRevision = ''; this.versionNotice = '';
       this.editingSeeds = false; this.seedBusy = false;
       this.clusterError = ''; this.retryAction = null; this._seedChangeToken = null;
       this._searchToken = null; this._deepLinkToken = null; this._loadStateToken = null;
@@ -421,6 +436,10 @@ function clusterCanvas() {
     },
 
     // --- search / seeding -------------------------------------------------------------------------
+    sourceUrl(path, params = {}) {
+      const search = new URLSearchParams(params);
+      return search.size ? path + '?' + search : path;
+    },
     async search() {
       const q = this.query.trim();
       const context = this._graphContext(), token = rawColl({});
@@ -428,7 +447,7 @@ function clusterCanvas() {
       if (!q) { this.results = []; this.seedSel = -1; return []; }
       const current = () => this._searchToken === token && this._currentGraph(context) && this.query.trim() === q;
       try {
-        const r = await fetch('/clusters/search?q=' + encodeURIComponent(q));
+        const r = await fetch(this.sourceUrl('/clusters/search', {q}));
         if (!r.ok) throw new Error('Could not search');
         const results = await r.json();
         if (!current()) return;
@@ -483,7 +502,7 @@ function clusterCanvas() {
       // Refine an isolated draft. Its intermediate feeds/writes never reach the live graph or
       // localStorage, including when a later parent's request fails after earlier ones succeeded.
       try {
-        const draft = Object.assign(clusterCanvas(), JSON.parse(JSON.stringify(this._stateBlob())),
+        const draft = Object.assign(clusterCanvas(familyLabels), JSON.parse(JSON.stringify(this._stateBlob())),
           {_subHueN: this._subHueN, exhaustedIds: [...this.exhaustedIds]});
         draft._feed = () => draft._recomputeTopology();
         draft.persist = () => {};
@@ -503,7 +522,8 @@ function clusterCanvas() {
           if (current) for (const key of ['x', 'y', 'vx', 'vy', 'fx', 'fy']) n[key] = current[key];
         }
         for (const key of ['nodes', 'nextId', 'rootId', 'trunk', 'subHues', '_subHueN',
-                           'allowedFamilies', 'playlistName', 'exhaustedIds']) this[key] = draft[key];
+                           'allowedFamilies', 'playlistName', 'exhaustedIds', 'membershipRevision',
+                           'versionNotice']) this[key] = draft[key];
         if (this.explain && !this.nodes.some(n => n.id === this.explain.childId)) this.explain = null;
         this._autofit = true;
         this._reheat();
@@ -545,7 +565,7 @@ function clusterCanvas() {
                  seeds: [], keys: [], key: null, vid: null, x: CENTER, y: CENTER, fx: CENTER, fy: CENTER };
         this.rootId = root.id; this.nodes.push(root);
       }
-      root.seeds.push({ label: r.label, kind: r.kind, keys: r.keys });
+      root.seeds.push({ label: r.label, kind: r.kind, keys: r.keys, recordingId: r.recordingId });
       if (r.kind === 'genre' && !this.allowedFamilies.includes(r.label)) this.allowedFamilies.push(r.label);
       root.keys = [...new Set(root.seeds.flatMap(s => s.keys))];
       this._syncSeedName(previousName);
@@ -556,6 +576,7 @@ function clusterCanvas() {
 
     // --- tree growth ------------------------------------------------------------------------------
     async expandRing(node, k) {
+      const context = this._graphContext();
       const pos = this.posKeys(node);
       const pos_keys = this.boosted.length ? [...pos, ...this.boosted, ...this.boosted] : pos;
       const r = await fetch('/clusters/expand', {
@@ -563,13 +584,18 @@ function clusterCanvas() {
         body: JSON.stringify({ pos_keys, neg_keys: this.prunedKeys(),
           exclude: node.kind === 'central' ? [...this.canvasKeys(), ...this.centralSongKeys()] : this.allKeys(),
           central_seeds: node.kind === 'central' ? this.centralSeeds() : [], random_seed: this.randomSeed,
-          count_keys: this.keepKeys(), k, allow_genres: this.allowedFamilies, include_new: true }),
+          count_keys: [...this.keepKeys(), ...this.centralSongKeys()], k, allow_genres: this.allowedFamilies,
+          include_new: true }),
       });
       if (!r.ok) throw new Error('Could not fetch recommendations');
       const data = await r.json();
       if (!Array.isArray(data?.ring) || data.ring.some(t => !t || typeof t.key !== 'string'
           || !t.key || typeof t.title !== 'string' || typeof t.artist !== 'string')) {
         throw new Error('Invalid recommendation ring');
+      }
+      if (this._currentGraph(context)) {
+        this.membershipRevision = data.version_policy?.membership_revision || '';
+        this.versionNotice = data.version_notice || '';
       }
       return data.ring;
     },
@@ -653,13 +679,29 @@ function clusterCanvas() {
       }
       if (changed) { this._canvasRevision++; this._kick(); this.persist(); }
     },
-    play(n) {
-      if (!n || !n.vid) return;
-      const u = 'https://music.youtube.com/watch?v=' + n.vid;
-      if (window.tcPlay) window.tcPlay(u); else window.open(u, 'ytPlayerTab');
+    async play(n) {
+      this._playRequest?.abort();
+      if (n?.key) {
+        const request = this._playRequest = new AbortController();
+        const revision = this._canvasRevision;
+        try {
+          const response = await fetch(this.sourceUrl('/clusters/playback', {key: n.key}),
+            {signal: AbortSignal.any([request.signal, AbortSignal.timeout(3500)])});
+          const {entry} = response.ok ? await response.json() : {};
+          if (entry && !request.signal.aborted && revision === this._canvasRevision) {
+            window.playbackController.play([entry], 0);
+          }
+        } catch (error) {
+          if (!request.signal.aborted) console.debug('[Clusters] Could not start playback', error);
+        } finally {
+          if (this._playRequest === request) this._playRequest = null;
+        }
+        return;
+      }
     },
 
     // --- genre whitelist --------------------------------------------------------------------------
+    genreLabel(name) { return familyLabels[name.toLowerCase()] || name; },
     genreOptions() {
       const byName = new Map();
       for (const f of this.families) byName.set(f.family.toLowerCase(), { name: f.family, kind: 'family', n: f.n });
@@ -668,7 +710,8 @@ function clusterCanvas() {
     },
     genreSuggest() {
       const q = (this.genreQuery || '').trim().toLowerCase();
-      return this.genreOptions().filter(o => !this.allowedFamilies.includes(o.name) && (!q || o.name.toLowerCase().includes(q))).slice(0, 10);
+      return this.genreOptions().filter(o => !this.allowedFamilies.includes(o.name) && (!q ||
+        (o.name + ' ' + this.genreLabel(o.name)).toLowerCase().includes(q))).slice(0, 10);
     },
     _genreChanged() { this._canvasRevision++; this.exhaustedIds = []; this.applyGenrePrune(); this._kick(); this.persist(); },
     pickFamily(fam) {
@@ -735,16 +778,12 @@ function clusterCanvas() {
 
     // --- save keys --------------------------------------------------------------------------------
     centralKeys() { const r = this.rootId != null ? this.nodeById(this.rootId) : null; return r ? r.keys : []; },
-    seedLabels() { const r = this.rootId != null ? this.nodeById(this.rootId) : null; return r ? [...new Set(r.seeds.map(s => s.label))] : []; },
+    seedLabels() { const r = this.rootId != null ? this.nodeById(this.rootId) : null; return r ? [...new Set(r.seeds.map(s => s.kind === 'genre' ? this.genreLabel(s.label) : s.label))] : []; },
     centralSongKeys() { const r = this.rootId != null ? this.nodeById(this.rootId) : null; return r ? r.seeds.filter(s => s.kind === 'song').flatMap(s => s.keys) : []; },
     prunedKeys() { return this.nodes.filter(n => n.state === 'pruned').map(n => n.key); },
     keepKeys() { return this.nodes.filter(n => n.kind === 'track' && n.state !== 'pruned').map(n => n.key); },
     trunkKeys() { return this.nodes.filter(n => n.kind === 'track' && n.state !== 'pruned' && this.trunk.includes(n.id)).map(n => n.key); },
     saveKeys() { return this.saveMode === 'trunk' ? this.trunkKeys() : this.keepKeys(); },
-    openYTTab() {
-      try { const keys = new Set(this.saveKeys()); const thumbs = this.nodes.filter(n => n.thumbnail && keys.has(n.key)).map(n => n.thumbnail).slice(0, 16); localStorage.setItem('tc_gen_thumbs', JSON.stringify(thumbs)); } catch (e) {}
-      try { window.__ytTab = window.open('/home/generating', '_blank'); } catch (e) {}
-    },
     allKeys() { const s = new Set(this.centralKeys()); this.nodes.forEach(n => { if (n.key) s.add(n.key); }); return [...s]; },
     canvasKeys() { return this.nodes.filter(n => n.key).map(n => n.key); },
     posKeys(node) { const keys = new Set(this.centralKeys()); for (let cur = node; cur && cur.kind === 'track'; cur = this.nodeById(cur.parentId)) keys.add(cur.key); return [...keys]; },

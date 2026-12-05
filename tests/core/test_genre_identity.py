@@ -3,7 +3,8 @@ import pytest
 
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core import genre_identity, metadata_values
+from yt_playlist.core import metadata_values
+from yt_playlist.repos import genre_identity
 
 
 @pytest.fixture(autouse=True)

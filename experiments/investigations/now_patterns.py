@@ -15,7 +15,7 @@ import numpy as np
 
 from yt_playlist.core.evidence_ledger import EvidenceLedger
 from yt_playlist.rec import choice_attribution, group_viz, layers
-from yt_playlist.repos import group_queries
+from yt_playlist.repos import group_queries, research_listening
 
 
 PROTOCOL = {
@@ -29,19 +29,8 @@ PROTOCOL = {
 
 
 def episodes(db, account, captured):
-    plays = db.execute('''SELECT e.id,e.account_id,e.played_at at,e.identity_key,e.video_id,
-        c.timezone, COALESCE(e.is_generated,0)=1 OR EXISTS(
-            SELECT 1 FROM quarantined_playlists q JOIN playlist_scopes p ON p.id=q.playlist_scope_id
-            WHERE p.provider_playlist_id=e.playlist_ytm_id AND (p.account_id IS NULL OR p.account_id=e.account_id)
-        ) generated
-        FROM play_event_subjects e LEFT JOIN play_event_calendar c ON c.event_id=e.id
-        WHERE e.account_id=? AND EXISTS(SELECT 1 FROM play_event_sources s
-          WHERE s.event_id=e.id AND s.source='live')''', (account,))
-    playback = db.execute('''SELECT account_id,at,kind,payload FROM player_events
-        WHERE account_id=? AND (kind='bye' OR (video_id IS NOT NULL AND kind IN ('tick','state')))''',
-        (account,))
     history, active = {}, {}
-    for event in sorted(map(dict, [*plays, *playback]), key=layers.playback_order):
+    for event in sorted(map(dict, research_listening.episode_evidence(db, account)), key=layers.playback_order):
         if event['at'] > captured:
             break
         previous = active.get(account)
@@ -110,10 +99,7 @@ def linked_choices(ledger, history, captured):
 
 
 def group_data(db, generation):
-    rows = db.execute('''SELECT x.external_version,t.external_key,p.external_key FROM generation_groups x
-        JOIN group_generations g ON g.id=x.generation_id JOIN group_versions v ON v.id=x.group_version_id
-        JOIN taste_groups t ON t.id=x.group_id LEFT JOIN taste_groups p ON p.id=v.parent_group_id
-        WHERE g.external_key=? AND v.legacy=0''', (generation,)).fetchall()
+    rows = research_listening.generation_group_versions(db, generation)
     by_version = {version: group for version, group, _ in rows}
     parents = {group: parent for _, group, parent in rows if parent}
     membership = {key: by_version[version] for key, version in group_queries.leaf_members(db, generation).items()
@@ -398,14 +384,11 @@ def main():
     PROTOCOL['hour_bin'] = args.hour_bin
     with closing(sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
         db.row_factory = sqlite3.Row
-        accounts = db.execute('''SELECT p.account_id,count(*) n FROM play_events p
-            JOIN play_event_sources s ON s.event_id=p.id AND s.source='live'
-            GROUP BY p.account_id ORDER BY n DESC,p.account_id''').fetchall()
+        accounts = research_listening.accounts_by_live_plays(db)
         account = accounts[0]['account_id']
-        zones = {row[0] for row in db.execute('SELECT timezone FROM listening_calendars WHERE account_id=? AND confirmed=1', (account,))}
-        generations = list(db.execute('''SELECT g.external_key,p.published_at
-            FROM group_generations g JOIN group_publications p ON p.generation_id=g.id ORDER BY p.published_at'''))
-        head = db.execute('SELECT g.external_key FROM group_head h JOIN group_generations g ON g.id=h.generation_id').fetchone()[0]
+        zones = research_listening.confirmed_calendars(db, account)
+        generations = research_listening.generation_publications(db)
+        head = research_listening.published_generation(db)
         ledger = EvidenceLedger(args.database.with_name(args.database.name + '.evidence'), 0)
         history = episodes(db, account, args.captured)
         linked, audit = linked_choices(ledger, history, args.captured)
@@ -415,14 +398,14 @@ def main():
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / 'source.py').write_bytes(source)
         dependencies = {module.__name__: hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
-                        for module in (choice_attribution, group_queries, group_viz, layers)}
+                        for module in (choice_attribution, group_queries, group_viz, layers, research_listening)}
         write_json(args.output / 'protocol.json', {**PROTOCOL, 'baseline': args.baseline, 'captured': args.captured,
                    'head': head, 'publications': [list(row) for row in generations],
                    'source_sha256': hashlib.sha256(source).hexdigest(), 'dependencies': dependencies,
                    'python': platform.python_version(), 'numpy': np.__version__})
         result = {'live_plays_by_account': [row['n'] for row in accounts], 'confirmed_zones': sorted(zones),
                   'sessions_reconstructed': len(history), 'choice_audit': audit,
-                  'mood_events': db.execute('SELECT count(*) FROM mood_events').fetchone()[0]}
+                  'mood_events': research_listening.mood_event_count(db)}
         strict = []
         for i, (generation, published_at) in enumerate(generations):
             members, parents = group_data(db, generation)

@@ -45,7 +45,7 @@ def test_home_format_setting_is_in_setup_and_persists(
         assert 'class="setup-home-formats"' in html
         assert 'Follow my listening' not in html
         assert 'hx-post="/home/format"' in html
-        assert 'Start Home with' not in c.get('/taste/panels/recommendations').text
+        assert 'Start Home with' not in c.get('/taste/panels/settings').text
         assert c.post('/home/format', data={'format': 'radio'}).status_code == 204
         assert 'name="format" value="radio" checked' in c.get('/setup?tab=home').text
         assert c.post('/home/format', data={'format': 'invalid'}).status_code == 400
@@ -155,7 +155,7 @@ def test_saving_identity_definitions_does_not_clear_expired_session(monkeypatch)
     # This resource check owns definition saving and authentication state.
     # Import execution has its own held-work/SQL owners.
     monkeypatch.setattr(setup, 'HistoryImports',
-                        lambda ctx: Mock(spec_set=['run', 'remove_spotify']))
+                        lambda ctx: Mock(spec_set=['run', 'status']))
     iid = 1
     repository = Mock(spec_set=AccountRepo)
     repository.auth_expirations.return_value = {}

@@ -6,18 +6,34 @@ from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE
 from yt_playlist.rec import taste_display as display
 
 
+_FEEDBACK_LABELS = {'more': 'More feedback', 'less': 'Less feedback',
+                    'dismiss': 'Dismiss feedback', 'not_now': 'Not now feedback'}
+
+
+def _group_names(preview):
+    return {group['group_id']: group['name'] for group in (preview or {}).get('groups', ()) if group.get('name')}
+
+
 class TasteReadings:
     def __init__(self, *, queries, analysis, parameter, configuration):
         self.q, self.a, self.parameter, self.configuration = queries, analysis, parameter, configuration
 
     def mix_choices(self, now=None):
+        # Recorded actions are facts, independent of group versions, learning
+        # windows, descriptor mapping, and whether a model summary is ready.
+        recorded = self.q.proposals.get_proposals('listening_choices') or {}
+        formats = recorded.get('formats', {})
+        selections = ({format: formats.get(format, {}).get('choices', 0) for format in ('mixes', 'radio')}
+                      if 'formats' in recorded else None)
+        patterns = recorded.get('patterns')
         if preview := self.a.group_prepared():
-            return self.a.group_choices(time.time() if now is None else now, preview)
+            return {**self.a.group_choices(time.time() if now is None else now, preview),
+                    'selections': selections, 'patterns': patterns}
         evidence = self.a.choice_evidence(now)
         profiles = self.a.mode_profiles()
         rows = {r['mode_id']: {**r, 'profile': profiles[r['mode_id']]} for r in evidence['rows']}
         contrast = evidence['contrast']
-        return {**evidence, 'rows': list(rows.values()),
+        return {**evidence, 'selections': selections, 'patterns': patterns, 'rows': list(rows.values()),
             'strongest': [rows[r['mode_id']] for r in evidence['strongest']],
             'contrast': ({**contrast,
                 'favored': [rows[r['mode_id']] for r in contrast['favored']],
@@ -63,7 +79,7 @@ class TasteReadings:
     def overview(self, now, profiles=None):
         breadth = self.a.breadth()
         if preview := self.a.group_prepared():
-            grouped = self.a.group_layers(now, preview)
+            grouped = self.a.group_layers(now, preview, observed=True)
             shares = {s['mode_id']: s['share'] for s in grouped['session']['segments']}
             n, modes = grouped['session']['n'], grouped['modes']
             current = modes
@@ -72,8 +88,7 @@ class TasteReadings:
         week = now - 7 * 86400
         return display.overview(breadth, modes=modes, shares=shares, n=n, current_modes=current, profiles=profiles,
             coverage=self.a.today_coverage(now),
-            ratings=self.q.model.recent_rating_inputs(week, now),
-            changes=self.q.signals.recent_graduations(limit=3, since=week, until=now))
+            changes=self.q.signals.recent_graduations(limit=None, since=week, until=now), group_names=_group_names(preview))
 
     def _artist_shares(self, top=12):
         return display._artist_shares(self.q.charts.top_artists(limit=1_000_000), top)
@@ -82,23 +97,66 @@ class TasteReadings:
         preview = self.a.group_prepared() or {'generation': None, 'groups': []}
         return self.a.group_layers(now, preview, observed=True)
 
-    def _sources(self, now):
+    def listening_windows(self, now, *, include_effects=False):
+        reading = self.a.listening_windows(now, self.a.group_prepared(), include_effects=include_effects)
+        keys = set()
+        for window in ('now', 'session'):
+            facts = reading[window]
+            keys.update(row['key'] for row in facts['songs'])
+            keys.update(key for row in facts['mixes']['rows'] for key in row['keys'])
+            keys.update(row['key'] for direction in ('up', 'down') for row in facts['moves'][direction])
+        metadata = self.q.query.tracks_by_keys(sorted(keys), include_local=True) if keys else {}
+        reading['tracks'] = {key: {'title': key.partition('|')[0], 'artist': key.partition('|')[2],
+                                  **metadata.get(key, {})} for key in keys}
+        return reading
+
+    def _recent_inputs(self, now):
         half = {source: self.parameter(source + '_halflife_d') for source in ('mood', 'play', 'like', 'skip')}
         weights = {source: self.parameter(source + '_transient_w') for source in ('play', 'like', 'skip')}
         weights['mood'] = 1.
         mood, plays, likes, skips = self.a.recent_sources(now)
-        return display._sources(now, mood_events=mood, plays=plays, likes=likes,
-                                skips=skips, half=half, weights=weights)
+        return dict(mood_events=mood, plays=plays, likes=likes, skips=skips, half=half, weights=weights)
+
+    def _sources(self, now):
+        return display._sources(now, **self._recent_inputs(now))
+
+    def _track_labels(self, keys):
+        metadata = self.q.query.tracks_by_keys(keys) if keys else {}
+        return {key: {"title": key.partition("|")[0], "artist": key.partition("|")[2],
+                      **metadata.get(key, {})} for key in keys}
+
+    def _recent_activity(self, now):
+        activity = display.recent_activity(now, **self._recent_inputs(now),
+            horizon=self.parameter('recent_horizon_days'))
+        activity['tracks'] = self._track_labels(list(dict.fromkeys(
+            key for event in activity['events'] for key in event['keys'])))
+        activity['steering'] = sorted(self.a.recent_steering(now), key=lambda event: event['at'], reverse=True)
+        return activity
 
     def learning_progress(self, now):
         published = self.q.proposals.get_proposals(PERMANENT_SURFACE) or None
         entries = self.q.signals.theme_rows() if published is None else [
-            {'facet': axis, **reading, 'score': reading['support'],
-             'updated_at': published['through']} for axis, reading in published['facets'].items()]
-        return display.learning_progress(now, threshold=self.parameter('theme_threshold'), entries=entries,
-            sources=self._sources(now), choices=self.q.modes.choice_learning_rows(), weight_sources=self.source_weights(now),
-            changes=self.q.signals.recent_graduations(limit=50), lane_max=self.configuration.lane_max,
-            dated=published is not None)
+            {'facet': axis, **reading, 'score': reading['support']} for axis, reading in published['facets'].items()]
+        changes = self.q.signals.recent_graduations()
+        has_group_evidence = (any(row['facet'].startswith('group:') for row in entries)
+                              or any(row['axis'].startswith('group:') for row in changes))
+        progress = display.learning_progress(threshold=self.parameter('theme_threshold'), entries=entries,
+            choices=self.q.modes.choice_learning_rows(), weight_sources=self.source_weights(now),
+            changes=changes, dated=published is not None,
+            group_names=_group_names(self.a.group_prepared()) if has_group_evidence else None)
+        scoped = (published or {}).get('playlist_feedback', {})
+        playlists = {p.playlist_scope_id: p for p in self.q.playlists.get_playlists()} if scoped else {}
+        playlist_feedback = [{'playlist': playlists[scope], 'axes': row['facets'], 'evidence': row['evidence']}
+                             for scope, row in scoped.items() if scope in playlists]
+        return {**progress, **self._recent_activity(now),
+                'playlist_feedback': playlist_feedback,
+                'evidence_through': published['through'] if published and 'evidence' in published else None}
+
+    def facet_evidence(self, facet, through):
+        published = self.q.proposals.get_proposals(PERMANENT_SURFACE) or {}
+        events = published.get('evidence', {}).get(facet) if published.get('through') == through else None
+        tracks = self._track_labels(list(dict.fromkeys(event['key'] for event in events or [] if 'key' in event)))
+        return {'events': events, 'tracks': tracks}
 
     def model_transparency(self, now):
         sources = self.source_weights(now)
@@ -127,15 +185,28 @@ class TasteReadings:
         return display.playlist_influence_panel(taste, stats, genres, axes, top)
 
     def centroid_tilt_panel(self, now, top=6):
-        half, play_half = self.parameter('session_halflife_h'), self.parameter('play_halflife_d')
         keys, matrix, index = self.a.vectors()
+        sources = self.a.recent_sources(now)
+        feedback = self.a.recent_feedback(now)
+        sound_events, plays, likes, skips = sources
+        recent_activity = {'played': {key for key, _ in plays}, 'liked': {key for key, _ in likes},
+                           'skipped': {key for key, _ in skips}}
+        for row in feedback:
+            recent_activity.setdefault(_FEEDBACK_LABELS[row['kind']], set()).add(row['item_key'])
+        for _, direction, tracks in sound_events:
+            if direction:
+                label = 'More like this request' if direction > 0 else 'Less like this request'
+                recent_activity.setdefault(label, set()).update(tracks)
+        activity = {'session': {'played': set(self.a.today_plays(now))}, 'transient': recent_activity}
         tilts = {'session': None, 'transient': None}
         genres, axes = {}, {}
         if matrix is not None:
             tilts = {'session': self.a.session_tilt(now, matrix, index),
-                     'transient': self.a.transient_tilt(now, matrix, index)}
-            if any(t is not None for t in tilts.values()):
-                genres = self.q.query.track_genres(list(keys))
-                axes = self.a.axes(genres.values())
-        return display.centroid_tilt_panel(keys, matrix, index, tilts=tilts, genres=genres, genre_axes=axes,
-                                           halflife_h=half, play_halflife_d=play_half, top=top)
+                     'transient': self.a.transient_tilt(now, matrix, index, sources, feedback)}
+        activity_keys = set().union(*(tracks for period in activity.values() for tracks in period.values()))
+        if activity_keys:
+            genres = self.q.query.track_genres(list(dict.fromkeys([*keys, *activity_keys])))
+            axes = self.a.axes(genres.values())
+        return display.centroid_tilt_panel(matrix, index, tilts=tilts, genres=genres, genre_axes=axes,
+            family_labels=self.a.family_labels() if genres else {}, activity=activity,
+            horizon_days=self.parameter('recent_horizon_days'), top=top)

@@ -19,7 +19,7 @@ def store(store):
 
 
 def _playlist(store, pid, ytm, title, group=None, ident=1):
-    from yt_playlist.core.playlist_scopes import ensure
+    from yt_playlist.repos.playlist_scopes import ensure
     store.conn.execute(
         "INSERT INTO playlists(id,account_id,title,playlist_scope_id) VALUES (?,?,?,?)",
         (pid, ident, title,ensure(store.conn,ytm,ident)))
@@ -36,7 +36,7 @@ def _track(store, tid, key, artist, title="t"):
 
 
 def _event(store, key, day, playlist=None, ident=1, sec=0):
-    from yt_playlist.core import listening
+    from yt_playlist.repos import listening_writes as listening
     with store.conn:
         event_id = listening.append_event(store.conn,ident,key,day*DAY+sec,video_id='v'+key,
             playlist_ytm_id=playlist,is_generated=int(bool(playlist) and store.playlists.is_quarantined_playlist(playlist,account_id=ident)))

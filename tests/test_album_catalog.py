@@ -1,6 +1,6 @@
 import pytest
 
-from yt_playlist.core.album_queries import TRACK_LINKS
+from yt_playlist.repos.album_queries import TRACK_LINKS
 from yt_playlist.library.album_catalog import remember_album
 
 
@@ -24,7 +24,9 @@ def test_partial_album_responses_cannot_set_a_denominator(store):
     value["continuations"] = ["next page"]
     remember_album(store, "continuation", value)
     remember_album(store, "empty", {})
-    assert not store.conn.execute('SELECT 1 FROM albums WHERE current_tracklist_id IS NOT NULL').fetchone()
+    for browse in ('partial', 'continuation', 'empty'):
+        assert not store.collection.has_published_album_tracklist(browse)
+        assert not store.collection.repository.published_source_refs(browse)
 
 
 def test_metadata_only_album_entries_keep_source_links_without_ownership(store):
@@ -43,10 +45,10 @@ def test_missing_album_id_cannot_create_an_unlinked_duplicate(store, order):
         entry = store.tracks.upsert_track('v', 'Song', 'Artist', 'Release', 100,
                                           album_browse_id=browse)
         if browse is None and order[0] is None:
-            assert not store.conn.execute('SELECT 1 FROM albums').fetchone()
-        assert store.conn.execute('SELECT album FROM catalog_tracks WHERE id=?', (entry,)).fetchone()[0] == 'Release'
-    assert store.conn.execute('SELECT COUNT(*) FROM albums').fetchone()[0] == 1
-    assert list(map(tuple, store.conn.execute(
-        'SELECT p.provider_id,t.entry_id FROM album_tracks t JOIN album_provider_ids p ON p.album_id=t.album_id'
-    ))) == [('release', entry)]
+            assert store.collection.repository.album_count() == 0
+        assert store.tracks.track_detail('v')['album'] == 'Release'
+    assert store.collection.repository.album_count() == 1
+    album_id = store.collection.album_id('release')
+    key = store.tracks.identity_key_for_video('v')
+    assert store.collection.repository.tracklist_inputs(album_id, [key])[key]['entries'] == [entry]
     assert not store.collection.saved_album_ids()

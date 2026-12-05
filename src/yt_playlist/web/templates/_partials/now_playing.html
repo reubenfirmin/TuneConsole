@@ -1,32 +1,38 @@
 {# The global instrument and Home consume the document's shared playback snapshot. #}
+{% from '_partials/thumbnails.html' import track_thumbnail %}
 <section class="home-status card card--status is-live global-now-playing" x-data="playerStatus()"
          x-init="$nextTick(() => mountNowPlayingDock())"
          @bridge-status.window="apply($event.detail)"
          @playback-progress.window="applyProgress($event.detail)"
+         @playback-state.window="applyQueue($event.detail)"
+         @playback-local-progress.window="timing = $event.detail"
+         @app-page-changed.window="refreshLike()"
          @hashchange.window="currentLocation = location.href"
-         @track-like-requested.window="requestLike($event)"
+         @track-like-changed.window="ratingChanged($event.detail)"
          @song-metadata-updated.window="updateMetadata($event.detail)"
          @album-listening-availability.window="albumArtworkAvailable = $event.detail.available"
          x-show="nowPlaying && (nowPlaying.title || nowPlaying.artist)" x-cloak>
   <div class="hs-main">
     <template x-if="nowPlaying && (nowPlaying.title || nowPlaying.artist)">
-      <div class="hs-now" :class="{ paused: !statusPending && nowPlaying.paused }">
-        <span class="hs-cover">
-          <img class="hs-art" x-show="nowPlaying.thumbnail && artworkFailed !== nowPlaying.thumbnail" :src="nowPlaying.thumbnail" alt=""
-               @error="artworkFailed = nowPlaying.thumbnail" referrerpolicy="no-referrer">
-          <svg class="hs-art-placeholder" x-show="!nowPlaying.thumbnail || artworkFailed === nowPlaying.thumbnail" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <path d="M9 18V5l12-2v13M9 8l12-2"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/><ellipse cx="18" cy="16" rx="3" ry="2.5"/>
-          </svg>
-          <span class="hs-eq" x-show="!statusPending && !nowPlaying.paused" x-cloak aria-hidden="true"><i></i><i></i><i></i></span>
-        </span>
+      <div class="hs-now" :class="{ paused: !statusPending && nowPlaying?.paused &&
+        ((!playbackRestored && !playbackStarting) || pauseRequested) }">
+        {% call track_thumbnail('nowPlaying?.thumbnail', 'nowPlaying?.title', css='hs-cover', dynamic=true) %}
+          <button type="button" class="pl-play" @click="toggle()" :disabled="toggling || statusPending || !connected"
+                  :aria-label="(controlPaused() ? 'Play ' : 'Pause ') + (nowPlaying?.title || 'current song')"
+                  :title="(controlPaused() ? 'Play ' : 'Pause ') + (nowPlaying?.title || 'current song')" :aria-busy="toggling">
+            <svg x-show="controlPaused()" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16l12-8z"/></svg>
+            <svg x-show="!controlPaused()" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg>
+          </button>
+          <span class="hs-eq" x-show="!statusPending && nowPlaying && !nowPlaying.paused" x-cloak aria-hidden="true"><i></i><i></i><i></i></span>
+        {% endcall %}
         <span class="hs-now-text">
-          <a class="hs-now-title" :href="trackUrl(nowPlaying)" x-text="nowPlaying.title || ''" :title="nowPlaying.title || ''"></a>
-          <span class="hs-now-artist" x-show="nowPlaying.artist" x-text="nowPlaying.artist || ''" :title="nowPlaying.artist || ''"></span>
+          <a class="hs-now-title" :href="mixedEntry?.href || trackUrl(nowPlaying)" x-text="nowPlaying?.title || ''" :title="nowPlaying?.title || ''"></a>
+          <span class="hs-now-artist" x-show="nowPlaying?.artist" x-text="nowPlaying?.artist || ''" :title="nowPlaying?.artist || ''"></span>
         </span>
         <template x-if="sourceLinkVisible()">
-          <a class="hs-source" :href="nowPlaying.source.url"
-             :title="'Back to ' + sourceName() + ': ' + nowPlaying.source.title"
-             :aria-label="'Back to ' + sourceName() + ': ' + nowPlaying.source.title">
+          <a class="hs-source" :href="nowPlaying?.source?.url || null"
+             :title="'Back to ' + sourceName() + ': ' + (nowPlaying?.source?.title || '')"
+             :aria-label="'Back to ' + sourceName() + ': ' + (nowPlaying?.source?.title || '')">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
               <path d="M11 3 2 12l9 9 3-3-4-4h12v-4H10l4-4z"/>
             </svg>

@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from yt_playlist.core import radio_storage
+from yt_playlist.repos import radio_storage
 from yt_playlist.core.store import Store
 from yt_playlist.web.radio_persistence import RadioPersistence
 
@@ -22,7 +22,7 @@ def seed(store, *, append=False):
             'play_prefix': None, 'slot': 0, 'choice_id': 'choice', 'excluded': ['excluded']}}
     with store.conn:
         radio_storage.save(store.conn, state, expected=None, now=3)
-    return state
+    return radio_storage.load(store.conn)[0]
 
 
 @pytest.fixture(autouse=True)
@@ -62,6 +62,17 @@ def test_append_receipt_retains_provider_fields_after_restart(file_backed_store)
         assert not reopened.conn.execute('PRAGMA foreign_key_check').fetchone()
     finally:
         reopened.conn.close()
+
+
+def test_radio_checkpoint_does_not_create_policy_roots(file_backed_store):
+    store = file_backed_store
+    state = seed(store, append=True)
+    state['pending']['pool_policy'] = 'obsolete-policy-identity'
+    token = radio_storage.load_published(store.conn)[1]
+    with store.conn:
+        radio_storage.save(store.conn, state, expected=token, now=4)
+    assert 'policy_roots' not in {row[1] for row in store.conn.execute('PRAGMA table_info(radio_sessions)')}
+    assert radio_storage.load(store.conn)[0]['pending']['video_id'] == state['pending']['video_id']
 
 def publish_choice(store, choice, state):
     """Publish a checkpoint for the restart check."""

@@ -26,7 +26,7 @@ def step(store):
         previous, checked = _checked(raw, now)
         if checked:
             return False
-        rows = reader.vibe_predictions.acousticbrainz_training_rows(model.measurement_version())
+        rows = reader.vibe_predictions.acousticbrainz_training_rows()
         revision = model.fingerprint(rows)
         active = model.coefficients(previous)
         coefficients = active
@@ -63,12 +63,14 @@ def rescore(store, limit):
         raw = reader.vibe_predictions.acousticbrainz_model()
         coefficients = model.coefficients(model.saved_model(raw))
         version = model.estimate_version(coefficients)
+        model_identity = model.fingerprint(coefficients)
         rows = reader.vibe_predictions.acousticbrainz_estimate_page(pending['cursor'], limit)
         updates, count, last = [], 0, None
         for (recording, classifiers), fits in groupby(rows, key=lambda row: (row[0], row[1])):
             count += 1
             last = recording
-            stale = {vibe: coefficients[vibe] for _, _, vibe, previous in fits if previous != version}
+            stale = {fit['vibe']: coefficients[fit['vibe']] for fit in fits
+                     if not fit['inputs_version'].endswith('/' + model_identity)}
             if stale:
                 scores = model.score(json.loads(classifiers), stale)
                 updates.extend((score, version, recording, vibe) for vibe, score in scores.items())

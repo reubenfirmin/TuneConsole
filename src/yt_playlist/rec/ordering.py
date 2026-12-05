@@ -5,7 +5,7 @@ Journeys depend on ordering; ordering does not depend on journeys
 or on recommendation assembly.
 """
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from functools import lru_cache
 
 from yt_playlist.util import genre_map
@@ -77,22 +77,29 @@ def dj_order(tracks, stickiness=0.0, seed=0, *, feat=None, previous=frozenset())
     rng.shuffle(rows)
     remaining = Counter(artist for row in rows for artist in row[1])
     weight = lambda artists: max((remaining[artist] for artist in artists), default=0)
-    first = min(range(len(rows)), key=lambda i: (bool(rows[i][1] & previous), -weight(rows[i][1])))
+    weights = {artists: weight(artists) for artists in {row[1] for row in rows}}
+    credits = defaultdict(set)
+    for artists in weights:
+        for artist in artists:
+            credits[artist].add(artists)
+    first = min(range(len(rows)), key=lambda i: (bool(rows[i][1] & previous), -weights[rows[i][1]]))
     out = [rows.pop(first)]
-    remaining.subtract(out[-1][1])
     distance = lru_cache(maxsize=256)(genre_map.family_distance)
     while rows:
         _, last_artist, last_genre = out[-1]
+        remaining.subtract(last_artist)
+        # Only credit sets sharing a decremented artist have a new weight.
+        overlapping = {artists for artist in last_artist for artists in credits[artist]}
+        for artists in overlapping:
+            weights[artists] = weight(artists)
 
         def score(c):
             _, artist, genre = c
-            same = bool(artist & last_artist)
             gd = distance(last_genre, genre) if (last_genre and genre) else 0.0
             seg = stickiness * gd + (1.0 - stickiness) * rng.random()
             # same-artist last (hard), then most-remaining-artist first (anti-pileup), then segue.
-            return (same, -weight(artist), seg)
+            return artist in overlapping, -weights[artist], seg
 
         best = min(range(len(rows)), key=lambda i: score(rows[i]))
         out.append(rows.pop(best))
-        remaining.subtract(out[-1][1])
     return [row[0] for row in out]

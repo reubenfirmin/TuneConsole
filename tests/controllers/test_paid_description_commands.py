@@ -46,7 +46,7 @@ def test_single_send_is_rechecked_after_pacing_and_capability_expires(ports):
         if sent:
             kwargs['reauthorize']()
         return attempt(*args, **kwargs)
-    result = admit(access, requests, 3, project, 100, policy={}, attempt=transport)
+    result = admit(access, requests, 3, project, 100, configuration={}, attempt=transport)
     assert result['description'] == 'Copy' and len(sent) == 1
     requests.finish.assert_called_once()
     with pytest.raises(RuntimeError, match='exactly one'):
@@ -61,7 +61,7 @@ def test_revoked_consent_prevents_authorization_and_post(ports):
     def transport(key, payload, *, now_fn, reauthorize):
         reauthorize()
         posted(payload)
-    result = admit(access, requests, 3, lambda send: send({}), 100, policy={}, attempt=transport)
+    result = admit(access, requests, 3, lambda send: send({}), 100, configuration={}, attempt=transport)
     assert result['status'] == 'paused'
     posted.assert_not_called()
     requests.authorize.assert_not_called()
@@ -74,7 +74,7 @@ def test_cancellation_after_authorization_does_not_publish_or_refund(ports):
         reauthorize()
         raise WorkClosing()
     with pytest.raises(WorkClosing):
-        admit(access, requests, 3, lambda send: send({}), 100, policy={}, attempt=transport)
+        admit(access, requests, 3, lambda send: send({}), 100, configuration={}, attempt=transport)
     requests.authorize.assert_called_once()
     requests.finish.assert_not_called()
 
@@ -83,7 +83,7 @@ def test_durable_busy_claim_never_reaches_projection_or_transport(ports):
     access, requests = ports
     requests.claim.return_value = {'status': 'busy', 'retry_at': 160}
     project, transport = Mock(), Mock()
-    assert admit(access, requests, 3, project, 100, policy={}, attempt=transport) == {'status': 'busy', 'retry_at': 160}
+    assert admit(access, requests, 3, project, 100, configuration={}, attempt=transport) == {'status': 'busy', 'retry_at': 160}
     project.assert_not_called()
     transport.assert_not_called()
 

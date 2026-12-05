@@ -22,6 +22,13 @@ datas = []
 datas += collect_data_files("yt_playlist")        # web/templates/*.html, web/static/** (incl. vendor JS)
 datas += collect_data_files("ytmusicapi")          # bundled locale/i18n JSON
 datas += copy_metadata("yt_playlist")              # version metadata (importlib.metadata lookups)
+datas += [
+    (".audio/ffmpeg-7.1.5.tar.xz", "audio-sources"),
+    (".audio/ffmpeg-7.1.5/COPYING.LGPLv2.1", "audio-sources"),
+    (".audio/chromaprint-1.6.0.tar.gz", "audio-sources"),
+    (".audio/chromaprint-1.6.0/LICENSE.md", "audio-sources"),
+    ("build-audio.sh", "audio-sources"),
+]
 
 # uvicorn picks its loop/protocol implementations by dynamic import — make them discoverable.
 hiddenimports = []
@@ -45,7 +52,11 @@ icon = "TuneConsole.icns" if os.path.exists("TuneConsole.icns") else None
 a = Analysis(
     ["entry.py"],
     pathex=["../../src"],
-    binaries=[],
+    binaries=[
+        (".audio/ffmpeg-7.1.5/ffmpeg", "audio-tools"),
+        (".audio/ffmpeg-7.1.5/ffprobe", "audio-tools"),
+        (".audio/fpcalc", "audio-tools"),
+    ],
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
@@ -53,7 +64,19 @@ a = Analysis(
     excludes=["tkinter"],
     noarchive=False,
 )
+mcp_a = Analysis(
+    ["entry_mcp.py"],
+    pathex=["../../src"],
+    binaries=[],
+    datas=[],
+    hiddenimports=collect_submodules("mcp"),
+    hookspath=[],
+    runtime_hooks=[],
+    excludes=["tkinter"],
+    noarchive=False,
+)
 pyz = PYZ(a.pure)
+mcp_pyz = PYZ(mcp_a.pure)
 
 exe = EXE(
     pyz, a.scripts, [],
@@ -63,7 +86,16 @@ exe = EXE(
     icon=icon,
     codesign_identity=os.environ.get("MACOS_SIGNING_IDENTITY") or None,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="yt-playlist")
+mcp_exe = EXE(
+    mcp_pyz, mcp_a.scripts, [],
+    exclude_binaries=True,
+    name="yt-playlist-mcp",
+    console=True,
+    codesign_identity=os.environ.get("MACOS_SIGNING_IDENTITY") or None,
+)
+# COLLECT shares the runtime without MERGE's dependencies, which BUNDLE cannot package.
+coll = COLLECT(exe, mcp_exe, a.binaries, a.datas, mcp_a.binaries, mcp_a.datas,
+               name="yt-playlist")
 
 app = BUNDLE(
     coll,

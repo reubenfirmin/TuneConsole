@@ -4,6 +4,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
+import shutil
 import subprocess
 import sys
 
@@ -12,12 +13,12 @@ import pytest
 
 from experiments.audio_lab_tools.training import train_vibes as trainer
 from tests.test_audio_vibes import sample
-from yt_playlist.core import catalog
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core import features
 from yt_playlist.providers.base import MetadataObservation
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as heuristic
-from yt_playlist.core import audio_vibe_metadata
+from yt_playlist.core import audio_vibe_metadata, metadata_runtime_files
 from yt_playlist.web.app import create_app
 
 
@@ -412,6 +413,8 @@ def test_exact_catalog_metadata_joins_readonly_training_and_runtime_and_freezes_
     database = tmp_path / 'snapshot.db'
     with closing(sqlite3.connect(database)) as destination:
         store.conn.backup(destination)
+    shutil.copytree(metadata_runtime_files.directory(store.conn),
+                    metadata_runtime_files.root_for_database(database, None))
     before = database.read_bytes()
     rows, _ = trainer.examples_from_db(database)
     assert database.read_bytes() == before

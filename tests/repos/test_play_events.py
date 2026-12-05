@@ -33,6 +33,63 @@ def test_replay_after_window_is_a_new_event(store):
     assert len(store.history.play_events_since(0)) == 2
 
 
+def test_completed_same_song_replay_inside_window_is_new_but_reports_still_merge(store):
+    iid = store.accounts.upsert_account("me", None, True)
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1000.0,
+                                           playlist_ytm_id="PL1") is True
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1030.0,
+                                           playlist_ytm_id="PL1") is False
+    store.player_events.record_player_event(iid, "ended", "v1", 200, 200, "PL1",
+                                            '{"outputEnded":false}', 1199.0)
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1200.0,
+                                           playlist_ytm_id="PL1") is False
+    store.player_events.record_player_event(iid, "ended", "v1", 200, 200, "PL1",
+                                            '{"outputEnded":true}', 1201.0)
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1205.0,
+                                           playlist_ytm_id="PL1") is True
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1230.0,
+                                           playlist_ytm_id="PL1") is False
+    assert [(row['played_at'], row['playlist_ytm_id'])
+            for row in store.history.play_events_since(0)] == [(1000.0, "PL1"), (1205.0, "PL1")]
+
+
+def test_end_in_another_playlist_does_not_split_a_live_rereport(store):
+    iid = store.accounts.upsert_account("me", None, True)
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1000.0,
+                                           playlist_ytm_id="PL1") is True
+    store.player_events.record_player_event(iid, "ended", "v1", 200, 200, "PL2",
+                                            '{"outputEnded":true}', 1201.0)
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1205.0,
+                                           playlist_ytm_id="PL1") is False
+    assert len(store.history.play_events_since(0)) == 1
+
+
+def test_confirmed_same_song_start_in_another_playlist_keeps_both_sources(store):
+    iid = store.accounts.upsert_account("me", None, True)
+    store.playlists.set_playlist_group("PL2", "Generated")
+    store.playlists.mark_generated_playlist("PL2")
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1000.0,
+                                           playlist_ytm_id="PL1") is True
+
+    # A native start with a clock reset confirms a new queue occurrence.
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1205.0,
+                                           playlist_ytm_id="PL2", new_queue_start=True) is True
+    assert [(row["playlist_ytm_id"], row["is_generated"])
+            for row in store.conn.execute(
+                'SELECT playlist_ytm_id,is_generated FROM play_events ORDER BY played_at')
+            ] == [("PL1", 0), ("PL2", 1)]
+
+
+def test_playlist_metadata_change_during_one_play_keeps_original_source(store):
+    iid = store.accounts.upsert_account("me", None, True)
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1000.0,
+                                           playlist_ytm_id="PL1") is True
+    assert store.history.record_play_event(iid, "song|artist", "v1", 1205.0,
+                                           playlist_ytm_id="PL2") is False
+    assert [(row['playlist_ytm_id'], row['played_at'])
+            for row in store.history.play_events_since(0)] == [('PL1', 1000.0)]
+
+
 def test_a_b_a_records_three_events(store):
     iid = store.accounts.upsert_account("me", None, True)
     assert store.history.record_play_event(iid, "a|x", "v1", 1000.0) is True

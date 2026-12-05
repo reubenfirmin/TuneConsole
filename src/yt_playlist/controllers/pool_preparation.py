@@ -15,10 +15,9 @@ class PoolOutcome:
 
 class PoolBuilds:
     def __init__(self, *, client, populate, prepare_fresh, head, prepare_library,
-                 refresh_candidates, refresh_home, now, logger):
+                 now, logger):
         self.client, self.populate, self.prepare_fresh = client, populate, prepare_fresh
         self.head, self.prepare_library = head, prepare_library
-        self.refresh_candidates, self.refresh_home = refresh_candidates, refresh_home
         self.now, self.logger = now, logger
 
     def fresh(self, parameters, progress):
@@ -31,8 +30,6 @@ class PoolBuilds:
             waiting = self.prepare_fresh(self.now()) is None
             if waiting:
                 progress('Your fresh mix is queued for the next music update.')
-                self.refresh_candidates()
-            self.refresh_home(force=True)
             return PoolOutcome(result=result, outcome='waiting' if waiting else None)
         except Exception as exc:
             self.logger.warning('Fresh pool build failed', exc_info=True)
@@ -43,7 +40,6 @@ class PoolBuilds:
         try:
             progress('Finding matching songs in your library…')
             self.prepare_library(self.now(), parameters)
-            self.refresh_home(force=True)
             return PoolOutcome()
         except Exception:
             self.logger.warning('Library pool build failed', exc_info=True)
@@ -106,8 +102,8 @@ class FreshAcquisition:
 
 
 class LibraryPoolPreparation:
-    def __init__(self, ledger, recommendations, *, vibe, scheduled, snapshot):
-        self.ledger, self.recommendations = ledger, recommendations
+    def __init__(self, recommendations, *, vibe, scheduled, snapshot):
+        self.recommendations = recommendations
         self.vibe, self.scheduled, self.snapshot = vibe, scheduled, snapshot
 
     def prepare(self, now, parameters):
@@ -115,15 +111,9 @@ class LibraryPoolPreparation:
             return self.scheduled(now)
         with self.snapshot() as capture:
             tracks = capture.calculate(now, parameters)
-            policies = capture.policies(now)
-            tracks = policies.stamp(tracks, parameters['lane'])
-            policy = policies.generation_policy()
-            rows, bases = list(policies.rows.values()), list(policies.bases.values())
             plan = capture.recommendations.prepare_clicked_pool('home_pool:' + parameters['lane'],
-                {'parameters': parameters, 'tracks': tracks}, now, policy=policy,
-                input_revision=capture.serial(), pending_policies=rows)
+                {'parameters': parameters, 'tracks': tracks}, now, input_revision=capture.serial())
             capture.release()
-            self.ledger.record_prepared_policies(rows, bases)
             build = self.recommendations.claim(plan)
             self.recommendations.remember_clicked_pool_parameters(build.generation_id, parameters, now)
             self.recommendations.stage(plan, build)

@@ -40,16 +40,11 @@ def protected_identities():
             for row in json.loads(path.read_text())['gold']]
 
 
-def dictionaries(conn, sql):
-    return [dict(row) for row in conn.execute(sql)]
-
-
 def prediction_evidence(conn):
     from yt_playlist.core import vibe_provenance
+    from ..replay.repo_sources import audio as queries
 
-    fits = dictionaries(conn, 'SELECT * FROM vibe_recording_fits ORDER BY recording_id,vibe')
-    predictions = dictionaries(conn, 'SELECT * FROM vibe_predictions WHERE id IN '
-        '(SELECT prediction_id FROM recording_vibes WHERE prediction_id IS NOT NULL) ORDER BY id')
+    fits, predictions = queries.checkpoint_predictions(conn)
     inputs, artists = [], []
     for pid, provenance in vibe_provenance.read_many(conn, (row['id'] for row in predictions)):
         if provenance is not None:
@@ -57,10 +52,7 @@ def prediction_evidence(conn):
             artists.extend({'prediction_id': pid, 'artist_id': aid} for aid in provenance['artists'])
     measurement_ids = {fit['measurement_id'] for fit in fits if fit['measurement_id'] is not None}
     measurement_ids.update(link['measurement_id'] for link in inputs)
-    measurements = [dict(row) for row in conn.execute('''
-        SELECT m.id,m.recording_id,m.vibe,m.score,m.support,m.source,v.value AS model_version,m.input_digest,m.measured_at
-        FROM measurements m JOIN vibe_versions v ON v.id=m.model_version_id ORDER BY m.id''')
-        if row['id'] in measurement_ids]
+    measurements = queries.checkpoint_measurements(conn, measurement_ids)
     return {'recording_vibes': fits, 'predictions': predictions, 'prediction_inputs': inputs,
             'prediction_artists': artists, 'measurements': measurements}
 
@@ -69,7 +61,9 @@ def freeze(database):
     from ..training import train_vibes
     from ..training.external_training import folds
     from ..evaluation.external_transfer import SNAPSHOT
-    from yt_playlist.core import audio_annotations, sample_files
+    from yt_playlist.core import sample_files
+    from yt_playlist.repos import audio_annotations
+    from ..replay import repo_sources
 
     target = RUN / 'inputs'
     if (target / 'manifest.json').exists():
@@ -97,18 +91,16 @@ def freeze(database):
     copied, missing, sample_rows = {}, [], []
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA query_only=ON')
-        conn.execute('BEGIN')
-        samples = dictionaries(conn, 'SELECT * FROM sample_attributes ORDER BY captured_at,id')
+        repo_sources.replay.start_snapshot(conn)
+        samples = repo_sources.audio.checkpoint_samples(conn)
         annotation_snapshot = None
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_annotations'").fetchone():
+        if repo_sources.audio.has_annotations(conn):
             labels, _ = audio_annotations.training_rows(conn, train_vibes.TAXONOMY_VERSION)
             annotation_snapshot = audio_annotations.export_snapshot(conn)
         else:
-            labels = dictionaries(conn, 'SELECT * FROM audio_session_labels ORDER BY updated_at,run_id')
+            labels = repo_sources.audio.checkpoint_legacy_labels(conn)
         library = {'captured_at': stamp(), 'labels': labels,
-            'recordings': dictionaries(conn, 'SELECT id,identity_key,title,artist FROM recordings '
-                'WHERE id IN (SELECT recording_id FROM recording_vibes UNION SELECT recording_id FROM sample_attributes)'),
+            'recordings': repo_sources.audio.checkpoint_recordings(conn),
             **prediction_evidence(conn)}
         for row in samples:
             try:
@@ -186,7 +178,7 @@ def freeze(database):
         'unavailable_sample_files': missing, 'sources': sources,
         'files': {**copied, **{str(p.relative_to(target)): digest(p) for p in target.rglob('*.json')
                               if p.name != 'manifest.json' and p.parent.name != 'samples'}},
-        'source_code_sha256': digest(__file__)}
+        'source_code_sha256': digest(__file__), 'query_sources': repo_sources.source_hashes()}
     save(target / 'manifest.json', manifest)
     print(json.dumps({'frozen_inputs': {k: manifest[k] for k in (
         'human_rows_with_embeddings', 'new_label_rows', 'captured_recordings',

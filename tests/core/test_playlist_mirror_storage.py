@@ -1,0 +1,76 @@
+"""Existing C260 playlists must remain readable throughout the mirror upgrade."""
+
+import json
+from contextlib import closing
+
+from tests.genre_catalog_support import bound_catalog
+from yt_playlist.core.migrations import regular, schema_bootstrap
+from yt_playlist.core.store import Store
+from yt_playlist.repos.playlist_scopes import ensure
+
+
+def test_c260_upgrade_preserves_account_and_historical_entries(tmp_path, monkeypatch):
+    bound_catalog(monkeypatch)
+    store = Store(tmp_path / 'installed.db')
+    with closing(store.conn) as conn:
+        with conn.atomic():
+            schema_bootstrap.install_release(conn, 1.)
+        with monkeypatch.context() as previous:
+            previous.setattr(regular, 'CHANGES', regular.CHANGES[:260])
+            store.init_schema()
+
+        # These are the installed C260 triggers, independent of reconstruction
+        # from the current schema. Extra parentheses in current.json previously
+        # made this valid predecessor fail admission before C262 could run.
+        with conn.atomic():
+            for suffix, event in (('insert', 'INSERT'),
+                                  ('update', 'UPDATE OF playlist_id,recording_id')):
+                name = f'playlist_items_active_owner_{suffix}'
+                conn.execute(f'DROP TRIGGER {name}')
+                conn.execute(
+                    f'CREATE TRIGGER {name} BEFORE {event} ON playlist_items '
+                    'WHEN NOT EXISTS(SELECT 1 FROM playlists p WHERE p.id=NEW.playlist_id '
+                    'AND p.is_current=1 AND (p.account_id IS NULL)=(NEW.recording_id IS NOT NULL)) '
+                    "BEGIN SELECT RAISE(ABORT,'Playlist entry does not have an active owner'); END")
+
+        account = store.accounts.upsert_account('me', None, True)
+        source = store.tracks.upsert_track('video', 'Song', 'Artist', None, 180)
+        playlists = {}
+        with conn.atomic():
+            for provider in ('LM', 'SE', 'shared', 'history'):
+                scope = ensure(conn, provider, account)
+                pid = conn.execute(
+                    'INSERT INTO playlists(account_id,playlist_scope_id,title,track_count,content_hash,'
+                    'first_seen,last_seen,last_changed) VALUES (?,?,?,2,?,1,1,1) RETURNING id',
+                    (account, scope, provider, 'same')).fetchone()[0]
+                # Write the predecessor layout directly; current repositories
+                # already require columns added by C262.
+                conn.executemany('INSERT INTO playlist_items(playlist_id,position,track_source_id) VALUES (?,?,?)',
+                                 [(pid, 0, source), (pid, 1, source)])
+                playlists[provider] = pid
+            conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (playlists['history'],))
+            conn.execute('UPDATE playlists SET is_current=0 WHERE id=?', (playlists['history'],))
+        columns = 'id,playlist_id,position,track_source_id'
+        before = [tuple(row) for row in conn.execute(f'SELECT {columns} FROM playlist_items ORDER BY id')]
+        history = [tuple(row) for row in conn.execute('SELECT * FROM schema_changes ORDER BY version')]
+
+        store.init_schema()
+
+        assert [tuple(row) for row in conn.execute(f'SELECT {columns} FROM playlist_items ORDER BY id')] == before
+        assert [tuple(row) for row in conn.execute('SELECT * FROM schema_changes ORDER BY version')][:260] == history
+        recording = conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (source,)).fetchone()[0]
+        for provider, pid in playlists.items():
+            references = [row[0] for row in conn.execute(
+                'SELECT recording_id FROM playlist_items WHERE playlist_id=? ORDER BY position', (pid,))]
+            expected = [] if provider == 'history' else (
+                [recording, recording] if provider == 'shared' else [None, None])
+            assert references == expected
+        assert conn.execute('SELECT is_current FROM playlists WHERE id=?',
+                            (playlists['history'],)).fetchone()[0] == 0
+        baseline = json.loads(conn.execute('SELECT mirror_baseline FROM playlists WHERE id=?',
+                                           (playlists['shared'],)).fetchone()[0])
+        assert [item['local_id'] for item in baseline['items']] == [
+            row[0] for row in before if row[1] == playlists['shared']]
+        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
+        assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+        store.init_schema()

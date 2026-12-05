@@ -8,6 +8,13 @@ from tests.template_support import web_templates
 from tests.visual_support import capture
 from playwright.sync_api import expect
 from tests.browser.radio_ui_support import radio_ui
+from tests.browser.quiet_action_support import action_evidence
+
+
+@pytest.fixture
+def observed_radio_ui(action_evidence, radio_ui):
+    """Start source capture before the Radio fixture loads the page."""
+    return radio_ui
 
 
 _JUNCTION_SNAPSHOT = '''session => {
@@ -460,44 +467,79 @@ def test_artwork_resumes_its_saved_shape_after_visiting_another_page(page, radio
     expect(page.locator('#radio-landscape-0')).to_have_css('transition-duration', '0s')
 
 
-def test_record_cover_changes_immediately_when_replaying_history(page, radio_ui):
-    api = radio_ui
-    api.state = {**api.ready, 'position': 2, 'history_count': 3}
+def test_record_cover_changes_immediately_when_replaying_history(page, observed_radio_ui, request):
+    from tests.browser.test_mixed_playback_browser import audio_fixture
+
+    api = observed_radio_ui
+    api.state = {**api.ready, 'playlist_id': 1, 'position': 2, 'history_count': 3}
     templates = web_templates()
     api.playlist = templates.get_template('_partials/radio_playlist.html').render(
         session=api.state, tracks=api.tracks)
     expect(page.locator('.radio-session')).to_be_visible(timeout=6000)
+    api.observe(api.tracks[2])
     cover = page.locator('.radio-record-cover')
     expect(cover).to_have_attribute('href', api.tracks[2]['thumbnail'])
     assert page.evaluate('''async url => {
       const image = new Image(); image.src = url; await image.decode();
       return image.naturalWidth === 300;
     }''', api.tracks[2]['thumbnail'])
-    page.clock.install()
     requests = []
-    page.route('**/play', lambda route: requests.append(route))
-    page.locator('.radio-history .pl-play').first.click()
+    pending_audio = []
+    entries = [{
+        'source': 'local', 'localId': f'radio-{i}', 'mediaUrl': f'/local-audio/radio-{i}',
+        'recordingId': track['recording_id'], 'recordingKey': track['key'],
+        'title': track['title'], 'artist': track['artist'], 'thumbnail': track['thumbnail'],
+        'playlistId': 1, 'occurrenceId': i + 1, 'duration': 30,
+        'radio': {'episode_id': api.state['episode_id']},
+    } for i, track in enumerate(api.tracks[:2])]
+    page.route('**/radio/resume', lambda route: requests.append(route))
+    page.route('**/radio/continue', lambda route: route.fulfill(json={'ok': True, 'entries': entries[1:]}))
+    page.route('**/playback/playlist/1/*', lambda route: route.fulfill(json={
+        'entry': entries[int(route.request.url.split('?')[0].rsplit('/', 1)[1]) - 1]}))
+    page.route('**/bridge/track-end', lambda route: route.fulfill(json={'connected': False}))
+    page.route('**/commands/local-playback', lambda route: route.fulfill(json={'ok': True}))
+    page.route('**/radio/playing', lambda route: route.fulfill(json={'ok': True, **api.state}))
+    page.route('**/local-audio/radio-0', lambda route: pending_audio.append(route))
+    audio = audio_fixture(30)
+    page.route('**/local-audio/radio-1', lambda route: route.fulfill(content_type='audio/wav', body=audio))
+    rows = page.locator('.radio-history tr')
+    expect(rows.nth(2)).to_have_attribute('aria-current', 'true')
+    with page.expect_request('**/radio/resume'):
+        rows.first.get_by_role('button', name='Play Night frequency 1', exact=True).click()
+    assert requests[0].request.post_data_json == {
+        'playlist_id': 1, 'episode_id': api.state['episode_id'], 'position': 0}
+    expect(cover).to_have_attribute('href', api.tracks[2]['thumbnail'])
+    with page.expect_request('**/local-audio/radio-0'):
+        requests[0].fulfill(json={'ok': True, 'entries': entries})
+    # Selection updates the cover and current row while audio is still starting.
     expect(cover).to_have_attribute('href', api.tracks[0]['thumbnail'])
+    expect(rows.first).to_have_attribute('aria-current', 'true')
+    expect(rows.nth(2)).not_to_have_attribute('aria-current', 'true')
+    assert page.evaluate('window.playbackController.state().starting')
     assert len(requests) == 1
-    requests[0].fulfill(json={'ok': True})
-    # The history stays unchanged when native playback returns to an earlier song too.
-    page.evaluate('''video => window.dispatchEvent(new CustomEvent('bridge-status', {detail: {
-      connected: true, now_playing: {video_id: video, playlist_ytm_id: 'PLRADIO'}
-    }}))''', api.tracks[0]['video_id'])
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-replay-starting.png')
+    pending_audio[0].fulfill(content_type='audio/wav', body=audio)
+    page.wait_for_function('''() => !window.playbackController.state().starting &&
+        !document.querySelector('audio').paused && document.querySelector('audio').currentTime > 0''')
     expect(cover).to_have_attribute('href', api.tracks[0]['thumbnail'])
-    page.evaluate('''video => window.dispatchEvent(new CustomEvent('bridge-status', {detail: {
-      connected: true, now_playing: {video_id: video, playlist_ytm_id: 'PLRADIO'}
-    }}))''', api.tracks[1]['video_id'])
+    # Continuing the shared queue changes the selected recording, not its history.
+    with page.expect_request('**/radio/continue') as continuation:
+        page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True).click()
+    assert continuation.value.post_data_json == {'episode_id': api.state['episode_id'], 'occurrence_id': 1}
     expect(cover).to_have_attribute('href', api.tracks[1]['thumbnail'])
-    expect(page.locator('.radio-history tr')).to_have_count(3)
+    expect(rows.nth(1)).to_have_attribute('aria-current', 'true')
+    expect(rows).to_have_count(3)
+    assert rows.evaluate_all('rows => rows.map(row => row.dataset.recordingKey)') == [
+        track['key'] for track in api.tracks[:3]]
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-replay.png')
 
 
 @pytest.mark.parametrize('width,height,motion', [
     pytest.param(1440, 1000, True, id='desktop-motion'),
 ])
 def test_session_history_rises_from_junction_and_queues_preview_without_switching(
-        page, radio_ui, width, height, motion, motion_costs):
-    api = radio_ui
+        page, observed_radio_ui, width, height, motion, motion_costs, request):
+    api = observed_radio_ui
     page.set_viewport_size({'width': width, 'height': height})
     # Keep the page entrance from moving the viewport coordinates while the
     # test drives the Radio animation with the Playwright clock.
@@ -513,10 +555,9 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
         tracks = [{**track, 'album': 'Night album', 'album_browse': None,
                    'year': '2001', 'genre': 'ambient', 'duration': 230, 'liked': False}
                   for track in api.tracks]
-        api.state = {**api.ready, 'tracks': tracks, 'history_count': count, 'position': count - 1,
-                     'browser_age': 0, 'browser': {'player': {
-                         'playlist_ytm_id': 'PLRADIO', 'video_id': tracks[count - 1]['video_id']}}}
+        api.state = {**api.ready, 'tracks': tracks, 'history_count': count, 'position': count - 1}
         api.playlist = template.render(session=api.state, tracks=tracks)
+        api.observe(tracks[count - 1])
 
     playing(1)
     session = page.locator('.radio-session')
@@ -555,6 +596,7 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
 
     if motion:
         _exercise_preview_motion(page, session, width)
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-preview.png')
 
     playing(3)
     expect(rows).to_have_count(3, timeout=6000)
@@ -569,12 +611,14 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
     assert drawing.bounding_box()['height'] > 80
     assert scroller.evaluate('el => el.scrollTop') > 0
     assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - (height / 2 - 16)) < 3
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded-current.png')
     # Polling must leave the user free to scroll back through earlier tracks.
     scroller.evaluate('el => el.scrollTop = 0')
     with page.expect_response('**/radio/status', timeout=6000):
         pass
     page.evaluate('() => new Promise(requestAnimationFrame)')
     assert scroller.evaluate('el => el.scrollTop') == 0
+    page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded.png')
 
 
 def _exercise_preview_motion(page, session, width):

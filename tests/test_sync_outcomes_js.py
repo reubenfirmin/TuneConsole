@@ -36,7 +36,7 @@ def _evaluate(function, argument=None, *, hash=''):
                     return {getElementById: id => responseElements[id], querySelector: () => null};
                 }
             },
-            loadHomeAssets: async () => {},
+            loadHomeScripts: async () => {},
             Alpine: {destroyTree() {}},
             htmx: {swap(target, html, options) { swaps.push({target: target.id, html, options}); }},
             addEventListener() {}, removeEventListener() {}});

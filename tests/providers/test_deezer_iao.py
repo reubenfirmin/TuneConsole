@@ -86,10 +86,100 @@ def subject(store, title='Song'):
     return store.tracks.track_for_waterfall(entry)
 
 
+def single(**changes):
+    return {'id': 99, 'title': 'Song', 'artist': {'name': 'Artist'}, 'record_type': 'single',
+            'nb_tracks': 1, 'tracks': {'data': [track()]},
+            'genres': {'data': [{'id': 113, 'name': 'Dance'}]}, **changes}
+
+
+@pytest.mark.parametrize('chosen', [False, True])
+def test_verified_single_genre_reaches_recording_with_release_provenance(boundary, store, chosen):
+    store.genres.add_genre('Dance')
+    b = boundary(lambda request: single() if '/album/' in request.full_url else catalog(request))
+    entry = subject(store)['id']
+    if chosen:
+        store.tracks.set_track_genre(entry, 'Jazz')
+    done = run_waterfall(store, [store.tracks.track_for_waterfall(entry)],
+        [{'name': 'deezer', 'enabled': True}], lambda event: None, registry={'deezer': deezer})
+    assert done == [entry]
+    assert store.tracks.get_track_enrichment(entry)[0] == ('Jazz' if chosen else 'Dance')
+    state = store.enrichment_state.enrichment_attempts('song|artist')['deezer']
+    assert state['fields']['genre'] == 'Dance' and state['genre_tags'] == ('Dance',)
+    native = store.enrichment_state.metadata_observations('song|artist')
+    tags = next(row for row in native if row['field'] == 'tags')
+    assert tags['provenance']['scope'] == 'release'
+    assert tags['provenance']['entity_id'] == '99'
+    assert tags['provenance']['match_evidence']['genre_basis'] == 'verified_single_track'
+    assert tags['provenance']['match_evidence']['record_type'] == 'single'
+    assert len(b.calls) == 3
+
+
+@pytest.mark.parametrize('changes', [
+    {'record_type': 'album'}, {'record_type': 'ep'}, {'record_type': 'compile'},
+    {'record_type': None}, {'title': 'A different title'},
+    {'artist': {'name': 'Someone else'}}, {'tracks': {'data': []}},
+    {'tracks': {'data': [track(title='Song (Live)')]}},
+    {'tracks': {'data': [track(title_version='Remix')]}},
+    {'tracks': {'data': [track(id=43)]}},
+])
+def test_release_genres_cannot_leak_from_albums_bsides_or_other_versions(boundary, changes):
+    boundary(lambda request: single(**changes) if '/album/' in request.full_url else catalog(request))
+    result = deezer.probe({'title': 'Song', 'artist': 'Artist'})
+    assert result.fields['bpm'] == 120
+    assert not result.genre_tags
+
+
+def test_search_album_copy_does_not_hide_verified_single_of_same_isrc(boundary):
+    def fetch(request):
+        path = urllib.parse.urlsplit(request.full_url).path
+        if path == '/search/track':
+            return {'data': [track(), track(id=43)]}
+        if path == '/track/42':
+            return track(isrc='ABC123')
+        if path == '/track/43':
+            return track(id=43, isrc='ABC123', album={'id': 100})
+        if path == '/album/99':
+            return single(record_type='album', genres={'data': [{'name': 'Rock'}]})
+        if path == '/album/100':
+            return single(id=100, tracks={'data': [track(id=43, album={'id': 100})]})
+        raise AssertionError(path)
+    b = boundary(fetch)
+    result = deezer.probe({'title': 'Song', 'artist': 'Artist'})
+    assert result.genre_tags == ('Dance',)
+    assert [(row.entity_id, row.match_evidence['genre_basis']) for row in result.observations] == [
+        ('99', None), ('100', 'verified_single_track')]
+    assert len(b.calls) == 5
+
+
+def test_failed_single_read_preserves_track_facts_and_retries_missing_genres(boundary, store):
+    store.genres.add_genre('Dance')
+    failing = [True]
+    def fetch(request):
+        if '/album/' in request.full_url:
+            if failing[0]:
+                raise TimeoutError('controlled outage')
+            return single()
+        return catalog(request)
+    b = boundary(fetch, store=store)
+    entry = subject(store)['id']
+    config = [{'name': 'deezer', 'enabled': True}]
+    run_waterfall(store, [store.tracks.track_for_waterfall(entry)], config,
+                  lambda event: None, registry={'deezer': deezer}, now_fn=lambda: b.clock[0])
+    assert store.tracks.get_track_audio(entry)[0] == 120
+    assert store.enrichment_state.enrichment_attempts('song|artist')['deezer']['status'] == 'retry'
+    failing[0] = False
+    b.clock[0] += 31
+    run_waterfall(store, [store.tracks.track_for_waterfall(entry)], config,
+                  lambda event: None, registry={'deezer': deezer}, now_fn=lambda: b.clock[0])
+    assert store.tracks.get_track_enrichment(entry)[0] == 'Dance'
+
+
 def test_enrichment_and_road_trip_share_raw_responses_and_close_transport(boundary, store):
     b = boundary(store=store)
     result = deezer.probe({'title': 'Song', 'artist': 'Artist', 'duration_s': 200}, store)
-    assert result.fields['bpm'] == 120 and result.fields['genre'] == 'Rock'
+    assert result.fields['bpm'] == 120 and 'genre' not in result.fields
+    assert [(row.scope, row.value) for row in result.observations] == [
+        ('release', [{'name': 'Rock'}])]
     facts = candidates.track_facts(store, 'Song', 'Artist')
     assert facts['duration'] == 200 and facts['year'] == 1990
     assert len(b.calls) == 3 and b.events == ['pace', 'request'] * 3
@@ -405,7 +495,7 @@ def test_foreground_write_proceeds_during_vendor_io(boundary, store):
         finally:
             release.set()
         assert not any(work.result(5).values())
-    assert len(b.calls) == 1
+    assert len(b.calls) == 2
 
 
 def test_cooldown_survives_database_reopen_and_recovery_clears_only_observed_wait(

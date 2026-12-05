@@ -7,7 +7,7 @@ from tests.conftest import seed_catalog_track
 @pytest.fixture
 def listener(store):
     store.accounts.upsert_account('me',None,True)
-    from yt_playlist.core import listening
+    from yt_playlist.repos import listening_writes as listening
     with store.conn:
         listening.calendar(store.conn,1,'UTC')
     return store
@@ -48,7 +48,7 @@ def test_late_evidence_can_move_first_day_in_both_directions(listener):
     assert s.trends.first_play_map('track')=={'k1':5}
     s.history.import_play_events(1,[('k1',None,2*86400)],source='takeout')
     assert names(s)=={'A1':2}
-    from yt_playlist.core import listening
+    from yt_playlist.repos import listening_writes as listening
     with s.conn:
         listening.remove_source(s.conn,'takeout',1)
     assert names(s)=={'A1':5}

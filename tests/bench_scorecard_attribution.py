@@ -71,7 +71,7 @@ def _seed(store, exit_count, exit_videos):
         store.conn.executemany(
             'INSERT INTO rec_served_impressions(request_id,surface,lane,mode_id,identity_key,'
             'rank,score,model_version,provenance,served_at) VALUES (?,?,?,?,?,?,?,?,?,?)', impressions)
-        from yt_playlist.core import listening
+        from yt_playlist.repos import listening_writes as listening
         for identity,key,video,at,generated,source in plays:
             event = listening.append_event(store.conn,identity,key,at,video_id=video,is_generated=generated)
             listening.project_event(store.conn,event,identity,at,source=source,timezone='UTC')

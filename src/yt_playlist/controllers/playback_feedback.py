@@ -1,6 +1,8 @@
 """Capture observations and record receipts after their projection succeeds."""
 from contextlib import contextmanager
 
+from yt_playlist.core.worker_coordinator import finalizer
+
 
 class PlaybackFeedback:
     def __init__(self, repository, queue, store):
@@ -16,7 +18,11 @@ class PlaybackFeedback:
         return self.queue.rating(identity, video)
 
     def next_observation(self):
-        return self.queue.next()
+        # Locally projected ratings remain durable until provider delivery.
+        # They must never obstruct later playback or rating observations.
+        return next((row for row in self.queue.file.rows()
+                     if row['kind'] != 'recording_rating'
+                     or not row.get('projected')), None)
 
     def acknowledge_observation(self, capture):
         self.queue.acknowledge(capture)
@@ -31,13 +37,23 @@ class PlaybackFeedback:
                 self.queue.replaying.release()
 
     def apply_observation(self, row, prepare, project):
+        if self.store.activity_paused:
+            return None
+        result = self.repository.receipt_result(row['capture_id'])
+        if result is not None:
+            return result
+        # Catalog acquisition may compare local and YouTube descriptions. Its
+        # own short publishers run before the receipt transaction, on readers.
+        return self._publish_observation(prepare(self.store, row), project)
+
+    @finalizer
+    def _publish_observation(self, row, project):
         with self.repository.try_access() as available:
             if not available or self.store.activity_paused:
                 return None
             result = self.repository.receipt_result(row['capture_id'])
             if result is not None:
                 return result
-            row = prepare(self.store, row)
             with self.repository.projection():
                 result = self.repository.receipt_result(row['capture_id'])
                 if result is None:

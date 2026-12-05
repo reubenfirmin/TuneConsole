@@ -13,6 +13,7 @@ from tests.store_fixture_support import _file_consumer_store, bounded_consumer_s
 from yt_playlist.core import activity
 from yt_playlist.core.activity import WorkClosing
 from yt_playlist.rec import account_growth, growth_access
+from yt_playlist.library import vibes_access_composition
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.web.routes import radio_session as routes
 
@@ -39,9 +40,8 @@ def test_energy_admission_has_an_explicit_receipt_without_the_full_journey(poc, 
     assert c.start()['ok']
     play(c, 'v2')
     before = (list(remote.ids), list(remote.adds), list(remote.removes), list(frames))
-    monkeypatch.setattr(account_growth, 'retained_usage', lambda *args: 'USAGE')
-    monkeypatch.setattr(growth_access, 'retained_access', lambda usage, area: access)
-    monkeypatch.setattr(account_growth, 'vibe_access', lambda *args: False)
+    monkeypatch.setattr(account_growth, 'retained_access', lambda store, area: access)
+    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *args: access)
     monkeypatch.setattr(account_growth, 'view', lambda *args, **kwargs: pytest.fail('Full journey read'))
     app = FastAPI()
     app.include_router(routes.build(c.ctx))
@@ -186,6 +186,63 @@ def test_selection_without_a_new_choice_keeps_tuning_admission(poc, selection):
     result = c.tune(values, serial=serial)
     assert result['ok'] and result['tuning'] == values
     assert c.persistence.load()['tuning'] == values
+    assert (remote.ids, remote.adds, remote.removes, frames) == before
+
+
+@pytest.mark.parametrize('latest', ['tune', 'select'])
+def test_route_admission_orders_selection_and_tuning_when_workers_overlap(poc, monkeypatch, latest):
+    controller, remote, frames, *_ = poc
+    assert controller.start()['ok']
+    play(controller, 'v2')
+    state = controller.status()
+    branch = next(branch for branch in state['directions'] if not branch['active'] and branch['tracks'])
+    before = (list(remote.ids), list(remote.adds), list(remote.removes), list(frames))
+    payloads = {
+        'select': {'proposal_id': branch['id'], 'menu_id': state['menu_id']},
+        'tune': {'comfort': .1, 'theme': .9, 'energy': .5},
+    }
+    entered = {action: threading.Event() for action in payloads}
+    release = {action: threading.Event() for action in payloads}
+
+    def hold(action, command):
+        def run(*args, **kwargs):
+            entered[action].set()
+            assert release[action].wait(5)
+            return command(*args, **kwargs)
+        return run
+
+    for action in payloads:
+        monkeypatch.setattr(controller, action, hold(action, getattr(controller, action)))
+    app = FastAPI()
+    app.include_router(routes.build(controller.ctx))
+    earlier = 'select' if latest == 'tune' else 'tune'
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        def send(action):
+            return client.post(f'/radio/{action}', json=payloads[action]).json()
+
+        try:
+            first = pool.submit(send, earlier)
+            assert entered[earlier].wait(5)
+            second = pool.submit(send, latest)
+            assert entered[latest].wait(5)
+            release['select'].set()
+            selection = (first if earlier == 'select' else second).result(timeout=5)
+            release['tune'].set()
+            tuning = (first if earlier == 'tune' else second).result(timeout=5)
+        finally:
+            for gate in release.values():
+                gate.set()
+
+    if latest == 'tune':
+        assert not selection['ok']
+        assert tuning['ok'] and tuning['tuning'] == payloads['tune']
+        assert controller.persistence.load()['tuning'] == payloads['tune']
+        assert controller.session.requested_direction['slot'] != branch['slot']
+    else:
+        assert selection['ok']
+        assert not tuning['ok'] and tuning['tune_reason'] == 'superseded'
+        assert controller.status()['tuning'] == state['tuning']
+        assert controller.session.requested_direction['slot'] == branch['slot']
     assert (remote.ids, remote.adds, remote.removes, frames) == before
 
 

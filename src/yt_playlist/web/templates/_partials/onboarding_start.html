@@ -1,9 +1,9 @@
-<div{% if not subsequent_mix %} id="onboarding-start"{% endif %}{% if not proto %}
+<div{% if not subsequent_mix %} id="onboarding-start"{% endif %}{% if not subsequent_mix and not proto %}
      hx-get="/home/onboard/start" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
   {% if proto %}
   {% set p = proto %}
   <section class="starter-mix" id="gen-{{ p.lane }}" aria-labelledby="starter-title-{{ p.lane }}">
-    <div class="gen-card-body" data-name="{{ p.name }}">
+    <div class="gen-card-body" data-name="{{ p.name }}" data-tracks='{{ p.tracks|tojson }}'>
       <header class="starter-head">
         <div>
           <h2 id="starter-title-{{ p.lane }}">First sounds</h2>
@@ -21,15 +21,16 @@
       </header>
       <ol class="starter-tracks">
         {% for f in p.tracks %}
-        <li class="gen-row starter-track" data-key="{{ f.key }}" data-vid="{{ f.video_id }}"
+        <li class="gen-row starter-track" data-key="{{ f.key }}" data-vid="{{ f.video_id or '' }}"
+            data-recording-id="{{ f.recording_id or '' }}"
             data-title="{{ f.title }}" data-artist="{{ f.artist }}" data-album="{{ f.album }}" data-thumb="{{ f.thumbnail or '' }}"
             style="--track-delay: {{ loop.index0 * 35 }}ms">
           <span class="starter-number" aria-hidden="true">{{ loop.index }}</span>
-          <a class="starter-song" href="{{ track_url(f) }}" aria-label="Track details for {{ f.title }}">
-            <span class="starter-thumb"><img src="{{ f.thumbnail or ('https://i.ytimg.com/vi/' ~ (f.video_id|urlencode) ~ '/hqdefault.jpg') }}"
-                 alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()"></span>
-            <span class="starter-meta"><span class="gen-title">{{ f.title }}</span><span class="gen-artist">{{ f.artist }}</span></span>
-          </a>
+          <span class="starter-song">
+            {% from '_partials/thumbnails.html' import track_thumbnail %}
+            {{ track_thumbnail(f.thumbnail or ('https://i.ytimg.com/vi/' ~ (f.video_id|urlencode) ~ '/hqdefault.jpg') if f.thumbnail or f.video_id else '', f.title, recording_id=f.recording_id, video_id=f.video_id, css='starter-thumb') }}
+            <a class="starter-meta" href="{{ track_url(f) }}" aria-label="Track details for {{ f.title }}"><span class="gen-title">{{ f.title }}</span><span class="gen-artist">{{ f.artist }}</span></a>
+          </span>
         </li>
         {% endfor %}
       </ol>

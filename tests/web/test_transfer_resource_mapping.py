@@ -12,9 +12,9 @@ from yt_playlist.web.routes import setup
 
 
 @pytest.mark.parametrize('reason,status', [('busy', 409), ('expired', 410), ('invalid', 400)])
-def test_prepare_maps_command_rejection_without_running_workflow(no_database, monkeypatch, reason, status):
-    transfer = Mock(spec_set=['prepare'])
-    transfer.prepare.side_effect = TransferRejected(reason, 'Selection unavailable')
+def test_start_maps_command_rejection_without_running_workflow(no_database, monkeypatch, reason, status):
+    transfer = Mock(spec_set=['start'])
+    transfer.start.side_effect = TransferRejected(reason, 'Selection unavailable')
     monkeypatch.setattr(setup, 'transfer_commands', lambda ctx: transfer)
     monkeypatch.setattr(setup, 'HistoryImports', lambda ctx: None)
     store = NS(accounts=Mock(), settings=Mock(), genres=Mock(), album_notes=Mock())
@@ -23,8 +23,8 @@ def test_prepare_maps_command_rejection_without_running_workflow(no_database, mo
     app = FastAPI()
     app.include_router(setup.build(ctx))
     with TestClient(app) as client:
-        response = client.post('/import/spotify-library/prepare', data={
+        response = client.post('/import/spotify-library/start', data={
             'selection_token': 'source', 'identity_id': '7', 'playlist_index': ['2', '0'], 'include_albums': 'on'})
     assert response.status_code == status
     assert response.json() == {'detail': 'Selection unavailable'}
-    transfer.prepare.assert_called_once_with('source', '7', ['2', '0'], True)
+    transfer.start.assert_called_once_with('source', '7', ['2', '0'], True)

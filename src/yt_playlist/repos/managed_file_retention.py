@@ -1,16 +1,21 @@
 """SQL ownership checks for bounded managed-file collection; no file access."""
 from contextlib import contextmanager
 
-from yt_playlist.core import legacy_journals, paid_description_access, policy_bodies, runtime_metadata_choices
+from yt_playlist.repos import paid_description_access
+from yt_playlist.repos import runtime_metadata_choices
 from yt_playlist.core.db_writes import atomic_write, reserved_write
+from yt_playlist.core.worker_coordinator import finalize
 from .base import Repo, synchronized
 from . import metadata_file_writes
 
 RELATIONS = {
-    'policies': ((policy_bodies.VIEW, 'configuration_filename'),
-                 ('recommendation_policies', 'configuration_filename')),
+    # Policy archives were retired with their SQL owners. Existing files are
+    # ordinary unowned collection candidates after the upgrade completes.
+    'policies': (),
+    'policy-history': (),
     'descriptions': (('album_description_requests', 'evidence_filename'),),
-    'archives': (('archive_evidence_files', 'filename'),),
+    'archives': (),
+    'legacy-journals': (),
 }
 
 
@@ -23,16 +28,12 @@ class ManagedFileRetentionRepo(Repo):
             yield
 
     @synchronized
-    def workflow_publication(self):
-        return legacy_journals.workflow_publication(self.conn)
-
-    @synchronized
     def required(self, domain, path, owner=None):
         if domain == 'metadata-runtime':
             return self._metadata_required(owner)
         if domain == 'metadata-deliveries':
-            return self.conn.execute('SELECT 1 FROM metadata_delivery_locations WHERE raw_filename=? LIMIT 1',
-                                     (str(path),)).fetchone() is not None
+            # Converted delivery files have no SQL owner after the cutover.
+            return False
         if domain == 'samples':
             return self.conn.execute("SELECT 1 FROM sample_attributes WHERE filename=? AND file_status='ready' LIMIT 1",
                                      (str(path),)).fetchone() is not None
@@ -60,9 +61,12 @@ class ManagedFileRetentionRepo(Repo):
         return row is not None and (1 <= revision <= row[0] if kind == 'choices' else row[0] == revision)
 
     def maintain_history(self, now):
-        from yt_playlist.core import credit_retention, mode_retention
+        from yt_playlist.repos import credit_retention
+        from yt_playlist.repos import mode_retention
         progress = {}
         for domain, owner in (('credits', credit_retention), ('modes', mode_retention)):
-            with atomic_write(self._store):
-                progress[domain] = owner.step(self.conn, now, activate=False)
+            def publish():
+                with atomic_write(self._store):
+                    return owner.step(self.conn, now, activate=False)
+            progress[domain] = finalize(publish)
         return progress

@@ -125,11 +125,11 @@ def test_sql_owner_shape_revision_and_retired_bucket_are_enforced(store):
         ("UPDATE album_provider_ids SET note_work_revision='invalid'", ()),
         ('UPDATE album_provider_ids SET note_request_order=NULL', ()),
         ('UPDATE album_provider_ids SET note_requested_until=?', (float('inf'),)),
-        ("INSERT INTO rec_proposals VALUES ('album_note_requests','{}',1)", ()),
     ):
         with pytest.raises(sqlite3.IntegrityError):
             with store.conn:
                 store.conn.execute(sql, args)
+    assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='rec_proposals'").fetchone()
     current.validate(store.conn)
 
 

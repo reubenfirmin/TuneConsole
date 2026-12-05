@@ -1,4 +1,5 @@
 {% from '_album_actions.html' import album_play_control %}
+{% from '_partials/thumbnails.html' import album_thumbnail %}
 <section id="home-album-choices" class="album-choice-board" aria-label="Albums to play"
          x-data='albumMenu({{ tuning|tojson }}, {{ tuning_defaults|tojson }}, {{ opportunity_id|tojson }})'
          x-init="$nextTick(() => $dispatch('album-tuning-ready'))" @album-tuning-open.window="openTuning()"{% if preparing %}
@@ -10,11 +11,9 @@
              x-data="{ expanded: false }" data-classification="{{ a.classification }}"
              {% if opportunity_id %}data-choice-opportunity="{{ opportunity_id }}" data-choice-option="{{ a.browse_id }}"{% endif %}>
       <div class="album-sleeve">
-        <button class="album-choice-art{{ ' no-art' if not a.thumbnail }}" type="button" data-choice-action="open"
-           @click="expanded = !expanded" :aria-expanded="expanded" aria-controls="album-open-{{ loop.index }}"
-           aria-label="Open {{ a.title }} by {{ a.artist }} in place">
-          {% if a.thumbnail %}<img src="{{ a.thumbnail }}" alt="{{ a.title }} cover" loading="lazy" referrerpolicy="no-referrer">{% else %}<svg class="album-cover-placeholder" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="33"/><circle cx="50" cy="50" r="22"/><circle cx="50" cy="50" r="4"/><path d="M13 13h22M13 13v22M87 87H65M87 87V65"/></svg>{% endif %}
-        </button>
+        {% call album_thumbnail(a.thumbnail, a.title, css='album-choice-art') %}
+          {{ album_play_control(a.browse_id, a.title, opportunity_id, css='pl-play', artist=a.artist or '', thumbnail=a.thumbnail or '') }}
+        {% endcall %}
       </div>
       <div class="album-story-copy">
       <h3 class="album-choice-title" id="album-story-title-{{ loop.index }}"><button type="button" data-choice-action="open" @click="expanded = !expanded" :aria-expanded="expanded" aria-controls="album-open-{{ loop.index }}">{{ a.title }}</button></h3>

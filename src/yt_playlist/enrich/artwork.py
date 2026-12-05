@@ -9,4 +9,5 @@ def retry_due(store, now_fn, *, should_stop=lambda: False, on_progress=lambda ev
             return coverart.lookup(release_ids)
 
     return Artwork(store.enrichment_state, store.tracks, lookup, coverart.CoverResult,
-                   now=now_fn).retry_due(should_stop=should_stop, on_progress=on_progress)
+                   now=now_fn).retry_due(
+                       should_stop=should_stop, on_progress=on_progress)

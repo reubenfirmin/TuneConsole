@@ -336,7 +336,7 @@ def _launch_rotation(store, report, monkeypatch, now):
         evidence['history'] = [{'key': t['key'], 'kind': t.get('_radio_rotation_slot')} for t in state['heard']]
         c.suspend()
         restored = PlaylistRadio(c.ctx)
-        controlled.setattr(restored.work, 'start_thread', lambda *args, **kwargs: None)
+        controlled.setattr(restored, '_start_monitor', lambda *args, **kwargs: None)
         try:
             assert restored.join()['active']
             for legacy, theme in ((False, .51), (True, .52)):
@@ -361,7 +361,7 @@ def _launch_rotation(store, report, monkeypatch, now):
                     assert all(counts[kind] >= 1 for kind in ('familiar', 'unplayed', 'new')), counts
         finally:
             restored.suspend()
-            restored.work.stop_executor()
+            restored.work.coordinator.call(restored.stop_workers)
 
 
 def _baseline(monkeypatch, revision, report):
@@ -423,7 +423,7 @@ def _measure(store, report, monkeypatch, report_path, captured_now, values, *, p
 
         controller = PlaylistRadio(SimpleNamespace(store=store, bridge=Bridge(), now_fn=lambda: captured_now,
             client_provider=lambda: {saved['identity']: object()}))
-        monkeypatch.setattr(controller.work, 'start_thread', lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller, '_start_monitor', lambda *args, **kwargs: None)
         assert controller.join()['active']
         controller.ctx.radio = controller
         if warm:
@@ -513,4 +513,4 @@ def _measure(store, report, monkeypatch, report_path, captured_now, values, *, p
         report_path.write_text(json.dumps(report, indent=2, default=str) + '\n')
         if controller:
             controller.suspend()
-            controller.work.stop_executor()
+            controller.work.coordinator.call(controller.stop_workers)

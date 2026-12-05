@@ -12,6 +12,7 @@ from threadpoolctl import threadpool_limits
 from yt_playlist.core import features
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS, INTENSITY_RELEASE
 from yt_playlist.core.store import Store
+from yt_playlist.repos import research_audio
 from yt_playlist.rec import audio_vibe_cruise as cruise, audio_vibe_release as release, audio_vibe_relax as relax
 from yt_playlist.rec import audio_vibe_uplift as uplift, audio_vibe_energize as energize
 from experiments.audio_lab_tools.legacy import audio_vibe_model as shared, audio_vibe_prediction as predictor
@@ -89,7 +90,7 @@ def replay(directory, seconds):
                 worker.capture(1793376000. + admission * 5)
                 admission += 1
                 phase['max_slice_seconds'] = max(phase['max_slice_seconds'], time.monotonic() - tick)
-                count = store.conn.execute('SELECT COUNT(*) FROM rec_musical_profiles').fetchone()[0]
+                count = research_audio.profile_count(store.conn)
                 if count and phase['first_profiles_seconds'] is None:
                     phase['first_profiles_seconds'] = time.monotonic() - start
             phase['wall_seconds'] = time.monotonic() - start
@@ -138,14 +139,14 @@ def replay(directory, seconds):
                     measured += 1
                 if home_vibe.affinity({'key': key}, 'energize', active) != new['energize']['score']:
                     raise ValueError('Home did not use the prepared score')
-            history = {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
+            history = research_audio.measurement_ids(store.conn)
             patch.setenv(energize.MODE_KEY, 'off')
             rollback = drain('rollback')
             if any(rollback[k]['vibes']['fits'] != baseline[k]['vibes']['fits'] for k in baseline):
                 raise ValueError('Rollback differs from the baseline')
-            if not history <= {r[0] for r in store.conn.execute('SELECT id FROM measurements')}:
+            if not history <= research_audio.measurement_ids(store.conn):
                 raise ValueError('Immutable history was discarded')
-            if list(store.conn.execute('PRAGMA foreign_key_check')):
+            if research_audio.foreign_key_violations(store.conn):
                 raise ValueError('Invalid measurement lineage')
             report.update(recordings=len(baseline), measured_recordings=measured,
                           changed_energize_recordings=changed, rollback_exact=True,

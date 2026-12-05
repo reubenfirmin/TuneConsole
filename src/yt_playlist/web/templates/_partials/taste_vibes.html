@@ -1,0 +1,82 @@
+{% macro distribution_figure(vibe, distribution) %}
+<figure class="taste-vibe-distribution taste-vibe-distribution-{{ distribution.style }}">
+  <figcaption>{{ distribution.label }}</figcaption>
+  {% if distribution.total %}
+  <div class="taste-vibe-distribution-chart">
+  <svg class="taste-vibe-distribution-labels" height="110" role="img"
+       aria-labelledby="taste-vibe-{{ vibe.key }}-{{ distribution.style }}-title taste-vibe-{{ vibe.key }}-{{ distribution.style }}-description">
+    <title id="taste-vibe-{{ vibe.key }}-{{ distribution.style }}-title">{{ distribution.label }} distribution for {{ vibe.label }}</title>
+    <desc id="taste-vibe-{{ vibe.key }}-{{ distribution.style }}-description">{{ 'Confidence' if distribution.style == 'confidence' else 'Score' }} from 0 to 100 percent, with {{ distribution.counts | join(', ') }} songs in successive ten percent bands.</desc>
+    <text class="taste-vibe-distribution-y-title" x="10" y="44" text-anchor="middle" transform="rotate(-90 10 44)">Songs</text>
+    <text x="41" y="21" text-anchor="end">{{ '{:,}'.format(distribution.peak) }}</text>
+    <text x="41" y="71" text-anchor="end">0</text>
+    <text x="48" y="86" text-anchor="middle">{{ distribution.axis_start }}</text>
+    <text x="50%" dx="15" y="86" text-anchor="middle">{{ '{:g}'.format(distribution.axis_middle) }}</text>
+    <text x="100%" dx="-18" y="86" text-anchor="middle">{{ distribution.axis_end }}</text>
+    <text x="50%" dx="15" y="104" text-anchor="middle">{{ 'Confidence (%)' if distribution.style == 'confidence' else 'Score (%)' }}</text>
+  </svg>
+  <svg class="taste-vibe-distribution-plot"
+       viewBox="{{ distribution.left }} 0 {{ distribution.right - distribution.left }} 110" preserveAspectRatio="none" aria-hidden="true">
+    <path class="taste-vibe-distribution-axis" d="M{{ distribution.left }} 18V68H{{ distribution.right }}M{{ distribution.left }} 68V72M{{ distribution.middle }} 68V72M{{ distribution.right }} 68V72"/>
+    <polyline class="taste-vibe-distribution-line" points="{{ distribution.points }}"/>
+    {% for marker in distribution.markers %}<circle class="taste-vibe-distribution-point" cx="{{ marker.x }}" cy="{{ marker.y }}" r="2.5"/>{% endfor %}
+  </svg>
+  </div>
+  {% else %}
+  <p>{% if distribution.style == 'sample' %}No audio measurements yet.{% elif distribution.style == 'confidence' and vibe.predicted_total %}Confidence is not available for these estimates yet.{% else %}No estimates yet.{% endif %}</p>
+  {% endif %}
+</figure>
+{% endmacro %}
+<section class="taste-vibes" aria-labelledby="taste-vibes-title">
+  <header class="taste-vibes-intro">
+    <h2 id="taste-vibes-title">Vibe fit</h2>
+  </header>
+
+  {% if vibe_training %}
+  <div class="taste-vibes-grid">
+    {% for vibe in vibe_training %}
+    {% set playback_share = vibe.matching_plays / vibe.play_total if vibe.play_total else 0 %}
+    <article class="taste-vibe-card" aria-labelledby="taste-vibe-{{ vibe.key }}">
+      <div class="taste-vibe-heading">
+        <img src="/static/vibes/{{ vibe.key }}.webp" alt="" width="64" height="64">
+        <h3 id="taste-vibe-{{ vibe.key }}">{{ vibe.label }}</h3>
+      </div>
+
+      <dl class="taste-vibe-counts">
+        {% for label, style, matches, total in (
+          ('Fits from audio samples', 'sampled', vibe.sampled_matches, vibe.sampled_total),
+          ('Estimated fits', 'predicted', vibe.predicted_matches, vibe.predicted_total),
+        ) %}
+        <div>
+          <dt>{{ label }}</dt>
+          <dd>
+            <span><strong>{{ '{:,}'.format(matches or 0) if vibe.has_reference else '—' }}</strong> of {{ '{:,}'.format(total) }}</span>
+            <div class="taste-vibe-bar" aria-hidden="true">
+              <span class="taste-vibe-{{ style }}" style="width: {{ '{:.4%}'.format((matches or 0) / total if total else 0) }}"></span>
+            </div>
+          </dd>
+        </div>
+        {% endfor %}
+        <div>
+          <dt>Share of recorded plays that fit</dt>
+          <dd>
+            <span><strong>{{ '{:.1%}'.format(playback_share) if vibe.has_reference and vibe.play_total else '—' }}</strong></span>
+            <div class="taste-vibe-bar" aria-hidden="true">
+              <span class="taste-vibe-playback" style="width: {{ '{:.4%}'.format(playback_share) }}"></span>
+            </div>
+          </dd>
+        </div>
+      </dl>
+
+      <div class="taste-vibe-distributions">
+        {{ distribution_figure(vibe, vibe.distributions[0]) }}
+        {{ distribution_figure(vibe, vibe.distributions[1]) }}
+        {{ distribution_figure(vibe, vibe.distributions[2]) }}
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="taste-vibes-note">Song fit scores are unavailable.</p>
+  {% endif %}
+</section>

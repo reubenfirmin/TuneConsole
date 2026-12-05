@@ -181,7 +181,7 @@ class TrendsRepo(Repo):
         COUNT(*) here is snapshot appearances, NOT plays, and it has no day grouping (unlike
         play_day_counts right above). A track lingering in the recently-played window is counted once
         per sync, so this over-reports: on the reference database it turned 2 real plays into 14.
-        Prefer ledger_track_plays(). trend_payload.month_review only reaches here when
+        Prefer ledger_track_plays(). trend_preparation.review only reaches here when
         has_play_ledger() is False.
         """
         rows = self.conn.execute(

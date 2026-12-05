@@ -3,7 +3,8 @@ import hashlib
 import json
 import pytest
 
-from yt_playlist.core import recommendation_impressions, recommendation_outputs as files
+from yt_playlist.core import recommendation_outputs as files
+from yt_playlist.repos import recommendation_impressions
 
 
 def bundle(label='one'):

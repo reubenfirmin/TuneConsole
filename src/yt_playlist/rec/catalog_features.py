@@ -24,7 +24,7 @@ def era_weights(rows):
 
 
 def play_weighted_facets(rows, plays):
-    """Count each recording/facet pair once despite disagreeing upload metadata."""
+    """Count each recording/facet pair once despite disagreeing source metadata."""
     genres = {(row['identity_key'], row['genre']) for row in rows if row['genre']}
     years = {(row['identity_key'], row['mb_year']) for row in rows if row['mb_year']}
     genre_plays, era_plays = {}, {}

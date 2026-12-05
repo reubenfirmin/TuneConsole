@@ -3,6 +3,8 @@ from pathlib import Path
 import shutil
 import sqlite3
 
+from yt_playlist.repos.sqlite_lifecycle import database_path
+
 MIN_FREE_BYTES = 256 * 1024 * 1024
 
 
@@ -21,7 +23,7 @@ def require_space(directory, growth=0, *, reserve=MIN_FREE_BYTES):
 
 
 def require_database_space(conn, growth=0):
-    path = conn.execute('PRAGMA database_list').fetchone()[2]
+    path = database_path(conn)
     if path:
         require_space(Path(path).parent, growth)
 
@@ -31,7 +33,7 @@ def failure_hint(conn, error):
     if code not in (sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR):
         return ''
     try:
-        path = conn.execute('PRAGMA database_list').fetchone()[2]
+        path = database_path(conn)
         free = shutil.disk_usage(Path(path).parent).free
     except (OSError, sqlite3.Error):
         return ''

@@ -1,0 +1,69 @@
+<section class="taste-eclecticism" aria-labelledby="taste-eclecticism-heading" x-data="tasteEclecticism()">
+  <script type="application/json" data-eclecticism>{{ eclecticism|tojson }}</script>
+  <div class="taste-eclecticism-summary">
+    <h2 id="taste-eclecticism-heading">Eclecticism</h2>
+    {% if eclecticism.score is not none %}
+    <div class="taste-eclecticism-score" aria-label="Eclecticism {{ eclecticism.score|round|int }} out of 100">
+      <strong>{{ eclecticism.score|round|int }}</strong><span>/ 100</span>
+    </div>
+    {% if eclecticism.estimated %}<p class="taste-eclecticism-estimate">Estimated from available musical details</p>{% endif %}
+    <div class="taste-eclecticism-scale" aria-hidden="true">
+      <i style="--score: {{ eclecticism.score }}%"></i>
+      <span>Focused</span><span>Eclectic</span>
+    </div>
+    {% else %}
+    <p class="taste-eclecticism-waiting">Still taking shape</p>
+    <p class="taste-eclecticism-meaning">{{ 'More musical details are needed to estimate the range of your interests.' if eclecticism.recordings else 'Like songs and keep listening to build your musical fingerprint.' }}</p>
+    {% endif %}
+    <p class="taste-eclecticism-coverage">{{ '{:,}'.format(eclecticism.likes) }} liked songs · {{ '{:,}'.format(eclecticism.listening.recordings) }} songs listened to</p>
+    {% if eclecticism.recordings %}
+    <p class="taste-eclecticism-coverage">Sound details for {{ '{:,}'.format(eclecticism.sound_recordings) }} of {{ '{:,}'.format(eclecticism.recordings) }} songs.</p>
+    {% endif %}
+  </div>
+  <div class="taste-eclecticism-fingerprint">
+    <div class="taste-eclecticism-chart-heading">
+      <h3>Musical fingerprint</h3>
+      <div class="taste-eclecticism-layers" role="group" aria-label="Musical fingerprint evidence">
+        <button type="button" @click="layer = 'combined'" :aria-pressed="layer === 'combined'">Combined</button>
+        <button type="button" @click="layer = 'likes'" :aria-pressed="layer === 'likes'">Likes</button>
+        <button type="button" @click="layer = 'listening'" :aria-pressed="layer === 'listening'">Listening</button>
+      </div>
+    </div>
+    <svg class="taste-eclecticism-radar" viewBox="0 0 640 470" role="img" :aria-label="description">
+      <g>
+        {% for ring in (25, 50, 75, 100) %}
+        <polygon class="taste-eclecticism-ring" :points="ringPoints({{ ring }})"></polygon>
+        {% endfor %}
+        {% for axis in eclecticism.layers.combined.axes %}
+        <line class="taste-eclecticism-spoke" x1="320" y1="235" :x2="point({{ loop.index0 }}, 100).x" :y2="point({{ loop.index0 }}, 100).y"></line>
+        {% endfor %}
+        <text class="taste-eclecticism-ring-label" x="326" y="196">25</text>
+        <text class="taste-eclecticism-ring-label" x="326" y="159">50</text>
+        <text class="taste-eclecticism-ring-label" x="326" y="104">100</text>
+        <path class="taste-eclecticism-combined" x-show="layer !== 'combined'" :d="path('combined')"></path>
+        <path class="taste-eclecticism-shape" :d="path(layer)" :class="{'is-complete': complete}"></path>
+        {% for axis in eclecticism.layers.combined.axes %}
+        {% set index = loop.index0 %}
+        <g>
+          <circle class="taste-eclecticism-point" x-show="axes[{{ index }}].value !== null"
+                  :cx="point({{ index }}, axes[{{ index }}].value).x" :cy="point({{ index }}, axes[{{ index }}].value).y" r="4"></circle>
+          <text class="taste-eclecticism-axis" :x="label({{ index }}).x" :y="label({{ index }}).y" text-anchor="middle"
+                tabindex="0" :aria-label="axisDescription({{ index }})" :data-tip="axisTip({{ index }})">
+            <tspan :x="label({{ index }}).x">{{ axis.label }}</tspan>
+            <tspan class="taste-eclecticism-axis-value" :x="label({{ index }}).x" dy="23"
+                   x-text="axes[{{ index }}].value === null ? 'Unknown' : Math.round(axes[{{ index }}].value)"></tspan>
+            <tspan class="taste-eclecticism-axis-coverage" :x="label({{ index }}).x" dy="19"
+                   x-text="axes[{{ index }}].known + ' / ' + current.recordings + ' songs'"></tspan>
+          </text>
+        </g>
+        {% endfor %}
+      </g>
+    </svg>
+    <p class="taste-eclecticism-layer-note" aria-live="polite" x-text="layerNote"></p>
+    <dl class="sr-only" aria-label="Musical fingerprint values">
+      <template x-for="axis in axes" :key="axis.key">
+        <div><dt x-text="axis.label"></dt><dd x-text="axis.value === null ? 'Unknown' : Math.round(axis.value) + ' out of 100; details for ' + axis.known + ' songs'"></dd></div>
+      </template>
+    </dl>
+  </div>
+</section>

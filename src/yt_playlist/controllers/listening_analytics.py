@@ -4,6 +4,7 @@ import json
 
 from yt_playlist.core import listening_outputs
 from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.rec import listening_policy as policy
 
@@ -44,6 +45,21 @@ class ListeningAnalytics:
         return self.repository.feedback(now, kinds=policy.FEEDBACK_KINDS,
             positive=policy.POSITIVE_FEEDBACK, negative=policy.NEGATIVE_FEEDBACK)
 
+    def liked_landscape(self, now):
+        return self.repository.liked_landscape(now)
+
+    def eclecticism_likes(self, now):
+        return self.repository.eclecticism_likes(now)
+
+    def eclecticism_catalog(self, keys=None):
+        return self.repository.eclecticism_catalog(keys)
+
+    def eclecticism_player(self, since, now):
+        return self.repository.eclecticism_player(since, now)
+
+    def liked_group_crossings(self, group_ids):
+        return self.repository.liked_group_crossings(group_ids)
+
     def artist_names(self):
         return self.repository.artist_names()
 
@@ -81,7 +97,7 @@ class ListeningAnalytics:
         for surface, key, encoded in publication.outputs:
             check_cancellable_work()
             integrity = self.files.describe(encoded)
-            identity = self.repository.reserve_file(surface, key, integrity)
+            identity = finalize(self.repository.reserve_file, surface, key, integrity)
             reference = self.files.publish_reserved(identity, encoded, expected=integrity)
             durable.append((surface, key, *reference, times[surface, key]))
             file_ids.append(identity)

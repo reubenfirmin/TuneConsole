@@ -29,6 +29,7 @@ activation. They are separate from activity suitability and listening outcomes.
 | [Moods and Activities](moods-and-activities.md) | Listener tags, activity endorsements and nominations; no supplied audio | [UK Data Service](https://reshare.ukdataservice.ac.uk/852024/) |
 | [Help Me study!](help-study.md) | Study/listening episodes with context and concentration reports | [Zenodo](https://zenodo.org/records/10085104) |
 | [Private library](library.md) | Developer annotations and captured measurements with recording lineage | Private account; no public release |
+| [Recording associations](recording-associations.md) | Exact local file/YouTube video pairs, named cover/live/remix/edit negatives and controlled audio edits | Private originals, official artist videos and Covers80 pair labels |
 
 [Additional sources](leads.md) defines collections and studies without an acquired
 aligned audio corpus. Experiment results and model decisions belong in the

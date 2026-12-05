@@ -1,9 +1,15 @@
-"""Bounded writer admission without a SQLite busy wait under ServingLock."""
+"""Bounded SQLite transaction admission on the coordinator-owned connection.
+
+The connection lock protects transaction ownership; it does not schedule workers
+or gate HTTP readers. Requests use their own query-only connections. Do not add
+foreground borrowing, alternate writers, or request/worker priority handshakes.
+"""
 from contextlib import contextmanager, ExitStack, nullcontext
 import sqlite3
 import time
 
 from .activity import check_cancellable_work
+from yt_playlist.repos.sqlite_lifecycle import begin_write, busy_timeout, reserve_joined_writer, set_busy_timeout
 
 
 class _AdmissionBusy(Exception):
@@ -15,7 +21,7 @@ def atomic_write(store, *, wait_seconds=1):
     """Reserve before reading mutable input; retry contention outside the lock.
 
     Repository commits defer to this unit. A caller's existing transaction keeps
-    ownership through a savepoint. A caller already holding ServingLock cannot
+    ownership through a savepoint. A caller already holding the connection lock cannot
     release that outer lock here, so contention is rejected immediately.
     """
     with _admitted(store, _atomic_unit, wait_seconds=wait_seconds):
@@ -29,7 +35,7 @@ def _atomic_unit(conn):
         # A joined deferred transaction also needs admission before its first
         # read of the mutable owner.
         if borrowed:
-            conn.execute('UPDATE main.settings SET value=value WHERE 0')
+            reserve_joined_writer(conn)
         yield
 
 
@@ -47,7 +53,7 @@ def _reserved_unit(conn):
     if conn.in_transaction:
         raise RuntimeError('Cannot publish maintenance inside another transaction')
     try:
-        conn.execute('BEGIN IMMEDIATE')
+        begin_write(conn)
         yield
         conn.commit()
     except BaseException:
@@ -63,8 +69,8 @@ def _admitted(store, enter, *, wait_seconds, timings=None):
         check_cancellable_work()
         with timings.locked(store._lock) if timings else store._lock:
             conn = store.conn
-            previous_timeout = conn.execute('PRAGMA busy_timeout').fetchone()[0]
-            conn.execute('PRAGMA busy_timeout=0')
+            previous_timeout = busy_timeout(conn)
+            set_busy_timeout(conn, 0)
             try:
                 try:
                     with ExitStack() as unit:
@@ -81,7 +87,7 @@ def _admitted(store, enter, *, wait_seconds, timings=None):
                 except _AdmissionBusy as blocked:
                     error = blocked.args[0]
             finally:
-                conn.execute(f'PRAGMA busy_timeout={previous_timeout}')
+                set_busy_timeout(conn, previous_timeout)
         remaining = deadline - time.monotonic()
         if inherited_lock or remaining <= 0:
             raise error

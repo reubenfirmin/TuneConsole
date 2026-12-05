@@ -2,13 +2,15 @@
 import json
 from pathlib import Path
 import shutil
+from statistics import median
 import subprocess
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 import pytest
 
-from yt_playlist.core import audio_annotations, features
+from yt_playlist.core import features
+from yt_playlist.repos import audio_annotations
 from yt_playlist.core.store import Store
 from yt_playlist.rec import audio_vibe_prediction, home_vibe
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as historical_prediction
@@ -183,7 +185,13 @@ def test_flag_gates_rating_ui_and_feedback_but_not_collection(audio_flag_store, 
 
 
 def test_samples_and_feedback_survive_reload_and_freeze_the_labeled_excerpts(store, monkeypatch):
+    from yt_playlist.controllers.musical_profiles import MusicalProfiles
+
+    def unexpected_publication(*args, **kwargs):
+        pytest.fail('Audio feedback prepared a recording profile in the request')
+
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '1')
+    monkeypatch.setattr(MusicalProfiles, 'publish_recordings', unexpected_publication)
     store.settings.set_setting(home_vibe.SETTING, 'release')
     first = sample(electronic=.9, dance=.8)
     with TestClient(create_app(store, lambda: {}), base_url='http://127.0.0.1') as client:
@@ -250,7 +258,8 @@ def test_samples_and_feedback_survive_reload_and_freeze_the_labeled_excerpts(sto
         assert state['feedback']['prediction']['sample_count'] == 3
         assert set(state['feedback']['sample_ids']) == {first['id'], second['id'], third['id']}
     assert store.settings.get_setting(home_vibe.SETTING) == 'release'
-    assert store.conn.execute('SELECT COUNT(*) FROM recordings WHERE musical_profile_version IS NOT NULL').fetchone()[0] == 0
+    key = store.tracks.identity_key_for_video(first['video_id'])
+    assert not store.musical_profiles.by_keys([key] if key else [])
 
 
 def test_embedding_only_capture_and_previous_format_retry(audio_flag_store, monkeypatch):
@@ -372,7 +381,7 @@ def test_failures_are_bounded_metadata_and_reach_app_logs(store, monkeypatch, ca
         assert client.post('/audio-vibes/failures', json={**value, 'attempt': 10}).status_code == 200
         for mutation in ({'pcm': [0.1]}, {'attempt': 10001}, {'message': 'x' * 513}, {'phase': 'anything'}):
             assert client.post('/audio-vibes/failures', json={**value, **mutation}).status_code == 422
-    assert store.conn.execute('SELECT COUNT(*) FROM sample_attributes').fetchone()[0] == 0
+    assert not store.audio_vibes.repository.sample_conflicts(value['run_id'], None)
 
 
 @pytest.mark.parametrize('mutation', [
@@ -385,9 +394,10 @@ def test_failures_are_bounded_metadata_and_reach_app_logs(store, monkeypatch, ca
 ])
 def test_collection_rejects_audio_unbounded_or_inconsistent_metadata(store, monkeypatch, mutation):
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '1')
+    value = {**sample(), **mutation}
     with TestClient(create_app(store, lambda: {}), base_url='http://127.0.0.1') as client:
-        assert client.post('/audio-vibes/samples', json={**sample(), **mutation}).status_code == 422
-        assert store.conn.execute('SELECT COUNT(*) FROM sample_attributes').fetchone()[0] == 0
+        assert client.post('/audio-vibes/samples', json=value).status_code == 422
+    assert not store.audio_vibes.repository.sample_conflicts(value['run_id'], value['id'])
 
 
 def test_collection_rejects_nonfinite_inconsistent_patches_and_large_requests(store, monkeypatch):
@@ -490,16 +500,19 @@ def target_score(prediction, target):
     return next(row['score'] for row in prediction['ranking'] if row['vibe'] == target)
 
 
-def test_arc_does_not_turn_quiet_and_intense_sections_into_moderate_cruise():
+def test_offline_cruise_uses_median_excerpt_fit_for_a_building_track():
     points = ('thirty', 'middle', 'two_thirds')
     steady = heuristic_prediction([arc_sample(point, .5) for point in points])
     building = heuristic_prediction([arc_sample(point, energy) for point, energy in zip(points, (0, .5, 1))])
-    # These have the same arithmetic feature means. Only the steady song has
-    # observed, consistently moderate excerpts; averaging invented that fit.
+    # The two tracks have the same mean features and share a moderate excerpt.
+    # Score each excerpt before taking the median so the build scores lower.
     assert steady['vibe'] == 'cruise'
     assert building['vibe'] == 'energize'
-    assert target_score(steady, 'cruise') > .8
-    assert target_score(building, 'cruise') < .4
+    cruise = next(row for row in building['ranking'] if row['vibe'] == 'cruise')
+    assert cruise['rule'] == 'middle_excerpt'
+    assert cruise['score'] == round(median(cruise['excerpt_scores']), 5)
+    assert round(max(cruise['excerpt_scores']), 5) == target_score(steady, 'cruise')
+    assert cruise['score'] < target_score(steady, 'cruise')
     assert building['aggregation'] == 'ordered_arc'
     assert building['dimensions']['intensity']['values'] == [0, .5, 1]
     assert building['dimensions']['intensity']['shape'] == 'rising'
@@ -770,7 +783,7 @@ assert.equal(nativeResults.length,1);
 // No app port is necessary to schedule, retain or deliver a completed sample.
 await import('./extension/worker/audio_collection.js');
 const {createAudioCollection}=globalThis.TuneConsoleAudioCollection;
-const key='tuneconsole.audio-collection.1',saved={},uploads=[],accepted=new Set();
+const key='tuneconsole.audio-collection.1',saved={},sampleRequests=[],accepted=new Set();
 let offline=true,loseAcknowledgement=false,wrongReceipt=false,storageFailure=false;
 let interruptedSnapshot;
 const storage={get:async()=>structuredClone(saved),set:async value=>{
@@ -792,7 +805,7 @@ function owner() {
       if(url.endsWith('/failures')) return {ok:true,json:async()=>({ok:true})};
       assert.equal(url,'http://127.0.0.1:8765/audio-vibes/samples');
       assert(saved[key].outbox.some(item=>item.id===value.id),'persist before network delivery');
-      uploads.push(value);
+      sampleRequests.push(value);
       if(offline) throw Error('backend disconnected');
       accepted.add(value.id);
       if(loseAcknowledgement){loseAcknowledgement=false;throw Error('response lost after acceptance')}
@@ -814,8 +827,8 @@ assert.equal(saved[key].outbox.length,1);
 const immutable=structuredClone(saved[key].outbox[0]);
 assert(!('traits' in immutable) && !('mood_versions' in immutable));
 assert.equal(immutable.embedding.values.length,200);
-assert.equal(uploads.length,1);
-firstOwner.worker.tick();await settle();assert.equal(uploads.length,1,'bounded retry backoff');
+assert.equal(sampleRequests.length,1);
+firstOwner.worker.tick();await settle();assert.equal(sampleRequests.length,1,'bounded retry backoff');
 // A fresh worker restores the exact UUID; a lost successful response cannot
 // create another sample and never removes an unacknowledged one.
 offline=false;loseAcknowledgement=true;
@@ -830,7 +843,7 @@ assert.equal(saved[key].outbox.length,1,'a different sample receipt is insuffici
 now+=60000;wrongReceipt=false;resumedOwner.worker.tick();await settle();
 assert.equal(saved[key].outbox.length,0);
 assert.equal(saved[key].run.points.thirty,'saved');assert.equal(accepted.size,1);
-assert(uploads.every(value=>value.id===immutable.id));
+assert(sampleRequests.every(value=>value.id===immutable.id));
 // An observer closing does not cancel capture.
 resumedOwner.worker.observe({...frame,position:120});await settle();
 assert.equal(resumedOwner.jobs.length,1);
@@ -855,14 +868,14 @@ for(const phase of ['saving','interrupted']) {
   assert.equal(saved[key].run.excerpts.thirty,undefined);
   restartedOwner.worker.observe({...frame,position:31});await settle();
   assert.equal(restartedOwner.jobs.length,1);
-  const replacementJob=restartedOwner.jobs[0],uploadCount=uploads.length;
+  const replacementJob=restartedOwner.jobs[0],requestCount=sampleRequests.length;
   assert.equal(replacementJob.not_before,30);
   restartedOwner.receive({id:replacementJob.id,type:'result',result:{...metadata,song_position_at_start:31,
     analysis_location:'youtube_tab',audio_transferred_to_app:false}});
   await settle();
-  assert.equal(uploads.length,uploadCount+1);
-  assert.equal(uploads.at(-1).run_id,interruptedSnapshot.run.id);
-  assert.equal(uploads.at(-1).position_seconds,31);
+  assert.equal(sampleRequests.length,requestCount+1);
+  assert.equal(sampleRequests.at(-1).run_id,interruptedSnapshot.run.id);
+  assert.equal(sampleRequests.at(-1).position_seconds,31);
   assert.equal(saved[key].run.points.thirty,'saved');
   assert.deepEqual(saved[key].run.excerpts.thirty,{position_seconds:31,analysed_seconds:10});
 }
@@ -882,7 +895,7 @@ await restoreCommands[0]({type:'restore',samples:legacy});await settle();
 assert.equal(replies.find(value=>value.type==='restored').ids.length,12);
 assert.equal(saved[key].outbox.length,12);
 backlogOwner.worker.observe({...frame,videoId:'new-song',title:'New song'});await settle();
-assert.equal(saved[key].run.video_id,'new-song','identity advances while uploads are backed up');
+assert.equal(saved[key].run.video_id,'new-song','identity advances while sample delivery is backed up');
 assert.equal(backlogOwner.jobs.length,0,'a full durable queue prevents further capture');
 const earlier = () => replies.at(-1).recent.find(run=>run.id===immutable.run_id);
 assert.equal(earlier().sampling_complete,true,'the previous song will collect no new checks');

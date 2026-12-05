@@ -8,7 +8,7 @@ def paid_copy(store, album, text='Saved prose.', *, status='ready'):
     """Complete an admitted request through its actual album and usage owners."""
     own_album(store, album)
     owner = store.album_descriptions
-    reservation = owner.claim(owner.album_id(album), deepseek.description_policy(), 'fixture-credential', 100, 1)
+    reservation = owner.claim(owner.album_id(album), deepseek.description_configuration(), 'fixture-credential', 100, 1)
     assert reservation['status'] == 'reserved'
     assert owner.authorize(reservation['request_id'], reservation['token'], 'fixture-credential', 100, 1)
     record = {'status': status, 'model': deepseek.MODEL, 'retry_at': 999999 if status == 'auth' else 0}

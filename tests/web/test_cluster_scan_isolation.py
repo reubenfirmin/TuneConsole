@@ -15,6 +15,7 @@ from yt_playlist.core.activity import Activity, WorkClosing
 from yt_playlist.core.bridge import Bridge
 from yt_playlist.repos.embeddings import EmbeddingRepo
 from yt_playlist.web.routes import bridge, clusters
+from yt_playlist.web.database_reads import DatabaseReadMiddleware
 
 
 @pytest.fixture(params=['memory', 'file'])
@@ -32,15 +33,18 @@ def database(request, tmp_path, consumer_store):
 
 
 def application(store):
-    ctx = SimpleNamespace(store=store, now_fn=lambda: 1000, work=Activity(), bridge=Bridge(), templates=None)
+    store.settings.set_setting('ui-write', 'responsive')
+    ctx = SimpleNamespace(store=store, now_fn=lambda: 1000, work=Activity(), bridge=Bridge(),
+                          templates=None, local_music=None)
+    ctx.work.coordinator.writer = store
     app = FastAPI()
+    app.add_middleware(DatabaseReadMiddleware, store=store)
     app.include_router(clusters.build(ctx))
     app.include_router(bridge.build(ctx))
 
     @app.get('/responsive')
     async def responsive():
-        # A synchronous serving read/write must also avoid a private scan's lock.
-        store.settings.set_setting('ui-write', 'responsive')
+        # Ordinary navigation reads independently while the scan computes.
         return {'thread': threading.get_ident(), 'value': store.settings.get_setting('ui-write')}
 
     return ctx, app
@@ -54,6 +58,8 @@ def slow_vector_loading(store, monkeypatch):
     def load(repo, name, keys=None):
         if name != 'rec_vectors':
             return original(repo, name, keys)
+        assert store.conn is not store._connection
+        assert store.conn.execute('PRAGMA query_only').fetchone()[0] == 1
         assert repo.conn is not store.conn
         readers.append(repo.conn)
         threads.append(threading.get_ident())

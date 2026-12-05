@@ -100,9 +100,8 @@ def test_migrated_rows_with_empty_space_retire_against_a_real_space():
 # --- cross-space identity via representative tracks ----------------------------------------------
 # A centroid cannot cross a content-space rebuild, but rep_keys are identity_keys: stable strings that
 # do not depend on the embedding basis. Two modes from different spaces that share most of their
-# representative tracks ARE the same taste region, and must keep the same mode_id, or every pick,
-# impression, and Thompson posterior attached to that id is silently discarded
-# (see rec/mode_eval.mode_bandit_stats -> rec/mode_surfaces.thompson_mode_scores).
+# representative tracks ARE the same taste region, and must keep the same mode_id so membership
+# and historical choice evidence remain attached to that region.
 
 def _disc_r(vec, space, reps, label="x"):
     d = _disc(vec, label)

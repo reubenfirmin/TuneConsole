@@ -2,8 +2,8 @@
 playlists, kept pairs, plus the category-scoped cleanup ignores (per-playlist empty/tiny dismissals
 and per-merge dismissals)."""
 import json
-from yt_playlist.core import playlist_scope_state as scope_state
-from yt_playlist.core.playlist_scopes import ensure
+from yt_playlist.repos import playlist_scope_state as scope_state
+from yt_playlist.repos.playlist_scopes import ensure
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos.models import CleanupPreferences
 

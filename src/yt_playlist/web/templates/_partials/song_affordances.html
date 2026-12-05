@@ -1,7 +1,7 @@
-{% from '_partials/playback_art.html' import playback_art %}
+{% from '_partials/thumbnails.html' import track_thumbnail %}
 {% macro song_art(song={}, dynamic='') -%}
-{% if dynamic %}{{ playback_art(dynamic ~ '.thumbnail', dynamic ~ '.title', "'https://music.youtube.com/watch?v=' + encodeURIComponent(" ~ dynamic ~ '.video_id)', dynamic=True) }}
-{% else %}{{ playback_art(song.thumbnail, song.title, 'https://music.youtube.com/watch?v=' ~ (song.video_id|urlencode)) }}{% endif %}
+{% if dynamic %}{{ track_thumbnail(dynamic ~ '.thumbnail', dynamic ~ '.title', dynamic=true, song=dynamic) }}
+{% else %}{{ track_thumbnail(song.thumbnail, song.title, recording_id=song.recording_id, video_id=song.video_id) }}{% endif %}
 {%- endmacro %}
 
 {% macro playlist_add(song={}, dynamic='') -%}

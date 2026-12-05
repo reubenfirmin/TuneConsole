@@ -35,7 +35,15 @@ def test_pause_resume_reaches_global_player(live_app, page, path, width):
         expect(widget.locator(".hs-now")).to_have_class(re.compile(r"\bpaused\b"))
         expect(equalizer.locator("i").first).to_have_css("animation-play-state", "paused")
 
-        widget.get_by_role("button", name="Play", exact=True).click()
+        if path == '/artists':
+            artwork = widget.locator('.entity-thumbnail.art-track')
+            expect(artwork.locator('.entity-thumbnail-placeholder')).to_be_visible()
+            artwork.hover()
+            thumbnail_play = artwork.get_by_role('button', name='Play Pause test', exact=True)
+            expect(thumbnail_play).to_have_css('opacity', '1')
+            thumbnail_play.click()
+        else:
+            widget.get_by_role("button", name="Play", exact=True).click()
         frame = json.loads(extension.recv(timeout=5))
         while frame == {"ping": 1}:
             frame = json.loads(extension.recv(timeout=5))
@@ -90,7 +98,8 @@ def test_card_waits_for_confirmation_and_reports_failed_requests(live_app, page,
     page.goto(live_app + "/artists")
     player = page.locator(".global-now-playing")
     pause = player.get_by_role("button", name="Pause", exact=True)
-    pause.click()
+    with page.expect_request('**/now-playing/toggle?*'):
+        pause.click()
     expect(pause).to_be_disabled()
     expect(pause).to_have_attribute("aria-busy", "true")
     assert len(requests) == 1
@@ -110,7 +119,8 @@ def test_card_waits_for_confirmation_and_reports_failed_requests(live_app, page,
         expect(pause).not_to_have_attribute('aria-busy', 'true')
         expect(page.locator('#playback-error, #navigation-error, .toast-err, [role="alert"]:visible')).to_have_count(0)
         assert len(requests) == 1
-        pause.click()
+        with page.expect_request('**/now-playing/toggle?*'):
+            pause.click()
         expect(pause).to_be_disabled()
         assert len(requests) == 2
         assert 'action=pause' in requests[1].request.url and 'videoId=confirmed' in requests[1].request.url

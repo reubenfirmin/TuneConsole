@@ -19,6 +19,7 @@ def capture_taxonomy():
 
 
 def stories(store, *, taxonomy=None):
+    from yt_playlist.library import onboarding_evidence
     taxonomy = capture_taxonomy() if taxonomy is None else taxonomy
     @contextmanager
     def snapshot():
@@ -43,4 +44,5 @@ def stories(store, *, taxonomy=None):
 
     return StoryPreparation(charts=store.charts, genres=store.genres, wiki=store.wiki,
         proposals=getattr(store, 'rec_proposals', None), ledger=getattr(store, 'rec_ledger', None),
-        leans=lambda now: transient.facet_leans(store, now), snapshot=snapshot, fetch=fetch, taxonomy=taxonomy)
+        leans=lambda now: transient.facet_leans(store, now), snapshot=snapshot, fetch=fetch, taxonomy=taxonomy,
+        published=lambda now, cards: onboarding_evidence.stories(store, now, cards))

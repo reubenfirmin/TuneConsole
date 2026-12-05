@@ -1,4 +1,6 @@
 """Real page navigation must retain the iframe's browsing context, not just its ID."""
+import json
+
 import pytest
 from playwright.sync_api import expect
 
@@ -28,30 +30,33 @@ def assert_same_player(page):
 
 
 def clear_mix_preparation(store):
-    for surface in ('home_prepared', 'home_tuned', 'home_choice'):
-        store.rec_proposals.put_proposals(surface, {}, 1)
-    # Use the actual serving loader, rather than assuming that clearing one
-    # proposal surface makes Home stop finding prepared menus.
-    assert home_prepared.load(store, 1) is None
+    assert all(store.rec_proposals.get_proposals(surface) is None
+               for surface in ('home_prepared', 'home_tuned', 'home_choice'))
 
 
-def assert_no_prepared_mix_offers(page, store):
-    assert home_prepared.load(store, 1) is None
+def assert_live_mix_offers_without_preparation(page, store):
+    assert store.rec_proposals.get_proposals('home_prepared') is None
     board = page.locator('#home-mode-cards')
     expect(board).to_have_count(1)
-    # Home deliberately keeps four actionable pool placeholders when there is
-    # no prepared menu. They share .gen-card with real offers; they have no
-    # generated playlist body, track list or saved recipe.
-    expect(board.locator('.gen-card:not(.fresh-pool)')).to_have_count(0)
-    expect(board.locator('.gen-card.fresh-pool')).to_have_count(4)
-    expect(board.locator('.gen-card-body, .gen-row, [data-recipe]')).to_have_count(0)
-    expect(page.get_by_text('Your next mixes will appear as your library is prepared.', exact=True)).to_have_count(1)
+    # Home assembles usable cards live even without the retired saved menus.
+    # Verify actual song selections and play controls, rather than placeholders.
+    expect(board.locator('.gen-card:not(.fresh-pool)')).to_have_count(4)
+    expect(board.locator('.gen-card.fresh-pool')).to_have_count(0)
+    bodies = board.locator('.gen-card-body')
+    expect(bodies).to_have_count(4)
+    for body in bodies.all():
+        tracks = json.loads(body.get_attribute('data-tracks'))
+        assert tracks and all(track.get('recording_id') or track.get('video_id') for track in tracks)
+        expect(body.locator('.gen-play')).to_be_enabled()
 
 
 
 
 @pytest.mark.parametrize('width', [1440])
 def test_tv_survives_pages_controls_history_and_return_to_tv(page, live_app, tv_ui, store, width):
+    stylesheets = []
+    page.on('request', lambda request: stylesheets.append(request.url.split('?')[0])
+            if request.resource_type == 'stylesheet' else None)
     page.set_viewport_size({'width': width, 'height': 1000})
     start_tv(page, live_app, store)
     playlist = page.evaluate(f'{MODEL}.playlistId')
@@ -86,7 +91,7 @@ def test_tv_survives_pages_controls_history_and_return_to_tv(page, live_app, tv_
     # A running TV session and its normal tab must survive that transition.
     clear_mix_preparation(store)
     nav.get_by_role('link', name='Home', exact=True).click()
-    assert_no_prepared_mix_offers(page, store)
+    assert_live_mix_offers_without_preparation(page, store)
     expect(page.locator('.account-health, #account-health-slot')).to_have_count(0)
     expect(page.locator('.dash-tv-dot')).to_be_visible()
     expect(page.get_by_role('tab', name='TV', exact=True)).to_have_attribute('aria-description', 'TV is playing')
@@ -100,6 +105,8 @@ def test_tv_survives_pages_controls_history_and_return_to_tv(page, live_app, tv_
     assert_same_player(page)
     assert page.evaluate(f'{MODEL}.playlistId') == playlist
     assert page.evaluate('window.tvPlayer.id') == 'visual00002'
+    assert stylesheets == [live_app + '/static/app-styles.css']
+    expect(page.locator('head link[rel="stylesheet"]')).to_have_count(1)
     expect(page.locator('.tv-film[aria-current="true"]')).to_have_attribute('aria-label', 'Now playing: Video 2')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.wait_for_function('''() => {
@@ -134,6 +141,14 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
     pid = store.playlists.upsert_playlist(iid, 'PLMIX', 'More of what you love', 1, 'mix', 1)
     track = store.tracks.upsert_track('mix-song', 'Mix song', 'Mix artist', 'Album', 200, 1)
     store.playlists.set_playlist_tracks(pid, [track])
+    # Native playback requires the current local order to have a confirmed
+    # YouTube copy. A bare source snapshot now uses the ordinary queue API.
+    store.playlists.accept_confirmed_remote_edit(pid, {
+        'title': 'More of what you love', 'trackCount': 1,
+        'tracks': [{'videoId': 'mix-song', 'title': 'Mix song',
+                    'artists': [{'name': 'Mix artist'}], 'setVideoId': 'mix-occurrence'}],
+    })
+    assert store.playlists.playback_plan(pid)['provider_id'] == 'PLMIX'
     audio = {'video_id': 'other-song', 'title': 'Other song', 'artist': 'Other artist',
              'paused': other_tab != 'playing', 'snapshot_age': 0, 'position': 12, 'duration': 180,
              'source': None}
@@ -205,12 +220,12 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
         route.fulfill(json={'ok': True})
 
     page.route('**/play', play_mix)
-    page.get_by_role('button', name='Play on YouTube Music', exact=True).click()
+    page.locator('.pl-actions').get_by_role('button', name='Play', exact=True).click()
     expect(card.locator('.hs-now-title')).to_have_text('Mix song')
     expect(card.locator('.hs-now-artist')).to_have_text('Mix artist')
     expect(card.locator('.hs-source')).to_have_count(0)
-    expect(page.get_by_role('button', name='Pause on YouTube Music', exact=True)).to_be_visible()
-    assert plays == [{'url': 'https://music.youtube.com/playlist?list=PLMIX'}]
+    expect(page.locator('.pl-actions').get_by_role('button', name='Pause', exact=True)).to_be_visible()
+    assert plays == [{'url': 'https://music.youtube.com/watch?v=mix-song&list=PLMIX'}]
     assert not page.evaluate('window.tvPlaybackControls.active()')
     expect(page.locator('#toasts [role="alert"], #playback-error')).to_have_count(0)
     page.screenshot(path=f'/tmp/tuneconsole-1153-mix-handoff-{other_tab}.png')

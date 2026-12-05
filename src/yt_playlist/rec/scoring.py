@@ -9,8 +9,10 @@ import numpy as np
 from yt_playlist.util import genre_map
 from yt_playlist.library import listening_composition as layers
 from yt_playlist.rec import album_feedback_state, embedding_vectors as vectors, mix_tuning, rec_params, transient, vector_math
+from yt_playlist.rec import group_viz
 from yt_playlist.rec.taste_analysis import taste_breadth
 from yt_playlist.rec.taste_context import PlaylistTaste
+from yt_playlist.repos import live_group_queries
 
 
 # Added to an L2 norm before dividing so a zero/degenerate vector normalises to ~0 rather than raising
@@ -83,8 +85,9 @@ def _with_albums(store, taste, matrix, index):
     returns = rec_params.get_param(store, "album_return_weight")
     feedback = album_feedback_state.state(store)
     confirmed = (store.rec_proposals.get_proposals('choice_interests') or {}).get('album_track_days', {})
-    albums = store.collection.taste_album_contexts(
-        include_browse=set(confirmed) | {browse for browse, item in feedback.items() if item["kind"] == "more"})
+    include_browse = set(confirmed) | {browse for browse, item in feedback.items() if item['kind'] == 'more'}
+    albums = store.memoized_read(('taste-album-inputs', frozenset(include_browse)),
+        lambda: store.collection.taste_album_contexts(include_browse=include_browse))
     feedback_weight = rec_params.get_param(store, "album_feedback_weight") if any(
         item['kind'] == 'more' for item in feedback.values()) else 0.
     return album_contexts_from_inputs(taste, matrix, index, albums, feedback, confirmed,
@@ -216,10 +219,11 @@ def playlist_taste(store, *, now=None) -> PlaylistTaste:
     The #56 experiment rejected blending a flat lifetime listening centroid into
     existing contexts. Listening supplies a fallback only when those contexts are empty.
     """
-    keys, V, idx = vectors.load_vectors(store)
+    keys, V, idx = store.memoized_read(('collaborative-vectors',), lambda: vectors.load_vectors(store))
     if V is None:
         return PlaylistTaste([], np.zeros((0, 0)), np.zeros(0))
-    pt = _with_choices(store, _with_albums(store, _playlist_centroids(store, V, idx), V, idx), V, idx, now=now)
+    base = store.memoized_read(('playlist-centroids',), lambda: _playlist_centroids(store, V, idx))
+    pt = _with_choices(store, _with_albums(store, base, V, idx), V, idx, now=now)
     if pt:
         return pt
     bc = _behavior_centroid(store, V, idx)
@@ -328,14 +332,13 @@ class FacetPreferences:
     parameters: tuple
 
 
-def facet_preferences(store, now, *, recent=None, prepared=False):
+def facet_preferences(store, now, *, recent=None):
     """Read the baseline with live steering, alongside the decaying facet adjustment."""
     weights = store.rec_model.get_weights(now=now,
         revert_halflife_d=rec_params.get_param(store, 'weight_revert_halflife_d'))
     if recent is None:
-        read_recent = transient.prepared_facet_leans if prepared else transient.facet_leans
-        recent = read_recent(store, now) if now is not None else {}
-    standing = store.rec_model.get_leans()
+        recent = transient.facet_leans(store, now) if now is not None else {}
+    standing = {} if now is not None and mix_tuning.expiry(store, now)['ordinary'] else store.rec_model.get_leans()
     params = tuple(rec_params.get_param(store, name) for name in ('facet_gain', 'facet_mult_min', 'facet_mult_max'))
     return FacetPreferences(weights, standing, recent, params)
 
@@ -344,7 +347,7 @@ def facet_breakdown(store, now):
     """Expose the individual contributions behind the current facet preferences."""
     return dict(weights=store.rec_model.baseline_weights(now=now,
                     revert_halflife_d=rec_params.get_param(store, 'weight_revert_halflife_d')),
-                session=store.rec_model.get_session_weights(now), standing=store.rec_model.get_leans(),
+                session=store.rec_model.get_session_weights(now), standing=facet_preferences(store, now).standing,
                 leans=transient.facet_leans(store, now),
                 fparams=tuple(rec_params.get_param(store, name) for name in
                               ('facet_gain', 'facet_mult_min', 'facet_mult_max')))
@@ -390,37 +393,34 @@ def mode_preferences(store, modes, now, facets, *, prior=None):
 
 
 def album_group_scores(store, now, scores, albums, release_vectors, content_matrix, content_index, genre_axes):
-    """Use exact membership or a supported match to published leaf representatives."""
-    from yt_playlist.rec import group_viz
-
+    """Use current membership or a supported match to group representatives."""
     head = group_viz.prepared(store)
     posterior, gain = group_prior(store, head, now) if head else ({}, 0.)
     if not posterior or not gain:
         return scores
-    leaves = [group for group in head['groups'] if group['leaf']]
-    by_version = {group['version']: group['group_id'] for group in leaves}
-    members = store.taste_groups.leaf_members(head['generation'], keys=(
-        key for album in albums for key in album.get('keys') or ()))
+    current_groups = {group['group_id'] for group in head['groups']}
+    keys = (key for album in albums for key in album.get('keys') or ())
+    members = live_group_queries.member_keys(store.conn, keys)
     masses, unassigned = np.zeros(len(albums)), []
     for i, album in enumerate(albums):
         keys = set(album.get('keys') or ())
-        identities = [by_version[members[key]] for key in keys if members.get(key) in by_version]
+        identities = [members[key] for key in keys if members.get(key) in current_groups]
         if identities:
             masses[i] = sum(posterior.get(group, 0.) for group in identities) / len(keys)
         elif (any(genre_axes.get(album.get('genre'), (None, None)))
               or any(key in content_index for key in keys)) and content_matrix is not None:
             unassigned.append(i)
     if unassigned:
-        # A bounded set of actual member recordings represents each leaf in
+        # A bounded set of actual member recordings represents each current group in
         # the same content generation used to encode the release.
         groups, centroids = [], []
-        for leaf in leaves:
-            rows = [content_index[key] for key in leaf.get('rep_keys', ()) if key in content_index]
+        for group in head['groups']:
+            rows = [content_index[key] for key in group.get('rep_keys', ()) if key in content_index]
             if rows:
                 center = content_matrix[rows].mean(0)
                 norm = np.linalg.norm(center)
                 if norm:
-                    groups.append(leaf)
+                    groups.append(group)
                     centroids.append(center / norm)
         if centroids:
             member_axes = store.genres.feature_axes(label for group in groups for label, _ in group.get('genres', ()))
@@ -441,46 +441,24 @@ def album_group_scores(store, now, scores, albums, release_vectors, content_matr
     return scores * (1. + gain * masses)
 
 
-def group_readings(store, head, now):
-    """Project the two listening windows onto the same exact leaf partition."""
-    from yt_playlist.rec import group_viz
-
-    plays = layers.layer_plays(store, now)
-    minimum = int(rec_params.get_param(store, 'now_min_events'))
-    assignments = {}
-    if head:
-        members = store.taste_groups.leaf_members(head['generation'], keys=plays.current.keys() | plays.today.keys())
-        ids = {group['version']: group['group_id'] for group in head['groups']}
-        assignments = {key: ids[version] for key, version in members.items() if version in ids}
-    return (group_viz.reading(now, plays.current, assignments, minimum),
-            group_viz.reading(now, plays.today, assignments, minimum,
-                              half=rec_params.get_param(store, 'session_halflife_h')))
-
-
 def group_prior(store, head, now):
-    """Use exact leaf membership for NOW, falling back to the decayed TODAY share."""
-    (current, _, _), (today, _, _) = group_readings(store, head, now)
-    gain = rec_params.get_param(store, 'now_gain')
-    if current and gain:
-        return current, gain
-    return today, rec_params.get_param(store, 'session_alpha')
+    """Use current group membership for NOW, falling back to the decayed TODAY share."""
+    (current, _, _), (today, _, _) = group_viz.group_readings(store, now, head)
+    _, shares, gain = group_viz.group_prior_source(store, current, today)
+    return shares, gain
 
 
 def group_preferences(store, head, now, *, prior=None, recent=None):
-    """Combine the durable/recent facet fit with the supported NOW or TODAY group share."""
-    facets = facet_preferences(store, now, prepared=True, recent=recent)
+    """Combine exact group and broader genre preferences with the active listening share."""
+    if recent is None:
+        recent = transient.prepared_facet_leans(store, now, include_groups=True)
+    facets = facet_preferences(store, now, recent=recent)
     weights = _family_preferences(facets, ((group['group_id'], group) for group in head['groups']))
+    group_weights = {axis[6:]: weight for axis, weight in facets.weights.items() if axis.startswith('group:')}
     shares, gain = prior if prior is not None else group_prior(store, head, now)
-    groups = {group['group_id']: group for group in head['groups']}
-    by_version = {group['version']: group for group in head['groups']}
-    mass = dict(shares)
-    for identity, share in shares.items():
-        group = groups.get(identity)
-        while group and (parent := by_version.get(group['parent_version'])):
-            key = parent['group_id']
-            mass[key] = mass.get(key, 0.) + share
-            group = parent
-    return {identity: weight * (1. + gain * mass.get(identity, 0.)) for identity, weight in weights.items()}
+    return {identity: weight * _axis_mult(group_weights, 'group', identity, facets.standing,
+                                         facets.recent, facets.parameters) * (1. + gain * shares.get(identity, 0.))
+            for identity, weight in weights.items()}
 
 
 def _pop_band(popularity, threshold):
@@ -510,7 +488,7 @@ def _axis_inputs(store, keys, now=None, *, metadata=None, recent=None):
     """Acquisition: every store-derived input `_compute_axis_weights` needs to score `keys`.
     None when every factor is neutral (permanent weights, leans and breadth all no-op), so the
     caller can skip scoring entirely."""
-    mix_tuning.expire(store, time.time() if now is None else now)
+    now = time.time() if now is None else now
     facets = facet_preferences(store, now, recent=recent)
     w = facets.weights
     gw = {a[len("genre:"):]: v for a, v in w.items() if a.startswith("genre:")}
@@ -521,7 +499,7 @@ def _axis_inputs(store, keys, now=None, *, metadata=None, recent=None):
     # Breadth steer (#7): a per-family tilt derived from your current genre spread. Only computed when
     # the bias is off-center (the taste_breadth query isn't worth running at the neutral default), and
     # it must keep the overlay alive below even when every genre/era/artist weight is neutral.
-    bias = rec_params.get_param(store, "breadth_bias")
+    bias = 0 if mix_tuning.expiry(store, now)['ordinary'] else rec_params.get_param(store, "breadth_bias")
     bfac = _breadth_factors(taste_breadth(store)["families"], bias,
                             rec_params.get_param(store, "breadth_gain")) if bias else {}
     perm_neutral = all(v == 1.0 for v in
@@ -531,8 +509,8 @@ def _axis_inputs(store, keys, now=None, *, metadata=None, recent=None):
     keys = list(keys)
     if metadata is None:
         dao = store.rec_query
-        genres, decades, artists = dao.track_genres(keys), dao.track_decades(keys), dao.track_artists(keys)
-        pops = dao.track_popularity(keys)
+        genres, decades, artists, pops = store.memoized_read(('track-preference-facts', tuple(keys)),
+            lambda: (dao.track_genres(keys), dao.track_decades(keys), dao.track_artists(keys), dao.track_popularity(keys)))
     else:
         genres, decades, artists, pops = ({k: row[name] for k, row in metadata.items() if row.get(name) is not None}
                                          for name in ('genre', 'decade', 'artist', 'popularity'))
@@ -629,20 +607,18 @@ def discovery_facet_weight(store, family, now, *, leans=None):
     'less house lately' only nudges. An untagged candidate (family falsy) is neutral (1.0) and never
     excluded. We don't banish what we can't classify. The transient shape uses fixed registry
     defaults, independent of overrides for in-library ranking."""
-    mix_tuning.expire(store, now)
     if not family:
         return 1.0
     perm = store.rec_model.get_weights(now=now, revert_halflife_d=rec_params.get_param(store, "weight_revert_halflife_d")).get(f"genre:{family}", 1.0)
     if perm == 0:
         return None
-    standing = store.rec_model.get_lean(f"genre:{family}")
+    standing = 1. if mix_tuning.expiry(store, now)['ordinary'] else store.rec_model.get_lean(f"genre:{family}")
     lean = (transient.facet_leans(store, now) if leans is None else leans).get(f"genre:{family}", 0.0)
     return discovery_multiplier(perm, standing, lean)
 
 
 def discovery_album_facet_weights(store, families, now, *, recent=None):
     """Read NOW's composed discovery preferences once for the album pool."""
-    mix_tuning.expire(store, now)
     facets = facet_preferences(store, now, recent=recent)
     weights = {}
     for family in families:
@@ -665,9 +641,6 @@ def discovery_multiplier(permanent, standing, lean):
     return max(rec_params.GENRE_MIN, min(rec_params.GENRE_MAX, permanent * standing * tmult))
 
 
-MOOD_ALPHA = 0.35   # how hard a mood event tilts the lanes, relative to the taste score
-
-
 def _audio_tilt_boost(store, now, idx, content_vecs=None, content_snapshot=None, consumed_plays=None):
     """Per-row alignment to the recent-listening audio tilt, including its fading magnitude
     (#45), aligned to V rows via `idx` (key -> row). None when there is no audio tilt or no content
@@ -679,8 +652,11 @@ def _audio_tilt_boost(store, now, idx, content_vecs=None, content_snapshot=None,
     out-of-corpus and so absent from the library store."""
     exclude = {'consumed_plays': consumed_plays} if consumed_plays else {}
     if content_vecs is None or content_snapshot is not None:
-        snapshot = content_snapshot if content_snapshot is not None else store.rec_model.content_generation()
-        library = vectors.load_content_vectors(store, snapshot=snapshot)
+        if content_snapshot is None:
+            library = store.memoized_read(('audio-tilt-vectors',),
+                lambda: vectors.load_content_vectors(store, snapshot=store.rec_model.content_generation()))
+        else:
+            library = vectors.load_content_vectors(store, snapshot=content_snapshot)
         atilt = transient.audio_centroid_tilt(store, now, content_vecs=library, **exclude)
         content_vecs = library if content_vecs is None else content_vecs
     else:
@@ -729,12 +705,13 @@ def _mood_components(scores, store, now, V, idx, content_vecs=None, evidence_vec
     boost = _audio_tilt_boost(store, now, idx, content_vecs=content_vecs,
                              content_snapshot=content_snapshot, **exclude) if w > 0 else None
     return mood_components_from_inputs(scores, V, tilt, st,
+        recent_weight=rec_params.get_param(store, 'mood_alpha') if tilt is not None else 0.,
         session_alpha=session_alpha, audio_boost=boost, audio_weight=w, now_tilt=current,
         now_gain=rec_params.get_param(store, 'now_gain') if current is not None else 0.)
 
 
 def mood_components_from_inputs(scores, V, tilt, session_tilt, *,
-                                session_alpha, audio_boost, audio_weight, now_tilt=None, now_gain=0.):
+                                recent_weight, session_alpha, audio_boost, audio_weight, now_tilt=None, now_gain=0.):
     base = np.asarray(scores, dtype=np.float64)
     components = {'durable': base.copy(), 'transient': np.zeros(len(base)),
                   'session': np.zeros(len(base)), 'now': np.zeros(len(base)),
@@ -742,7 +719,7 @@ def mood_components_from_inputs(scores, V, tilt, session_tilt, *,
     if tilt is not None or session_tilt is not None or now_tilt is not None:
         normalized = V / (np.linalg.norm(V, axis=1, keepdims=True) + _NORM_EPS)
         if tilt is not None:
-            components['transient'] = MOOD_ALPHA * (normalized @ tilt)
+            components['transient'] = recent_weight * (normalized @ tilt)
         if session_tilt is not None:
             components['session'] = session_alpha * (normalized @ session_tilt)
         if now_tilt is not None:
@@ -795,7 +772,7 @@ def personalized_track_components(store, taste, matrix, index, now, *, content_o
                 direction = mix_listening.direction('content', now, content_matrix.shape[1])
                 if direction is not None:
                     boost = audio_alignment(index, content_vecs, direction)
-        return mood_components_from_inputs(base, matrix, None, None, session_alpha=0.,
+        return mood_components_from_inputs(base, matrix, None, None, recent_weight=0., session_alpha=0.,
             audio_boost=boost, audio_weight=weight, now_tilt=tilt, now_gain=1.)
     if not content_only or content_listening:
         # The content-space listening tilts already align against these rows.
@@ -823,7 +800,7 @@ def score_with_traces(store, taste, keys, V, idx, now):
         cap = rec_params.get_param(store, "axis_weight_cap")
         final = {k: ranked_base[k] * min(cap, mult.get(k, 1.0)) for k in combined}
     traces = {}
-    audio_keys = set(store.rec_query.track_audio_features())
+    audio_keys = store.memoized_read(('track-audio-coverage',), lambda: set(store.rec_query.track_audio_features()))
     cap = rec_params.get_param(store, "axis_weight_cap")
     for i, key in enumerate(keys):
         axis = axis_details.get(key, {"axes": {}, "raw_product": 1.0, "breadth": 1.0})

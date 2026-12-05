@@ -2,7 +2,8 @@
 from pathlib import Path
 import hashlib
 
-from . import fao, recommendation_content, policy_documents
+from . import fao, recommendation_content
+from .file_collection import retained_reader
 
 
 def decode_display(chunks, ranks, surface):
@@ -14,7 +15,7 @@ class RecommendationFiles:
         self.root = root
 
     def retained(self):
-        return policy_documents.retained_reader(self.root)
+        return retained_reader(self.root)
 
     def describe(self, encoded):
         return recommendation_content.describe(encoded)

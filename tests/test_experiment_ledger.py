@@ -1,25 +1,25 @@
-import json
-
 import pytest
 
 from tests.prepared_fixture_support import prepared_template
-from yt_playlist.rec import experiments, measurement, mode_surfaces, rec_params, scorecard
-from tests.test_ppr_assemble import _seed_one_mode
-from tests.recommendation_support import publish_bundles, seed_publication_subjects
+from yt_playlist.rec import experiments, measurement, rec_params, scorecard
+from tests.recommendation_support import seed_publication_subjects
 from tests.test_taste_health import _client
 
 _MISSING = object()
 
 
 def _record(store, request, kind="live", ranker="cosine", at=100, cluster="1:1", key="song|band",
-            controlled=_MISSING, video_id='v1', propensity=_MISSING, ppr_policy=_MISSING):
+            controlled=_MISSING, video_id='v1', propensity=_MISSING, ppr_policy=_MISSING,
+            historical_stamp=False):
     experiment = {"comparison_id": request.split(":")[0], "cohort": "c1", "cluster": cluster}
+    if historical_stamp:
+        experiment['candidate_fingerprint'] = 'historical-checksum'
     if controlled is not _MISSING:
         experiment['ranker_controlled'] = controlled
     if ppr_policy is not _MISSING:
         experiment['ppr_policy'] = ppr_policy
     store.rec_ledger.record_served_impressions(request, "home", [{
-        "key": key, "rank": 1, "lane": "wheelhouse", "model_version": "m1",
+        "key": key, "rank": 1, "lane": "wheelhouse",
         "provenance": {"ranker": ranker, "policy_kind": kind,
                        "propensity": (.5 if kind == "live" else 0) if propensity is _MISSING else propensity,
                        "candidate": {"video_id": video_id},
@@ -27,26 +27,11 @@ def _record(store, request, kind="live", ranker="cosine", at=100, cluster="1:1",
     }], at)
 
 
-def test_pair_replay_and_actual_assignment_propensity(store):
-    _seed_one_mode(store)
-    rec_params.set_param(store, "ppr_ab_share", 1)
-    cards = mode_surfaces.assemble_cards(store, 10, 0)
-    card = next(c for c in cards if c["lane"] == "wheelhouse")
-    assert card["counterfactual"]["ranker"] == "cosine"
-    assert card["experiment"]["candidate_count"] == 6
-    assert card["tracks"][0]["key"] == "w5"
-    assert card["counterfactual"]["tracks"][0]["key"] == "w0"
-    assert not store.conn.execute("SELECT 1 FROM rec_served_impressions").fetchone()
-    assert scorecard.recommendation_scorecard(store, 0, 20)["impressions"] == 0
-    assert store.rec_ledger.lane_impression_counts() == {}
-    assert card['experiment']['state'] == 'retained'
-    assert card['experiment']['share'] == 1
-
-
-def test_shadow_cannot_steal_actions_or_listening(store):
+@pytest.mark.parametrize('historical_stamp', [False, True], ids=['current', 'historical'])
+def test_shadow_cannot_steal_actions_or_listening(store, historical_stamp):
     iid = store.accounts.upsert_account("main", None, True)
-    _record(store, "pair:live")
-    _record(store, "pair:shadow", "counterfactual", "ppr", at=110)
+    _record(store, "pair:live", historical_stamp=historical_stamp)
+    _record(store, "pair:shadow", "counterfactual", "ppr", at=110, historical_stamp=historical_stamp)
     store.history.import_play_events(iid, [("song|band", "v1", 120)])
     store.rec_ledger.record_recommendation_outcomes("save", "save", ["song|band"], 121)
     score = scorecard.recommendation_scorecard(store, 90, 130)
@@ -76,51 +61,27 @@ def test_pending_outcomes_are_not_promotion_evidence(store):
 
 
 def test_retirement_is_explicit_and_disables_replay(store):
-    _seed_one_mode(store)
     assert experiments.lifecycle(store)["state"] == "live"
     result = experiments.decide(store, "retire", "c1", "Stop collecting", 100000)
     assert result["state"] == "retired"
     assert not result["decision"]["powered"]
     assert "insufficient" in result["decision"]["basis"]
-    assert all("counterfactual" not in c for c in mode_surfaces.assemble_cards(store, 10, 0))
-    store.conn.execute("DELETE FROM rec_proposals")
-    store.conn.commit()
+    store.rec_proposals.discard_learned_outputs()
     assert experiments.lifecycle(store)["state"] == "retired"
 
 
-def test_shadow_default_has_no_live_ppr_outcomes(store):
-    _seed_one_mode(store)
-    rec_params.set_param(store, "ppr_ab_share", 0)
-    card = mode_surfaces.assemble_cards(store, 10, 0)[0]
-    assert card["experiment"]["state"] == "shadow"
-    assert scorecard.recommendation_scorecard(store, 0, 20)["by_ranker"] == {}
-    assert card['ranker'] == 'cosine' and card['counterfactual']['ranker'] == 'ppr'
-
-
-def test_cached_solver_provenance_survives_tuning_and_identical_rebuild(store):
-    _seed_one_mode(store)
-    bundles = store._fixture_bundle_payload
-    policy = {"algorithm": "basket-ppr-v1", "built_at": 1,
-              "params": {"ppr_alpha": .75, "ppr_iters": 30}, "ranking_fingerprint": "fixed"}
-    bundles["_meta"]["ppr_policy"] = policy
-    publish_bundles(store, bundles, 1)
-    rec_params.set_param(store, "ppr_alpha", .9)
-    first = mode_surfaces.assemble_cards(store, 10, 0)[0]["experiment"]
-    assert first["ppr_policy"]["params"]["ppr_alpha"] == .75
-    policy["built_at"] = 2
-    publish_bundles(store, bundles, 2)
-    second = mode_surfaces.assemble_cards(store, 10, 0)[0]["experiment"]
-    assert second["cohort"] == first["cohort"]
-
-
-def test_retention_prunes_both_policies_and_versions(store):
+def test_retention_prunes_old_offers_without_losing_current_outcomes(store):
     _record(store, "old:live")
     _record(store, "old:shadow", "counterfactual", "ppr")
-    store.rec_ledger.record_serving_policy("m1", {"schema": 3}, 100)
+    _record(store, "current:live", at=900, key="recent|band")
+    store.rec_ledger.record_recommendation_outcomes(
+        "recent-save", "save", ["recent|band"], 901, prune=False)
+    before = scorecard.recommendation_scorecard(store, 800, 1000)
+    assert before["impressions"] == before["save"] == 1
     store.rec_ledger.record_served_impressions("prune", "home", [], 1000, prune_before=500)
-    assert not store.conn.execute("SELECT 1 FROM rec_served_impressions").fetchone()
-    assert store.rec_ledger.policy_configuration('m1') is None
-    assert store.rec_ledger.lane_impression_counts() == {}
+    assert store.rec_ledger.repository.impression_count() == 1
+    assert store.rec_ledger.lane_impression_counts() == {"wheelhouse": 1}
+    assert scorecard.recommendation_scorecard(store, 800, 1000) == before
 
 
 def test_experiment_endpoints_validate_decisions(store):
@@ -157,7 +118,7 @@ def _mature_live_arms(store, template, **first_assignment):
 def _seed_mature_live_arms(store, *, episodes=range(100), **first_assignment):
     base = 100 * 86400
     episodes = tuple(episodes)
-    # Experiment attribution consumes admitted uploads. Provider metadata
+    # Experiment attribution consumes admitted audio samples. Provider metadata
     # capture and artist inference have their own owners; build this complete
     # catalog input once, keeping actual impressions, plays and exits below.
     seed_publication_subjects(store, [
@@ -167,7 +128,8 @@ def _seed_mature_live_arms(store, *, episodes=range(100), **first_assignment):
     iid = store.accounts.upsert_account("main", None, True)
     store.playlists.set_playlist_group("PLGEN", "Generated")
     store.playlists.mark_generated_playlist('PLGEN')
-    store.rec_ledger.record_serving_policy('m1', {'schema': 3}, base)
+    # Each served offer carries the assignment facts used by scorecards and
+    # promotion decisions; there is no separate policy archive to prepare.
     for i in episodes:
         for arm in ("ppr", "cosine"):
             key, at = f"{arm}{i}|band", base + 100 + i * 10

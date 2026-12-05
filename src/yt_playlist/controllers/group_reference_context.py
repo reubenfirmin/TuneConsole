@@ -1,5 +1,5 @@
-"""Resolve declared group-reference fields through the evidence file access object."""
-from yt_playlist.core import choice_checkpoints, group_evidence, recommendation_references
+"""Resolve explicit recommendation publication references in captured context."""
+from yt_playlist.core import choice_checkpoints, recommendation_references
 
 
 def resolve(captured, ledger):
@@ -13,17 +13,4 @@ def resolve(captured, ledger):
         if not isinstance(original, dict):
             raise ValueError('Listening group context is no longer retained')
         captured = {**original, **{key: value for key, value in captured.items() if key != 'artifact'}}
-    result = {'group_generation': captured['group_generation']} if 'group_generation' in captured else {}
-    for field in ('groups', 'musical_groups', 'musical_definitions'):
-        if field not in captured:
-            continue
-        values = captured[field]
-        if isinstance(values, dict) and set(values) == {'$artifact'}:
-            values = ledger.get('artifact', values['$artifact'])
-        if not isinstance(values, list):
-            raise ValueError('Listening group definitions are no longer retained')
-        result[field] = [{key: value[key] for key in ('version', 'definition_version', 'group_id') if key in value}
-                         if isinstance(value, dict) else value for value in values]
-    group_evidence.references(result)
-    result['recommendation_generations'] = recommendation_references.references(captured)
-    return result
+    return {'recommendation_generations': recommendation_references.references(captured)}

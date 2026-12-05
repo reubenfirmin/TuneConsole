@@ -36,7 +36,11 @@ class ActionProvider(FakeClient):
         return result
 
     def get_album(self, browseId):
-        return self.call('get_album', lambda: super(ActionProvider, self).get_album(browseId))
+        def observe():
+            album = dict(super(ActionProvider, self).get_album(browseId))
+            album['likeStatus'] = 'LIKE' if album.get('audioPlaylistId') in self.saved else 'INDIFFERENT'
+            return album
+        return self.call('get_album', observe)
 
     def rate_song(self, videoId, rating):
         return self.call('rate_song', lambda: super(ActionProvider, self).rate_song(videoId, rating))

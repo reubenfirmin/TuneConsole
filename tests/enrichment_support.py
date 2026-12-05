@@ -4,7 +4,8 @@ Use the real provider/reconciliation APIs when testing enrichment behavior. Thes
 helpers only construct catalog metadata and completed recording jobs for consumers.
 They deliberately live outside production repositories.
 """
-from yt_playlist.core import catalog, metadata
+from yt_playlist.repos import metadata_writes as metadata
+from yt_playlist.repos import catalog_writes as catalog
 
 
 def use_existing_album_tracks(store, monkeypatch):
@@ -61,6 +62,11 @@ def complete_entries(store, entries, now):
     with store._lock:
         recordings = {store.tracks.catalog_subject(entry)['recording_id'] for entry in entries}
         store.enrichment_queue.mark_recordings_enriched(recordings, now)
+
+
+def complete_library_entries(store, now):
+    videos = [song['video_id'] for song in store.rec_query.library_songs()]
+    complete_entries(store, store.tracks.track_ids_for_videos(videos).values(), now)
 
 
 def complete_discovered(store, keys, now):

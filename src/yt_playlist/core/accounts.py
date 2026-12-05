@@ -60,6 +60,6 @@ def main_client(store, clients):
 
 
 def catalog_client(clients):
-    """Public metadata reads may use any connected account; never use this for writes or uploads."""
+    """Public metadata reads may use any connected account; never use this for writes or private library reads."""
     clients = clients or {}
     return clients[min(clients)] if clients else None

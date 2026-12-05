@@ -63,8 +63,7 @@ def test_current_family_survives_finalize_reload_and_single_slot_reroll(tmp_path
         for video in ('a','b','c'):
             _song(store,video,genre)
         if genre=='Synth Pop':
-            with store.conn:
-                store.conn.execute("UPDATE genre_catalog SET family_key='jazz',family_source='custom' WHERE key='synth pop'")
+            store.genres.repository.set_family('synth pop','jazz')
         recipe_id = store.road_trip.save_road_trip_recipe(None,'Trip',100,[],['Jazz'],15,1000)
         state = road_trip.start_draft(store,store.road_trip.get_road_trip_recipe(recipe_id),1000,seed=7)
         road_trip.finish_draft(state,store,1000)
@@ -108,13 +107,10 @@ def test_family_change_after_capture_refreshes_labels_without_redrawing(store):
     road_trip.finish_draft(state,store,1000)
     assert state['stats']['yours_count']==3
     order = list(state['picks'])
-    with store.conn:
-        store.conn.execute("UPDATE genre_catalog SET family_key='jazz',family_source='custom' WHERE key='synth pop'")
+    assert store.genres.repository.set_family('synth pop', 'jazz') == 1
     road_trip.normalized(state,store,1001)
     _assert_blend(state,order,[])
-    with store.conn:
-        store.conn.execute("UPDATE genre_catalog SET family_key=?,family_source='custom' WHERE key='synth pop'",
-                           (original_family,))
+    assert store.genres.repository.set_family('synth pop', original_family) == 1
     road_trip.normalized(state,store,1002)
     assert state['picks']==order and not state['blend_available']
     assert state['stats']['blend_count']==0 and state['stats']['yours_count']==3
@@ -131,8 +127,7 @@ def test_family_edit_immediately_before_reroll_refreshes_both_groups(store):
     assert state['stats']['yours_count']==3 and not state['blend_available']
     order = list(state['picks'])
     _song(store,'replacement','Jazz')
-    with store.conn:
-        store.conn.execute("UPDATE genre_catalog SET family_key='jazz',family_source='custom' WHERE key='synth pop'")
+    assert store.genres.repository.set_family('synth pop', 'jazz') == 1
     road_trip.reroll_slot(state,store,1,1001)
     _assert_blend(state,[order[0],'replacement',order[2]],[order[1]])
 
@@ -140,8 +135,7 @@ def test_family_edit_immediately_before_reroll_refreshes_both_groups(store):
 @pytest.mark.parametrize('size', [20, 6000])
 def test_draft_start_reads_the_full_library_once_and_batches_family_queries(store, monkeypatch, size):
     store.accounts.upsert_account('Main', None, True)
-    with store.conn:
-        store.conn.execute("UPDATE genre_catalog SET family_key='jazz',family_source='custom' WHERE key='synth pop'")
+    assert store.genres.repository.set_family('synth pop', 'jazz') == 1
     songs = [{'key': f'song {i}|artist {i}', 'video_id': f'v{i}', 'title': f'Song {i}',
               'artist': f'Artist {i}', 'album': '', 'thumbnail': None, 'duration': 300,
               'genre': 'Synth Pop' if i % 2 else 'Jazz', 'year': 2000, 'liked': False}

@@ -8,6 +8,7 @@ import logging
 import sqlite3
 
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
+from yt_playlist.repos.sqlite_lifecycle import passive_wal_checkpoint, set_wal_autocheckpoint, wal_autocheckpoint
 
 log = logging.getLogger(__name__)
 
@@ -18,24 +19,23 @@ def deferred_autocheckpoint(conn, enabled):
     if not enabled:
         yield False
         return
-    threshold = conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0]
+    threshold = wal_autocheckpoint(conn)
     if not threshold:
         # An explicitly disabled automatic policy also opts out of our replacement checkpoint.
         yield False
         return
-    conn.execute('PRAGMA wal_autocheckpoint=0')
+    set_wal_autocheckpoint(conn, 0)
     try:
         yield True
     finally:
-        restore = f'PRAGMA wal_autocheckpoint={int(threshold)}'
         try:
-            conn.execute(restore)
+            set_wal_autocheckpoint(conn, threshold)
         except sqlite3.OperationalError as exc:
             if getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_INTERRUPT:
                 raise
             # The activity progress handler interrupts once per cancellation scope. Restore
             # connection policy even if cancellation first arrives just after durable commit.
-            conn.execute(restore)
+            set_wal_autocheckpoint(conn, threshold)
 
 
 def checkpoint_wal(path):
@@ -47,7 +47,7 @@ def checkpoint_wal(path):
     try:
         with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0,
                                      factory=DiagnosticConnection)) as conn:
-            return conn.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+            return passive_wal_checkpoint(conn)
     except (sqlite3.Error, TimeoutError):
         log.warning('Post-publication WAL checkpoint deferred', exc_info=True)
         return None

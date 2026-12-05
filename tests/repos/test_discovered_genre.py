@@ -1,9 +1,13 @@
-def test_discovered_genre_round_trip(file_backed_store):
+def test_discovered_album_genre_is_derived_from_its_tracks(file_backed_store):
     s = file_backed_store
     s.discovery.upsert_discovered_artist("Aphex Twin", 0.9, ["bridge"], ["fits"], "th", 100.0, genre="IDM")
     s.discovery.upsert_discovered_album("bid1", "Aphex Twin", "SAW II", "1994", "th", 100.0, genre="IDM")
     assert s.discovery.get_discovered_artists()[0]["genre"] == "IDM"
-    assert s.discovery.get_discovered_albums()[0]["genre"] == "IDM"
+    assert s.discovery.get_discovered_albums()[0]["genre"] is None
+    track = s.tracks.upsert_track("v1", "Pulse", "Aphex Twin", "SAW II", None)
+    s.albums.link(track, "bid1", source='discovery')
+    s.tracks.set_track_genre(track, "Ambient")
+    assert s.discovery.get_discovered_albums()[0]["genre"] == "Ambient"
 
 
 def test_discovered_genre_defaults_none(file_backed_store):

@@ -11,7 +11,8 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema,
     native_sql_calls, without_query_timing,
 )
-from yt_playlist.core import action_backup_files, action_backup_inventory, collection_recovery as recovery
+from yt_playlist.core import action_backup_files, collection_recovery as recovery
+from yt_playlist.repos import action_backup_inventory
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.repos import collection_retention
 from yt_playlist.controllers.collection_retention import CollectionCollector

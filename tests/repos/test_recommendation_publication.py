@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from yt_playlist.rec import embed, embedding_vectors as vectors, model_calculations, model_refresh
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.core.rec_model_policy import VectorChanges
 
 

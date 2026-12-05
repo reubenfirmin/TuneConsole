@@ -1,0 +1,17 @@
+{% if total %}
+<div class="enrich-support-body">
+  <div class="enrich-support-ring" role="img" aria-label="{{ '{:,}'.format(total) }} song details awaiting review, grouped by how many sources agree with the detail currently used" style="background:conic-gradient({% for part in parts %}{{ part.color }} {{ part.start }}% {{ part.end }}%{{ ', ' if not loop.last else '' }}{% endfor %})"></div>
+  <div class="enrich-support-legend">
+    {% for part in parts %}
+    <div class="enrich-support-item">
+      <i style="background:{{ part.color }}"></i>
+      <span>{{ part.label }}</span>
+      <strong>{{ '%g'|format(part.pct) }}%</strong>
+      <span class="section-note">{{ '{:,}'.format(part.count) }}</span>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% else %}
+<p class="section-note">No song details awaiting review.</p>
+{% endif %}

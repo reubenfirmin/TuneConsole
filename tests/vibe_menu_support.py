@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core import json_cache
-from yt_playlist.rec import home_vibe, musical_character, musical_profiles, vibe_preparation, vibe_readiness_index
+from yt_playlist.rec import home_vibe, musical_character, musical_profiles, vibe_readiness_index
 
 
 class PublishedMenus:
@@ -48,7 +48,7 @@ def vibe_selection():
     # The original 116 subjects, six presets, shared library reserves and full
     # profiles remain. Catalog acquisition, inference and publication are below
     # this boundary; both selection algorithms and profile hydration stay real.
-    stamp = vibe_preparation.serving_prefix() + 'completed-measurement-inputs'
+    stamp = 'completed-measurement-inputs'
     profiles = {}
     for soft in (True, False):
         attributes = {'intensity': .1 if soft else .9, 'mood_relaxed': .9 if soft else .1,
@@ -90,8 +90,8 @@ def vibe_selection():
         musical_profiles=SimpleNamespace(
             by_keys=lambda keys: {key: deepcopy(by_key[key]) for key in keys},
             readiness_state=lambda keys: (None, {})),
-        vibe_predictions=SimpleNamespace(fit_scores=lambda keys, preset:
-            {key: by_key[key]['vibes']['fits'][preset]['score'] for key in keys}),
+        vibe_predictions=SimpleNamespace(ranking_fits=lambda keys, preset:
+            {key: deepcopy(by_key[key]['vibes']['fits'][preset]) for key in keys}),
         rec_eligibility=SimpleNamespace(suppressed_candidate_keys=lambda *args: set(),
             offer_metadata=lambda videos: {video: {'genre': 'Jazz'} for video in videos}),
         rec_model=SimpleNamespace(suppressed_keys=lambda *args, **kwargs: set(),

@@ -236,6 +236,9 @@ actual-library helpers and benchmark adapters reuse that path in managed runs:
 
 Python checks can import `tests.library_image.fixtures.managed_database()`.
 Use `run --baseline ID` or `run --schema VERSION` to select a prepared generation.
+For checks that must open actual local audio files, add
+`--media-root /home/rfirmin/music` before `--`. The folder is mounted read-only
+at the same path inside the test container; the database remains a private snapshot.
 `--schema` uses the installed `schema_changes` version when present and falls
 back to `schema_migrations` for captures with only that ledger. Preparation,
 listing and run reports show both ledger versions and the selected `schema`.

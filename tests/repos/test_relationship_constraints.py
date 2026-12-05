@@ -8,7 +8,6 @@ import pytest
 
 from yt_playlist.core.migrations import Migration,MigrationError,migrate
 from yt_playlist.core.store import Store
-from yt_playlist.core import legacy_evidence
 from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import capture_template
 
@@ -82,7 +81,7 @@ def test_deleted_playlist_ids_never_attach_old_feedback_to_new_memberships(store
 
 
 def test_implicit_rowid_allocation_cannot_retarget_a_retained_membership(store):
-    from yt_playlist.core.playlist_scopes import ensure
+    from yt_playlist.repos.playlist_scopes import ensure
     owner = store.accounts.upsert_account('Main',None,True)
     first = store.playlists.upsert_playlist(owner,'FIRST','First',0,'h',1)
     store.playlists.remove_playlist(first)

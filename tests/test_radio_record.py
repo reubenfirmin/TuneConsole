@@ -19,9 +19,9 @@ let now = 1000, resolvePlay;
 const context = vm.createContext({window, URL, CustomEvent, console,
   Date: class extends Date { static now() { return now; } },
   location: new URL('http://localhost/#radio'), sessionStorage: {getItem: () => null},
-  document: {getElementById: () => null},
-  fetch: () => new Promise(resolve => { resolvePlay = resolve; }),
+  document: Object.assign(new EventTarget(), {getElementById: () => null}),
 });
+window.playbackController = {playUrl: () => new Promise(resolve => { resolvePlay = resolve; })};
 for (const file of ['radio-artwork.js', 'radio.js'])
   vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'), context);
 const radio = vm.runInContext('radioHome()', context);
@@ -46,7 +46,7 @@ vm.runInContext(app.slice(app.indexOf('function tcPlay('), app.indexOf('// Captu
   assert.equal(radio.recordCover, tracks[1].thumbnail, 'cover changes before the play request resolves');
   radio.syncRecordPlayback(status('three'));
   assert.equal(radio.recordCover, tracks[1].thumbnail, 'a preceding heartbeat cannot undo the click');
-  resolvePlay({json: async () => ({ok: true})});
+  resolvePlay({ok: true});
   await requested;
   radio.syncRecordPlayback(status('two'));
   assert.equal(radio.pendingRecord, null);

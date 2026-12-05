@@ -211,10 +211,12 @@ def test_present_malformed_tonal_descriptor_is_pending(boundary, field, bad):
     ('danceability', 'danceable'), ('mood_party', 'party'), ('mood_aggressive', 'aggressive'),
     ('mood_happy', 'happy'), ('mood_sad', 'sad'), ('mood_relaxed', 'relaxed'),
     ('mood_acoustic', 'acoustic'), ('voice_instrumental', 'instrumental'),
+    ('genre_dortmund', 'rock'), ('genre_electronic', 'house'),
+    ('genre_rosamerica', 'cla'), ('genre_tzanetakis', 'jaz'),
 ])
 def test_each_consumed_classifier_rejects_invalid_present_probability(boundary, model, label):
     payload = deepcopy(HIGHLEVEL)
-    payload['highlevel'][model]['all'][label] = 'busy'
+    payload['highlevel'].setdefault(model, {'all': {}})['all'][label] = 'busy'
     b = boundary(lambda request: payload)
     with net.probe_errors() as errors, pytest.raises(IntegrationUnavailable):
         b.iao.high_level(MBID)

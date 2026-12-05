@@ -5,23 +5,35 @@ import threading
 
 import pytest
 
-from yt_playlist.core.migrations import MigrationError, migrate
-from yt_playlist.core.migrations import current, registry, regular
+from yt_playlist.core import destination_schema
+from yt_playlist.repos import rating_actions
+from yt_playlist.repos import taste_axes
+from yt_playlist.core.migrations import MigrationError, current, migrate, regular, schema_definition
 
 
 @pytest.fixture(autouse=True)
 def disable_periodic_library_sync():
     """These schema and startup checks do not construct an HTTP application."""
 
-# The checked-in bootstrap includes the entire production registry.
-LATEST_VERSION = registry.MIGRATIONS[-1].version
-
-
 def connect(path=':memory:'):
     conn = sqlite3.connect(path, timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA foreign_keys=ON')
     return conn
+
+
+def test_metadata_predecessor_reference_does_not_depend_on_an_upgrade_tests_change_prefix(monkeypatch):
+    # Upgrade fixtures truncate the active runner. That cannot truncate the
+    # canonical predecessor contract or poison its cached DDL for later cases.
+    schema_definition._metadata_predecessor_statements.cache_clear()
+    try:
+        with monkeypatch.context() as older_upgrade:
+            older_upgrade.setattr(regular, 'CHANGES', regular.CHANGES[:266])
+            statements = schema_definition._metadata_predecessor_statements()
+        assert any(sql.startswith('CREATE UNIQUE INDEX ix_discovery_origin_takeout_import ') for sql in statements)
+        assert schema_definition._metadata_predecessor_statements() == statements
+    finally:
+        schema_definition._metadata_predecessor_statements.cache_clear()
 
 
 @pytest.fixture(scope='module')
@@ -42,6 +54,63 @@ def current_database(current_template):
     with closing(connect()) as conn:
         current_template.backup(conn)
         yield conn
+
+
+@pytest.fixture
+def pre_steering_database(monkeypatch):
+    with closing(connect()) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        from yt_playlist.core.migrations import schema_bootstrap
+        schema_bootstrap.install_release(conn, 1.)
+        conn.commit()
+        with monkeypatch.context() as predecessor:
+            predecessor.setattr(regular, 'CHANGES', regular.CHANGES[:231])
+            migrate(conn)
+        assert conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == 231
+        yield conn
+
+
+def test_steering_upgrade_preserves_player_events_and_observations(pre_steering_database, monkeypatch):
+    conn = pre_steering_database
+    root_page = conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='player_events'").fetchone()[0]
+    assert 'taste_axis_id' not in {row[1] for row in conn.execute('PRAGMA table_info(player_events)')}
+    conn.execute("INSERT INTO accounts(id,label,is_master) VALUES (1,'Main',1)")
+    conn.execute("INSERT INTO player_events(id,account_id,kind,video_id,at) VALUES (99,1,'tick','video',3)")
+    rating_actions.append(conn, [(1, 'video', 'INDIFFERENT', 'LIKE', 'api', 4)])
+    axis_id = taste_axes.identity(conn, 'genre:jazz', create=True)
+    conn.execute('''CREATE TABLE taste_steering_observations (
+        id INTEGER PRIMARY KEY, axis_id INTEGER NOT NULL REFERENCES taste_axes(id),
+        source TEXT NOT NULL CHECK(source IN ('mix_tapes','taste_genres')),
+        direction INTEGER NOT NULL CHECK(direction IN (-1,0,1)), observed_at REAL NOT NULL,
+        account_id INTEGER REFERENCES accounts(id), session_started_at REAL,
+        CHECK((account_id IS NULL)=(session_started_at IS NULL)))''')
+    conn.execute('CREATE INDEX ix_taste_steering_at ON taste_steering_observations(observed_at)')
+    conn.executemany('INSERT INTO taste_steering_observations VALUES (?,?,?,?,?,?,?)', [
+        (1, axis_id, 'mix_tapes', 1, 12., None, None),
+        (2, axis_id, 'taste_genres', -1, 22., 1, 20.),
+        (3, axis_id, 'mix_tapes', 0, 22., 1, 20.),
+    ])
+    conn.commit()
+
+    with monkeypatch.context() as upgrade:
+        upgrade.setattr(regular, 'CHANGES', regular.CHANGES[:232])
+        migrate(conn)
+        migrate(conn)
+    assert conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='player_events'").fetchone()[0] == root_page
+    assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='taste_steering_observations'").fetchone()
+    assert tuple(conn.execute('SELECT id,kind,video_id FROM player_events WHERE id=99').fetchone()) == (99, 'tick', 'video')
+    assert tuple(conn.execute('SELECT account_id,video_id,status,at FROM confirmed_rating_actions').fetchone()) == (
+        1, 'video', 'LIKE', 4.)
+    migrated = conn.execute(
+        'SELECT taste_axis_id,feedback_source,feedback_direction,at,account_id,session_started_at '
+        "FROM player_events WHERE kind='taste_steering' ORDER BY at,id").fetchall()
+    assert list(map(tuple, migrated)) == [
+        (axis_id, 'mix_tapes', 1, 12., None, None),
+        (axis_id, 'taste_genres', -1, 22., 1, 20.),
+        (axis_id, 'mix_tapes', 0, 22., 1, 20.),
+    ]
+    with pytest.raises(sqlite3.IntegrityError, match='CHECK constraint failed'):
+        conn.execute("INSERT INTO player_events(kind,at) VALUES ('tick',30)")
 
 
 @pytest.mark.parametrize('name', ['rec_mood', 'audio_vibe_feedback', 'audio_vibe_labels', 'audio_session_labels',
@@ -69,28 +138,28 @@ def test_current_restart_rejects_competing_retired_owners(name, current_database
 def test_admission_binds_current_owners_and_both_memory_readers_use_them():
     from tests.store_fixture_support import bounded_consumer_schema
     from yt_playlist.core.store import Store
-    from yt_playlist.controllers.compact_taste_groups import CompactTasteGroups
-    from yt_playlist.repos.compact_taste_groups import CompactTasteGroupsRepo
+    from yt_playlist.controllers.live_taste_groups import LiveTasteGroups
+    from yt_playlist.repos.group_preparation import GroupPreparationRepo
     store = Store(':memory:')
     try:
         assert not hasattr(store, 'taste_groups')
         with bounded_consumer_schema((('jazz', 'Jazz'),), snapshot_guards=False) as completed:
             completed.backup(store.conn)
         store.init_schema()
-        assert isinstance(store.taste_groups, CompactTasteGroups)
-        assert isinstance(store.taste_groups.repository, CompactTasteGroupsRepo)
+        assert isinstance(store.taste_groups, LiveTasteGroups)
+        assert isinstance(store.taste_groups.repository, GroupPreparationRepo)
         assert store.taste_groups.head() is None
         assert store.album_descriptions.summary() == (0, False)
         assert store.recommendations.head('home') is None
         with store.read_view() as reader:
-            assert isinstance(reader.taste_groups, CompactTasteGroups)
-            assert isinstance(reader.taste_groups.repository, CompactTasteGroupsRepo)
+            assert isinstance(reader.taste_groups, LiveTasteGroups)
+            assert isinstance(reader.taste_groups.repository, GroupPreparationRepo)
             assert reader.album_descriptions.summary() == (0, False)
             assert reader.recommendations.head('home') is None
             assert reader.taste_groups.head() is None
         with store.read_snapshot() as snapshot:
-            assert isinstance(snapshot.store.taste_groups, CompactTasteGroups)
-            assert isinstance(snapshot.store.taste_groups.repository, CompactTasteGroupsRepo)
+            assert isinstance(snapshot.store.taste_groups, LiveTasteGroups)
+            assert isinstance(snapshot.store.taste_groups.repository, GroupPreparationRepo)
             assert snapshot.store.album_descriptions.summary() == (0, False)
             assert snapshot.store.recommendations.head('home') is None
             assert snapshot.store.taste_groups.head() is None
@@ -108,9 +177,9 @@ def test_admission_binds_current_owners_and_both_memory_readers_use_them():
     'DROP INDEX ix_album_feedback_queued_response',
     "DELETE FROM settings WHERE key='catalog_identity_version'",
     "UPDATE settings SET value='99' WHERE key='catalog_identity_version'",
-    "UPDATE schema_migrations SET name='wrong' WHERE version=31",
-    "DELETE FROM schema_migrations WHERE version=15",
-    f"INSERT INTO schema_migrations VALUES ({LATEST_VERSION + 1},'future',1)",
+    "UPDATE schema_changes SET name='wrong' WHERE version=31",
+    "DELETE FROM schema_changes WHERE version=15",
+    'CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at REAL NOT NULL)',
     f"INSERT INTO schema_changes VALUES ({len(regular.CHANGES) + 1},'future',1)",
     'DROP VIEW active_playlists',
 ])
@@ -126,9 +195,9 @@ def test_malformed_current_database_is_rejected_without_repair(sql, current_data
 
 
 @pytest.mark.parametrize('old,new,owner', [
-    ('CHECK(confirmed IN (0,1))', 'CHECK(confirmed IN (0,1,2))', 'listening_calendars'),
-    ('FOREIGN KEY(video_id,recording_id) REFERENCES youtube_items(video_id,recording_id) DEFERRABLE INITIALLY DEFERRED',
-     'FOREIGN KEY(video_id,recording_id) REFERENCES youtube_items(video_id,recording_id)', 'catalog_entries'),
+    ('CHECK(playback_preferred IN (0,1))', 'CHECK(playback_preferred IN (0,1,2))', 'track_sources'),
+    ('FOREIGN KEY(video_id,recording_id) REFERENCES track_sources(video_id,recording_id) DEFERRABLE INITIALLY DEFERRED',
+     'FOREIGN KEY(video_id,recording_id) REFERENCES track_sources(video_id,recording_id)', 'sample_attributes'),
     ('CREATE INDEX ix_genre_catalog_name ON genre_catalog(name COLLATE NOCASE)',
      'CREATE INDEX ix_genre_catalog_name ON genre_catalog(name)', 'ix_genre_catalog_name'),
     ('id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT,artist TEXT,year TEXT',
@@ -136,62 +205,63 @@ def test_malformed_current_database_is_rejected_without_repair(sql, current_data
 ])
 def test_current_constraints_are_validated(old, new, owner):
     with closing(connect()) as conn, conn:
-        source = ';\n'.join(current.statements())+';'
+        source = ';\n'.join(destination_schema.statements())+';'
         assert old in source
         conn.executescript(source.replace(old, new))
-        conn.executemany('INSERT INTO settings VALUES (?,?)', current.SEED_SETTINGS.items())
+        _add_current_history(conn)
         with pytest.raises(MigrationError, match=owner):
             current.validate(conn)
 
 
+def _add_current_history(conn):
+    conn.executemany('INSERT INTO schema_changes VALUES (?,?,0)',
+                     [(change.version, change.name) for change in regular.CHANGES])
+    conn.executemany('INSERT INTO settings VALUES (?,?)', current.SEED_SETTINGS.items())
+
+
 def test_deferral_on_another_foreign_key_is_rejected_before_catalog_use():
-    source = ';\n'.join(current.statements())+';'
-    catalog_table = next(sql for sql in current.statements() if sql.startswith('CREATE TABLE catalog_entries '))
-    composite = 'REFERENCES youtube_items(video_id,recording_id) DEFERRABLE INITIALLY DEFERRED'
+    source = ';\n'.join(destination_schema.statements())+';'
+    samples = next(sql for sql in destination_schema.statements() if sql.startswith('CREATE TABLE sample_attributes '))
+    composite = 'REFERENCES track_sources(video_id,recording_id) DEFERRABLE INITIALLY DEFERRED'
     inline = ('recording_id INTEGER NOT NULL REFERENCES recordings(id),'
-              'video_id TEXT UNIQUE REFERENCES youtube_items(video_id)')
-    assert catalog_table.count(composite) == catalog_table.count(inline) == 1
-    malformed_table = catalog_table.replace(composite, 'REFERENCES youtube_items(video_id,recording_id)').replace(
+              'video_id TEXT NOT NULL REFERENCES track_sources(video_id)')
+    assert samples.count(composite) == samples.count(inline) == 1
+    malformed_table = samples.replace(composite, 'REFERENCES track_sources(video_id,recording_id)').replace(
         inline, inline.replace('REFERENCES recordings(id)',
                                'REFERENCES recordings(id) DEFERRABLE INITIALLY DEFERRED'))
-    malformed = source.replace(catalog_table, malformed_table)
+    malformed = source.replace(samples, malformed_table)
     with closing(connect()) as conn, conn:
         conn.executescript(malformed)
-        conn.executemany('INSERT INTO settings VALUES (?,?)', current.SEED_SETTINGS.items())
-        with pytest.raises(MigrationError, match='catalog_entries'):
+        _add_current_history(conn)
+        with pytest.raises(MigrationError, match='sample_attributes'):
             current.validate(conn)
 
 
-def test_validated_current_catalog_allows_verified_reassociation():
-    from yt_playlist.core import catalog
-
-    with connect() as conn:
-        migrate(conn)
-        first = catalog.upsert(conn, 'first', 'First', 'Artist')
-        second = catalog.upsert(conn, 'second', 'Second', 'Artist')
-        target = conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (second,)).fetchone()[0]
-        conn.commit()
-        current.validate(conn)
-        catalog.associate_item(conn, 'first', target, source='verified', evidence={'review': 'same recording'}, now=1)
-        conn.commit()
-        assert conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (first,)).fetchone()[0] == target
-        assert conn.execute("SELECT recording_id FROM track_sources WHERE video_id='first'").fetchone()[0] == target
-        current.validate(conn)
-        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
+def test_validated_current_catalog_allows_verified_reassociation(store):
+    first = store.tracks.upsert_track('first', 'First', 'Artist')
+    second = store.tracks.upsert_track('second', 'Second', 'Artist')
+    target = store.tracks.catalog_subject(second)['recording_id']
+    current.validate(store.conn)
+    store.tracks.associate_youtube_item(
+        'first', target, source='verified', evidence={'review': 'same recording'}, now=1)
+    assert store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (first,)).fetchone()[0] == target
+    assert store.conn.execute("SELECT recording_id FROM track_sources WHERE video_id='first'").fetchone()[0] == target
+    current.validate(store.conn)
+    assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
 def test_composite_foreign_key_order_and_grouping_are_validated():
     with closing(connect()) as conn, conn:
-        source = ';\n'.join(current.statements())+';'
-        catalog_table = next(sql for sql in current.statements() if sql.startswith('CREATE TABLE catalog_entries '))
-        original = 'FOREIGN KEY(video_id,recording_id) REFERENCES youtube_items(video_id,recording_id)'
+        source = ';\n'.join(destination_schema.statements())+';'
+        samples = next(sql for sql in destination_schema.statements() if sql.startswith('CREATE TABLE sample_attributes '))
+        original = 'FOREIGN KEY(video_id,recording_id) REFERENCES track_sources(video_id,recording_id)'
         # Swapping whole pairs preserves the flattened pragma rows but changes
         # the declared composite constraint's order.
-        changed = 'FOREIGN KEY(recording_id,video_id) REFERENCES youtube_items(recording_id,video_id)'
-        assert catalog_table.count(original) == 1
-        conn.executescript(source.replace(catalog_table, catalog_table.replace(original, changed)))
-        conn.executemany('INSERT INTO settings VALUES (?,?)', current.SEED_SETTINGS.items())
-        with pytest.raises(MigrationError, match='catalog_entries'):
+        changed = 'FOREIGN KEY(recording_id,video_id) REFERENCES track_sources(recording_id,video_id)'
+        assert samples.count(original) == 1
+        conn.executescript(source.replace(samples, samples.replace(original, changed)))
+        _add_current_history(conn)
+        with pytest.raises(MigrationError, match='sample_attributes'):
             current.validate(conn)
 
 
@@ -225,4 +295,4 @@ def test_concurrent_current_bootstraps_create_one_history(tmp_path):
         thread.join()
     assert not errors
     with connect(path) as conn:
-        assert conn.execute('SELECT COUNT(*) FROM schema_migrations').fetchone()[0] == LATEST_VERSION
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='schema_migrations'").fetchone()

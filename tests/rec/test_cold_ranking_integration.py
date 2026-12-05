@@ -4,6 +4,7 @@ import json
 import numpy as np
 import pytest
 
+from tests.enrichment_support import seed_discovered_enrichment
 from tests.retained_rating_support import apply_model_ratings
 from yt_playlist.rec import (artist_model, candidate_refresh, discover, embedding_vectors as embed, mode_surfaces,
                              rec_params, scoring, surfaces, transient)
@@ -39,6 +40,7 @@ def cold_library(store, monkeypatch):
         cold[genre] = key
         store.discovery.upsert_discovered_track(key, f"cold{genre}", title, artist, "", None,
                                       genre, "2000", "MPRE_new", 10)
+        seed_discovered_enrichment(store, key, genre, "2000")
     store.rec_model.replace_rec_discovered_content_vectors([
         (cold[genre], np.array(direction, dtype=np.float32).tobytes())
         for genre, direction in (("Folk", [0, 1]), ("Techno", [1, 0]))])
@@ -200,7 +202,7 @@ def test_discovered_dislike_only_changes_recording_eligibility(store, cold_libra
         prepared = mode_surfaces.prepare_bundles(store, now)
         catalog = {row['key']: row['score'] for row in prepared['all']['explore']}
         tracks = trip.capture(state, now).ranking
-        with store.read_view(tracked=True, pinned=True) as reader:
+        with store.read_view(pinned=True) as reader:
             keys, matrix, index = embed.load_vectors(reader)
             assert disliked not in index
             taste = scoring.playlist_taste(reader, now=now)

@@ -8,7 +8,7 @@ def _synced_thin(store):
     store.settings.set_setting("last_sync_at", "999")
     from tests.conftest import seed_catalog_track
     track_id = seed_catalog_track(store,'a|x','T','A')
-    store.conn.execute("UPDATE recordings SET first_enriched_at=1 WHERE identity_key='a|x'")
+    store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",1,0]]' WHERE identity_key='a|x'")
     store.conn.commit()
     return track_id
 

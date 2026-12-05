@@ -23,6 +23,7 @@ REQUEST_TIMEOUT_SECONDS = 10
 
 @pytest.mark.parametrize('case', ['worker-control', 'directions', 'radio'])
 def test_home_section_readiness_keeps_unrelated_requests_responsive(store, monkeypatch, case, request):
+    from tests.enrichment_support import complete_entries
     from tests.home_fixture_support import returning_listener
     from tests.onboarding_support import publish_live_mix_inputs
     from tests.test_account_growth import ready_radio
@@ -33,11 +34,10 @@ def test_home_section_readiness_keeps_unrelated_requests_responsive(store, monke
         reserve = early_journey(store)
         publish_live_mix_inputs(store, fresh_reserve=reserve)
     elif case == 'radio':
-        early_journey(store)
+        reserve = early_journey(store)
         returning_listener(store, 'mixes')
-        with store._lock:
-            recordings = {row[0] for row in store.conn.execute('SELECT id FROM recordings')}
-            store.enrichment_queue.mark_recordings_enriched(recordings, 1000)
+        videos = ['first', *(track['video_id'] for track in reserve)]
+        complete_entries(store, store.tracks.track_ids_for_videos(videos).values(), 1000)
     app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
     if case == 'radio':
         monkeypatch.setattr(app.state.ctx.radio, 'bootstrap', lambda **kwargs: ready_radio())

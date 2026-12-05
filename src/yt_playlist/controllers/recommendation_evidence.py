@@ -14,6 +14,10 @@ class RecommendationEvidence:
         return self.repository.eligible_keys(maximum_duration=self.eligibility.maximum_duration(),
             excluded_video_types=evidence_baskets.EXCLUDED_VIDEO_TYPES) - self.eligibility.generated_only_keys()
 
+    def eligible_keys(self):
+        """Current track identities admitted to collaborative training groups."""
+        return self._eligible()
+
     def _excluded_playlists(self):
         return self.eligibility.excluded_playlist_ids() | self.eligibility.catchall_playlist_ids()
 

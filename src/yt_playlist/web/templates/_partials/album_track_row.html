@@ -3,31 +3,40 @@
    enrich SSE applyRow replace it, identical to the playlist flow. Needs: t, idx.
    (No reorder/remove/alternates/mood: those are playlist-only.) #}
 {% from "_partials/song_menu_button.html" import song_menu %}
-<tr class="srow" data-vid="{{ t.video_id }}" data-title="{{ t.title|lower }}" data-artist="{{ t.artist|lower }}"
+{% from '_partials/thumbnails.html' import track_thumbnail %}
+<tr class="srow{% if show_variants %} track-variant-row track-variant-group--{{ 'even' if t.variant_index is even else 'odd' }}{{ ' track-variant-group-start' if t.variant_first else ' track-variant-group-continued' }}{% endif %}" data-vid="{{ t.video_id or '' }}" data-recording-id="{{ t.recording_id or '' }}" data-title="{{ t.title|lower }}" data-artist="{{ t.artist|lower }}"
     data-plays="{{ t.plays }}" data-len="{{ t.duration or 0 }}" data-year="{{ t.year or 0 }}"
     data-genre="{{ t.genre|lower }}">
-  <td class="num"><div class="track-cell"><span class="rownum">{{ idx }}</span></div></td>
+  {% if not show_variants %}<td class="num"><div class="track-cell"><span class="rownum">{{ idx }}</span></div></td>{% endif %}
   <td>
     <div class="track-cell">
-    <span class="pl-cover">
-      {% if t.thumbnail %}<img class="pl-thumb" src="{{ t.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
-      {% if t.video_id %}<a class="pl-play" href="https://music.youtube.com/watch?v={{ t.video_id }}"
-         target="_blank" rel="noopener" title="Play on YouTube Music">▶</a>{% endif %}
-    </span>
+    {{ track_thumbnail(t.thumbnail, t.title, recording_id=t.recording_id, video_id=t.video_id) }}
     </div>
   </td>
-  {% if t.video_id %}{% with video_id = t.video_id, liked = t.liked %}{% include "_partials/liked_cell.html" %}{% endwith %}
+  {% if (t.recording_id or t.video_id) and t.can_like|default(true) %}{% with video_id = t.video_id or none, recording_id=t.recording_id, liked = t.liked %}{% include "_partials/liked_cell.html" %}{% endwith %}
   {% else %}<td class="liked-col"></td>{% endif %}
   <td class="t-wrap" title="{{ t.title }}">
     <div class="track-cell track-cell--text">
-    {% if t.video_id %}<a class="ptitle" href="{{ track_url(t) }}">{{ t.title }}</a>{% else %}<span class="ptitle">{{ t.title }}</span>{% endif %}
-    {% if t.available == 0 %}<span class="unavail" title="unavailable on YouTube Music">⚠</span>{% endif %}
+    {% if t.recording_id or t.video_id %}<a class="ptitle" href="{{ track_url(t) }}">{{ t.title }}</a>{% else %}<span class="ptitle">{{ t.title }}</span>{% endif %}
+    {% if not show_variants and t.available == 0 %}<span class="unavail" title="Unavailable">⚠</span>{% endif %}
     </div>
   </td>
-  <td class="t-wrap" title="{{ t.artist }}"><div class="track-cell track-cell--text">{% from '_partials/artist_links.html' import artist_credit with context %}{{ artist_credit(t) }}</div></td>
+  <td class="t-wrap" title="{{ t.artist }}"><div class="track-cell track-cell--text">
+    {% if t.artist_href %}<a class="alink" href="{{ t.artist_href }}">{{ t.artist }}</a>
+    {% else %}{% from '_partials/artist_links.html' import artist_credit with context %}{{ artist_credit(t) }}{% endif %}
+  </div></td>
+  {% if show_variants %}<td class="track-variant-variation">
+    {% set variation_label = (t.variation ~ ' / ' if t.variation else '') ~ t.variant_source %}
+    {% if t.source_href %}<a href="{{ t.source_href }}" target="_blank" rel="noopener noreferrer" title="{{ t.source_title or t.source_label }}"><strong>{{ variation_label }}</strong></a>
+    {% else %}<strong title="{{ t.source_title or t.source_label }}">{{ variation_label }}</strong>{% endif %}
+    {% if t.available == 0 %}<span class="track-variant-source-status">Unavailable</span>{% endif %}
+  </td>
+  <td class="track-variant-musicbrainz">
+    {% if t.mb_reference %}<a href="https://musicbrainz.org/recording/{{ t.mb_reference }}" target="_blank" rel="noopener noreferrer" title="MusicBrainz recording {{ t.mb_reference }}">{{ t.mb_reference }}</a>{% endif %}
+  </td>{% endif %}
   <td class="num mono mb-year">
     <div class="track-cell">
-    <span class="ydisplay">{% if t.year %}{{ t.year }}{% else %}<span class="muted ghint">—</span>{% endif %}</span>
+    <span class="ydisplay">{% if (t.variant_year if show_variants else t.year) %}{{ t.variant_year if show_variants else t.year }}{% else %}<span class="muted ghint">—</span>{% endif %}</span>
     </div>
   </td>
   <td class="mb-genre">
@@ -39,7 +48,16 @@
   <td class="num mono"><div class="track-cell">{% if t.duration %}{{ '%d:%02d'|format(t.duration // 60, t.duration % 60) }}{% endif %}</div></td>
   <td class="rowmenu">
     <div class="track-cell">
+    {% if show_variants and t.source_link %}
+    <form hidden id="track-source-link-{{ t.id }}"
+          hx-post="/track/recording/{{ track.recording_id }}/source/{{ t.id }}/{{ t.source_link.action }}"
+          hx-target=".track-detail" hx-select=".track-detail" hx-swap="outerHTML" hx-disabled-elt="#song-source-link-action">
+      <input type="hidden" name="token" value="{{ t.source_link.token }}">
+    </form>
+    {{ song_menu(t, {"source_link": {"form_id": "track-source-link-" ~ t.id, "action": t.source_link.action}}) }}
+    {% else %}
     {{ song_menu(t) }}
+    {% endif %}
     </div>
   </td>
 </tr>

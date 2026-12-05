@@ -4,9 +4,9 @@ import json
 from yt_playlist.core.authentication import is_auth_error as _is_auth_error
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.core.activity import WorkClosing, check_stopping
-from yt_playlist.util.matching import identity_key, track_artist, track_album
+from yt_playlist.util.matching import identity_key, track_artist
 from yt_playlist.util.action_kinds import SAVE_SONG
-from yt_playlist.util.music_catalog import song
+from yt_playlist.util.music_catalog import release_year, song, source_fields
 from yt_playlist.util.retry import error_summary, with_retry
 from yt_playlist.util.thumbnails import best_thumb
 from yt_playlist.library.playlist_metadata import is_generated_description
@@ -18,7 +18,6 @@ from yt_playlist.repos.base import GENERATED_GROUP
 logger = logging.getLogger(__name__)
 
 _artist = track_artist
-_album = track_album
 
 
 class LibrarySynchronization:
@@ -44,14 +43,6 @@ class LibrarySynchronization:
 
     def album_tracks(self, clients, saved, progress):
         return _materialize_album_tracks(self, clients, saved, progress)
-
-def _artist_id(t):
-    arts = t.get("artists") or []
-    return arts[0].get("id") if arts and isinstance(arts[0], dict) else None
-
-def _album_id(t):
-    alb = t.get("album")
-    return alb.get("id") if isinstance(alb, dict) else None
 
 # Within one sync run, a track's rated-map status is the HIGHEST-priority status seen across every
 # playlist it appears in. YTM's likeStatus is per-context: a liked track that also sits in ordinary
@@ -113,7 +104,7 @@ def sync_identity(store, account_id, client, now, on_progress=None, label=None,
         resources["playlists"]["items"] = {pid: retained(item) for pid, item in
             schedule.previous(account_id, "playlists").get("items", {}).items()}
         auth_bad = _is_auth_error(exc)
-        logger.warning("playlist-library fetch failed for identity %s: %s", account_id, detail)
+        logger.warning("playlist-library fetch failed for identity %s: %s", account_id, detail, exc_info=True)
         _emit(on_progress, "err", f"{label}: playlist library unavailable: {detail}")
     if checkpoint:
         checkpoint(resources)
@@ -182,7 +173,7 @@ def _sync_saved_songs(store, account_id, client, now, on_progress=None):
                     raise ValueError('Saved-song snapshot lacks track identity')
                 if item['video_id'] in removed:
                     continue
-                values = {key: value for key, value in item.items() if key != 'duration'}
+                values = {key: value for key, value in item.items() if key not in ('duration', 'available')}
                 imported.add(item['video_id'])
                 store.tracks.upsert_track(**values, available=True, created_at=now)
                 if index % 25 == 0 or index == len(rows):
@@ -347,17 +338,17 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
         for t in detail.get("tracks", []):
             if complete:
                 tid = store.tracks.upsert_track(
-                    t.get("videoId"), t.get("title", ""), _artist(t),
-                    _album(t), t.get("duration_seconds"), t.get("isAvailable"),
-                    t.get("videoType"), _artist_id(t), _album_id(t), best_thumb(t.get("thumbnails")),
-                    credits=t.get('artists'), library=False)
+                    t.get("videoId"), t.get("title", ""), t.get('artist') or _artist(t),
+                    **source_fields(t), thumbnail=t.get('thumbnail') or best_thumb(t.get("thumbnails")),
+                    library=False)
                 track_ids.append(tid)
             else:
                 # Retain positive catalog/rating evidence without turning a page
                 # into library membership, including for a newly discovered list.
-                store.tracks.observe_track_entry(t.get("videoId"), t.get("title", ""), _artist(t),
-                                                 now=now, album=_album(t), album_browse_id=_album_id(t),
-                                                 credits=t.get('artists'))
+                store.tracks.observe_track_entry(
+                    t.get("videoId"), t.get("title", ""), t.get('artist') or _artist(t),
+                    now=now, **source_fields(t),
+                    thumbnail=t.get('thumbnail') or best_thumb(t.get("thumbnails")))
             status = t.get("likeStatus")
             if status in _STATUS_PRIORITY and t.get("videoId"):
                 rk = t["videoId"]
@@ -385,7 +376,9 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
         db_pid = store.playlists.publish_playlist_snapshot(
             account_id, pid, title, track_ids, now,
             expected_revision=expected_revision,
-            thumbnail=thumbnail)
+            thumbnail=thumbnail,
+            remote_items=[{'video_id': track['videoId'], 'handle': track.get('setVideoId')}
+                          for track in detail['tracks']])
         if db_pid is None:
             skipped += 1
             ratings_complete = False
@@ -416,6 +409,10 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
         stale = [p for p in existing_playlists if p.provider_playlist_id not in seen_ytm]
         removed = 0
         for p in stale:
+            if p.provider_playlist_id not in ('LM', 'SE'):
+                # The local playlist survives a missing provider listing. Mirror
+                # reconciliation decides whether the link is gone or uncertain.
+                continue
             ref = store.playlists.playlist_reference(p.provider_playlist_id, account_id)
             if store.playlists.remove_playlist(p.id, expected_revision=expected_revisions.get(ref, 0)):
                 removed += 1
@@ -480,7 +477,9 @@ def _sync_history(store, account_id, client, now, on_progress, label, on_auth_ex
                              check_cancelled=check_stopping)
         if not isinstance(history, list) or any(not isinstance(t, dict) for t in history):
             raise ValueError("history snapshot is unavailable")
-        hist = [(store.tracks.observe_track(t["videoId"], t.get("title", ""), _artist(t), now=now)
+        hist = [(store.tracks.observe_track(t["videoId"], t.get("title", ""), _artist(t), now=now,
+                    year=t.get('year'), year_source='get_history.year',
+                    album_browse_id=source_fields(t)['album_browse_id'])
                  if t.get("videoId") else
                  (store.tracks.resolve_identity_key(identity_key(t.get("title", ""), _artist(t)))
                   or identity_key(t.get("title", ""), _artist(t))), t.get("played")) for t in history]
@@ -495,7 +494,7 @@ def _sync_history(store, account_id, client, now, on_progress, label, on_auth_ex
     except WorkClosing:
         raise
     except Exception as e:  # noqa: BLE001
-        logger.warning("history fetch failed for identity %s: %s", account_id, error_summary(e))
+        logger.warning("history fetch failed for identity %s: %s", account_id, error_summary(e), exc_info=True)
         _emit(on_progress, "info", f"{label}: history unavailable (skipped)")
         auth_bad = _is_auth_error(e)
         if auth_bad:
@@ -517,14 +516,16 @@ def refresh_playlist(store, account_id, client, provider_playlist_id, title, now
         detail = validate_playlist(snapshot)
     track_ids = []
     for t in detail.get("tracks", []):
-        tid = store.tracks.upsert_track(t.get("videoId"), t.get("title", ""), _artist(t),
-                                 _album(t), t.get("duration_seconds"), t.get("isAvailable"),
-                                 t.get("videoType"), _artist_id(t), _album_id(t), best_thumb(t.get("thumbnails")),
-                                 credits=t.get('artists'), library=False)
+        tid = store.tracks.upsert_track(
+            t.get("videoId"), t.get("title", ""), t.get('artist') or _artist(t),
+            **source_fields(t), thumbnail=t.get('thumbnail') or best_thumb(t.get("thumbnails")),
+            library=False)
         track_ids.append(tid)
     db_pid = store.playlists.publish_playlist_snapshot(
         account_id, provider_playlist_id, title, track_ids, now, expected_revision=expected_revision,
-        thumbnail=best_thumb(detail.get("thumbnails")), created_at=created_at)
+        thumbnail=best_thumb(detail.get("thumbnails")), created_at=created_at,
+        remote_items=[{'video_id': track['videoId'], 'handle': track.get('setVideoId')}
+                      for track in detail['tracks']])
     if db_pid is None:
         raise ValueError('Playlist changed locally during the read; newer edits kept. Retry refresh.')
     store.retry_insertions(db_pid, client, now, attempts=1)
@@ -639,8 +640,13 @@ def _materialize_album_tracks(store, clients, saved, on_progress):
             if not t.get("title"):
                 continue
             artist = ", ".join(x.get("name", "") for x in (t.get("artists") or [])) or meta["artist"]
-            store.tracks.upsert_track(t.get("videoId"), t.get("title"), artist, meta["title"], None,
-                               album_browse_id=bid, thumbnail=meta["thumbnail"],credits=t.get('artists') or album.get('artists'))
+            store.tracks.upsert_track(
+                t.get("videoId"), t.get("title"), artist,
+                **source_fields({**t, 'album': {'name': meta['title'], 'id': bid},
+                                 **({'year': album['year'], 'year_source': 'get_album.year'}
+                                    if release_year(album.get('year')) else {}),
+                                 'artists': t.get('artists') or album.get('artists')}),
+                thumbnail=t.get('thumbnail') or best_thumb(t.get('thumbnails')) or meta['thumbnail'])
             added += 1
         store.remember_album(bid, album, meta)
         if not store.collection.is_album_tracklist_complete(bid):
@@ -680,6 +686,7 @@ def sync_all(store, clients, now, on_progress=None, on_auth_expired=None, on_aut
         except WorkClosing:
             raise
         except Exception as e:  # keep healthy accounts usable when another account fails
+            logger.warning('sync failed for identity %s', account_id, exc_info=True)
             detail = error_summary(e)
             _emit(on_progress, "err", f"{labels.get(account_id, account_id)}: sync failed: {detail}")
             accounts[str(account_id)] = {"label": labels.get(account_id), "status": "failed",
@@ -695,8 +702,7 @@ def sync_all(store, clients, now, on_progress=None, on_auth_expired=None, on_aut
     status = combined_status([*accounts.values(), *resources.values()])
     result = store.sync.finish_attempt(now, {"status": status, "accounts": accounts, "resources": resources},
                                        expected_revision=attempt_revision, previous=schedule.state)
-    # the recommendation model is rebuilt by the decoupled RecWorker (triggered from the sync
-    # route), so a burst of syncs coalesces into one rebuild instead of blocking each sync.
+    # Recommendation grooming runs on its own cadence; sync only persists evidence.
     _emit(on_progress, "done" if status == "complete" else "info", f"sync {status}",
           final=True, outcome=status)
     return result

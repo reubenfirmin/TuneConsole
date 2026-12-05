@@ -7,7 +7,7 @@ from tests.conftest import FakeClient
 from tests.home_fixture_support import home_routes_only, prepared_client, publish_cards, without_metadata_providers
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store, native_sql_calls
 from tests.test_mode_cards_route import prepare_home
-from tests.recommendation_support import publish_bundles, seed_publication_subjects
+from tests.recommendation_support import seed_publication_subjects
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'unlocked_home_controls', 'home_routes_only', 'without_metadata_providers')
 
@@ -27,8 +27,7 @@ def _client(store):
 def test_fresh_renders_as_saveable_proto(store):
     import numpy as np
     from yt_playlist.rec import home_cards
-    from yt_playlist.rec import mode_surfaces as ms
-    # Seed mode_bundles with a fresh-surface item; /home/cards is now the card-row endpoint
+    # Exercise the current card completion and HTTP rendering for Fresh.
     store.modes.replace_modes([
         {"mode_id": 1, "label": "a", "families": [["house", 1]],
          "centroid": np.array([1.0, 0.0], dtype=np.float32), "size": 80, "rep_keys": []},
@@ -39,13 +38,9 @@ def test_fresh_renders_as_saveable_proto(store):
     fresh += [{"key": f"more|{i}", "video_id": f"vm{i}", "title": f"More {i}", "artist": f"Artist {i}",
                "album": "", "thumbnail": None, "plays": 0, "reason": "", "lane": "cold", "genre": "House"}
               for i in range(5)]                    # enough to clear the _MIN_CARD floor
-    # only the fresh surface has material, so it wins the mode
-    payload = {"1": {surf: (fresh if surf == "fresh" else []) for surf in ms.CARD_SURFACES}}
     seed_publication_subjects(store, fresh, discoveries=[track['key'] for track in fresh])
-    publish_bundles(store, payload, 1.0, fresh=fresh)
-    cards = ms.assemble_cards(store, 1, 0)
-    assert len(cards) == 1 and cards[0]['lane'] == 'fresh'
-    proto = home_cards._complete_card(store, cards[0], 1, 0, None, None)
+    proto = home_cards._complete_card(store, {'lane': 'fresh', 'label': 'Fresh songs',
+        'mode_id': 1, 'ranker': 'lane', 'tracks': fresh}, 1, 0, None, None)
     result = home_cards.CardsResult([proto], [{'proto': proto, 'pool': None}],
                                    None, None, [], [], 0, None)
     publish_cards(store, result, 1)
@@ -61,6 +56,10 @@ def test_new_artists_render_with_thumbnail(store):
     _iid, c = _client(store)
     store.discovery.upsert_discovered_artist("Donato Dozzy", 1.0, ["Recondite"], ["Deep Focus"],
                                   "https://img/dozzy.jpg", now=1.0)
+    store.rec_proposals.put_proposals('home_discovery', {'discovery_albums': [],
+        'discovery_artists': [{'artist_id': store.artists.resolve('Donato Dozzy'),
+            'artist': 'Donato Dozzy', 'thumbnail': 'https://img/dozzy.jpg'}],
+        'discovery_tracks': []}, 1.0)
     prepare_home(store, 1.0)
     html = c.get("/home/new-artists").text
     assert "https://img/dozzy.jpg" in html          # graphical card uses the artist image

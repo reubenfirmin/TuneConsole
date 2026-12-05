@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import metadata
+from yt_playlist.repos import metadata_writes as metadata
 
 
 @pytest.fixture(autouse=True)
@@ -21,12 +21,13 @@ def test_current_provider_choice_and_reset_follow_label_without_changing_evidenc
     with store.conn:
         store.conn.execute("UPDATE genre_catalog SET name='Jazz renamed' WHERE key='jazz'")
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (entry,)).fetchone()[0] == 'Jazz renamed'
-    from yt_playlist.core.catalog import withdraw_choice
+    from yt_playlist.repos.catalog_writes import withdraw_choice
     with store.conn:
         withdraw_choice(store.conn, entry, 'genre', now=30)
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (entry,)).fetchone()[0] == 'Drum & Bass'
-    assert [row[0] for row in store.conn.execute("SELECT text_value FROM metadata_observations "
-        "WHERE field='genre' AND value_kind='value' ORDER BY id")] == ['Drum And Bass', 'Jazz']
+    rid = store.tracks.catalog_subject(entry)['recording_id']
+    assert store.conn.execute("SELECT source FROM recording_field_sources WHERE recording_id=? AND field='genre'",
+                              (rid,)).fetchone()[0] == 'provider'
 
 
 def test_direct_sql_checks_and_explicit_metadata_selection(store):

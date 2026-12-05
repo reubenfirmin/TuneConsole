@@ -20,7 +20,7 @@ from yt_playlist.library import mode_composition
 def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, module, method, warning, fail):
     monkeypatch.setattr(model_refresh, "rebuild", lambda *args, **kwargs: {})
     monkeypatch.setattr(model_selection, "maintain", lambda *args, **kwargs: None)
-    monkeypatch.setattr(mode_composition, "preparation", lambda owner:
+    monkeypatch.setattr(mode_composition, "preparation", lambda owner, *, checkpoint=None:
         SimpleNamespace(prepare=lambda now: {}))
     calls = []
 
@@ -32,13 +32,13 @@ def test_rebuild_materializes_views_under_a_guard(store, monkeypatch, caplog, mo
         return {}
 
     if module is mode_composition:
-        monkeypatch.setattr(module, method, lambda owner:
+        monkeypatch.setattr(module, method, lambda owner, *, checkpoint=None:
             SimpleNamespace(prepare=lambda now: materialize(owner, now)))
     else:
         monkeypatch.setattr(module, method, materialize)
     ctx = SimpleNamespace(store=store, now_fn=lambda: 1234.0, logger=logging.getLogger("test.rebuild"))
-    worker = rec_worker.RecWorker(ctx, debounce_s=0)
-    monkeypatch.setattr(worker, "trigger_home_refresh", lambda: None)
+    worker = rec_worker.RecWorker(ctx)
+    monkeypatch.setattr(worker.tasks, 'home', lambda: False)
     groups_started, release_groups = threading.Event(), threading.Event()
 
     def prepare_groups():

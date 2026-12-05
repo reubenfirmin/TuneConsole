@@ -9,10 +9,9 @@ After publication, its repository verifies the receipt and marks it ready while
 selecting the domain head. Readers exclude pending work. Failed publication
 preserves the prior selected head; abandoned files receive ordinary owner expiry.
 
-The database ID names receipt-owned files. Group documents are published in
-bounded packs named by their SHA-256 digest. Group definitions, generations and
-lineage rows own the exact ranges in the packs. See
-[file packs](#file-packs) for limits and seeking.
+The database ID names receipt-owned files. Current likeness groups and their
+sparse recording graph live in SQLite. The upgrade reads old group documents;
+normal preparation does not create new ones.
 
 ## Bodies written during normal operation
 
@@ -26,9 +25,6 @@ their readers and explicit backup adapters remain supported.
 | Collection/workflow state, `D.collections` | `collection_file_writes.id`, bound to kind and domain owner | `by-id/HH/ID.json` |
 | Retained action playlist backups, `D.collections` | `actions.backup_inventory` | `backups/HH/ID.json` |
 | Recommendation/prepared output, `D.recommendations` | `collection_file_writes` recommendation receipt, bound to file ID, output owner, surface and chunk | `by-id/HH/ID.json` |
-| Group documents, `D.groups` | `group_versions`, `group_generations` | `DIGEST[:2]/DIGEST.json` |
-| Policy bodies, `D.policies` | `policy_file_writes.id` | `by-id/HH/ID.json` |
-| Archived policy configurations, `D.policy-history` | `policy_history_files.id` | `by-id/HH/ID.json` |
 | Musical profiles, `D.profiles` | Shared `profile` receipt with a recording or source owner | `KIND/by-id/HH/ID.json` |
 | Recording/artist embeddings, `D.embeddings` | `recording_embedding_files` and `artist_embedding_files` | `KIND/HH/DIGEST.bin`, with the original numeric locator for previously selected packs |
 | Shared Vibe models, `D.vibe-models` | `vibe_model_file_writes.id` | `by-id/HH/ID.json` |
@@ -79,8 +75,10 @@ formats. Their manifests and temporary staging trees belong to that explicit
 operation, rather than a new runtime file owner. Bulk conversion does not run at
 startup or inside regular migrations. Applied migration history is preserved.
 
-Runtime reconciliation no longer writes legacy recovery-original archives or
-rewrites legacy journals. See the [historical recovery decision](#historical-recovery-copies).
+Runtime reconciliation no longer writes recovery-original archives or journals.
+The old journal reader, writer, SQL receipt view and publication settings have
+been retired. Unowned historical files are collected through normal managed-file
+maintenance. See the [historical recovery decision](#historical-recovery-copies).
 Current Vibe measurements, analyses, predictions, required provenance and models
 remain retained by their existing owners. Home output uses the recommendation
 and listening owners above.
@@ -120,8 +118,10 @@ legacy provider attempts no longer capture historical recovery copies.
 Reconciliation preserves current feedback, discovery contributions and queryable
 identity guards. An expired explanation does not prevent reconciliation.
 
-Historical archive formats remain available to explicit preparation and
-backup/restore; background maintenance does not rewrite their journals. Current
+Current Discover offer views and earlier offer counts live on their album, artist
+and recording subjects. Old unresolved journal impressions have no current subject
+or runtime reader. Background maintenance collects their unowned pages after the
+normal grace period. Current
 Vibes analyses, predictions, annotations, required evidence and models remain
 owned by their current stores. Removed recovery writers have no replacement
 format or bulk conversion.

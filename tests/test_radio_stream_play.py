@@ -8,11 +8,12 @@ from fastapi.testclient import TestClient
 
 from tests.radio_session_support import (
     completed_poc as poc, completed_radio_schema, completed_radio_store, play,
-    controlled_radio_checkpoints,
+    controlled_radio_checkpoints, run_monitor,
 )
 from tests.store_fixture_support import without_query_timing
 from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE
-from yt_playlist.rec import choice_evidence
+from yt_playlist.core.playback_feedback import drain
+from yt_playlist.rec import choice_evidence, recurring_choice_fit, recurring_choices
 from yt_playlist.rec.radio_directions import DEPTH
 from yt_playlist.web import radio_persistence
 from yt_playlist.web.routes import radio_session as radio_routes
@@ -24,6 +25,39 @@ pytestmark = pytest.mark.usefixtures('without_query_timing', 'controlled_radio_c
 @pytest.fixture(autouse=True)
 def disable_periodic_library_sync():
     """These controllers and route-only apps have no periodic application jobs."""
+
+
+@pytest.mark.parametrize('song_click', [False, True])
+def test_recurring_switch_uses_heading_choices_with_visible_destinations(poc, monkeypatch, song_click):
+    controller, *_ = poc
+    store = controller.ctx.store
+    monkeypatch.setattr(recurring_choices, 'track_cues', lambda track, _: {track['video_id']: 1.})
+    assert controller.start()['ok']
+    play(controller, 'v2')
+    directions = controller.session.directions
+    now = controller.ctx.now_fn()
+    directions.recurring_offer = directions.menu_id, recurring_choices.context(now, 'UTC'), None, {}
+    assert controller.seen(directions.menu_id)['ok']
+    branches = directions.public([], transition=controller.session.transition)
+    alternatives = [branch for branch in branches if not branch['active']]
+    chosen, comparator = alternatives[:2]
+    for branch in (chosen, comparator):
+        choice_evidence.respond(store, directions.exposure_id, 'visible', now,
+                                option_id=branch['id'], visible=[branch['id']])
+    video = chosen['tracks'][1]['video_id'] if song_click else None
+    assert controller.select(chosen['id'], directions.menu_id, video)['ok']
+    while store.playback_feedback.pending():
+        assert controller.work.command(drain, store, limit=128)
+    ledger = store.rec_ledger.evidence()
+    rows = recurring_choice_fit.observations(ledger.records('opportunity'), ledger.records('response'),
+                                            now + 1, attribution=3600, since=now)['radio_switch']
+    if song_click:
+        event = ledger.get('response', f"{directions.exposure_id}:choice:{chosen['id']}")
+        assert event['details']['video_id'] == video
+        assert rows == []
+    else:
+        choice, = rows
+        assert choice.options[choice.selected][1] == {chosen['tracks'][0]['video_id']: 1.}
 
 
 @pytest.mark.parametrize('slot,index', [(0, 0), (0, 2), (1, 1), (3, DEPTH - 1)])
@@ -49,6 +83,7 @@ def test_song_play_confirms_saved_target_before_navigation_and_refills_stream(po
     c.advance(c.session)
     assert len(frames) == 2
     assert frames[-1]['url'].endswith(f'v={target}&list=PLSESSION')
+    assert frames[-1]['continuation'] is True
     assert c.session.directions.active == slot
     future = c.session.directions.slots[slot]['tracks']
     assert len(future) == DEPTH
@@ -58,6 +93,8 @@ def test_song_play_confirms_saved_target_before_navigation_and_refills_stream(po
     c.advance(c.session)
     assert len(frames) == 2, 'Waiting for the navigation heartbeat must not repeat navigation'
     store = c.ctx.store
+    while store.playback_feedback.pending():
+        assert c.work.command(drain, store, limit=128)
     choice_evidence.compile_report(store, c.ctx.now_fn() + 1)
     assert store.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE)['tracks'] == {}
     c.ctx.bridge.auto_adopt = True
@@ -66,6 +103,8 @@ def test_song_play_confirms_saved_target_before_navigation_and_refills_stream(po
     assert remote.ids[:3] == ['v1', 'v2', target]
     assert remote.ids[3] == future[1]['video_id']
     play(c, future[1]['video_id'])
+    while store.playback_feedback.pending():
+        assert c.work.command(drain, store, limit=128)
     choice_evidence.compile_report(store, c.ctx.now_fn() + 1)
     assert set(store.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE)['tracks']) == {
         store.tracks.identity_key_for_video(target)}
@@ -325,52 +364,38 @@ def test_cleanup_preserves_a_song_actually_heard_during_the_handoff(poc, monkeyp
 
 
 def test_song_click_wakes_monitor_and_starts_before_candidate_maintenance(poc, monkeypatch):
-    c, remote, frames, *_ = poc
+    c, remote, frames, workers, _ = poc
     c.start()
     play(c, 'v2')
     state = c.status()
     branch = state['directions'][1]
     target = branch['tracks'][2]['video_id']
-    waiting, handed_off = threading.Event(), threading.Event()
-    failures = []
-    wait = c.session.wake.wait
     navigate = c.playback.navigate
-
-    def sleeping(timeout):
-        waiting.set()
-        return wait(timeout)
 
     def handoff(*args, **kwargs):
         result = navigate(*args, **kwargs)
         c.suspend()
-        handed_off.set()
         return result
 
     def maintenance(*args):
         raise AssertionError('Candidate maintenance must not delay a requested song')
 
-    def monitor():
-        try:
-            c._monitor(c.session)
-        except BaseException as exc:
-            failures.append(exc)
-
-    monkeypatch.setattr(c.session.wake, 'wait', sleeping)
     monkeypatch.setattr(c.playback, 'navigate', handoff)
     monkeypatch.setattr(c, '_refresh_now', maintenance)
     monkeypatch.setattr(c, '_refresh_candidates', maintenance)
     monkeypatch.setattr(c.listening, 'refresh_metadata', maintenance)
     c.ctx.bridge.auto_adopt = False
-    worker = threading.Thread(target=monitor)
-    worker.start()
-    try:
-        assert waiting.wait(2)
-        assert c.select(branch['id'], state['menu_id'], target)['ok']
-        assert handed_off.wait(1), 'A song click must wake the two-second polling wait immediately'
-    finally:
-        c.suspend()
-        worker.join(timeout=5)
-    assert not worker.is_alive() and not failures
+    turn = next(args[0] for args, options in workers
+                if options['name'].startswith('radio-session-'))
+    assert turn().after == 2  # The existing iterator is waiting for its next observation.
+    before = len(workers)
+    assert c.select(branch['id'], state['menu_id'], target)['ok']
+    assert len(workers) == before
+    assert c.session.wake.is_set()
+    (awakened,), options = workers[-1]
+    assert options.get('delay', 0) == 0
+    awakened()
+    assert c.session.stop.is_set()
     assert len(frames) == 2
 
 
@@ -417,7 +442,7 @@ def test_song_arriving_during_monitor_work_preempts_the_next_maintenance_phase(p
     monkeypatch.setattr(c.listening, 'refresh_metadata', metadata)
     monkeypatch.setattr(c, '_refresh_candidates', candidates)
     monkeypatch.setattr(c.playback, 'navigate', handoff)
-    c._monitor(c.session)
+    run_monitor(c, c.session)
     assert len(frames) == 2
     assert frames[-1]['url'].endswith(f'v={chosen[0]}&list=PLSESSION')
 
@@ -516,12 +541,10 @@ def test_song_selection_route_validates_video_before_queue_or_playback_changes(p
 def test_song_selection_route_rejects_stale_and_outside_songs_then_queues_valid_choice(poc):
     c, remote, frames, *_ = poc
     assert c.bootstrap()['state']['can_play_songs'] is True
-    assert c.bootstrap()['state']['song_play_version'] == 4
     c.start()
     play(c, 'v2')
     state = c.status()
     assert state['can_play_songs'] is True
-    assert state['song_play_version'] == 4
     branch = state['directions'][1]
     target = branch['tracks'][2]['video_id']
     app = FastAPI()

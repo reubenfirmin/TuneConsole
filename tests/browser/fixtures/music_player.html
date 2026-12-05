@@ -50,6 +50,7 @@
   document.querySelector('ytmusic-player').playerApi = {
     getVideoData: () => ({video_id: fixture.videoId, title: fixture.title, author: 'Uploader'}),
     getPlaylistId: () => fixture.playlist,
+    getCurrentTime: () => video.currentTime,
   };
   document.querySelector('#play-pause-button button').onclick = () => {
     fixture.clicks.push('playpause');

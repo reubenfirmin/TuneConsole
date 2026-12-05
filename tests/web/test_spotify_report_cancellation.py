@@ -41,86 +41,53 @@ def report_routes(monkeypatch, without_metadata_providers):
     monkeypatch.setattr('yt_playlist.controllers.spotify_library.with_retry', lambda operation: operation())
 
 
-@pytest.mark.parametrize('operation', ['find-album-candidates', 'resolve-album'])
-@pytest.mark.parametrize('failed', [False, True], ids=['success', 'provider-failure'])
-def test_cancelled_album_request_keeps_owner_through_publication(store, operation, failed):
-    iid = store.accounts.upsert_account('Main', None, True)
+
+@pytest.mark.parametrize("failed", [False, True], ids=["success", "provider-failure"])
+def test_cancelled_request_keeps_import_worker_until_publication(store, failed):
+    iid = store.accounts.upsert_account("Main", None, True)
     entered, release = threading.Event(), threading.Event()
 
     class HeldClient(AlbumClient):
-        blocked = False
-
-        def hold(self):
-            entered.set()
-            assert release.wait(5), 'The test did not release the provider'
-            if failed:
-                raise RuntimeError('Controlled provider failure after cancellation')
-
-        def search(self, query, filter='songs'):
-            if self.blocked and operation == 'find-album-candidates':
-                self.hold()
-            return super().search(query, filter)
-
         def rate_playlist(self, playlist_id, rating):
-            if self.blocked and operation == 'resolve-album':
-                self.hold()
+            entered.set()
+            assert release.wait(5)
+            if failed:
+                raise RuntimeError("Controlled provider failure after cancellation")
             return super().rate_playlist(playlist_id, rating)
 
     remote = HeldClient()
-    remote.results['One Artist'].append({**remote.results['One Artist'][0], 'browseId': 'MPRE-alternate'})
-    report = import_spotify_library(store, album_zip('One'), remote, iid, 100)
-    assert report['albums_unmatched'] == 1
-    save_job(store, {'status': 'done', 'account_id': iid,
-                     'report_schema': SPOTIFY_REPORT_SCHEMA, 'report': report})
     app = create_app(store, lambda: {iid: remote}, now_fn=lambda: 1000, background_work=False)
     ctx = app.state.ctx
-    selection, _ = _select_library(TestClient(app, base_url='http://127.0.0.1:8123'), album_zip('Two'))
-    baseline = store.settings.get_setting(JOB_KEY)
-    remote.blocked = True
+    with TestClient(app, base_url='http://127.0.0.1:8123') as selecting:
+        token, _ = _select_library(selecting, album_zip("One"))
 
-    async def run():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                    base_url='http://127.0.0.1:8123') as web:
-            request = asyncio.create_task(web.post('/import/spotify-library/' + operation,
-                                                   data={'album_index': '0', 'browse_id': 'MPRE-One'}))
-            try:
-                assert await asyncio.to_thread(entered.wait, 2)
-                request.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await request
-                assert ctx.spotify_import_lock.locked() and ctx.work.active
-                for path, data in (
-                    ('delete-report', {}),
-                    ('prepare', {'selection_token': selection, 'identity_id': iid, 'include_albums': 'on'}),
-                    ('resolve-album', {'album_index': '0', 'browse_id': 'MPRE-One'}),
-                ):
-                    response = await asyncio.wait_for(web.post('/import/spotify-library/' + path, data=data), 2)
-                    assert response.status_code == 409
-                assert store.settings.get_setting(JOB_KEY) == baseline
-                ctx.work.close_admission()
-                assert not ctx.work.wait(.01)
-            finally:
-                release.set()
-                if not request.done():
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                        base_url="http://127.0.0.1:8123") as web:
+                request = asyncio.create_task(web.post("/import/spotify-library/start", data={
+                    "selection_token": token, "identity_id": iid, "include_albums": "on"}))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 2)
+                    # The request can already have returned: provider work belongs
+                    # to its admitted worker in either case.
                     request.cancel()
-                assert await asyncio.to_thread(ctx.work.wait, 3)
-            assert not ctx.spotify_import_lock.locked()
-            ctx.work.open()
-            latest = load_job(store)['report']
-            if operation == 'resolve-album' and not failed:
-                assert latest['albums_unmatched'] == 0 and latest['albums_imported'] == 1
-                assert latest['details']['albums'][0]['status'] == 'imported'
-                assert remote.album_ratings == [('OLAK-One', 'LIKE')]
-                assert len(store.collection.get_saved_albums(account_id=iid)) == 1
-                assert store.settings.get_setting('spotify_library_imported_at') == '1000'
-            else:
-                assert latest['albums_unmatched'] == 1 and latest['albums_imported'] == 0
-                assert remote.album_ratings == []
-                assert store.settings.get_setting('spotify_library_imported_at') is None
-                if not failed:
-                    assert latest['details']['albums'][0]['candidates']
-                else:
-                    assert store.settings.get_setting(JOB_KEY) == baseline
-            assert (await web.post('/import/spotify-library/delete-report')).status_code == 303
-
-    asyncio.run(run())
+                    try:
+                        await request
+                    except asyncio.CancelledError:
+                        pass
+                    assert ctx.spotify_import_lock.locked() and ctx.work.active
+                    assert (await web.post("/import/spotify-library/delete-report")).status_code == 409
+                    ctx.work.close_admission()
+                    assert not ctx.work.wait(.01)
+                finally:
+                    release.set()
+                    assert await asyncio.to_thread(ctx.work.wait, 3)
+                assert not ctx.spotify_import_lock.locked()
+                ctx.work.open()
+                job = load_job(store)
+                assert job["status"] == "done"
+                assert job["report"]["albums_imported"] == int(not failed)
+                assert job["report"]["albums_unmatched"] == int(failed)
+                assert remote.album_ratings == ([] if failed else [("OLAK-One", "LIKE")])
+                assert (await web.post("/import/spotify-library/delete-report")).status_code == 303
+        asyncio.run(run())

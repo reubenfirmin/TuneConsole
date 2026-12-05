@@ -36,6 +36,7 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from tests.conftest import FakeClient, _track
     from yt_playlist.library.sync import sync_identity
+    from yt_playlist.rec import rec_params, recurring_choice_fit
     from urllib.parse import parse_qs, urlparse
 
     class Provider(FakeClient):
@@ -108,6 +109,12 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
     offer = (await client.get('/radio/seeds')).json()
     assert offer['tracks'], offer
     seed = offer['tracks'][0]
+    if not tuning_and_vibes:
+        assert offer['menu_id'] and len(offer['tracks']) >= 2
+        for track in offer['tracks']:
+            exposure = await client.post('/home/listening-response', json={
+                'opportunity_id': offer['menu_id'], 'option_id': track['video_id'], 'kind': 'visible'})
+            assert exposure.status_code == 204
     with store.read_view() as reader:
         playlist = reader.conn.execute('SELECT id FROM playlists WHERE account_id=? AND track_count '
                                       'BETWEEN 2 AND 6 ORDER BY id LIMIT 1', (account,)).fetchone()
@@ -213,6 +220,27 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
             active = next(branch for branch in directions if branch['active'])
             assert [track['video_id'] for track in active['tracks'][:len(remote) - 1]] == remote[1:]
             assert len(active['tracks']) == 6
+            if index == 0:
+                menu_id = offer['menu_id']
+                ledger = store.rec_ledger.evidence()
+                action_id = f"{menu_id}:choice:{seed['video_id']}"
+                deadline = time.monotonic() + 150
+                while not ledger.get('response', action_id) and time.monotonic() < deadline:
+                    await asyncio.sleep(.25)
+                choice = ledger.get('response', action_id)
+                assert choice is not None, 'The starting song selection did not reach the choice ledger'
+                saved = ledger.get('opportunity', menu_id)
+                assert saved['recurring']['decision'] == 'radio_seed'
+                events = [row for row in ledger.records('response') if row['opportunity_id'] == menu_id]
+                observed = recurring_choice_fit.observations([saved], events, ctx.now_fn(),
+                    attribution=rec_params.get_param(store, 'choice_attribution_h') * 3600,
+                    since=saved['at'])
+                assert observed['mix_card'] == observed['radio_switch'] == []
+                starting_song, = observed['radio_seed']
+                positions = [row['position'] for row in saved['options'] if row['id'] == seed['video_id']]
+                assert positions == [starting_song.options[starting_song.selected][0]]
+                assert len(starting_song.options) == len(offer['tracks'])
+                launch['starting_song_attribution'] = {'choices': 1, 'visible_songs': len(starting_song.options)}
         replay = await client.post('/radio/start', json=source)
         assert replay.status_code == 200 and replay.json().get('playlist_id') == state['playlist_id'], replay.text
         assert provider.operations['create_playlist'] == 1
@@ -306,28 +334,27 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
                 count += 1
             result[name] = {'rows':count,'sha256':digest.hexdigest()}
         return result
-    from yt_playlist.core.priority import ServingLock
-    acquire,release = ServingLock.acquire,ServingLock.release
+    from yt_playlist.core.connection_lock import ConnectionLock
+    acquire,release = ConnectionLock.acquire,ConnectionLock.release
     acquired_at,lock_stats = {},{}
     def observed_acquire(lock,*args,**kwargs):
         acquired = acquire(lock,*args,**kwargs)
-        if lock is store._lock and acquired and len(lock._local.releases)==1:
+        if lock is store._lock and acquired and lock._local.depth == 1:
             acquired_at[threading.get_ident()] = time.monotonic()
         return acquired
     def observed_release(lock):
-        started = acquired_at.pop(threading.get_ident(),None) if lock is store._lock and len(lock._local.releases)==1 else None
+        started = acquired_at.pop(threading.get_ident(),None) if lock is store._lock and lock._local.depth == 1 else None
         release(lock)
         if started is not None:
             stats = lock_stats.setdefault(threading.current_thread().name,{'count':0,'max_hold_seconds':0})
             stats['count'] += 1
             stats['max_hold_seconds'] = max(stats['max_hold_seconds'],time.monotonic()-started)
     wait_record = store._lock._diagnostics.record
-    def observed_wait(wait,yielded,outcome,*,background):
-        stats = lock_stats.setdefault('background_wait' if background else 'foreground_wait',{'count':0,'max_wait_seconds':0,'max_cooperative_yield_seconds':0})
+    def observed_wait(wait,outcome,*,background):
+        stats = lock_stats.setdefault('background_wait' if background else 'foreground_wait',{'count':0,'max_wait_seconds':0})
         stats['count'] += 1
         stats['max_wait_seconds'] = max(stats['max_wait_seconds'],wait)
-        stats['max_cooperative_yield_seconds'] = max(stats['max_cooperative_yield_seconds'],yielded)
-        return wait_record(wait,yielded,outcome,background=background)
+        return wait_record(wait,outcome,background=background)
     ownership_errors = []
     schema_queries = {}
     preparation_schema_queries = {}
@@ -424,7 +451,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
         report['admission_seconds'] = time.monotonic() - before
         protected_before = fingerprints()
         report['protected_before'] = protected_before
-        history = list(map(tuple, store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')))
+        history = list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version')))
         saved = store.radio_checkpoints.load()
         checkpoint = saved[0] or {}
         queue = [track['video_id'] for track in checkpoint.get('tracks', [])]
@@ -463,10 +490,10 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
              patch.object(RadioLaunch, 'adopt', observed_adopt), \
              patch.object(PlaylistRadio, '_start_monitor', start_live_monitor), \
              patch.object(enrichment, 'provider_configuration', observed_configuration), \
-             patch.object(ServingLock,'acquire',observed_acquire), \
-             patch.object(ServingLock,'release',observed_release), \
+             patch.object(ConnectionLock,'acquire',observed_acquire), \
+             patch.object(ConnectionLock,'release',observed_release), \
              patch.object(store._lock._diagnostics,'record',observed_wait), \
-             patch('yt_playlist.web.app._background_sync_loop'), \
+             patch('yt_playlist.web.background_jobs.BackgroundJobs._sync'), \
              patch('yt_playlist.core.updatecheck._raw_version', return_value='0.0.0.dev0'), \
              patch('yt_playlist.enrich.artwork.retry_due', return_value=0):
             app = create_app(store, lambda: {}, bridge=bridge, background_work=True)
@@ -530,7 +557,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
             assert not ownership_errors, ownership_errors
             assert not schema_queries, {sql: detail['count'] for sql, detail in schema_queries.items()}
             with store._lock:
-                assert list(map(tuple, store.conn.execute('SELECT * FROM schema_migrations ORDER BY version'))) == history
+                assert list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version'))) == history
                 saved_radio_exact = store.radio_checkpoints.load() == saved
                 if not launch_radio or store.activity_paused:
                     assert saved_radio_exact

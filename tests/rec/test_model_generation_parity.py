@@ -155,8 +155,8 @@ def established_modes(established_artist_content):
 
 
 def test_established_groups_retain_the_real_eighty_subject_admission(established_modes):
-    groups = established_modes['store'].taste_groups
-    membership = groups.leaf_members(groups.head_generation())
+    from yt_playlist.repos import live_group_queries
+    membership = live_group_queries.member_keys(established_modes['store'].conn)
     assert len(set(membership.values())) >= 3
     assert len(membership) == 80
 
@@ -183,7 +183,7 @@ def test_established_surface_rankers_return_real_playable_candidates(established
 
 def capture_plan(store, rankings):
     # Scoring is independently real immediately above/below. Feed that exact
-    # detached lower-layer result to the real bucketing/PPR/policy/file owners.
+    # detached lower-layer result to the real bucketing/PPR/file owners.
     def completed_rankings(reader, now, limit, *, listening):
         assert now == 2000 and limit >= 80
         assert len(reader.rec_query.library_keys()) == 80
@@ -191,7 +191,7 @@ def capture_plan(store, rankings):
 
     captured = []
 
-    def completed_publication(deferred, target):
+    def completed_publication(deferred, target, *, checkpoint=None):
         assert target is store
         captured.append(deferred)
         return 'publication-owned-below'
@@ -207,7 +207,6 @@ def capture_plan(store, rankings):
 def stage_pools(store, publication, group):
     deferred = publication['deferred']
     if 'build' not in publication:
-        store.rec_ledger.record_prepared_policies(deferred.rows, deferred.bases)
         publication['build'] = store.recommendations.claim(deferred.prepared)
     build = publication['build']
     selected = [slot for slot in deferred.prepared.slots if (
@@ -253,11 +252,11 @@ def established_plan(established_rankings):
     return state
 
 
-def test_established_bucketing_ppr_and_policy_plan_keep_all_ranked_content(established_plan):
+def test_established_bucketing_ppr_plan_keeps_all_ranked_content(established_plan):
     plan = established_plan['publication']['deferred']
     assert plan.payload['all']['wheelhouse']
     assert plan.payload['_ppr']
-    assert plan.rows and plan.prepared.slots
+    assert plan.prepared.slots
 
 
 @pytest.fixture(scope='module')
@@ -271,19 +270,9 @@ def test_established_full_library_pools_stage_without_exposing_a_generation(esta
 
 
 @pytest.fixture(scope='module')
-def established_mode_pools(established_full_pools):
-    stage_pools(established_full_pools['store'], established_full_pools['publication'], 'mode-home')
+def established_other_pools(established_full_pools):
+    stage_pools(established_full_pools['store'], established_full_pools['publication'], 'other-surfaces')
     return established_full_pools
-
-
-def test_established_mode_pools_stage_without_exposing_a_generation(established_mode_pools):
-    assert not established_mode_pools['store'].recommendations.heads()
-
-
-@pytest.fixture(scope='module')
-def established_other_pools(established_mode_pools):
-    stage_pools(established_mode_pools['store'], established_mode_pools['publication'], 'other-surfaces')
-    return established_mode_pools
 
 
 def test_established_radio_and_vibe_pools_stage_without_exposing_a_generation(established_other_pools):
@@ -381,20 +370,9 @@ def test_background_full_library_pools_preserve_the_last_good_heads(background_f
 
 
 @pytest.fixture(scope='module')
-def background_mode_pools(background_full_pools):
-    stage_pools(background_full_pools['store'], background_full_pools['publication'], 'mode-home')
+def background_other_pools(background_full_pools):
+    stage_pools(background_full_pools['store'], background_full_pools['publication'], 'other-surfaces')
     return background_full_pools
-
-
-def test_background_mode_pools_preserve_the_last_good_heads(background_mode_pools):
-    state = background_mode_pools
-    assert state['store'].recommendations.heads() == state['publication']['heads']
-
-
-@pytest.fixture(scope='module')
-def background_other_pools(background_mode_pools):
-    stage_pools(background_mode_pools['store'], background_mode_pools['publication'], 'other-surfaces')
-    return background_mode_pools
 
 
 def test_background_radio_and_vibe_pools_preserve_the_last_good_heads(background_other_pools):

@@ -21,12 +21,16 @@ def recent_result(result):
 
 
 class SyncCommands:
-    def __init__(self, jobs, lock, work, execution, *, due, state, enabled):
-        self.jobs, self.lock, self.work, self.execution = jobs, lock, work, execution
+    def __init__(self, jobs, work, execution, *, due, state, enabled):
+        self.jobs, self.work, self.execution = jobs, work, execution
         self.due, self.state, self.enabled = due, state, enabled
         self.last_connection = None
 
     def run(self, job, **options):
+        key = 'library_sync' if options.get('automatic') else 'manual_sync'
+        return self.work.run_worker(key, self._run, job, outcome=lambda: job, **options)
+
+    def _run(self, job, **options):
         try:
             outcome = self.execution().run(job.events.append, **options)
             job.result, job.outcome, job.error = outcome.result, outcome.outcome, outcome.error
@@ -39,17 +43,21 @@ class SyncCommands:
 
     def start(self):
         job = self.jobs.create(kind='library')
-        def run():
-            with self.lock:
-                self.run(job)
         try:
-            self.work.start_thread(run)
+            self.work.start_worker(self.run, args=(job,))
         except BaseException:
             job.outcome, job.done = 'failed', True
             raise
         return job
 
     def tick(self, *, configured, connected, connection, max_age_s):
+        # Manual sync and recurring sync both run on the sole coordinator. Do
+        # not restore a sync mutex or a separate runner: admission accounts for
+        # shutdown, while the coordinator alone decides execution order.
+        return self.work.run_worker('library_sync', self._tick, configured=configured,
+            connected=connected, connection=connection, max_age_s=max_age_s, skip_empty=True)
+
+    def _tick(self, *, configured, connected, connection, max_age_s):
         release = self.work.admit('automatic sync')
         try:
             if not self.enabled() or not configured or not connected:
@@ -58,16 +66,11 @@ class SyncCommands:
             if not self.due(max_age_s, retry_now=retry_now):
                 self.last_connection = connection
                 return
-            if not self.lock.acquire(blocking=False):
-                return
-            try:
-                job = self.jobs.create(kind='library')
-                with self.work.entered(release):
-                    self.last_connection = connection
-                    self.run(job, automatic=True, retry_now=retry_now, max_age_s=max_age_s)
-                return job
-            finally:
-                self.lock.release()
+            job = self.jobs.create(kind='library')
+            with self.work.entered(release):
+                self.last_connection = connection
+                self._run(job, automatic=True, retry_now=retry_now, max_age_s=max_age_s)
+            return job
         finally:
             release()
 

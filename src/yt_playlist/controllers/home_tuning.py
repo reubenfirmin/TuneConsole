@@ -4,11 +4,12 @@ from yt_playlist.rec import mix_tuning
 
 class HomeTuning:
     def __init__(self, settings, model, proposals, ledger, genres, *, adjusting, parameter,
-                 set_parameter, epoch, refresh, prepared, picker, expire, reset, fingerprint):
+                 set_parameter, epoch, prepared, picker, reset, fingerprint, steering=None):
         self.settings, self.model, self.proposals, self.ledger, self.genres = settings, model, proposals, ledger, genres
         self.adjusting, self.parameter, self.set_parameter = adjusting, parameter, set_parameter
-        self.epoch, self.refresh, self.prepared, self.picker = epoch, refresh, prepared, picker
-        self.expire, self.reset, self.fingerprint = expire, reset, fingerprint
+        self.epoch, self.prepared, self.picker = epoch, prepared, picker
+        self.reset, self.fingerprint = reset, fingerprint
+        self.steering = steering
 
     def genre_request(self, values, now, *, avoid=False):
         if (not isinstance(values, list) or not values or len(values) > 100
@@ -25,7 +26,6 @@ class HomeTuning:
             self.proposals.put_proposals('home_genre_request', {
                 'epoch': self.epoch(), 'avoid_genres' if avoid else 'include_genres': sorted(set(values)),
                 **({'held_by_vibe': True} if self.settings.get_setting('home_mix_vibe') else {})}, now)
-        self.refresh()
 
     def breadth(self, bias, now):
         if bias is not None:
@@ -36,7 +36,10 @@ class HomeTuning:
         if axis and target is not None and axis.split(':', 1)[0] in ('genre', 'era', 'artist'):
             with self.adjusting(now):
                 weights = self.model.get_weights(now=now, revert_halflife_d=self.parameter('weight_revert_halflife_d'))
-                self.model.set_lean(axis, mix_tuning.lean_for_target(weights.get(axis, 1.), target), now)
+                lean = mix_tuning.lean_for_target(weights.get(axis, 1.), target)
+                if self.steering is not None and lean != self.model.get_lean(axis):
+                    self.steering(axis, 'mix_tapes', (lean > 1.) - (lean < 1.), now, self.model.active_session(now))
+                self.model.set_lean(axis, lean, now)
 
     def pin(self, axis, now):
         if axis and axis.split(':', 1)[0] in ('genre', 'era', 'artist'):
@@ -49,14 +52,9 @@ class HomeTuning:
         if axis:
             with self.adjusting(now):
                 self.model.hide_facet(axis)
+                if self.steering is not None and self.model.get_lean(axis) != 1.:
+                    self.steering(axis, 'mix_tapes', 0, now, self.model.active_session(now))
                 self.model.clear_lean(axis)
-
-    def active(self):
-        request = self.proposals.get_proposals('home_genre_request') or {}
-        return tuning_active(self.model.get_leans(), self.model.hidden_facets(),
-                             self.settings.get_setting('home_mix_vibe'), self.parameter('breadth_bias'),
-                             request, self.epoch())
-
 
 def tuning_active(leans, hidden, vibe, breadth, request, epoch):
     return bool(leans or hidden or vibe or breadth != 0

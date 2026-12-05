@@ -9,7 +9,8 @@ from experiments.audio_lab_tools.support import evidence_audit
 from experiments.audio_lab_tools.training import emotify_input_comparison as comparison
 from tests.rec.test_vibe_prediction import capture, controlled_measurements, drain, fits, qualified_candidate, track
 from tests.repos.test_recording_vibes import normalized_vibe_schema, versioned_store
-from yt_playlist.core import profile_files, vibe_models, vibe_provenance, vibe_versions
+from yt_playlist.core import profile_files, vibe_models, vibe_provenance
+from yt_playlist.repos import vibe_versions
 from experiments.audio_lab_tools.legacy import audio_vibe_model
 from yt_playlist.rec import vibe_preparation
 from yt_playlist.rec import audio_vibe_specialists

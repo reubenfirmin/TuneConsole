@@ -1,26 +1,12 @@
 <section class="taste-settings-section" id="taste-genre-settings">
-  <p class="section-note">Steer your most-played genres for this listening session. Above ×1 favors a genre, below ×1 reduces it, and 0 leaves it out for the session. Your learned balance returns when the session ends.</p>
+  <p class="section-note">Less and More steer group selection and new rankings for this listening session. Usual returns to your learned taste. Music groups can contain several genres, so the mix can vary each time.</p>
+  <p class="section-note">Exclude keeps tagged matches out of new Mix Tapes, On Air starting suggestions, and Discovery. Songs without a genre tag remain eligible.</p>
   <div class="card taste-genre-controls">
     {% for g in genres[:20] %}
-    <div class="knob">
-      <div class="knob-head">
-        <label for="genre-{{ loop.index }}">{{ g.family }}<span class="knob-sub">{{ '%.0f'|format(g.share * 100) }}% of your listening</span></label>
-        <output id="out-genre-{{ loop.index }}" for="genre-{{ loop.index }}">{{ '%.2f'|format(g.weight) }}</output>
-      </div>
-      <input type="range" id="genre-{{ loop.index }}" name="weight" value="{{ g.weight }}"
-             style="--knob-position: {{ 100 * (g.weight - genre_min) / (genre_max - genre_min) }}%"
-             min="{{ genre_min }}" max="{{ genre_max }}" step="{{ genre_step }}"
-             aria-describedby="genre-scale-{{ loop.index }}"
-             hx-post="/taste/weight" hx-vals='{"axis":"genre:{{ g.family }}"}' hx-trigger="change" hx-swap="none"
-             hx-on::after-request="if(event.detail.successful) markWeightSaved(this)" oninput="updateOut(this)">
-      <div class="knob-scale" id="genre-scale-{{ loop.index }}"><span>0 · exclude</span><span>1 · neutral</span><span>2 · favor</span></div>
-      <div class="knob-footer">
-        {% set w = g %}{% include "_partials/taste_weight_origin.html" %}
-        <button class="knob-reset" type="button" title="Reset to neutral" aria-label="Reset {{ g.family }} to neutral"
-                data-target="genre-{{ loop.index }}" data-default="{{ genre_default }}" onclick="resetKnob(this)"
-                hx-post="/taste/weight" hx-vals='{"axis":"genre:{{ g.family }}","weight":"{{ genre_default }}"}' hx-swap="none"
-                hx-on::after-request="if(event.detail.successful) markWeightSaved(this)">{{ arrow_icon('reset') }} Reset</button>
-      </div>
+    <div class="knob genre-control">
+      <div class="genre-name">Suggest {{ g.label }}</div>
+      {% if g.share is not none %}<span class="knob-sub">{{ '%.0f'|format(g.share * 100) }}% of listening with genre tags</span>{% endif %}
+      {% include "_partials/taste_genre_preference.html" %}
     </div>
     {% else %}<p class="section-note">Run library enrichment to add genre information for these controls.</p>{% endfor %}
   </div>

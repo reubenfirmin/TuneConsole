@@ -70,7 +70,10 @@ def project_queue(state, header, rows):
     current, initial, pending = [], [], None
     for row in rows:
         track = dict(original[row['position']])
-        track['video_id'] = row['video_id']
+        if not state.get('app_owned'):
+            track['video_id'] = row['video_id']
+        if row['recording_id'] is not None:
+            track['recording_id'] = row['recording_id']
         for field in ('key', 'identity_key'):
             if field in track:
                 track[field] = row['identity_key']
@@ -110,39 +113,3 @@ def project_operation(state, header, roles):
     value['proposed'] = [metadata.get(video, {'video_id': video}) for video in roles.get(('proposed', 0), [])]
     if value.get('adding') is not None and header['adding_video_id_snapshot'] is not None:
         value['adding']['video_id'] = header['adding_video_id_snapshot']
-
-
-def project_prepared_operation(state, captured, header, roles):
-    append = header['kind'] == 'append'
-    value = captured if append else captured['replacement']
-    fields = (('pending_sent', 'sent'), ('pending_started_at', 'started_at')) if append else (
-        ('waiting_at', 'started_at'), ('slot', 'slot'))
-    for field, column in fields:
-        if field in value:
-            value[field] = bool(header[column]) if field == 'pending_sent' else header[column]
-    receipt = value.get('pending_result' if append else 'receipt')
-    if receipt is not None:
-        for field, column in (('status', 'receipt_status'), ('videoId', 'receipt_video_id_snapshot'),
-                              ('setVideoId', 'receipt_handle_snapshot')):
-            if field in receipt:
-                receipt[field] = header[column]
-    if append:
-        if value.get('pending') is not None:
-            value['pending']['video_id'] = header['adding_video_id_snapshot']
-        for field in ('pending', 'pending_sent', 'pending_started_at', 'pending_result'):
-            if field in value:
-                state[field] = value[field]
-        return
-    if 'choice_id' in value:
-        value['choice_id'] = radio_checkpoint.project_choice(value['choice_id'], header['choice_id'])
-    if 'allowed' in value:
-        value['allowed'] = [roles.get(('allowed', index), []) for index in range(header['allowed_count'])]
-    for role in ('confirmed', 'waiting', 'play_prefix', 'excluded'):
-        if role in value and value[role] is not None:
-            value[role] = roles.get((role, 0), [])
-    if 'proposed' in value:
-        value['proposed'] = [{**item, 'video_id': video} for item, video in
-            zip(value['proposed'], roles.get(('proposed', 0), []), strict=True)]
-    if value.get('adding') is not None:
-        value['adding']['video_id'] = header['adding_video_id_snapshot']
-    state['replacement'] = value

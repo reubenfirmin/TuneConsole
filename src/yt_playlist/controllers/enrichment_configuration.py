@@ -36,6 +36,10 @@ class EnrichmentConfiguration:
         self.settings.set_setting('lastfm_api_key', value.strip())
         self.wake()
 
+    def discogs_token(self, value):
+        self.settings.set_setting('discogs_token', value.strip())
+        self.wake()
+
     def matcher(self):
         matcher = self.vocabulary.enabled_matcher()
         if matcher is None:

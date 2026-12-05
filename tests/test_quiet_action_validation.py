@@ -5,6 +5,50 @@ from fastapi.testclient import TestClient
 
 from tests.quiet_validation_support import DIAGNOSTIC, prepare_quiet_actions
 from tests.test_song_actions import SONG
+from tests.test_playlist_mirroring import MirrorClient
+
+
+def _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, caplog):
+    """Run one real mirror worker turn with a lost/invalid create acknowledgement."""
+    from yt_playlist.web.background_jobs import BackgroundJobs
+
+    store, mirror = case['store'], MirrorClient()
+    case['clients'][case['main_id']] = mirror
+    create, reconcile = mirror.create_playlist, store.playlists.reconcile_mirror
+    calls = []
+
+    def fail_create(*args, **kwargs):
+        calls.append('create_playlist')
+        if after:
+            create(*args, **kwargs)
+        if kind == 'json':
+            raise json.JSONDecodeError(DIAGNOSTIC, '<html>unavailable</html>', 0)
+        raise ValueError(DIAGNOSTIC)
+
+    # Keep the actual worker, journal and mirror algorithm. Restrict this turn
+    # to the playlist under test instead of grooming the unrelated fixtures.
+    with monkeypatch.context() as fault:
+        fault.setattr(mirror, 'create_playlist', fail_create)
+        fault.setattr(store.playlists.repository, 'mirror_batch', lambda *_: [playlist])
+        ctx = case['app'].state.ctx
+        # Scheduled turns log provider faults and leave their durable unknown
+        # result for reconciliation. Calling a turn directly exposes its Future.
+        with pytest.raises(ValueError, match=DIAGNOSTIC):
+            ctx.work.run_worker('playlist_mirror', BackgroundJobs(ctx)._mirror)
+    assert DIAGNOSTIC in caplog.text
+    assert calls == ['create_playlist']
+    assert mirror.creations == int(after) and mirror.writes == 0
+    assert store.playlists.device_playlist(playlist)['entries']
+    assert store.playlists.playback_plan(playlist)['kind'] == 'local'
+    assert case['http'].get(f'/playlist/{playlist}').status_code == 200
+    assert calls == ['create_playlist'] and mirror.creations == int(after)
+    # A marked playlist can be adopted after a lost response. An unobserved
+    # outcome remains pending; absence of a result does not authorize replay.
+    assert reconcile(playlist, case['clients']) == ('confirmed' if after else 'pending_create')
+    assert mirror.creations == int(after)
+    if after:
+        assert len(mirror.playlists) == 1
+        assert len(mirror.playlists['PL_MIRROR_1']['tracks']) == store.playlists.get_playlist(playlist).track_count
 
 
 @pytest.fixture
@@ -53,8 +97,8 @@ def test_album_provider_errors_keep_membership_and_do_not_replay(
     provider.fault, provider.kind, provider.after = boundary, kind, after
     response = case['http'].post('/collection/' + operation,
         data={'browse_id': 'MPRE_new', 'identity_id': case['main_id']})
-    assert response.status_code == 503 and response.content == b''
-    assert response.headers['hx-reswap'] == 'none' and 'hx-refresh' not in response.headers
+    assert response.status_code == 202 and response.json() == {'outcome': 'pending'}
+    assert 'hx-refresh' not in response.headers and DIAGNOSTIC not in response.text
     assert DIAGNOSTIC in caplog.text
     assert store.collection.saved_album_owners('MPRE_new') == before
     calls = ['get_album'] + (['rate_playlist'] if boundary == 'rate_playlist' else [])
@@ -64,30 +108,31 @@ def test_album_provider_errors_keep_membership_and_do_not_replay(
     assert case['http'].get('/albums').status_code == 200
     assert provider.calls == calls
     provider.fault = None
-    response = case['http'].post('/collection/' + operation,
-        data={'browse_id': 'MPRE_new', 'identity_id': case['main_id']})
-    assert response.status_code == 200 and response.headers['hx-refresh'] == 'true'
-    assert provider.calls == calls + ['get_album', 'rate_playlist']
-    assert ('MPRE_new' in store.collection.saved_album_ids()) == (operation == 'save-album')
-    assert ('QUIET-AUDIO' in provider.saved) == (operation == 'save-album')
+    response = case['http'].get('/collection/album-state', params={
+        'browse_id': 'MPRE_new', 'identity_id': case['main_id'], 'saved': operation == 'save-album'})
+    assert response.status_code == 200 and response.json()['outcome'] == ('confirmed' if after else 'pending')
+    assert 'hx-refresh' not in response.headers
+    assert provider.calls == calls + ['get_album']
+    expected_saved = (operation == 'save-album') if after else (operation != 'save-album')
+    assert ('MPRE_new' in store.collection.saved_album_ids()) is expected_saved
+    assert ('QUIET-AUDIO' in provider.saved) is expected_saved
 
 
 @pytest.mark.parametrize('kind,after', [('value', False), ('json', True)])
-def test_create_error_preserves_unknown_remote_outcome_without_replay(quiet_actions, kind, after, caplog):
+def test_create_error_preserves_local_save_and_unknown_mirror_without_replay(
+        quiet_actions, monkeypatch, kind, after, caplog):
     case, provider = quiet_actions, quiet_actions['main']
     before = case['store'].playlists.get_playlists()
     actions = case['store'].actions.get_actions()
     provider.fault, provider.kind, provider.after = 'create_playlist', kind, after
     response = case['http'].post('/songs/create-playlist', json={'name': 'Keep this draft', 'song': SONG})
-    assert response.status_code == 502
-    assert DIAGNOSTIC not in response.text and 'not confirmed' in response.json()['detail']
-    assert DIAGNOSTIC in caplog.text
-    assert case['store'].playlists.get_playlists() == before
+    assert response.status_code == 200
+    assert DIAGNOSTIC not in response.text
+    playlist = int(response.json()['url'].rsplit('/', 1)[1])
+    assert {row.id for row in case['store'].playlists.get_playlists()} == {row.id for row in before} | {playlist}
     assert case['store'].actions.get_actions() == actions
-    assert provider.calls == ['create_playlist']
-    assert len(provider.created) == int(after) and not provider.added
-    assert case['http'].get('/playlists').status_code == 200
-    assert provider.calls == ['create_playlist'] and len(provider.created) == int(after)
+    assert provider.calls == [] and not provider.created and not provider.added
+    _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, caplog)
 
 
 @pytest.mark.parametrize('boundary', ['accounts', 'playlist'])
@@ -114,25 +159,32 @@ def test_storage_value_error_is_logged_instead_of_reclassified_as_validation(qui
     ('create_playlist', 'json', True),
 ])
 def test_album_creation_provider_error_keeps_unknown_work_and_never_replays(
-        quiet_actions, kind, after, boundary, caplog):
+        quiet_actions, monkeypatch, kind, after, boundary, caplog):
     case, provider = quiet_actions, quiet_actions['main']
     before = case['store'].playlists.get_playlists()
     actions = case['store'].actions.get_actions()
     provider.fault, provider.kind, provider.after = boundary, kind, after
     response = case['http'].post('/album/create-playlist', data={
         'browse_id': 'MPRE_new', 'name': 'Retained album draft'})
-    assert response.status_code == 503 and response.content == b''
-    assert response.headers['hx-reswap'] == 'none'
-    assert DIAGNOSTIC in caplog.text
-    expected = ['get_album'] * 3 if boundary == 'get_album' else ['get_album', 'create_playlist']
-    assert provider.calls == expected
-    assert len(provider.created) == int(after and boundary == 'create_playlist')
+    # The command publishes album identity before the ordinary playback API
+    # obtains its full queue. Neither operation waits for observation projection.
+    assert provider.calls == ['get_album'] * (1 if boundary == 'get_album' else 2)
+    if boundary == 'get_album':
+        assert response.status_code == 503 and response.content == b''
+        assert response.headers['hx-reswap'] == 'none'
+        assert DIAGNOSTIC in caplog.text
+        assert case['store'].playlists.get_playlists() == before
+    else:
+        assert response.status_code == 200 and DIAGNOSTIC not in response.text
+        playlist, = [row for row in case['store'].playlists.get_playlists() if row.id not in {p.id for p in before}]
+        assert playlist.title == 'Retained album draft' and playlist.track_count > 0
+        _check_unknown_mirror_creation(case, playlist.id, monkeypatch, kind, after, caplog)
+    assert not provider.created
     assert not provider.added
-    assert case['store'].playlists.get_playlists() == before
     assert case['store'].actions.get_actions() == actions
     provider.fault = None
     assert case['http'].get('/album?browse=MPRE_new').status_code == 200
-    assert provider.calls.count('create_playlist') == expected.count('create_playlist')
+    assert 'create_playlist' not in provider.calls
     assert not provider.added
 
 
@@ -141,8 +193,7 @@ def test_album_share_provider_error_keeps_diagnostic_in_logs(quiet_actions, capl
     case, provider = quiet_actions, quiet_actions['main']
     provider.fault, provider.kind = 'get_album', 'json'
     response = case['http'].get('/album/MPRE_new/share.txt')
-    assert response.status_code == 503 and DIAGNOSTIC not in response.text
-    assert 'full album could not be fetched' in response.json()['detail']
+    assert response.status_code == 503 and response.content == b''
     assert DIAGNOSTIC in caplog.text
     assert provider.calls == ['get_album'] and not provider.created and not provider.album_ratings
 
@@ -188,7 +239,8 @@ def test_playlist_mutation_lookup_failure_cannot_render_a_technical_toast(
         'remove-track': {'video_id': 'owned-song'},
     }
     with monkeypatch.context() as failing:
-        failing.setattr(store.playlists, 'get_playlist', fail_lookup)
+        lookup = 'get_playlist' if operation in ('add-tracks', 'retry-placement') else 'device_playlist'
+        failing.setattr(store.playlists, lookup, fail_lookup)
         response = case['http'].post(f'/playlist/{pid}/{operation}', data=forms[operation])
 
     assert lookups == [pid]
@@ -206,6 +258,42 @@ def test_playlist_mutation_lookup_failure_cannot_render_a_technical_toast(
     assert store.charts.playlist_tracks_detail(pid) == before
     assert not provider.created and not provider.added and not provider.deleted
     assert not provider.edited and not provider.rated
+
+
+@pytest.mark.parametrize('operation,kind', [
+    ('rename', 'json'), ('remove-track', 'value'),
+])
+def test_playlist_refresh_failure_preserves_the_committed_local_edit(
+        quiet_actions, monkeypatch, operation, kind, caplog):
+    case, store, provider = quiet_actions, quiet_actions['store'], quiet_actions['main']
+    pid = case['source']
+    before = store.playlists.device_playlist(pid)
+    reads = []
+
+    def fail_refresh(identity):
+        reads.append(identity)
+        if kind == 'json':
+            raise json.JSONDecodeError(DIAGNOSTIC, '<html>unavailable</html>', 0)
+        raise ValueError(DIAGNOSTIC)
+
+    form = {'title': 'Edited locally'} if operation == 'rename' else {'video_id': 'owned-song'}
+    with monkeypatch.context() as fault:
+        fault.setattr(store.playlists, 'get_playlist', fail_refresh)
+        response = case['http'].post(f'/playlist/{pid}/{operation}', data=form)
+    assert response.status_code == 503 and response.content == b''
+    assert response.headers['hx-reswap'] == 'none'
+    assert DIAGNOSTIC not in response.text and DIAGNOSTIC in caplog.text
+    assert reads == [pid]
+    saved = store.playlists.device_playlist(pid)
+    assert saved['content_hash'] != before['content_hash']
+    if operation == 'rename':
+        assert saved['title'] == 'Edited locally' and saved['entries'] == before['entries']
+    else:
+        assert [item['primary_video_id'] for item in saved['entries']] == [
+            item['primary_video_id'] for item in before['entries'] if item['primary_video_id'] != 'owned-song']
+    assert case['http'].get(f'/playlist/{pid}').status_code == 200
+    assert store.playlists.device_playlist(pid) == saved
+    assert not provider.created and not provider.added and not provider.deleted and not provider.edited
 
 
 @pytest.mark.parametrize('operation,kind', [
@@ -259,8 +347,9 @@ def test_merge_provider_parse_failure_cannot_render_a_technical_toast(
     ids = f"{case['source']},{case['destination']}"
     url = '/merge?ids=' + ids
     assert case['http'].get(url).status_code == 200
-    assert case['http'].post('/merge/update?ids=' + ids,
-                             data={'field': 'setall', 'value': '0'}).status_code == 200
+    from tests.web_support import complete_merge_update
+    complete_merge_update(case['http'], '/merge/update?ids=' + ids,
+                          data={'field': 'setall', 'value': '0'})
     draft = store.actions.get_draft(ids)
     playlists = store.playlists.get_playlists()
     actions = store.actions.get_actions()
@@ -283,7 +372,7 @@ def test_merge_provider_parse_failure_cannot_render_a_technical_toast(
     assert DIAGNOSTIC not in response.text and 'toast-err' not in response.text
     assert response.headers['hx-reswap'] == 'none'
     assert 'hx-refresh' not in response.headers and 'hx-redirect' not in response.headers
-    assert DIAGNOSTIC in caplog.text
+    assert 'YouTube Music response could not be read' in caplog.text
     assert store.actions.get_draft(ids) == draft
     assert store.actions.get_actions() == actions
     assert store.playlists.get_playlists() == playlists

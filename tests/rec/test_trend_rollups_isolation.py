@@ -36,7 +36,7 @@ def test_slow_rollup_sql_allows_ui_reads_and_writes_before_shutdown(tmp_path, mo
     reader_connections = []
     work = Activity()
     worker = RecWorker(SimpleNamespace(store=store, work=work,
-        logger=logging.getLogger(__name__), now_fn=lambda: 86400), debounce_s=0)
+        logger=logging.getLogger(__name__), now_fn=lambda: 86400))
 
     first_play_map = TrendsRepo.first_play_map
 
@@ -62,7 +62,7 @@ def test_slow_rollup_sql_allows_ui_reads_and_writes_before_shutdown(tmp_path, mo
 
     with ThreadPoolExecutor(1) as ui:
         try:
-            worker.trigger()
+            worker._schedule(full=True)
             assert entered.wait(5)
             assert reader_connections[0] is not store.conn
             assert ui.submit(asyncio.run, ui_interaction()).result(2) == "saved"

@@ -10,17 +10,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from yt_playlist.core.activity import Activity, WorkClosing, check_stopping
-from yt_playlist.core.priority import RequestPriority
 from yt_playlist.library.update_composition import acquire_shutdown as acquire_restart_locks
 from yt_playlist.library import playlist_generated
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.web.app import create_app
 from yt_playlist.web.jobs import SyncJobs
-from yt_playlist.web.request_priority import RequestPriorityMiddleware
+from yt_playlist.web.database_reads import DatabaseReadMiddleware
 
 
 def _ctx(store=None):
-    return SimpleNamespace(store=store, work=Activity(), sync_lock=threading.Lock(),
+    return SimpleNamespace(store=store, work=Activity(),
         spotify_import_lock=threading.Lock(), jobs=SyncJobs(), now_fn=lambda: 1000,
         client_provider=lambda: {1: object()}, logger=logging.getLogger(__name__))
 
@@ -33,7 +32,7 @@ def test_restart_waits_for_platform_update(reason):
     assert locks is None
     assert "update" in message
     assert not ctx.work.accepting
-    assert not ctx.sync_lock.locked() and not ctx.spotify_import_lock.locked()
+    assert not ctx.spotify_import_lock.locked()
 
 
 def test_restart_closes_admission_before_the_activity_check():
@@ -42,7 +41,7 @@ def test_restart_closes_admission_before_the_activity_check():
     assert acquire_restart_locks(ctx)[0] is None
     assert not ctx.work.accepting
     with pytest.raises(WorkClosing):
-        ctx.work.start_thread(lambda: None)
+        ctx.work.start_worker(lambda: None)
     # Already-admitted work may finish its materialization, with each child still tracked.
     with ctx.work.entered(release):
         child = ctx.work.wrap("save draft", lambda: None)
@@ -73,7 +72,7 @@ def test_idle_shutdown_cannot_take_over_an_accepted_restart():
     ctx = _ctx()
     ctx.work.close_admission("restart")
     assert acquire_restart_locks(ctx, reason="idle")[0] is None
-    assert not ctx.sync_lock.locked() and not ctx.spotify_import_lock.locked()
+    assert not ctx.spotify_import_lock.locked()
     assert ctx.work.closing_reason == "restart"
 
 
@@ -94,24 +93,23 @@ def test_sync_cooperative_stop_only_interrupts_shutdown(reason):
     assert work.wait(0)
 
 
-def test_cancelled_request_keeps_running_mutation_visible():
+def test_cancelled_request_keeps_running_mutation_visible(file_backed_store):
     work = Activity()
-    priority = RequestPriority()
+    store = file_backed_store
     started, release = threading.Event(), threading.Event()
 
     def mutate():
+        assert work.coordinator.current
         started.set()
         assert release.wait(5)
 
     async def app(scope, receive, send):
-        assert priority._foreground == 1
+        assert store.conn.execute('PRAGMA query_only').fetchone()[0] == 1
         task = asyncio.create_task(work.to_thread(mutate))
         assert await asyncio.to_thread(started.wait, 5)
-        assert priority._foreground == 0
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert priority._foreground == 1
         work.close_admission()
         try:
             assert not work.wait(0)
@@ -119,15 +117,18 @@ def test_cancelled_request_keeps_running_mutation_visible():
             release.set()
         assert await asyncio.to_thread(work.wait, 5)
 
-    asyncio.run(RequestPriorityMiddleware(app, priority)({'type': 'http'}, None, None))
-    assert priority._foreground == 0
+    try:
+        asyncio.run(DatabaseReadMiddleware(app, store)({'type': 'http', 'path': '/mutate'}, None, None))
+    finally:
+        release.set()
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
 
 
-def test_lifespan_owns_executor_cancels_pending_work_and_supports_restart(store):
+def test_lifespan_owns_coordinator_drains_commands_and_supports_restart(store):
     app = create_app(store, lambda: {}, background_work=False)
     ctx = app.state.ctx
-    assert ctx.work._executor is None
-    assert not ctx.rec_worker._threads and ctx.enrich_worker._thread is None
+    assert ctx.work.coordinator._thread is None
     for _ in range(2):
         started, release = threading.Event(), threading.Event()
         pending_ran = []
@@ -140,6 +141,7 @@ def test_lifespan_owns_executor_cancels_pending_work_and_supports_restart(store)
             running = ctx.work.submit(mutation)
             assert started.wait(5)
             pending = ctx.work.submit(lambda: pending_ran.append(True))
+            background = ctx.work.start_worker(lambda: pytest.fail('Disposable worker ran during shutdown'))
 
             def finish_when_closing():
                 while ctx.work.accepting:
@@ -150,9 +152,9 @@ def test_lifespan_owns_executor_cancels_pending_work_and_supports_restart(store)
             finisher.start()
         finisher.join(5)
         assert not finisher.is_alive()
-        assert running.done() and pending.cancelled() and not pending_ran
-        assert ctx.work.wait(0) and ctx.work._executor is None
-        assert not ctx.rec_worker._threads and ctx.enrich_worker._thread is None
+        assert running.done() and pending.done() and pending_ran == [True]
+        assert background.cancelled()
+        assert ctx.work.wait(0) and not ctx.work.coordinator._thread.is_alive()
 
 
 def test_radio_preparation_starts_inside_lifespan_after_work_opens(store, monkeypatch):
@@ -168,10 +170,9 @@ def test_radio_preparation_starts_inside_lifespan_after_work_opens(store, monkey
             def warm():
                 started.set()
                 assert finish.wait(5)
-            self.ctx.work.start_thread(warm, name="radio-prepare")
+            self.ctx.work.start_worker(warm, name="radio-prepare")
 
     monkeypatch.setattr(web_app, "PlaylistRadio", Radio)
-    monkeypatch.setattr(web_app, "_background_sync_loop", lambda *a, **kw: None)
     app = create_app(store, lambda: {}, background_work=True)
     ctx = app.state.ctx
     assert not started.is_set() and not ctx.work.active
@@ -204,7 +205,6 @@ def test_shutdown_cannot_restart_workers_after_deferred_startup(store, monkeypat
                              shutdown=lambda: calls.append('stop'), join=lambda timeout: None)
     ctx.rec_worker = ctx.enrich_worker = worker
     monkeypatch.setattr(ctx.radio, 'prepare', lambda: None)
-    monkeypatch.setattr(web_app, '_background_sync_loop', lambda *a, **kw: None)
     observed = []
     def finish_when_closing():
         while ctx.work.accepting:
@@ -234,9 +234,10 @@ def test_restart_waits_for_a_generated_playlist_save(store, monkeypatch):
     def save(*args, **kwargs):
         started.set()
         assert release.wait(5)
-        return {"new_ytm": "new", "pid": None, "added": 1}
+        return {"new_ytm": "new", "pid": 1, "added": 1, "playlist_url": "/playlist/1",
+                "status": "confirmed"}
 
-    monkeypatch.setattr(playlist_generated, "create_generated_playlist", save)
+    monkeypatch.setattr(ctx, "generated_playlists", lambda: SimpleNamespace(admit=lambda: None, home=save))
     with TestClient(app, base_url="http://127.0.0.1") as client, ThreadPoolExecutor(1) as requests:
         response = requests.submit(client.post, "/home/generate",
             data={"name": "Mix", "tracks": json.dumps([{"video_id": "v"}])})
@@ -253,7 +254,7 @@ def test_generated_playlist_gc_drains_before_restart(store, monkeypatch):
     ctx = _ctx(store)
     started, release = threading.Event(), threading.Event()
 
-    def collect(*args):
+    def collect(*args, **kwargs):
         started.set()
         assert release.wait(5)
         return []

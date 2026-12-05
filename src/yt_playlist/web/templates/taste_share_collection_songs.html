@@ -1,0 +1,10 @@
+{% from '_partials/thumbnails.html' import track_thumbnail, play_icon %}
+{% for song in songs %}
+<li><span class="taste-share-song-identity">
+  {% call track_thumbnail(artwork.get(song.video_id), song.title, css='taste-share-art') %}
+    <button type="button" class="pl-play" data-play-video="{{ song.video_id }}" aria-label="Play {{ song.title }}">{{ play_icon() }}</button>
+  {% endcall %}
+  <span class="taste-share-song-title">{{ song.title }} <small>{{ song.artist }}</small></span>
+</span><span class="taste-share-song-actions"><button type="button" data-play-video="{{ song.video_id }}">Play</button><button type="button" data-like-video="{{ song.video_id }}">Like</button><button type="button" data-add-video="{{ song.video_id }}">Add</button></span></li>
+{% else %}<li>No songs in this page.</li>{% endfor %}
+{% if next_page %}<li><button type="button" data-collection-more="{{ next_page }}">More songs</button></li>{% endif %}

@@ -97,9 +97,10 @@ class MergeDrafts:
             draft = self.actions.get_action(draft_id)
         elif return_to:
             params = json.loads(draft.params_json)
-            params['return_to'] = return_to
-            self.actions.update_draft(draft.id, json.dumps(params))
-            draft = self.actions.get_action(draft.id)
+            if params['return_to'] != return_to:
+                params['return_to'] = return_to
+                self.actions.update_draft(draft.id, json.dumps(params))
+                draft = self.actions.get_action(draft.id)
         return draft
 
     def update(self, draft, members, tracks, field, value):
@@ -107,7 +108,24 @@ class MergeDrafts:
         self.actions.update_draft(draft.id, json.dumps(params))
         return self.actions.get_action(draft.id)
 
+    def change(self, ids, field, value):
+        contents = self.members_tracks(ids)
+        if contents is None:
+            raise ActionInputError('merge_unavailable')
+        members, tracks = contents
+        draft = self.draft(ids, members)
+        return members, tracks, self.update(draft, members, tracks, field, value)
+
     def apply(self, ids):
+        draft = self.actions.get_draft(','.join(str(pid) for pid in ids))
+        attempt = self.actions.merge_attempt(draft.id) if draft else None
+        plan = json.loads(attempt.plan_json) if attempt else {}
+        if plan and (plan.get('draft_revision') == draft.revision or not self.available(ids)):
+            params = json.loads(draft.params_json)
+            receipt = self.apply_merge(ids, plan['videos'], plan['keep'],
+                                       reviewed_draft=(draft.id, draft.revision))
+            self.actions.delete_action(draft.id)
+            return receipt, params
         contents = self.members_tracks(ids)
         if contents is None:
             raise ActionInputError('merge_unavailable')

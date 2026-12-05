@@ -1,4 +1,7 @@
-const homeAreaLoads = new WeakMap();
+// Page factories can be replaced after an app update. Keep pending reads
+// attached to their elements until the existing page disposes them.
+var homeAreaLoads = homeAreaLoads || new WeakMap();
+var homeAssetRefresh;
 
 function loadHomeArea(element) {
   if (element.dataset.loaded || homeAreaLoads.has(element)) return;
@@ -6,18 +9,26 @@ function loadHomeArea(element) {
   const dashboard = element.closest('.home-dashboard');
   const load = {timer: null, fragment: false};
   homeAreaLoads.set(element, load);
-  const active = () => homeAreaLoads.get(element) === load &&
-    element.isConnected && Alpine.$data(dashboard).panel === panel;
+  // Keep the last useful panel visible until this destination has both its
+  // scripts and fragment. A failed read must never select an empty container.
+  const active = () => {
+    const state = Alpine.$data(dashboard);
+    // A running server can still serve its cached earlier Home template.
+    return homeAreaLoads.get(element) === load && element.isConnected &&
+      (state.openingPanel ?? state.panel) === panel;
+  };
   const loadAssets = async attempt => {
     if (!active()) return;
     try {
       const assets = JSON.parse(document.getElementById('home-area-assets').textContent);
-      await loadHomeAssets(assets.styles[panel] || [], assets.scripts[panel] || [], assets.version, active);
+      await loadHomeScripts(assets.scripts[panel] || [], assets.version, active);
     } catch (error) {
       if (!active()) return;
       console.debug('[Home tab] assets unavailable', error);
-      if (attempt < 2) load.timer = setTimeout(() => loadAssets(attempt + 1), 350 * 2 ** attempt);
-      else homeAreaLoads.delete(element);
+      // A restart can outlast a few quick attempts. Keep one bounded request
+      // at a time while this tab is selected; leaving cancels its next retry.
+      load.timer = setTimeout(() => loadAssets(attempt + 1),
+        Math.min(2000, 350 * 2 ** Math.min(attempt, 3)));
       return;
     }
     if (!active()) return;
@@ -47,13 +58,46 @@ function mountHomeTv(element) {
 
 function finishHomeArea(element, event) {
   if (!homeAreaLoads.has(element)) return;
+  if (homeAreaAssetChanged(event.detail.xhr)) return;
   const status = event.detail.xhr.status;
   // The shared fragment recovery owns these retries until the tab closes.
   if (status === 0 || status === 429 || status >= 500) return;
   homeAreaLoads.delete(element);
   if (status !== 200 || event.detail.xhr.getResponseHeader('X-Read-Pending')) return;
   element.dataset.loaded = '1';
+  element.removeAttribute('aria-busy');
   window.dispatchEvent(new Event('home-area-loaded'));
+}
+
+function homeAreaAssetChanged(xhr) {
+  const current = document.querySelector('meta[name="app-asset-version"]')?.content;
+  const incoming = xhr.getResponseHeader('X-App-Asset-Version');
+  return !!current && !!incoming && current !== incoming;
+}
+
+function refreshHomeForAssetChange(event) {
+  if (!homeAreaAssetChanged(event.detail.xhr)) return;
+  // Get the matching Home markup and page scripts, keeping the document's
+  // player (including its local audio element) alive throughout the update.
+  event.preventDefault();
+  refreshHomeAssets(event.detail.xhr.getResponseHeader('X-App-Asset-Version'));
+}
+
+function refreshHomeAssets(incoming) {
+  const current = document.querySelector('meta[name="app-asset-version"]')?.content;
+  if (!incoming || !current || current === incoming || !document.querySelector('.home-dashboard')) return;
+  if (!homeAssetRefresh) homeAssetRefresh = refreshHomePage()
+    .finally(() => { homeAssetRefresh = null; });
+  return homeAssetRefresh;
+}
+
+function saveHomePanel(panel) {
+  // Cached tabs do not load another fragment. Use the response we already
+  // request when choosing a tab to discover changed CSS and page scripts.
+  fetch('/home/format', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: new URLSearchParams({panel}), signal: AbortSignal.timeout(5000)})
+    .then(response => response.ok && refreshHomeAssets(response.headers.get('X-App-Asset-Version')))
+    .catch(() => {});
 }
 
 function homeRefreshUrl() {
@@ -247,11 +291,13 @@ function homeStatus() {
     nowPlaying: null,
     radioActive: false,
     radioReady: false,
+    deviceRadio: window.playbackController?.state()?.entry?.radio ? window.playbackController.state() : null,
     get tvPlaying() {
       return this.connected && this.nowPlaying?.source?.kind === 'tv'
         && !!this.nowPlaying.video_id && this.nowPlaying.paused === false;
     },
     get radioPlaybackState() {
+      if (this.deviceRadio) return this.deviceRadio.paused ? 'paused' : 'playing';
       const song = this.nowPlaying;
       if (!this.connected || !this.radioActive || !this.radioReady || !song?.video_id
           || !(song.title || song.artist)
@@ -399,7 +445,7 @@ function homeStatus() {
         if (!next || next.querySelector('#onboarding-feed') || !active()) return;
         const panel = next.dataset.homePanel;
         const assets = JSON.parse(page.getElementById('home-area-assets').textContent);
-        await loadHomeAssets(assets.styles[panel] || [], assets.scripts[panel] || [], assets.version, active);
+        await loadHomeScripts(assets.scripts[panel] || [], assets.version, active);
         if (!active() || (boardIdle && !boardIdle())) return;
         Alpine.destroyTree(root);
         htmx.swap(root, next.outerHTML, {swapStyle: 'outerHTML', settleDelay: 0});

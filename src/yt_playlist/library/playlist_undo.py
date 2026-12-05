@@ -6,8 +6,8 @@ from uuid import uuid4
 
 from yt_playlist.core.playlist_backup_files import PlaylistBackupFiles
 from yt_playlist.core import paths
+from yt_playlist.core.worker_coordinator import finalizer
 
-from yt_playlist.library.action_claim import claim_action, claim_deletion_target
 from yt_playlist.library.sync import refresh_playlist
 from yt_playlist.library.playlist_mutation import mutation_status, restore_playlist_sequence
 from yt_playlist.library.playlist_positions import cancel_insertions
@@ -31,14 +31,40 @@ def _client(clients, identity):
     return clients[identity]
 
 
-def _refresh(store, client, identity, playlist_id, title, now, *, created_at=None):
+def _refresh(store, client, identity, playlist_id, title, now, *, created_at=None, merge_local=False,
+             expected_videos=None):
     expected_revision = store.playlists.playlist_revision(identity, playlist_id)
     detail = _existing(client, playlist_id)
     if detail is None:
         raise ValueError(f"Recovered playlist {playlist_id} is missing. Review it before retrying Undo.")
     title = detail.get("title") or title or "Restored"
+    if expected_videos is not None and playlist_state(detail)['videos'] != expected_videos:
+        raise ValueError('The recovered playlist changed before its local copy was updated')
     refresh_playlist(store, identity, client, playlist_id, title, now, snapshot=detail,
                      expected_revision=expected_revision, created_at=created_at)
+    if merge_local:
+        playlist = store.playlists.get_playlist_for_account(identity, playlist_id)
+        # Ordinary account sync deliberately leaves local playlists alone.
+        # Recovery must also import its verified remote inverse, using the same
+        # conflict checks as the mirror worker and without sending another write.
+        if playlist is not None:
+            outcome = store.playlists.reconcile_mirror(
+                playlist.id, {identity: client}, observe_only=True)
+            if outcome == 'pending_handles':
+                state = store.playlists.mirror_state(playlist.id)
+                baseline = json.loads(state['mirror_baseline']) if state['mirror_baseline'] else None
+                projected = store.playlists._mirror_projection(state)
+                if (baseline and baseline['local_revision'] == state['local_revision']
+                        and [(item['local_id'], item['video_id']) for item in baseline['items']]
+                        == [(item['local_id'], item['video_id']) for item in projected]):
+                    # Undo has verified its remote inverse. Stable occurrence
+                    # handles are unnecessary to publish that exact read when
+                    # the local copy still matches the forward baseline.
+                    store.playlists.accept_confirmed_remote_edit(playlist.id, detail)
+                    outcome = 'imported'
+            if outcome not in ('confirmed', 'imported'):
+                raise ValueError('The saved playlist has changed. Its local edits were preserved; '
+                                 'review this Undo before continuing.')
 
 
 def recovery_steps(undo, markers):
@@ -56,6 +82,8 @@ def recovery_steps(undo, markers):
         steps.append({"kind": "copy", "ytm": undo["new_ytm"],
                       "identity": undo.get("target_identity"), "post": undo.get("post"),
                       "phase": "pending"})
+    if undo.get('local_copy') is not None:
+        steps.append({'kind': 'local_copy', **undo['local_copy'], 'phase': 'pending'})
     return steps
 
 
@@ -138,7 +166,10 @@ def _find_created(client, marker):
 
 def _restore_backup(store, clients, step, now, save, files):
     payload = files.load(step['backup'])
-    if payload.get('snapshot_version', 1) not in (1, 2):
+    if payload.get('snapshot_version') == 3 and payload.get('ytm_playlist_id') is None:
+        _restore_saved_backup(store, payload, step, now, save)
+        return
+    if payload.get('snapshot_version', 1) not in (1, 2, 3):
         raise ValueError('Unsupported playlist backup version. Review it before recovering manually.')
     identity = payload.get("identity_id")
     client = _client(clients, identity)
@@ -196,8 +227,87 @@ def _restore_backup(store, clients, step, now, save, files):
             store.playlists.set_playlist_group(new_id, group)
     if step["phase"] != "remote_complete":
         _restore(client, new_id, target, step, save)
-    _refresh(store, client, identity, new_id, payload.get("title"), now,
-             created_at=step.get("created_at"))
+    if payload.get('local_playlist') is not None:
+        detail = _existing(client, new_id)
+        if detail is None:
+            raise ValueError('The recovery mirror is unavailable')
+        _restore_saved_backup(store, payload, step, now, save, remote=new_id, detail=detail)
+    else:
+        _refresh(store, client, identity, new_id, payload.get("title"), now,
+                 created_at=step.get("created_at"))
+
+
+def _restore_saved_backup(store, payload, step, now, save, *, remote=None, detail=None):
+    """Recreate the authoritative occurrences without requiring a provider account."""
+    from yt_playlist.core.db_writes import atomic_write
+
+    saved = payload['local_playlist']
+    entries = [(item['track_source_id'], item['recording_id'], item['recording_reference'],
+                item['playback_source_policy'], item['source_pin_id']) for item in saved['entries']]
+    positions = []
+    if remote is not None:
+        entries, positions = store.playlists.prepare_saved_playlist_restore(
+            saved, payload['local_projection'], detail)
+
+    @finalizer
+    def publish():
+        with atomic_write(store):
+            original = store.playlists.get_playlist(payload['playlist_id'])
+            if original is not None:
+                restored = original.id
+            elif (previous := step.get('local_created_id' if remote else 'created_id')) and (
+                    store.playlists.get_playlist(previous) is not None):
+                restored = previous
+            else:
+                provenance = payload.get('provenance') or {}
+                if remote is not None:
+                    restored = store.playlists.publish_saved_playlist_restore(saved, entries, positions,
+                        account_id=payload['identity_id'], remote=remote, now=now)
+                else:
+                    restored = store.playlists.create_device_playlist(saved['title'], entries,
+                        generated=bool(saved['device_generated']), account_id=payload.get('identity_id'), now=now,
+                        allow_empty=True)
+                scope = store.playlists.get_playlist(restored).playlist_scope_id
+                if payload.get('group'):
+                    store.playlists.set_playlist_group(scope, payload['group'])
+                if provenance:
+                    store.playlists.set_playlist_provenance(scope, **provenance)
+                if payload.get('recipe') is not None:
+                    store.playlist_recipes.set_recipe(scope, payload['recipe'], now)
+            step['local_created_id' if remote else 'created_id'] = restored
+            step['phase'] = 'remote_complete'
+            save()
+
+    publish()
+
+
+def _prepare_local_copy(store, step):
+    state = store.playlists.mirror_state(step['playlist_id'])
+    if state is None:
+        return
+    if state['local_revision'] != step['revision']:
+        raise UndoConflict('copy_changed')
+    if step.get('ytm') is not None:
+        if (state['provider_playlist_id'] != step['ytm']
+                or state['account_id'] != step['identity']):
+            raise UndoConflict('copy_changed')
+        return
+    # A lost create/update response is not proof that there is no mirror.
+    if state['mirror_attempt']:
+        raise UndoConflict('copy_snapshot')
+    if state['provider_playlist_id'] is not None:
+        baseline = json.loads(state['mirror_baseline']) if state['mirror_baseline'] else {}
+        post = baseline.get('initial_post')
+        if post is None or post['revision'] != step['revision']:
+            raise UndoConflict('copy_snapshot')
+        step.update(identity=state['account_id'], ytm=state['provider_playlist_id'], post=post)
+
+
+def _remove_local_copy(store, step):
+    if store.playlists.device_playlist(step['playlist_id']) is None:
+        return
+    if not store.playlists.remove_playlist(step['playlist_id'], expected_local_revision=step['revision']):
+        raise UndoConflict('copy_changed')
 
 
 def _delete_copy(store, clients, step, save, now, files):
@@ -228,6 +338,9 @@ def _delete_copy(store, clients, step, save, now, files):
         if _existing(client, step["ytm"]) is not None:
             raise ValueError(f"YouTube has not confirmed deletion of copy {step['ytm']}. "
                              "It was preserved. Retry Undo to check again.") from error
+    if step['kind'] == 'local_copy':
+        _remove_local_copy(store, step)
+        return
     for pl in store.playlists.get_playlists():
         if pl.account_id == step["identity"] and pl.provider_playlist_id == step["ytm"]:
             store.playlists.remove_playlist(pl.id)
@@ -235,11 +348,11 @@ def _delete_copy(store, clients, step, save, now, files):
 
 def undo_action(store, action_id, clients, now, *, files=None):
     files = files or PlaylistBackupFiles(paths.backups_dir())
-    with claim_action(store, action_id), ExitStack() as claims:
+    with ExitStack() as claims:
         action = store.actions.get_action(action_id)
         if action is not None and action.status in ("delete_pending", "delete_failed"):
             from yt_playlist.library.playlist_deletion import reconcile_deletion
-            reconcile_deletion(store, action_id, clients, now, locked=True)
+            reconcile_deletion(store, action_id, clients, now)
         action = store.actions.claim_undo(action_id, now)
         undo = json.loads(action.undo_json or "{}")
         recovery = undo.get("recovery")
@@ -260,9 +373,11 @@ def undo_action(store, action_id, clients, now, *, files=None):
                 raise ValueError("Unsupported recovery journal version. Review this action manually.")
             recovery.pop("error", None)
             recovery.pop("reason", None)
+            for step in recovery['steps']:
+                if step['kind'] == 'local_copy' and step['phase'] != 'complete':
+                    claims.enter_context(store.playlists.hold_mirror(step['playlist_id']))
+                    _prepare_local_copy(store, step)
             save()
-            for identity,remote in store.actions.target_lock_keys(action_id,'recovery'):
-                claims.enter_context(claim_deletion_target(store,identity,remote))
             target_claims = store.actions.claim_undo_targets(action_id,action.execution_token,now)
             for target_claim in target_claims:
                 claims.callback(store.actions.release_deletion,target_claim)
@@ -272,7 +387,7 @@ def undo_action(store, action_id, clients, now, *, files=None):
             for step in recovery["steps"]:
                 if step["phase"] == "complete":
                     continue
-                if step["kind"] in ("keeper", "copy") and not sources_verified:
+                if step["kind"] in ("keeper", "copy", "local_copy") and not sources_verified:
                     _verify_restored_sources(clients, recovery["steps"], files)
                     sources_verified = True
                 if step["kind"] == "keeper":
@@ -293,11 +408,20 @@ def undo_action(store, action_id, clients, now, *, files=None):
                         cancel_insertions(store, pl.id, now)
                     if step["phase"] != "remote_complete":
                         _restore(client, entry["ytm"], target, step, save)
-                    _refresh(store, client, entry["identity"], entry["ytm"], pl.title if pl else None, now)
+                    _refresh(store, client, entry["identity"], entry["ytm"], pl.title if pl else None, now,
+                             merge_local=True, expected_videos=step['target'])
                 elif step["kind"] == "backup":
                     _restore_backup(store, clients, step, now, save, files)
                 elif step["kind"] == "copy":
                     _delete_copy(store, clients, step, save, now, files)
+                elif step['kind'] == 'local_copy':
+                    # Recheck after acquiring the remote claims. A local edit
+                    # made while those claims were acquired must survive Undo.
+                    _prepare_local_copy(store, step)
+                    if step.get('ytm') is not None:
+                        _delete_copy(store, clients, step, save, now, files)
+                    else:
+                        _remove_local_copy(store, step)
                 else:
                     raise ValueError("Unsupported recovery step. Review this action before continuing.")
                 step["phase"] = "complete"

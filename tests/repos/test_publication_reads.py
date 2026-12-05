@@ -7,7 +7,7 @@ import threading
 import pytest
 
 from yt_playlist.core.store import Store
-from yt_playlist.core.model_state import ArtistModelUpdate, RecordingModelUpdate
+from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
 from yt_playlist.core import json_cache
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.rec import content_model, embedding_vectors, radio_candidate_inputs
@@ -63,7 +63,7 @@ def test_model_updates_and_related_settings_share_a_commit(tmp_path, consumer_st
         store.conn.close()
 
 
-def test_radio_inputs_are_coherent_and_reader_closes_before_decode(tmp_path, monkeypatch, consumer_store):
+def test_radio_inputs_are_coherent_and_reader_closes_after_decode(tmp_path, monkeypatch, consumer_store):
     from yt_playlist.core import recommendation_content
     store = consumer_store(tmp_path / 'radio.db')
     store.tracks.upsert_track('video', 'Song', 'Artist', None, 200)
@@ -77,18 +77,16 @@ def test_radio_inputs_are_coherent_and_reader_closes_before_decode(tmp_path, mon
     prepared_radio = PreparedRadio(store, 1)
     original_reader, connections = store._make_reader, []
 
-    def reader():
-        view = original_reader()
+    def reader(**options):
+        view = original_reader(**options)
         connections.append(view.conn)
         return view
 
     space_id = embedding_vectors.content_space_id
     # Stage outside the input reader: only the head/settings commit belongs
     # inside the deliberately pinned read.
-    from yt_playlist.rec import bundle_storage
-    policy = store.recommendations.head('home')['policy_version']
-    plan = bundle_storage.prepare(store.conn, {'_meta': {'musical_generation': 'new'}}, [],
-        external_key='coherent-new', policy_version=policy, input_revision=1, created_at=2)
+    plan = store.recommendations.prepare_bundle({'_meta': {'musical_generation': 'new'}}, [],
+        external_key='coherent-new', input_revision=1, created_at=2)
     build = store.recommendations.claim(plan)
     store.recommendations.stage(plan, build)
 
@@ -109,8 +107,7 @@ def test_radio_inputs_are_coherent_and_reader_closes_before_decode(tmp_path, mon
     def decode(encoded, *args, **kwargs):
         assert not store._lock.held_by_current_thread
         for connection in connections:
-            with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-                connection.execute('SELECT 1')
+            assert connection.execute('SELECT 1').fetchone()[0] == 1
         observations.append(True)
         return original_decode(encoded, *args, **kwargs)
 

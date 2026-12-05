@@ -77,7 +77,7 @@ def test_sparse_disjoint_memberships_have_no_candidate_pairs():
     assert state.relationships(0.5) == ([], [])
 
 
-def test_memberships_preferences_and_upload_kinds_share_a_snapshot(file_backed_store, monkeypatch):
+def test_memberships_preferences_and_video_kinds_share_a_snapshot(file_backed_store, monkeypatch):
     store = file_backed_store
     try:
         iid = store.accounts.upsert_account('main', None, True)
@@ -86,7 +86,7 @@ def test_memberships_preferences_and_upload_kinds_share_a_snapshot(file_backed_s
         track = store.tracks.upsert_track('v', 'Song', 'Artist', None, 100)
         store.playlists.set_playlist_tracks(a, [track])
         store.playlists.set_playlist_tracks(b, [track])
-        # Two uploads of one recording: unique key counts, mixed upload kinds.
+        # Two videos of one recording: unique key counts, mixed video kinds.
         other = store.tracks.upsert_track('v-other', 'Song', 'Artist', None, 100)
         with store.conn:
             recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (track,)).fetchone()[0]
@@ -130,7 +130,7 @@ def test_page_and_home_summary_share_one_analysis(store, monkeypatch):
         return memberships(repo)
 
     def no_individual_reads(*args):
-        pytest.fail('Cleanup must reuse bulk membership and upload kinds')
+        pytest.fail('Cleanup must reuse bulk membership and video kinds')
 
     monkeypatch.setattr(type(store.playlists), 'cleanup_memberships', bulk)
     monkeypatch.setattr(type(store.playlists), 'get_playlist_track_keys', no_individual_reads)

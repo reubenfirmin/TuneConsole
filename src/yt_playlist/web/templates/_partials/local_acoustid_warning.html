@@ -1,0 +1,13 @@
+{% if local_acoustid_needed %}
+<aside class="notice banner local-music-warning" aria-labelledby="local-music-warning-title">
+  <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor"
+       stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3 2 21h20L12 3Z M12 10v4 M12 17h.01"/>
+  </svg>
+  <div class="banner-body">
+    <strong id="local-music-warning-title">AcoustID needs setup</strong>
+    <div>Connect AcoustID to identify your local tracks by sound.</div>
+  </div>
+  <a class="btn btn-ghost" href="/setup?tab=enrichment#setup-acoustid">Set up AcoustID</a>
+</aside>
+{% endif %}

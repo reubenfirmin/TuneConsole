@@ -1,0 +1,4 @@
+{% if spotify_history is defined and spotify_history.unresolved_days %}
+<p class="section-note">{{ spotify_history.unresolved_days }} older Spotify listening records lack a confirmed
+  local date, so they are excluded from recommendations.</p>
+{% endif %}

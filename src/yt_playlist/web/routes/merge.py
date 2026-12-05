@@ -31,7 +31,9 @@ def build(ctx) -> APIRouter:
         return ctx.merge_drafts().members_tracks(ids)
 
     def _draft(ids, members, *, return_to=None):
-        return ctx.merge_drafts().draft(ids, members, return_to=return_to)
+        # Opening the editor may create its saved draft. The page remains a
+        # query-only reader; this specific mutation belongs to the coordinator.
+        return ctx.work.command(ctx.merge_drafts().draft, ids, members, return_to=return_to)
 
     def _view(request, ids, members, tracks, draft):
         draft_params = json.loads(draft.params_json)
@@ -58,28 +60,64 @@ def build(ctx) -> APIRouter:
         if not (ret.startswith("/") and not ret.startswith("//")):
             ret = "/cleanup"
         draft = _draft(ids, members, return_to=ret)
-        return templates.TemplateResponse(request, "editor.html", _view(request, ids, members, tracks, draft))
+        view = _view(request, ids, members, tracks, draft)
+        job = ctx.jobs.latest('merge_update', ids)
+        view['merge_job_url'] = f'/merge/update?job_id={job.id}' if job and not job.done else ''
+        return templates.TemplateResponse(request, "editor.html", view)
 
     @router.post("/merge/update")
     async def merge_update(request: Request):
-        # Mutate one field of the draft and re-render the editor body.
+        # Admit the entire edit without waiting for the coordinator's writer.
         ids = _ids(request.query_params.get("ids", ""))
-        mt = _members_tracks(ids)
-        if mt is None:
-            raise HTTPException(status_code=404, detail="merge no longer available")
-        members, tracks = mt
-        draft = _draft(ids, members)
         form = await request.form()
-        draft = ctx.merge_drafts().update(draft, members, tracks, form.get('field', ''), form.get('value', ''))
+        job = ctx.jobs.create(kind='merge_update')
+        job.parameters = ids
+
+        def completed(future):
+            try:
+                job.result = future.result()
+            except Exception:  # noqa: BLE001
+                logger.exception('Merge draft update failed: job=%s', job.id)
+                job.outcome = 'failed'
+            else:
+                job.outcome = 'complete'
+            finally:
+                job.done = True
+
+        try:
+            future = ctx.work.submit(ctx.merge_drafts().change, ids,
+                                     form.get('field', ''), form.get('value', ''))
+        except Exception:  # noqa: BLE001
+            logger.exception('Merge draft update admission failed: job=%s', job.id)
+            job.outcome, job.done = 'failed', True
+            return Response(status_code=503)
+        future.add_done_callback(completed)
+        status_url = f'/merge/update?job_id={job.id}'
+        return JSONResponse({'job_id': job.id, 'status_url': status_url}, status_code=202,
+                            headers={'Location': status_url, 'Cache-Control': 'no-store'})
+
+    @router.get('/merge/update')
+    async def merge_update_status(request: Request, job_id: int | None = None):
+        # Polls read only the job registry, even while the database writer is busy.
+        job = (ctx.jobs.get(job_id) if job_id is not None else
+               ctx.jobs.latest('merge_update', _ids(request.query_params.get('ids', ''))))
+        headers = {'Cache-Control': 'no-store'}
+        if job is None or job.kind != 'merge_update':
+            return Response(status_code=404, headers=headers)
+        if not job.done:
+            return JSONResponse({'status': 'pending'}, status_code=202, headers=headers)
+        if job.outcome != 'complete':
+            return JSONResponse({'status': 'failed'}, headers=headers)
+        members, tracks, draft = job.result
         return templates.TemplateResponse(request, "_partials/merge_body.html",
-                                          _view(request, ids, members, tracks, draft))
+            _view(request, job.parameters, members, tracks, draft), headers=headers)
 
     @router.post("/merge/apply")
     def merge_apply(request: Request):
         # Apply the N-way editor: set the kept playlist(s) to the draft's included tracks, in order.
         ids = _ids(request.query_params.get("ids", ""))
         try:
-            s, draft_params = ctx.merge_drafts().apply(ids)
+            s, draft_params = ctx.work.command(ctx.merge_drafts().apply, ids)
         except PlaylistWriteUnconfirmed:
             logger.exception("merge/apply unconfirmed")
             return Response(status_code=503, headers={"HX-Reswap": "none"})
@@ -110,14 +148,14 @@ def build(ctx) -> APIRouter:
         # returning JSON so the row can be removed without a page reload. The remote verify in
         # execute_planned makes rapid-fire deletes safe (refuses if the kept copy lacks a track).
         try:
-            title = ctx.ops().delete_dupe(source, target)
+            title = ctx.work.command(ctx.ops().delete_dupe, source, target)
         except ActionInputError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
         except Exception:  # noqa: BLE001
             logger.exception("inline dupe delete failed")
             return JSONResponse({"ok": False}, status_code=503)
         # no page reload on this path, so keep the home card's cached pending-cleanup icons honest
-        refresh_cleanup(store, now_fn())
+        ctx.work.command(refresh_cleanup, store, now_fn())
         return JSONResponse({"ok": True, "deleted": title})
 
     @router.post("/dupe/keep-one")
@@ -125,7 +163,7 @@ def build(ctx) -> APIRouter:
         # Collapse a cluster of identical playlists to one: delete every other copy with the same
         # track set, each remote-verified against the keeper. One click resolves the whole group.
         try:
-            _deleted, errors = ctx.ops().keep_one(keep)
+            _deleted, errors = ctx.work.command(ctx.ops().keep_one, keep)
         except ActionInputError as exc:
             return _outcome(request, f'keep-outcome-{keep}', exc)
         except Exception:  # noqa: BLE001
@@ -141,26 +179,26 @@ def build(ctx) -> APIRouter:
     @router.post("/playlist/delete-empty")
     def delete_empty(request: Request, playlist: int = Form(...)):
         try:
-            ctx.ops().delete_empty(playlist)
+            ctx.work.command(ctx.ops().delete_empty, playlist)
         except ActionInputError as exc:
             return _outcome(request, f'empty-outcome-{playlist}', exc)
         except Exception:  # noqa: BLE001
             logger.exception("delete-empty failed")
             return Response(status_code=503, headers={"HX-Reswap": "none"})
         # no page reload on this path, so keep the home card's cached pending-cleanup icons honest
-        refresh_cleanup(store, now_fn())
+        ctx.work.command(refresh_cleanup, store, now_fn())
         return HTMLResponse("")   # htmx fades + removes the row
 
     @router.post("/playlist/forget-empty")
     def forget_empty(request: Request, playlist: int = Form(...)):
         try:
-            ctx.ops().forget_empty(playlist)
+            ctx.work.command(ctx.ops().forget_empty, playlist)
         except ActionInputError as exc:
             return _outcome(request, f'empty-outcome-{playlist}', exc)
         except Exception:  # noqa: BLE001
             logger.exception("forget-empty failed")
             return Response(status_code=503, headers={"HX-Reswap": "none"})
-        refresh_cleanup(store, now_fn())
+        ctx.work.command(refresh_cleanup, store, now_fn())
         return HTMLResponse("")
 
     @router.get("/dupe/{a}/{b}")

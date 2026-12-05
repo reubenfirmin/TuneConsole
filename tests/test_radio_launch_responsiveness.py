@@ -7,6 +7,7 @@ import pytest
 
 from tests.radio_session_support import (
     completed_poc as poc, completed_radio_schema, completed_radio_store,
+    uncontended_poc, run_monitor,
 )
 from tests.store_fixture_support import without_query_timing
 
@@ -22,7 +23,6 @@ def disable_periodic_library_sync():
 @pytest.mark.parametrize('stop', [False, True])
 def test_initial_direction_planning_keeps_status_and_stop_available(poc, monkeypatch, stop):
     controller, remote, frames, workers, songs = poc
-    priority = controller.ctx.store.priority
     # The same request must remain cancellable before it has a Session, too.
     # Hold resolution of the selected song before the remote write.
     resolve = controller.launch.resolve_known
@@ -40,7 +40,6 @@ def test_initial_direction_planning_keeps_status_and_stop_available(poc, monkeyp
                 starting = pool.submit(controller.start, songs[0]['video_id'])
                 try:
                     assert loading.wait(3)
-                    assert priority._foreground == 1
                     state = pool.submit(controller.state).result(.5)
                     assert state['starting'] and controller.session is None
                     assert pool.submit(controller.stop).result(.5)['ok']
@@ -92,7 +91,6 @@ def test_initial_direction_planning_keeps_status_and_stop_available(poc, monkeyp
                 starting = pool.submit(pending_start)
                 try:
                     assert writing.wait(3)
-                    assert priority._foreground == 1
                     assert controller.ctx.store.radio_checkpoints.pending_seeded_launch() is not None
                     stopped = pool.submit(controller.stop).result(.5)
                     assert stopped['ok'] and stopped['stopping'] and not stopped['active']
@@ -121,7 +119,7 @@ def test_initial_direction_planning_keeps_status_and_stop_available(poc, monkeyp
     assert frames == [handoff]
     session = controller.session
     assert not session.playback_confirmed and session.wake.is_set()
-    (monitor,), monitor_args = next(worker for worker in workers if worker[1]['name'] == 'radio-session')
+    assert any(options['name'].startswith('radio-session-') for _, options in workers)
     bridge = controller.ctx.bridge
     bridge.now_playing = {'video_id': seed, 'playlist_ytm_id': 'PLSESSION',
                           'paused': False, 'position': 1, 'duration': 300}
@@ -133,12 +131,10 @@ def test_initial_direction_planning_keeps_status_and_stop_available(poc, monkeyp
     def poll(_timeout):
         bridge.connected = next(connected)
 
-    monkeypatch.setattr(session.wake, 'wait', poll)
     with ThreadPoolExecutor(2) as pool:
-        observing = pool.submit(monitor, *monitor_args['args'])
+        observing = pool.submit(run_monitor, controller, session, before_turn=poll)
         try:
             assert entered.wait(3)
-            assert priority._foreground == 0
             assert session.playback_confirmed and session.furthest == 0
             assert frames == [handoff]
             original = session.directions
@@ -156,3 +152,42 @@ def test_initial_direction_planning_keeps_status_and_stop_available(poc, monkeyp
     else:
         assert session.directions is not original
         assert controller.status()['directions']
+
+
+@pytest.mark.parametrize('paused', [False, True])
+def test_seeded_streams_are_visible_before_queue_readback(uncontended_poc, monkeypatch, paused):
+    controller, remote, frames, _, _ = uncontended_poc
+    offer = controller.seeds()
+    seed = offer['tracks'][0]['video_id']
+    assert controller.start(seed, menu_id=offer['menu_id'])['ok']
+    session = controller.session
+    assert session.seeded_launch and remote.ids == [seed]
+    bridge = controller.ctx.bridge
+    bridge.now_playing = {
+        'video_id': seed, 'playlist_ytm_id': session.playlist,
+        'paused': False, 'position': 3, 'duration': 240,
+    }
+    bridge.now_playing_seen_at = time.monotonic()
+    controller.listening.observe(session)
+    bridge.now_playing['paused'] = paused
+    controller.listening.observe(session)
+    assert session.playback_confirmed and session.furthest == 0
+
+    append = controller.mutations.append
+    before_append = []
+
+    def inspect(*args):
+        before_append.append(controller.status())
+        return append(*args)
+
+    monkeypatch.setattr(controller.mutations, 'append', inspect)
+    controller.advance(session)
+
+    state = before_append[0]
+    assert state['active'] and state['playlist_id'] == session.playlist
+    assert [track['video_id'] for track in state['tracks']] == [seed]
+    assert len(state['directions']) == 4
+    assert all(branch['tracks'] for branch in state['directions'])
+    assert not any(track['saved'] for branch in state['directions'] for track in branch['tracks'])
+    assert len(remote.ids) == 3 and remote.ids[0] == seed
+    assert len(frames) == 1 and bridge.now_playing['paused'] is paused

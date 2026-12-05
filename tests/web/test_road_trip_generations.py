@@ -10,6 +10,8 @@ from tests.web.test_road_trip_routes import road_trip_schema as _pristine_curren
 from yt_playlist.rec import road_trip
 from yt_playlist.controllers.road_trip_acquisition import RoadTripAcquisition
 from yt_playlist.controllers.road_trip_transitions import RoadTripTransitions
+from yt_playlist.core.activity import Activity
+from yt_playlist.core.worker_coordinator import BACKGROUND, checkpoint
 from yt_playlist.web.routes import road_trip as routes
 from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import (
@@ -18,6 +20,17 @@ from tests.store_fixture_support import (
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
+
+
+def deferred_workers(monkeypatch):
+    workers = []
+
+    def start(work, target):
+        # Control admission timing while retaining the real background role.
+        workers.append(lambda: work.coordinator.call(target, name='road trip', priority=BACKGROUND))
+
+    monkeypatch.setattr(Activity, 'start_worker', start)
+    return workers
 
 
 @pytest.fixture(autouse=True)
@@ -39,10 +52,9 @@ def generation_routes(monkeypatch, without_metadata_providers):
 @pytest.mark.parametrize('phase', ['theirs', 'mine'])
 def test_slow_worker_cannot_replace_or_finish_newer_work(store, monkeypatch, replacement, old_failure, phase):
     _stub_pools(monkeypatch, store)
+    workers = deferred_workers(monkeypatch)
     client, _ = _app(store)
     rid = _recipe(store)
-    workers = []
-    monkeypatch.setattr(routes, '_spawn', workers.append)
     if phase == 'mine':
         start = RoadTripTransitions.start
 
@@ -62,7 +74,10 @@ def test_slow_worker_cannot_replace_or_finish_newer_work(store, monkeypatch, rep
     def paused(owner, state, *args):
         if state['generation'] == first['generation']:
             entered.set()
-            assert release.wait(5)
+            # Model the provider wait's explicit safe handoff, so the urgent
+            # replacement executes before this same acquisition resumes.
+            while not release.wait(.025):
+                checkpoint()
             if old_failure:
                 raise RuntimeError('Old acquisition failed')
         return acquire(owner, state, *args)
@@ -133,10 +148,9 @@ def test_overlapping_edits_invalidate_queued_workers_and_current_failure_settles
     # coordination is a completed lower input; draft SQL and files stay real.
     store = uncontended_file_consumer_store
     _stub_pools(monkeypatch, store)
+    workers = deferred_workers(monkeypatch)
     client, _ = _app(store)
     rid = _recipe(store)
-    workers = []
-    monkeypatch.setattr(routes, '_spawn', workers.append)
     client.post(f'/road_trip/recipes/{rid}/build')
     for pct in (20, 60, 80):
         client.post('/road_trip/recipes', data=_recipe_form(store, rid, own_pct=100-pct, familiarity_pct=pct))
@@ -164,7 +178,7 @@ def test_overlapping_edits_invalidate_queued_workers_and_current_failure_settles
         assert response.status_code == 200
         assert 'Current acquisition failed' not in response.text
         assert "Couldn't finish adding their tracks" in response.text
-        assert 'Save to YouTube' in response.text and 'Shuffle' in response.text
+        assert 'Save playlist' in response.text and 'Shuffle' in response.text
         assert store.road_trip.get_road_trip_draft(rid) == done
     assert client.app.state.ctx.work.wait(0)
 
@@ -183,7 +197,7 @@ def test_repository_rejects_old_revision_and_deleted_draft(native_sql_calls, sto
 
 
 @pytest.mark.parametrize('replacement', ['build', 'balance', 'delete', 'delete-recipe'])
-def test_remote_save_completion_does_not_replace_newer_or_deleted_draft(native_sql_calls, store, monkeypatch, replacement):
+def test_stale_local_save_does_not_replace_newer_or_deleted_draft(native_sql_calls, store, monkeypatch, replacement):
     from types import SimpleNamespace
     from yt_playlist.core.activity import Activity
     from yt_playlist.library.road_trip_composition import drafts
@@ -205,13 +219,15 @@ def test_remote_save_completion_does_not_replace_newer_or_deleted_draft(native_s
     else:
         owner.delete(rid, recipe=replacement == 'delete-recipe')
     newer = store.road_trip.get_road_trip_draft(rid)
-    owner.saved(rid, saving, 'saved-old-picks')
+    created = []
+    assert owner.save_playlist(rid, saving, lambda: created.append(True)) is None
+    assert not created
     assert store.road_trip.get_road_trip_draft(rid) == newer
     recipe = store.road_trip.get_road_trip_recipe(rid)
     if replacement == 'delete-recipe':
         assert recipe is None
     else:
-        assert recipe['last_playlist_id'] == 'saved-old-picks'
+        assert recipe['last_playlist_id'] is None
     owner.delete(rid)
     for worker in workers:
         worker()

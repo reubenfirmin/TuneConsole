@@ -5,7 +5,7 @@ import json
 import pytest
 
 from tests.audio_vibe_fixture_support import (
-    assert_only_playback_annotations, disable_periodic_library_sync, qualify_related_predictions, specialist_store)
+    assert_only_playback_annotations, disable_periodic_library_sync, scored_fits, specialist_store)
 from tests.rec.test_vibe_prediction import catalog_track as track, drain, fits
 from tests.test_audio_vibe_cruise import samples
 from yt_playlist.core import features
@@ -169,7 +169,6 @@ def test_missing_metadata_still_uses_relax(store):
 
 def test_bounded_rollout_propagates_one_recording_preserves_history_and_rolls_back(specialist_store, tmp_path, monkeypatch):
     store = specialist_store
-    qualify_related_predictions(monkeypatch, 'relax')
     _tid, own = track(store, 'observed_song')
     _tid, neighbour = track(store, 'neighbour')
     _tid, unrelated = track(store, 'unrelated', artist='Another artist')
@@ -203,10 +202,11 @@ def test_bounded_rollout_propagates_one_recording_preserves_history_and_rolls_ba
     assert 'relax' not in fits(store, unrelated)
     for key in keys:
         after = fits(store, key)
-        assert {vibe: fit for vibe, fit in after.items() if vibe != 'relax'} == before[key]
+        assert scored_fits(after, exclude=('relax',)) == scored_fits(before[key])
         assert musical_character.intensity_evidence({'musical': active[key]}) == musical_character.intensity_evidence(
             {'musical': old_profiles[key]})
-        assert home_vibe.affinity({'key': key}, 'relax', active) == after.get('relax', {}).get('score', .5)
+        expected = {own: .9, neighbour: .5 + (.9 - .5) / 3, unrelated: None}[key]
+        assert home_vibe.affinity({'key': key}, 'relax', active) == pytest.approx(expected)
     active_stamp = vibe_preparation.version()
     controlled(tmp_path, .3)
     assert vibe_preparation.version() != active_stamp
@@ -225,7 +225,7 @@ def test_bounded_rollout_propagates_one_recording_preserves_history_and_rolls_ba
     restored = musical_character.load(store, keys)
     for key in keys:
         assert fits(store, key) == before[key]
-        assert home_vibe.affinity({'key': key}, 'relax', restored) == .5
+        assert home_vibe.affinity({'key': key}, 'relax', restored) is None
     store.conn.set_trace_callback(None)
     assert store.audio_vibes.feedback(rows[0]['run_id']) == feedback
     assert_only_playback_annotations(statements)

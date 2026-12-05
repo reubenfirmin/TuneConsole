@@ -3,7 +3,7 @@
   <div id="song-action-menu" class="song-action-menu" x-ref="menu" popover="auto"
        role="menu" aria-label="Song actions" @toggle="menuToggled($event)"
        @keydown="menuKey($event)">
-    <button type="button" role="menuitem" @click="play()">Play on YouTube Music</button>
+    <button type="button" role="menuitem" @click="play()">Play</button>
     <button type="button" role="menuitem" @click="similar()">Songs like this</button>
     <button type="button" role="menuitem" :disabled="readOnly" @click="openDialog('create')">Create playlist from song</button>
     <button type="button" role="menuitem" :disabled="readOnly" @click="openDialog('add')">Add song to playlist</button>
@@ -11,8 +11,19 @@
       <small class="song-edit-note" x-show="metadataPending">Edit not confirmed</small>
     </button>
     <a role="menuitem" :href="trackUrl(song)">Track details</a>
+    <template x-if="context.source_link">
+      <button id="song-source-link-action" type="submit" role="menuitem" :form="context.source_link.form_id"
+              :disabled="readOnly" @click="closeMenu()"
+              x-text="context.source_link.action === 'undo' ? 'Undo unlink' : 'Unlink'"></button>
+    </template>
+    <template x-if="context.local_id">
+      <button type="button" role="menuitem" @click="reviewLocal()">Review identification</button>
+    </template>
+    <button type="button" role="menuitem" :disabled="readOnly"
+            @click="closeMenu(); $dispatch('command-run-open', {tracks: [song]})">Run command</button>
     <template x-if="context.playlist">
       <div role="group" aria-label="This playlist">
+        <button type="button" role="menuitem" x-show="context.source_editable" :disabled="readOnly" @click="localAction('chooseSource')">Choose audio source</button>
         <button type="button" role="menuitem" @click="localAction('findAlternates')">Find alternate versions</button>
         <button type="button" role="menuitem" class="danger" @click="localAction('removeTrack')">Remove from playlist</button>
       </div>
@@ -50,12 +61,8 @@
         </button>
       </header>
       <div class="song-dialog-track">
-        <div class="song-dialog-art" aria-hidden="true">
-          <svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="25"/><circle cx="32" cy="32" r="18"/><circle cx="32" cy="32" r="8"/><circle cx="32" cy="32" r="2"/></svg>
-          <template x-if="song.thumbnail && !artworkFailed">
-            <img :src="song.thumbnail" alt="" referrerpolicy="no-referrer" @error="artworkFailed = true">
-          </template>
-        </div>
+        {% from '_partials/thumbnails.html' import track_thumbnail %}
+        {{ track_thumbnail('song.thumbnail', 'song.title', dynamic=true, song='song', css='song-dialog-art') }}
         <div class="song-dialog-track-copy">
           <strong x-show="!result" x-text="song.title"></strong>
           <h2 id="song-playlist-result-title" x-show="result" x-text="result?.title"></h2>
@@ -78,6 +85,12 @@
           <button type="button" class="song-metadata-restore"
                   x-show="originals.artist != null && metadata.artist !== originals.artist"
                   @click="metadata.artist = originals.artist">Restore original artist</button>
+          <label class="song-dialog-label" x-show="song.recording_id || song.local_id">Album
+            <input type="text" x-model="metadata.album" maxlength="1000" autocomplete="off">
+          </label>
+          <button type="button" class="song-metadata-restore"
+                  x-show="(song.recording_id || song.local_id) && originals.album != null && metadata.album !== originals.album"
+                  @click="metadata.album = originals.album">Restore original album</button>
           <div class="song-metadata-pair">
             <label class="song-dialog-label">Genre
               <input type="text" x-model="metadata.genre" maxlength="80" list="song-metadata-genres" autocomplete="off">
@@ -116,7 +129,7 @@
           <div class="song-playlist-options" role="group" aria-label="Choose a playlist">
             <template x-for="playlist in matches()" :key="playlist.id">
               <label class="song-playlist-option" :class="{ 'is-selected': String(playlist.id) === selected }">
-                <input type="radio" name="song-destination" :value="String(playlist.id)" x-model="selected"
+                <input type="radio" name="song-destination" :value="String(playlist.id)" x-model="selected" @change="conflictPlaylist = ''; error = ''"
                        :disabled="busy || playlist.already_present">
                 <span><strong x-text="playlist.title"></strong>
                   <small x-show="multipleIdentities" x-text="playlist.identity"></small></span>
@@ -133,13 +146,14 @@
       <p class="song-dialog-note" x-show="result?.guidance" x-text="result?.guidance"></p>
       <footer class="song-dialog-actions">
         <button type="button" class="btn-ghost" @click="closeDialog()" :disabled="busy && mode !== 'metadata'" x-text="result ? 'Done' : 'Cancel'"></button>
-        <button type="submit" class="btn-primary" x-show="!result"
+        <button type="button" class="btn-primary" x-show="!result && mode === 'add' && conflictPlaylist && selected === conflictPlaylist"
+                @click="submit(true)" :disabled="busy">Add anyway</button>
+        <button type="submit" class="btn-primary" x-show="!result && !(mode === 'add' && conflictPlaylist && selected === conflictPlaylist)"
                 :disabled="busy || loading || (mode === 'metadata' ? !metadataLoaded || (!metadataNeedsCheck && !metadata.title.trim()) : mode === 'create' ? !name.trim() : !selected)"
                 x-text="busy ? (metadataNeedsCheck ? 'Checking…' : 'Saving…') : mode === 'metadata' ? (metadataNeedsCheck ? 'Check saved changes' : 'Save changes') : mode === 'create' ? 'Create playlist' : 'Add song'"></button>
         <a class="btn-ghost" x-show="result?.recovery_url" :href="result?.recovery_url">Action Log and recovery</a>
         <a class="btn btn-primary" x-show="result" x-ref="resultLink" :href="result?.url">
           <span x-text="result?.status === 'partial' ? 'Review playlist' : 'Open playlist'"></span>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
         </a>
       </footer>
     </form>

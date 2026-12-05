@@ -1,6 +1,6 @@
 """Retire disposable TV output without resolving artists or remote receipts."""
-from . import tv_artwork_state
-from .tv_recommendation_state import save_pool
+from yt_playlist.repos import tv_artwork_state
+from yt_playlist.repos.tv_recommendation_state import save_pool
 
 
 def clear_disposable(conn):

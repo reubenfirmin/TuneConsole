@@ -46,8 +46,10 @@ def test_in_flight_answer_cannot_enter_corrected_recording_or_completed_reuse(st
     assert store.enrichment_state.enrichment_provider_state(recording) == {}
     assert store.enrichment_state.metadata_observations('correct|artist') == []
     assert store.tracks.get_track_audio(target)[1] is None
-    assert not store.conn.execute('SELECT 1 FROM provider_attempts WHERE recording_id=?', (recording,)).fetchone()
-    assert store.conn.execute('SELECT last_enriched_at FROM recordings WHERE id=?', (recording,)).fetchone()[0] is None
+    assert not store.enrichment_state.enrichment_attempts('correct|artist')
+    # The target was already completed before this stale answer arrived.
+    # Reassociation must preserve that completion without accepting the answer.
+    assert store.tracks.track_detail('target')['last_enriched_at'] == 100
     assert any(event.get('fully_attempted') is False for event in events)
     healthy = provider(lambda track, store: EnrichmentResult('acousticbrainz', {'bpm': 120}))
     assert run(store, original, healthy, now=10000)
@@ -62,7 +64,8 @@ def test_exception_after_reassociation_does_not_create_wrong_subject_retry_state
         move(store, target)
         raise TimeoutError('old lookup failed')
     assert run(store, original, provider(probe)) == []
-    assert not store.conn.execute('SELECT 1 FROM provider_attempts').fetchone()
+    assert not store.enrichment_state.enrichment_attempts('wrong|artist')
+    assert not store.enrichment_state.enrichment_attempts('correct|artist')
     assert not store.enrichment_state.enrichment_cooldowns()
 
 
@@ -77,7 +80,8 @@ def test_stale_admitted_job_is_requeued_without_retargeting_its_completion_id(st
     source = provider(unexpected)
     assert run_waterfall(store, [admitted], [{'name': 'acousticbrainz', 'enabled': True}], lambda event: None,
                          registry={'acousticbrainz': source}) == []
-    assert not store.conn.execute('SELECT 1 FROM provider_attempts').fetchone()
+    assert not store.enrichment_state.enrichment_attempts('wrong|artist')
+    assert not store.enrichment_state.enrichment_attempts('correct|artist')
 
 
 def test_reassociation_between_result_publication_and_attempt_keeps_evidence_on_original(store):
@@ -95,15 +99,13 @@ def test_reassociation_between_result_publication_and_attempt_keeps_evidence_on_
             move(store, target)
         return False
     assert run(store, original, provider(probe, tripped=tripped)) == []
-    # Catalog readers follow the correction redirect; captured deliveries must
-    # still name the recording that supplied their inputs.
-    from yt_playlist.core import metadata_native
-    rows = store.conn.execute('SELECT o.id,d.input_recording_id FROM native_metadata_observations o '
-                              'JOIN metadata_deliveries d ON d.id=o.delivery_id').fetchall()
-    assert [(row['input_recording_id'], metadata_native.read(store.conn, row['id'])['value'])
-            for row in rows] == [(old, .9)]
+    observations = store.enrichment_state.metadata_observations('wrong|artist')
+    assert [(row['recording_id'], row['field'], row['value']) for row in observations] == [
+        (old, 'danceability', .9)]
+    assert not store.enrichment_state.metadata_observations('correct|artist')
     assert store.tracks.get_track_audio(target)[1] is None
-    assert not store.conn.execute('SELECT 1 FROM provider_attempts').fetchone()
+    assert not store.enrichment_state.enrichment_attempts('wrong|artist')
+    assert not store.enrichment_state.enrichment_attempts('correct|artist')
 
 
 def test_artwork_lookup_cannot_publish_after_recording_correction(store, monkeypatch):

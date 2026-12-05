@@ -1,5 +1,5 @@
 """Batch display keys retain identity semantics without rescanning aliases per artist."""
-from yt_playlist.core import artists
+from yt_playlist.repos import artist_catalog as artists
 
 
 def test_bulk_public_keys_preserve_alias_ambiguity_redirects_and_missing_ids(store, monkeypatch):

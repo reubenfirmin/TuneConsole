@@ -12,8 +12,16 @@ function initVizTooltip() {
     + '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 
   function cancelHide() { clearTimeout(hideTimer); }
-  function scheduleHide() { clearTimeout(hideTimer); hideTimer = setTimeout(hide, 240); }
+  function scheduleHide() { clearTimeout(hideTimer); hideTimer = setTimeout(dismiss, 240); }
   function hide() { if (tip) tip.classList.remove('on'); current = null; }
+  function dismiss() {
+    if (current?.contains(document.activeElement)) {
+      const r = current.getBoundingClientRect();
+      place({clientX: r.right, clientY: r.top});
+      return;
+    }
+    hide();
+  }
 
   function ensure() {
     if (!tip) {
@@ -23,7 +31,7 @@ function initVizTooltip() {
       // Interactive: the cursor can leave the source and move INTO the tip (to click copy)
       // without it vanishing.
       tip.addEventListener('mouseenter', cancelHide);
-      tip.addEventListener('mouseleave', hide);
+      tip.addEventListener('mouseleave', dismiss);
       tip.addEventListener('click', (e) => {
         const btn = e.target.closest('.vt-copy');
         if (!btn || !navigator.clipboard) return;
@@ -101,9 +109,11 @@ function initVizTooltip() {
     const el = e.target.closest && e.target.closest('[data-tip]');
     if (el && el === current && !el.contains(e.relatedTarget)) scheduleHide();
   });
-  // A scroll or htmx swap can pull the hovered element out from under the cursor.
-  document.addEventListener('scroll', hide, true);
-  document.body.addEventListener('htmx:beforeSwap', hide);
+  // Scrolling can move a hovered mark away, but keyboard focus still owns its readout.
+  document.addEventListener('scroll', dismiss, true);
+  document.body.addEventListener('htmx:afterSwap', () => {
+    if (current && !current.isConnected) hide();
+  });
 }
 window.addEventListener('DOMContentLoaded', initVizTooltip);
 

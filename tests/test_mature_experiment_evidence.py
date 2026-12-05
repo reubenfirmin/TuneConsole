@@ -168,7 +168,7 @@ def test_restored_then_completed_copy_matches_independent_full_production(comple
     assert all(arm['clusters'] == arm['impressions'] == 100 and arm['powered']
                for arm in actual['live'].values())
     assert memory_consumer.player_events.player_events_since(0) == independent_producer.player_events.player_events_since(0)
-    sql = ('SELECT request_id,surface,lane,mode_id,identity_key,rank,score,model_version,provenance,served_at '
+    sql = ('SELECT request_id,surface,lane,mode_id,identity_key,rank,score,provenance,served_at '
            'FROM rec_served_impressions ORDER BY request_id')
     assert list(map(tuple, memory_consumer.conn.execute(sql))) == list(map(tuple, independent_producer.conn.execute(sql)))
     for store in (memory_consumer, independent_producer):

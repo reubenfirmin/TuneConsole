@@ -77,7 +77,8 @@ def test_tokens_resolve_at_runtime(page, live_app):
     assert bridged["palette"]["a"] == "rgba(255, 182, 40, 1)", bridged
 
     # 4. no stylesheet failed to load
-    assert page.evaluate("() => [...document.styleSheets].length") >= 3
+    expect(page.locator('head link[rel="stylesheet"]')).to_have_count(1)
+    assert page.evaluate("() => [...document.styleSheets].filter(sheet => sheet.href).length") == 1
 
     # 5. the current text-only brand renders after the identity refresh
     assert page.get_by_role("link", name="TuneConsole home").is_visible()

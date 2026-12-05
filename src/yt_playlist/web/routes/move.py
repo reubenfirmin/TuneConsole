@@ -1,6 +1,6 @@
 """Copy or move selected playlists between identities."""
 from fastapi import APIRouter, Form, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from yt_playlist.web.context import Ctx
 
@@ -39,8 +39,11 @@ def build(ctx) -> APIRouter:
 
     @router.get("/move")
     def move_page(request: Request):
+        panel = _panel_context()
+        if len(panel['identities']) < 2:
+            return RedirectResponse('/cleanup')
         return templates.TemplateResponse(request, "move.html", {
-            **_panel_context(),
+            **panel,
             "flash": request.query_params.get("flash"),
         })
 

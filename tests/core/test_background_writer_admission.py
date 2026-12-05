@@ -8,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core.activity import cancellable_work, check_cancellable_work, WorkClosing
-from yt_playlist.core import provider_frontiers
+from yt_playlist.core.activity import Activity, cancellable_work, WorkClosing
+from yt_playlist.core.read_role import background_reads
+from yt_playlist.repos import provider_frontiers
 from yt_playlist.core import db_writes
 from yt_playlist.rec import group_roots
 
@@ -64,10 +65,14 @@ def test_contended_background_entry_point_leaves_foreground_available(database, 
         blocker = stack.enter_context(closing(sqlite3.connect(store._db_path)))
         blocker.execute('BEGIN IMMEDIATE')
         def background():
-            with store.priority.background(check_cancellable_work):
+            with background_reads():
                 return run()
-        with ThreadPoolExecutor(1) as workers:
-            pending = workers.submit(background)
+        work = Activity()
+        work.coordinator.writer = store
+        with ExitStack() as runner:
+            runner.callback(work.coordinator.join, 5)
+            runner.callback(work.coordinator.shutdown)
+            pending = work.start_worker(background)
             deadline = time.monotonic() + 2
             while not attempted.is_set() and not pending.done() and time.monotonic() < deadline:
                 time.sleep(.001)
@@ -76,11 +81,12 @@ def test_contended_background_entry_point_leaves_foreground_available(database, 
                 assert attempted.is_set() or pending.done()
                 if kind == 'snapshot':
                     assert attempted.is_set() and not pending.done()
-                    assert store.settings.get_setting('result') is None
+                    with store.read_view() as reader:
+                        assert reader.settings.get_setting('result') is None
                 for _ in range(8):
                     started = time.monotonic()
-                    with store._lock:
-                        assert store.conn.execute('SELECT 1').fetchone()[0] == 1
+                    with store.read_view() as reader:
+                        assert reader.conn.execute('SELECT 1').fetchone()[0] == 1
                     latencies.append(time.monotonic() - started)
                 record_property('foreground_seconds', latencies)
                 assert max(latencies) < 1
@@ -120,7 +126,7 @@ def test_contended_background_unit_cancels_or_times_out_without_partial_output(d
             blocker.execute('BEGIN IMMEDIATE')
             started = time.monotonic()
             with pytest.raises(WorkClosing if ending == 'cancel' else sqlite3.OperationalError):
-                with cancellable_work(stopped.is_set), store.priority.background(check_cancellable_work):
+                with cancellable_work(stopped.is_set), background_reads():
                     run()
             assert time.monotonic() - started < (1 if ending == 'cancel' else 2)
         if ending == 'timeout':

@@ -32,8 +32,7 @@ def test_play_facet_leans_isolates_plays(store):
     assert top.startswith("genre:")
     assert leans[top] == pytest.approx(3.0)
     rec_params.set_param(s, "play_transient_w", .8)
-    rec_params.set_param(s, "recent_play_limit", 5)
-    assert transient.play_facet_leans(s, now)[top] == pytest.approx(4.0)
+    s.settings.set_setting(rec_params.SETTING_PREFIX + "recent_play_limit", "5")
+    assert transient.play_facet_leans(s, now)[top] == pytest.approx(8.0)
     rec_params.reset_param(s, "play_transient_w")
-    rec_params.reset_param(s, "recent_play_limit")
     assert transient.play_facet_leans(s, now) == leans

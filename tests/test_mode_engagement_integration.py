@@ -12,7 +12,7 @@ from tests.home_fixture_support import home_page_bytecode, home_routes_only, ser
 from tests.playlist_fixture_support import remote_catalog
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store
-from yt_playlist.library import live_plays, player_events, playlist_generated
+from yt_playlist.library import live_plays, player_events
 from yt_playlist.library.listen_derive import classify_exit
 from yt_playlist.rec import home_cards, mode_eval
 from yt_playlist.web.app import create_app
@@ -42,9 +42,7 @@ class _Cards(HTMLParser):
         if "data-recipe" in attrs:
             self.current["recipe"] = json.loads(attrs["data-recipe"])
             self.current["name"] = attrs["data-name"]
-        if tag == "li" and "gen-row" in attrs.get("class", "").split():
-            self.current["tracks"].append({"video_id": attrs["data-vid"], "title": attrs["data-title"],
-                                            "artist": attrs["data-artist"], "duration": 200})
+            self.current["tracks"] = json.loads(attrs["data-tracks"])
 
     def handle_endtag(self, tag):
         if tag == "section" and self.current is not None:
@@ -71,31 +69,6 @@ def engagement(store, monkeypatch, home_page_bytecode):
     subjects = [track for tracks in tracks_by_mode.values() for track in tracks]
     clock = [1_700_000_000.0]
     seed_publication_subjects(store, subjects)
-    completed_tracks = {row['video_id']: dict(row) for row in store.conn.execute(
-        'SELECT id,video_id,identity_key,title,artist FROM catalog_tracks WHERE id IN (SELECT id FROM track_sources WHERE library_origin IS NOT NULL)')}
-
-    def existing_track(video_id, title, artist, *args, **kwargs):
-        track = completed_tracks[video_id]
-        assert (title, artist) == (track['title'], track['artist'])
-        return track['id']
-
-    def observed_track(video_id, title, artist, **kwargs):
-        existing_track(video_id, title, artist, **kwargs)
-        return completed_tracks[video_id]['identity_key']
-
-    # Provider copying and metadata ingestion are completed lower inputs. The
-    # HTTP handler still associates each returned real playlist with its mode.
-    def materialize(owner, title, tracks, client, now, account_id, *, recipe, on_created):
-        remote_id = f'saved-mode-{recipe["mode_id"]}'
-        on_created(remote_id, title)
-        pid = owner.playlists.upsert_playlist(account_id, remote_id, title, len(tracks),
-                                             'completed-copy', now)
-        owner.playlists.set_playlist_tracks(pid, [existing_track(
-            track['video_id'], track['title'], track['artist']) for track in tracks])
-        return {'new_ytm': remote_id, 'pid': pid, 'added': len(tracks)}
-
-    monkeypatch.setattr(playlist_generated, 'create_generated_playlist', materialize)
-    monkeypatch.setattr(store.tracks, 'observe_track', observed_track)
     protos = []
     for mid, tracks in tracks_by_mode.items():
         lane = tracks[0]['lane']
@@ -120,8 +93,7 @@ def engagement(store, monkeypatch, home_page_bytecode):
             "name": card["name"], "tracks": json.dumps(card["tracks"]),
             "recipe": json.dumps(card["recipe"])})
         assert response.status_code == 200
-        pid = store.conn.execute(
-            'SELECT id FROM playlists WHERE picked_mode_id=?', (mid,)).fetchone()[0]
+        pid, = (pid for pid, mode in store.modes.playlist_mode_picks().items() if mode == mid)
         selected[mid] = next(playlist for playlist in store.playlists.get_playlists() if playlist.id == pid)
     # These are the production ingestion functions used by /bridge/ws; no listen-stat mock.
     ctx = SimpleNamespace(store=store)
@@ -156,7 +128,7 @@ def test_saved_mode_retains_attributed_plays_and_exit_depth_over_multiple_days(e
 
 def test_saved_mode_retains_the_link_needed_to_read_skip_and_completion_depth(engagement):
     store = engagement.store
-    picks = dict(store.conn.execute('SELECT id,picked_mode_id FROM playlists WHERE picked_mode_id IS NOT NULL'))
+    picks = store.modes.playlist_mode_picks()
     playlist_ids = {playlist.provider_playlist_id: playlist.id for playlist in store.playlists.get_playlists()}
     exits = store.player_events.player_events_since(engagement.start, kind="track_exit")
     # The saved choice remains linked to its playlist and raw exit observations.

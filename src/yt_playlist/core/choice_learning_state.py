@@ -2,13 +2,13 @@
 import json
 import math
 
-from . import group_evidence, recommendation_outputs, worker_settings
-from .db_revisions import setting_reads
+from . import recommendation_outputs, recurring_choice_contract
 
-SURFACES = frozenset({'choice_bandit', 'group_choice_bandit', 'choice_interests'})
+DESCRIPTOR_SURFACES = frozenset({'choice_bandit', 'group_choice_bandit', 'choice_interests'})
+SURFACES = DESCRIPTOR_SURFACES | {recurring_choice_contract.SURFACE}
 HEADER = ('schema', 'policy', 'generation', 'state_version', 'at', 'since', 'expires_at',
           'offered', 'picked', 'watermark', 'contexts_total', 'interest_version',
-          'parameters', 'excluded', 'rows', 'contexts', 'album_track_days')
+          'parameters', 'excluded', 'rows', 'contexts', 'album_track_days', 'themes')
 SCALARS = HEADER[:12]
 PARAMETERS = ('choice', 'open', 'start', 'completion', 'promotion', 'early_exit', 'window_d', 'match_threshold')
 EXCLUSIONS = ('unseen', 'unmapped_mode', 'drifted_mode', 'future_context', 'missing_context',
@@ -21,14 +21,7 @@ CONTEXT = ('format', 'option_id', 'mode_id', 'intent', 'basis', 'at', 'episode',
 ATTRIBUTION = ('choice_action_id', 'choice_account_id', 'choice_start_at', 'sustained')
 MAX_ROWS = 8192
 MAX_BYTES = 32 * 1024 * 1024
-PREFIX = 'choice_learned:'
-KEYS = tuple(PREFIX + surface for surface in sorted(SURFACES))
-ID = 'choice_learning_id_high_water'
-DESCRIPTORS = f"""SELECT c.value->>'$.descriptor_id'
-    FROM settings p,json_each(p.value,'$.document.contexts') c
-    WHERE p.key IN {KEYS} AND c.value->>'$.descriptor_id' IS NOT NULL"""
-
-
+INTEREST_CONTEXTS_PER_LAYER = 128
 def _fields(value, fields):
     if not isinstance(value, dict) or set(value) - set(fields):
         raise ValueError('Unsupported choice learning fields')
@@ -60,11 +53,15 @@ def decode(surface, raw):
 
 
 def validate(surface, value):
+    if surface == recurring_choice_contract.SURFACE:
+        return recurring_choice_contract.validate(value)
     if surface not in SURFACES:
         raise ValueError('Unknown choice learning owner')
     _fields(value, HEADER)
     allowed = (set(SCALARS) | {'contexts', 'album_track_days'} if surface == 'choice_interests'
                else set(SCALARS) | {'parameters', 'excluded', 'rows'})
+    if surface == 'group_choice_bandit':
+        allowed.add('themes')
     if set(value) - allowed:
         raise ValueError('Choice learning fields belong to another owner')
     for field in ('schema', 'at', 'since', 'expires_at', 'offered', 'picked', 'contexts_total'):
@@ -105,7 +102,27 @@ def validate(surface, value):
             if row.get('label') is not None and (not isinstance(row['label'], str) or len(row['label'].encode()) > 4096):
                 raise ValueError('Invalid choice mode label')
             _number(row.get('menus'))
-    for row in _rows(value.get('contexts', []), 128):
+    for theme in _rows(value.get('themes', []), 131072):
+        _fields(theme, ('opportunity', 'option', 'positive', 'negative', 'selected', 'day', 'offer_at', 'expires_at'))
+        if not isinstance(theme.get('opportunity'), str) or type(theme.get('selected')) is not bool:
+            raise ValueError('Invalid choice theme')
+        for key in ('positive', 'negative', 'day', 'offer_at', 'expires_at'):
+            _number(theme.get(key))
+        option = theme.get('option')
+        _fields(option, ('id', 'label', 'note', 'intent', 'genres', 'group_id'))
+        if not isinstance(option.get('id'), (str, int)):
+            raise ValueError('Invalid choice theme option')
+        group_id = option.get('group_id')
+        if group_id is not None and (not isinstance(group_id, str) or not 0 < len(group_id) <= 128):
+            raise ValueError('Invalid choice theme group identity')
+        for key in ('label', 'note', 'intent'):
+            item = option.get(key)
+            if item is not None and (not isinstance(item, str) or len(item.encode()) > 4096):
+                raise ValueError('Invalid choice theme description')
+        for genre in _rows(option.get('genres', []), 256):
+            if not isinstance(genre, str) or not genre or len(genre.encode()) > 4096:
+                raise ValueError('Invalid choice theme genre')
+    for row in _rows(value.get('contexts', []), 2 * INTEREST_CONTEXTS_PER_LAYER):
         _fields(_context_fields(row), CONTEXT)
         if set(row).intersection(ATTRIBUTION) - set(_attribution_fields(value)):
             raise ValueError('Choice attribution requires its projection version')
@@ -137,7 +154,7 @@ def validate(surface, value):
             if not isinstance(key, str) or not key or len(key.encode()) > 1024:
                 raise ValueError('Invalid choice interest recording key')
     albums = value.get('album_track_days', {})
-    if not isinstance(albums, dict) or len(albums) > 128:
+    if not isinstance(albums, dict) or len(albums) > 2 * INTEREST_CONTEXTS_PER_LAYER:
         raise ValueError('Choice album interest budget exceeded')
     for browse, tracks in albums.items():
         if not isinstance(browse, str) or not 0 < len(browse.encode()) <= 1024 or not isinstance(tracks, dict) or len(tracks) > 1000:
@@ -174,81 +191,3 @@ def unchanged_group_report(previous, value, now):
     return (clocks[0] <= clocks[1] <= clocks[2]
             and {key: item for key, item in previous.items() if key != 'at'}
                 == {key: item for key, item in value.items() if key != 'at'})
-
-
-def write(conn, surface, value, at):
-    if not conn.in_transaction:
-        raise ValueError('Choice learning publication requires the outer transaction')
-    validate(surface, value)
-    _number(at)
-    key = PREFIX + surface
-    raw = worker_settings.read(conn, key)
-    previous = json.loads(raw) if raw else None
-    if previous is not None:
-        if surface == 'group_choice_bandit' and unchanged_group_report(previous['document'], value, at):
-            return previous['id']
-        group_evidence.release(conn, 'prepared', f"choice-learning:{previous['id']}")
-    identity = int(worker_settings.read(conn, ID, '0')) + 1
-    worker_settings.save(conn, ID, str(identity))
-    save(conn, surface, identity, at, encode(value))
-    return identity
-
-
-def save(conn, surface, identity, at, document):
-    row = json.dumps({'id': identity, 'built_at': at, 'document': json.loads(document)}, separators=(',', ':'))
-    worker_settings.save(conn, PREFIX + surface, row)
-
-
-def read(conn, surface, *, store=None):
-    key = PREFIX + surface
-    with setting_reads(store, (key,)):
-        row = conn.execute("SELECT value->'$.document' FROM settings WHERE key=?", (key,)).fetchone()
-    return json.loads(row[0]) if row is not None else None
-
-
-def _selected_fields(fields, row):
-    return {key: json.loads(value) for key, value in zip(fields, row, strict=True) if value is not None}
-
-
-def refresh_input(conn, surface, *, store=None):
-    """Read ranking keys and decay inputs without transferring learned vectors or songs."""
-    if surface == 'choice_bandit':
-        fields = ('state_version', 'expires_at')
-    elif surface == 'choice_interests':
-        fields = ('interest_version', 'schema', 'policy')
-    else:
-        raise ValueError('Unknown choice refresh input')
-    columns = ','.join('value -> ?' for _ in fields)
-    key = PREFIX + surface
-    with setting_reads(store, (key,)):
-        row = conn.execute("SELECT json_type(value,'$.document.contexts')," + columns +
-                           ' FROM settings WHERE key=?', (*(f'$.document.{field}' for field in fields), key)).fetchone()
-        if row is None:
-            return None
-        result = _selected_fields(fields, row[1:])
-        if row[0] == 'array':
-            context_fields = ('format', 'at', 'days', 'episodes', 'episode_support', 'descriptor_id', *ATTRIBUTION)
-            columns = ','.join('c.value -> ?' for _ in context_fields)
-            contexts = conn.execute('SELECT ' + columns + ' FROM settings p,'
-                                    "json_each(p.value,'$.document.contexts') c WHERE p.key=? ORDER BY c.key",
-                                    (*context_fields, key))
-            result['contexts'] = [_selected_fields(context_fields, context) for context in contexts]
-    return result
-
-
-def present(conn, surface, *, store=None):
-    key = PREFIX + surface
-    with setting_reads(store, (key,)):
-        return conn.execute("SELECT 1 FROM settings WHERE key=? AND value->'$.document'<>'{}'",
-                            (key,)).fetchone() is not None
-
-
-def clear(conn):
-    """Retire serving projections; the observations remain in the choice ledger."""
-    if not conn.in_transaction:
-        raise ValueError('Choice learning invalidation requires the outer transaction')
-    for key in KEYS:
-        row = conn.execute("SELECT value->>'id' FROM settings WHERE key=?", (key,)).fetchone()
-        if row:
-            group_evidence.release(conn, 'prepared', f'choice-learning:{row[0]}')
-            worker_settings.save(conn, key, None)

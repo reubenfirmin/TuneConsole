@@ -15,12 +15,13 @@ import time
 import uuid
 
 from yt_playlist.core.activity import check_stopping, WorkBudgetExceeded
-from yt_playlist.core import content_work, embeddings
+from yt_playlist.core import embeddings
+from yt_playlist.repos import content_work
 from yt_playlist.core.db_revisions import column_group_reads
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.controllers.recommendation_refresh import VERSION as REFRESH_VERSION
-from yt_playlist.rec import content_character, content_model, group_preparation, musical_preparation
-from yt_playlist.rec import vibe_preparation, vibe_joint_preparation
+from yt_playlist.rec import content_character, content_model, musical_preparation
+from yt_playlist.rec import vibe_preparation
 from yt_playlist.core.rec_model_policy import VectorChanges
 from yt_playlist.util import genre_catalog
 
@@ -246,7 +247,6 @@ class Preparation:
         self._capturing_pending = None
         self._capturing_expires_at = 0
         self._capturing_kind = None
-        self.groups = group_preparation.Preparation(store)
 
     def close(self):
         if self._capturing is not None:
@@ -344,21 +344,9 @@ class Preparation:
     def _start_capture(self, pending, now):
         self._capturing_pending = pending
         self._capturing_kind = 'recordings'
-        self._capturing_expires_at = (time.monotonic() + self.budget.capture_seconds
-            + len(vibe_joint_preparation.VIBES) * self.budget.fit_seconds)
+        self._capturing_expires_at = time.monotonic() + self.budget.capture_seconds
         self._capturing = self._capture(pending, now)
         return self._advance_capture()
-
-    def _joint_step(self, *, waiting=False):
-        self._capturing_kind = 'joint'
-        self._capturing_pending = None
-        # This bounds the lifetime of the pinned reader, not one worker turn.
-        self._capturing_expires_at = time.monotonic() + 180
-        self._capturing = vibe_joint_preparation.steps(self.store,
-            seconds=self.budget.fit_seconds, input_seconds=self.budget.capture_seconds,
-            memory_bytes=self.budget.memory_bytes, waiting=waiting)
-        published = self._advance_capture()
-        return published or self._capturing is not None
 
     def _advance_capture(self):
         try:
@@ -377,29 +365,27 @@ class Preparation:
             self.close()
             raise
         pending = self._capturing_pending
-        kind = self._capturing_kind
         self.close()
-        if kind == 'joint':
-            return published
         if published:
             self.batch = min(self.budget.batch, max(1, self.batch * 2))
             self._record('published', 'changed-entity-inputs', phase=INPUT_PHASE)
             return True
         self.batch = max(1, self.batch // 2)
         self.store.prepared_content.rotate(pending)
-        self._record('deferred', 'hot-input-batch', phase=INPUT_PHASE)
+        self._record('deferred', 'capture-not-published', phase=INPUT_PHASE)
         return False
 
     def _capture(self, pending, now):
         with self.store.read_snapshot() as snapshot:
             reader = snapshot.store
+            keys = [key for key, _revision in pending]
+            owners = reader.prepared_content.recording_owners(keys)
             rows, previous = reader.prepared_content.capture_with_previous(pending)
             source_inputs = reader.musical_profiles.recording_inputs([row[0] for row in rows])
             musical = musical_preparation.recordings(rows, inputs=source_inputs)
             musical, vibe_updates = yield from vibe_preparation.recording_steps(
                 reader, rows, musical, source_inputs=source_inputs)
             raw_model = reader.rec_model.recording_encoder()
-            # Reading state also guards a competing publisher when this batch changes no vectors.
             revision = reader.rec_model.recording_state().genre_revision
             decoded = [(key, json.loads(raw)) for key, _revision, raw, _digest, _different in rows]
             character = {key: content_character.evidence(json.loads(payload)) if payload else ({}, {})
@@ -412,18 +398,28 @@ class Preparation:
             changes = _delta(reader, decoded, raw_model if revision == genre_catalog.REVISION else None, character)
             stage_started = time.monotonic()
             vibe_plan = reader.vibe_predictions.prepare_publication(*vibe_updates, now)
+            installed = False
             def publish():
+                nonlocal installed
+                if self.store.prepared_content.recording_owners(keys) != owners:
+                    return
                 self.store.musical_profiles.publish_recordings(musical, now)
                 self.store.vibe_predictions.publish_prepared(vibe_plan)
-                if changes:
+                # A replacement encoder cannot consume vectors from the old basis.
+                # The accepted inputs below remain available for its next fit.
+                if (changes and self.store.rec_model.recording_encoder() == raw_model
+                        and self.store.rec_model.recording_state().genre_revision == revision):
                     self.store.rec_model.publish_training_generation(changes)
                     # A partial update invalidates the full-corpus fingerprint.
                     self.store.rec_model.publish_model_state(recording=RecordingModelUpdate(
                         generation=uuid.uuid4().hex, input_fingerprint=''))
                 self.store.prepared_content.publish_capture(accepted, now)
+                installed = True
             with closing(vibe_plan):
                 publish_started = time.monotonic()
-                published = snapshot.publish_ordered(publish)
+                # Publish completed calculations; newer evidence remains queued
+                # through revision-conditional acknowledgement for the next pass.
+                published = snapshot.publish_ordered(publish, validate_inputs=False) and installed
                 log.debug('Vibe recording publication recordings=%d published=%s stage_seconds=%.6f publication_seconds=%.6f',
                     len(rows), published, publish_started - stage_started, time.monotonic() - publish_started)
                 return published

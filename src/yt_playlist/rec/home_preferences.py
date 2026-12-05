@@ -9,7 +9,7 @@ def default_format(store):
     last = store.settings.get_setting('home_last_panel')
     if override == 'both':
         return select_format(override=override, last=last)
-    return select_format(override=override, last=last, usage=store.rec_proposals.choice_usage(),
+    return select_format(override=override, last=last, usage=store.onboarding_progress.read()['facts'].get('format_usage', {}),
                          stated=store.settings.get_setting('onboard_listening_format'))
 
 
@@ -28,9 +28,10 @@ def resolve_default_panel(store, growth):
     return panel if has_access(growth, panel) else 'unlocks'
 
 
-def choose(store, choice, *, ready_formats=None, now=None, radio=None):
+def choose(store, choice, *, ready_formats=None, now=None):
     if ready_formats is None:
         from yt_playlist.rec import account_growth
-        ready_formats = account_growth.view(store, now, radio=radio.bootstrap())['ready_formats']
+        ready_formats = account_growth.view(store, now)['ready_formats']
     validate_choice(choice, ready_formats)
     store.settings.set_setting('home_format', choice)
+    store.onboarding_progress.record(now, facts={'home_choice': choice, 'explicit_home': True})

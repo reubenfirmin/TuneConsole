@@ -1,7 +1,8 @@
 """Account receipts: validate intent, write evidence, then persist SQL state."""
 import json
 
-from yt_playlist.core import workflow_settings as workflows
+from yt_playlist.repos import workflow_settings as workflows
+from yt_playlist.core.worker_coordinator import finalize
 
 
 class WorkflowSettings:
@@ -54,7 +55,7 @@ class WorkflowSettings:
             if record == 'receipt':
                 kind = 'spotify-transfer'
                 integrity = self.files.describe(kind, prepared['identity'], prepared['value'])
-                prepared['file_id'] = self.repository.reserve_file(kind, prepared['identity'], integrity)
+                prepared['file_id'] = finalize(self.repository.reserve_file, kind, prepared['identity'], integrity)
                 reference = self.files.publish_reserved(prepared['file_id'], kind, prepared['identity'], prepared['value'],
                                                         expected=integrity)
             result.append((record, prepared, reference))

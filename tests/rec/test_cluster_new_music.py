@@ -17,6 +17,7 @@ def test_include_new_surfaces_discovered_tracks_in_the_shared_model_space(store)
     dkey = identity_key("NewTrack", "NewArtist")
     s.discovery.upsert_discovered_track(dkey, "vD", "NewTrack", "NewArtist", "Alb", "th",
                               "Techno", "2020", "bid", 1.0)
+    s.tracks.set_track_genre(s.tracks.track_ids_for_videos(['vD'])['vD'], 'Techno')
     model_support.build_content_model(s)  # builds library vectors + model + discovered vectors
 
     _, CV, _ = vectors.load_content_vectors(s)

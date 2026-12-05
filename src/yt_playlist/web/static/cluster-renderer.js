@@ -1,9 +1,9 @@
-// Canvas drawing consumes an explicit view; it owns images, palette and glow caches.
+// Canvas drawing consumes an explicit view; HTML track widgets share its positions.
 // It never reads the Alpine component, persists state or acquires recommendations.
 const ClusterGeometry = Object.freeze({CARD_W: 190, CARD_H: 50, CEN_W: 232, THUMB: 38});
-function createClusterRenderer(invalidate) {
+function createClusterRenderer() {
   const {CARD_W, CARD_H, CEN_W, THUMB} = ClusterGeometry;
-  const images = new Map();
+  const thumbnails = new Map();
   let palette = null, wellSprite = null, wellRadius = null;
   const C = new Proxy({}, {get: (_, k) => (palette || (palette = window.themePalette({
     bg: '--bg', surface: '--graph-node', border: '--border-2', text: '--text', dim: '--dim',
@@ -14,16 +14,6 @@ function createClusterRenderer(invalidate) {
     fire0: '--fire-0', fire1: '--fire-1', fire2: '--fire-2', fire3: '--fire-3',
     fire4: '--fire-4', fire5: '--fire-5', fireGlow: '--boost',
   })))[k]});
-  function image(url) {
-    if (!url) return null;
-    let im = images.get(url);
-    if (im) return im.ok ? im.el : null;
-    const el = new Image(); im = {el, ok: false}; images.set(url, im);
-    // Thumbnail hosts need not support CORS. The picking canvas uses only solid rectangles.
-    el.onload = () => { im.ok = true; invalidate(); };
-    el.onerror = () => { im.ok = false; };
-    el.src = url; return null;
-  }
   function roundRect(ctx, x, y, w, h, r) {
     ctx.beginPath(); ctx.moveTo(x + r, y);
     ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
@@ -77,11 +67,7 @@ function createClusterRenderer(invalidate) {
       roundRect(ctx, x - 4, y - 4, w + 8, h + 8, 10); ctx.lineWidth = 3; ctx.stroke(); ctx.restore();
     }
     if (central) return; // The accessible HTML overlay owns wrapped seed labels.
-    const tx = x + 6, ty = y + (h - THUMB) / 2, img = image(n.thumbnail);
-    ctx.save(); roundRect(ctx, tx, ty, THUMB, THUMB, 4); ctx.clip();
-    if (img) ctx.drawImage(img, tx, ty, THUMB, THUMB);
-    else { ctx.fillStyle = C.node2; ctx.fillRect(tx, ty, THUMB, THUMB); }
-    ctx.restore();
+    const tx = x + 6;
     const txx = tx + THUMB + 8, tw = w - (THUMB + 22);
     ctx.textBaseline = 'top'; ctx.fillStyle = C.text; ctx.font = '600 12px Hanken Grotesk, sans-serif';
     clipText(ctx, n.label || '', txx, y + 8, tw);
@@ -182,6 +168,35 @@ function createClusterRenderer(invalidate) {
   }
   function mount(el, view, events) {
     const fg = window.ForceGraph()(el), d3 = window.d3;
+    const artwork = document.createElement('div');
+    artwork.className = 'cluster-thumbnails';
+    el.appendChild(artwork);
+    function positionThumbnails() {
+      const current = new Set(), zoom = fg.zoom();
+      for (const n of view().nodes) {
+        if (n.kind === 'central' || n.state === 'pruned') continue;
+        current.add(n.id);
+        let saved = thumbnails.get(n.id);
+        // A new canvas can reuse an ID. Replace its widget when the song changes.
+        if (saved?.node !== n || saved?.thumbnail !== n.thumbnail) {
+          saved?.element.remove();
+          const element = window.trackThumbnail({title: n.label, recordingId: n.recordingId,
+            video_id: n.vid, thumbnail: n.thumbnail}, 'cluster-thumbnail',
+            n.recordingId || n.vid ? () => events.play(n) : null);
+          element.dataset.nodeId = n.id;
+          element.addEventListener('pointerenter', () => events.hover(n));
+          element.addEventListener('pointerleave', () => events.hover(null));
+          artwork.appendChild(element);
+          saved = {node: n, thumbnail: n.thumbnail, element};
+          thumbnails.set(n.id, saved);
+        }
+        const p = fg.graph2ScreenCoords(n.x - (n._dw || CARD_W) / 2 + 6, n.y - THUMB / 3);
+        saved.element.style.transform = `translate(${p.x}px,${p.y}px) scale(${zoom})`;
+      }
+      for (const [id, saved] of thumbnails) if (!current.has(id)) {
+        saved.element.remove(); thumbnails.delete(id);
+      }
+    }
     const trunk = l => view().trunk.includes(l.target?.id ?? l.target);
     fg.nodeId('id').backgroundColor('transparent')
       .nodeCanvasObject((n, ctx, gs) => drawNode(n, ctx, gs, view()))
@@ -199,7 +214,7 @@ function createClusterRenderer(invalidate) {
         catch (_) { return; }
         drawGrid(ctx, gs, view(), {tl, br});
       })
-      .onRenderFramePost((ctx, gs) => { drawDots(ctx, gs, view()); events.frame(); })
+      .onRenderFramePost((ctx, gs) => { drawDots(ctx, gs, view()); positionThumbnails(); events.frame(); })
       .onZoomEnd(events.zoomEnd).onEngineTick(() => events.tick(fg)).onEngineStop(events.stop);
     fg.d3Force('charge', d3.forceManyBody().strength(-420).distanceMax(1600));
     fg.d3Force('collide', d3.forceCollide(n => n.state === 'pruned' ? 44 :

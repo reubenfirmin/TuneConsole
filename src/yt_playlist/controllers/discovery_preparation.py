@@ -87,7 +87,7 @@ class DiscoveryPreparation:
         self.artist_info, self.new_artists, self.populate, self.radio = artist_info, new_artists, populate, radio
         self.logger = logger
 
-    def scan(self, artist, info, owned, saved, genre, now, per, rng, *, artist_id=None):
+    def scan(self, artist, info, owned, saved, now, per, rng, *, artist_id=None):
         albums = (info or {}).get('albums')
         if albums is None:
             return
@@ -100,7 +100,7 @@ class DiscoveryPreparation:
         self.discovery.delete_discovered_albums([key for key in pooled if key not in keep])
         for row in add:
             self.discovery.upsert_discovered_album(row['browse_id'], artist, row['title'], row['year'],
-                row['thumbnail'], now, genre=genre, artist_id=artist_id)
+                row['thumbnail'], now, artist_id=artist_id)
 
     def enforce(self, keep_artists, per_artist, rng):
         keep = {self.artists.resolve(artist) for artist in keep_artists}
@@ -116,7 +116,6 @@ class DiscoveryPreparation:
 
     def run(self, now, budget=25):
         owned, saved = self.query.owned_albums(), self.collection.saved_album_ids()
-        genres = self.query.artist_genres(canonical=True)
         limit, per = self.parameter('discovery_artist_limit'), self.parameter('discovery_albums_per_artist')
         rng = random.Random(int(now))
         due = self.discovery.artists_due_for_scan(now, budget=budget, artist_limit=limit, with_ids=True,
@@ -130,8 +129,7 @@ class DiscoveryPreparation:
             except Exception:
                 info = None
             artist_id = reference['artist_id']
-            self.scan(reference['artist'], info, owned, saved, genres.get(self.artists.key(artist_id)),
-                      now, per, rng, artist_id=artist_id)
+            self.scan(reference['artist'], info, owned, saved, now, per, rng, artist_id=artist_id)
             self.discovery.mark_scanned(artist_id, now)
         spotify = self.history.spotify_history_stats()
         source = 'spotify_model' if any(spotify.get(key) for key in ('events', 'days', 'artists')) else 'discovery'

@@ -273,7 +273,7 @@ def test_prepared_context_keeps_its_graph_and_prior_checkpoint_after_retention(s
                     format='albums', diagnostic_repeat=20_000)
     held_context = resolve_context(store, {'artifact': held['context']})
     assert held_context['layers']['saved'] == 'held' * 20_000
-    store.rec_proposals.put_proposals('home_prepared', {'choice_context': {'artifact': held['context']}}, held_at)
+    store.rec_proposals.put_proposals('album_prepared', {'context': {'artifact': held['context']}}, held_at)
     age_artifacts(store)
     choices.maintain_storage(store, 100 * DAY)
     assert resolve_context(store, {'artifact': held['context']}) == held_context

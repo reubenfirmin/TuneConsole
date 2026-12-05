@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from yt_playlist.library.listen_derive import classify_exit
+from yt_playlist.rec import radio_intensity, radio_rotation
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_genres import GenrePolicy
+from yt_playlist.rec.radio_identity import excluded as track_excluded
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +21,7 @@ class CandidateView:
     selected: tuple[dict, ...]
     rejected: frozenset[str]
     metadata_rejected: frozenset[str]
+    playlist_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -67,30 +70,64 @@ class RadioPolicy:
         view.candidates.refresh_exclusions(self.now_fn())
         directions = view.directions
         excluded = view.rejected
+        catalog = getattr(self.store, 'tracks', None)
+        if callable(query := getattr(catalog, 'version_policy', None)):
+            candidate_query = getattr(view.candidates, 'version_policy', None)
+            versions = candidate_query() if callable(candidate_query) else None
+            if not isinstance(versions, dict):
+                versions = query()
+            if versions['confirmed_memberships']:
+                excluded |= catalog.version_exclusion_videos(
+                    [row['key'] for row in view.selected], versions)
         if directions:
             excluded |= directions.blocked | directions.continuation_excluded
+        # A sparse graph starts with isolated Library tracks. Place one into
+        # the continuing queue occasionally so playback can capture audio and
+        # the worker can later score its missing links.
+        gap_pick = getattr(view.candidates, 'gap_pick', None)
+        mix_position = directions.mix_position(view.selected) if directions else None
+        if callable(gap_pick):
+            pick = gap_pick(list(view.selected), excluded=excluded, mix_position=mix_position)
+            if pick is not None:
+                return pick
+        pick = None
         if directions and (active := directions.slots[directions.active]):
-            used = {t["video_id"] for t in view.selected} | excluded
-            pick = next((t for t in active["tracks"] if t["video_id"] not in used
+            used = {t["key"] for t in view.selected} | excluded
+            pick = next((t for t in active["tracks"] if not track_excluded(t, used)
                          and t['key'] not in view.candidates.blocked
+                         and radio_intensity.allows(t, view.candidates.tuning['energy'])
                          and (t.get('artist') or '').casefold() not in view.candidates.muted), None)
-        else:
+        if pick is None:
             pick = view.candidates.next_track(list(view.selected), excluded=excluded,
                 destination=[(t['key'], t['video_id']) for t in view.selected],
-                recipe={'surface': 'radio', 'tuning': dict(view.candidates.tuning)}, policy='upload')
+                recipe={'surface': 'radio', 'tuning': dict(view.candidates.tuning)}, policy='source',
+                mix_position=mix_position)
         return pick
+
+    def startup_tracks(self, view: CandidateView, count):
+        shortlist = getattr(view.candidates, 'startup_tracks', None)
+        if shortlist is None:
+            return []
+        catalog = getattr(self.store, 'tracks', None)
+        query = getattr(catalog, 'version_policy', None)
+        # The ordinary picker ranks group members together and replenishes blocked versions.
+        if callable(query) and query()['confirmed_memberships']:
+            return []
+        return shortlist(list(view.selected), count) or []
 
     @staticmethod
     def reject(view: CandidateView, track):
-        """A failed delivery excludes this upload without adding taste feedback."""
-        video = track["video_id"]
-        logger.info("Radio skipping unavailable candidate: video=%s", video)
-        return view.rejected | {video}
+        """A failed delivery excludes this YouTube source without adding taste feedback."""
+        identity = track.get('video_id') or track['key']
+        logger.info("Radio skipping unavailable candidate: recording=%s source=%s", track['key'], track.get('video_id'))
+        return view.rejected | {identity}
 
     @staticmethod
     def update_directions(view: CandidateView, history: PlaybackHistory, *, force=False):
         position = max(0, history.furthest)
-        view.directions.retired = {t["video_id"] for t in history.tracks[:position + 1] + history.heard}
+        view.directions.retired = {t["key"] for t in history.tracks[:position + 1] + history.heard}
+        view.directions.version_occupied = {t['key'] for t in (*view.selected, *history.heard)
+                                          if t['key'] in view.directions.retired}
         view.directions.update(list(history.heard or history.tracks[:1]), list(history.tracks[position + 1:]),
                                history.transition, force=force, **({'depth': 1} if view.directions.filling else {}))
 
@@ -108,7 +145,7 @@ class RadioPolicy:
         rejected = set(view.metadata_rejected)
         for branch in view.directions.slots:
             if branch:
-                rejected.update(t["video_id"] for t in branch["tracks"]
+                rejected.update(t.get('video_id') or t['key'] for t in branch["tracks"]
                     if not self.genre_mismatch(view, history, t) and not view.candidates.fits(t,
                         history.current if view.candidates.tuning["theme"] == 1 else branch["anchor"]))
         return frozenset(rejected)
@@ -127,7 +164,7 @@ class RadioPolicy:
         directions = view.directions
         seen, strengths = set(context.seen), dict(directions.feedback)
         changed = False
-        blocked = view.rejected | view.metadata_rejected | {t["video_id"] for t in view.candidates.by_video.values()
+        blocked = view.rejected | view.metadata_rejected | {t.get('video_id') or t['key'] for t in view.candidates.by_key.values()
             if t["key"] in view.candidates.blocked
             or (t.get("artist") or "").casefold() in view.candidates.muted}
         if directions.blocked != blocked:
@@ -158,7 +195,7 @@ class RadioPolicy:
 
     @staticmethod
     def invalid(view: CandidateView, history: PlaybackHistory, track):
-        if (RadioPolicy.genre_mismatch(view, history, track) or track["video_id"] in view.directions.blocked
+        if (RadioPolicy.genre_mismatch(view, history, track) or track_excluded(track, view.directions.blocked)
                 or track['key'] in view.candidates.blocked
                 or track["key"] not in view.candidates.by_key):
             return True
@@ -178,10 +215,26 @@ class RadioPolicy:
         return [t for t in tracks if t['video_id'] == resequence_after]
 
     @staticmethod
+    def selection_spacing_prefix(view: CandidateView, history: PlaybackHistory, proposed, *, play=None):
+        directions = view.directions
+        heard = history.heard or history.tracks[:1]
+        if directions.mix_position(heard) is not None:
+            return proposed
+        # An explicit song is a listener choice. Apply spacing from that song
+        # onward even if an artist from the recent queue was selected directly.
+        if play and proposed and proposed[0]['video_id'] == play['video_id']:
+            return proposed[:1] + radio_rotation.spaced_prefix(proposed[1:], (*heard, proposed[0]))
+        return radio_rotation.spaced_prefix(proposed, heard)
+
+    @staticmethod
     def replenish(view: CandidateView, history: PlaybackHistory, proposed, slot, *, excluded=()):
-        anchor = view.directions.slots[slot]["anchor"]
-        valid = [t for t in proposed if t["video_id"] not in view.directions.blocked]
-        return view.directions.continue_sequence(list(history.heard or history.tracks[:1]), valid, anchor, excluded)
+        # The caller may compare its original menu snapshot after planning.
+        directions = copy(view.directions)
+        anchor = directions.slots[slot]["anchor"]
+        valid = [t for t in proposed if not track_excluded(t, directions.blocked)]
+        heard = list(history.heard or history.tracks[:1])
+        prepared = directions.mix_position(heard) is None and getattr(directions.candidates, 'prepared_streams', False)
+        return directions.continue_sequence(heard, valid, anchor, excluded, prepared=prepared)
 
     @staticmethod
     def upgrade_directions(view: CandidateView, history: PlaybackHistory, candidates, *, force=False):
@@ -199,7 +252,7 @@ class RadioPolicy:
             active["cluster_id"] = mid
             active["label"] = candidates.modes.get(mid, {}).get("label") or active["label"]
         position = max(0, history.furthest)
-        directions.retired = {t["video_id"] for t in history.tracks[:position + 1] + history.heard}
+        directions.retired = {t['key'] for t in history.tracks[:position + 1] + history.heard}
         directions.context = None
         directions.update(list(history.heard or history.tracks[:1]), list(history.tracks[position + 1:]),
                           history.transition, force=force)

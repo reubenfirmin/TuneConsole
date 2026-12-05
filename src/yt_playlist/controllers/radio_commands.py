@@ -17,8 +17,9 @@ class RadioCommands:
         # It preserves stop/start ordering even when worker scheduling reverses.
         with self.radio.launch_request(data.get('launch_id')) as launch:
             launch.trace = bool(launch.launch_id and type(data.get('clicked_at_ms')) is int)
+            new_start = not launch.replay and not self.radio.seed_menu_is_stale(data.get('menu_id'))
             intent = (self.player.begin_playback_intent()
-                      if (not launch.replay or launch.recover_navigation) and not launch.cancelled.is_set() else None)
+                      if (new_start or launch.recover_navigation) and not launch.cancelled.is_set() else None)
             yield intent, launch
 
     def start(self, data, intent, launch):
@@ -31,18 +32,40 @@ class RadioCommands:
             with cancellable_work(cancelled.is_set):
                 if cancelled.is_set():
                     raise WorkClosing('Radio launch stopped')
-                with work_span('radio: launch access', announce=True):
-                    if not self.radio.active and not self._starter(data):
-                        self.require('radio', load_radio=self.radio.bootstrap)
+                if self.radio.seed_menu_is_stale(data.get('menu_id')):
+                    return {'ok': False, 'refresh_seeds': True}
+                self._require_start(data)
         except WorkClosing:
             return {'ok': False, 'reason': 'Stopped during start.'}
         return self.radio.start(data.get('video_id'), data.get('local_date'), data.get('menu_id'),
-            playlist_id=data.get('playlist_id'), intent=intent, launch=launch)
+            recording_key=data.get('recording_key'), playlist_id=data.get('playlist_id'), intent=intent, launch=launch,
+            seed_playback_id=data.get('seed_playback_id'))
+
+    def seed(self, data):
+        """The click-to-audio path: access and one recording's available source only."""
+        if self.radio.seed_menu_is_stale(data.get('menu_id')):
+            return {'ok': False, 'refresh_seeds': True}
+        self._require_start(data)
+        key = data.get('recording_key')
+        if not key and not data.get('video_id'):
+            tracks = self.radio.seeds()['tracks']
+            if not tracks:
+                raise ValueError('Choose a currently playable On Air song.')
+            key = tracks[0]['key']
+        return {'ok': True, 'entry': self.radio.recordings.seed_entry(key,
+            video_id=data.get('video_id'), menu_id=data.get('menu_id'))}
+
+    def _require_start(self, data):
+        with work_span('radio: launch access', announce=True):
+            if not self.radio.active and not self._starter(data):
+                self.require('radio')
 
     def _starter(self, data):
-        return (data.get('playlist_id') is None and data.get('video_id') and data.get('menu_id')
+        selected = data.get('recording_key') or data.get('video_id')
+        return (data.get('playlist_id') is None and selected and data.get('menu_id')
                 and not self.completed() and self.settings.get_setting('onboard_listening_format') == 'radio'
-                and self.radio.starter_seed(data['menu_id'], data['video_id']))
+                and self.radio.starter_seed(data['menu_id'], selected,
+                                            automatic=not bool(data.get('seed_playback_id'))))
 
     def admit_tuning(self, data):
         values = radio_tuning.controls(data)
@@ -59,7 +82,9 @@ class RadioCommands:
         return self.radio.tune(values, serial=serial)
 
     def admit_select(self, video_id):
-        return self.player.begin_playback_intent() if video_id else None
+        serial = self.radio.reserve_action()
+        intent = self.player.begin_playback_intent() if video_id else None
+        return serial, intent
 
     def admit_resume(self):
         return self.player.begin_playback_intent()

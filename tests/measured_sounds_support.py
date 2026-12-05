@@ -4,7 +4,7 @@ Provider ingestion and progressive profile capture have their own tests. These
 fixtures retain all six modes, four lanes and twenty subjects per mode/lane;
 the SQL subjects, profile files and typed candidate publications are real.
 """
-from yt_playlist.core import content_work
+from yt_playlist.repos import content_work
 from yt_playlist.rec import home_vibe, musical_character, musical_profiles
 
 from tests.recommendation_support import seed_publication_subjects

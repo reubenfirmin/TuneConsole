@@ -6,7 +6,7 @@ Application lifecycle tests use rec.model_refresh for coherent publication inste
 import json
 
 from yt_playlist.core.activity import check_stopping
-from yt_playlist.core.model_state import ArtistModelUpdate
+from yt_playlist.repos.model_state import ArtistModelUpdate
 from yt_playlist.rec import (artist_model, content_model, embedding_training as training,
                              embedding_vectors as vector_reads, taste_modes)
 from yt_playlist.util import genre_catalog

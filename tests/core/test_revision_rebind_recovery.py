@@ -6,12 +6,34 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core import activity
+from yt_playlist.core.db_handles import connect
 from yt_playlist.core.db_revisions import Revisions
 
 
 @pytest.fixture(autouse=True)
 def disable_periodic_library_sync():
     """These real SQL readers do not construct an HTTP app or its workers."""
+
+
+def test_retry_initializes_attachment_after_image_load_is_interrupted(monkeypatch):
+    with closing(connect(':memory:')) as conn:
+        conn.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)')
+
+        def interrupted(*_args, **_kwargs):
+            raise sqlite3.OperationalError('workspace load interrupted')
+
+        with monkeypatch.context() as patched:
+            patched.setattr(conn, 'deserialize', interrupted)
+            with pytest.raises(sqlite3.OperationalError, match='workspace load interrupted'):
+                Revisions(conn)
+        assert not conn.in_transaction
+
+        revisions = Revisions(conn)
+        conn.execute("INSERT INTO settings VALUES ('guard-input', 'committed')")
+        counters = revisions.capture()
+        assert counters['settings', 'key:guard-input'] > 0
+        Revisions.attach_workspace(conn)
+        assert revisions.capture() == counters
 
 
 @pytest.mark.parametrize('database', ['store', 'file_backed_store'])
@@ -93,7 +115,7 @@ def test_failed_revision_binding_retries_without_writes_or_restart(
             assert state['triggers'] == 2
         assert not store.conn.in_transaction
         assert not store.conn.execute(
-            "SELECT 1 FROM sqlite_temp_schema WHERE name='snapshot_revisions'").fetchone()
+            "SELECT 1 FROM sqlite_temp_schema WHERE name LIKE 'snapshot_revision_%'").fetchone()
 
         # Neither retry may require an unrelated write to release a transaction.
         store._snapshot_revisions = Revisions(store.conn)
@@ -129,7 +151,7 @@ def test_snapshots_and_tracked_views_use_admitted_guards(file_backed_store):
     store.conn.set_trace_callback(queries.append)
     try:
         for _ in range(2):
-            with store.read_view(tracked=True, seconds=None) as view:
+            with store.read_view(seconds=None) as view:
                 view.settings.get_setting('guard-input')
             with store.read_snapshot() as snapshot:
                 snapshot.store.settings.get_setting('guard-input')

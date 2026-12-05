@@ -1,5 +1,6 @@
 """Home action cards and the sync-status badge: things needing attention (re-auth, cleanup,
 enrichment) plus the 'last synced' freshness/staleness badge."""
+import json
 from dataclasses import dataclass, field
 
 from yt_playlist.library import analysis
@@ -57,6 +58,7 @@ class ActionItem:
     key: str = ""      # stable id for dismiss/snooze (e.g. 'enrich:12', 'cleanup:all')
     note: str = ""     # one-line orienting summary for the card (count + why); detail is the full text
     badge: str = ""    # tiny count chip shown beside the CTA (the number); detail is its tooltip
+    cta_post: bool = False
 
 
 CLEANUP_SURFACE = "cleanup"
@@ -108,6 +110,7 @@ def take_action(store, now, auth_expired) -> list[ActionItem]:
             "You are signed out of YouTube Music. Open music.youtube.com and sign in; the extension "
             "picks the session back up and sync resumes.",
             "Open YouTube Music", "https://music.youtube.com", key=f"auth:{label}",
+            thumbnail="/static/nag/identities.png",
             note="Signed out - sync is paused", badge="!"))
 
     # Read the cached summary the rec worker / cleanup page materialize. Never scan on home load.
@@ -118,8 +121,26 @@ def take_action(store, now, auth_expired) -> list[ActionItem]:
             "cleanup", "low", "Playlist cleanups",
             f"{n} playlist(s) look like duplicates, overlaps, or clutter - review and tidy them up "
             "on the cleanup page.",
-            "Review", "/cleanup", thumbnails=cleanup.get("thumbnails", []), key="cleanup:all",
+            "Review", "/cleanup", thumbnail="/static/nag/spotify-import.png",
+            thumbnails=cleanup.get("thumbnails", []), key="cleanup:all",
             note="Duplicates, overlaps & clutter to review", badge=str(n)))
+
+    for action in store.actions.playlist_deletions('delete_failed'):
+        try:
+            if json.loads(action.params_json).get('retry_action_id'):
+                continue
+            entry = json.loads(action.undo_json)['deletions'][0]
+        except (ValueError, KeyError, IndexError, TypeError):
+            continue
+        if entry.get('phase') != 'failed' or entry.get('confirmed_present') is not True:
+            continue
+        items.append(ActionItem(
+            'playlist_delete', 'med', f"Delete “{entry.get('title') or 'playlist'}” from YouTube",
+            'This playlist is still on YouTube. Retry its deletion.',
+            'Retry deletion', f'/actions/{action.id}/retry-deletion',
+            thumbnail='/static/nag/spotify-import.png',
+            key=f'playlist_delete:{action.id}', note='YouTube deletion did not complete',
+            cta_post=True))
 
     # Manual-enrichment nag cards were removed: the auto-enrich worker drains the library in the
     # background, so there is nothing to nag the user to enrich by hand here anymore.

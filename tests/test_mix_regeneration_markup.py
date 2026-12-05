@@ -51,7 +51,7 @@ def test_regeneration_template_wiring(store, unlocked_home_controls, modeled):
         assert button['hx-swap'] == 'outerHTML'
         assert button['hx-trigger'] == 'mix-regenerate'
         assert button['hx-disabled-elt'] == 'this'
-        assert button['@click.stop'] == 'regenerateMix($el)'
+        assert button['onclick'] == 'regenerateMix(this)'
         if modeled_card:
             assert protos[lane]['recipe']['model'] == 'musical-group'
             opportunity = protos[lane]['recipe']['opportunity_id']

@@ -8,13 +8,13 @@ from yt_playlist.core import recommendation_plan as plans, recommendation_pools 
 
 
 def prepared(container=list):
-    return pools.prepare('pool', 'policy', 'a' * 64, 'radio',
+    return pools.prepare('pool', 'a' * 64, 'radio',
         container([pools.Candidate(7, 1, 12, 'house'), pools.UnresolvedCandidate('absent|artist', -0.0, 12, 'house')]))
 
 
 def encoded_rows():
     return [
-        ('["recommendation-pool-1","pool","policy",null,"' + 'a' * 64 + '","radio",2]').encode(),
+        ('["recommendation-pool-2","pool","' + 'a' * 64 + '","radio",2]').encode(),
         b'[["recording",7],0,1.0,12,"house"]',
         b'[["unresolved","absent|artist"],1,0.0,12,"house"]',
     ]
@@ -22,7 +22,7 @@ def encoded_rows():
 
 def test_plan_budget_counts_pool_header_and_counts_shared_content_once(monkeypatch):
     pool = prepared()
-    plan = plans.Plan('generation', 'policy', None, 0, 10,
+    plan = plans.Plan('generation', None, 10,
         (plans.Slot('radio', 'first', 'membership', pool),
          plans.Slot('radio', 'second', 'membership', pool)))
     size = sum(map(len, encoded_rows()))
@@ -55,14 +55,14 @@ def test_unknown_length_input_stops_at_its_first_excess_row(monkeypatch, limit):
     else:
         monkeypatch.setattr(pools, 'MAX_CANDIDATES', 1)
     with pytest.raises(ValueError, match='membership budget'):
-        pools.prepare('pool', 'policy', 'a' * 64, 'card', candidates)
+        pools.prepare('pool', 'a' * 64, 'card', candidates)
     assert next(candidates) is unread
 
 
 def test_plan_rejects_changed_candidates_with_a_copied_digest():
     pool = prepared()
     changed = replace(pool, candidates=(replace(pool.candidates[0], score=.5), *pool.candidates[1:]))
-    plan = plans.Plan('generation', 'policy', None, 0, 10,
+    plan = plans.Plan('generation', None, 10,
         (plans.Slot('radio', 'first', 'membership', changed),))
     with pytest.raises(ValueError, match='content identity changed'):
         plans.validate(plan)

@@ -32,14 +32,19 @@ def tv_ui(store, live_app, page, monkeypatch):
         created.append(pid)
         self.created.append((pid, title, description))
         self._tracks[pid] = []
-        remote[pid] = self._tracks[pid]
+        remote[pid] = {'title': title, 'description': description, 'tracks': self._tracks[pid]}
         return pid
     monkeypatch.setattr(FakeClient, 'create_playlist', create)
     original_read, original_add = FakeClient.get_playlist, FakeClient.add_playlist_items
     def read(self, pid, limit=None):
-        return {'tracks': list(remote[pid])} if pid in remote else original_read(self, pid, limit)
+        if pid not in remote:
+            return original_read(self, pid, limit)
+        detail = remote[pid]
+        tracks = detail['tracks']
+        return {**detail, 'tracks': list(tracks[:limit] if limit is not None else tracks),
+                'trackCount': len(tracks)}
     def add(self, pid, videos, **kwargs):
-        self._tracks[pid] = remote[pid]
+        self._tracks[pid] = remote[pid]['tracks']
         self._catalog.update({t['video_id']: {'videoId': t['video_id'], 'title': t['title'],
             'artists': [{'name': t['artist']}]} for t in (tv.cached(store) or {}).get('items', [])})
         return original_add(self, pid, videos, **kwargs)
@@ -219,6 +224,9 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     expect(strip.locator('button')).to_have_count(2)
     assert strip.inner_text().strip() == ''
     assert all(box['width'] <= 75 for box in (button.bounding_box() for button in strip.locator('button').all()))
+    for thumbnail in strip.locator('.tv-film, .tv-film-art').all():
+        box = thumbnail.bounding_box()
+        assert box['width'] == pytest.approx(box['height'], abs=1)
     expect(strip.locator('[aria-current="true"]')).to_have_attribute('aria-label', 'Now playing: Prepared 0 (Visualizer)')
     expect(strip.get_by_role('button', name='Up next: Prepared 1 (Visualizer)', exact=True)).to_be_visible()
     expect(page.locator('body > .tv-backdrop')).to_be_visible()

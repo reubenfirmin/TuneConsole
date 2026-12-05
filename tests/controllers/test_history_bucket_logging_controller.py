@@ -8,6 +8,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers import history
+from yt_playlist.core.collection_files import RecoveryFiles
 from yt_playlist.repos.history import HistoryRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -19,7 +20,8 @@ def listening_history():
     repo.calendar_facts.return_value = {'timezone': 'UTC', 'confirmed': 1}
     repo.day_count.return_value = 0
     repo.subject_facts.return_value = {'direct': None, 'exact': None, 'aliases': []}
-    return history.History(repo, None, None, lambda: set(), nullcontext, Mock())
+    return history.History(repo, None, None, lambda: set(), nullcontext, Mock(), Mock(),
+        source_files=create_autospec(RecoveryFiles, instance=True, spec_set=True))
 
 
 def test_repeated_weekly_scans_are_summarized_and_parse_each_bucket_once(listening_history, monkeypatch, caplog):

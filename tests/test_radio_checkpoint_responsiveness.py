@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from tests.radio_session_support import (
     completed_poc as poc, completed_radio_schema, completed_radio_store, play,
 )
-from yt_playlist.core import radio_storage
+from yt_playlist.repos import radio_storage
 from yt_playlist.web.radio_edits import AppendOperation
 from yt_playlist.web.radio_persistence import encode, restore
 from yt_playlist.web.radio_playlist_io import PlaylistEdit
@@ -21,6 +21,16 @@ from yt_playlist.web.routes.bridge import build as bridge_routes
 @pytest.fixture(autouse=True)
 def disable_periodic_library_sync():
     """These small FastAPI routers have no application background lifecycle."""
+
+
+@pytest.fixture(autouse=True)
+def catalog_recording_ids(poc):
+    """The controlled candidate input has the IDs returned by catalog reads."""
+    controller, _, _, _, tracks = poc
+    identities = {row['identity_key']: row['id']
+                  for row in controller.ctx.store.conn.execute('SELECT id,identity_key FROM recordings')}
+    for track in tracks:
+        track['recording_id'] = identities[track['key']]
 
 
 def test_checkpoint_waiting_for_writer_leaves_live_status_available(poc, monkeypatch):
@@ -95,6 +105,10 @@ def test_waiting_checkpoint_cannot_replace_a_later_saved_owner(poc, monkeypatch,
     def supersede():
         if newer == 'stop':
             assert controller.stop()['ok']
+            # Stop cancels live playback immediately and queues persistence.
+            # Compare the committed newer owner after that writer turn, rather
+            # than accidentally capturing the still-playing previous version.
+            controller.work.command(lambda: None)
         elif newer == 'song':
             state = controller.status()
             branch = state['directions'][1]
@@ -166,8 +180,8 @@ def test_stop_while_checkpoint_waits_for_writer_keeps_live_status_available(poc,
         saving.set()
         return write(encoded)
 
-    def stop_requested():
-        request_stop()
+    def stop_requested(*, reason='requested'):
+        request_stop(reason=reason)
         stopped.set()
 
     monkeypatch.setattr(controller.persistence, '_write', waiting)
@@ -189,13 +203,15 @@ def test_stop_while_checkpoint_waits_for_writer_keeps_live_status_available(poc,
                 assert radio.status_code == bridge.status_code == 200
                 assert not radio.json()['active'] and radio.json()['stopped']
                 assert not bridge.json()['radio']
-                assert not checkpoint.done() and not stopping.done(), 'Durability must await the real writer'
+                assert not checkpoint.done(), 'Checkpoint durability must await the real writer'
+                assert stopping.result(timeout=.5)['ok'], 'Stop must return before its queued checkpoint'
         finally:
             # Release the actual writer before joining every dependent task,
             # including when a responsiveness assertion detects the old defect.
             for future in [checkpoint, stopping, *polls]:
                 if future is not None:
                     future.result(timeout=5)
+    controller.work.command(lambda: None)
     saved = controller.persistence.load()
     assert saved['stopped'] and saved['candidate_context']['now_sampled_at'] == session.candidates.now_sampled_at
     assert (remote.ids, remote.adds, remote.removes, frames) == before

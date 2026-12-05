@@ -3,7 +3,6 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from tests.test_cover_art import _DEEZER, _REAL, _YT_ALBUM_PH, _YT_TRACK_PH
-from yt_playlist.core import catalog
 from yt_playlist.library.sync import refresh_playlist, sync_identity
 
 
@@ -66,12 +65,12 @@ def test_discovery_and_library_share_artwork_precedence(store, first_source):
 @pytest.mark.parametrize("choice", ["https://chosen.example/cover.jpg", ""])
 def test_explicit_artwork_choice_survives_ingestion_and_provider_fallback(store, choice):
     entry = store.tracks.upsert_track("video", "Song", "Artist", "Album", 200, thumbnail=_YT_TRACK_PH)
-    with store.conn:
-        catalog.choose_field(store.conn, entry, "thumbnail", choice)
+    store.metadata_choices.choose(entry, "thumbnail", choice)
     store.tracks.upsert_track("video", "Song", "Artist", "Album", 200, thumbnail=_REAL)
     store.tracks.set_track_art(entry, _DEEZER)
     assert _art(store, entry) == choice
-    assert store.conn.execute("SELECT thumbnail FROM track_sources WHERE video_id='video'").fetchone()[0] == _YT_TRACK_PH
+    store.metadata_choices.choose(entry, "thumbnail", withdraw=True)
+    assert _art(store, entry) == _YT_TRACK_PH
 
 
 @pytest.mark.parametrize("incoming", [_YT_TRACK_PH, _YT_ALBUM_PH])

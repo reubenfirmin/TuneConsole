@@ -9,7 +9,7 @@ from ytmusicapi.navigation import PLAY_BUTTON
 
 from tests.core.test_playlist_page_accounting import first, item, token
 from tests.test_saved_album_snapshot import _production_client
-from yt_playlist.core.album_snapshot import LibrarySnapshotError
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 from yt_playlist.web.radio_edits import AppendOperation, RadioEdits
 from yt_playlist.web.radio_mutations import PlaylistTarget, RadioMutations
 from yt_playlist.web.radio_playlist_io import PlaylistEdit, PlaylistPending, RadioPlaylistIO
@@ -78,7 +78,10 @@ def test_incomplete_confirmation_retains_write_until_complete_readback(replaceme
         return {'status': 'STATUS_SUCCEEDED'}
 
     persistence = SimpleNamespace(record_edit=lambda episode, op: journals.append(deepcopy(op)))
-    io = RadioPlaylistIO(SimpleNamespace(publish_confirmed_tracks=lambda *a, **kw: published.append(a)))
+    def publish(*args, **kwargs):
+        published.append(args)
+        return 1
+    io = RadioPlaylistIO(SimpleNamespace(publish_confirmed_tracks=publish))
     owner = RadioMutations(io, persistence, None, lambda: clock[0])
     target = PlaylistTarget(SimpleNamespace(get_playlist=read, add_playlist_items=add),
         'PL', 1, 'Radio', 'episode', threading.Event())

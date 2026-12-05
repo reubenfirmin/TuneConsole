@@ -31,6 +31,22 @@ def hits(*, found=True):
                          'style': ['House']}] if found else []}
 
 
+def test_artist_identity_details_use_existing_public_access_and_cache(boundary, store):
+    data = {'id': 123, 'name': 'Artist', 'urls': ['https://youtube.com/channel/UC' + 'A' * 22]}
+    b = boundary(lambda request: data)
+    assert discogs.artist_details('123', store=store) == data
+    assert discogs.artist_details('123', store=store) == data
+    assert len(b.calls) == 1
+    assert b.calls[0][0].full_url == 'https://api.discogs.com/artists/123'
+
+
+def test_malformed_artist_links_remain_pending(boundary, store):
+    b = boundary(lambda request: {'id': 123, 'name': 'Artist', 'urls': [17]})
+    with pytest.raises(IntegrationUnavailable):
+        discogs.artist_details('123', store=store)
+    assert len(b.calls) == 1
+
+
 def http(code, headers=None):
     return urllib.error.HTTPError('https://api.discogs.com/database/search', code,
                                   'controlled error', headers or {}, None)

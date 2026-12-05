@@ -1,0 +1,96 @@
+{% set setup_query = '?library=true' if local_library_setup else '' %}
+<section class="card" id="local-music-setup" aria-labelledby="{% if local_library_setup %}local-folders-title{% else %}setup-local-music{% endif %}"
+         hx-get="/setup/local-music{{ setup_query }}" hx-swap="outerHTML" hx-sync="this:drop"
+         hx-trigger="acoustid-configured{% if local_scan %}, every 1s{% endif %}">
+  {% if not local_library_setup %}
+  <h2 class="section section-flush" id="setup-local-music">Local music</h2>
+  {% include "_partials/local_acoustid_warning.html" %}
+  {% endif %}
+  <form class="local-music-folder" method="post" action="/setup/local-music{{ setup_query }}"
+        hx-post="/setup/local-music{{ setup_query }}"
+        hx-target="#local-music-setup" hx-swap="outerHTML" hx-sync="#local-music-setup:replace">
+    <label for="local-music-folder">Music folder</label>
+    <div class="btn-row">
+      <input type="text" id="local-music-folder" name="folder" placeholder="{{ '/music' if local_container else '/path/to/music' }}"
+             {% if local_container %}aria-describedby="local-music-folder-help" {% endif %}spellcheck="false" required {% if local_scan %}readonly{% endif %}>
+      <button type="submit" class="btn btn-primary" {% if local_scan %}disabled{% endif %}>Scan folder</button>
+    </div>
+    {% if local_container %}
+    <p class="section-note" id="local-music-folder-help">Enter the path where your host music folder is mounted, such as <code>/music</code>.</p>
+    {% endif %}
+  </form>
+  {% if local_action_status %}
+  <p class="section-note" role="status">{{ local_action_status }}</p>
+  {% elif local_scan %}
+  <p class="section-note" role="status">{{ 'Canceling scan…' if local_scan_canceling else 'Scanning music folder…' }} <code>{{ local_scan.folder }}</code></p>
+  <progress aria-label="Scanning for local music"></progress>
+  {% elif local_scan_cancelled %}
+  <p class="section-note" role="status">Scan canceled.</p>
+  {% elif local_scan_failed %}
+  <p class="section-note" role="status">Scan incomplete. Check the folder and try again.</p>
+  {% elif local_scan_result and local_scan_result.available is not sameas false %}
+  <p class="section-note" role="status">{% if local_scan_result.unreadable_files %}Scan complete. Some files could not be read.{% elif not local_scan_result.indexed %}No supported audio files found in this folder.{% elif local_scan_result.unsupported_files %}Scan complete. Some file formats are unsupported.{% else %}Folder scanned.{% endif %}</p>
+  {% endif %}
+  {% if local_scan and not local_scan_canceling %}
+  <form method="post" action="/setup/local-music/cancel{{ setup_query }}" hx-post="/setup/local-music/cancel{{ setup_query }}"
+        hx-target="#local-music-setup" hx-swap="outerHTML" hx-sync="#local-music-setup:replace">
+    <button type="submit" class="btn btn-ghost">Cancel scan</button>
+  </form>
+  {% endif %}
+  {% if local_folders %}
+  <ul class="local-music-folders" aria-label="Registered music folders">
+    {% for root in local_folders %}
+    <li>
+      <code>{{ root }}</code>
+      {% if local_folders[root].available is sameas false %}
+      <p class="section-note">This folder is unavailable. Check that the drive is connected and TuneConsole still has permission to read it, then rescan.</p>
+      {% if local_flatpak %}
+      <details class="local-folder-access">
+        <summary>Restore folder access in Flatpak</summary>
+        <p>Close TuneConsole, run this command in a terminal on this computer, then open TuneConsole and rescan this folder.</p>
+        <pre><code>{{ local_folder_grants[root] }}</code></pre>
+        <p class="section-note">This grants read access to this folder. Your saved tracks stay in the library while access is unavailable.</p>
+      </details>
+      {% endif %}
+      {% endif %}
+      <div class="btn-row">
+        <form method="post" action="/setup/local-music{{ setup_query }}" hx-post="/setup/local-music{{ setup_query }}"
+              hx-target="#local-music-setup" hx-swap="outerHTML" hx-sync="#local-music-setup:replace">
+          <input type="hidden" name="folder" value="{{ root }}">
+          <button type="submit" class="btn btn-ghost" aria-label="Rescan {{ root }}" {% if local_scan %}disabled{% endif %}>Rescan</button>
+        </form>
+        <form method="post" action="/setup/local-music/remove{{ setup_query }}" hx-post="/setup/local-music/remove{{ setup_query }}"
+              hx-target="#local-music-setup" hx-swap="outerHTML" hx-sync="#local-music-setup:replace">
+          <input type="hidden" name="folder" value="{{ root }}">
+          <button type="submit" class="btn btn-ghost" aria-label="Remove {{ root }}" {% if local_scan %}disabled{% endif %}>Remove</button>
+        </form>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  <p class="section-note">Removing a folder keeps the files on disk.</p>
+  {% if local_library_setup %}
+    {% for key, label in [('unreadable_files', 'Unreadable files'), ('unsupported_files', 'Unsupported files')] %}
+      {% set count = local_folders.values()|map(attribute=key, default=[])|map('length')|sum %}
+      {% if count %}
+      <details class="local-folder-report">
+        <summary>{{ label }} · {{ count }}</summary>
+        <ul>
+          {% for root, folder in local_folders.items() %}
+            {% for file in folder[key] %}
+            <li>{% if local_folders|length > 1 %}{{ root }}/{% endif %}{{ file }}</li>
+            {% endfor %}
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
+    {% endfor %}
+  {% endif %}
+  {% endif %}
+  {% if not local_library_setup %}{% include "_partials/local_filename_formats.html" %}{% endif %}
+</section>
+{% if request.headers.get('HX-Request') == 'true' %}
+  {% with local_folders_configured=local_folders|length > 0, swap_oob=true, local_library_active=local_library_setup %}
+    {% include "_partials/local_library_link.html" %}
+  {% endwith %}
+{% endif %}

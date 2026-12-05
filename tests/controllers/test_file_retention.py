@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.repository_mock_support import no_database
+from tests.legacy_journal_fixture import legacy_journal_page
 from yt_playlist.controllers.collection_retention import CollectionCollector
 from yt_playlist.controllers.managed_file_retention import ManagedFileRetention
 from yt_playlist.core.activity import WorkBudgetExceeded
@@ -72,6 +73,25 @@ def test_failed_ownership_check_does_not_delete_and_releases_file_fence():
         owner.maintain(100)
     files.remove.assert_not_called()
     assert released == ['root']
+
+
+def test_old_discovery_publication_has_no_retention_owner(tmp_path):
+    root = tmp_path / 'legacy-journals'
+    retained_path = legacy_journal_page(root, 'discovery', {'retained': {'payload': 'decision'}})
+    orphan_path = legacy_journal_page(root, 'discovery', {'orphan': {'payload': 'obsolete'}})
+    removed = []
+    work = Mock()
+    work.candidates.return_value = [(root, 'legacy-journals', path, None)
+                                    for path in (retained_path, orphan_path)]
+    work.collecting.side_effect = lambda _root: nullcontext(True)
+    work.remove.side_effect = lambda path, _info: removed.append(path) or 1
+    repository = Mock()
+    repository.reservation.side_effect = lambda _domain: nullcontext()
+    repository.required.return_value = False
+    owner = ManagedFileRetention(SimpleNamespace(_managed_file_orphans=work), repository, (), ())
+
+    assert owner.maintain(10**10) == 2
+    assert removed == [retained_path, orphan_path]
 
 
 @pytest.mark.parametrize('active,admitted', [(False, True), (True, False), (True, True)])

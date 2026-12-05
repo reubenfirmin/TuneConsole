@@ -101,7 +101,6 @@ def test_restore_file_failure_preserves_settings_outputs_and_run_status(selectio
     selection.vectors.prepare.side_effect = OSError('missing storage')
     with pytest.raises(OSError):
         selection.restore_model_selection(8, 200)
-    selection.repository.retire_model_display.assert_not_called()
     selection.settings.publish_values.assert_not_called()
     selection.repository.write_result.assert_not_called()
 

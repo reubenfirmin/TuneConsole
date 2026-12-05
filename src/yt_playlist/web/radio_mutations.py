@@ -5,10 +5,12 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
+from yt_playlist.util.version_policy import VersionSelection
 from yt_playlist.library.playlist_catalog import fetch_song_duration
 from yt_playlist.rec import radio_rotation
 from yt_playlist.util.duration import parse_duration
 from yt_playlist.util.matching import identity_key, track_album, track_artist
+from yt_playlist.util.music_catalog import source_fields
 from yt_playlist.util.thumbnails import best_thumb
 from yt_playlist.web.radio_edits import AppendOperation, PlaylistOperation, RadioEdits
 from yt_playlist.web.radio_playlist_io import (
@@ -33,7 +35,7 @@ class PlaylistTarget:
 
 
 @dataclass(frozen=True)
-class UploadSubstitution:
+class SourceSubstitution:
     requested: dict
     accepted: dict
 
@@ -44,7 +46,7 @@ class MutationResult:
     tracks: tuple[dict, ...] | None = None
     remote: tuple[dict, ...] = ()
     rejected: dict | None = None
-    substitutions: tuple[UploadSubstitution, ...] = ()
+    substitutions: tuple[SourceSubstitution, ...] = ()
     snapshot: dict | None = None
 
 
@@ -54,6 +56,18 @@ class RadioMutations:
         self.catalog, self.now_fn = catalog, now_fn
         self.paused = paused
         self.rotation_facts = rotation_facts
+
+    def version_conflict(self, target, track, remote):
+        query = getattr(self.catalog, 'version_policy', None)
+        if not callable(query):
+            return False
+        versions = query()
+        if not versions['confirmed_memberships']:
+            return False
+        videos = [row['videoId'] for row in remote]
+        video = track['video_id']
+        keys = self.catalog.identity_keys_for_videos([video, *videos])
+        return not VersionSelection(versions, existing=(keys.get(v) for v in videos)).permits(keys.get(video))
 
     def _journal(self, target: PlaylistTarget, operation: PlaylistOperation):
         self.persistence.record_edit(target.episode_id, operation)
@@ -92,7 +106,7 @@ class RadioMutations:
         return True
 
     def substitute(self, requested, row, known, *, playlist=None):
-        """Retain the actual upload and prefer it when its recording matches."""
+        """Retain the actual video and prefer it when its recording matches."""
         video = row['videoId']
         previous = known.get(video) or {}
         accepted = {**requested, **previous, 'video_id': video,
@@ -106,20 +120,24 @@ class RadioMutations:
         if self.paused():
             accepted['key'] = previous.get('key') or identity_key(accepted['title'], accepted['artist'])
         else:
-            tid = self.catalog.upsert_track(video, accepted['title'], accepted['artist'],
-                accepted['album'], accepted['duration'], thumbnail=accepted.get('thumbnail'))
-            canonical = self.catalog.remember_playback_upload(requested, accepted,
+            fields = source_fields(row)
+            fields['album'] = fields['album'] or accepted['album']
+            fields['duration_s'] = fields['duration_s'] or accepted['duration']
+            tid = self.catalog.upsert_track(
+                video, accepted['title'], accepted['artist'], **fields,
+                thumbnail=accepted.get('thumbnail'))
+            canonical = self.catalog.remember_playback_source(requested, accepted,
                 evidence={'playlist': playlist, 'set_video_id': row.get('setVideoId'),
                           'source': 'youtube-music-playlist-occurrence'}, now=self.now_fn())
             accepted['key'] = canonical or self.catalog.catalog_subject(tid)['identity_key']
-        # An older offer for this upload does not own the new allocation.
+        # An older offer for this video does not own the new allocation.
         accepted['_radio_rotation_slot'] = (requested.get('_radio_rotation_slot')
                                             if accepted['key'] == requested['key'] else None)
         if accepted['key'] != requested['key'] and self.rotation_facts is not None:
             accepted.update(radio_rotation.metadata(self.rotation_facts([accepted['key']]).get(accepted['key'])))
             radio_rotation.issue(accepted)
-        log.info('Radio accepted upload substitution: requested=%s actual=%s', requested['video_id'], video)
-        return UploadSubstitution(requested, accepted)
+        log.info('Radio accepted video substitution: requested=%s actual=%s', requested['video_id'], video)
+        return SourceSubstitution(requested, accepted)
 
     def _publish(self, target, view, tracks, remote):
         tracks = readback_durations(tracks, remote, previous=view.tracks)
@@ -157,7 +175,7 @@ class RadioMutations:
         if receipt.get('status') != 'STATUS_SUCCEEDED' or not self._owned_duplicate(expected, remote, handle):
             return None
         saved_id, receipt_id = remote[-1].get('playlistVideoId'), receipt.get('videoId')
-        # The provider may expose a different upload in the playback button.
+        # The provider may expose a different video in the playback button.
         # Use a saved identity tied to the acknowledged occurrence handle.
         if saved_id and receipt_id and saved_id != receipt_id:
             return None
@@ -204,7 +222,7 @@ class RadioMutations:
         remote = snapshot['tracks']
         actual = [t['videoId'] for t in remote]
         if actual == expected and operation.write is None:
-            if operation.track['video_id'] in view.blocked:
+            if operation.track['video_id'] in view.blocked or self.version_conflict(target, operation.track, remote):
                 return MutationResult('discarded')
             if not self._send(target, edits, operation, PlaylistEdit('add', tuple(desired), track=operation.track)):
                 return MutationResult()
@@ -323,6 +341,8 @@ class RadioMutations:
     def edit_tail(self, target: PlaylistTarget, edits: RadioEdits, view: TailView,
                   edit: PlaylistEdit, previous: tuple[dict, ...]) -> MutationResult:
         tail = edits.replacement
+        if edit.kind == 'add' and self.version_conflict(target, edit.track, previous):
+            return MutationResult('discarded', rejected=edit.track)
         if not self._send(target, edits, tail, edit):
             return MutationResult()
         remote = self.playlists.read(target.client, target.playlist)

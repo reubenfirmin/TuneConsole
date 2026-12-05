@@ -1,7 +1,7 @@
 """Canonical album rows, exact release links and their ordered artist references."""
 from contextlib import contextmanager
 
-from yt_playlist.core import album_tracklists, genre_classifications
+from yt_playlist.repos import album_tracklists, genre_classifications
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 
 

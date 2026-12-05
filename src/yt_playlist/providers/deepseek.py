@@ -64,8 +64,8 @@ def _parameters():
             'max_tokens': MAX_TOKENS, 'response_format': {'type': 'json_object'}}
 
 
-def description_policy():
-    """Freeze the public generation contract, without album data or credentials."""
+def description_configuration():
+    """Return the public prompt and model configuration used to identify an attempt."""
     return {'kind': 'album-description', 'prompt_version': PROMPT_VERSION,
             'parameters': _parameters(), 'system_prompt': _SYSTEM,
             'public_fields': ['artist', 'title', 'year'], 'max_field_characters': 500,

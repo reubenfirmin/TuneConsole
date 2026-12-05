@@ -1,6 +1,6 @@
 <div id="onboarding-feed" class="setup-home" x-data="onboardingArrival({{ onboard_artists_required|default(false)|tojson }})">
   {% include "_partials/onboarding_arrival.html" %}
-  <div class="setup-listening" x-show="connected || generationStarted || artists_required" x-cloak>
+  <div class="setup-listening"{% if not has_local_starter %} x-show="connected || generationStarted || artists_required" x-cloak{% endif %}>
     <div hx-get="/home/onboard/start" hx-trigger="load" hx-swap="outerHTML">
       <span class="sr-only">Finding something to listen to</span>
     </div>

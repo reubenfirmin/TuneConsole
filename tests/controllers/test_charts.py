@@ -5,7 +5,6 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.charts import Charts
-from yt_playlist.library.playlist_sessions import PLAYLIST_SESSIONS
 from yt_playlist.repos.charts import ChartsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -24,11 +23,10 @@ def test_fallback_labels_preserve_scoped_keys_and_nonempty_titles(charts):
     assert charts.playlist_labels() == {'@playlist:3': 'Playlist', '@playlist:4': 'Mix'}
 
 
-def test_listening_domain_supplies_session_rules_to_repository(charts):
+def test_listening_domain_supplies_session_gap_to_repository(charts):
     charts.repository.get_playlist_playback_stats.return_value = {17: (200, 2)}
     assert charts.get_playlist_playback_stats() == {17: (200, 2)}
-    charts.repository.get_playlist_playback_stats.assert_called_once_with(policy=PLAYLIST_SESSIONS)
-    assert PLAYLIST_SESSIONS.gap_seconds == 1800
+    charts.repository.get_playlist_playback_stats.assert_called_once_with(gap_seconds=1800)
 
 
 @pytest.mark.parametrize('selection', [{'artist': 'John Coltrane'}, {'genres': ['Free Jazz']}])

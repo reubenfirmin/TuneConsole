@@ -1,6 +1,6 @@
-"""Slow SQLite calls and serving-lock waits retain separate, sanitized timings."""
+"""Slow SQLite calls and connection-lock waits retain separate, sanitized timings."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 import json
 import logging
@@ -14,7 +14,8 @@ import pytest
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.core import db_diagnostics as diagnostics
 from yt_playlist.core import lock_diagnostics
-from yt_playlist.core import priority
+from yt_playlist.core.connection_lock import ConnectionLock
+from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.activity import WorkClosing, cancellable_work
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.repos.base import Repo, synchronized
@@ -48,13 +49,11 @@ class ProbeRepo(Repo):
 
 @pytest.fixture
 def lock_probe():
-    # The live window owns these real diagnostic/priority/lock collaborators,
+    # The live window owns these real diagnostic/lock collaborators,
     # without needing application repositories or an installed schema.
     with closing(sqlite3.connect(':memory:', check_same_thread=False,
                                factory=diagnostics.DiagnosticConnection)) as conn:
-        request_priority = priority.RequestPriority()
-        yield SimpleNamespace(conn=conn, priority=request_priority,
-                              _lock=priority.ServingLock(request_priority))
+        yield SimpleNamespace(conn=conn, _lock=ConnectionLock())
 
 
 def test_slow_sql_identifies_operation_phase_and_site_without_values(store, clock, caplog):
@@ -128,17 +127,16 @@ def test_failed_and_cancelled_sql_are_timed_without_exception_contents(store, cl
     assert not caplog.records
 
 
-def test_contended_serving_lock_is_not_reported_as_sql_execution(store, clock, caplog, monkeypatch):
+def test_contended_connection_lock_is_not_reported_as_sql_execution(store, clock, caplog, monkeypatch):
     waiting = threading.Event()
-    original_enter = store.priority.enter
+    underlying = store._lock._lock
 
-    def enter():
-        release = original_enter()
+    def acquire(*args):
         waiting.set()
-        return release
+        return underlying.acquire(*args)
 
     with store._lock, ThreadPoolExecutor(1) as pool:
-        monkeypatch.setattr(store.priority, "enter", enter)
+        monkeypatch.setattr(store._lock, '_lock', SimpleNamespace(acquire=acquire, release=underlying.release))
         future = pool.submit(ProbeRepo(store).query, "SELECT 1")
         try:
             assert waiting.wait(2)
@@ -219,23 +217,25 @@ def test_lock_warning_threshold(store, clock, caplog, monkeypatch, elapsed, warn
         clock[0] += elapsed
         return False
 
-    monkeypatch.setattr(store._lock, "_acquire", acquire)
+    monkeypatch.setattr(store._lock, '_lock', SimpleNamespace(acquire=acquire))
     assert not store._lock.acquire(False)
     assert ("Slow database lock wait" in caplog.text) is warn
 
 
-def test_cancelled_lock_wait_retains_phase_and_releases_priority(store, clock, caplog):
+def test_cancelled_lock_wait_retains_phase_and_releases_ownership(store, clock, caplog, monkeypatch):
     def stop():
         clock[0] += 1
         raise WorkClosing("private-cancellation-detail")
 
-    with pytest.raises(WorkClosing), work_span("trend rollups"), store.priority.background(stop):
-        ProbeRepo(store).query("SELECT 1")
+    with monkeypatch.context() as patch:
+        patch.setattr(store._lock, '_lock', SimpleNamespace(acquire=lambda *args: stop()))
+        with pytest.raises(WorkClosing), work_span("trend rollups"):
+            ProbeRepo(store).query("SELECT 1")
     assert "Slow database lock wait" in caplog.text
     assert "operation=ProbeRepo.query" in caplog.text and "phase=trend rollups" in caplog.text
     assert "outcome=cancelled" in caplog.text and "elapsed=1.000s" in caplog.text
     assert "Slow SQL" not in caplog.text and "private-cancellation-detail" not in caplog.text
-    assert store.priority._foreground == 0
+    assert not store._lock.held_by_current_thread
     assert ProbeRepo(store).query("SELECT 1")[0][0] == 1
 
 
@@ -244,63 +244,10 @@ def test_unsuccessful_timed_lock_acquisition_is_identified(store, clock, caplog,
         clock[0] += 1
         return False
 
-    monkeypatch.setattr(store._lock, "_acquire", busy)
+    monkeypatch.setattr(store._lock, '_lock', SimpleNamespace(acquire=busy))
     assert not store._lock.acquire(timeout=1)
     assert "Slow database lock wait" in caplog.text and "outcome=busy" in caplog.text
     assert "Slow SQL" not in caplog.text
-
-
-def test_deliberate_yields_are_separate_from_lock_contention(store, clock, caplog, monkeypatch):
-    caplog.set_level(logging.DEBUG, logger="yt_playlist.database")
-    monkeypatch.setattr(priority, 'time', SimpleNamespace(
-        monotonic=lambda: clock[0], thread_time=lambda: clock[0]))
-    def wait(_):
-        # A scheduler timeslice may slightly overshoot its 0.1s deadline.
-        clock[0] += .125
-    monkeypatch.setattr(store.priority._condition, 'wait', wait)
-    release = store.priority.enter()
-    checkpoint = lambda: store.priority.checkpoint(lambda: False)
-    try:
-        with store.priority.background(checkpoint), work_span('enrichment'):
-            for _ in range(12):
-                # Each measured acquisition follows a calculation interval;
-                # immediate consecutive calls share the scheduler's grace.
-                clock[0] += .051
-                assert ProbeRepo(store).query('SELECT 1')[0][0] == 1
-    finally:
-        release()
-    store._lock._diagnostics.flush(force=True)
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-    detail = [r.message for r in caplog.records if r.message.startswith('Database lock acquisition:')]
-    assert len(detail) == 12
-    assert all('wait=0.000s yield=0.125s' in msg for msg in detail)
-    summary = [r.message for r in caplog.records if r.message.startswith('Database lock summary:')]
-    assert len(summary) == 1
-    assert 'operation=ProbeRepo.query phase=enrichment outcome=ok count=12' in summary[0]
-    assert 'wait_total=0.000s wait_max=0.000s yield_total=1.500s yield_max=0.125s' in summary[0]
-
-
-def test_background_polling_and_yield_times_are_measured_independently(store, clock, caplog, monkeypatch):
-    caplog.set_level(logging.DEBUG, logger="yt_playlist.database")
-    attempts = []
-    class BusyLock:
-        def acquire(self, blocking):
-            attempts.append(blocking)
-            return len(attempts) == 3
-        def release(self):
-            pass
-    monkeypatch.setattr(store._lock, '_lock', BusyLock())
-    monkeypatch.setattr(priority, 'time', SimpleNamespace(monotonic=lambda: clock[0],
-        sleep=lambda _: clock.__setitem__(0, clock[0] + .125)))
-    def checkpoint():
-        with diagnostics.cooperative_lock_yield():
-            clock[0] += .125
-    with work_span('enrichment'), store.priority.background(checkpoint):
-        with store._lock:
-            pass
-    assert attempts == [False, False, False]
-    assert 'elapsed=0.250s yield=0.375s outcome=ok background=True' in caplog.text
-    assert 'phase=enrichment' in caplog.text
 
 
 def test_background_waits_are_bounded_with_accurate_summaries_and_worse_waits(clock, caplog):
@@ -308,9 +255,9 @@ def test_background_waits_are_bounded_with_accurate_summaries_and_worse_waits(cl
     recorder = diagnostics.LockWaitDiagnostics(interval=10)
     with diagnostics.database_operation('ProviderRepo.publish'), work_span('enrichment'):
         for _ in range(20):
-            recorder.record(.125, .25, 'ok', background=True)
+            recorder.record(.125, 'ok', background=True)
         # New, materially worse contention is visible without waiting for a summary.
-        recorder.record(.5, .125, 'ok', background=True)
+        recorder.record(.5, 'ok', background=True)
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 2
         assert 'elapsed=0.125s' in warnings[0].message
@@ -320,9 +267,9 @@ def test_background_waits_are_bounded_with_accurate_summaries_and_worse_waits(cl
         summaries = [r.message for r in caplog.records if r.message.startswith('Database lock summary:')]
         assert len(summaries) == 1
         assert 'interval=10.0s operation=ProviderRepo.publish phase=enrichment' in summaries[0]
-        assert 'count=21 wait_total=3.000s wait_max=0.500s yield_total=5.125s yield_max=0.250s' in summaries[0]
+        assert 'count=21 wait_total=3.000s wait_max=0.500s' in summaries[0]
         assert not recorder.groups
-        recorder.record(.125, 0, 'ok', background=True)
+        recorder.record(.125, 'ok', background=True)
         assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 3
 
 
@@ -331,7 +278,7 @@ def test_background_summary_state_is_bounded_for_many_operations(clock, caplog):
     recorder = diagnostics.LockWaitDiagnostics(max_groups=3)
     for i in range(100):
         with diagnostics.database_operation(f'operation{i}'), work_span(f'phase{i}'):
-            recorder.record(.125, .25, 'ok', background=True)
+            recorder.record(.125, 'ok', background=True)
     assert len(recorder.groups) == 4  # Three named groups and one shared overflow group.
     assert sum(s['count'] for s in recorder.groups.values()) == 100
     recorder.flush(force=True)
@@ -343,94 +290,36 @@ def test_background_summary_state_is_bounded_for_many_operations(clock, caplog):
 def test_foreground_waits_and_background_failures_are_never_aggregated(clock, caplog):
     recorder = diagnostics.LockWaitDiagnostics()
     for _ in range(3):
-        recorder.record(.125, 0, 'ok', background=False)
-        recorder.record(.001, .125, 'failed', background=True)
-        recorder.record(0, .125, 'cancelled', background=True)
+        recorder.record(.125, 'ok', background=False)
+        recorder.record(.001, 'failed', background=True)
+        recorder.record(0, 'cancelled', background=True)
     assert len(caplog.records) == 9
     assert all(r.levelno == logging.WARNING for r in caplog.records)
     assert not recorder.groups
 
 
-@pytest.mark.parametrize('error', [WorkClosing, RuntimeError])
-def test_checkpoint_failure_retains_outcome_and_restores_timing_context(store, clock, caplog, error):
-    def stop():
-        with diagnostics.cooperative_lock_yield():
-            clock[0] += .125
-            raise error('private failure detail')
-    with pytest.raises(error), work_span('enrichment'), store.priority.background(stop):
-        ProbeRepo(store).query('SELECT 1')
-    assert 'elapsed=0.000s yield=0.125s' in caplog.text
-    assert f"outcome={'cancelled' if error is WorkClosing else 'failed'}" in caplog.text
-    assert 'operation=ProbeRepo.query phase=enrichment' in caplog.text
-    assert 'private failure detail' not in caplog.text
-    assert lock_diagnostics._lock_timing.get() is None
-    assert store.priority._foreground == 0
-    assert ProbeRepo(store).query('SELECT 1')[0][0] == 1
-
-
-def test_nested_background_acquisition_does_not_yield_while_lock_is_held(store, clock, caplog, monkeypatch):
-    monkeypatch.setattr(priority, 'time', SimpleNamespace(
-        monotonic=lambda: clock[0], thread_time=lambda: clock[0]))
-    def wait(_):
-        clock[0] += .125
-    monkeypatch.setattr(store.priority._condition, 'wait', wait)
-    release = store.priority.enter()
-    try:
-        with store.priority.background(lambda: store.priority.checkpoint(lambda: False)):
-            with store._lock:
-                after_outer = clock[0]
-                with store._lock:
-                    assert clock[0] == after_outer
-                    assert store.priority._held.depth == 2
-                assert store.priority._held.depth == 1
-    finally:
-        release()
-    assert store.priority._held.depth == 0
-    assert not caplog.records
-
-
-def test_live_log_window_separates_scheduler_yields_and_real_contention(lock_probe, tmp_path, caplog):
-    """Exercise real condition waits/RLock contention and inspect a fresh, timestamped log."""
-    from yt_playlist.core.activity import check_stopping
+def test_live_log_window_reports_real_connection_contention(lock_probe, tmp_path, caplog):
+    """Exercise RLock contention and inspect a fresh, timestamped log."""
     store = lock_probe
     caplog.set_level(logging.DEBUG, logger='yt_playlist.database')
-    path = tmp_path / 'serving-lock.log'
+    path = tmp_path / 'connection-lock.log'
     handler = logging.FileHandler(path)
     handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
     diagnostics.logger.addHandler(handler)
     started = datetime.now().astimezone().isoformat(timespec='milliseconds')
     try:
-        release_request = store.priority.enter()
-        try:
-            with store.priority.background(check_stopping), work_span('live probe: scheduler'):
-                for _ in range(5):
-                    # Spend the short CPU allowance before asking for another
-                    # slice; sleeping must not consume useful-work allowance.
-                    calculation_until = time.thread_time() + .006
-                    while time.thread_time() < calculation_until:
-                        sum(value * value for value in range(1000))
-                    assert ProbeRepo(store).query('SELECT 1')[0][0] == 1
-        finally:
-            release_request()
-        store._lock._diagnostics.flush(force=True)
-        yielded_log = path.read_text()
-        assert 'Slow database lock wait' not in yielded_log
-        assert 'phase=live probe: scheduler outcome=ok count=5' in yielded_log
-
         for background in (True, False):
             owned, release_owner = threading.Event(), threading.Event()
             def owner():
-                with store.priority.background(check_stopping), store._lock:
+                with store._lock:
                     owned.set()
                     assert release_owner.wait(3)
             def acquire():
                 assert owned.wait(3)
-                if background:
-                    with store.priority.background(check_stopping), work_span('live probe: background contention'):
-                        return ProbeRepo(store).query('SELECT 1')
-                with work_span('live probe: foreground contention'):
+                phase = 'live probe: background contention' if background else 'live probe: foreground contention'
+                with background_reads() if background else nullcontext(), work_span(phase):
                     return ProbeRepo(store).query('SELECT 1')
-            # An owner and a waiter share the actual serving lock. A separate timer frees it
+            # An owner and a waiter share this connection lock. A separate timer frees it
             # after a measurable interval, including for the blocking foreground acquisition.
             with ThreadPoolExecutor(2) as pool:
                 owner_future = pool.submit(owner)
@@ -454,7 +343,7 @@ def test_live_log_window_separates_scheduler_yields_and_real_contention(lock_pro
     assert len(warnings) == 2
     assert 'phase=live probe: background contention' in warnings[0] and 'background=True' in warnings[0]
     assert 'phase=live probe: foreground contention' in warnings[1] and 'background=False' in warnings[1]
-    assert all('yield=0.000s outcome=ok' in line for line in warnings)
+    assert all('outcome=ok' in line for line in warnings)
     print(f'Live lock log window: start={started} end={ended} path={path}')
 
 

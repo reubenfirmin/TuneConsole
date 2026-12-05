@@ -24,7 +24,7 @@ def board(result):
         return run
     command = HomeBoard(load=effect('load', {'genre_options': [{'family': 'jazz'}]}),
         cards=effect('cards', result), starter=lambda value, now: value,
-        present=effect('present'), audit=effect('audit'), tuning=lambda: True, remaining=lambda now: 12,
+        present=effect('present'), audit=effect('audit'), tuning=lambda now: True, remaining=lambda now: 12,
         fingerprint=lambda payload, now: {}, modes=lambda: True, current_vibe=lambda now: 'relax',
         discovery=lambda payload, now: {}, artist_images=effect('images'), busy=lambda: False,
         pool=effect('pool'), refresh=effect('refresh', result.protos[0]), ledger=Mock(spec_set=['refresh_card']),
@@ -59,10 +59,10 @@ def test_rotation_closes_current_window_and_rejects_stale_pool_epoch_without_sta
 def test_album_query_selects_real_menu_and_captures_evidence_notes_listening():
     items = [{'browse_id': f'album-{i}', 'title': f'Album {i}', 'artist': f'Artist {i}',
               'genre': 'Jazz', 'score': 1, 'features': {}} for i in range(8)]
-    payload = {'items': items, 'context': {'score_generation': 'ordinary'}}
+    payload = {'items': items, 'album_pool': {}, 'context': {'score_generation': 'ordinary'}}
     store = repository_store(rec_proposals={'get_proposals': {}, 'put_proposals': None},
-        notes={'request': None}, ledger={}, genres={'feature_axes': {'Jazz': ('jazz', None)}}, settings={})
-    present, schedule, listening = Mock(return_value='held-menu'), Mock(), Mock(side_effect=lambda ids: {
+        notes={'capture_request': set()}, ledger={}, genres={'feature_axes': {'Jazz': ('jazz', None)}}, settings={})
+    present, capture, listening = Mock(return_value='held-menu'), Mock(), Mock(side_effect=lambda ids: {
         key: {'complete': True, 'tracks': 2, 'plays': 4} for key in ids})
     def select(pool, now, controls, epoch, genres, **kwargs):
         selected, policy = album_choices.menu(pool, controls, epoch, genres,
@@ -73,7 +73,7 @@ def test_album_query_selects_real_menu_and_captures_evidence_notes_listening():
         tuning=lambda now: {'values': {'novelty': .5}, 'genres': [], 'remaining': 25},
         defaults=lambda: {'novelty': .5}, excluded=lambda epoch: [], select=select,
         listening=listening, read_notes=lambda album: 'Prepared note', present=present, close=Mock(),
-        opportunity=Mock(), schedule=schedule, worker_available=True, logger=Mock())
+        opportunity=Mock(), capture=capture, worker_available=True, logger=Mock())
     model = command.query(1000)
     assert model['albums'] and len(model['albums']) <= 8
     assert model['opportunity_id'] == 'held-menu'
@@ -82,7 +82,7 @@ def test_album_query_selects_real_menu_and_captures_evidence_notes_listening():
     offered = present.call_args.args[0]
     assert [row['id'] for row in offered] == [row['browse_id'] for row in model['albums']]
     assert present.call_args.kwargs['context']['album_menu']['temporary_until'] == 1025
-    store.notes.request.assert_called_once()
+    store.notes.capture_request.assert_called_once()
     assert present.call_args.kwargs['context']['score_generation'] == 'ordinary'
     store.rec_proposals.put_proposals.assert_not_called()
 
@@ -93,7 +93,7 @@ def test_tuning_changes_effective_weight_and_pinning_preserves_existing_lean():
         proposals={}, ledger={}, genres={})
     command = HomeTuning(store.settings, store.model, store.proposals, store.ledger, store.genres,
         adjusting=lambda now: nullcontext(), parameter=lambda name: 30., set_parameter=Mock(), epoch=lambda: 0,
-        refresh=Mock(), prepared=Mock(), picker=Mock(), expire=Mock(), reset=Mock(), fingerprint=Mock())
+        prepared=Mock(), picker=Mock(), reset=Mock(), fingerprint=Mock())
     command.steer('genre:jazz', 3., 1000)
     store.model.set_lean.assert_called_once_with('genre:jazz', 1.5, 1000)
     command.pin('genre:jazz', 1001)
@@ -106,16 +106,16 @@ def test_tuning_changes_effective_weight_and_pinning_preserves_existing_lean():
 def test_navigation_bounds_story_visibility_and_rejects_unconfirmed_playback():
     store = repository_store(settings={'set_setting': None}, proposals={'get_proposals': {
         'cards': [{'subject': 'known'}]}}, ledger={'record_story_views': None})
-    respond, refresh = Mock(), Mock()
+    respond, capture = Mock(), Mock()
     command = HomeNavigation(store.settings, store.proposals, store.ledger, retained=lambda panel: False,
-        stories=Mock(), epoch=lambda: 0, respond=respond, refresh=refresh)
+        stories=Mock(), epoch=lambda: 0, respond=respond, capture=capture)
     command.story_impressions(['known', 'forged'], 10)
-    store.ledger.record_story_views.assert_called_once_with({'known'}, 10)
+    capture.record.assert_called_once_with('story', {'subjects': ['known']}, 10)
+    store.ledger.record_story_views.assert_not_called()
     assert not command.response('held', 'option', 'start', 11)
     respond.assert_not_called()
     assert command.response('held', 'option', 'choice', 12)
     respond.assert_called_once_with('held', 'choice', 12, option_id='option', visible=())
-    refresh.assert_called_once()
 
 
 def test_readiness_rule_requires_full_supported_and_distinct_menus():
@@ -142,23 +142,39 @@ def test_complete_home_query_captures_page_then_presenter_renders_supplied_model
     board.feed.return_value = feed
     board.busy.return_value = False
     albums, stories, radio_tracks = Mock(return_value={'albums': []}), Mock(return_value={'cards': []}), Mock()
-    visit, growth, revisit, radio = Mock(), Mock(), Mock(), Mock()
+    visit, growth, revisit, radio = Mock(), Mock(return_value={'nodes': []}), Mock(), Mock()
     command = HomeQuery(store.settings, store.accounts, store.model, board,
         artists_required=lambda: False, setup_completed=lambda: True, update=lambda: None,
         recap=lambda now: {'month': 'November'}, spotify=lambda **_: {'dismissed': True},
         radio=radio, radio_tracks=radio_tracks, revisit=revisit, access=lambda panel: False,
-        earned=lambda: {'directions', 'album-choices', 'recent'}, visit=visit,
-        growth=growth, albums=albums, stories=stories,
+        earned=lambda: {'directions', 'radio', 'album-choices', 'recent', 'discover', 'rediscover', 'tv'}, visit=visit,
+        growth=growth, reminders=Mock(return_value={}), albums=albums, stories=stories,
         preferred=lambda: 'directions', tv_minutes=lambda: 60, actions=lambda now: [],
-        sync=lambda now: {}, writable=lambda: True)
-    model = command.page(1000)
+        sync=lambda now: {}, writable=lambda: True, vibes_access=Mock(return_value=True))
+    shell = command.page(1000)
+    assert shell['home_panel_deferred'] is True
+    assert shell['growth']['vibes_access'] is True
+    board.feed.assert_not_called()
+    visit.assert_not_called()
+    for panel in ('directions', 'radio', 'album-choices', 'recent', 'discover', 'rediscover', 'tv'):
+        shell = command.page(1000, requested=panel)
+        assert shell['home_panel_deferred'] is True
+        assert shell['growth']['vibes_access'] is True
+    for hidden_query in (radio, radio_tracks, albums, stories, revisit):
+        hidden_query.assert_not_called()
+    board.load.assert_not_called()
+    board.feed.assert_not_called()
+    visit.assert_not_called()
+    growth.reset_mock()
+    model = command.page(1000, requested='directions', fragment=True)
     assert model['album_board'] is None and model['story_board'] is None
     assert model['spotify_library_job'] is None and model['muted_count'] == 1
-    for hidden_query in (radio, radio_tracks, albums, stories, growth, revisit):
+    for hidden_query in (radio, radio_tracks, albums, stories, revisit):
         hidden_query.assert_not_called()
+    growth.assert_called_once_with(1000)
     visit.assert_called_once_with('directions')
     board.feed.assert_called_once_with({'generation': 'committed'}, 1000,
-        vibes_ready=None, lazy_tuning=True, record=True, path='/', attempt=0, complete_only=True)
+        lazy_tuning=True, record=True, path='/', attempt=0, complete_only=True)
     # Rendering has only detached values. Any accidental query after acquisition fails.
     for repository in (store.settings, store.accounts, store.model, board):
         for operation in repository._mock_children.values():
@@ -171,114 +187,21 @@ def test_complete_home_query_captures_page_then_presenter_renders_supplied_model
     assert 'data-epoch="3"' in html and 'Jazz' in html and 'home-mode-cards' in html
 
 
-def test_home_preparation_keeps_complete_board_and_reports_unpublished_batch():
-    import json
-    from yt_playlist.controllers.home_preparation import HomePreparation
-    result = home_cards.CardsResult([{'lane': str(i), 'label': str(i), 'tracks': []} for i in range(4)],
-                                   [], None, None, [], [], 0, '')
-    publish = Mock(return_value=False)
-    existing = Mock(return_value=True)
-    calculate = Mock(return_value=result)
-    command = HomePreparation(calculate=calculate, freeze=lambda value: value,
-        is_complete=lambda menu: len(menu['protos']) == 4, has_complete=existing, encode=json.dumps, publish=publish,
-        check=Mock(), elapsed=lambda: 0, deferred=Mock(), max_menus=2, budget=10, max_bytes=100000, schema=1)
-    args = dict(cursor=10, adaptive=True, now=1000,
-                tuning='tuning', generation='generation', options=[], fingerprint={},
-                collections={'choice_context': {}})
-    assert command.prepare(**args) is None
-    encoded, now = publish.call_args.args
-    payload = json.loads(encoded)
-    assert len(payload['menus']) == 2 and all(len(menu['protos']) == 4 for menu in payload['menus'])
-    assert [call.args for call in calculate.call_args_list] == [(10,), (11,)]
-    existing.assert_not_called()
-    assert payload['generation'] == 'generation' and now == 1000
-    publish.reset_mock()
-    result.protos = result.protos[:2]
-    assert command.prepare(**args) is None
-    publish.assert_not_called()
-    existing.assert_called_once_with()
-    command.deferred.assert_called_once_with('incomplete_menus')
-
-
-def test_clicked_pool_plan_includes_generation_policy_before_releasing_and_publishing():
+def test_clicked_pool_plan_releases_capture_before_publishing():
     from yt_playlist.controllers.pool_preparation import LibraryPoolPreparation
-    events, rows = [], {}
-    def generation():
-        rows['generation'] = {'version': 'generation'}
-        return 'generation'
-    policies = SimpleNamespace(stamp=lambda tracks, lane: tracks, generation_policy=generation,
-                               rows=rows, bases={})
+    events = []
     recommendations = Mock(spec_set=['prepare_clicked_pool', 'claim',
                                      'remember_clicked_pool_parameters', 'stage', 'publish'])
     recommendations.prepare_clicked_pool.return_value = 'plan'
     recommendations.claim.return_value = SimpleNamespace(generation_id='generation')
     capture = SimpleNamespace(calculate=lambda now, parameters: [{'key': 'exact'}],
-        policies=lambda now: policies, recommendations=recommendations, serial=lambda: 42,
+        recommendations=recommendations, serial=lambda: 42,
         release=lambda: events.append('release'), publish=lambda work, **kw: work())
-    ledger = Mock(spec_set=['record_prepared_policies'])
-    ledger.record_prepared_policies.side_effect = lambda *args: events.append('policies')
     recommendations.publish.side_effect = lambda *args: events.append('publish') or True
-    command = LibraryPoolPreparation(ledger, recommendations, vibe=lambda now: '',
+    command = LibraryPoolPreparation(recommendations, vibe=lambda now: '',
         scheduled=Mock(), snapshot=lambda: nullcontext(capture))
     parameters = {'lane': 'comfort'}
     assert command.prepare(1000, parameters)
-    assert events == ['release', 'policies', 'publish']
-    assert recommendations.prepare_clicked_pool.call_args.kwargs['pending_policies'] == [{'version': 'generation'}]
+    assert events == ['release', 'publish']
+    assert 'pending_policies' not in recommendations.prepare_clicked_pool.call_args.kwargs
     assert recommendations.prepare_clicked_pool.call_args.kwargs['input_revision'] == 42
-
-
-@pytest.mark.parametrize('accept', [True, False])
-def test_joint_preparation_fits_detached_inputs_and_cleans_staging_on_stale_publication(accept):
-    from yt_playlist.controllers.vibe_joint_preparation import JointPreparation
-    from yt_playlist.rec import vibe_joint_model as joint
-    events = []
-    rows = [dict(recording=i, measurement=i, artists=[i], genre='jazz', album=str(i),
-                 score=.3 + i / 10, metadata_prior=.5, support=1., source='audio_measurement/test')
-            for i in range(1, 5)]
-    predictions = Mock(spec_set=['joint_inputs', 'joint_revision', 'stage_joint_model', 'publish_joint_model'])
-    predictions.joint_revision.return_value = 'revision'
-    predictions.joint_inputs.return_value = rows
-    staged = Mock(spec_set=['close'])
-    predictions.stage_joint_model.return_value = 'generation', staged
-    def fit(captured, vibe, *, memory_bytes):
-        assert captured == rows and events == ['capture']
-        events.append('fit')
-        return joint.fit(captured, vibe, fixed=joint.INITIAL, memory_bytes=memory_bytes)
-    def publish(callback):
-        events.append('guard')
-        if accept:
-            callback()
-        return accept
-    @contextmanager
-    def snapshot(vibe, configuration):
-        assert (vibe, configuration) == ('relax', 'config')
-        events.append('capture')
-        try:
-            yield SimpleNamespace(predictions=predictions, priors=lambda batch, vibe: batch,
-                                  previous={}, head=None, policy='policy', publish=publish)
-        finally:
-            events.append('released')
-    command = JointPreparation(predictions, snapshot=snapshot, next_fit=lambda _waiting: 'relax',
-        configuration=lambda: 'config', fit=fit, now=lambda: 1000, monotonic=lambda: 1, max_rows=32)
-    work = command.steps(joint.MEMORY_BYTES)
-    next(work)
-    assert events == ['capture']
-    predictions.stage_joint_model.assert_not_called()
-    with pytest.raises(StopIteration) as done:
-        next(work)
-    assert done.value.value is accept and events == ['capture', 'fit', 'guard', 'released']
-    predictions.joint_inputs.assert_called_once_with('relax', 32)
-    assert predictions.publish_joint_model.call_count == int(accept)
-    if accept:
-        args = predictions.publish_joint_model.call_args.args
-        assert args[:2] == ('relax', 'generation')
-        assert args[2]['outcome'] == 'ready' and args[2]['revision'] == 'revision'
-        assert args[3] == [1, 2, 3, 4] and args[4] is staged and args[5] is True
-        assert predictions.publish_joint_model.call_args.kwargs == {'artists': [4, 3, 2, 1]}
-    staged.close.assert_called_once()
-    events.clear()
-    cancelled = command.steps(joint.MEMORY_BYTES)
-    next(cancelled)
-    cancelled.close()
-    assert events == ['capture', 'released']
-    assert predictions.stage_joint_model.call_count == 1

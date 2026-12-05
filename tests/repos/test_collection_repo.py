@@ -83,7 +83,7 @@ def test_collection_albums_aggregates_plays_and_playlists(store):
 
 
 def test_legacy_album_label_is_not_counted_as_another_release(store):
-    from yt_playlist.core import album_tracklists
+    from yt_playlist.repos import album_tracklists
 
     iid = store.accounts.upsert_account('me', None, True)
     playlist = store.playlists.upsert_playlist(iid, 'P', 'Mix', 1, 'h', 0)
@@ -127,9 +127,9 @@ def test_collection_artists_includes_saved_album_tracks_without_playlists(store)
 
 
 def test_collection_artists_does_not_cross_scan_recordings_and_credits(store):
-    from yt_playlist.core.albums import observe
+    from yt_playlist.repos.album_catalog import observe
     from yt_playlist.core.activity import interrupt_query
-    from yt_playlist.core.artists import ensure
+    from yt_playlist.repos.artist_catalog import ensure
 
     account = store.accounts.upsert_account('main', None, True)
     playlist = store.playlists.upsert_playlist(account, 'PL', 'Library', 0, 'h', 0)
@@ -138,7 +138,7 @@ def test_collection_artists_does_not_cross_scan_recordings_and_credits(store):
         artist = ensure(store.conn, 'Artist')
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
             [(entry, f'song {entry}|artist', f'Song {entry}', 'Artist') for entry in entries])
-        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,title,artist) VALUES (?,?,?,?,?)',
+        store.conn.executemany("INSERT INTO track_sources(id,recording_id,video_id,title,artist,source_type) VALUES (?,?,?,?,?,'youtube')",
             [(entry, entry, f'v{entry}', f'Song {entry}', 'Artist') for entry in entries])
         store.conn.executemany("UPDATE track_sources SET library_origin='fixture' WHERE id=?",
             [(entry,) for entry in entries])

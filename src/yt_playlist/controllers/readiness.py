@@ -17,18 +17,27 @@ class Readiness:
         return self.repository.playable_owned(
             exclude_generated=exclude_generated, maximum_duration=self.eligibility.maximum_duration())
 
-    def has_vibe_evidence(self, patterns):
+    def playable_local(self):
+        return self.repository.playable_local(maximum_duration=self.eligibility.maximum_duration())
+
+    def has_vibe_evidence(self):
         return self.repository.has_vibe_evidence(
-            patterns, sources=criteria.MEASURED_VIBE_SOURCES + criteria.PROXY_VIBE_SOURCES,
+            sources=criteria.MEASURED_VIBE_SOURCES + criteria.PROXY_VIBE_SOURCES,
             minimum_support=criteria.VIBE_MINIMUM_SUPPORT)
 
-    def vibe_evidence(self, patterns):
+    def vibe_evidence(self):
         return self.repository.vibe_evidence(
-            patterns, measured_sources=criteria.MEASURED_VIBE_SOURCES,
+            measured_sources=criteria.MEASURED_VIBE_SOURCES,
             proxy_sources=criteria.PROXY_VIBE_SOURCES, minimum_support=criteria.VIBE_MINIMUM_SUPPORT)
 
     def journey_history(self):
         return self.repository.journey_history(provider='lastfm', completed_statuses=criteria.COMPLETED_LASTFM_STATUSES)
+
+    def first_live_at(self):
+        return self.repository.first_live_at()
+
+    def has_takeout_listening(self):
+        return self.repository.has_takeout_listening()
 
     def arrival(self):
         return self.repository.arrival()

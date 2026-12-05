@@ -1,7 +1,6 @@
 """Catalog and preparation facts used by onboarding and the account journey."""
-from yt_playlist.core import recording_library
-from yt_playlist.core.audio_vibe_contract import score_version_filter
-from yt_playlist.core.catalog_query import (
+from yt_playlist.repos import recording_library
+from yt_playlist.repos.catalog_query import (
     LIBRARY_TRACKS_SQL, PLAYABLE_LIBRARY_SQL, playable_tracks_sql,
 )
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read
@@ -37,10 +36,10 @@ class ReadinessRepo(Repo):
         """Bound each genre bucket to the number the caller can display."""
         eligible = f'SELECT * FROM ({LIBRARY_TRACKS_SQL}) WHERE duration_s IS NULL OR duration_s<=?'
         return [dict(row) for row in self.conn.execute(
-            'WITH sampled AS (SELECT identity_key k,title,artist,album,video_id vid,thumbnail thumb,'
+            'WITH sampled AS (SELECT id source_id,recording_id,identity_key k,title,artist,album,video_id vid,thumbnail thumb,'
             'genre,duration_s duration,row_number() OVER (PARTITION BY genre ORDER BY random()) AS position '
             f'FROM ({playable_tracks_sql(eligible)})) '
-            'SELECT k,title,artist,album,vid,thumb,genre,duration FROM sampled WHERE position<=?',
+            'SELECT source_id,recording_id,k,title,artist,album,vid,thumb,genre,duration FROM sampled WHERE position<=?',
             (maximum_duration, per_genre))]
 
     @lookup_read
@@ -54,7 +53,13 @@ class ReadinessRepo(Repo):
             'WHERE pt.track_id=t.id AND q.playlist_scope_id IS NULL))' if exclude_generated else '')
         return self.conn.execute(f'SELECT 1 FROM ({library}) t WHERE t.is_playable AND '
             '(t.duration_s IS NULL OR t.duration_s<=?)' + quarantine + ' LIMIT 1',
-            (maximum_duration,)).fetchone() is not None
+            (maximum_duration,)).fetchone() is not None or self.playable_local(maximum_duration=maximum_duration)
+
+    @lookup_read
+    def playable_local(self, *, maximum_duration):
+        scope = recording_library.library_playback_sources_sql('local')
+        return self.conn.execute(f'SELECT 1 FROM ({scope}) t WHERE t.duration_s<=? LIMIT 1',
+                                 (maximum_duration,)).fetchone() is not None
 
     @lookup_read
     def live_starter_played(self, videos):
@@ -67,31 +72,40 @@ class ReadinessRepo(Repo):
     @snapshot_read
     def coverage(self):
         return tuple(self.conn.execute(_SCOPE +
-            'SELECT COUNT(*),COALESCE(SUM(r.first_enriched_at IS NOT NULL AND NOT ' +
+            "SELECT COUNT(*),COALESCE(SUM(r.enrichment_run_history<>'[]' AND NOT " +
             pending_coverage('r.id') + '),0) FROM scope s JOIN recordings r ON r.id=s.recording_id').fetchone())
 
     @lookup_read
-    def has_vibe_evidence(self, patterns, *, sources, minimum_support):
+    def has_vibe_evidence(self, *, sources, minimum_support):
         return self.conn.execute(_SCOPE +
             'SELECT 1 FROM served_vibe_fits v JOIN scope s ON s.recording_id=v.recording_id '
-            f"WHERE v.support>? AND v.source IN ({','.join('?' for _ in sources)}) "
-            'AND ' + score_version_filter('v.') + ' LIMIT 1',
-            (minimum_support, *sources, *patterns)).fetchone() is not None
+            f"WHERE v.support>? AND v.source IN ({','.join('?' for _ in sources)}) LIMIT 1",
+            (minimum_support, *sources)).fetchone() is not None
 
     @snapshot_read
-    def vibe_evidence(self, patterns, *, measured_sources, proxy_sources, minimum_support):
+    def vibe_evidence(self, *, measured_sources, proxy_sources, minimum_support):
         return tuple(self.conn.execute(_SCOPE +
             f"SELECT COUNT(DISTINCT CASE WHEN v.source IN ({','.join('?' for _ in measured_sources)}) "
             f"THEN v.recording_id END), COUNT(DISTINCT CASE WHEN v.source IN ({','.join('?' for _ in proxy_sources)}) "
             "THEN v.recording_id END) FROM served_vibe_fits v JOIN scope s ON s.recording_id=v.recording_id "
-            'WHERE v.support>? AND ' + score_version_filter('v.'),
-            (*measured_sources, *proxy_sources, minimum_support, *patterns)).fetchone())
+            'WHERE v.support>?',
+            (*measured_sources, *proxy_sources, minimum_support)).fetchone())
+
+    @lookup_read
+    def first_live_at(self):
+        return self.conn.execute(
+            'SELECT MIN(e.played_at) FROM play_events e JOIN play_event_sources s ON s.event_id=e.id '
+            "WHERE s.source='live'").fetchone()[0]
+
+    @lookup_read
+    def has_takeout_listening(self):
+        return self.conn.execute(
+            'SELECT 1 FROM play_events e JOIN play_event_sources s ON s.event_id=e.id '
+            "WHERE s.source='takeout' AND e.played_at IS NOT NULL AND e.video_id IS NOT NULL LIMIT 1").fetchone() is not None
 
     @snapshot_read
     def journey_history(self, *, provider, completed_statuses):
-        first_live_at = self.conn.execute(
-            'SELECT MIN(e.played_at) FROM play_events e JOIN play_event_sources s ON s.event_id=e.id '
-            "WHERE s.source='live'").fetchone()[0]
+        first_live_at = self.first_live_at()
         takeout = self.conn.execute(
             'SELECT COUNT(DISTINCT e.id) FROM play_events e JOIN play_event_sources s ON s.event_id=e.id '
             "WHERE s.source='takeout' AND e.played_at IS NOT NULL AND e.video_id IS NOT NULL").fetchone()[0]

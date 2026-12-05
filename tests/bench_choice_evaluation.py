@@ -60,9 +60,9 @@ def test_saved_library_album_menu_frontier(tmp_path):
         store.conn.close()
 
 
-def test_saved_library_separate_home_preparation_budgets(tmp_path, caplog):
-    """Albums must not consume the two-second Mix tapes publication deadline."""
-    from yt_playlist.rec import home_prepared
+def test_saved_library_live_home_and_independent_albums(tmp_path, caplog):
+    """Measure live cards separately from independently prepared album choices."""
+    from yt_playlist.rec import home_cards, home_prepared, taste_analysis
     caplog.set_level(logging.DEBUG, logger='yt_playlist.rec.home_prepared')
     backup = tmp_path / 'library.db'
     backup, report = benchmark_library(_saved_library_source(), backup)
@@ -79,13 +79,14 @@ def test_saved_library_separate_home_preparation_budgets(tmp_path, caplog):
         report['album_wall_s'] = time.monotonic() - started
         assert albums is not None and albums['items']
         started = time.monotonic()
-        mixes = home_prepared.prepare(store, now)
+        service = home_cards.HomeCards.live(store, home_prepared._NoJobs(),
+            logging.getLogger(__name__), taste_analysis.library_summary(store))
+        mixes = service.cards(home_cards.CardsRequest(now, record=False))
         report['mixes_wall_s'] = time.monotonic() - started
-        assert mixes is not None and mixes['menus']
-        assert mixes['album_choices'] == albums['items']
-        assert mixes['album_choice_context'] == albums['context']
+        assert mixes.protos
+        assert album_choices.load(store, now) == albums
         report['album_options'] = len(albums['items'])
-        report['mix_menus'] = len(mixes['menus'])
+        report['mix_cards'] = len(mixes.protos)
         started = time.monotonic()
         assert choice_evidence.prepare_context(store, now + 1)
         report['following_context_wall_s'] = time.monotonic() - started
@@ -93,10 +94,10 @@ def test_saved_library_separate_home_preparation_budgets(tmp_path, caplog):
         assert album_choices.prepare_cached(store, now + 1) == albums
         report['album_reuse_wall_s'] = time.monotonic() - started
         started = time.monotonic()
-        following = home_prepared.prepare(store, now + 1)
+        following = service.cards(home_cards.CardsRequest(now + 1, record=False))
         report['following_mixes_wall_s'] = time.monotonic() - started
-        assert following is not None and len(following['menus']) > len(mixes['menus'])
-        report['home_cache_bytes'] = len(store.rec_proposals._proposal_json('home_prepared').encode())
+        assert following.protos
+        assert store.rec_proposals.get_proposals('home_prepared') is None
         report['evidence_bytes'] = sum(path.stat().st_size for path in
             store.rec_ledger.evidence().directory.glob('*/*/*.json'))
         destination = tmp_path / 'home-preparation.json'

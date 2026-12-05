@@ -11,10 +11,10 @@ from tests.store_fixture_support import (
 )
 
 from yt_playlist.core import embeddings
-from yt_playlist.core.model_state import ArtistModelUpdate, RecordingModelUpdate
-from yt_playlist.core.migrations import registry, regular, runner
+from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
+from yt_playlist.core.migrations import regular
 from yt_playlist.core.store import Store
-from yt_playlist.rec import invalidation
+from yt_playlist.repos import recommendation_invalidation as invalidation
 
 
 TRACK_SPACES = ('rec_vectors', 'rec_content_vectors', 'rec_discovered_content_vectors')
@@ -31,11 +31,10 @@ def disable_periodic_library_sync():
 def _pristine_current_schema():
     with bounded_consumer_schema((('house', 'House'),)) as source:
         assert source.execute('PRAGMA query_only').fetchone()[0] == 1
-        assert list(source.execute('SELECT version,name FROM schema_migrations ORDER BY version')) == [
-            (entry.version, entry.name) for entry in registry.MIGRATIONS]
         assert list(source.execute('SELECT version,name FROM schema_changes ORDER BY version')) == [
             (entry.version, entry.name) for entry in regular.CHANGES]
-        assert source.execute("SELECT 1 FROM sqlite_temp_schema WHERE name='snapshot_revisions'").fetchone()
+        assert source.execute("SELECT 1 FROM tuneconsole_revisions.sqlite_schema "
+                              "WHERE name='snapshot_revisions'").fetchone()
         assert not source.execute('PRAGMA foreign_key_check').fetchone()
         yield source
 
@@ -47,40 +46,33 @@ def store(native_sql_calls, without_query_timing, _pristine_current_schema, tmp_
             yield database
 
 
-def _identity_inputs(store, *, current):
+def _identity_inputs(store):
     with store.conn:
         store.conn.execute("INSERT INTO recordings(identity_key) VALUES ('key')")
         store.conn.execute("INSERT INTO artists(id,name,provisional) VALUES (1,'Artist',1)")
         for table in (*TRACK_SPACES, *ARTIST_SPACES):
             key = '@artist:1' if table in ARTIST_SPACES else 'key'
-            if current:
-                embeddings.publish(store.conn, table, [(key, bytes.fromhex('0000803F'))], replace=True)
-            else:
-                store.conn.execute(f'INSERT INTO {table} VALUES (?,?)', (key, bytes.fromhex('0000803F')))
-        if not current:
-            store.conn.execute("INSERT INTO rec_proposals VALUES ('home_choice','{\"marker\":\"artist-choice\"}',1)")
-            store.conn.executemany('INSERT INTO settings(key,value) VALUES (?,?)', [
-                ('rec_content_model', MODEL), ('rec_artist_content_model', MODEL)])
+            embeddings.publish(store.conn, table, [(key, bytes.fromhex('0000803F'))], replace=True)
         store.conn.execute("INSERT INTO rec_model_selection_runs(started_at,result_json,identity_version) VALUES (1,'evidence',2)")
-    if current:
-        store.rec_model.publish_model_state(recording=RecordingModelUpdate(encoder=MODEL),
-                                            artist=ArtistModelUpdate(encoder=MODEL))
+    store.rec_model.publish_model_state(recording=RecordingModelUpdate(encoder=MODEL),
+                                        artist=ArtistModelUpdate(encoder=MODEL))
     return {
-        'history': list(map(tuple, store.conn.execute('SELECT * FROM schema_migrations ORDER BY version'))),
+        'history': list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version'))),
         'subjects': list(map(tuple, store.conn.execute('SELECT id,identity_key FROM recordings'))),
         'evidence': list(map(tuple, store.conn.execute('SELECT id,started_at,result_json FROM rec_model_selection_runs'))),
     }
 
 
-@pytest.mark.parametrize('change', ['model', 'artist'])
+@pytest.mark.parametrize('change', ['artist'])
 def test_refresh_retains_playable_menus_usage_and_tv_until_replacement(store, change):
     from tests.onboarding_support import publish_personal_mix
-    from yt_playlist.rec import home_prepared, onboarding, tv, tv_artwork
+    from yt_playlist.library.onboarding_upgrade_outputs import mixes_ready
+    from yt_playlist.rec import tv, tv_artwork
     from yt_playlist.util.matching import search_squash
 
-    # Invalidation consumes completed menus and TV output. The actual resolver
+    # Invalidation preserves published ranks and TV output. The actual resolver
     # and bounded producer/recovery loop have their owners in test_tv.
-    seeds = publish_personal_mix(store, now=1000)
+    seeds = publish_personal_mix(store, now=1000, tracks_per_card=8)
     for seed in seeds:
         seed_like(store, seed['key'], 1000)
     store.rec_proposals.put_proposals(tv.SURFACE, {
@@ -102,36 +94,34 @@ def test_refresh_retains_playable_menus_usage_and_tv_until_replacement(store, ch
     assert tv_artwork.request(store, artist, 1000)
     store.rec_proposals.put_proposals(tv_artwork.SURFACE, {artwork_key: {'images': [prepared_photo]}}, 1000)
     assert tv_artwork.images(store, artist)[0] == [retained_photo, prepared_photo]
-    previous_mix = home_prepared.peek(store, 1000)
-    serving = {surface: store.rec_proposals.get_proposals(surface)
-               for surface in ('home_prepared', 'home_tuned')}
+    ranks = store.recommendations.head('home')
     usage = {'home_format': {'episodes': {'mixes': 2}}}
     store.rec_proposals.put_proposals('listening_choices', usage, 1000)
-    assert onboarding.prepared_mixes_ready(store, 1000)
+    assert mixes_ready(store, 1000)
     with store.conn.atomic():
         store.rec_proposals.save_revisit_remaining(['rediscover_tracks'])
         if change == 'artist':
             invalidation.artist_reconciled(store.conn)
         else:
-            invalidation.clear_model_display(store.conn)
-    assert {surface: store.rec_proposals.get_proposals(surface) for surface in serving} == serving
-    assert store.rec_proposals.get_proposals('home_choice') is None
+            invalidation.artist_reconciled(store.conn)
+    assert store.recommendations.head('home') == ranks
     assert store.rec_proposals.choice_usage()['episodes'] == {'mixes': 2}
     assert store.rec_proposals.revisit_remaining() == ['rediscover_tracks']
     assert tv.cached(store) == previous_tv
     assert tv.queue(store, 1001)
     assert tv_artwork.images(store, artist)[0] == [retained_photo, prepared_photo]
-    assert onboarding.prepared_mixes_ready(store, 1001)
-    key = previous_mix['menus'][0]['protos'][0]['tracks'][0]['key']
+    assert mixes_ready(store, 1001)
+    key = seeds[0]['key']
     seed_dislike(store, key, until=None, now=1002)
-    assert onboarding.prepared_mixes_ready(store, 1002)
-    # Removing evidence explicitly still clears the completed outputs.
+    assert mixes_ready(store, 1002)
+    # Clearing display and choice projections does not erase published ranks.
     with store.conn.atomic():
         invalidation.clear_display(store.conn)
         invalidation.clear_findings(store.conn)
-    assert store.rec_proposals.get_proposals(home_prepared.SURFACE) is None
+    assert store.rec_proposals.get_proposals('home_prepared') is None
     assert store.rec_proposals.revisit_remaining() is None
-    assert not onboarding.prepared_mixes_ready(store, 1002)
+    assert store.recommendations.head('home') == ranks
+    assert mixes_ready(store, 1002)
     assert not store.rec_proposals.choice_usage()
     assert tv.cached(store) is None
     assert store.rec_proposals.get_proposals(tv_artwork.SURFACE) is None
@@ -139,29 +129,20 @@ def test_refresh_retains_playable_menus_usage_and_tv_until_replacement(store, ch
     assert tv_artwork.images(store, artist) == ([retained_photo], {})
 
 
-@pytest.mark.parametrize('current', [True])
 @pytest.mark.parametrize('change', ['catalog', 'artist'])
 def test_identity_invalidation_policy_preserves_eligible_spaces_and_rollback_evidence(
-        current, change, consumer_store, request):
+        change, consumer_store):
     store = consumer_store()
     try:
-        if current:
-            original = _identity_inputs(store, current=True)
-        else:
-            original = request.getfixturevalue('upgraded_identity_template').restore(store)
+        original = _identity_inputs(store)
         original_history, original_subjects, original_evidence = (
             original[name] for name in ('history', 'subjects', 'evidence'))
         track_tables, artist_tables, model = TRACK_SPACES, ARTIST_SPACES, MODEL
-        if not current:
-            assert original_history[-1][0] == 33
-        else:
-            store.rec_proposals.put_proposals('home_choice', {'marker': 'artist-choice'}, 1)
-        history = list(map(tuple, store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')))
+        history = list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version')))
         assert history[:len(original_history)] == original_history
         assert list(map(tuple, store.conn.execute('SELECT id,identity_key FROM recordings'))) == original_subjects
         assert list(map(tuple, store.conn.execute(
             'SELECT id,started_at,result_json FROM rec_model_selection_runs'))) == original_evidence
-        assert store.rec_proposals.get_proposals('home_choice') == {'marker': 'artist-choice'}
         vectors = {table: embeddings.rows(store.conn, table) for table in (*track_tables, *artist_tables)}
         assert all(vectors[table] == [('key', bytes.fromhex('0000803F'))] for table in track_tables)
         assert all(vectors[table] == [('@artist:1', bytes.fromhex('0000803F'))] for table in artist_tables)
@@ -176,20 +157,18 @@ def test_identity_invalidation_policy_preserves_eligible_spaces_and_rollback_evi
             assert all(count(table)==1 for table in track_tables)
             assert all(embeddings.rows(store.conn, table) == vectors[table] for table in track_tables)
             assert all(count(table)==0 for table in artist_tables)
-            assert store.rec_proposals.get_proposals('home_choice') is None
             assert store.rec_model.recording_encoder() == model
             assert store.rec_model.artist_encoder() is None
             assert store.rec_model.artist_state().fit_fingerprint is None
         else:
             assert all(count(table)==1 for table in (*track_tables,*artist_tables))
             assert all(embeddings.rows(store.conn, table) == vectors[table] for table in vectors)
-            assert store.rec_proposals.get_proposals('home_choice') == {'marker': 'artist-choice'}
         assert store.rec_refresh.revision() is not None
         evidence = store.conn.execute('SELECT result_json,identity_version FROM rec_model_selection_runs').fetchone()
         assert tuple(evidence)==('evidence',0)
         assert list(map(tuple, store.conn.execute(
             'SELECT id,started_at,result_json FROM rec_model_selection_runs'))) == original_evidence
         assert list(map(tuple, store.conn.execute(
-            'SELECT * FROM schema_migrations ORDER BY version'))) == history
+            'SELECT * FROM schema_changes ORDER BY version'))) == history
     finally:
         store.conn.close()

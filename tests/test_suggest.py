@@ -1,4 +1,5 @@
 import json
+import pytest
 from tests.enrichment_support import complete_entries
 from html.parser import HTMLParser
 from fastapi.testclient import TestClient
@@ -41,7 +42,15 @@ def test_playlist_suggestions_fragment_renders_fits(store):
     assert "Bonus" in r.text                       # a fitting owned track
 
 
-def test_playlist_completion_only_offers_playable_related_uploads(store):
+def test_playlist_completion_explains_when_the_only_suggestion_is_another_version(store):
+    target, client = _seed(store)
+    store.tracks.edit_recording_relationships('v2', 'link', kind='cover_of', other_video='v1', now=1)
+    response = client.get(f'/playlist/{target}/suggestions')
+    assert 'Additional versions of the same songs were left out.' in response.text
+    assert 'Bonus' not in response.text
+
+
+def test_playlist_completion_only_offers_playable_related_videos(store):
     target, client = _seed(store)
     artist = "Related Artist"
     store.artist_similarity.cache_similar(store.artists.key("Band"), [[artist, .9]], now=1)
@@ -53,16 +62,17 @@ def test_playlist_completion_only_offers_playable_related_uploads(store):
         store.tracks.upsert_track(video, title, artist, available=available, library=False)
         store.discovery.upsert_discovered_track(f"{title.lower()}|related artist", video, title,
                                                 artist, "", None, genre, None, None, 1)
+        store.tracks.set_track_genre(store.tracks.track_ids_for_videos([video])[video], genre)
 
     fragment = client.get(f"/playlist/{target}/suggestions")
     assert fragment.status_code == 200
-    assert "watch?v=playable" in fragment.text
+    assert '"video_id": "playable"' in fragment.text
     assert "Unavailable candidate" not in fragment.text
     assert "Wrong genre candidate" not in fragment.text
 
     preferred = store.discovery.discovered_tracks_by_keys(["unavailable candidate|related artist"])
     recording_id = preferred["unavailable candidate|related artist"]["recording_id"]
-    store.tracks.upsert_track("alternate", "Unavailable candidate (alternate upload)", artist,
+    store.tracks.upsert_track("alternate", "Unavailable candidate (alternate video)", artist,
                               available=True, library=False)
     store.tracks.associate_youtube_item("alternate", recording_id, source="verified",
                                        evidence={"isrc": "same recording"}, now=1., same_recording=True)
@@ -124,10 +134,45 @@ def test_suggestion_add_appends_row_without_refresh(store):
     assert 'data-track-count="2"' in r.text
 
 
+@pytest.mark.parametrize('change', ['destination', 'memberships'])
+def test_suggestion_add_rechecks_current_destination_and_versions(store, change):
+    target, client = _seed(store)
+    store.tracks.upsert_track('v3', 'Bonus (Extended Mix)', 'Band', duration_s=240)
+    if change == 'destination':
+        store.tracks.edit_recording_relationships('v3', 'link', kind='remix_of', other_video='v2', now=1)
+    parser = _TrackInputParser()
+    parser.feed(client.get(f'/playlist/{target}/suggestions').text)
+    assert json.loads(parser.value)['videoId'] == 'v2'
+
+    manual = client.post(f'/playlist/{target}/add-tracks', data={'track': json.dumps({
+        'videoId': 'v3', 'title': 'Bonus (Extended Mix)', 'artist': 'Band', 'duration': 240,
+    })})
+    assert manual.status_code == 200
+    if change == 'memberships':
+        store.tracks.edit_recording_relationships('v3', 'link', kind='remix_of', other_video='v2', now=2)
+    before = store.playlists.device_playlist(target)
+    assert [entry['primary_video_id'] for entry in before['entries']] == ['v1', 'v3']
+
+    refused = client.post(f'/playlist/{target}/add-tracks', data={
+        'track': parser.value, 'suggestion': '1', 'allow_version_conflict': '1',
+    })
+    assert store.playlists.device_playlist(target) == before
+    assert refused.headers.get('X-Playlist-Version-Conflict') == '1'
+    assert 'suggestion-add-result' not in refused.text
+    assert 'Add anyway' not in refused.text
+
+    # A deliberate manual addition can still retain both versions.
+    added = client.post(f'/playlist/{target}/add-tracks', data={'track': parser.value})
+    assert added.status_code == 200
+    assert [entry['primary_video_id'] for entry in
+            store.playlists.device_playlist(target)['entries']] == ['v1', 'v3', 'v2']
+
+
 def test_genreless_suggestion_add_requeues_enrichment(store):
     target, c = _seed(store, genre=None)
     tid = store.tracks.track_ids_for_videos(["v2"])["v2"]
     complete_entries(store, [tid], now=5.0)  # an earlier provider miss would otherwise wait 30 days
+    store.enrichment_state._configure_providers({'musicbrainz': {'fingerprint': 'test', 'status': 'available'}})
 
     class Worker:
         triggered = 0
@@ -141,9 +186,9 @@ def test_genreless_suggestion_add_requeues_enrichment(store):
     r = c.post(f"/playlist/{target}/add-tracks", data={"track": track, "suggestion": "1"})
 
     assert r.status_code == 200 and worker.triggered == 1
-    row = store.conn.execute(
-        "SELECT first_enriched_at, last_enriched_at FROM catalog_tracks WHERE id=?", (tid,)).fetchone()
-    assert row["first_enriched_at"] is None and row["last_enriched_at"] is None
+    row = store.tracks.track_detail('v2')
+    assert row["first_enriched_at"] == row["last_enriched_at"] == 5.0
+    assert store.enrichment_state.enrichment_provider_jobs(row['recording_id']) == ['musicbrainz']
 
 
 def test_suggestion_dismiss_is_reasoned(store):

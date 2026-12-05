@@ -23,7 +23,14 @@ const tuneConsole = (() => {
 
   async function dispatch(frame) {
     if (frame && frame.type === "navigate") {
-      playback.navigate(frame.url, frame.radioLaunchId, frame.radioRecovery);
+      playback.navigate(frame.url, frame.radioLaunchId, frame.radioRecovery, frame.continuation === true,
+        frame.generatedSelection === true, frame.playbackId, frame.playlistContext);
+      return;
+    }
+    if (frame?.type === 'radio-session' && !('id' in frame)) {
+      // A selected stream is intent, not a handshake. The companion applies
+      // its boundary/update locally; independent player events report reality.
+      await radio.update(frame).catch(error => warn('Queue update failed', error));
       return;
     }
     if (frame && frame.type === "playpause") {
@@ -33,11 +40,17 @@ const tuneConsole = (() => {
       return;
     }
     if (frame && frame.type === "refresh-view") { playback.refreshView(frame.playlist); return; }
-    if (frame && ["rate", "next", "pause-for-tv", "radio-session", "playlist-session-poc"].includes(frame.type)) {
+    if (frame?.type === 'next') {
+      // Commands and observations are independent. Keep browser validation and
+      // execution here; the app follows the resulting media events, not a reply.
+      await playback.next(frame.videoId, frame.brandId, frame.ratingAdvance,
+        frame.playlist, frame.queueIndex).catch(error => warn('Next failed', error));
+      return;
+    }
+    if (frame && ["rate", "pause-for-tv", "radio-session"].includes(frame.type)) {
       let result;
       try {
         result = frame.type === "rate" ? await playback.rate(frame.action, frame.videoId, frame.likeStatus, frame.skip, frame.brandId)
-          : frame.type === "next" ? await playback.next(frame.videoId, frame.brandId, frame.ratingAdvance)
           : frame.type === "pause-for-tv" ? await playback.pauseForTv() : await radio.update(frame);
       } catch (e) { result = {ok: false, error: String(e)}; }
       return {id: frame.id, status: 200, body: JSON.stringify(result)};

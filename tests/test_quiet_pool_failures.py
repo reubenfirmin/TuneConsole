@@ -19,7 +19,7 @@ def test_fresh_failure_preserves_menu_genres_and_requires_explicit_retry(quiet_p
     http, ctx = case.http, case.ctx
     chosen = http.post('/home/mix-genres', data={'genres': ['jazz']})
     assert chosen.status_code == 200
-    titles = re.findall(r'data-title="([^"]*)"', chosen.text)
+    titles = re.findall(r'data-name="([^"]*)"', chosen.text)
     assert titles and 'data-requested-genres=\'["jazz"]\'' in chosen.text
     case.fault, case.boundary = kind, boundary
     started = http.post('/home/fresh-pool', data={'include_genres': ['jazz']})
@@ -36,7 +36,7 @@ def test_fresh_failure_preserves_menu_genres_and_requires_explicit_retry(quiet_p
         assert 'hx-trigger="every 2s"' not in response.text
         assert 'aria-label="Find fresh songs"' in response.text
     refreshed = http.get('/home/cards')
-    assert re.findall(r'data-title="([^"]*)"', refreshed.text) == titles
+    assert re.findall(r'data-name="([^"]*)"', refreshed.text) == titles
     assert 'data-requested-genres=\'["jazz"]\'' in refreshed.text
     assert case.calls == [parameters] and not case.refreshes
     assert len(case.calculations) == int(boundary == 'prepare')
@@ -64,7 +64,7 @@ def test_fresh_failure_preserves_menu_genres_and_requires_explicit_retry(quiet_p
     assert recovered.done and not recovered.error
     assert 'Not enough matching songs yet' in result.text and DIAGNOSTIC not in result.text
     assert 'hx-trigger="every 2s"' not in result.text
-    assert case.calls == [parameters, parameters] and len(case.refreshes) == 1
+    assert case.calls == [parameters, parameters] and not case.refreshes
     assert len(case.calculations) == int(boundary == 'prepare') + 1
 
 

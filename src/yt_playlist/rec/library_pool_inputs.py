@@ -7,7 +7,7 @@ def _calculate(store, now, parameters):
     keys = store.rec_query.library_keys()
     if lane == "temporal":
         keys = sorted(keys)
-        meta = store.rec_query.tracks_by_keys(keys)
+        meta = store.rec_query.tracks_by_keys(keys, include_local=True)
         genres, years = store.modes.genres_for(keys), store.modes.years_for(keys)
         tracks = [mode_surfaces._temporal_item(k, meta, genres, years) for k in keys]
     else:

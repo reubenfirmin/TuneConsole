@@ -1,5 +1,8 @@
-// Home generated mixes. Alpine owns the board's `focus` state; htmx fetches regenerated fragments;
-// this layer keeps the focused shell mounted and choreographs the in-place content transition.
+// Mix Tape offers reveal a preview. Their saved songs use the ordinary playlist page.
+// HTMX refreshes offers; this layer animates the artwork during replacement.
+var homeBoardEvents;
+homeBoardEvents?.abort();
+homeBoardEvents = new AbortController();
 function genPayload(id) { return document.querySelector('#' + CSS.escape(id) + ' > .gen-card-body'); }
 function genName(id) { const el = genPayload(id); return el ? el.dataset.name : ''; }
 function genRecipe(id) { const el = genPayload(id); return el ? (el.dataset.recipe || '') : ''; }
@@ -14,9 +17,9 @@ function automaticMixRefresh(detail) {
     && path.pathname === '/home/cards' && path.searchParams.has('prepare_attempt');
 }
 
-const homeBoardUpdates = new Set();
-const homeRefreshRevisions = new WeakMap();
-let homeBoardRevision = 0;
+var homeBoardUpdates = homeBoardUpdates || new Set();
+var homeRefreshRevisions = homeRefreshRevisions || new WeakMap();
+var homeBoardRevision = homeBoardRevision || 0;
 
 function homeBoardRefreshGuard(root) {
   const revision = homeBoardRevision;
@@ -33,7 +36,7 @@ document.addEventListener('htmx:beforeRequest', event => {
   if (automaticMixRefresh(detail)) {
     if (homeBoardUpdates.size || genHomeBusy(detail.target)) event.preventDefault();
   }
-});
+}, {signal: homeBoardEvents.signal});
 
 document.addEventListener('htmx:beforeSend', event => {
   const detail = event.detail;
@@ -44,11 +47,11 @@ document.addEventListener('htmx:beforeSend', event => {
     homeBoardRevision++;
     homeBoardUpdates.add(detail.xhr);
   }
-});
+}, {signal: homeBoardEvents.signal});
 
 document.addEventListener('htmx:afterRequest', event => {
   homeBoardUpdates.delete(event.detail.xhr);
-});
+}, {signal: homeBoardEvents.signal});
 
 document.addEventListener('htmx:beforeSwap', event => {
   const target = event.detail.target;
@@ -60,37 +63,58 @@ document.addEventListener('htmx:beforeSwap', event => {
     // request, even if its response arrives after that request has finished.
     event.detail.shouldSwap = false;
   }
-});
+}, {signal: homeBoardEvents.signal});
 
 function genReveal(id) {
+  const card = document.getElementById(id);
+  if (!card) return;
+  // Preview the same retained selection that Play will save, including after
+  // an interrupted save restores its chosen tracks on return to Home.
+  const tracks = JSON.parse(genTracks(id));
+  const list = card.querySelector('.gen-list');
+  list.replaceChildren(...tracks.map((track, index) => {
+    const row = document.createElement('li'); row.className = 'gen-row';
+    const number = document.createElement('span'); number.className = 'gen-index';
+    number.setAttribute('aria-hidden', 'true'); number.textContent = index + 1;
+    const source = track.thumbnail || (track.video_id &&
+      'https://i.ytimg.com/vi/' + encodeURIComponent(track.video_id) + '/hqdefault.jpg');
+    const art = window.trackThumbnail({...track, thumbnail: source}, 'gen-th');
+    const image = art.querySelector('img');
+    if (image && track.video_id) {
+      image.onerror = () => {
+        if (!image.dataset.fallback) {
+          image.dataset.fallback = '1';
+          image.src = 'https://i.ytimg.com/vi/' + encodeURIComponent(track.video_id) + '/mqdefault.jpg';
+        } else image.remove();
+      };
+    }
+    const title = document.createElement('a'); title.className = 'gen-title';
+    title.href = trackUrl(track); title.title = 'Track details'; title.textContent = track.title;
+    const artist = document.createElement('span'); artist.className = 'gen-artist'; artist.textContent = track.artist;
+    const meta = document.createElement('span'); meta.className = 'gen-meta'; meta.append(title, artist);
+    row.append(number, art, meta);
+    return row;
+  }));
+  card.querySelector('.gen-sheet-head strong').textContent = tracks.length;
   requestAnimationFrame(() => {
-    const card = document.getElementById(id);
-    if (!card) return;
-    card.querySelectorAll('.gen-focus img').forEach((img) => { img.loading = 'eager'; });
     requestAnimationFrame(() => {
       const back = card.querySelector('.gen-back')?.getBoundingClientRect();
       if (back?.width) {
-        // The Back control sits above the focused card. Frame that control,
-        // including space for horizontal navigation on shorter desktops.
         const navigation = document.querySelector('.topbar')?.getBoundingClientRect();
         const top = navigation && navigation.left < back.right && navigation.right > back.left
           ? Math.max(0, navigation.bottom) : 0;
         window.scrollTo({top: Math.max(0, scrollY + back.top - top - 12), behavior: 'smooth'});
       }
-      card.querySelector('.gen-play')?.focus({ preventScroll: true });
+      card.querySelector('.gen-play')?.focus({preventScroll: true});
     });
   });
 }
 
 function genTracks(id) {
-  return JSON.stringify(Array.from(document.getElementById(id).querySelectorAll('.gen-row')).map((row) => ({
-    video_id: row.dataset.vid, title: row.dataset.title, artist: row.dataset.artist,
-    album: row.dataset.album, thumbnail: row.dataset.thumb,
-    recording_id: row.dataset.recordingId ? Number(row.dataset.recordingId) : undefined
-  })));
+  return genPayload(id)?.dataset.tracks || '[]';
 }
 
-const mixRegenerations = new WeakMap();
+var mixRegenerations = mixRegenerations || new WeakMap();
 
 function finishMixRegeneration(card, failed = false) {
   const state = mixRegenerations.get(card);
@@ -106,7 +130,7 @@ function finishMixRegeneration(card, failed = false) {
     error.className = 'section-note gen-refresh-error';
     error.setAttribute('role', 'alert');
     error.textContent = 'Couldn’t regenerate this mix. Your mix is still here. Try again.';
-    (card.querySelector('.gen-focus') || card.querySelector('.gen-card-body')).prepend(error);
+    card.querySelector('.gen-card-body').prepend(error);
   }
 }
 
@@ -120,7 +144,7 @@ function regenerateMix(button) {
   button.dataset.regenerating = '1';
   button.setAttribute('aria-busy', 'true');
   card.classList.add('is-regenerating');
-  Array.from(card.querySelectorAll('.gen-focus .gen-row')).forEach((row, index) => {
+  Array.from(card.querySelectorAll('.gen-poster-cell')).forEach((row, index) => {
     state.animations.push(row.animate([
       { opacity: 1, filter: 'saturate(1)', transform: 'translateX(0)' },
       { opacity: .58, filter: 'saturate(.35)', transform: 'translateX(.22rem)' },
@@ -138,7 +162,7 @@ document.addEventListener('htmx:afterRequest', event => {
   // A successful response finishes after the custom transition. Every other completion,
   // including a network error or a response that never reached beforeSwap, releases the guard.
   if (!event.detail.successful || !state.transitioning) finishMixRegeneration(card, true);
-});
+}, {signal: homeBoardEvents.signal});
 
 document.addEventListener('htmx:beforeSwap', (event) => {
   const target = event.detail.target;
@@ -159,7 +183,7 @@ document.addEventListener('htmx:beforeSwap', (event) => {
   state.transitioning = true;
   state.animations.forEach(animation => animation.cancel());
   state.animations = [];
-  const rows = Array.from(target.querySelectorAll('.gen-focus .gen-row'));
+  const rows = Array.from(target.querySelectorAll('.gen-poster-cell'));
   const step = 38;
   const duration = 280;
   rows.forEach((row, index) => {
@@ -171,11 +195,12 @@ document.addEventListener('htmx:beforeSwap', (event) => {
 
   const sequenceLength = duration + Math.max(0, rows.length - 1) * step;
   state.timer = window.setTimeout(() => {
-    const incoming = Array.from(replacement.querySelectorAll('.gen-focus .gen-row'));
+    const incoming = Array.from(replacement.querySelectorAll('.gen-poster-cell'));
     incoming.forEach((row) => { row.style.opacity = '0'; });
     target.replaceChildren(...replacement.childNodes);
     target.dataset.name = replacement.dataset.name || '';
     target.dataset.genres = replacement.dataset.genres || '[]';
+    target.dataset.tracks = replacement.dataset.tracks || '[]';
     if (replacement.dataset.recipe) target.dataset.recipe = replacement.dataset.recipe;
     else delete target.dataset.recipe;
     for (const attribute of ['data-choice-opportunity', 'data-choice-option']) {
@@ -194,13 +219,14 @@ document.addEventListener('htmx:beforeSwap', (event) => {
       animation.finished.then(() => row.style.removeProperty('opacity')).catch(() => {});
     });
     finishMixRegeneration(card);
+    if (card.classList.contains('is-focused')) genReveal(card.id);
     // This animated replacement bypasses HTMX's swap/settle events.
     card.dispatchEvent(new CustomEvent('home:mix-settled', {bubbles: true}));
   }, sequenceLength + 20);
-});
+}, {signal: homeBoardEvents.signal});
 
 document.addEventListener('htmx:beforeCleanupElement', event => {
   const element = event.detail.elt;
   if (element.matches?.('.gen-card')) finishMixRegeneration(element);
-});
+}, {signal: homeBoardEvents.signal});
 

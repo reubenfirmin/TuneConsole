@@ -12,14 +12,18 @@ const ClusterCanvases = (() => {
     return {v: 1, nodes: graph.nodes, nextId: graph.nextId, rootId: graph.rootId, trunk: graph.trunk,
       subHues: graph.subHues, subHueN: graph.subHueN, allowedFamilies: controls.allowedFamilies,
       boosted: controls.boosted, playlistName: controls.playlistName, saveMode: controls.saveMode,
-      journey: controls.journey, journeyName: controls.journeyName, randomSeed: controls.randomSeed, view};
+      journey: controls.journey, journeyName: controls.journeyName, randomSeed: controls.randomSeed,
+      membershipRevision: controls.membershipRevision, view};
   }
   function decode(state, randomSeed) {
     if (!state || state.v !== 1 || !Array.isArray(state.nodes) || !state.nodes.length) return null;
-    return {...state, trunk: state.trunk || [], subHues: state.subHues || {}, subHueN: state.subHueN || 0,
+    const cleaned = {...state};
+    delete cleaned.allowMultipleVersions;
+    return {...cleaned, trunk: state.trunk || [], subHues: state.subHues || {}, subHueN: state.subHueN || 0,
       allowedFamilies: state.allowedFamilies || [], boosted: state.boosted || [],
       playlistName: state.playlistName || '', saveMode: state.saveMode || 'all',
       journey: state.journey || 'auto', journeyName: state.journeyName || 'Pick for me',
+      membershipRevision: state.membershipRevision || '',
       randomSeed: state.randomSeed ?? randomSeed(), view: state.view || null};
   }
   function open(storage) {

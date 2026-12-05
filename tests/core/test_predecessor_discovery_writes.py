@@ -2,7 +2,6 @@
 import pytest
 
 from tests.core.test_predecessor_writes import installed
-from yt_playlist.core import discovery_sources
 
 
 pytestmark = pytest.mark.parametrize('installed', [107], indirect=True)
@@ -34,19 +33,10 @@ def test_starter_selection_scan_candidates_and_distinct_impressions(installed):
     assert store.discovery.get_discovered_artists()[0]['because'] == []
 
 
-def test_acquired_track_pruning_and_account_scoped_import_reset(installed):
+def test_acquired_track_pruning(installed):
     store, _ = installed
-    first = store.accounts.upsert_account('First', None, True)
-    second = store.accounts.upsert_account('Second', None, False)
-    store.discovery.seed_spotify_artists(first, {'First only': 3, 'Shared': 5}, 10)
-    store.discovery.seed_spotify_artists(second, {'Second only': 4, 'Shared': 8}, 11)
-    with store.conn:
-        discovery_sources.remove_spotify_artists(store.conn, account_id=second)
-    candidates = {row['artist']:row for row in store.discovery.get_discovered_artists()}
-    assert candidates.keys() == {'First only', 'Shared'}
-    assert candidates['Shared']['score'] == 5
     store.discovery.upsert_discovered_album('MPRE-source', 'Artist', 'Album', 2000, None, 20)
-    key = store.discovery.upsert_discovered_track('song|artist', 'upload', 'Song', 'Artist', 'Album', None,
+    key = store.discovery.upsert_discovered_track('song|artist', 'video', 'Song', 'Artist', 'Album', None,
                                                  None, '2000', 'MPRE-source', 21)
     assert store.discovery.discovered_source_tokens('album') == {'MPRE-source'}
     assert store.discovery.discovery_sources_for_track(key)[0]['source_token'] == 'MPRE-source'

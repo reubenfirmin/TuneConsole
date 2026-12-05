@@ -1,0 +1,4 @@
+{% import "_partials/taste_listening_effects.html" as listening_view %}
+<div id="listening-now-comparison" hx-swap-oob="innerHTML">{{ listening_view.effects(listening_layers.now, 'Now', listening_layers.tracks, 'now') }}</div>
+<div id="listening-today-comparison" hx-swap-oob="innerHTML">{{ listening_view.effects(listening_layers.session, 'Today', listening_layers.tracks, 'today') }}</div>
+<div id="listening-comparison-status" hx-swap-oob="innerHTML"></div>

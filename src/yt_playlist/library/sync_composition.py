@@ -19,7 +19,7 @@ def synchronization(store):
 
 def execution(ctx):
     def wake():
-        for worker in (ctx.rec_worker, ctx.enrich_worker) if activity_for(ctx).accepting else ():
+        for worker in (ctx.enrich_worker,) if activity_for(ctx).accepting else ():
             if worker:
                 try:
                     worker.trigger()
@@ -39,7 +39,7 @@ def commands(ctx):
         def state():
             with ctx.store.read_view() as reader:
                 return reader.sync.state()
-        ctx._sync_commands = SyncCommands(ctx.jobs, ctx.sync_lock, activity_for(ctx),
+        ctx._sync_commands = SyncCommands(ctx.jobs, activity_for(ctx),
             lambda: execution(ctx), state=state,
             due=lambda max_age_s, **options: sync_outcomes.sync_due(
                 ctx.store, ctx.now_fn(), max_age_s, **options),

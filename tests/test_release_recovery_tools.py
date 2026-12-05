@@ -33,7 +33,8 @@ class Runs:
         (directory / "release-provenance.json").write_text(json.dumps({
             "schema": 1, "tag": "v1.2.3", "version": "1.2.3", "revision": "a" * 40,
             "source_run": "123", "repository": self.repository,
-            "sha256": {f"TuneConsole-macos-{arch}.dmg": "b" * 64 for arch in ("arm64", "x86_64")},
+            "sha256": dict.fromkeys(("TuneConsole-macos-arm64.dmg", "TuneConsole-macos-x86_64.dmg",
+                                     "macos-notarization-arm64.json", "macos-notarization-x86_64.json"), "b" * 64),
             "architectures": {"macos": ["arm64", "x86_64"], "flatpak": ["aarch64", "x86_64"],
                               "container": ["amd64", "arm64"]},
         }))
@@ -151,7 +152,7 @@ def test_timeout_kills_sigterm_ignoring_descendant_after_leader_exits(tmp_path, 
     pid = None
     try:
         assert ci_stage.execute("download", [sys.executable, "-c", parent, child, str(child_pid)],
-                                timeout=1, timings=tmp_path / "timings.json") == 124
+                                timeout=.5, timings=tmp_path / "timings.json") == 124
         pid = int(child_pid.read_text())
         wait_for_exit(Path(f"/proc/{pid}/stat"))
     finally:

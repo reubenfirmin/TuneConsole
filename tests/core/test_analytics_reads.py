@@ -6,6 +6,8 @@ import threading
 import pytest
 
 from yt_playlist.core import activity, db_reads
+from yt_playlist.core.db_context import RequestRead
+from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.file_collection import collector
 from yt_playlist.core.metadata_runtime_files import directory as metadata_runtime_directory
@@ -35,8 +37,8 @@ def test_analytics_does_not_capture_publication_revisions_and_reuses_reader(data
         pytest.fail('Read-only analytics copied publication revisions')
     monkeypatch.setattr(database._snapshot_revisions, 'capture', capture)
     original, connections = database._make_reader, []
-    def make_reader():
-        reader = original()
+    def make_reader(**options):
+        reader = original(**options)
         connections.append(reader.conn)
         return reader
     monkeypatch.setattr(database, '_make_reader', make_reader)
@@ -47,20 +49,21 @@ def test_analytics_does_not_capture_publication_revisions_and_reuses_reader(data
 
 
 def test_in_memory_private_reader_preserves_published_group_membership(store):
-    from tests.group_support import recordings
-    from tests.test_group_preparation import seed
-    from yt_playlist.rec import group_preparation
+    from tests.group_support import recordings, publish_current
+    from tests.recommendation_support import seed_publication_subjects
+    from yt_playlist.repos import live_group_queries
 
     tracks = recordings([('House', 3, .1)])
-    seed(store, tracks)
-    assert group_preparation.Preparation(store).step(1000)
-    expected = store.taste_groups.head(members=True)
-    assert {key for group in expected['groups'] if group['leaf']
-            for key in group['members']} == {track.key for track in tracks}
+    seed_publication_subjects(store, [dict(key=track.key, video_id=f'video-{index}',
+        title=f'Song {index}', artist=f'Artist {index}', genre='House')
+        for index, track in enumerate(tracks)])
+    assert publish_current(store, tracks)
+    expected = live_group_queries.member_keys(store.conn)
+    assert set(expected) == {track.key for track in tracks}
 
     with store.read_view() as reader:
-        assert reader.taste_groups.head(members=True) == expected
-        assert reader.taste_groups.definitions(expected['generation'], members=True) == expected['groups']
+        assert live_group_queries.member_keys(reader.conn) == expected
+        assert reader.taste_groups.head() == store.taste_groups.head()
 
 
 def test_file_reader_pins_committed_state_without_copying_database(file_backed_store, tmp_path, monkeypatch):
@@ -84,7 +87,7 @@ def test_file_reader_pins_committed_state_without_copying_database(file_backed_s
         assert added <= {tmp_path / ('store.db.' + domain) for domain in (
             'policies', 'groups', 'recommendations', 'evidence', 'served', 'collections',
             'metadata', 'metadata-runtime', 'archives', 'vibe-provenance', 'vibe-models', 'profiles',
-            'embeddings', 'policy-history')}
+            'embeddings', 'policy-history', 'onboarding')}
         # Empty owner stores still establish their reader-lifetime lock before
         # pinning SQL. They must not create a database or output snapshot.
         for directory in added:
@@ -137,7 +140,7 @@ def test_error_closes_reader_and_releases_capacity(database, failure):
     database._analytics_readers.release()
 
 
-def test_reader_limit_waits_without_holding_serving_lock(database):
+def test_analytics_capacity_does_not_block_foreground_reader(database):
     database._analytics_readers = threading.BoundedSemaphore(1)
     waiting, entered = threading.Event(), threading.Event()
     def queued():
@@ -145,12 +148,15 @@ def test_reader_limit_waits_without_holding_serving_lock(database):
         with database.read_view() as reader:
             entered.set()
             return reader.settings.get_setting('input')
+    def foreground():
+        with RequestRead(database).entered():
+            return database.settings.get_setting('input')
     with ThreadPoolExecutor(2) as pool:
         with database.read_view():
             pending = pool.submit(queued)
             assert waiting.wait(2)
             assert not entered.wait(0.05)
-            assert pool.submit(database.settings.get_setting, 'input').result(2) == 'old'
+            assert pool.submit(foreground).result(2) == 'old'
         assert pending.result(2) == 'old'
     assert entered.is_set()
 
@@ -208,7 +214,7 @@ def test_worker_snapshot_outlives_request_deadline_but_cancellation_releases_it(
     monkeypatch.setattr(activity.time, 'monotonic', lambda: clock[0])
     database._analytics_readers = threading.BoundedSemaphore(1)
     with (pytest.raises(activity.WorkClosing), activity.cancellable_work(lambda: cancelled[0]),
-          database.priority.background(activity.check_stopping)):
+          background_reads()):
         with database.read_view() as reader:
             clock[0] += db_reads.READ_SECONDS + 1
             assert reader.settings.get_setting('input') == 'old'
@@ -230,15 +236,16 @@ def test_nested_budget_does_not_extend_callers_deadline(monkeypatch):
 
 
 def test_read_inside_owned_write_transaction_keeps_uncommitted_visibility(database, monkeypatch):
-    def make_reader():
+    def make_reader(**options):
         pytest.fail('Transaction read opened another connection')
-    monkeypatch.setattr(database, '_make_reader', make_reader)
-    with database._lock:
-        database.conn.execute("UPDATE settings SET value='uncommitted' WHERE key='input'")
-        try:
-            assert Analytics(database).value() == 'uncommitted'
-        finally:
-            database.conn.rollback()
+    with monkeypatch.context() as patch:
+        patch.setattr(database, '_make_reader', make_reader)
+        with database._lock:
+            database.conn.execute("UPDATE settings SET value='uncommitted' WHERE key='input'")
+            try:
+                assert Analytics(database).value() == 'uncommitted'
+            finally:
+                database.conn.rollback()
     assert database.settings.get_setting('input') == 'old'
 
 
@@ -248,8 +255,8 @@ def test_slow_analytics_allows_foreground_write(file_backed_store, monkeypatch, 
     store.tracks.upsert_track('v', 'Song', 'Artist', 'Release', 100, album_browse_id='B')
     started, release = threading.Event(), threading.Event()
     original = store._make_reader
-    def make_reader():
-        reader = original()
+    def make_reader(**options):
+        reader = original(**options)
         def trace(sql):
             if 'WITH membership AS MATERIALIZED' in sql or 'WITH observations AS' in sql:
                 started.set()

@@ -1,5 +1,5 @@
 """Short-lived committed-data reads without publication revision tracking."""
-from contextlib import contextmanager, ExitStack, nullcontext
+from contextlib import contextmanager, nullcontext
 from collections import OrderedDict
 from copy import deepcopy
 import logging
@@ -9,6 +9,8 @@ import time
 from yt_playlist.core.activity import check_cancellable_work, work_budget
 from yt_playlist.core.lock_diagnostics import _operation
 from yt_playlist.core.work_diagnostics import current_phase
+from yt_playlist.core.read_role import is_background_read
+from yt_playlist.repos.sqlite_lifecycle import enable_query_only, establish_committed_view
 
 MAX_READERS = 4
 READ_SECONDS = 10
@@ -51,11 +53,9 @@ class ReaderDiagnostics:
 
 @contextmanager
 def _admission(source):
-    # Cooperative work yields while retaining its read snapshot. If it consumes
-    # every slot, the foreground request it yields to cannot open a reader.
-    # Reserve one of the existing four slots, without increasing the total.
-    background = source.priority.is_background
-    gates = ([source._background_readers] if background else []) + [source._analytics_readers]
+    # Frontend capacity is independent of retained background computations.
+    background = is_background_read()
+    gates = [source._background_readers if background else source._analytics_readers]
     acquired = []
     started = time.monotonic()
     try:
@@ -91,47 +91,34 @@ def read_sql_snapshot(source):
     with _admission(source):
         reader = source._make_reader(bind_repositories=False)
         try:
-            with source._lock:
-                check_cancellable_work()
-                if source.conn.in_transaction:
-                    raise RuntimeError('Cannot snapshot uncommitted changes')
-                reader.conn.execute('BEGIN')
-                reader.conn.execute('SELECT 1 FROM settings LIMIT 1').fetchone()
+            check_cancellable_work()
+            establish_committed_view(reader.conn, pinned=True)
             yield reader.conn
         finally:
             reader.conn.close()
 
 
 @contextmanager
-def read_view(source, make_reader, *, retain_files, tracked=False, pinned=False,
+def read_view(source, make_reader, *, retain_files, pinned=False,
               preparation=False, seconds=...):
     """Bound admission and query time; never retain a connection after the call."""
     # Explicit worker computations may retain a snapshot while doing substantial
     # CPU work. Their cancellation owner, rather than an HTTP read deadline,
     # governs that lifetime. Ordinary request readers retain the default bound.
     if seconds is ...:
-        seconds = None if source.priority.is_background else READ_SECONDS
+        seconds = None if is_background_read() else READ_SECONDS
     with (work_budget(seconds) if seconds is not None else nullcontext()), retain_files(), _admission(source):
         reader = None
         try:
             check_cancellable_work()
-            if tracked or (preparation and getattr(source, '_snapshot_revisions', None) is not None):
-                # Both callers reuse reads guarded by real revisions. Preparation
-                # shares its memo with worker snapshots, apart from foreground reads.
-                from yt_playlist.core.db_snapshot import read_snapshot, SnapshotBusy
-                # Reuse is optional: a busy writer must not delay committed
-                # file-backed reads just to capture or validate cache guards.
-                with ExitStack() as tracked_view:
-                    try:
-                        snapshot = tracked_view.enter_context(read_snapshot(
-                            source, make_reader, memo=None if preparation else source._foreground_read_memo,
-                            wait_for_writer=source._db_path is None, read_transaction=pinned))
-                    except SnapshotBusy:
-                        pass
-                    else:
-                        yield snapshot.store
-                        return
-            reader = make_reader()
+            if preparation and getattr(source, '_snapshot_revisions', None) is not None:
+                from yt_playlist.core.db_snapshot import read_snapshot
+                with read_snapshot(source, make_reader, read_transaction=pinned) as snapshot:
+                    yield snapshot.store
+                    return
+            # Ordinary reads need no SQL authorizer dependency tracking, so
+            # SQLite can reuse compiled statements on this connection.
+            reader = make_reader(cached_statements=128)
             if source._db_path is None:
                 # In-memory fixtures have no shared database file. Production
                 # file readers use ordinary committed reads without copying pages.
@@ -139,23 +126,22 @@ def read_view(source, make_reader, *, retain_files, tracked=False, pinned=False,
                     if source.conn.in_transaction:
                         raise RuntimeError('Cannot copy uncommitted changes for analytics')
                     source._copy_memory_to(reader)
-            reader.conn.execute('PRAGMA query_only=ON')
+            enable_query_only(reader.conn)
             if pinned:
-                reader.conn.execute('BEGIN')
-            # A composed Home response revisits the same readiness checks.
-            # Reuse detached results for this request, without requiring all
-            # reporting queries to share a database transaction.
-            memo = OrderedDict()
-            def calculate(name, prepare, _owner=None):
-                if name in memo:
-                    memo.move_to_end(name)
-                    return deepcopy(memo[name])
-                value = prepare()
-                memo[name] = deepcopy(value)
-                if len(memo) > 32:
-                    memo.popitem(last=False)
-                return value
-            reader._memoized_read = calculate
+                establish_committed_view(reader.conn, pinned=True)
+                # Repeated work within this response sees the same SQL snapshot.
+                # Drop these values with the connection; no invalidation needed.
+                memo = OrderedDict()
+                def calculate(name, prepare, _owner=None):
+                    if name in memo:
+                        memo.move_to_end(name)
+                        return deepcopy(memo[name])
+                    value = prepare()
+                    memo[name] = deepcopy(value)
+                    if len(memo) > 32:
+                        memo.popitem(last=False)
+                    return value
+                reader._memoized_read = calculate
             yield reader
         finally:
             if reader is not None:

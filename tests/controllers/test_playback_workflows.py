@@ -22,7 +22,7 @@ pytestmark = pytest.mark.usefixtures('no_database')
 
 def test_admission_is_exact_account_scoped_and_detaches_mutable_frames():
     accounts = [NS(id=1, brand_account_id='brand'), NS(id=2, brand_account_id='other')]
-    body = dict(brandId='brand', brandKnown=True, title='Title', videoId='upload')
+    body = dict(brandId='brand', brandKnown=True, title='Title', videoId='video')
     observation = admit('live', accounts, body, 20)
     body['title'] = 'Later'
     assert observation.account_id == 1 and observation.body['title'] == 'Title'
@@ -33,10 +33,10 @@ def test_admission_is_exact_account_scoped_and_detaches_mutable_frames():
 
 def test_projection_separates_confirmed_ratings_and_exit_evidence():
     body = dict(kind='rate', url='https://music.youtube.com/youtubei/v1/like/like',
-        body=json.dumps({'target': {'videoId': 'exact-upload'}}), phase='settled', success=True, httpStatus=200)
+        body=json.dumps({'target': {'videoId': 'exact-video'}}), phase='settled', success=True, httpStatus=200)
     assert player_projection(body)['rating'] == 'LIKE'
     assert player_projection({**body, 'success': False})['rating'] is None
-    assert player_projection(dict(kind='track_exit', videoId='exact-upload', position=11))['exit']
+    assert player_projection(dict(kind='track_exit', videoId='exact-video', position=11))['exit']
 
 
 def test_admitted_observation_uses_durable_capture_before_projection():
@@ -49,18 +49,18 @@ def test_admitted_observation_uses_durable_capture_before_projection():
         album_context=Mock(), record_playback=Mock(), capture_start=Mock(), observe_exit=exit,
         rating_observations=Mock(), confirmed_rating=confirmed, observe_like=Mock(),
         reconcile_ratings=Mock(), refresh_ratings=refresh)
-    frame = dict(kind='ended', brandId='', videoId='upload', position=100, duration=100)
+    frame = dict(kind='ended', brandId='', videoId='video', position=100, duration=100)
     assert command.observe('player', frame, 20)
     capture.assert_called_once_with('player', 3, frame, 20)
     events.record_player_event.assert_not_called()
     command.project(admit('player', accounts.get_accounts(), frame, 20), capture_id='durable')
     assert events.record_player_event.call_args.kwargs == {'capture_id': 'durable'}
-    assert exit.call_args.args[0:4] == (3, None, 'upload', 'ended')
+    assert exit.call_args.args[0:4] == (3, None, 'video', 'ended')
     confirmed.assert_not_called()
 
 
 def test_status_joins_captured_player_state_with_explicit_library_ports():
-    player = NS(now_playing={'video_id': 'upload', 'playlist_ytm_id': 'remote'}, now_playing_seen_at=98,
+    player = NS(now_playing={'video_id': 'video', 'playlist_ytm_id': 'remote'}, now_playing_seen_at=98,
                 connected=True, resumable_player=None)
     tracks = Mock()
     tracks.duration_for_video.return_value = 210
@@ -79,13 +79,13 @@ def test_status_joins_captured_player_state_with_explicit_library_ports():
 
 def test_tv_event_interpretation_and_artwork_acquisition_never_get_a_player_port():
     pl = NS(account_id=7, provider_playlist_id='exact-playlist')
-    item = dict(video_id='exact-upload', title='Video', artist='Artist', duration=120)
+    item = dict(video_id='exact-video', title='Video', artist='Artist', duration=120)
     frame = playback_message(pl, [item], [NS(id=7, brand_account_id='brand')],
-        dict(kind='tick', video_id='exact-upload', position='12'))
-    assert frame['brandId'] == 'brand' and frame['videoId'] == 'exact-upload'
+        dict(kind='tick', video_id='exact-video', position='12'))
+    assert frame['brandId'] == 'brand' and frame['videoId'] == 'exact-video'
     with pytest.raises(ValueError):
         playback_message(pl, [item], [NS(id=7, brand_account_id='brand')],
-                         dict(kind='tick', video_id='exact-upload', position='nan'))
+                         dict(kind='tick', video_id='exact-video', position='nan'))
     proposals, observations = Mock(), Mock()
     proposals.get_proposals.return_value = {}
     observations.publish_artwork.return_value = True
@@ -99,8 +99,8 @@ def test_tv_event_interpretation_and_artwork_acquisition_never_get_a_player_port
 
 def test_audio_feedback_reuses_frozen_prediction_and_rejects_bad_samples_before_write():
     captures, predict = Mock(), Mock(return_value={'model': 'captured'})
-    captures.playback.return_value = {'video_id': 'upload'}
-    captures.samples.return_value = [{'id': 'one', 'video_id': 'upload'}]
+    captures.playback.return_value = {'video_id': 'video'}
+    captures.samples.return_value = [{'id': 'one', 'video_id': 'video'}]
     captures.feedback.return_value = {'sample_ids': ['one'], 'prediction': {'model': 'frozen'}}
     command = AudioCapture(captures, publication=nullcontext(), enabled=lambda: False, now=lambda: 20, predict=predict)
     command.feedback('run', ['one'], [], audio_vibe_prediction.TAXONOMY_VERSION)
@@ -112,16 +112,19 @@ def test_audio_feedback_reuses_frozen_prediction_and_rejects_bad_samples_before_
     captures.save_feedback.assert_not_called()
 
 
-def test_radio_capture_pins_policy_and_prepared_generation_before_decoding(monkeypatch):
-    from yt_playlist.rec import embedding_vectors
+def test_radio_capture_keeps_policy_groups_and_candidates_in_one_read_view(monkeypatch):
+    from yt_playlist.rec import embedding_vectors, group_viz
+    from yt_playlist.repos import live_group_queries
     from yt_playlist.rec.radio_candidate_inputs import prepared_inputs
     reader = Mock()
     reader._published_group_graph = None
     reader.rec_model.recording_state.return_value = NS(generation='generation')
     reader.rec_model.recording_encoder.return_value = 'model'
-    group = {'version': '3', 'name': 'Group', 'leaf': True}
-    reader.taste_groups.head_generation.return_value = 'groups'
-    reader.taste_groups.definitions.return_value = [group]
+    group = {'id': 3, 'group_id': 'group-3', 'name': 'Group'}
+    head = {'groups': [group]}
+    monkeypatch.setattr(group_viz, 'prepared', lambda value, **kwargs: head)
+    monkeypatch.setattr(live_group_queries, 'adjacency_map',
+                        lambda conn: pytest.fail('Radio input capture must not read the entire graph'))
     active = []
     @contextmanager
     def read_view(**kwargs):
@@ -135,18 +138,16 @@ def test_radio_capture_pins_policy_and_prepared_generation_before_decoding(monke
     def capture(value):
         assert active == [value]
         return {'blocked'}, {'muted'}
-    def capture_prepared(value, modes, space, generation, blocked, muted, comfort, *, adaptive):
+    def capture_prepared(value, modes, blocked, muted, comfort):
         assert active == [value]
-        assert modes == {'3': {**group, 'label': 'Group'}} and space == 'space'
-        assert generation == 'generation' and blocked == {'blocked'} and muted == {'muted'}
-        assert adaptive
-        return 'encoded'
-    def decode(value):
-        assert not active and value == 'encoded'
-        return {'3': ['detached']}
-    prepared = NS(capture_inputs=capture_prepared, decode_inputs=decode)
+        assert modes == {'group-3': {**group, 'label': 'Group'}}
+        assert blocked == {'blocked'} and muted == {'muted'} and comfort == .5
+        return {'group-3': ['detached']}
+    prepared = NS(capture_inputs=capture_prepared)
     result = prepared_inputs(store, prepared=prepared, capture=capture)
-    assert result[-1] == {'3': ['detached'], '_group_head': {'generation': 'groups', 'groups': [group]}}
+    assert not active
+    assert result[:3] == ('generation', 'model', 'space')
+    assert result[-1] == {'group-3': ['detached'], '_group_head': head}
 
 
 def test_detached_radio_ranking_honors_feedback_and_eligibility():
@@ -163,11 +164,11 @@ def test_detached_radio_ranking_honors_feedback_and_eligibility():
     assert radio_ranking.choice_tier(rows, decisions, breadth=.5) == rows[1:]
 
 
-def test_radio_catalog_continues_past_rejected_pages_without_replacing_uploads():
+def test_radio_catalog_continues_past_rejected_pages_without_replacing_videos():
     from yt_playlist.controllers.radio_inputs import RadioCatalog
     from yt_playlist.rec.radio_catalog import eligible_page
     rows = [dict(id=i, key=key, video_id=video) for i, key, video in
-            [(1, 'blocked', 'blocked'), (2, 'blocked', 'other-upload'),
+            [(1, 'blocked', 'blocked'), (2, 'blocked', 'other-video'),
              (3, 'one', 'exact-one'), (4, 'two', 'exact-two')]]
     repo = Mock(spec_set=['fallback_tracks'])
     repo.fallback_tracks.side_effect = lambda size, after: [r for r in rows if r['id'] > after][:size]
@@ -210,7 +211,7 @@ def test_tv_preparation_preserves_output_when_source_changes_and_retains_refresh
 
 
 def test_radio_admits_intent_before_worker_and_cancellation_prevents_start():
-    radio = Mock(spec_set=['launch_request', 'active', 'starter_seed', 'bootstrap', 'start'])
+    radio = Mock(spec_set=['launch_request', 'active', 'starter_seed', 'bootstrap', 'start', 'seed_menu_is_stale'])
     cancelled = Event()
     from yt_playlist.web.radio_state import LaunchAdmission
 
@@ -218,6 +219,7 @@ def test_radio_admits_intent_before_worker_and_cancellation_prevents_start():
     radio.launch_request.side_effect = lambda launch_id: nullcontext(launch)
     radio.active = False
     radio.starter_seed.return_value = True
+    radio.seed_menu_is_stale.return_value = False
     player = Mock(spec_set=['begin_playback_intent'])
     player.begin_playback_intent.return_value = 17
     settings = Mock(spec_set=['get_setting'])
@@ -225,17 +227,17 @@ def test_radio_admits_intent_before_worker_and_cancellation_prevents_start():
     require = Mock()
     command = RadioCommands(radio, player, settings, completed=lambda: False,
         require=require, logger=Mock())
-    data = dict(video_id='exact-upload', menu_id='menu', launch_id='request')
+    data = dict(video_id='exact-video', menu_id='menu', launch_id='request')
     with command.admit_start(data) as (intent, token):
         assert intent == 17 and token is launch
         player.begin_playback_intent.assert_called_once()
         radio.start.assert_not_called()
         command.start(data, intent, token)
     require.assert_not_called()
-    radio.starter_seed.assert_called_once_with('menu', 'exact-upload')
+    radio.starter_seed.assert_called_once_with('menu', 'exact-video', automatic=True)
     radio.bootstrap.assert_not_called()
-    radio.start.assert_called_once_with('exact-upload', None, 'menu',
-        playlist_id=None, intent=17, launch=launch)
+    radio.start.assert_called_once_with('exact-video', None, 'menu',
+        recording_key=None, playlist_id=None, intent=17, launch=launch, seed_playback_id=None)
     cancelled.set()
     radio.start.reset_mock()
     player.begin_playback_intent.reset_mock()
@@ -250,6 +252,7 @@ def test_radio_admission_defers_reading_the_panel_until_access_requires_it():
     from yt_playlist.web.radio_state import LaunchAdmission
 
     radio = Mock(active=False)
+    radio.seed_menu_is_stale.return_value = False
     command = RadioCommands(radio, Mock(), Mock(), completed=lambda: True, require=Mock(), logger=Mock())
     command.start({'video_id': 'chosen-song', 'menu_id': 'shown-menu'}, 17, LaunchAdmission('request'))
     command.require.assert_called_once_with('radio', load_radio=radio.bootstrap)

@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.core.test_predecessor_writes import installed
-from yt_playlist.core import genre_identity
+from yt_playlist.repos import genre_identity
 from yt_playlist.repos.rec_query import RecQueryRepo
 from yt_playlist.util.matching import identity_key
 from yt_playlist.rec.graduation import feedback_axis as _feedback_axis

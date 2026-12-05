@@ -33,7 +33,7 @@ const window = {
 const document = {addEventListener() {}, querySelector(selector) {
   if (selector === 'video') return video;
   if (selector === '#movie_player') return {
-    getVideoData: () => ({video_id:playerId,title:'Current player song',author:'Uploader'}),
+    getVideoData: () => ({video_id:playerId,title:'Current player song',author:'Video channel'}),
     getPlaylistId: () => 'PL_current',
     getCurrentTime: () => scenario === 'continuous_stream' ? position : video.currentTime,
     // Captured from live Music playback: this is a growing stream endpoint, not song length.

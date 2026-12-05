@@ -4,12 +4,14 @@ import math
 from typing import Annotated, Literal
 from uuid import UUID
 
+from anyio import CapacityLimiter, fail_after, to_thread
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from yt_playlist.core.features import audio_vibes_enabled
-from yt_playlist.core.activity import activity_for
+from yt_playlist.core.activity import WorkBudgetExceeded, activity_for, work_budget
+from yt_playlist.core.db_reads import READ_SECONDS
 from yt_playlist.core import audio_embedding
 from yt_playlist.rec import audio_vibe_feedback, audio_vibe_prediction, audio_vibe_session, home_vibe
 from .bridge import DEV_EXTENSION_ID, EXTENSION_ID
@@ -247,8 +249,11 @@ def build(ctx):
     ctx.templates.env.globals['audio_vibe_choices'] = choices
     ctx.templates.env.globals['audio_vibe_taxonomy_version'] = audio_vibe_prediction.TAXONOMY_VERSION
 
-    def state(run_id, video_id=None):
-        return Ctx.audio_capture(ctx, choices=choices).state(run_id, video_id)
+    restores = CapacityLimiter(1)
+
+    def restore_state(run_id, video_id):
+        with ctx.store.read_view(pinned=True) as reader:
+            return Ctx.audio_capture(ctx, choices=choices, reader=reader).state(run_id, video_id)
 
     def persist_audio(command, *args):
         # Admission survives HTTP cancellation through Activity.to_thread. Keep
@@ -265,12 +270,19 @@ def build(ctx):
         return await activity_for(ctx).to_thread(persist_audio, Ctx.audio_capture(ctx, choices=choices).started, value)
 
     @router.get('/audio-vibes/runs/{run_id}')
-    def run(run_id: str, video_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None):
+    async def run(run_id: str, video_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None):
         try:
             run_id = str(UUID(run_id))
         except ValueError:
             raise HTTPException(422, 'Invalid playback run') from None
-        return state(run_id, video_id)
+        # Queue off the request workers. A browser restoring many cards must
+        # leave both DB admission and request workers available for playback.
+        with work_budget(READ_SECONDS):
+            try:
+                with fail_after(READ_SECONDS):
+                    return await to_thread.run_sync(restore_state, run_id, video_id, limiter=restores)
+            except TimeoutError:
+                raise WorkBudgetExceeded('Playback card restore exceeded its read budget') from None
 
     @router.post('/audio-vibes/samples')
     async def sample(request: Request):

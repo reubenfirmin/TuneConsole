@@ -49,7 +49,10 @@ def test_catalog_and_file_record_commit_before_file_and_radio_selection(checkpoi
     order.attach_mock(owner.repository.reserve_file, 'reserve')
     order.attach_mock(owner.files.publish_reserved, 'file')
     order.attach_mock(owner.repository.publish, 'sql')
-    value = state(tracks=[{'video_id': 'video', 'title': 'Song', 'artist': 'Artist'}], position=0)
+    value = state(tracks=[{'video_id': 'video', 'title': 'Song', 'artist': 'Artist',
+                           'artists': [{'name': 'Artist', 'id': 'artist-channel'}],
+                           'album': {'name': 'Album', 'id': 'release-id'},
+                           'video_type': 'MUSIC_VIDEO_TYPE_ATV', 'available': True}], position=0)
     assert owner.save(json.dumps(value), expected=None) == ('episode', 1)
     assert [call[0] for call in order.mock_calls] == ['catalog', 'reserve', 'file', 'sql']
     owner.repository.reserve_file.assert_called_once_with('episode', ('digest', 100))
@@ -57,17 +60,30 @@ def test_catalog_and_file_record_commit_before_file_and_radio_selection(checkpoi
                                                        expected=('digest', 100))
     assert owner.repository.publish.call_args.kwargs['file_id'] == 41
     owner.tracks.observe_track_entry.assert_called_once_with(
-        'video', 'Song', 'Artist', preferred_key='@unresolved-video:video')
+        'video', 'Song', 'Artist', preferred_key='@unresolved-video:video',
+        album='Album', album_browse_id='release-id', artist_browse_id='artist-channel',
+        credits=[{'name': 'Artist', 'id': 'artist-channel'}], duration_s=None,
+        available=1, video_type='MUSIC_VIDEO_TYPE_ATV')
     assert owner.repository.publish.call_args.args[4] == [(0, 7, 8, 'video', 'current')]
 
 
-def test_existing_upload_is_not_readmitted_and_queue_duplicates_keep_positions(checkpoints):
+def test_existing_video_is_not_readmitted_and_queue_duplicates_keep_positions(checkpoints):
     checkpoints.repository.queue_entries.return_value = {'video': (7, 8)}
     value = state(tracks=[{'video_id': 'video'}, {'video_id': 'video'}], position=1)
     checkpoints.save(json.dumps(value), expected=None)
     checkpoints.tracks.observe_track_entry.assert_not_called()
     assert checkpoints.repository.publish.call_args.args[4] == [
         (0, 7, 8, 'video', 'played'), (1, 7, 8, 'video', 'current')]
+
+
+def test_app_queue_keeps_recording_ids_when_metadata_keys_change(checkpoints):
+    value = state(identity=None, playlist=None, app_owned=True, local_id=12,
+                  tracks=[{'key': 'old title|artist', 'recording_id': 7},
+                          {'key': 'old title|artist', 'recording_id': 7}], position=1)
+    checkpoints.save(json.dumps(value), expected=None)
+    assert checkpoints.repository.publish.call_args.args[4] == [
+        (0, 7, None, None, 'played'), (1, 7, None, None, 'current')]
+    checkpoints.tracks.observe_track_entry.assert_not_called()
 
 
 def test_failed_file_leaves_catalog_admission_and_does_not_select_checkpoint(checkpoints):
@@ -106,26 +122,9 @@ def test_overlapping_operations_fail_before_catalog_or_files(checkpoints):
     checkpoints.files.publish_reserved.assert_not_called()
 
 
-def test_untouched_import_adopts_only_exact_predecessor_and_retains_original(checkpoints):
-    original = state()
-    checkpoints.repository.save_facts.return_value.update(head=reference(), existing={'account_id': 3, 'revision': 1})
-    checkpoints.files.read.return_value = dict(original)
-    checkpoints.save(json.dumps(state(phase='stopped')), expected=None, predecessor=original)
-    assert checkpoints.repository.publish.call_args.kwargs['expected'] == ('episode', 1)
-    assert checkpoints.repository.publish.call_args.args[2] == 2
-
-
-def test_changed_import_does_not_adopt_predecessor(checkpoints):
-    checkpoints.repository.save_facts.return_value.update(head=reference(), existing={'account_id': 3, 'revision': 1})
-    checkpoints.files.read.return_value = state(error='changed')
-    with pytest.raises(ValueError, match='changed.*worker'):
-        checkpoints.save(json.dumps(state()), expected=None, predecessor=state())
-    checkpoints.files.publish_reserved.assert_not_called()
-
-
 def test_native_queue_projects_current_identity_without_losing_captured_metadata(checkpoints):
     checkpoints.repository.checkpoint_facts.return_value = {'header': reference(), 'queue': [
-        {'position': 0, 'video_id': 'video', 'identity_key': 'new-key', 'state': 'queued'}]}
+        {'position': 0, 'recording_id': None, 'video_id': 'video', 'identity_key': 'new-key', 'state': 'queued'}]}
     checkpoints.files.read.return_value = state(tracks=[{'video_id': 'old-video', 'key': 'old-key',
                                                         'provider_details': {'original': True}}])
     value, revision = checkpoints.load()
@@ -138,7 +137,7 @@ def test_native_operation_projects_receipt_over_captured_checkpoint(checkpoints)
                     pending_result={'status': 'confirmed', 'videoId': 'new', 'setVideoId': 'handle'})
     operation = radio_checkpoint_policy.encode_operation(radio_checkpoint_policy.operation(current), 1)
     checkpoints.repository.checkpoint_facts.return_value = {'header': reference(operation_json=operation), 'queue': [
-        {'position': 0, 'video_id': 'new', 'identity_key': 'current-key', 'state': 'pending'}]}
+        {'position': 0, 'recording_id': None, 'video_id': 'new', 'identity_key': 'current-key', 'state': 'pending'}]}
     checkpoints.files.read.return_value = state(pending={'video_id': 'old', 'captured': True}, pending_sent=False,
                                                pending_result={'status': 'pending', 'opaque': 9})
     value, revision = checkpoints.load()

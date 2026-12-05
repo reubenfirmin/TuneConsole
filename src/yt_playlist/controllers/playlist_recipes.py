@@ -2,8 +2,10 @@
 import json
 import uuid
 
-from yt_playlist.core import append_work, playlist_recipe_policy as policy
+from yt_playlist.core import playlist_recipe_policy as policy
+from yt_playlist.repos import append_work
 from yt_playlist.core.catalog_state import rekey_state
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class PlaylistRecipes:
@@ -56,6 +58,7 @@ class PlaylistRecipes:
     def _reference(header):
         return tuple(header[key] for key in ('recovery_filename', 'recovery_digest', 'recovery_bytes'))
 
+    @finalizer
     def delete_cluster_canvas(self, scope):
         return self.repository.delete_cluster_canvas(scope)
 

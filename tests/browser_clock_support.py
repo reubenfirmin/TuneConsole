@@ -5,6 +5,7 @@ def discovery_dwell(page, tile, endpoint='/discovery/impressions'):
     subject = tile.get_attribute('data-story-subject')
     kind = tile.get_attribute('data-discovery-kind')
     identity = tile.get_attribute('data-discovery-id')
+    recording = tile.get_attribute('data-discovery-recording-id')
 
     def records_tile(response):
         if (not response.url.endswith(endpoint)
@@ -13,7 +14,8 @@ def discovery_dwell(page, tile, endpoint='/discovery/impressions'):
         payload = response.request.post_data_json
         if subject:
             return subject in payload.get('subjects', [])
-        return payload.get('kind') == kind and identity in payload.get('ids', [])
+        return payload.get('kind') == kind and (
+            int(recording) in payload.get('recording_ids', []) if recording else identity in payload.get('ids', []))
 
     # Let native layout/IntersectionObserver qualify a newly scrolled tile while
     # keeping the dwell itself under explicit clock control.

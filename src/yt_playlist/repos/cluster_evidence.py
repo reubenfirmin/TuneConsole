@@ -4,8 +4,10 @@ These reads know about catalogue joins and evidence eligibility. They do not
 choose explanation kinds, rank explanations, or construct surface responses.
 """
 from dataclasses import dataclass
-from yt_playlist.core.catalog_query import LIBRARY_TRACKS_SQL
-from yt_playlist.core import embedding_files, genre_identity
+from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
+from yt_playlist.repos.recording_library import library_playback_sources_sql
+from yt_playlist.repos import genre_identity
+from yt_playlist.repos import embedding_file_references
 
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
@@ -135,11 +137,15 @@ class ClusterEvidenceRepo(Repo):
         if not qn:
             return SeedMatches()
         like, prefix = '%' + qn + '%', qn + '%'
-        vectors = embedding_files.relation('recording')
+        vectors = embedding_file_references.relation('recording')
+        candidates = (
+            f"SELECT t.identity_key,t.title,t.artist FROM ({LIBRARY_TRACKS_SQL}) t JOIN {vectors} rv "
+            "ON rv.recording_id=t.recording_id AND rv.space='collaborative' "
+            f"UNION SELECT identity_key,source_title,source_artist FROM ({library_playback_sources_sql('local')})")
         artists = self.conn.execute(
             "SELECT t.artist label,COUNT(DISTINCT t.identity_key) n,"
             "GROUP_CONCAT(DISTINCT t.identity_key) keys "
-            f"FROM ({LIBRARY_TRACKS_SQL}) t JOIN {vectors} rv ON rv.recording_id=t.recording_id AND rv.space='collaborative' "
+            f"FROM ({candidates}) t "
             "WHERE searchnorm(t.artist) LIKE ? AND t.artist<>'' "
             "GROUP BY t.artist ORDER BY n DESC LIMIT ?", (like, limit)).fetchall()
         playlists = self.conn.execute(
@@ -151,7 +157,7 @@ class ClusterEvidenceRepo(Repo):
             "GROUP BY p.id ORDER BY n DESC LIMIT ?", (like, generated_group, limit)).fetchall()
         songs = self.conn.execute(
             "SELECT MIN(t.title) title,MIN(t.artist) artist,t.identity_key key "
-            f"FROM ({LIBRARY_TRACKS_SQL}) t JOIN {vectors} rv ON rv.recording_id=t.recording_id AND rv.space='collaborative' "
+            f"FROM ({candidates}) t "
             "WHERE searchnorm(t.title) LIKE ? GROUP BY t.identity_key "
             "ORDER BY CASE WHEN searchnorm(MIN(t.title))=? THEN 0 "
             "WHEN searchnorm(MIN(t.title)) LIKE ? THEN 1 ELSE 2 END,"

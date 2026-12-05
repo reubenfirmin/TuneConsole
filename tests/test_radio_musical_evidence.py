@@ -7,8 +7,7 @@ from fastapi.testclient import TestClient
 
 from tests.radio_session_support import poc  # noqa: F401 - shared fixture
 from yt_playlist.rec import musical_character, musical_profiles
-from yt_playlist.rec.radio_candidates import POLICY_VERSION
-from yt_playlist.rec.vibe_score_policy import serving_prefix
+from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 
 @pytest.mark.parametrize('profile', [None, {}, {'vibes': {'fits': {'energize': {}}}}])
@@ -58,17 +57,18 @@ def test_seed_and_direction_measurement_preserve_profile_provenance_and_unknowns
         {**radio_session.radio_tuning.DEFAULTS, 'energy': .9})
     controller.listening.seed_offer(candidates)
     assert menus[-1]['radio']['tuning']['energy'] == .9
-    assert menus[-1]['radio']['ordering_ranker'] == POLICY_VERSION
     assert controller.start()['ok']
     session = controller.session
     controller.listening.seen(session, session.directions.menu_id)
     assert menus[-1]['radio']['musical_policy'] == musical_character.VERSION
     for surface in ('radio_seed', 'radio_directions'):
-        items, _options = offers[surface]
+        items, options = offers[surface]
         assert items
+        assert 'fingerprint' not in options['provenance']
+        assert 'radio_policy' not in options['provenance']
         for item in items:
             context = item['serving_context']
-            assert context['ordering_ranker'] == POLICY_VERSION
+            assert 'ordering_ranker' not in context
             assert context['musical_policy'] == musical_character.VERSION
             if item.get('musical'):
                 assert context['musical_version'] == profile['version']

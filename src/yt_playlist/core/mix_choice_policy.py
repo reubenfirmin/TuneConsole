@@ -9,6 +9,15 @@ GROUP_FIELDS = frozenset(('groups', 'musical_groups', 'musical_definitions', 'gr
                           'recommendation_generations'))
 
 
+def recurring(value):
+    if value is None:
+        return None
+    # Cues freeze the musical promise for learning. Labels and notes are already
+    # in the offered descriptor; artwork is presentation data with no consumer.
+    return {**value, 'options': {identity: {key: item for key, item in option.items()
+        if key not in {'label', 'note', 'artwork'}} for identity, option in value.get('options', {}).items()}}
+
+
 def visible_option(option):
     if 'descriptor_id' in option:
         return dict(option)
@@ -18,7 +27,11 @@ def visible_option(option):
     if (not isinstance(genres, list) or len(genres) > 256
             or any(not isinstance(g, str) or not g or len(g.encode()) > 4096 for g in genres)):
         raise ValueError('Invalid displayed raw genres')
-    result = {key: option[key] for key in ('id', 'position', 'label', 'note', 'intent', 'score', 'assignment') if key in option}
+    group_id = option.get('group_id')
+    if group_id is not None and (not isinstance(group_id, str) or not group_id or len(group_id) > 128):
+        raise ValueError('Invalid displayed group identity')
+    result = {key: option[key] for key in
+              ('id', 'position', 'label', 'note', 'intent', 'score', 'assignment', 'group_id') if key in option}
     return {**result, 'genres': sorted(set(genres)),
             'genres_complete': bool(option.get('genres_complete', explicit or bool(tracks) and all((t.get('genre') or '').strip() for t in tracks))),
             'genre_origin': option.get('genre_origin', 'rendered' if explicit else 'legacy_tracks')}
@@ -52,7 +65,7 @@ def project(record, facts):
         row = facts['options'].get(str(option['id']))
         if row is None:
             raise ValueError('Prepared mix menu is incomplete')
-        result.append({key: option[key] for key in ('id', 'position', 'score', 'assignment') if key in option}
+        result.append({key: option[key] for key in ('id', 'position', 'score', 'assignment', 'group_id') if key in option}
                       | {'descriptor_id': row['descriptor_id'], 'genres_complete': bool(row['genres_complete']),
                          'genre_origin': row['origin']})
     return {**record, 'schema': 2, 'precision': PRECISION, 'context': facts['context'],

@@ -16,7 +16,7 @@ import time
 
 from tests.conftest import FakeClient
 from tests.store_fixture_support import consumer_schema, initialize_consumer
-from yt_playlist.core.album_snapshot import PlaylistSnapshot
+from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot
 from yt_playlist.core.store import Store
 from yt_playlist.library.sync import sync_all
 from yt_playlist.util.music_catalog import song

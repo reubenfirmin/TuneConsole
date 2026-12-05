@@ -1,7 +1,7 @@
 """Repair coarse YouTube history only with verified import coverage and a published backup.
 
 Event timestamps describe observations, not an export's account scope or completeness. Ordinary
-Takeout uploads therefore never authorize deletion. Legacy daily rows also lack source proof and
+Takeout imports therefore never authorize deletion. Older daily rows also lack source proof and
 are preserved; only observations known to come solely from YouTube's history window are eligible.
 """
 import json
@@ -11,26 +11,22 @@ import os
 from pathlib import Path
 import tempfile
 
+from yt_playlist.repos import listening_repair
+from yt_playlist.repos.connection import reserve_writer
+
 CORROBORATION_TOLERANCE_DAYS = 1
 
 logger = logging.getLogger(__name__)
 
 
-def _verified_imports(conn):
-    return conn.execute(
-        "SELECT id,account_id,coverage_start,coverage_end FROM takeout_imports "
-        "WHERE account_verified=1 AND complete=1 AND unparsed_dates=0 "
-        "AND coverage_start IS NOT NULL AND coverage_end > coverage_start ORDER BY id").fetchall()
-
-
 def takeout_windows(conn, account_id):
-    """Whole UTC days covered by each verified import; never bridge disjoint uploads.
+    """Whole UTC days covered by each verified import; never bridge disjoint imports.
 
     Both partial boundary days are excluded. Observed first/last event times are deliberately
     unused: neither can establish the interval during which missing events are meaningful.
     """
     windows = []
-    for row in _verified_imports(conn):
+    for row in listening_repair.verified_imports(conn):
         if row['account_id'] != account_id:
             continue
         start, end = row['coverage_start'], row['coverage_end']
@@ -40,23 +36,6 @@ def takeout_windows(conn, account_id):
         if lo <= hi:
             windows.append((lo, hi))
     return windows
-
-
-def _phantom_rows(conn, account_id, lo, hi, *, tolerance=CORROBORATION_TOLERANCE_DAYS):
-    # Any exact event corroborates, regardless of its source. Unknown and independently observed
-    # daily rows cannot be disproved by a YouTube export and must survive even without an event.
-    return conn.execute(
-        "SELECT o.*,o.first_observed_at AS captured_at FROM listening_observation_subjects o "
-        "WHERE o.account_id=? AND o.source='ytm_history' AND o.precision='legacy_unknown' "
-        "AND CAST(o.first_observed_at / 86400 AS INTEGER) BETWEEN ? AND ? "
-        "AND NOT EXISTS (SELECT 1 FROM listening_observation_subjects other "
-        "  WHERE other.account_id=o.account_id AND other.identity_key=o.identity_key "
-        "  AND other.source<>'ytm_history' AND (other.day=o.day OR other.source_day=o.source_day)) "
-        "AND NOT EXISTS (SELECT 1 FROM play_event_subjects pe "
-        "  WHERE pe.account_id=o.account_id AND pe.identity_key=o.identity_key "
-        "  AND ABS(CAST(pe.played_at / 86400 AS INTEGER) "
-        "          - CAST(o.first_observed_at / 86400 AS INTEGER)) <= ?)",
-        (account_id, lo, hi, tolerance)).fetchall()
 
 
 def _publish_backup(backup_path, rows):
@@ -87,11 +66,11 @@ def purge_phantom_history(conn, backup_path=None) -> int:
     if conn.in_transaction:
         raise ValueError('History repair requires its own transaction')
     try:
-        conn.execute('BEGIN IMMEDIATE')
+        reserve_writer(conn)
         rows = {}
-        for ident in {r['account_id'] for r in _verified_imports(conn)}:
+        for ident in {r['account_id'] for r in listening_repair.verified_imports(conn)}:
             for lo, hi in takeout_windows(conn, ident):
-                for row in _phantom_rows(conn, ident, lo, hi):
+                for row in listening_repair.phantom_rows(conn, ident, lo, hi, tolerance=CORROBORATION_TOLERANCE_DAYS):
                     rows[row['id']] = row
         if not rows:
             conn.rollback()
@@ -99,7 +78,7 @@ def purge_phantom_history(conn, backup_path=None) -> int:
         if backup_path is None:
             raise ValueError('History repair requires a recovery backup; nothing was deleted')
         _publish_backup(backup_path, rows.values())
-        conn.executemany('DELETE FROM listening_observations WHERE id=?', [(rid,) for rid in rows])
+        listening_repair.delete_observations(conn, rows)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -110,5 +89,5 @@ def purge_phantom_history(conn, backup_path=None) -> int:
 
 
 def run_once(store) -> None:
-    """Repair once per verified import, leaving ordinary, incomplete uploads non-destructive."""
+    """Repair once per verified import, leaving ordinary, incomplete imports non-destructive."""
     store.history.repair_verified_imports()

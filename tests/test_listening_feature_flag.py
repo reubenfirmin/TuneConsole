@@ -4,6 +4,7 @@ import json
 from fastapi.testclient import TestClient
 import pytest
 
+from tests.web_consumer_support import install_routes
 from yt_playlist.core.features import listening_charts_enabled
 from yt_playlist.rec import maintenance
 from yt_playlist.web.app import create_app
@@ -40,6 +41,7 @@ def test_disabled_routes_assets_and_cached_tabs_are_hidden(store, monkeypatch):
 
 def test_enabled_analytics_is_the_last_chart_tab(store, monkeypatch):
     monkeypatch.setenv('YT_PLAYLIST_LISTENING_CHARTS', '1')
+    install_routes(monkeypatch, 'charts')
     store.listening_analytics.publish(json.dumps({'available':True}), 1)
     with TestClient(create_app(store, lambda: {})) as client:
         charts = client.get('/charts').text

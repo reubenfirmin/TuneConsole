@@ -1,9 +1,22 @@
 """Bounded SQL facts for isolated, original-evidence evaluation."""
+from contextlib import closing, contextmanager
 import sqlite3
 
-from yt_playlist.core import audio_annotations, catalog_keys
-from yt_playlist.core.vibe_model_queries import album_facts, training_rows
+from yt_playlist.repos import catalog_keys
+from yt_playlist.repos import audio_annotations
+from yt_playlist.core.db_handles import connect
+from yt_playlist.repos.vibe_model_queries import album_facts, training_rows
 from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos.sqlite_lifecycle import begin_read, enable_query_only
+
+
+@contextmanager
+def open_evaluation_snapshot(database):
+    with closing(connect(database.as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        enable_query_only(conn)
+        begin_read(conn)
+        yield conn
 
 
 class VibeEvaluationRepo(Repo):

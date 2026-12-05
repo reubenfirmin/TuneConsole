@@ -1,6 +1,6 @@
 """Recommendation preparation admission, independent of display cache."""
 from math import isfinite
-from .worker_settings import read, save
+from yt_playlist.repos.worker_settings import read, save
 
 EXPIRY = 'rec_candidates_expire_at'
 CHECKED_AT = 'rec_candidates_checked_at'

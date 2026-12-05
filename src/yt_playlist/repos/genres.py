@@ -1,9 +1,9 @@
 """Canonical genre identities, sourced labels, and the user's enabled vocabulary."""
 from contextlib import contextmanager
 
-from yt_playlist.core.catalog_query import LIBRARY_TRACKS_SQL
+from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
-from yt_playlist.core import genre_identity
+from yt_playlist.repos import genre_identity
 
 
 class GenreRepo(Repo):
@@ -90,6 +90,13 @@ class GenreRepo(Repo):
             [(key, label, redirects.get(genre, genre), source)
              for key, (genre, label, source) in labels.items()])
 
+    @synchronized
+    def set_family(self, key, family_key):
+        with self.conn.atomic(join=True):
+            return self.conn.execute(
+                "UPDATE genre_catalog SET family_key=?,family_source='custom' WHERE key=?",
+                (family_key, key)).rowcount
+
     def _redirects(self):
         return dict(self.conn.execute('SELECT key,redirect_key FROM genre_catalog WHERE redirect_key IS NOT NULL'))
 
@@ -111,6 +118,11 @@ class GenreRepo(Repo):
     def get_genre_whitelist(self) -> list:
         rows = self.conn.execute('SELECT name FROM genre_catalog WHERE enabled=1 AND redirect_key IS NULL').fetchall()
         return sorted((r["name"] for r in rows), key=str.lower)
+
+    @synchronized
+    def saved_preferences(self):
+        return dict(self.conn.execute(
+            'SELECT key,enabled FROM genre_catalog WHERE preference_origin IS NOT NULL'))
 
     @synchronized
     def replace_preferences(self, keys, *, origin):

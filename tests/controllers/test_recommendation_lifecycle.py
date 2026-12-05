@@ -13,7 +13,7 @@ from yt_playlist.controllers.model_health import ModelHealth
 from yt_playlist.controllers.model_preparation import ModelPreparation
 from yt_playlist.controllers.taste import Taste
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.rec import layers, rec_params
 
 pytestmark = pytest.mark.usefixtures('no_database')

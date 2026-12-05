@@ -17,7 +17,8 @@ policy = importlib.import_module("release_policy")
 def metadata():
     return {"schema": 1, "tag": "v1.2.3", "version": "1.2.3", "revision": "a" * 40,
             "source_run": "123", "repository": "owner/repo",
-            "sha256": dict.fromkeys(provenance.release_payload_names("1.2.3") | provenance.REPOSITORY_ARCHIVES,
+            "sha256": dict.fromkeys(provenance.release_payload_names("1.2.3") | provenance.REPOSITORY_ARCHIVES
+                                    | provenance.NOTARIZATION_RECEIPTS,
                                     "b" * 64),
             "architectures": {"macos": ["arm64", "x86_64"], "flatpak": ["aarch64", "x86_64"],
                               "container": ["amd64", "arm64"]}}
@@ -33,15 +34,22 @@ def test_different_revision_version_run_or_repository_cannot_reuse_candidates(fi
         provenance.check_identity(data, "v1.2.3", "a" * 40, "123", "owner/repo")
 
 
-@pytest.mark.parametrize("name", ["TuneConsole.flatpak", "TuneConsole-macos-x86_64.dmg"])
+@pytest.mark.parametrize("name", ["TuneConsole.flatpak", "TuneConsole-macos-x86_64.dmg",
+                                  "macos-notarization-arm64.json"])
 def test_tampered_payload_cannot_pass_handoff(tmp_path, name):
     data = metadata()
     names = provenance.release_payload_names(data["version"]) | provenance.REPOSITORY_ARCHIVES
     data["sha256"] = {}
-    for name in names:
-        payload = tmp_path / name
+    for payload_name in names:
+        payload = tmp_path / payload_name
         payload.write_bytes(b"recorded build bytes")
-        data["sha256"][name] = provenance.digest(payload)
+        data["sha256"][payload_name] = provenance.digest(payload)
+    for arch in ("arm64", "x86_64"):
+        receipt = tmp_path / f"macos-notarization-{arch}.json"
+        receipt.write_text(json.dumps({"architecture": arch, "team_id": "ABCDEF1234", "status": "Accepted",
+                                       "submission_id": "35e5054f-8e74-4a64-8533-6069198f4034",
+                                       "sha256": data["sha256"][f"TuneConsole-macos-{arch}.dmg"]}))
+        data["sha256"][receipt.name] = provenance.digest(receipt)
     (tmp_path / "release-provenance.json").write_text(json.dumps(data))
     assert provenance.verify(tmp_path, "v1.2.3", "a" * 40, "123", "owner/repo") == data
     (tmp_path / name).write_bytes(b"modified build bytes")
@@ -49,7 +57,8 @@ def test_tampered_payload_cannot_pass_handoff(tmp_path, name):
         provenance.verify(tmp_path, "v1.2.3", "a" * 40, "123", "owner/repo")
     del data["sha256"][name]
     (tmp_path / "release-provenance.json").write_text(json.dumps(data))
-    with pytest.raises(ValueError, match=f"missing payload hashes: {name}"):
+    missing = "missing macOS notarization receipts" if name in provenance.NOTARIZATION_RECEIPTS else f"missing payload hashes: {name}"
+    with pytest.raises(ValueError, match=missing):
         provenance.verify(tmp_path, "v1.2.3", "a" * 40, "123", "owner/repo")
 
 
@@ -64,7 +73,7 @@ def test_next_patch_ignores_prereleases_and_uses_numeric_version_order():
     assert policy.next_patch(["v1.2.2", "v1.2.10", "v2.0.0rc1", "old-tag"]) == "v1.2.11"
 
 
-@pytest.mark.parametrize("changed", [None, "tree", "head", "owner"])
+@pytest.mark.parametrize("changed", [None, "tree", "head", "owner", "unnotarized"])
 def test_tag_discovers_the_maintainer_pr_candidate_only_for_the_same_merge_tree(tmp_path, changed):
     revision, preview, head, tree = (letter * 40 for letter in "abcd")
 
@@ -96,7 +105,11 @@ def test_tag_discovers_the_maintainer_pr_candidate_only_for_the_same_merge_tree(
 
         def run(self, *args):
             directory = Path(args[args.index("--dir") + 1])
-            (directory / "release-provenance.json").write_text(json.dumps(dict(metadata(), revision=preview, tree=tree)))
+            data = dict(metadata(), revision=preview, tree=tree)
+            if changed == "unnotarized":
+                for name in provenance.NOTARIZATION_RECEIPTS:
+                    data["sha256"].pop(name)
+            (directory / "release-provenance.json").write_text(json.dumps(data))
 
     status = tmp_path / "status.json"
     if changed:

@@ -75,6 +75,31 @@ def test_coverage_stats_and_queue_remaining(store):
     assert store.enrichment_reports.queue_remaining() == 1                # Two still unprocessed
 
 
+def test_scope_coverage_counts_recordings_once_and_separates_discovery(store):
+    first = _track(store, 'first-video', 'One', 'A')
+    _track(store, 'second-video', 'One', 'A')
+    store.tracks.associate_youtube_item('second-video', store.tracks.catalog_subject(first)['recording_id'],
+                                        source='fixture', evidence={'verified': True}, now=1)
+    library_key = store.tracks.catalog_subject(first)['identity_key']
+    store.tracks.set_track_genre(first, 'Jazz')
+    store.discovery.upsert_discovered_track(library_key, 'first-video', 'One', 'A',
+                                           None, None, 'Jazz', None, 'radio:seed', 1)
+    store.discovery.upsert_discovered_track('new|b', 'discovery-only', 'New', 'B',
+                                           None, None, 'Rock', None, 'radio:seed', 1)
+    seed_discovered_enrichment(store, 'new|b', 'Rock', None)
+    store.rec_model.replace_rec_vectors([(library_key, b'\0' * 8), ('new|b', b'\0' * 8)])
+
+    scopes = store.enrichment_reports.scope_coverage(with_unmodeled_keys=True)
+    assert scopes['library']['total'] == 1
+    assert scopes['library']['genre'] == 1
+    assert scopes['library']['modeled'] == 1
+    assert scopes['discovery']['total'] == 1
+    assert scopes['discovery']['modeled'] == 1
+    assert scopes['all']['total'] == 2
+    assert scopes['all']['genre'] == 2
+    assert scopes['unmodeled_keys'] == set()
+
+
 def test_pending_status_covers_library_discovery_and_queued_provider_work(store):
     reports = store.enrichment_reports
     assert not reports.has_pending_tracks()
@@ -103,7 +128,7 @@ def test_pending_status_covers_library_discovery_and_queued_provider_work(store)
     assert not reports.has_pending_tracks()
 
 
-def test_resweep_selects_stale_incomplete_only(store):
+def test_resweep_revisits_stale_incomplete_and_unconnected_recordings(store):
     t1 = _track(store, "v1", "Stale", "A")
     t2 = _track(store, "v2", "Fresh", "B")
     t3 = _track(store, "v3", "Complete", "C")
@@ -111,9 +136,9 @@ def test_resweep_selects_stale_incomplete_only(store):
     seed_audio(store, t3, bpm=120.0, danceability=0.5)
     complete_entries(store, [t1], now=1.0)                 # stale + incomplete
     complete_entries(store, [t2], now=1000.0)              # fresh
-    complete_entries(store, [t3], now=1.0)                 # stale but complete
+    complete_entries(store, [t3], now=1.0)                 # stale, complete, but no graph route
     sweep = _names(store.enrichment_queue.resweep_batch(10, stale_before=500.0))
-    assert sweep == ["Stale"]                          # only stale AND incomplete
+    assert sweep == ["Stale", "Complete"]
 
 
 def test_processed_timestamp_query_keeps_first_pass_order(store):
@@ -124,15 +149,62 @@ def test_processed_timestamp_query_keeps_first_pass_order(store):
         {'first': timestamp, 'last': timestamp} for timestamp in (10., 20., 30.)]
 
 
+def test_requested_retry_preserves_history_and_rechecks_a_completed_provider(store):
+    entry = _track(store, 'retry-completed', 'Checked', 'Artist')
+    track = store.tracks.catalog_subject(entry)
+    state = store.enrichment_state
+    state._configure_providers({'deezer': {'fingerprint': 'test', 'status': 'available'}})
+    complete_entries(store, [entry], now=10)
+    state.record_enrichment_attempt(track['identity_key'], 'deezer', {}, now=11)
+    assert not state.enrichment_provider_jobs(track['recording_id'])
+
+    store.enrichment_queue.requeue_enrichment([entry])
+
+    assert store.enrichment_reports.repository.processed_timestamps() == [{'first': 10, 'last': 10}]
+    assert state.enrichment_provider_jobs(track['recording_id']) == ['deezer']
+    batch = store.enrichment_queue.next_enrich_batch(10, providers=['deezer'], now=20)
+    assert _names(batch) == ['Checked']
+    assert state.enrichment_provider_state(track['recording_id']) == {}
+    state.record_enrichment_attempt(track['identity_key'], 'deezer', {}, now=20)
+    complete_entries(store, [entry], now=20)
+    assert not state.enrichment_provider_jobs(track['recording_id'])
+    assert store.enrichment_reports.repository.processed_timestamps() == [{'first': 10, 'last': 20}]
+    assert len(store.enrichment_reports.repository.run_events()) == 2
+
+
 def test_re_enrichment_extends_the_chart_without_counting_another_first_pass(store):
     first = _track(store, "v1", "First", "A")
     second = _track(store, "v2", "Second", "A")
     recordings = [store.tracks.catalog_subject(entry)['recording_id'] for entry in (first, second)]
     store.enrichment_queue.mark_recordings_enriched(recordings, now=10.0)
+    store.enrichment_queue.finish_run()
     store.enrichment_queue.mark_recordings_enriched(recordings[:1], now=30.0)
+    store.enrichment_queue.finish_run()
     store.enrichment_queue.mark_recordings_enriched(recordings[:1], now=50.0)
     assert store.enrichment_reports.repository.processed_timestamps() == [
         {'first': 10., 'last': 50.}, {'first': 10., 'last': 10.}]
+    events = store.enrichment_reports.repository.run_events()
+    assert [event['is_refresh'] for event in events] == [0, 0, 1, 1]
+    assert len({event['run_id'] for event in events}) == 3
+    # The run chart shows repeat checks; the two first passes are in the overall chart.
+    assert [run['count'] for run in store.enrichment_reports.run_timelines()] == [1, 1]
+
+
+def test_repeated_completion_preserves_first_date_and_deduplicates_run_counts(store):
+    entry = _track(store, 'repeat', 'Repeat', 'A')
+    recording = store.tracks.catalog_subject(entry)['recording_id']
+    store.enrichment_queue.mark_recordings_enriched([recording], now=10.0)
+    store.enrichment_queue.mark_recordings_enriched([recording], now=20.0)
+    store.enrichment_queue.mark_recordings_enriched([recording], now=20.0)
+    assert [(event['completed_at'], event['is_refresh']) for event in
+            store.enrichment_reports.repository.run_events()] == [(10.0, 0), (20.0, 1)]
+    store.enrichment_queue.mark_recordings_enriched([recording], now=25.0)
+    assert store.enrichment_reports.repository.processed_timestamps() == [{'first': 10.0, 'last': 25.0}]
+    assert [(run['count'], run['finished_at']) for run in store.enrichment_reports.run_timelines()] == [(1, 25.0)]
+    store.enrichment_queue.finish_run()
+    store.enrichment_queue.mark_recordings_enriched([recording], now=30.0)
+    assert [(event['completed_at'], event['is_refresh']) for event in
+            store.enrichment_reports.repository.run_events()] == [(10.0, 0), (20.0, 1), (25.0, 1), (30.0, 1)]
 
 
 def test_one_priority_order_applies_to_both_sources_before_limit_and_offset(store):
@@ -203,7 +275,7 @@ def test_container_counts_deduplicate_recordings_and_retries_yield_fairly(store)
                                                "deezer", {}, now=50)
 
     batch = store.enrichment_queue.next_enrich_batch(20, providers=["deezer"], now=1000)
-    # The playlist has six listening days, not eleven from its alternate upload.
+    # The playlist has six listening days, not eleven from its alternate video.
     # A previously attempted job yields even when its new-arrival tier is higher.
     assert _names(batch) == ["New", "Played", "Artist candidate", "Album candidate",
                              "Playlist candidate", "Orphan", "Tried new"]
@@ -218,6 +290,7 @@ def test_combined_coverage_processed_list_activity_and_timeline(store):
     complete_entries(store, [library], 10.0)
     store.discovery.upsert_discovered_track("new|b", "new", "Discovery", "B", None, None,
                                   "techno", "2024", "radio:s", 1.0)
+    seed_discovered_enrichment(store, 'new|b', 'techno', '2024')
     seed_discovered_audio(store, "new|b", bpm=128.0)
     assert store.enrichment_reports.queue_remaining() == 1
     assert store.enrichment_reports.coverage_stats(include_discovery=True) == {
@@ -225,11 +298,36 @@ def test_combined_coverage_processed_list_activity_and_timeline(store):
     complete_discovered(store, ["new|b"], 20.0)
     assert store.enrichment_reports.queue_remaining() == 0
     assert [track["title"] for track in store.enrichment_reports.enriched_tracks()] == ["Discovery", "Library"]
-    assert store.enrichment_reports.enrichment_activity_stats(1000.0) == {"latest": 20.0, "recent": 0}
-    assert store.enrichment_reports.enrichment_activity_stats(100.0) == {"latest": 20.0, "recent": 2}
+    assert store.enrichment_reports.recent_enrichment_count(70.0) == 2
+    assert store.enrichment_reports.recent_enrichment_count(70.1) == 1
+    assert store.enrichment_reports.recent_enrichment_count(80.1) == 0
     assert store.enrichment_reports.processed_timeline()[-1]["n"] == 2
     # Onboarding's existing library-coverage query must not change with the discovery pool.
     assert store.enrichment_reports.coverage_stats()["total"] == 1
+
+
+def test_recent_enrichment_includes_partial_provider_work_without_counting_retries_or_unscoped_tracks(store):
+    library_entry = _track(store, 'partial', 'Partial', 'Artist')
+    library = store.tracks.catalog_subject(library_entry)
+    store.discovery.upsert_discovered_track('discovery|artist', 'discovery', 'Discovery', 'Artist',
+                                            None, None, None, None, 'radio:seed', 1.0)
+    outside_entry = _track(store, 'outside', 'Outside', 'Artist')
+    outside = store.tracks.catalog_subject(outside_entry)
+    assert store.tracks.remove_song_library_membership('outside')
+
+    state = store.enrichment_state
+    state.record_enrichment_attempt(library['identity_key'], 'itunes', {'genre': 'House'}, now=100.0)
+    state.record_enrichment_attempt(library['identity_key'], 'deezer', {}, now=105.0)
+    state.record_enrichment_attempt('discovery|artist', 'itunes', {}, now=110.0)
+    state.record_enrichment_attempt(outside['identity_key'], 'itunes', {'genre': 'Jazz'}, now=111.0)
+    assert store.enrichment_reports.recent_enrichment_count(120.0) == 2
+
+    # A failed request alone cannot make another recording look processed.
+    retry_entry = _track(store, 'retry', 'Retry', 'Artist')
+    retry_key = store.tracks.catalog_subject(retry_entry)['identity_key']
+    state.record_enrichment_attempt(retry_key, 'itunes', {}, retry=True, now=115.0)
+    assert store.enrichment_reports.recent_enrichment_count(120.0) == 2
+    assert store.enrichment_reports.recent_enrichment_count(171.0) == 0
 
 
 def test_resweep_selects_both_sources_by_oldest_check(store):
@@ -241,5 +339,5 @@ def test_resweep_selects_both_sources_by_oldest_check(store):
         complete_discovered(store, [title], timestamp)
     seed_discovered_enrichment(store, "Complete", "techno", "2024")
     seed_discovered_audio(store, "Complete", bpm=128.0, danceability=.7)
-    assert _names(store.enrichment_queue.resweep_batch(10, stale_before=500.0)) == ["Stale", "Library"]
-    assert store.enrichment_queue.resweep_batch(1, stale_before=500.0)[0]["identity_key"] == "Stale"
+    assert _names(store.enrichment_queue.resweep_batch(10, stale_before=500.0)) == ["Complete", "Stale", "Library"]
+    assert store.enrichment_queue.resweep_batch(1, stale_before=500.0)[0]["identity_key"] == "Complete"

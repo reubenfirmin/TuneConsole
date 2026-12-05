@@ -59,11 +59,14 @@ def assert_quiet_action(page, *, unconfirmed_song_action=False):
 def action_evidence(page, request):
     root = Path(__file__).resolve().parents[2]
     web = root / 'src/yt_playlist/web'
-    names = ('track-detail.js', 'artist-start.js', 'album-choices.js', 'app-update.js',
+    names = ('rating-actions.js', 'track-detail.js', 'artist-start.js', 'album-choices.js', 'app-update.js',
              'account-growth.js', 'tv.js', 'song-actions.js', 'road-trip.js',
              'enrichment-panel.js', 'library-playlists.js', 'table-controls.js',
              'app.js', 'app-navigation.js', 'read-recovery.js', 'home.js', 'playback-status.js',
-             'track-detail.css', 'artist-start.css', 'album-choices.css', 'components.css')
+             'app-styles.css', 'music-search.js', 'playback-controls.js', 'custom-commands.js',
+             'cluster.js', 'cluster-state.js', 'cluster-storage.js', 'cluster-renderer.js',
+             'album-listening.js', 'album-player.js', 'playback-controller.js',
+             'radio.js', 'radio-artwork.js')
     assets = {name: (web / 'static' / name).read_bytes() for name in names}
     files = [web / 'static' / name for name in names] + [web / 'templates' / name for name in (
         'track.html', 'artist_start.html', '_partials/album_tuner.html', '_partials/alerts.html',
@@ -73,7 +76,9 @@ def action_evidence(page, request):
         '_partials/liked_cell.html', '_partials/error_toast.html', '_partials/song_actions.html',
         '_partials/alternates_results.html', '_partials/pool_card.html', 'base.html',
         'playlists.html', '_partials/playlist_head.html', 'home.html', 'cleanup.html',
-        '_partials/merge_body.html', '_partials/empty_row.html', '_partials/action_outcome.html')]
+        '_partials/merge_body.html', '_partials/empty_row.html', '_partials/action_outcome.html',
+        '_partials/album_listening.html', '_partials/thumbnails.html',
+        '_partials/radio.html', '_partials/radio_playlist.html')]
     files.append(web / 'routes/merge.py')
     hashes = lambda: {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
     report = {'test': request.node.nodeid, 'source_before': hashes(), 'served': {}}

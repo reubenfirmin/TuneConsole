@@ -1,20 +1,28 @@
-"""Compatibility composition for Spotify's explicit import controller."""
+"""Compose Spotify imports with the shared catalog, provider and receipt owners."""
+from collections import Counter
+from copy import deepcopy
+import json
 from yt_playlist.controllers.spotify_library import (
     SpotifyLibrary, SpotifyLibraryFormatError, SPOTIFY_REPORT_SCHEMA,
     load_spotify_library, find_album_candidates, recording_match, album_candidates,
-    _order_imported_tracks, _playlist_transfers, _fingerprint, _song_key,
+    _playlist_transfers, _fingerprint, _song_key, playlist_fingerprint,
     _album_title, _album_artist, _album_skip_reason, _album_fingerprint,
     _spotify_url,
 )
 from yt_playlist.controllers import spotify_library as acquisition
 from yt_playlist.library import album_writes
-from yt_playlist.library.action_claim import claim_action
+from yt_playlist.providers import spotify
 
 
 def commands(store):
+    def source_metadata(uri):
+        with spotify.access(store):
+            return spotify.track_metadata(uri)
     return SpotifyLibrary(accounts=store.accounts, collection=store.collection,
         playlists=store.playlists, settings=store.settings,
-        claim=lambda *args, **kw: claim_action(store, *args, **kw),
+        matcher=store.tracks.recording_matcher,
+        source_metadata=source_metadata,
+        retain_sources=store.history.retain_spotify_sources,
         save_album=lambda *args, **kw: album_writes.set_saved(store, *args, **kw))
 
 
@@ -28,8 +36,53 @@ def import_spotify_library(store, raw, client, account_id, now, *, prepared=None
     return commands(store).run(raw, client, account_id, now, prepared=prepared)
 
 
-def save_selected_album(store, client, item, browse_id, *, account_id):
-    return commands(store).resolve(client, item, browse_id, account_id=account_id)
+def import_selected(store, selected, client, account_id, now):
+    owner = commands(store)
+    prepared = owner.prepare(selected, client, account_id)
+    return owner.run(None, client, account_id, now, prepared=prepared)
+
+
+def current_report(store, job):
+    """Read completed mirror work without replaying writes or rewriting attempt totals."""
+    if job.get('status') != 'done' or not job.get('report') or not job.get('source'):
+        return job
+    job = deepcopy(job)
+    report = job['report']
+    details = report['details']
+    sources = job['source']['playlists']
+    names = Counter(row['name'] for row in sources)
+    _, transfers = _playlist_transfers(store, job['account_id'])
+    for source in sources:
+        if names[source['name']] != 1:
+            continue
+        item = next((row for row in details['playlists'] if row['name'] == source['name']
+                     and row.get('reason') == 'transfer_failed'), None)
+        if item is None:
+            continue
+        receipt = transfers.get(playlist_fingerprint(source)) or {}
+        selected = [video for video in receipt.get('source_video_ids', ()) if video]
+        local_id = receipt.get('local_playlist_id')
+        state = store.playlists.repository.mirror_state(local_id) if local_id else None
+        if (not selected or not state or state['account_id'] != job['account_id']
+                or not state['provider_playlist_id'] or state['mirror_attempt'] or not state['mirror_baseline']):
+            continue
+        baseline = json.loads(state['mirror_baseline'])
+        if (baseline.get('local_revision') != state['local_revision']
+                or [row['video_id'] for row in baseline['items']] != selected):
+            continue
+        removed = [row for row in details['unmatched_tracks'] if row['playlist'] == source['name']
+                   and row['reason'] == 'transfer_failed']
+        details['unmatched_tracks'] = [row for row in details['unmatched_tracks'] if row not in removed]
+        report['tracks_unmatched'] -= len(removed)
+        item['tracks_unmatched'] -= len(removed)
+        remaining = [row for row in details['unmatched_tracks'] if row['playlist'] == source['name']]
+        item.update(status='partial' if remaining else 'imported',
+                    reason='lookup_failed' if any(row['reason'] == 'lookup_failed' for row in remaining)
+                    else 'unresolved_tracks' if remaining else 'resumed')
+        if item['reason'] != 'lookup_failed':
+            report['playlists_failed'] -= 1
+            report['playlists_imported'] += 1
+    return job
 
 
 def _save_album(store, client, candidate, account_id):

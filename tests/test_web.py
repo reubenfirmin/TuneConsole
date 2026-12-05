@@ -1,4 +1,6 @@
 """Application shell, local-host guards, navigation, search and toasts."""
+import json
+
 from fastapi.testclient import TestClient
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
@@ -46,6 +48,39 @@ def test_actions_route_renders(store):
     assert "<h1>Action Log</h1>" in r.text
     assert "Audit Log" not in r.text
     assert "merge" in r.text.lower()
+
+
+def test_action_log_hides_generated_creation_and_maintenance(store):
+    store.accounts.upsert_account('main', None, True)
+    generated = store.actions.record_action('copy_playlist',
+        '{"source":"recommendations","group":"Generated","title":"Radio Session"}', '{}', 'executed', '{}', 3.)
+    cleanup = store.actions.record_action('gc_generated', '{"title":"Background cleanup"}',
+                                           '{}', 'executed', '{}', 2.)
+    manual = store.actions.record_action('copy_playlist', '{"source":"recommendations","title":"My copy"}',
+                                          '{}', 'executed', '{}', 1.)
+    with _client(store, lambda: {}) as client:
+        log = client.get('/actions')
+        assert log.status_code == 200
+        assert 'My copy' in log.text and f'/undo/{manual}"' in log.text
+        assert 'copy_playlist</span>' not in log.text
+        assert '>executed</span>' not in log.text
+        assert 'Radio Session' not in log.text and 'Background cleanup' not in log.text
+        for action_id in (generated, cleanup):
+            assert f'/undo/{action_id}"' not in log.text
+            assert client.post(f'/undo/{action_id}').status_code == 404
+            assert store.actions.get_action(action_id).status == 'executed'
+
+
+def test_action_log_describes_undone_playlist_copy_without_internal_id(store):
+    store.accounts.upsert_account('main', None, True)
+    copied = store.actions.record_action('copy_playlist',
+        '{"source":"Saved Mix","title":"My copy"}', '{}', 'undone', '{}', 1.)
+    store.actions.record_action('undo', json.dumps({'undid': copied}), '{}', 'executed', '{}', 2.)
+    with _client(store, lambda: {}) as client:
+        log = client.get('/actions')
+        assert log.status_code == 200
+        assert 'Undid playlist copy to “My copy”' in log.text
+        assert 'undo of action #' not in log.text
 
 
 def test_post_with_foreign_host_rejected(store):
@@ -96,39 +131,61 @@ def test_no_external_cdn_in_pages(store):
     assert "/static/vendor/htmx.min.js" in body
 
 
-def test_tools_menu_only_shows_move_for_multiple_identities(store):
+def test_tools_menu_has_one_playlist_organizer_for_any_identity_count(store):
     store.accounts.upsert_account("main", None, True)
     app = create_app(store, lambda: {}, now_fn=lambda: 1.0)
     c = TestClient(app)
 
-    assert '<a href="/move"' not in c.get("/").text
+    for multiple in (False, True):
+        if multiple:
+            store.accounts.upsert_account("other", "brand-2", False)
+        menu = c.get("/").text.split('class="tools-pop"', 1)[1].split('</div>', 1)[0]
+        assert menu.count('>Playlist organizer</a>') == 1
+        assert '<a href="/move"' not in menu
+        assert '>Cleanup</a>' not in menu
+        organizer = c.get('/cleanup').text
+        assert organizer.count('<h1>Playlist Organizer</h1>') == 1
+        assert ('aria-label="Playlist Organizer sections"' in organizer) is multiple
+        assert ('<a href="/move"' in organizer) is multiple
 
-    store.accounts.upsert_account("other", "brand-2", False)
-    assert '<a href="/move"' in c.get("/").text
 
-
-def test_action_log_is_last_in_tools_menu(store):
+def test_audit_collects_its_screens_under_one_tools_entry(store):
     app = create_app(store, lambda: {}, now_fn=lambda: 1.0)
-    body = TestClient(app).get("/").text
+    client = TestClient(app)
+    body = client.get("/").text
     menu = body.split('class="tools-pop"', 1)[1].split("</div>", 1)[0]
 
-    assert '>Action Log</a>' in menu
+    assert '>Audit</a>' in menu
     assert menu.find('href="/setup"') < menu.find('href="/cleanup"')
     assert 'href="/genres"' not in menu
     assert menu.rfind('href="/enrich"') > menu.rfind('href="/setup"')
-    assert menu.rfind('href="/network"') > menu.rfind('href="/enrich"')
-    assert menu.rfind('href="/actions"') > menu.rfind('href="/network"')
+    assert '>Network</a>' not in menu
+    assert '>Action Log</a>' not in menu
+    for route, active in (('/network', 'Network'), ('/actions', 'Action Log')):
+        page = client.get(route).text
+        tabs = page.split('aria-label="Audit sections"', 1)[1].split('</nav>', 1)[0]
+        assert f'>{active}</a>' in tabs
+        assert tabs.count('aria-current="page"') == 1
 
 
 def test_playlists_tab_renders(store):
+    import asyncio
+
+    from httpx import ASGITransport, AsyncClient
+
     iid = store.accounts.upsert_account("main", None, True)
     store.playlists.upsert_playlist(iid, "PLA", "Alpha", 3, "h", 1.0)
-    c = _client(store, lambda: {iid: FakeClient()})
-    page = c.get("/playlists").text                                # Playlists moved off / to /playlists
-    assert "Playlists" in page and "playlistsTab(" in page
-    assert c.get("/cleanup").status_code == 200                    # cleanup moved here
-    assert 'href="/cleanup"' in page                              # nav points at it
-    assert c.get("/").status_code == 200                          # / is now the Home tab
+    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0)
+
+    async def check_pages():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+            page = (await client.get("/playlists")).text
+            assert "Playlists" in page and "playlistsTab(" in page
+            assert 'href="/cleanup"' in page
+            assert (await client.get("/cleanup")).status_code == 200
+            assert (await client.get("/")).status_code == 200
+
+    asyncio.run(check_pages())
 
 
 def test_liked_songs_get_a_heart(store):

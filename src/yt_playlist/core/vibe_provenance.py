@@ -13,8 +13,10 @@ from contextlib import contextmanager, nullcontext
 from . import fao, file_collection, file_pack, vibe_model_files, vibe_models
 from .activity import check_stopping
 from .evidence_ledger import canonical
-from .file_receipts import PROVENANCE_HEAD as SQL, has_native_provenance_heads, native_provenance_definition
-from .vibe_model_queries import retain_measurements
+from yt_playlist.repos import provenance_file_writes as provenance_records
+from yt_playlist.repos.provenance_file_writes import available, has_sql_links, maintain, next_id
+from yt_playlist.repos.sqlite_lifecycle import database_path
+from yt_playlist.repos.vibe_model_queries import retain_measurements
 
 CHUNK_ROWS = file_pack.MAX_ROWS
 MAX_BYTES = file_pack.MAX_BYTES
@@ -176,127 +178,8 @@ class ProvenanceFiles:
             raise
 
 
-def allocation_sql():
-    yield 'CREATE TABLE prediction_id_state (id INTEGER PRIMARY KEY CHECK(id=1),high_water INTEGER NOT NULL CHECK(high_water>=0))'
-    for action, side in (('insert', 'NEW'), ('delete', 'OLD')):
-        yield (f'CREATE TRIGGER prediction_id_{action} AFTER {action.upper()} ON predictions BEGIN '
-               f'UPDATE prediction_id_state SET high_water=max(high_water,{side}.id) WHERE id=1; END')
-    yield ("CREATE TRIGGER prediction_id_monotonic BEFORE UPDATE ON prediction_id_state WHEN "
-           "NEW.high_water<OLD.high_water BEGIN SELECT RAISE(ABORT,'Calculation allocation cannot go backwards'); END")
-
-
-def install_allocation(conn, context=None):
-    for sql in allocation_sql():
-        conn.execute(sql)
-    conn.execute('INSERT INTO prediction_id_state SELECT 1,coalesce(max(id),0) FROM predictions')
-
-
-def validate_allocation(conn):
-    from .schema_contract import tokens as _tokens
-    from .schema_inspection import definitions
-    expected = {sql.split()[2]: sql for sql in allocation_sql()}
-    actual = definitions(conn, expected)
-    for name, sql in expected.items():
-        if name not in actual or _tokens(actual[name]) != _tokens(sql):
-            raise ValueError('Incompatible calculation allocation')
-
-
-def next_id(conn):
-    # Track changes to predictions in the snapshot as well as the sequence.
-    return conn.execute("SELECT max(coalesce((SELECT max(id) FROM predictions),0),"
-                        "coalesce((SELECT seq FROM sqlite_sequence WHERE name='predictions'),0))+1").fetchone()[0]
-
-
-def available(conn):
-    return conn.execute("SELECT 1 FROM main.sqlite_schema "
-                        "WHERE name IN ('prediction_provenance','predictions_provenance_immutable')").fetchone() is not None
-
-
-def install(conn, context=None):
-    if not conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='prediction_provenance'").fetchone():
-        conn.execute(SQL)
-
-
-def validate(conn):
-    from .schema_contract import tokens as _tokens
-    from .schema_inspection import definitions
-    actual = definitions(conn, ['prediction_provenance'])
-    if ('prediction_provenance' not in actual
-            or _tokens(actual['prediction_provenance']) not in (_tokens(SQL), _tokens(native_provenance_definition(SQL)))):
-        raise ValueError('Incompatible prediction provenance owner')
-
-
-def current_fit_guard(action, lineage):
-    name = 'recording_vibes_' + action
-    return (f'CREATE TRIGGER {name} BEFORE {action.upper()} ON recording_vibes WHEN '
-            'NEW.measurement_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM measurements m WHERE '
-            'm.id=NEW.measurement_id AND m.source=NEW.source AND m.score=NEW.score AND m.support=NEW.support) '
-            'OR NEW.prediction_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM predictions p WHERE '
-            'p.id=NEW.prediction_id AND p.score=NEW.score AND p.support=NEW.support AND p.kind=NEW.source '
-            f"AND ({lineage})) BEGIN SELECT RAISE(ABORT,'Current vibe does not match its original score'); END")
-
-
-def guards():
-    lineage = ("p.lineage_complete=0 OR EXISTS(SELECT 1 FROM prediction_provenance f "
-               "WHERE f.prediction_id=p.id AND f.state='ready') OR "
-               "(EXISTS(SELECT 1 FROM prediction_inputs i WHERE i.prediction_id=p.id) "
-               "AND (p.kind='genre' OR EXISTS(SELECT 1 FROM prediction_artists a WHERE a.prediction_id=p.id)))")
-    for action in ('insert', 'update'):
-        yield 'recording_vibes_' + action, current_fit_guard(action, lineage)
-    yield 'prediction_provenance_expiry', ("CREATE TRIGGER prediction_provenance_expiry BEFORE UPDATE OF state "
-        "ON prediction_provenance WHEN NEW.state='expired' AND EXISTS(SELECT 1 FROM recording_vibes "
-        "WHERE prediction_id=OLD.prediction_id) BEGIN SELECT RAISE(ABORT,'Current provenance is required'); END")
-    yield 'prediction_provenance_immutable', ("CREATE TRIGGER prediction_provenance_immutable BEFORE UPDATE OF "
-        "prediction_id,input_fingerprint,byte_size ON prediction_provenance BEGIN "
-        "SELECT RAISE(ABORT,'Calculation provenance is immutable'); END")
-
-
-def install_guards(conn, context=None):
-    for name, sql in guards():
-        conn.execute('DROP TRIGGER IF EXISTS ' + name)
-        conn.execute(sql)
-
-
-def validate_guards(conn):
-    from .schema_contract import tokens as _tokens
-    from .schema_inspection import definitions
-    expected = dict(guards())
-    actual = definitions(conn, expected)
-    for name, sql in expected.items():
-        if name not in actual or _tokens(actual[name]) != _tokens(sql):
-            raise ValueError('Incompatible file-owned vibe guard: ' + name)
-
-
-def lifecycle_sql():
-    # One root per original measurement, never one row per calculation edge.
-    # Original measurements remain durable inputs under #692 as well.
-    yield ('prediction_measurement_roots', 'CREATE TABLE prediction_measurement_roots ('
-           'measurement_id INTEGER PRIMARY KEY REFERENCES measurements(id)) WITHOUT ROWID')
-    for table in ('prediction_inputs','prediction_artists'):
-        for operation in ('insert','update'):
-            name = table+'_file_'+operation
-            yield name, (f'CREATE TRIGGER {name} BEFORE {operation.upper()} ON {table} '
-                'WHEN EXISTS(SELECT 1 FROM prediction_provenance WHERE prediction_id=NEW.prediction_id) '
-                "BEGIN SELECT RAISE(ABORT,'Calculation provenance is immutable; inputs require distinct original recordings'); END")
-
-
-def install_lifecycle(conn, context=None):
-    for _,sql in lifecycle_sql():
-        conn.execute(sql)
-
-
-def validate_lifecycle(conn):
-    from .schema_contract import tokens as _tokens
-    from .schema_inspection import definitions
-    expected = dict(lifecycle_sql())
-    actual = definitions(conn, expected)
-    for name, sql in expected.items():
-        if name not in actual or _tokens(actual[name]) != _tokens(sql):
-            raise ValueError('Incompatible provenance lifecycle: '+name)
-
-
 def directory(conn):
-    database = conn.execute('PRAGMA database_list').fetchone()[2]
+    database = database_path(conn)
     if database:
         path = Path(database).resolve()
         return path.with_name(path.name + '.vibe-provenance')
@@ -318,9 +201,7 @@ def file_relative(identity):
 
 def _chunk(conn, pid, *, content=None, file_id=None):
     if file_id is not None:
-        row = conn.execute("SELECT content_digest,byte_size,file_status FROM collection_file_writes "
-                           "WHERE kind='prediction-provenance' AND file_address=?",
-                           (file_id,)).fetchone()
+        row = provenance_records.file_reference(conn, file_id)
         if row is None or row[2] != 'ready':
             raise fao.CorruptFile('Required calculation file is not ready')
         return ProvenanceFiles(directory(conn)).read(pid, file_id, bytes.fromhex(row[0]), row[1])
@@ -359,13 +240,7 @@ def _model_manifest(conn, generation):
 
 
 def _read(conn, pid, load, model_load=None, *, receipt_only=False, legacy=False):
-    if legacy:
-        row = conn.execute('SELECT f.input_fingerprint,f.byte_size,f.state,f.file_id,g.generation '
-                           'FROM prediction_provenance f LEFT JOIN prediction_model_generations g USING(prediction_id) '
-                           'WHERE f.prediction_id=?', (pid,)).fetchone()
-    else:
-        row = conn.execute('SELECT provenance_fingerprint,provenance_bytes,provenance_state,provenance_file_id,'
-                           'model_generation FROM predictions WHERE id=?', (pid,)).fetchone()
+    row = provenance_records.provenance_head(conn, pid, legacy=legacy)
     if row is None:
         return None
     if row[2] is None:
@@ -437,8 +312,7 @@ def read_many(conn, identities):
 
 
 def same_inputs(conn, pid, inputs):
-    row = conn.execute('SELECT provenance_fingerprint,provenance_state FROM predictions WHERE id=? '
-                       'AND provenance_state IS NOT NULL', (pid,)).fetchone()
+    row = provenance_records.ready_marker(conn, pid)
     if row is None:
         return False
     if row[1] != 'ready':
@@ -481,9 +355,7 @@ def stage_many(conn, values):
         for start in range(0, len(ordered), 128):
             check_stopping()
             batch = ordered[start:start + 128]
-            qs = ','.join('?' for _ in batch)
-            existing = {row[0] for row in conn.execute(
-                f'SELECT id FROM measurements WHERE used_by_model=1 AND id IN ({qs})', batch)}
+            existing = provenance_records.retained_measurements(conn, batch)
             roots.extend(mid for mid in batch if mid not in existing)
         return staged, markers, roots
     except BaseException:
@@ -501,7 +373,7 @@ def publish_many(conn, values, *, legacy=False):
         if vibe_model_files.is_receipt(inputs):
             shared.append((pid, inputs, artists))
             continue
-        prediction = conn.execute('SELECT vibe,recording_id,lineage_complete,kind FROM predictions WHERE id=?', (pid,)).fetchone()
+        prediction = provenance_records.prediction(conn, pid)
         if not prediction:
             raise ValueError('Unknown prediction owner')
         value = {'inputs': sorted(set(inputs)), 'artists': sorted(set(artists))}
@@ -511,26 +383,24 @@ def publish_many(conn, values, *, legacy=False):
             raise ValueError('Complete calculation requires original inputs and conditioning')
         subjects = set()
         for mid in value['inputs']:
-            original = conn.execute('SELECT vibe,recording_id FROM measurements WHERE id=?', (mid,)).fetchone()
+            original = provenance_records.measurement(conn, mid)
             if original is None or original[0] != prediction[0] or original[1] == prediction[1] or original[1] in subjects:
                 raise ValueError('Prediction inputs require distinct original recordings of the same vibe')
             subjects.add(original[1])
             originals.add(mid)
         for aid in value['artists']:
-            if not conn.execute('SELECT 1 FROM artists WHERE id=?', (aid,)).fetchone():
+            if not provenance_records.artist_exists(conn, aid):
                 raise ValueError('Unknown conditioning artist')
         pending = grouped.setdefault(pid // CHUNK_ROWS, {})
         if str(pid) in pending and pending[str(pid)] != value:
             raise ValueError('Conflicting calculation provenance')
         pending[str(pid)] = value
     retain_measurements(conn, originals)
-    markers = ('SELECT prediction_id FROM prediction_provenance WHERE prediction_id=?' if legacy else
-               'SELECT id FROM predictions WHERE id=? AND provenance_state IS NOT NULL')
     for values in grouped.values():
         pid = int(next(iter(values)))
         records = _chunk(conn, pid)
         for identity, value in values.items():
-            if conn.execute(markers, (int(identity),)).fetchone():
+            if provenance_records.has_marker(conn, int(identity), legacy=legacy):
                 if _read(conn, int(identity), lambda p, f: _chunk(conn, p, file_id=f), legacy=legacy) != value:
                     raise ValueError('Calculation provenance cannot change')
             records[identity] = value
@@ -539,12 +409,7 @@ def publish_many(conn, values, *, legacy=False):
         fao.write(directory(conn) / relative(pid), encoded)
         markers_to_write = [(fingerprint(value['inputs']), len(canonical(value)), int(identity))
                             for identity, value in values.items()]
-        if legacy:
-            conn.executemany("INSERT INTO prediction_provenance(input_fingerprint,byte_size,prediction_id,state) "
-                             "VALUES (?,?,?,'ready') ON CONFLICT(prediction_id) DO NOTHING", markers_to_write)
-        else:
-            conn.executemany("UPDATE predictions SET provenance_fingerprint=?,provenance_bytes=?,"
-                             "provenance_state='ready' WHERE id=? AND provenance_state IS NULL", markers_to_write)
+        provenance_records.publish_markers(conn, markers_to_write, legacy=legacy)
     if shared:
         # Version changes preserve compact shared identities instead of expanding each
         # manifest into an ordinary contributor graph. Borrowed FAO roots are
@@ -552,50 +417,20 @@ def publish_many(conn, values, *, legacy=False):
         vibe_models.service(conn, ProvenanceFiles(directory(conn))).publish_receipts(shared)
 
 
-def has_sql_links(conn):
-    return bool(conn.execute('SELECT 1 FROM prediction_inputs LIMIT 1').fetchone()
-                or conn.execute('SELECT 1 FROM prediction_artists LIMIT 1').fetchone())
-
-
 def convert_sql_links(conn, limit=64):
     """Move only predictions that still own SQL lineage, before retiring its tables."""
-    rows = conn.execute('SELECT prediction_id FROM prediction_inputs UNION '
-                        'SELECT prediction_id FROM prediction_artists ORDER BY 1 LIMIT ?', (limit,)).fetchall()
-    values = []
-    for pid, in rows:
-        inputs = [row[0] for row in conn.execute('SELECT measurement_id FROM prediction_inputs '
-                                                'WHERE prediction_id=? ORDER BY measurement_id', (pid,))]
-        artists = [row[0] for row in conn.execute('SELECT artist_id FROM prediction_artists '
-                                                 'WHERE prediction_id=? ORDER BY artist_id', (pid,))]
-        values.append((pid, inputs, artists))
+    values = provenance_records.installed_links(conn, limit)
     publish_many(conn, values, legacy=True)
     for pid, inputs, artists in values:
         if _read(conn, pid, lambda p, f: _chunk(conn, p, file_id=f), legacy=True) != {'inputs': inputs, 'artists': artists}:
             raise fao.CorruptFile('Converted provenance differs from original subjects')
-        conn.execute('DELETE FROM prediction_inputs WHERE prediction_id=?', (pid,))
-        conn.execute('DELETE FROM prediction_artists WHERE prediction_id=?', (pid,))
+        provenance_records.remove_installed_links(conn, pid)
     return len(values)
 
 
 def references(conn):
-    if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='prediction_provenance'").fetchone():
-        column = 'file_id' if has_native_provenance_heads(conn) else 'NULL'
-        sql = 'SELECT DISTINCT prediction_id/128,' + column + " FROM prediction_provenance WHERE state='ready'"
-    else:
-        sql = "SELECT DISTINCT id/128,provenance_file_id FROM predictions WHERE provenance_state='ready'"
-    for chunk, identity in conn.execute(sql):
+    for chunk, identity in provenance_records.references(conn):
         yield directory(conn) / (file_relative(identity) if identity is not None else relative(chunk*CHUNK_ROWS+1))
-
-
-def maintain(conn, now, limit=128):
-    """Expire only superseded calculations, thirty days from their saved mtime."""
-    rows = conn.execute("SELECT p.id FROM predictions p "
-        "WHERE p.provenance_state='ready' AND p.predicted_at<? AND NOT EXISTS(SELECT 1 FROM recording_vibes r "
-        "WHERE r.recording_id=p.recording_id AND r.vibe=p.vibe AND r.prediction_id=p.id) "
-        "ORDER BY p.predicted_at,p.id LIMIT ?", (now-30*86400, limit)).fetchall()
-    for pid, in rows:
-        conn.execute("UPDATE predictions SET provenance_state='expired' WHERE id=?", (pid,))
-    return len(rows)
 
 
 def _shard(name):

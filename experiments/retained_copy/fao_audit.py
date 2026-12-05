@@ -25,13 +25,13 @@ BOUNDARIES = {
   'core/config.py': ('load_accounts',), 'core/features.py': ('audio_vibes_enabled',),
   'core/runtime.py': ('Runtime.load','Runtime.apply_setup'),
   'core/setup.py': ('prepared_config','write_config','restore_config'),
-  'providers/credentials.py': ('_config_file_source',),
   'rec/audio_vibe_cruise.py': ('_configured',),
   'rec/audio_vibe_runtime.py': ('configured',),
  },
  'SQL/code definition, never runtime JSON': {
   # Bundled schema sources never open account-owned runtime assets.
-  'core/destination_schema.py': ('definition',),
+  'core/destination_schema.py': ('definition', 'release_definition'),
+  'core/sqlite_workspaces.py': ('image',),
   'core/migrations/schema_definition.py': ('_read_statements',),
   'rec/acousticbrainz_vibes.py': ('bundled',),
  },
@@ -44,18 +44,25 @@ BOUNDARIES = {
   'core/pending_lifetimes.py': ('Marker.close', 'PendingLifetimes.reserve',
                                'PendingLifetimes.claim'),
  },
- 'temporary SQLite recovery workspace and human report': {
+ 'temporary SQLite workspace or human report': {
   'library/application_lifecycle.py': ('ApplicationLifecycle.attach',),
+  'core/sqlite_workspaces.py': ('open_workspace',),
  },
  'repository-owned SQL reader lifetime, no raw file body': {
   'rec/album_choices.py': ('_stored_companions',),
   'rec/stored_groups.py': ('selection_reader', 'Selection.tracks'),
-  'rec/stored_home.py': ('preparation_inputs','_assemble'),
  },
  'external network, zip, package metadata, OS or developer log': {
+  'core/command_log.py': ('CommandLog.append', 'CommandLog.page', 'CommandLog.recent_like_run'),
+  'core/worker_ledger.py': ('WorkerLedger.append', 'WorkerLedger.records'),
+  # These open a member of an imported ZIP, bounded downloaded audio, or a
+  # registered user file. None is an application-owned persisted body.
+  'core/taste_share.py': ('decode_profile',),
   'core/updatecheck.py': ('_is_editable_install',),
   'core/work_diagnostics.py': ('CpuDiagnostics._native_cpu',),
   'egress.py': ('EgressGuard.recent',),
+  'library/local_music.py': ('open_registered_audio',),
+  'library/local_audio_files.py': ('open_registered_audio',),
   'library/spotify_data.py': ('_load',), 'library/takeout.py': ('maybe_unzip','_unzip_html_member'),
   'rec/tv_visual.py': ('_read_image',),
   'web/app.py': ('create_app.lifespan',),

@@ -20,6 +20,7 @@ import pytest
 from yt_playlist.core import db_diagnostics
 from yt_playlist.core.activity import cancellable_work
 from yt_playlist.core.store import Store
+from yt_playlist.repos import research_benchmarks as storage
 
 
 def test_priority_selection_profile(tmp_path, monkeypatch):
@@ -55,8 +56,7 @@ def test_priority_selection_profile(tmp_path, monkeypatch):
                 item["calls"] += 1
                 if stage == "execute" and not item["plan"]:
                     try:
-                        plan = sqlite3.Cursor(cursor.connection).execute("EXPLAIN QUERY PLAN " + args[0], args[1])
-                        item["plan"] = [r[3] for r in plan.fetchall()]
+                        item["plan"] = storage.query_plan(cursor.connection, args[0], args[1])
                     except sqlite3.Error:
                         pass
 
@@ -70,18 +70,10 @@ def test_priority_selection_profile(tmp_path, monkeypatch):
         # Model the current catalog-wide genre policy refresh, retaining real
         # memberships, container sizes and listening-day distributions.
         with store.conn:
-            store.conn.execute("INSERT INTO enrichment_provider_config(provider,fingerprint,status) "
-                               "VALUES ('deezer','profile','available') ON CONFLICT(provider) DO UPDATE "
-                               "SET fingerprint=excluded.fingerprint,status=excluded.status")
-            store.conn.execute("INSERT INTO enrichment_provider_state "
-                               "(recording_id,provider,cycle,at,status,failures,retry_at,error,queued) "
-                               "SELECT id,'deezer',-1,0,'queued',0,0,'',1 FROM recordings WHERE first_enriched_at IS NOT NULL "
-                               "ON CONFLICT(recording_id,provider) DO UPDATE SET queued=1")
-        report["counts"] = {table: store.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("recordings", "track_sources", "playlist_tracks",
-                          "album_tracks", "listening_days")}
-        report["counts"]["provider_jobs"] = store.conn.execute(
-            "SELECT count(*) FROM enrichment_provider_state WHERE queued=1").fetchone()[0]
+            storage.queue_provider_refresh(store.conn, "deezer", "profile")
+        report["counts"] = storage.table_counts(store.conn, (
+            "recordings", "track_sources", "playlist_tracks", "album_tracks", "listening_days"))
+        report["counts"]["provider_jobs"] = storage.queued_provider_jobs(store.conn)
         report["counts"]["enrichment_subjects"] = store.enrichment_reports.coverage_stats(include_discovery=True)["total"]
         monkeypatch.setattr(db_diagnostics.DiagnosticCursor, "_call", measured)
 
@@ -101,12 +93,8 @@ def test_priority_selection_profile(tmp_path, monkeypatch):
                 "result_digest": hashlib.sha256(json.dumps(result, sort_keys=True, default=str).encode()).hexdigest()}
 
         # Isolate the account-wide CTEs before changing indexes or selection.
-        for name, sql in (
-                ("listening_totals", "SELECT COUNT(*),SUM(c) FROM plays"),
-                ("playlist_totals", "SELECT COUNT(*),SUM(c) FROM pl_plays"),
-                ("album_totals", "SELECT COUNT(*),SUM(c) FROM al_plays"),
-                ("artist_totals", "SELECT COUNT(*),SUM(c) FROM ar_plays")):
-            run(name, lambda sql=sql: [tuple(r) for r in store.conn.execute(store.enrichment_queue._QUEUE_CTES + sql)])
+        for name in ("listening_totals", "playlist_totals", "album_totals", "artist_totals"):
+            run(name, lambda: storage.queue_container_totals(store.enrichment_queue.repository, name))
         for name, limit, offset in (("first_40", 40, 0), ("offset_40", 40, 40), ("all", -1, 0)):
             run(name, lambda limit=limit, offset=offset: select(
                 limit, offset, providers=["deezer"], now=2_000_000_000))

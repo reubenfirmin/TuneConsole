@@ -1,19 +1,18 @@
 """Persisted UI state for the background Spotify library import."""
 from __future__ import annotations
 
-from yt_playlist.core.transfer_previews import TransferPreviews
 from yt_playlist.controllers.spotify_transfer import TransferReports
 from yt_playlist.library.spotify_transfer_policy import (
-    JOB_KEY, ACTIVE_STATUSES, estimate, retained_report as _retained_report, recovered as _recovered,
+    JOB_KEY, ACTIVE_STATUSES,
 )
 
 
 def load_job(store) -> dict | None:
-    return TransferReports(store.settings, None, now=None, publish_recovery=None).load()
+    return TransferReports(store.settings, None, now=None).load()
 
 
 def save_job(store, job: dict) -> None:
-    return TransferReports(store.settings, None, now=None, publish_recovery=None).save(job)
+    return TransferReports(store.settings, None, now=None).save(job)
 
 
 def current_job(ctx) -> dict | None:

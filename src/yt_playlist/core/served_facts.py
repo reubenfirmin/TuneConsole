@@ -7,77 +7,18 @@ from pathlib import Path
 import tempfile
 
 from .evidence_ledger import canonical
+from yt_playlist.repos.served_impression_facts import FIELDS, available, references
+from yt_playlist.repos.sqlite_lifecycle import database_path
 
 RETAIN_SECONDS = 30 * 86400
 MAX_BYTES = 8 * 1024 * 1024
-FIELDS = ('policy_kind', 'ranker', 'video_id', 'artist', 'genre', 'ownership', 'last_played',
-          'has_last_played', 'has_coverage', 'genre_covered', 'year_covered', 'audio_covered',
-          'comparison_id', 'cluster', 'cohort', 'controlled', 'propensity', 'legacy_policy', 'has_experiment')
-
-
-def definitions():
-    """The original change 10 schema, used during installed upgrades."""
-    yield 'served_fact_state', '''CREATE TABLE served_fact_state (
-        id INTEGER PRIMARY KEY CHECK(id=1), active INTEGER NOT NULL CHECK(active IN (0,1)),
-        next_id INTEGER NOT NULL CHECK(next_id>0))'''
-    yield 'served_facts', '''CREATE TABLE served_facts (
-        impression_id INTEGER PRIMARY KEY REFERENCES rec_served_impressions(id) ON DELETE CASCADE,
-        policy_kind TEXT NOT NULL, ranker TEXT, video_id TEXT, artist TEXT, genre TEXT, ownership TEXT,
-        last_played REAL, has_last_played INTEGER NOT NULL CHECK(has_last_played IN (0,1)),
-        has_coverage INTEGER NOT NULL CHECK(has_coverage IN (0,1)),
-        genre_covered INTEGER NOT NULL CHECK(genre_covered IN (0,1)),
-        year_covered INTEGER NOT NULL CHECK(year_covered IN (0,1)),
-        audio_covered INTEGER NOT NULL CHECK(audio_covered IN (0,1)),
-        comparison_id TEXT, cluster TEXT, cohort TEXT,
-        controlled INTEGER NOT NULL CHECK(controlled IN (0,1)), propensity REAL,
-        legacy_policy INTEGER NOT NULL CHECK(legacy_policy IN (0,1)),
-        has_experiment INTEGER NOT NULL CHECK(has_experiment IN (0,1)),
-        diagnostic_expired INTEGER NOT NULL DEFAULT 0 CHECK(diagnostic_expired IN (0,1)))'''
-    yield 'ix_served_fact_video', 'CREATE INDEX ix_served_fact_video ON served_facts(video_id,impression_id) WHERE video_id IS NOT NULL'
-    yield 'served_diagnostic_retirements', 'CREATE TABLE served_diagnostic_retirements (impression_id INTEGER PRIMARY KEY)'
-    yield 'served_fact_immutable', ('CREATE TRIGGER served_fact_immutable BEFORE UPDATE ON served_facts WHEN '
-        + ' OR '.join('NEW.' + field + ' IS NOT OLD.' + field for field in ('impression_id', *FIELDS))
-        + " OR NEW.diagnostic_expired<OLD.diagnostic_expired BEGIN SELECT RAISE(ABORT,'Captured served facts are immutable'); END")
-    yield 'served_fact_retained', '''CREATE TRIGGER served_fact_retained BEFORE DELETE ON served_facts
-        WHEN EXISTS(SELECT 1 FROM rec_served_impressions WHERE id=OLD.impression_id)
-        BEGIN SELECT RAISE(ABORT,'Retained impression requires reporting facts'); END'''
-    yield 'served_diagnostic_retire', '''CREATE TRIGGER served_diagnostic_retire AFTER DELETE ON served_facts
-        BEGIN INSERT OR IGNORE INTO served_diagnostic_retirements VALUES (OLD.impression_id); END'''
-
-
-def available(conn):
-    return any(row[1] == 'policy_kind' for row in conn.execute('PRAGMA main.table_info(rec_served_impressions)'))
-
-
-def install(conn, context=None):
-    if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='served_fact_state'").fetchone():
-        validate(conn)
-        return
-    for _, sql in definitions():
-        conn.execute(sql)
-    conn.execute('INSERT INTO served_fact_state VALUES (1,0,1)')
-
-
-def validate(conn):
-    from .schema_contract import tokens as _tokens
-    from .schema_contract import MigrationError
-    from .schema_inspection import definitions as read_definitions
-    expected = dict(definitions())
-    actual = read_definitions(conn, expected)
-    for name, sql in expected.items():
-        if name not in actual or _tokens(actual[name]) != _tokens(sql):
-            raise MigrationError('Incompatible served fact owner: ' + name)
-    if not conn.execute('SELECT 1 FROM served_fact_state WHERE id=1').fetchone():
-        raise MigrationError('Missing served fact state')
-
-
 def root_for_database(path, memory_key):
     return (Path(path).with_name(Path(path).name + '.served') if path else
             Path(tempfile.gettempdir()) / 'tuneconsole-served' / str(memory_key))
 
 
 def directory(conn):
-    path = conn.execute('PRAGMA database_list').fetchone()[2]
+    path = database_path(conn)
     return root_for_database(path, getattr(conn, '_policy_memory_key', id(conn)))
 
 
@@ -153,72 +94,8 @@ def _verified_diagnostic(encoded, row):
     return body['provenance']
 
 
-def expression(field, legacy, alias=''):
-    """Read the original inline trace when the impression has no diagnostic file."""
-    prefix = alias + '.' if alias else ''
-    return f'CASE WHEN {prefix}policy_kind IS NOT NULL THEN {prefix}{field} ELSE {legacy} END'
-
-
 def captured(row):
     if row['policy_kind'] is not None:
         return {key: row[key] for key in (*FIELDS, 'diagnostic_expired')}
 
 
-def compact_provenance(encoded):
-    """Keep the policy relationship while facts and diagnostics own the trace."""
-    trace = json.loads(encoded)
-    thin = {'pool_policy': trace['pool_policy']} if 'pool_policy' in trace else {}
-    return json.dumps(thin, separators=(',', ':'))
-
-
-def references(conn):
-    if available(conn):
-        yield from conn.execute('SELECT id,served_at,' + ','.join(FIELDS) + ',diagnostic_expired '
-                                'FROM rec_served_impressions WHERE policy_kind IS NOT NULL AND diagnostic_expired=0')
-
-
-def export(conn, target):
-    """Caller holds the reader fence and the backup's pinned SQL snapshot."""
-    import shutil
-    target = Path(target)
-    entries = []
-    for row in references(conn):
-        diagnostic(conn, row)
-        path = relative(row['id'])
-        destination = target / path
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        fao.write(destination, fao.read(directory(conn) / path, max_bytes=MAX_BYTES))
-        encoded = fao.read(destination, max_bytes=MAX_BYTES).bytes
-        entries.append([row['id'], len(encoded), hashlib.sha256(encoded).hexdigest()])
-    target.mkdir(parents=True, exist_ok=True)
-    manifest = target / 'manifest.json'
-    fao.write(manifest, canonical({'format': 'served-diagnostics-1', 'entries': entries}))
-    return str(manifest)
-
-
-def restore(conn, manifest):
-    manifest = Path(manifest)
-    value = json.loads(fao.read(manifest).bytes)
-    if not isinstance(value, dict) or set(value) != {'format', 'entries'} or value['format'] != 'served-diagnostics-1':
-        raise ValueError('Unsupported served diagnostics backup')
-    expected = {row['id']: row for row in references(conn)}
-    # Stage a verified copy of every member first. A bad later member (or an
-    # incomplete manifest) must not replace any previously usable live trace.
-    with tempfile.TemporaryDirectory(prefix='tuneconsole-served-restore-') as staging:
-        staged = Path(staging)
-        seen = set()
-        for identity, size, digest in value['entries']:
-            if identity not in expected or identity in seen:
-                raise ValueError('Served diagnostics backup differs from SQL ownership')
-            seen.add(identity)
-            source = manifest.parent / relative(identity)
-            prepared = staged / relative(identity)
-            fao.write(prepared, fao.read(source, max_bytes=MAX_BYTES))
-            encoded = fao.read(prepared, max_bytes=MAX_BYTES).bytes
-            if len(encoded) != size or hashlib.sha256(encoded).hexdigest() != digest:
-                raise ValueError('Served diagnostic backup failed verification')
-            _verified_diagnostic(encoded, expected[identity])
-        if seen != expected.keys():
-            raise ValueError('Served diagnostics backup is incomplete')
-        for identity in seen:
-            fao.write(directory(conn) / relative(identity), fao.read(staged / relative(identity), max_bytes=MAX_BYTES))

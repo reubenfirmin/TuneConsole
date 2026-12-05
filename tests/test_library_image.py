@@ -4,6 +4,7 @@ from contextlib import ExitStack, closing
 import fcntl
 import json
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 from types import SimpleNamespace
@@ -13,6 +14,32 @@ import pytest
 
 from tests.library_image import manager as image
 from tests.library_image.schema_coordinates import read_schema
+
+
+@pytest.mark.parametrize('output_args, expected', [
+    ([], '/tmp/playwright-output'),
+    (['--output', '/reports/browser'], '/reports/browser'),
+    (['--output=/reports/browser'], '/reports/browser'),
+])
+def test_pytest_runner_uses_disposable_output_unless_explicit(tmp_path, output_args, expected):
+    run = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/test-library.py'))
+    calls = []
+
+    def execute(arguments, *, report, **options):
+        calls.append(arguments)
+        report.mkdir(parents=True)
+        if '--collect-only' in arguments:
+            (report / 'nodes.json').write_text(json.dumps(['tests/check.py::test_example']))
+        return 0
+
+    assert run['pytest_checks'](SimpleNamespace(execute=execute),
+                               ['tests/check.py', *output_args], tmp_path / 'reports', {}) == 0
+    assert len(calls) == 2
+    for arguments in calls:
+        outputs = [arg.split('=', 1)[1] if arg.startswith('--output=') else arguments[index + 1]
+                   for index, arg in enumerate(arguments) if arg == '--output' or arg.startswith('--output=')]
+        assert outputs == [expected]
+        assert '--junitxml=/reports/pytest.xml' in arguments
 
 
 def write_schema(database, version, *, regular=None):
@@ -360,7 +387,8 @@ def test_capture_keeps_wikipedia_cards_for_offline_story_preparation(file_backed
 
 def test_capture_keeps_spotify_reports_and_receipts_without_the_donor(file_backed_store, tmp_path):
     from tests.library_image.capture import capture, rebase, relocate
-    from yt_playlist.core import collection_recovery, spotify_records
+    from yt_playlist.core import collection_recovery
+    from yt_playlist.repos import spotify_records
     from yt_playlist.core.store import Store
 
     source = file_backed_store
@@ -471,11 +499,10 @@ def test_capture_reads_committed_wal_without_copying_it(capture_paths, regular):
     assert not (target / 'state.db-wal').exists()
 
 
-@pytest.mark.parametrize('split_provenance', [True, False], ids=['split', 'folded'])
-def test_capture_expires_superseded_model_provenance(capture_paths, split_provenance):
+def test_capture_expires_superseded_model_provenance(capture_paths):
     from tests.library_image.capture import capture
     from yt_playlist.core import vibe_model_files, vibe_provenance
-    from yt_playlist.core.migrations import prediction_storage
+    from yt_playlist.core.destination_schema import statements
 
     source, target = capture_paths
     selected, superseded, head = ('a' * 64, 'b' * 64, 'c' * 64)
@@ -488,26 +515,15 @@ def test_capture_expires_superseded_model_provenance(capture_paths, split_proven
         connection.execute('INSERT INTO settings VALUES (?,?)', (vibe_model_files.HEAD_PREFIX + 'test', head))
         connection.execute('CREATE TABLE recording_vibes(prediction_id INTEGER)')
         connection.execute('INSERT INTO recording_vibes VALUES (1),(NULL)')
-        if split_provenance:
-            connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY)')
-            connection.execute('CREATE TABLE prediction_model_generations(prediction_id INTEGER,generation BLOB)')
-            connection.execute('CREATE TABLE prediction_provenance(prediction_id INTEGER,state TEXT)')
-            connection.executemany('INSERT INTO predictions VALUES (?)', [(identity,) for identity, _ in rows])
-            connection.executemany('INSERT INTO prediction_model_generations VALUES (?,?)', rows[:2])
-            connection.executemany("INSERT INTO prediction_provenance VALUES (?,'ready')",
-                                   [(identity,) for identity, _ in rows])
-            connection.execute(dict(vibe_provenance.guards())['prediction_provenance_expiry'])
-            states = 'SELECT prediction_id,state FROM prediction_provenance ORDER BY prediction_id'
-        else:
-            connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY,model_generation BLOB, '
-                               'provenance_state TEXT,provenance_file_id INTEGER,provenance_fingerprint BLOB, '
-                               'provenance_bytes INTEGER)')
-            connection.executemany("INSERT INTO predictions(id,model_generation,provenance_state) VALUES (?,?,'ready')",
-                                   rows)
-            guards = dict(prediction_storage._guards())
-            connection.execute(guards['predictions_provenance_immutable'])
-            connection.execute(guards['predictions_provenance_expiry'])
-            states = 'SELECT id,provenance_state FROM predictions ORDER BY id'
+        connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY,model_generation BLOB, '
+                           'provenance_state TEXT,provenance_file_id INTEGER,provenance_fingerprint BLOB, '
+                           'provenance_bytes INTEGER)')
+        connection.executemany("INSERT INTO predictions(id,model_generation,provenance_state) VALUES (?,?,'ready')",
+                               rows)
+        for sql in statements():
+            if sql.startswith('CREATE TRIGGER predictions_provenance_'):
+                connection.execute(sql)
+        states = 'SELECT id,provenance_state FROM predictions ORDER BY id'
 
     for generation in (selected, superseded, head):
         path = source.with_suffix('.db.vibe-models') / vibe_model_files.relative(generation)
@@ -554,8 +570,7 @@ def test_capture_copies_runtime_metadata_from_installed_layout(capture_paths, in
     with closing(sqlite3.connect(source)) as connection, connection:
         connection.executescript('''
             CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
-            CREATE TABLE metadata_runtime_state(id INTEGER,active INTEGER);
-            INSERT INTO metadata_runtime_state VALUES (1,1);
+            INSERT INTO settings VALUES ('metadata_runtime_active','1');
             CREATE TABLE enrichment_provider_state(recording_id INTEGER,provider TEXT,at REAL,status TEXT);
             CREATE TABLE rec_musical_sources(source_key TEXT,revision INTEGER);
             INSERT INTO rec_musical_sources VALUES ('controlled-native',4);

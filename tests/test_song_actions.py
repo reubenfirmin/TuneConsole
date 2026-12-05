@@ -1,13 +1,17 @@
-"""Shared song actions persist to the right account and mirror successful writes locally."""
+"""Song actions save locally, mirror through the right account, and preserve metadata."""
 import sqlite3
 
 import pytest
+from fastapi import APIRouter
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from tests.metadata_provenance_support import metadata_provenance
+from tests.test_playlist_mirroring import MirrorClient
+from yt_playlist.web import app as webapp
 from yt_playlist.web.app import create_app
+from yt_playlist.web.routes import app_update, playlists as playlist_routes, songs as song_routes
 
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
@@ -52,21 +56,52 @@ def seed_song_actions(store):
 
 
 @pytest.fixture
-def songs(store):
+def songs(store, monkeypatch):
+    monkeypatch.setattr(webapp, 'build_all', lambda ctx: [song_routes.build(ctx),
+                                                        playlist_routes.build(ctx), app_update.build(ctx)])
+    monkeypatch.setattr(webapp, 'build_bridge_route', lambda ctx: APIRouter())
+    monkeypatch.setattr(webapp, 'preload_home_templates', lambda _env: None)
     data = seed_song_actions(store)
     with TestClient(data["app"], base_url="http://127.0.0.1") as client:
         yield {**data, "http": client}
 
 
-def test_destinations_exclude_system_and_disconnected_and_mark_duplicates(songs):
+def test_destinations_include_offline_playlists_exclude_system_and_mark_duplicates(songs):
     data = songs["http"].get("/songs/playlists", params={"video_id": "owned-song"}).json()
     assert data == {"multiple_identities": True, "playlists": [
         {"id": songs["destination"], "title": "Evening mix", "identity": "Other account", "already_present": False},
+        {"id": songs["offline"], "title": "Offline mix", "identity": "Offline", "already_present": False},
         {"id": songs["source"], "title": "Source mix", "identity": "Main", "already_present": True},
     ]}
 
 
-def test_create_seeds_an_ordinary_playlist_on_main_account(songs):
+@pytest.mark.parametrize('operation', ['create', 'add'])
+@pytest.mark.parametrize('identity', ['catalog', 'recording'])
+def test_song_playlist_save_adds_the_selected_recording_to_library(songs, operation, identity):
+    store = songs['store']
+    store.tracks.observe_track_entry('cached-other', 'Another song', 'Another artist')
+    song = dict(SONG)
+    if identity == 'recording':
+        store.tracks.observe_track_entry(SONG['video_id'], SONG['title'], SONG['artist'])
+        song = {'recording_id': store.tracks.recording_for_source(SONG['video_id']),
+                'title': SONG['title']}
+    assert not store.tracks.library_identity_key_for_video(SONG['video_id'])
+    if operation == 'create':
+        response = songs['http'].post('/songs/create-playlist', json={'name': 'Chosen songs', 'song': song})
+    else:
+        response = songs['http'].post('/songs/add-to-playlist',
+            json={'playlist_id': songs['destination'], 'song': song})
+    assert response.status_code == 200
+    assert store.tracks.library_identity_key_for_video(SONG['video_id'])
+    result = store.search.omni_search(SONG['title'])
+    assert [row['video_id'] for section in result['sections'] if section['kind'] == 'songs'
+            for row in section['rows']] == [SONG['video_id']]
+    assert not store.tracks.library_identity_key_for_video('cached-other')
+    assert not songs['main'].created and not songs['main'].added
+    assert not songs['other'].created and not songs['other'].added
+
+
+def test_create_saves_an_ordinary_playlist_before_mirroring_on_main_account(songs):
     response = songs["http"].post("/songs/create-playlist", json={"name": "  Soul favorites  ", "song": SONG})
     assert response.status_code == 200
     data = response.json()
@@ -80,26 +115,46 @@ def test_create_seeds_an_ordinary_playlist_on_main_account(songs):
     tracks = songs["store"].charts.playlist_tracks_detail(playlist.id)
     assert [(t["video_id"], t["duration"], t["album_browse"]) for t in tracks] == [(SONG["video_id"], 225, "MPRE_new")]
     assert playlist.provider_playlist_id not in songs["store"].playlists.get_playlist_groups()
-    assert songs["main"].added == [(playlist.provider_playlist_id, [SONG["video_id"]])]
-    assert not songs["other"].created
+    assert not songs["main"].created and not songs["main"].added
+    assert not songs["other"].created and not songs["other"].added
+    main, other = MirrorClient(), MirrorClient()
+    other_id = songs["store"].playlists.get_playlist(songs["destination"]).account_id
+    assert songs["store"].playlists.reconcile_mirror(playlist.id, {
+        songs["main_id"]: main, other_id: other}) == 'confirmed'
+    mirrored = songs["store"].playlists.get_playlist(playlist.id)
+    assert [t['videoId'] for t in main.playlists[mirrored.provider_playlist_id]['tracks']] == [SONG['video_id']]
+    assert main.creations == 1 and other.creations == 0
 
 
-def test_add_uses_destination_account_and_preserves_existing_order(songs):
+@pytest.mark.parametrize('cover', [None, 'https://example.com/playlist.jpg'])
+def test_add_uses_destination_account_and_preserves_existing_order(songs, cover):
     http, store, destination = songs["http"], songs["store"], songs["destination"]
+    store.playlists.upsert_playlist(store.playlists.get_playlist(destination).account_id,
+                                   'DEST', 'Evening mix', 0, '', 1, thumbnail=cover)
     store.playlists.set_playlist_tracks(destination, store.playlists.get_playlist_track_ids(songs["source"]))
+    main, other = MirrorClient(), MirrorClient()
+    other.playlists['DEST'] = {'title': 'Evening mix', 'description': '', 'tracks': []}
+    clients = {songs['main_id']: main, store.playlists.get_playlist(destination).account_id: other}
+    assert store.playlists.reconcile_mirror(destination, clients) == 'confirmed'
+    writes = other.writes
     response = http.post("/songs/add-to-playlist", json={"playlist_id": destination, "song": SONG})
     assert response.status_code == 200 and response.json()["message"] == "Song added."
-    assert songs["other"].added == [("DEST", [SONG["video_id"]])]
-    assert not songs["main"].added
+    assert not songs["other"].added and not songs["main"].added
+    assert other.writes == writes
     assert [t["video_id"] for t in store.charts.playlist_tracks_detail(destination)] == ["owned-song", SONG["video_id"]]
     assert store.playlists.get_playlist(destination).track_count == 2
-    assert store.playlists.get_playlist(destination).thumbnail == SONG["thumbnail"]
+    assert store.playlists.get_playlist(destination).thumbnail == (cover or SONG["thumbnail"])
     again = http.post("/songs/add-to-playlist", json={"playlist_id": destination, "song": SONG})
     assert "already" in again.json()["message"]
-    assert len(songs["other"].added) == 1
+    assert store.playlists.reconcile_mirror(destination, clients) == 'confirmed'
+    assert [t['videoId'] for t in other.playlists['DEST']['tracks']] == ['owned-song', SONG['video_id']]
+    assert other.writes == writes + 1
+    assert main.creations == main.writes == 0
+    assert store.playlists.reconcile_mirror(destination, clients) == 'confirmed'
+    assert other.writes == writes + 1
 
 
-@pytest.mark.parametrize("target", ["system", "offline", "missing"])
+@pytest.mark.parametrize("target", ["system", "missing"])
 def test_invalid_destination_does_not_write(songs, target):
     response = songs["http"].post("/songs/add-to-playlist", json={
         "playlist_id": songs.get(target, 999999), "song": SONG})
@@ -116,30 +171,62 @@ def test_invalid_create_does_not_write(songs, body):
     assert not songs["main"].created
 
 
-def test_disconnected_main_cannot_create(songs):
+def test_disconnected_main_creates_locally_and_mirrors_when_its_account_returns(songs):
     songs["clients"].pop(songs["main_id"])
     response = songs["http"].post("/songs/create-playlist", json={"name": "Mix", "song": SONG})
-    assert response.status_code == 422 and "not connected" in response.json()["detail"]
+    assert response.status_code == 200 and response.json()['added'] is True
     assert not songs["main"].created and not songs["other"].created
+    store = songs['store']
+    pid = int(response.json()['url'].rsplit('/', 1)[1])
+    assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [SONG['video_id']]
+    assert store.playlists.reconcile_mirror(pid, songs['clients']) == 'waiting_for_account'
+    assert store.playlists.playback_plan(pid)['kind'] == 'local'
+    main, other = MirrorClient(), MirrorClient()
+    other_id = store.playlists.get_playlist(songs['destination']).account_id
+    assert store.playlists.reconcile_mirror(pid, {songs['main_id']: main, other_id: other}) == 'confirmed'
+    assert main.creations == 1 and other.creations == 0
+    assert [t['videoId'] for t in main.playlists['PL_MIRROR_1']['tracks']] == [SONG['video_id']]
 
 
-def test_remote_create_failure_is_reported_without_local_playlist(songs, monkeypatch):
-    def fail(*args):
-        raise RuntimeError("Remote unavailable")
-    monkeypatch.setattr(songs["main"], "create_playlist", fail)
-    before = songs["store"].playlists.get_playlists()
+def test_offline_destination_accepts_song_before_its_account_returns(songs):
+    store, pid = songs['store'], songs['offline']
+    response = songs['http'].post('/songs/add-to-playlist', json={'playlist_id': pid, 'song': SONG})
+    assert response.status_code == 200 and response.json()['message'] == 'Song added.'
+    assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [SONG['video_id']]
+    assert store.playlists.reconcile_mirror(pid, songs['clients']) == 'waiting_for_account'
+    assert not songs['main'].added and not songs['other'].added
+    offline = MirrorClient()
+    offline.playlists['OFFLINE'] = {'title': 'Offline mix', 'description': '', 'tracks': []}
+    assert store.playlists.reconcile_mirror(pid, {
+        store.playlists.get_playlist(pid).account_id: offline}) == 'confirmed'
+    assert [t['videoId'] for t in offline.playlists['OFFLINE']['tracks']] == [SONG['video_id']]
+    assert offline.creations == 0
+
+
+def test_remote_create_failure_preserves_local_playlist_and_recovers_without_duplicate(songs):
+    store, mirror = songs['store'], MirrorClient()
+    mirror.fail_after_create = True
     response = songs["http"].post("/songs/create-playlist", json={"name": "Mix", "song": SONG})
-    assert response.status_code == 502
-    assert songs["store"].playlists.get_playlists() == before
+    assert response.status_code == 200 and response.json()['added'] is True
+    pid = int(response.json()['url'].rsplit('/', 1)[1])
+    clients = {songs['main_id']: mirror}
+    with pytest.raises(OSError, match='create acknowledgement lost'):
+        store.playlists.reconcile_mirror(pid, clients)
+    assert store.playlists.get_playlist(pid).title == 'Mix'
+    assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [SONG['video_id']]
+    assert store.playlists.playback_plan(pid)['kind'] == 'local'
+    assert store.playlists.reconcile_mirror(pid, clients) == 'confirmed'
+    assert mirror.creations == 1
+    assert [t['videoId'] for t in mirror.playlists['PL_MIRROR_1']['tracks']] == [SONG['video_id']]
 
 
 @pytest.mark.parametrize('unknown', [False, True])
-def test_new_song_playlist_seeds_before_first_readable_page(songs, monkeypatch, unknown):
-    import json
+def test_new_song_playlist_survives_incomplete_first_page_and_lost_add_reply(songs, monkeypatch, unknown):
     from tests.core.test_playlist_page_accounting import first
     from tests.test_saved_album_snapshot import _production_client
-    from yt_playlist.library import executor, playlist_writes, undo_capture
-    from yt_playlist.util.action_kinds import COPY_PLAYLIST
+    from yt_playlist.controllers import playlists
+    from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
+    from yt_playlist.util.retry import with_retry
 
     # Representative of the reported first-page shape: a message inside the playlist shelf,
     # a continuation, and no verifiable zero-count header. Use the production reader/parser.
@@ -150,99 +237,110 @@ def test_new_song_playlist_seeds_before_first_readable_page(songs, monkeypatch, 
     columns['secondaryContents']['sectionListRenderer']['contents'][0]['musicPlaylistShelfRenderer'][
         'continuations'] = [{'nextContinuationData': {'continuation': 'not-ready'}}]
     reader, bridge = _production_client([response] * 3)
-    client, store = songs['main'], songs['store']
-    attempts = []
-
-    def seed(playlist_id, videos, **kwargs):
-        assert not bridge.calls, 'A just-created destination must not require a baseline read'
-        creation = next(a for a in store.actions.get_actions() if a.kind == COPY_PLAYLIST)
-        assert creation.status == 'pending'
-        assert json.loads(creation.undo_json)['new_ytm'] == playlist_id
-        attempts.append((playlist_id, videos))
-        if unknown:
-            raise TimeoutError('Lost seed reply')
-        return {'status': 'STATUS_SUCCEEDED'}
-
-    monkeypatch.setattr(client, 'add_playlist_items', seed)
+    monkeypatch.setattr(playlists, 'with_retry', lambda fn: with_retry(fn, sleep=lambda _: None))
+    client, store = MirrorClient(), songs['store']
+    readable = client.get_playlist
     monkeypatch.setattr(client, 'get_playlist', reader.get_playlist)
-    capture = undo_capture.capture_post
-    monkeypatch.setattr(undo_capture, 'capture_post',
-                        lambda *a, **kw: capture(*a, **kw, sleep=lambda _: None))
-    retry = playlist_writes.with_retry
-    monkeypatch.setattr(playlist_writes, 'with_retry',
-                        lambda fn: retry(fn, sleep=lambda _: None))
     result = songs['http'].post('/songs/create-playlist', json={'name': 'Mix', 'song': SONG})
     assert result.status_code == 200
     data = result.json()
-    assert data['added'] is (not unknown)
-    assert len(client.created) == len(attempts) == 1
-    assert len(bridge.calls) == 3
+    assert data['added'] is True and not bridge.calls
     playlist = store.playlists.get_playlist(int(data['url'].rsplit('/', 1)[1]))
-    assert playlist.track_count == (0 if unknown else 1)
-    actions = [a for a in store.actions.get_actions() if a.kind == COPY_PLAYLIST]
-    assert len(actions) == 1 and actions[0].status == 'executed'
-    assert json.loads(actions[0].undo_json)['new_ytm'] == playlist.provider_playlist_id
-    assert json.loads(actions[0].undo_json)['post'] is None
-    if unknown:
-        assert data['status'] == 'partial' and data['uncertain'] == 1
-        assert data['recovery_url'] == '/actions'
-    # A later successful read does not establish ownership or authorize deleting this copy.
-    from yt_playlist.library.undo_conflicts import require_unchanged_copy
-    with pytest.raises(ValueError, match='preserved'):
-        require_unchanged_copy(json.loads(actions[0].undo_json)['post'], {'videos': []})
-    assert not client.deleted and len(client.created) == 1
+    assert playlist.track_count == 1
+    clients = {songs['main_id']: client}
+    with pytest.raises(LibrarySnapshotError, match='incomplete'):
+        store.playlists.reconcile_mirror(playlist.id, clients)
+    assert bridge.calls and client.creations == 1 and client.writes == 0
+    assert store.playlists.get_playlist(playlist.id).provider_playlist_id == 'PL_MIRROR_1'
+    assert [t['video_id'] for t in store.charts.playlist_tracks_detail(playlist.id)] == [SONG['video_id']]
+    assert store.playlists.playback_plan(playlist.id)['kind'] == 'local'
+    monkeypatch.setattr(client, 'get_playlist', readable)
+    client.fail_after_add = unknown
+    assert store.playlists.reconcile_mirror(playlist.id, clients) == 'confirmed'
+    writes = client.writes
+    assert store.playlists.reconcile_mirror(playlist.id, clients) == 'confirmed'
+    assert client.creations == 1 and client.writes == writes == 1
+    assert [t['videoId'] for t in client.playlists['PL_MIRROR_1']['tracks']] == [SONG['video_id']]
 
 
-def test_creation_retains_remote_destination_when_local_materialization_fails(songs, monkeypatch):
-    import json
-    from yt_playlist.util.action_kinds import COPY_PLAYLIST
-
+def test_failed_local_creation_cannot_create_remote_playlist_or_report_success(songs, monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError('Local materialization failed')
 
-    monkeypatch.setattr(songs['store'].playlists, 'upsert_playlist', fail)
+    before = songs['store'].playlists.get_playlists()
+    monkeypatch.setattr(songs['store'].playlists, 'create_device_playlist', fail)
     response = songs['http'].post('/songs/create-playlist', json={'name': 'Mix', 'song': SONG})
-    assert response.status_code == 200
-    data = response.json()
-    assert data['status'] == 'partial' and data['recovery_url'] == '/actions'
-    assert data['url'].startswith('https://music.youtube.com/playlist?list=')
-    assert len(songs['main'].created) == 1 and not songs['main'].added
-    creation = next(a for a in songs['store'].actions.get_actions() if a.kind == COPY_PLAYLIST)
-    assert creation.status == 'executed'
-    assert json.loads(creation.undo_json)['post'] is None
-    assert json.loads(creation.params_json)['partial'] is True
+    assert response.status_code == 502
+    assert songs['store'].playlists.get_playlists() == before
+    assert not songs['main'].created and not songs['main'].added
+    assert not songs['other'].created and not songs['other'].added
 
 
 @pytest.mark.parametrize('unknown', [False, True])
-def test_song_creation_retains_destination_for_rejected_and_unconfirmed_additions(songs, monkeypatch, unknown):
-    def fail(*args):
-        if unknown:
-            raise RuntimeError("Song response lost")
-        return {"status": "STATUS_FAILED"}
-    monkeypatch.setattr(songs["main"], "add_playlist_items", fail)
-    monkeypatch.setattr(songs["other"], "add_playlist_items", fail)
+def test_song_creation_and_add_keep_local_order_through_rejected_or_lost_remote_add(songs, monkeypatch, unknown):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from yt_playlist.controllers import playlists
+
+    clock = [100.0]
+    monkeypatch.setattr(playlists, 'time', SimpleNamespace(time=lambda: clock[0]))
+    store, main, other = songs['store'], MirrorClient(), MirrorClient()
+    other.playlists['DEST'] = {'title': 'Evening mix', 'description': '', 'tracks': []}
+    clients = {songs['main_id']: main, store.playlists.get_playlist(songs['destination']).account_id: other}
+    store.playlists.set_playlist_tracks(songs['destination'],
+        store.playlists.get_playlist_track_ids(songs['source']))
+    assert store.playlists.reconcile_mirror(songs['destination'], clients) == 'confirmed'
     response = songs["http"].post("/songs/create-playlist", json={"name": "Mix", "song": SONG})
     assert response.status_code == 200
     data = response.json()
-    assert ("has not confirmed" if unknown else "couldn't add") in data["message"]
-    assert data["added"] is False
-    if unknown:
-        assert data['status'] == 'partial' and data['uncertain'] == 1 and data['rejected'] == 0
-        assert data['recovery_url'] == '/actions'
-        assert 'Creating again makes another playlist' in data['guidance']
-    assert len(songs["main"].created) == 1
-    playlist = songs["store"].playlists.get_playlist(int(response.json()["url"].split("/")[-1]))
-    assert playlist.title == "Mix" and playlist.track_count == 0
-    assert playlist.thumbnail is None  # An undelivered song must not become the cover.
+    assert data['added'] is True and data['message'] == 'Playlist created.'
+    playlist = store.playlists.get_playlist(int(data['url'].rsplit('/', 1)[1]))
+    assert playlist.title == 'Mix' and playlist.track_count == 1
+    assert playlist.thumbnail == SONG['thumbnail']
     response = songs["http"].post("/songs/add-to-playlist", json={"playlist_id": songs["destination"], "song": SONG})
-    if unknown:
-        assert response.status_code == 200 and response.json()['status'] == 'partial'
-        assert response.json()['uncertain'] == 1 and response.json()['rejected'] == 0
-    else:
-        assert response.status_code == 422 and "couldn't add" in response.json()["detail"]
-    assert not songs["store"].playlists.get_playlist_track_ids(songs["destination"])
-    assert len(songs['main'].created) == 1
-    assert songs['store'].actions.get_actions()
+    assert response.status_code == 200 and response.json()['message'] == 'Song added.'
+    for pid, mirror in ((playlist.id, main), (songs['destination'], other)):
+        expected = ([SONG['video_id']] if pid == playlist.id else ['owned-song', SONG['video_id']])
+        add, read = mirror.add_playlist_items, mirror.get_playlist
+        attempts, unseen = [], {}
+        started = clock[0]
+
+        def fail(identity, videos, **options):
+            attempts.append((identity, list(videos)))
+            if unknown:
+                unseen[identity] = read(identity)
+                add(identity, videos, **options)
+                raise RuntimeError('Song response lost after commit')
+            return {'status': 'STATUS_FAILED'}
+
+        def readback(identity, **options):
+            if identity in unseen and clock[0] - started < playlists.MIRROR_READBACK_WAIT_S:
+                return deepcopy(unseen[identity])
+            return read(identity, **options)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mirror, 'get_playlist', readback)
+            patch.setattr(mirror, 'add_playlist_items', fail)
+            assert store.playlists.reconcile_mirror(pid, clients) == 'pending_update'
+            remote_id = store.playlists.get_playlist(pid).provider_playlist_id
+            assert attempts == [(remote_id, [SONG['video_id']])]
+            assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == expected
+            assert store.playlists.playback_plan(pid)['kind'] == 'local'
+            assert [t['videoId'] for t in mirror.playlists[remote_id]['tracks']] == (
+                expected if unknown else expected[:-1])
+            patch.setattr(mirror, 'add_playlist_items', add)
+            writes = mirror.writes
+            assert store.playlists.reconcile_mirror(pid, clients) == 'pending_update'
+            assert mirror.writes == writes
+            clock[0] += playlists.MIRROR_READBACK_WAIT_S
+            assert store.playlists.reconcile_mirror(pid, clients) == 'confirmed'
+            assert mirror.writes == writes + int(not unknown)
+        remote_id = store.playlists.get_playlist(pid).provider_playlist_id
+        assert [t['videoId'] for t in mirror.playlists[remote_id]['tracks']] == expected
+        writes = mirror.writes
+        assert store.playlists.reconcile_mirror(pid, clients) == 'confirmed'
+        assert mirror.writes == writes
+    assert main.creations == 1 and other.creations == 0
 
 
 @pytest.mark.parametrize('manual_genre', [None, 'Jazz'])
@@ -282,9 +380,9 @@ def test_metadata_loads_current_values_originals_and_genre_sources(songs, manual
         'artist_links': [{'name': 'Artist & Friends', 'artist_id': artist_id,
                           'href': f'/artist?artist_id={artist_id}'}],
     }
-    assert data['genre_options'] == [
-        {'value': 'Electronic', 'providers': ['musicbrainz']},
+    assert sorted(data['genre_options'], key=lambda option: option['value']) == [
         {'value': 'Art Pop', 'providers': ['discogs']},
+        {'value': 'Electronic', 'providers': ['musicbrainz']},
     ]
 
 
@@ -295,7 +393,7 @@ def test_metadata_saves_all_fields_and_restores_originals(songs, monkeypatch):
     tid = store.playlists.get_playlist_track_ids(songs['source'])[0]
     store.playlists.set_playlist_tracks(songs['destination'], [tid])
     update = Mock()
-    monkeypatch.setattr(songs['app'].state.ctx.rec_worker, 'trigger_content_update', update)
+    monkeypatch.setattr(songs['app'].state.ctx.rec_worker, '_schedule', update)
     body = {'song': {'video_id': 'owned-song', 'title': 'Stale display', 'artist': 'Stale artist'},
             'title': ' Fixed title ', 'artist': ' Fixed artist ', 'genre': ' Art Pop ', 'year': ' 1998 '}
     assert songs['http'].post('/songs/metadata', json=body).status_code == 200
@@ -303,7 +401,7 @@ def test_metadata_saves_all_fields_and_restores_originals(songs, monkeypatch):
         track = store.charts.playlist_tracks_detail(pid)[0]
         assert (track['title'], track['artist'], track['genre'], track['year']) == (
             'Fixed title', 'Fixed artist', 'Art Pop', '1998')
-    update.assert_called_once_with(video_ids=['owned-song'])
+    update.assert_not_called()  # Metadata is consumed by scheduled grooming.
     body.update(title='Owned Song', artist='Artist & Friends', genre='', year='')
 
     def authorizer(action, name, *_):
@@ -322,10 +420,33 @@ def test_metadata_saves_all_fields_and_restores_originals(songs, monkeypatch):
     assert not track['title_edited'] and not track['artist_edited']
 
 
+def _provider_metadata(store, source_id, provider, fields):
+    """Finish a provider result and select its genre, as the waterfall does."""
+    import time
+    from yt_playlist.providers.waterfall import TrackSink
+
+    track = store.tracks.track_for_waterfall(source_id)
+    providers, now = (provider,), time.time()
+    sink = TrackSink(store, track, providers)
+    sink.capture_result('song-metadata', provider, fields, now)
+    for field, value in fields.items():
+        sink.log('song-metadata', provider, field, value)
+    sink.apply_fields(provider, fields)
+    store.enrichment_state.record_enrichment_attempt(
+        track['identity_key'], provider, fields, video_id=track['video_id'],
+        providers=providers, run_id='song-metadata', now=now,
+        delivery_id=sink.result_delivery(provider))
+    recording = store.tracks.catalog_subject(source_id)['recording_id']
+    store.enrichment.refresh_genre(recording, {provider: fields['genre']}, providers, now=now)
+
+
 def test_metadata_save_preserves_unchanged_provider_selection(songs):
     store = songs['store']
     tid = store.playlists.get_playlist_track_ids(songs['source'])[0]
-    store.enrichment.apply_provider_fields(tid, 'discogs', {'genre': 'Electronic', 'year': '1995'})
+    _provider_metadata(store, tid, 'discogs', {'genre': 'Electronic', 'year': '1995'})
+    before = metadata_provenance(store, tid)['fields']
+    assert before['genre']['value'] == 'Electronic' and before['genre']['source'] == 'discogs'
+    assert before['mb_year']['value'] == '1995' and before['mb_year']['source'] == 'discogs'
     body = {'song': {'video_id': 'owned-song', 'title': 'Owned Song'},
             'title': 'Fixed title', 'artist': 'Artist & Friends', 'genre': 'Electronic', 'year': '1995'}
     assert songs['http'].post('/songs/metadata', json=body).status_code == 200
@@ -337,24 +458,30 @@ def test_metadata_save_preserves_unchanged_provider_selection(songs):
 def test_metadata_partial_save_preserves_background_enrichment(songs):
     store = songs['store']
     tid = store.playlists.get_playlist_track_ids(songs['source'])[0]
-    store.enrichment.apply_provider_fields(tid, 'discogs', {'genre': 'Ambient', 'year': '2022'})
+    _provider_metadata(store, tid, 'discogs', {'genre': 'Ambient', 'year': '2022'})
+    before = store.tracks.metadata_for_video('owned-song')
+    assert before['genre'] == 'Ambient' and before['year'] == '2022'
+    provenance = metadata_provenance(store, tid)['fields']
+    assert provenance['genre']['source'] == provenance['mb_year']['source'] == 'discogs'
     body = {'song': {'video_id': 'owned-song', 'title': 'Owned Song'}, 'title': 'Fixed title'}
     assert songs['http'].post('/songs/metadata', json=body).status_code == 200
     track = store.tracks.metadata_for_video('owned-song')
     assert track['title'] == 'Fixed title' and track['genre'] == 'Ambient' and track['year'] == '2022'
+    fields = metadata_provenance(store, tid)['fields']
+    assert fields['genre'] == provenance['genre'] and fields['mb_year'] == provenance['mb_year']
 
 
 def test_editing_uncached_song_does_not_acquire_library_membership(songs):
     http, store = songs['http'], songs['store']
-    memberships = 'SELECT id,library_origin,library_added_at FROM track_sources WHERE library_origin IS NOT NULL'
-    before = store.conn.execute(memberships).fetchall()
+    before = store.rec_query.library_keys()
     assert http.get('/songs/metadata', params={'video_id': SONG['video_id']}).json()['metadata'] is None
     body = {'song': SONG, 'title': 'Corrected title', 'artist': SONG['artist'], 'genre': 'Jazz', 'year': '2020'}
     assert http.post('/songs/metadata', json=body).status_code == 200
     track = store.tracks.metadata_for_video(SONG['video_id'])
     assert track['title'] == 'Corrected title' and track['orig_title'] == SONG['title']
     assert track['genre'] == 'Jazz' and track['year'] == '2020'
-    assert store.conn.execute(memberships).fetchall() == before
+    assert store.rec_query.library_keys() == before
+    assert not store.tracks.song_library_membership(SONG['video_id'])['owned']
     assert not songs['main'].added and not songs['other'].added
 
 
@@ -395,8 +522,7 @@ def test_metadata_write_failure_rolls_back_fields_and_retry_completes(songs, mon
         # metadata repository's write unit or acquire library membership.
         assert failed['title'] == 'Original' and failed['artist'] == 'Original artist'
         assert not failed['genre'] and not failed['year']
-        assert not songs['store'].conn.execute('SELECT 1 FROM track_sources WHERE library_origin IS NOT NULL AND id=?',
-                                               (failed['track_id'],)).fetchone()
+        assert not songs['store'].tracks.song_library_membership(video_id)['owned']
     monkeypatch.setattr(repository, 'store', store_choice)
     assert songs['http'].post('/songs/metadata', json=body).status_code == 200
     saved = songs['store'].tracks.metadata_for_video(video_id)

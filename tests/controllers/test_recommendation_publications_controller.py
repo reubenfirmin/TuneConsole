@@ -37,10 +37,10 @@ def publications():
 
 
 def row(key, rank=0):
-    return {'key': key, 'rank': rank, 'recording_id': rank + 1, 'score': .5, 'pool_policy': 'policy'}
+    return {'key': key, 'rank': rank, 'recording_id': rank + 1, 'score': .5}
 
 
-def test_missing_upload_advances_cursor_before_hydration(publications):
+def test_missing_video_advances_cursor_before_hydration(publications):
     publications.repository.candidate_rows.return_value = (7, [
         ('all', 'fresh', {'id': 8, 'eligible_count': 3}, [row('missing', 1)])])
     page = publications.candidate_page('home', 'all', 'fresh', after=0, limit=1, include_display=False)
@@ -149,7 +149,7 @@ def test_page_budget_rejects_before_catalog_or_repository(publications):
 
 
 def output_plan(count=1):
-    return recommendation_plan.Plan('test', 'policy', None, 0, 100, outputs=tuple(
+    return recommendation_plan.Plan('test', 0, 100, outputs=tuple(
         recommendation_plan.Output('home', str(index), recommendation_outputs.encode('home', str(index), {'n': index}))
         for index in range(count)))
 
@@ -223,9 +223,9 @@ def test_failed_manifest_keeps_head_unacknowledged(publications):
 
 
 def test_pool_resume_appends_bounded_prefix_then_verifies_before_attachment(publications):
-    pool = recommendation_pools.prepare('fresh', 'policy', '1' * 64, 'fresh',
+    pool = recommendation_pools.prepare('fresh', '1' * 64, 'fresh',
         tuple(recommendation_pools.Candidate(index + 1, .5) for index in range(300)))
-    plan = recommendation_plan.Plan('test', 'policy', None, 0, 100,
+    plan = recommendation_plan.Plan('test', 0, 100,
         slots=(recommendation_plan.Slot('home', 'all', 'fresh', pool),))
     publications.repository.begin_pool.return_value = (9, False, None)
     publications.repository.pool_size.return_value = 128
@@ -238,8 +238,8 @@ def test_pool_resume_appends_bounded_prefix_then_verifies_before_attachment(publ
 
 
 def test_failed_pool_verification_does_not_attach_or_mark_ready(publications):
-    pool = recommendation_pools.prepare('fresh', 'policy', '1' * 64, 'fresh', [])
-    plan = recommendation_plan.Plan('test', 'policy', None, 0, 100,
+    pool = recommendation_pools.prepare('fresh', '1' * 64, 'fresh', [])
+    plan = recommendation_plan.Plan('test', 0, 100,
         slots=(recommendation_plan.Slot('home', 'all', 'fresh', pool),))
     publications.repository.begin_pool.return_value = (9, True, None)
     publications.repository.verify_pool.side_effect = ValueError('incomplete membership')
@@ -250,9 +250,9 @@ def test_failed_pool_verification_does_not_attach_or_mark_ready(publications):
 
 
 def test_shared_pool_is_verified_once_across_slot_batches_and_again_on_retry(publications):
-    pool = recommendation_pools.prepare('fresh', 'policy', '1' * 64, 'fresh',
+    pool = recommendation_pools.prepare('fresh', '1' * 64, 'fresh',
         (recommendation_pools.Candidate(1, .5),))
-    plan = recommendation_plan.Plan('test', 'policy', None, 0, 100, slots=tuple(
+    plan = recommendation_plan.Plan('test', 0, 100, slots=tuple(
         recommendation_plan.Slot('home', f'mode-{index}', 'fresh', pool)
         for index in range(recommendation_plan.SLOT_BATCH_ROWS + 2)))
     repository = publications.repository
@@ -282,40 +282,37 @@ def test_changed_plan_is_rejected_before_any_staging_write(publications):
     publications.files.publish_reserved.assert_not_called()
 
 
-def test_bundle_preparation_uses_explicit_identities_and_revalidates_reused_pool(publications):
+def test_bundle_preparation_does_not_reuse_a_different_input_fingerprint(publications):
     repository = publications.repository
     repository.is_private_reader.return_value = True
     repository.recording_ids.return_value = {'one': 1}
-    repository.policy_families.return_value = {'new': 'shared'}
     repository.recent_pools.return_value = {}
-    value = {'all': {'fresh': [{'key': 'one', 'score': .5, 'pool_policy': 'new', 'reason': 'Captured'}]}}
-    options = dict(external_key='prepared', policy_version='new', input_revision=2, created_at=100)
+    value = {'all': {'fresh': [{'key': 'one', 'score': .5, 'reason': 'Captured'}]}}
+    options = dict(external_key='prepared', input_revision=2, created_at=100)
     first = publications.prepare_bundles(value, None, previous=publications, **options)
     original = first.slots[0].pool
-    old = recommendation_pools.prepare(original.pool_key, 'old',
-        original.input_fingerprint, original.purpose, original.candidates)
+    old = recommendation_pools.prepare(original.pool_key, '0' * 64,
+        original.purpose, original.candidates)
     repository.recent_pools.return_value = {('home', 'all', 'fresh'): [
-        (9, old.pool_key, old.policy_version, old.input_fingerprint,
+        (9, old.pool_key, old.input_fingerprint,
          old.purpose, len(old.candidates), old.content_digest)]}
-    repository.pool_matches.return_value = True
     prepared = publications.prepare_bundles(value, None, previous=publications, **options)
     repository.recording_ids.assert_called_with(['one'])
-    assert prepared.slots[0].pool == old
-    assert prepared.slots[0].revalidated_policy == 'new'
-    assert prepared.outputs[0].pool_digest == old.content_digest
+    assert prepared.slots[0].pool == original
+    assert prepared.outputs[0].pool_digest == original.content_digest
     assert recommendation_outputs._decode(prepared.outputs[0].encoded)['output']['rows'][0][2] == {'reason': 'Captured'}
-    assert prepared.outputs[0].chunk_key != first.outputs[0].chunk_key
+    assert prepared.outputs[0].chunk_key == first.outputs[0].chunk_key
+    repository.pool_matches.assert_not_called()
     publications.files.publish_reserved.assert_not_called()
 
 
-def test_bundle_preparation_rejects_policy_family_before_publication(publications):
+def test_bundle_preparation_rejects_retired_candidate_fields_before_publication(publications):
     repository = publications.repository
     repository.is_private_reader.return_value = True
     repository.recording_ids.return_value = {'one': 1}
-    repository.policy_families.return_value = {'root': 'root', 'foreign': 'foreign'}
-    with pytest.raises(ValueError, match='different input generations'):
+    with pytest.raises(ValueError, match='Unsupported candidate fields'):
         publications.prepare_bundles({'all': {'fresh': [{'key': 'one', 'pool_policy': 'foreign'}]}},
-            None, previous=publications, external_key='prepared', policy_version='root', input_revision=2, created_at=100)
+            None, previous=publications, external_key='prepared', input_revision=2, created_at=100)
     repository.claim.assert_not_called()
     publications.files.publish_reserved.assert_not_called()
 
@@ -363,9 +360,8 @@ def test_clicked_pool_presence_does_not_read_candidates_or_files(publications):
 
 def test_clicked_pool_stage_failure_keeps_existing_head(publications):
     value = {'parameters': {'lane': 'comfort', 'epoch': 0, 'include_genres': [], 'avoid_genres': []},
-             'tracks': [{'key': 'one', 'pool_policy': 'policy'}]}
+             'tracks': [{'key': 'one'}]}
     publications.repository.recording_ids.return_value = {'one': 1}
-    publications.repository.policy_families.return_value = {'policy': 'shared'}
     publications.repository.claim.return_value = Mock(generation_id=7)
     publications.stage = Mock(side_effect=OSError('disk full'))
     with pytest.raises(OSError, match='disk full'):

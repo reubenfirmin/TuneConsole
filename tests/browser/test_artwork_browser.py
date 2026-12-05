@@ -1,4 +1,7 @@
 """Entity silhouettes must survive page-specific CSS, HTMX results, and image failures."""
+from pathlib import Path
+from urllib.parse import parse_qs
+
 import pytest
 from playwright.sync_api import expect
 
@@ -22,6 +25,9 @@ def artwork_library(store, live_app):
     keys = [identity_key("Shape Song", "Shape Artist"), identity_key("Missing Song", "Missing Artist")]
     # live_app's clock is 1.0; a coarse day's noon key must precede that clock.
     store.history.record_history_plays(iid, -86400.0, keys, source_timezone="UTC")
+    for video, playlist, at in [('v1', 'PLZ', 0.25), ('v2', 'PLMISSING', 0.5)]:
+        store.player_events.record_player_event(iid, 'tick', video, 10, 180,
+                                                playlist, '{}', at)
     return live_app, pid
 
 
@@ -71,10 +77,61 @@ def test_charts_have_shaped_artwork_and_fallbacks(page, artwork_library, width):
         assert _shape(art) == [radius, "none"]
         fallback = chart.locator("tbody tr").filter(has_text="Missing").locator(".chart-art")
         expect(fallback.locator("img")).to_have_count(0)
-        expect(fallback.locator("svg")).to_be_visible()
+        expect(fallback.locator(".entity-thumbnail-placeholder")).to_be_visible()
         assert _shape(fallback) == [radius, "none"]
         art.locator("img").evaluate("el => el.dispatchEvent(new Event('error'))")
         expect(art.locator("img")).to_have_count(0)
-        expect(art.locator("svg")).to_be_visible()
+        expect(art.locator(".entity-thumbnail-placeholder")).to_be_visible()
         assert _shape(art) == [radius, "none"]
         assert chart.locator("thead th").count() == chart.locator("tbody tr").first.locator("td").count()
+
+
+def test_entity_thumbnail_play_actions_and_keyboard(page, artwork_library, pytestconfig):
+    base, pid = artwork_library
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    requests = []
+
+    def play_music(route):
+        requests.append(route.request.post_data_json)
+        route.fulfill(json={'status': 'playing'})
+
+    page.route('**/api/music/play', play_music)
+    page.goto(base + '/playlists')
+    playlist = page.locator('tr').filter(has_text='Shape Mix').locator('.entity-thumbnail.art-playlist')
+    playlist.hover()
+    expect(playlist.locator('.pl-play')).to_have_css('opacity', '1')
+    playlist.locator('.pl-play').click()
+    assert requests == [{'kind': 'playlist', 'id': pid, 'start_index': 0}]
+
+    page.goto(base + '/albums')
+    album = page.locator('tr').filter(has_text='Shape Album').locator('.entity-thumbnail.art-album').first
+    page.route('**/album/play', lambda route: route.fulfill(status=204))
+    album.hover()
+    expect(album.locator('.pl-play')).to_have_css('opacity', '1')
+    with page.expect_request('**/album/play') as playback:
+        album.locator('.pl-play').click()
+    assert parse_qs(playback.value.post_data)['browse_id'] == ['MPRE_shape']
+    assert page.url == base + '/albums'
+    page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'album-thumbnail-hover.png')
+
+    page.goto(base + '/artists')
+    artist = page.locator('.entity-thumbnail.art-artist').first
+    expect(artist).to_be_visible()
+    expect(artist.locator('.pl-play')).to_have_count(0)
+
+    # Imperative chart/recovery views use a real keyboard-operable button too.
+    page.evaluate("""() => {
+        const holder = document.createElement('div'); holder.id = 'thumbnail-check';
+        holder.append(trackThumbnail({recording_id: 123, title: 'Keyboard song'}));
+        document.querySelector('main').prepend(holder);
+    }""")
+    track = page.locator('#thumbnail-check .entity-thumbnail')
+    expect(track.locator('.entity-thumbnail-placeholder')).to_be_visible()
+    button = track.get_by_role('button', name='Play Keyboard song')
+    button.focus()
+    expect(button).to_have_css('opacity', '1')
+    button.press('Enter')
+    expect(button).not_to_have_attribute('aria-disabled', 'true')
+    assert requests[-1] == {'kind': 'track', 'id': 123}
+    bounds = track.bounding_box()
+    assert bounds['width'] / bounds['height'] == pytest.approx(1, abs=.01)

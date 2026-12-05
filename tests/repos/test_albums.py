@@ -1,7 +1,7 @@
 import pytest
 
-from yt_playlist.core import albums
-from yt_playlist.core.album_queries import TRACK_LINKS
+from yt_playlist.repos import album_catalog as albums
+from yt_playlist.repos.album_queries import TRACK_LINKS
 
 
 def test_releases_keep_equal_titles_separate_and_multiple_release_links(store):

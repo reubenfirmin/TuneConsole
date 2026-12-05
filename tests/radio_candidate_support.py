@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from yt_playlist.rec import musical_character, radio_candidates, radio_intensity
-from yt_playlist.rec.vibe_score_policy import serving_prefix
+from yt_playlist.rec.vibe_score_versions import serving_prefix
 from yt_playlist.rec.stored_radio import LOOKAHEAD, PreparedRadio
 from yt_playlist.repos.tracks import TrackRepo
 
@@ -74,10 +74,12 @@ def intensity_inputs(monkeypatch):
         recommendations=SimpleNamespace(ranks=lambda *args, **kwargs: {},
             intensity_bands=lambda *args, **kwargs: [2, 48]),
         rec_query=SimpleNamespace(tracks_by_keys=lambda keys: {}),
+        artists=SimpleNamespace(track_keys=lambda *, keys: {}),
         accounts=SimpleNamespace(get_accounts=list),
-        tracks=SimpleNamespace(preferred_playback_uploads=Mock(
-            spec=TrackRepo.preferred_playback_uploads, return_value={})),
+        tracks=SimpleNamespace(preferred_playback_sources=Mock(
+            spec=TrackRepo.preferred_playback_sources, return_value={})),
         radio_catalog=SimpleNamespace(details=lambda keys: {key: all_tracks[key] for key in keys},
+            recording_details=lambda keys: {key: deepcopy(all_tracks[key]) for key in keys if key in all_tracks},
             genre_labels=lambda: sorted({track['genre'] for track in chain.from_iterable(pools.values())
                                          if track['genre']}),
             genre_tracks=genre_tracks,
@@ -123,7 +125,8 @@ def intensity_inputs(monkeypatch):
                 mode_headings[band].update(track['genre'] for track in rows)
             headings[mode] = mode_headings
 
-        def tracks(surface, mode, purpose, *, allowed, excluded=(), used=(), limit=LOOKAHEAD):
+        def tracks(surface, mode, purpose, *, allowed, excluded=(), used=(), limit=LOOKAHEAD,
+                   include_display=True, sample_membership=True, prepare_page=None):
             return deepcopy([track for track in pools[mode] if track['key'] not in used
                 and track['video_id'] not in excluded and allowed(track)][:limit])
 
@@ -160,7 +163,7 @@ def catalog_inputs(intensity_inputs):
     """An unindexed published seed with controlled repository catalog pages.
 
     Keep RadioCandidates and radio_catalog's paging/filtering real. Catalog SQL
-    eligibility, aliases, upload overrides and hydration retain their owners in
+    eligibility, aliases, video overrides and hydration retain their owners in
     test_radio_catalog and test_stored_radio.
     """
     from yt_playlist.repos.radio_catalog import RadioCatalogRepo

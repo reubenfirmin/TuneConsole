@@ -18,6 +18,7 @@ def _seed(store):
     store.tracks.set_track_genre(tid, "Techno")
     store.discovery.upsert_discovered_track("cold|artist", "cold", "Cold", "Artist", "", None,
                                   "Techno", None, "source", 0)
+    store.tracks.set_track_genre(store.tracks.track_ids_for_videos(['cold'])['cold'], 'Techno')
     model_support.build_content_model(store)
     return tid
 

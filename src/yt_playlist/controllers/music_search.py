@@ -178,7 +178,7 @@ class MusicSearch:
                 self._cache.clear()
         return result
 
-    def save(self, video, query, *, onboarding=False, check=False, saved=True):
+    def save(self, video, query, *, onboarding=False, check=False, saved=True, choice_id=None):
         if not VIDEO_ID.fullmatch(video):
             raise ValueError('Invalid song identity')
         query = query.strip()[:80]
@@ -192,13 +192,17 @@ class MusicSearch:
                 action_id, params = prior
                 query, onboarding = params['query'], params['onboarding']
                 saved = params.get('saved', True)
+                choice_id = params.get('choice_id')
+            elif check:
+                choice_id = None
             state = 'saved' if saved else 'removed'
 
             def result():
                 membership = self.tracks.song_library_membership(video)
                 return {'video_id': video, 'state': 'saved' if membership['owned'] else state,
                         'owned': membership['owned'], 'library_saved': saved,
-                        'can_remove': bool((raw.get('feedbackTokens') or {}).get('remove')) and not membership['retained']}
+                        'can_remove': bool((raw.get('feedbackTokens') or {}).get('remove')) and not membership['retained'],
+                        **({'choice_id': choice_id} if choice_id else {})}
 
             def apply():
                 if saved:
@@ -225,7 +229,8 @@ class MusicSearch:
             if raw.get('inLibrary') is saved:
                 if prior or not saved:
                     if not prior:
-                        params = dict(account_id=account, query=query, song=item, onboarding=onboarding, saved=saved)
+                        params = dict(account_id=account, query=query, song=item, onboarding=onboarding,
+                                      saved=saved, choice_id=choice_id)
                         action_id = self.actions.record_action(SAVE_SONG, json.dumps(params), '{}', 'pending', '{}', self.now())
                     confirm(action_id)
                 else:
@@ -238,7 +243,8 @@ class MusicSearch:
             token = (raw.get('feedbackTokens') or {}).get('add' if saved else 'remove')
             if not token:
                 return {'video_id': video, 'state': 'unavailable'}
-            params = dict(account_id=account, query=query, song=item, onboarding=onboarding, saved=saved)
+            params = dict(account_id=account, query=query, song=item, onboarding=onboarding,
+                          saved=saved, choice_id=choice_id)
             action_id = self.actions.record_action(SAVE_SONG, json.dumps(params), '{}', 'pending', '{}', self.now())
             try:
                 response = client.edit_song_library_status([token])

@@ -1,0 +1,15 @@
+{% import "_partials/taste_learning_event.html" as event_view %}
+{% if events %}
+<ul class="learning-facet-events" x-data>
+  {% for event in events %}
+  <li>
+    <div><strong>{{ event.source }}</strong><span>{{ event_view.date(event) }} · Counts as {{ '%g'|format(event.amount) }} {{ 'like' if event.amount == 1 else 'likes' }} toward recommending {{ 'less' if event.direction|default(1) < 0 else 'more' }} music like this.</span></div>
+    {% if event.key is defined %}<p>{{ event_view.track(tracks[event.key]) }}</p>
+    {% elif event.mix is defined %}<p>{{ event.mix or 'Selected a mix containing this genre' }}</p>{% endif %}
+    {% if event.vote_day != event.day %}<p>Counted with the same listening session on {{ event.vote_day }}.</p>{% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="learning-context">No listening or choice details are available for this preference.</p>
+{% endif %}

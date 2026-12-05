@@ -15,6 +15,7 @@ from threadpoolctl import threadpool_limits
 
 from yt_playlist.core import sample_files
 from yt_playlist.core.store import Store
+from yt_playlist.repos import research_audio
 from yt_playlist.rec import audio_vibe_cruise as cruise
 from experiments.audio_lab_tools.legacy import audio_vibe_model as shared
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as predictor
@@ -98,12 +99,11 @@ def replay(directory, seconds):
                 worker.capture(1793260800. + admission * 5)
                 admission += 1
                 stage['max_capture_wall_s'] = max(stage['max_capture_wall_s'], time.monotonic() - tick)
-                count = store.conn.execute('SELECT COUNT(*) FROM rec_musical_profiles').fetchone()[0]
+                count = research_audio.profile_count(store.conn)
                 if count and stage['first_profiles_s'] is None:
                     stage['first_profiles_s'] = time.monotonic() - start
-            stage.update(wall_s=time.monotonic() - start, measurements=store.conn.execute(
-                'SELECT COUNT(*) FROM measurements').fetchone()[0], sources=dict(store.conn.execute(
-                'SELECT source,COUNT(*) FROM recording_vibes GROUP BY source')))
+            stage.update(wall_s=time.monotonic() - start, measurements=research_audio.measurement_count(store.conn),
+                         sources=research_audio.measurement_source_counts(store.conn))
             save(directory / 'report.json', report)
             if not stage['complete']:
                 raise ValueError('Production preparation did not converge: ' + name)
@@ -145,16 +145,16 @@ def replay(directory, seconds):
                     raise ValueError('Home did not consume the prepared Cruise score')
                 if musical_character.intensity_evidence({'musical': baseline[key]}) != musical_character.intensity_evidence({'musical': active[key]}):
                     raise ValueError('Cruise altered shared radio intensity')
-            active_ids = {row[0] for row in store.conn.execute('SELECT id FROM measurements')}
+            active_ids = research_audio.measurement_ids(store.conn)
             patch.setenv(cruise.MODE_KEY, 'off')
             rolled_back = drain('rollback')
             if any(rolled_back[key]['vibes']['fits'] != baseline[key]['vibes']['fits'] for key in baseline):
                 raise ValueError('Rollback did not restore shared scores')
-            if not active_ids <= {row[0] for row in store.conn.execute('SELECT id FROM measurements')}:
+            if not active_ids <= research_audio.measurement_ids(store.conn):
                 raise ValueError('Rollback discarded immutable history')
-            if list(store.conn.execute('PRAGMA foreign_key_check')):
+            if research_audio.foreign_key_violations(store.conn):
                 raise ValueError('Production replay has invalid lineage')
-            for row in store.conn.execute('SELECT id,run_id,point,video_id,filename FROM sample_attributes'):
+            for row in research_audio.sample_file_references(store.conn):
                 sample_files.read(row['filename'], expected={k: row[k] for k in ('id', 'run_id', 'point', 'video_id')})
             report.update(recordings=len(baseline), measured_recordings=measured,
                           changed_cruise_recordings=changed, rollback_exact=True, complete=True)

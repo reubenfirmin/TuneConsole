@@ -20,11 +20,12 @@ import pytest
 
 from tests.bench_svd_background import _saved_library_source
 from tests.library_image.fixtures import benchmark_library
-from yt_playlist.core import content_work, embeddings, embedding_files
+from yt_playlist.core import embeddings, embedding_files
+from yt_playlist.repos import content_work
 from yt_playlist.core.db_diagnostics import PublicationTimings
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.core.numerics import limit_native_threads
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.core.store import Store
 from yt_playlist.rec import content_model, musical_preparation, progressive, taste_modes, vibe_preparation
 from yt_playlist.repos.musical_profiles import MusicalProfilesRepo

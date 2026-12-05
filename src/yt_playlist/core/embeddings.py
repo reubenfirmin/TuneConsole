@@ -6,32 +6,16 @@ write; stored relationships and joins always use recording or artist IDs.
 import hashlib
 import json
 import math
-import sqlite3
 import struct
 import time
 import uuid
 from dataclasses import dataclass
 
-from . import artists, embedding_files
-
-
-# These names are the fitter's existing message fields, not SQL identifiers.
-SPACES = {
-    'rec_vectors': ('recording', 'collaborative'),
-    'rec_content_vectors': ('recording', 'content_library'),
-    'rec_discovered_content_vectors': ('recording', 'content_discovery'),
-    'rec_artist_vectors': ('artist', 'collaborative'),
-    'rec_artist_content_vectors': ('artist', 'content'),
-}
-
-
-def descriptor(name):
-    try:
-        kind, space = SPACES[name]
-    except KeyError:
-        raise ValueError('Invalid training model table') from None
-    table = embedding_files.relation(kind)
-    return kind, space, table, f'{kind}_id'
+from . import embedding_files
+from yt_playlist.repos.embedding_file_references import (
+    SPACES, count, current_orders, descriptor, head, install_publication as publish_prepared,
+    owner, retracted_subjects, row_facts,
+)
 
 
 def version(name, settings):
@@ -71,76 +55,9 @@ def model_dimensions(name, settings):
     return model['ncat'] + len(model['cont'])
 
 
-def head(conn, name):
-    _kind, space, table, _column = descriptor(name)
-    row = conn.execute(f'SELECT model_version,dimensions FROM {table} WHERE space=? LIMIT 1',
-                       (space,)).fetchone()
-    return tuple(row) if row else None
-
-
 def rows(conn, name, *, keys=None):
     kind, _space, _table, _column = descriptor(name)
     return embedding_files.load_many(conn, kind, row_facts(conn, name, keys=keys))
-
-
-def row_facts(conn, name, *, keys=None):
-    kind, space, table, column = descriptor(name)
-    if kind == 'recording':
-        subject = 'recordings'
-        key = 's.identity_key'
-        active = 's.redirect_recording_id IS NULL'
-    else:
-        subject = 'artists'
-        key = "'@artist:'||s.id"
-        active = 's.redirect_artist_id IS NULL'
-    source = (f'{subject} s CROSS JOIN {table} e ON s.id=e.{column}' if keys is not None else
-              f'{table} e JOIN {subject} s ON s.id=e.{column}')
-    sql = (f'SELECT {key},e.dimensions,e.publication,e.position,e.file_id FROM {source} '
-           f'WHERE e.space=? AND {active}')
-    args = [space]
-    if keys is not None:
-        keys = list(dict.fromkeys(keys))
-        if not keys:
-            return []
-        if kind == 'recording':
-            sql += ' AND s.identity_key IN (' + ','.join('?' for _ in keys) + ')'
-            args.extend(keys)
-        else:
-            subjects = [int(key[8:]) for key in keys
-                        if isinstance(key, str) and key.startswith('@artist:') and key[8:].isdigit()]
-            if not subjects:
-                return []
-            sql += ' AND s.id IN (' + ','.join('?' for _ in subjects) + ')'
-            args.extend(subjects)
-    # Source insertion order is part of the discovered cohort's tied rankings.
-    sql += ' ORDER BY e.insertion_order' if space == 'content_discovery' else f' ORDER BY {key}'
-    return [(key, None, dimensions, (publication, file_id) if file_id is not None else publication, position)
-            for key, dimensions, publication, position, file_id in conn.execute(sql, args)]
-
-
-def count(conn, name):
-    _kind, space, table, _column = descriptor(name)
-    return conn.execute(f'SELECT COUNT(*) FROM {table} WHERE space=?', (space,)).fetchone()[0]
-
-
-def owner(conn, kind, key):
-    if kind == 'recording':
-        row = conn.execute('SELECT r.id FROM recordings r WHERE r.identity_key=? '
-                           'AND r.redirect_recording_id IS NULL',
-                           (key,)).fetchone()
-        subject = row[0] if row else None
-    else:
-        subject = artists.lookup(conn, key)
-        if isinstance(key, int) or str(key).startswith('@artist:'):
-            try:
-                supplied = int(str(key).removeprefix('@artist:'))
-            except ValueError:
-                supplied = None
-            if supplied != subject:
-                subject = None
-    if subject is None:
-        raise sqlite3.IntegrityError(f'Unknown current {kind} owner: {key!r}')
-    return subject
 
 
 @dataclass(frozen=True)
@@ -157,7 +74,7 @@ class Publication:
 
 def prepare(conn, name, upserts, removed=(), *, replace=False, model_version=None, now=None):
     """Resolve owners, ordering and immutable bytes on the guarded reader."""
-    kind, space, table, column = descriptor(name)
+    kind, _space, _table, _column = descriptor(name)
     admitted, seen, size = [], set(), None
     for key, vector in upserts:
         subject = owner(conn, kind, key)
@@ -174,28 +91,13 @@ def prepare(conn, name, upserts, removed=(), *, replace=False, model_version=Non
     now = time.time() if now is None else now
     if type(now) not in (int, float) or not math.isfinite(now):
         raise ValueError('Embedding publication time must be finite')
-    retracted = []
-    for key in removed:
-        # A retired owner can be retracted without resolving it to a survivor.
-        if kind == 'recording':
-            row = conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()
-            subject = row[0] if row else None
-        else:
-            subject = int(key[8:]) if str(key).startswith('@artist:') else artists.lookup(conn, key)
-        retracted.append(subject)
+    retracted = retracted_subjects(conn, kind, removed)
     files = None
     if admitted:
         orders, order = {}, 0
         if not replace:
             subjects = [subject for subject, _vector in admitted]
-            qs = ','.join('?' for _ in subjects)
-            orders = dict(conn.execute(f'SELECT {column},insertion_order FROM {table} '
-                f'WHERE space=? AND {column} IN ({qs})', (space, *subjects)))
-            removed_subjects = [subject for subject in retracted if subject is not None]
-            excluded = (f' AND {column} NOT IN (' + ','.join('?' for _ in removed_subjects) + ')'
-                        if removed_subjects else '')
-            order = conn.execute(f'SELECT COALESCE(MAX(insertion_order),0) FROM {table} '
-                'WHERE space=?' + excluded, (space, *removed_subjects)).fetchone()[0]
+            orders, order = current_orders(conn, name, subjects, retracted)
         # Retractions happen before appending new rows, as in the writer API.
         for subject in retracted:
             orders.pop(subject, None)
@@ -207,20 +109,6 @@ def prepare(conn, name, upserts, removed=(), *, replace=False, model_version=Non
             values.append((subject, vector, now, previous_order if previous_order is not None else order))
         files = embedding_files.prepare(conn, kind, size, values)
     return Publication(name, model_version, tuple(admitted), tuple(retracted), replace, now, size, files)
-
-
-def publish_prepared(conn, publication):
-    """Only SQL references change after the snapshot has been revalidated."""
-    if not conn.in_transaction:
-        raise RuntimeError('Embedding publication requires an outer transaction')
-    kind, space, table, column = descriptor(publication.name)
-    removed = [(subject, space) for subject in publication.removed if subject is not None]
-    if publication.replace:
-        conn.execute(f'DELETE FROM {table} WHERE space=?', (space,))
-    if removed:
-        conn.executemany(f'DELETE FROM {table} WHERE {column}=? AND space=?', removed)
-    if publication.files is not None:
-        embedding_files.publish_prepared(conn, kind, space, publication.model_version, publication.files)
 
 
 def publish(conn, name, upserts, removed=(), *, replace=False, model_version=None, now=None):

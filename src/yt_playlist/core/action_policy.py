@@ -2,9 +2,10 @@
 import json
 from pathlib import PurePath
 
-from yt_playlist.util.action_kinds import is_undoable
+from yt_playlist.util.action_kinds import COPY_PLAYLIST, is_undoable
 
-OPERATIONS = {'backup': 'restore_backup', 'keeper': 'restore_keeper', 'copy': 'delete_copy'}
+OPERATIONS = {'backup': 'restore_backup', 'keeper': 'restore_keeper', 'copy': 'delete_copy',
+              'local_copy': 'delete_copy'}
 CLAIM_SECONDS = 60
 FINISHED = ('undone', 'cancelled')
 
@@ -22,10 +23,18 @@ def decode(raw, *, draft=False):
     return value
 
 
+def generated_copy(action):
+    if action.kind != COPY_PLAYLIST:
+        return False
+    params = decode(action.params_json)
+    return isinstance(params, dict) and params.get('source') == 'recommendations' and 'group' in params
+
+
 def require_undoable(action):
     if action is None:
         raise ValueError('No such action')
-    if not is_undoable(action.kind) or action.status not in ('executed', 'delete_failed', 'undo_failed', 'undoing'):
+    if (not is_undoable(action.kind) or generated_copy(action)
+            or action.status not in ('executed', 'delete_failed', 'undo_failed', 'undoing')):
         raise ValueError(f'action {action.id} ({action.kind}/{action.status}) is not undoable')
 
 
@@ -104,7 +113,7 @@ def progress(kind, params, plan, undo, status):
             target = None
             if operation == 'restore_keeper':
                 target = dict(account=entry['entry'].get('identity'), remote=entry['entry'].get('ytm'))
-            elif operation == 'delete_copy':
+            elif operation == 'delete_copy' and entry.get('ytm') is not None:
                 target = dict(account=entry.get('identity'), remote=entry.get('ytm'))
             if target is not None:
                 targets.append(('recovery', position, target))

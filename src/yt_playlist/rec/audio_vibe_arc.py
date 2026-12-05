@@ -4,9 +4,9 @@ Only observed excerpts contribute. Classifiers and their within-excerpt source
 mappings remain independent of this policy.
 """
 import math
-from statistics import median_high
+from statistics import median, median_high
 
-VERSION = 'ordered-vibe-arc-1'
+VERSION = 'ordered-vibe-arc-2'
 FADE_PENALTY = .25
 
 
@@ -19,16 +19,17 @@ def ordered(samples):
 def fit(vibe, values):
     """Apply the existing arc heuristic after per-excerpt inference and mapping.
 
-    Calm/unobtrusive/easygoing fits retain the least suitable observation;
-    cathartic force retains its observed peak. Momentum and positivity can be
-    sustained or build, while a fade reduces their fit. These policies do not
-    imply that every vibe must change under every reversal.
+    Calm and unobtrusive fits retain the least suitable observation. Easygoing
+    fit uses the median, and cathartic force retains its observed peak. Momentum
+    and positivity can be sustained or build, while a fade reduces their fit.
     """
     if not values or any(type(value) not in (int, float) or not math.isfinite(value)
                          or not 0 <= value <= 1 for value in values):
         raise ValueError('Invalid audio-vibe arc scores')
-    if vibe in ('relax', 'concentrate', 'cruise'):
+    if vibe in ('relax', 'concentrate'):
         return min(values), 'weakest_excerpt'
+    if vibe == 'cruise':
+        return median(values), 'middle_excerpt'
     if vibe == 'release':
         return max(values), 'peak_excerpt'
     if vibe not in ('energize', 'uplift'):

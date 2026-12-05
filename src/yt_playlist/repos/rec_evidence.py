@@ -3,7 +3,7 @@ import datetime as dt
 import json
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.core.catalog_query import LIBRARY_TRACKS_SQL
+from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.core.listening_calendar import zone
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 

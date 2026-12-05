@@ -25,6 +25,25 @@ finish-args:
   # (no --filesystem, no --device, no --socket: everything else stays inside the sandbox)
 
 modules:
+  - name: chromaprint
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 fpcalc ${FLATPAK_DEST}/bin/fpcalc
+      - install -Dm644 source/LICENSE.md ${FLATPAK_DEST}/share/licenses/chromaprint/LICENSE.md
+    sources:
+      - type: archive
+        url: https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-fpcalc-1.6.0-linux-x86_64.tar.gz
+        sha256: 946dc3eade645eb835c8d163c6bb354e092239988bff190b9c42589e8d5cf00a
+        only-arches: [x86_64]
+      - type: archive
+        url: https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-fpcalc-1.6.0-linux-arm64.tar.gz
+        sha256: c8667f556f77d8ebbe08b75a968c0592bd2a67aaa696eff91715feb5083b1cd4
+        only-arches: [aarch64]
+      - type: archive
+        url: https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-1.6.0.tar.gz
+        sha256: 9d33482e56a1389a37a0d6742c376139fa43e3b8a63d29003222b93db2cb40da
+        dest: source
+
   # All pip dependencies, vendored as offline sources. Regenerate with ./generate-pip-sources.sh.
   - python3-requirements.json
 

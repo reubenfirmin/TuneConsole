@@ -118,34 +118,45 @@ def test_handoff_deadline_includes_slow_provider_reads(monkeypatch):
     assert client.calls == 1 and not bridge.sent
 
 
-def test_home_captures_intent_before_creation_finishes(store, monkeypatch):
+@pytest.mark.parametrize('mix_card', [False, True])
+def test_home_captures_intent_before_creation_finishes(store, monkeypatch, mix_card):
     import json
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from fastapi.testclient import TestClient
-    from tests.conftest import FakeClient
+    from tests.conftest import FakeClient, _track
+    from yt_playlist.core.bridge import playback_playlists
     from yt_playlist.web.app import create_app
 
     iid = store.accounts.upsert_account("Main", None, True)
-    client = FakeClient()
+    client = FakeClient(catalog={'v': _track('v', 'Song', 'Artist', 180)})
     app = create_app(store, lambda: {iid: client}, now_fn=lambda: 1)
     bridge = app.state.ctx.bridge
     sent = []
     bridge._send = sent.append
     entered, release = threading.Event(), threading.Event()
 
+    original_create = client.create_playlist
+
     def create(*args, **kwargs):
+        assert bridge.current_playback_intent() == 1
+        result = original_create(*args, **kwargs)
         entered.set()
         assert release.wait(5)
-        return {"new_ytm": "OLD", "pid": None, "added": 1}
+        return result
 
-    monkeypatch.setattr("yt_playlist.library.playlist_generated.create_generated_playlist", create)
+    monkeypatch.setattr(client, 'create_playlist', create)
     with TestClient(app, base_url="http://127.0.0.1") as web:
         with ThreadPoolExecutor(1) as pool:
-            saving = pool.submit(web.post, "/home/generate", data={"name": "Old", "tracks": json.dumps([{"video_id": "v"}])})
+            saving = pool.submit(web.post, "/home/generate", headers={'HX-Request': 'true'},
+                                 data={"name": "Old", "tracks": json.dumps([
+                                     {"video_id": "v", 'title': 'Song', 'artist': 'Artist'}]),
+                                       'mix_card': '1' if mix_card else '0'})
             try:
                 assert entered.wait(5)
+                assert not playback_playlists(bridge)  # The local save precedes mirror confirmation.
                 assert web.post("/play", json={"url": "https://music.youtube.com/watch?v=new"}).json()["ok"]
+                assert not playback_playlists(bridge)
             finally:
                 release.set()
             assert saving.result(5).status_code == 200

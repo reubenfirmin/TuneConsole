@@ -1,5 +1,6 @@
 """Setup wizard: identities, provider configuration, and local import connections."""
 import logging
+from datetime import datetime
 
 from yt_playlist.core.activity import activity_for
 from yt_playlist.controllers.account_configuration import AccountConfiguration, IdentityMissing, LastIdentity
@@ -9,7 +10,7 @@ from yt_playlist.controllers.identity_checks import IdentityChecks
 from urllib.parse import quote
 from html import escape
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from yt_playlist.library.takeout import TakeoutFormatError
@@ -17,7 +18,7 @@ from yt_playlist.library.spotify_data import SpotifyDataFormatError
 from yt_playlist.library.spotify_library import SpotifyLibraryFormatError
 from yt_playlist.library.spotify_transfer_composition import commands as transfer_commands
 from yt_playlist.controllers.spotify_transfer import TransferRejected
-from yt_playlist.providers import enrichment, lastfm, spotify
+from yt_playlist.providers import acoustid, discogs, enrichment, lastfm
 from yt_playlist.rec import album_descriptions
 from yt_playlist.web.identity_checks import build as identity_check_routes
 from yt_playlist.web.history_imports import HistoryImports
@@ -36,8 +37,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
     enrichment_config = EnrichmentConfiguration(store.settings, store.genres,
         wake=lambda: ctx.enrich_worker.trigger() if ctx.enrich_worker else None)
     description_config = DescriptionConfiguration(store.settings, store.album_notes,
-        lambda now: album_descriptions.settings(store, now), now=ctx.now_fn,
-        refresh=lambda: ctx.rec_worker.trigger_home_refresh() if ctx.rec_worker else None)
+        lambda now: album_descriptions.settings(store, now), now=ctx.now_fn)
 
     def command(target, *args, **kwargs):
         try:
@@ -51,24 +51,56 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         return [{"id": i.id, "label": i.label, "brand": i.brand_account_id or "",
                  "is_master": i.is_master} for i in store.accounts.get_accounts()]
 
+    def _provider_settings():
+        return {"enrichment": enrichment_config.query(), "lastfm_configured": lastfm.api_key(store) is not None,
+                "discogs_configured": discogs.available(store),
+                "acoustid_configured": acoustid.configured(store.settings),
+                "deepseek": album_descriptions.settings(store, ctx.now_fn())}
+
+    def _import_dates():
+        dates = {}
+        for source, key in (('spotify-library', 'spotify_library_imported_at'),
+                            ('spotify', 'spotify_imported_at'), ('takeout', 'takeout_imported_at')):
+            saved = store.settings.get_setting(key)
+            try:
+                dates[source] = datetime.fromtimestamp(float(saved)).date().isoformat() if saved else None
+            except (ValueError, OverflowError, OSError):
+                dates[source] = None
+        return dates
+
     def _setup_context(request, *, rows, master_idx, error=None, status_code=200):
         from yt_playlist.rec import home_preferences
         home_format = store.settings.get_setting('home_format')
         if home_format not in {*home_preferences.PANELS, 'both'}:
             home_format = home_preferences.default_format(store)
+        import_job = transfer.reports.current()
+        selection = (transfer.selection(import_job['source']) if import_job
+                     and import_job.get('status') not in {*ACTIVE_STATUSES, 'done'}
+                     and import_job.get('source') else None)
         return templates.TemplateResponse(request, "setup.html", {
             "rows": rows, "master_idx": master_idx, "error": error,
             "saved_identities": _saved_identities(),
             "configured": (setup.configured if setup else True),
             "home_format": home_format,
             "flash": request.query_params.get("flash"),
-            "enrichment": enrichment_config.query(),
-            "lastfm_configured": lastfm.api_key(store) is not None,
-            "deepseek": album_descriptions.settings(store, ctx.now_fn()),
-            "spotify_library_job": transfer.reports.current(),
+            **_provider_settings(),
+            "spotify_library_job": import_job,
+            'spotify_library_selection': selection,
             "spotify_history": store.history.spotify_history_stats(),
-            "spotify_legacy_unattributed": store.settings.get_setting('spotify_legacy_discovery_unattributed') == '1',
+            "takeout_history": store.history.takeout_history_stats(),
+            "import_dates": _import_dates(),
+            "history_import_statuses": {source: history_imports.status(source) for source in ('spotify', 'takeout')},
+            **request.app.state.local_music.setup_status(),
         }, status_code=status_code)
+
+    @router.get('/setup/import-summary')
+    def import_summary(request: Request):
+        return templates.TemplateResponse(request, '_partials/setup_import_summary.html', {
+            'import_dates': _import_dates(),
+            'spotify_history': store.history.spotify_history_stats(),
+            'takeout_history': store.history.takeout_history_stats(),
+            'spotify_library_job': transfer.reports.current(),
+        })
 
     @router.get("/setup")
     def setup_page(request: Request):
@@ -97,10 +129,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         return {**result, 'message': f'Removed identity "{label}".'}
 
     def _enrichment_panel(request):
-        return templates.TemplateResponse(request, "_partials/enrichment_panel.html", {
-            "enrichment": enrichment_config.query(),
-            "lastfm_configured": lastfm.api_key(store) is not None,
-            'deepseek': album_descriptions.settings(store, ctx.now_fn())})
+        return templates.TemplateResponse(request, "_partials/enrichment_panel.html", _provider_settings())
 
     @router.post("/setup/enrichment")
     async def setup_enrichment(request: Request):
@@ -111,7 +140,8 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         order = form.getlist("order")
         on = set(form.getlist("enabled"))
         try:
-            enrichment_config.save([{"name": n, "enabled": n in on} for n in order])
+            await activity_for(ctx).to_thread(enrichment_config.save,
+                [{"name": n, "enabled": n in on} for n in order])
         except ValueError:
             pass
         return _enrichment_panel(request)
@@ -120,9 +150,27 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
     async def deepseek_key(request: Request):
         key = str((await request.form()).get('key') or '').strip()
         try:
-            description_config.save(key=key, key_only=True)
+            await activity_for(ctx).to_thread(description_config.save, key=key, key_only=True)
         except ValueError:
             return Response(status_code=400)
+        return Response(status_code=204)
+
+    @router.post('/settings/acoustid-key')
+    def acoustid_key(key: str = Form(max_length=256)):
+        if not key.strip():
+            return Response(status_code=400)
+        store.settings.set_setting(acoustid.KEY, key.strip())
+        ctx.local_music.schedule_identification(reset=True)
+        return Response(status_code=204)
+
+    @router.post('/settings/discogs-token')
+    async def discogs_token(request: Request):
+        # Form validation errors can echo their input. Never put a token in an
+        # error response, including malformed/oversized submissions.
+        key = (await request.form()).get('key')
+        if not isinstance(key, str) or not 0 < len(key.strip()) <= 256:
+            return Response(status_code=400)
+        await activity_for(ctx).to_thread(enrichment_config.discogs_token, key)
         return Response(status_code=204)
 
     @router.post('/settings/deepseek')
@@ -131,7 +179,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         error, message = None, None
         try:
             disconnect = form.get('action') == 'disconnect'
-            configuration = description_config.save(key=str(form.get('key') or ''),
+            configuration = await activity_for(ctx).to_thread(description_config.save, key=str(form.get('key') or ''),
                 daily_limit=form.get('daily_limit', ''), enabled=form.get('enabled') == 'on',
                 disconnect=disconnect)
             message = ('Generation paused and the saved key removed. Existing descriptions are kept.'
@@ -166,7 +214,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
             for row in identities:
                 row["id"] = int(row["id"]) if row["id"] else None
             # The credential is the live extension pairing now, so no capture is passed here.
-            accounts.save(identities)
+            await activity_for(ctx).to_thread(accounts.save, identities)
         except ValueError as e:
             if wants_json:
                 return JSONResponse({"error": str(e)}, status_code=400)
@@ -199,28 +247,16 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         except SpotifyDataFormatError:
             return HTMLResponse(
                 '<p class="section-note">Could not find Spotify Extended Streaming History. '
-                'Upload the downloaded zip as-is, or one Streaming_History_Audio JSON file.</p>')
+                'Open the downloaded zip as-is, or one Streaming_History_Audio JSON file.</p>')
         except Exception:
             return HTMLResponse('<p class="section-note" role="alert">History import failed. Try again.</p>')
         if "error" in report:
             return HTMLResponse(f'<p class="section-note">{escape(report["error"])}</p>')
         return templates.TemplateResponse(
             request, "_partials/spotify_result.html", {"report": report, "seeded": seeded,
-                "spotify_history": store.history.spotify_history_stats(),
-                "spotify_legacy_unattributed": store.settings.get_setting('spotify_legacy_discovery_unattributed') == '1'},
-            headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML"})
-
-    @router.post('/import/spotify/remove')
-    async def remove_spotify_history(request: Request):
-        try:
-            report = await history_imports.remove_spotify()
-        except Exception:
-            return HTMLResponse('<p class="section-note" role="alert">History removal failed. Try again.</p>',
-                                status_code=500)
-        return templates.TemplateResponse(request, '_partials/spotify_removed.html', {
-            'removed': report,
-            'spotify_legacy_unattributed': store.settings.get_setting('spotify_legacy_discovery_unattributed') == '1'},
-            headers={'HX-Retarget': '#spotify-import-block', 'HX-Reswap': 'innerHTML'})
+                "spotify_history": store.history.spotify_history_stats()},
+            headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML",
+                     "HX-Trigger-After-Swap": "history-import-updated"})
 
     @router.get('/import/history/status')
     async def history_import_status(request: Request, source: str):
@@ -229,18 +265,12 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         status = history_imports.status(source)
         if 'application/json' in request.headers.get('accept', ''):
             return JSONResponse(status)
-        return HTMLResponse(f'<p class="section-note">{escape(status["message"])}</p>')
+        return templates.TemplateResponse(request, '_partials/setup_history_progress.html', {
+            'status': status,
+            'label': 'Spotify listening history' if source == 'spotify' else 'YouTube listening history',
+        })
 
-    # The versioned URL is intentional: setup.html is read from disk on every request, while
-    # Python modules remain loaded for the lifetime of the server. If TuneConsole is updated while
-    # open, a new form therefore gets a 404 from an old backend instead of silently producing an
-    # obsolete, summary-only report. The unversioned route remains for API compatibility.
     @router.post("/import/spotify-library")
-    @router.post("/import/spotify-library/v2")
-    @router.post("/import/spotify-library/v3")
-    @router.post("/import/spotify-library/v4")
-    @router.post("/import/spotify-library/v5")
-    @router.post("/import/spotify-library/v6")
     async def import_spotify_library_route(request: Request):
         async with request.form() as form:
             up = form.get("file")
@@ -268,44 +298,25 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
                 **selection,
             }, headers={"HX-Retarget": "#spotify-library-import-block", "HX-Reswap": "innerHTML"})
 
-    @router.post("/import/spotify-library/prepare")
-    async def spotify_library_prepare(request: Request):
+    @router.post("/import/spotify-library/start")
+    async def spotify_library_start(request: Request):
         form = await request.form()
-        job = command(transfer.prepare, form.get('selection_token'), form.get('identity_id'),
+        # Reject an already-consumed selection immediately. The writer command
+        # repeats validation before mutation; it never queues stale UI work
+        # behind the provider call currently importing that selection.
+        command(transfer.snapshot, form.get('selection_token'))
+        job = await activity_for(ctx).to_thread(command, transfer.start, form.get('selection_token'), form.get('identity_id'),
                       form.getlist('playlist_index'), form.get('include_albums') == 'on')
         return templates.TemplateResponse(
             request, "_partials/spotify_library_status.html", {"job": job},
             headers={"HX-Retarget": "#spotify-library-import-block", "HX-Reswap": "innerHTML"})
-
-    @router.get("/import/spotify-library/preview/{token}")
-    def spotify_library_preview(request: Request, token: str):
-        return templates.TemplateResponse(request, "spotify_library_preview.html",
-                                          command(transfer.preview, token))
-
-    @router.post("/import/spotify-library/confirm")
-    async def spotify_library_confirm(request: Request):
-        form = await request.form()
-        token = form.get("preview_token")
-        snapshot = command(transfer.snapshot, token, 'ready')
-        actions = [(form.get(f'album_action_{i}', 'save'), form.get(f'album_choice_{i}'))
-                   for i in range(len(snapshot['prepared']['albums']))]
-        command(transfer.confirm, token, actions)
-        return RedirectResponse("/#notices", status_code=303)
-
-    @router.post("/import/spotify-library/cancel")
-    async def spotify_library_cancel(request: Request):
-        form = await request.form()
-        token = form.get("preview_token")
-        command(transfer.cancel, token)
-        return RedirectResponse("/setup?tab=import", status_code=303)
 
     @router.get("/import/spotify-library/status")
     def spotify_library_status(request: Request):
         job = transfer.reports.current()
         if not job:
             return Response(status_code=204)
-        redirect = (f"/import/spotify-library/preview/{job['preview_token']}" if job["status"] == "preview"
-                    else "/#notices" if job["status"] == "done" else None)
+        redirect = "/import/spotify-library/report" if job["status"] == "done" else None
         return templates.TemplateResponse(
             request, "_partials/spotify_library_status.html", {"job": job},
             headers={"HX-Redirect": redirect} if redirect else None)
@@ -322,51 +333,21 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
     def spotify_library_report(request: Request):
         job = transfer.reports.current()
         if not job or job.get("status") != "done" or not isinstance(job.get("report"), dict):
-            return RedirectResponse("/setup?tab=import", status_code=303)
-        details = job["report"].get("details") or {}
-        for index, item in enumerate(details.get("albums") or []):
-            item["report_index"] = index
-            if not item.get("spotify_url"):
-                item["spotify_url"] = "https://open.spotify.com/search/" + quote(
-                    f"{item.get('title', '')} {item.get('artist', '')}", safe="")
-                item["spotify_link_is_search"] = True
-        for item in details.get("unmatched_tracks") or []:
-            if not item.get("spotify_url"):
-                item["spotify_url"] = "https://open.spotify.com/search/" + quote(
-                    f"{item.get('title', '')} {item.get('artist', '')}", safe="")
-                item["spotify_link_is_search"] = True
+            return RedirectResponse("/setup?tab=import&source=spotify-library", status_code=303)
+        from yt_playlist.library.spotify_transfer_policy import result_rows, failure_rows
         return templates.TemplateResponse(request, "spotify_library_report.html", {
-            "job": job, "report": job["report"],
-            "spotify_error": request.query_params.get("spotify_error"),
+            "job": job, "report": job["report"], 'rows': result_rows(job['report']),
+            'failures': failure_rows(job['report']),
         })
 
-    @router.post("/import/spotify-library/find-album-candidates")
-    async def spotify_library_find_candidates(request: Request):
-        form = await request.form()
-        album_index = form.get('album_index')
-
-        error = await activity_for(ctx).to_thread(command, transfer.find, album_index)
-        target = (f'/import/spotify-library/report?spotify_error={quote(error)}' if error else
-                  f'/import/spotify-library/report#album-{album_index}')
-        return RedirectResponse(target, status_code=303)
-
-    @router.post("/import/spotify-library/resolve-album")
-    async def spotify_library_resolve_album(request: Request):
-        form = await request.form()
-        album_index, browse_id = form.get('album_index'), (form.get('browse_id') or '').strip()
-
-        error = await activity_for(ctx).to_thread(command, transfer.resolve, album_index, browse_id)
-        target = f'/import/spotify-library/report?spotify_error={quote(error)}' if error else '/import/spotify-library/report'
-        return RedirectResponse(target, status_code=303)
-
-    @router.get("/import/spotify-library/spotify-thumbnail")
-    def spotify_library_thumbnail(url: str):
-        with spotify.access(store):
-            thumbnail = spotify.thumbnail(url)
-        if not thumbnail:
+    @router.get('/import/spotify-library/unimported.csv')
+    def spotify_library_unimported():
+        from yt_playlist.library.spotify_transfer_policy import failure_spreadsheet
+        job = transfer.reports.current()
+        if not job or job.get('status') != 'done' or not isinstance(job.get('report'), dict):
             return Response(status_code=404)
-        return RedirectResponse(thumbnail, status_code=307,
-                                headers={"Cache-Control": "private, max-age=86400"})
+        return Response(failure_spreadsheet(job['report']), media_type='text/csv; charset=utf-8',
+                        headers={'Content-Disposition': 'attachment; filename="spotify-unimported.csv"'})
 
     @router.post("/import/spotify-library/dismiss")
     def dismiss_spotify_library_notice():
@@ -374,13 +355,15 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         return Response(status_code=200)
 
     @router.post("/import/spotify-library/delete-report")
-    def delete_spotify_library_report():
-        command(transfer.delete)
-        return RedirectResponse("/setup?tab=import", status_code=303)
+    async def delete_spotify_library_report():
+        if transfer.reports.lock.locked():
+            raise HTTPException(409, 'Wait for the current Spotify import to finish')
+        await activity_for(ctx).to_thread(command, transfer.delete)
+        return RedirectResponse("/setup?tab=import&source=spotify-library", status_code=303)
 
     @router.post("/import/takeout")
     async def import_takeout_route(request: Request):
-        # Google Takeout watch-history upload (#61). Everything is processed locally: the file
+        # Google Takeout watch-history import (#61). Everything is processed locally: the file
         # is parsed in this request and never leaves the machine. Unmatched artists with enough
         # plays seed the discovery pool automatically (the min-plays gate filters one-off noise).
         async with request.form() as form:
@@ -410,6 +393,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         # usable for a retry.
         return templates.TemplateResponse(
             request, "_partials/takeout_result.html", {"report": report, "seeded": n},
-            headers={"HX-Retarget": "#takeout-import-block", "HX-Reswap": "innerHTML"})
+            headers={"HX-Retarget": "#takeout-import-block", "HX-Reswap": "innerHTML",
+                     "HX-Trigger-After-Swap": "history-import-updated"})
 
     return router

@@ -5,13 +5,13 @@ from dataclasses import dataclass, astuple, fields
 import time
 import uuid
 
-from yt_playlist.core import recommendation_chunks, recommendation_pools as pools
+from yt_playlist.repos import recommendation_chunks, recommendation_pool_membership
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
 from yt_playlist.core.db_checkpoint import checkpoint_wal, deferred_autocheckpoint
 from yt_playlist.core.db_diagnostics import database_operation
 from yt_playlist.core.db_writes import reserved_write
-from yt_playlist.core.recommendation_build_state import builds_with_pool, stage_pool
-from yt_playlist.core.recommendation_custody import retain, release
+from yt_playlist.repos.recommendation_build_state import builds_with_pool, stage_pool
+from yt_playlist.repos.recommendation_custody import retain, release
 from yt_playlist.core.recommendation_plan import (
     BATCH_ROWS, Build, Framing, MAX_PLAN_BYTES, MAX_SLOTS, OUTPUT_BATCH_ROWS, Output, Plan,
     SLOT_BATCH_ROWS, Slot, finite as _finite, validate,
@@ -50,10 +50,11 @@ def _touch(conn, build):
 
 def _create(conn, plan, digest):
     token = uuid.uuid4().hex
-    generation = conn.execute('INSERT INTO recommendation_generations(external_key,policy_version,'
-        'group_generation_id,output_digest,bundle_required,input_revision,revision_reason,created_at,build_owner,build_expires_at) '
-        'VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id', (plan.external_key, plan.policy_version, plan.group_generation_id,
-        digest, int(plan.framing is not None), plan.input_revision, 'legacy_not_recorded' if plan.input_revision is None else None,
+    generation = conn.execute('INSERT INTO recommendation_generations(external_key,'
+        'output_digest,bundle_required,input_revision,revision_reason,created_at,build_owner,build_expires_at) '
+        'VALUES (?,?,?,?,?,?,?,?) RETURNING id', (plan.external_key, digest,
+        int(plan.framing is not None), plan.input_revision,
+        'legacy_not_recorded' if plan.input_revision is None else None,
         plan.created_at, token, time.time() + LEASE_SECONDS)).fetchone()[0]
     counts = Counter(slot.surface for slot in plan.slots)
     files = Counter(output.surface for output in plan.outputs)
@@ -85,9 +86,9 @@ def claim(repo, plan, digest, *, owner=None):
 
 
 def _create_pool(conn, prepared):
-    return conn.execute('INSERT INTO recommendation_pools(pool_key,policy_version,'
-        'input_fingerprint,content_digest,purpose,eligible_count) VALUES (?,?,?,?,?,?) RETURNING id',
-        (prepared.pool_key, prepared.policy_version, prepared.input_fingerprint,
+    return conn.execute('INSERT INTO recommendation_pools(pool_key,'
+        'input_fingerprint,content_digest,purpose,eligible_count) VALUES (?,?,?,?,?) RETURNING id',
+        (prepared.pool_key, prepared.input_fingerprint,
          prepared.content_digest, prepared.purpose, len(prepared.candidates))).fetchone()[0]
 
 
@@ -99,7 +100,7 @@ def begin_pool(repo, build, prepared):
         if row is None:
             identity = _create_pool(conn, prepared)
             stage_pool(conn, build.generation_id, identity)
-            pools.append(conn, identity, prepared.candidates[:BATCH_ROWS], 0)
+            recommendation_pool_membership.append(conn, identity, prepared.candidates[:BATCH_ROWS], 0)
             count = min(BATCH_ROWS, len(prepared.candidates))
             sealed = False
         else:
@@ -183,7 +184,7 @@ def cleanup(repo):
 
 
 def _retiring_generation(conn):
-    from yt_playlist.core.recommendation_custody import HOME_GENERATIONS
+    from yt_playlist.repos.recommendation_custody import HOME_GENERATIONS
 
     return conn.execute('SELECT g.id,g.status FROM recommendation_generations g WHERE NOT EXISTS('
         'SELECT 1 FROM recommendation_generation_surfaces s WHERE s.generation_id=g.id AND s.selected=1) '
@@ -205,7 +206,7 @@ def retirement_pending(conn):
 
 @contextmanager
 def _retirement_write(repo, checkpoint):
-    """Wait for another writer outside ServingLock; commit one short prefix."""
+    """Reserve outside the connection lock and commit one short prefix."""
     committed = deferred = False
     try:
         with reserved_write(repo._store):

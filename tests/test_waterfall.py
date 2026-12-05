@@ -1,6 +1,7 @@
 """The enrichment waterfall harness: ordering/fill, logging, MBID hand-off, conflicts, control flow."""
 import io
 import json
+import time
 import urllib.error
 
 import pytest
@@ -51,27 +52,26 @@ def test_first_in_order_fills_and_disagreement_is_recorded(store):
     # first provider in order wins the canonical fill
     assert store.tracks.get_track_enrichment(t["id"]) == ("Electronic", "1995")
     # genre disagreement recorded (year agrees -> no year conflict)
-    rows = store.enrichment_reports.unresolved_conflicts_for_playlist  # exists
-    c = store.conn.execute("SELECT field, candidates FROM enrichment_conflict WHERE track_id=?",
-                           (t["id"],)).fetchall()
-    assert len(c) == 1 and c[0]["field"] == "genre"
-    logged = store.conn.execute(
-        "SELECT provider, field, value FROM enrichment_log WHERE track_id=? ORDER BY id",
-        (t["id"],)).fetchall()
-    assert ("musicbrainz", "genre", "Electronic") in [tuple(r) for r in logged]
-    assert ("discogs", "genre", "Art Pop") in [tuple(r) for r in logged]
-    assert ("musicbrainz", "year", "1995") in [tuple(r) for r in logged]
-    assert ("discogs", "year", "1995") in [tuple(r) for r in logged]
+    reports = store.enrichment_reports
+    assert reports.outstanding_conflicts() == 1
+    conflict = reports.enrichment_conflict_detail(t['id'], 'genre')
+    assert conflict['field'] == 'genre'
+    for finding in ({'provider': 'musicbrainz', 'value': 'Electronic'}, {'provider': 'discogs', 'value': 'Art Pop'}):
+        assert finding in [{key: row[key] for key in ('provider', 'value')} for row in conflict['candidates']]
+        assert finding in reports.repository.provider_findings(t['id'], 'genre')
+    years = reports.repository.provider_findings(t['id'], 'year')
+    assert {'provider': 'musicbrainz', 'value': '1995'} in years
+    assert {'provider': 'discogs', 'value': '1995'} in years
 
 
 @pytest.mark.parametrize('first,later', [('Rock', 'Psychedelic Rock'), ('Psychedelic Rock', 'Rock')])
-def test_supported_subgenre_wins_over_parent_across_provider_order(store, first, later):
+def test_reported_parent_is_shared_agreement_across_provider_order(store, first, later):
     track = _track(store)
     mb = FakeProv('musicbrainz', {'Hyperballad': {'genre': first}})
     lf = FakeProv('lastfm', {'Hyperballad': {'genre': later}})
     _run(store, [track], [mb, lf], _cfg(('musicbrainz', True), ('lastfm', True)))
-    assert store.tracks.get_track_enrichment(track['id'])[0] == 'Psychedelic Rock'
-    assert store.conn.execute('SELECT COUNT(*) FROM enrichment_conflict').fetchone()[0] == 0
+    assert store.tracks.get_track_enrichment(track['id'])[0] == 'Rock'
+    assert store.enrichment_reports.outstanding_conflicts() == 0
 
 
 def test_sibling_genres_still_follow_provider_order_and_record_disagreement(store):
@@ -80,7 +80,7 @@ def test_sibling_genres_still_follow_provider_order_and_record_disagreement(stor
     lf = FakeProv('lastfm', {'Hyperballad': {'genre': 'Dub Techno'}})
     _run(store, [track], [mb, lf], _cfg(('musicbrainz', True), ('lastfm', True)))
     assert store.tracks.get_track_enrichment(track['id'])[0] == 'Acid Techno'
-    assert store.conn.execute('SELECT COUNT(*) FROM enrichment_conflict').fetchone()[0] == 1
+    assert store.enrichment_reports.outstanding_conflicts() == 1
 
 
 def test_mbid_from_first_provider_is_visible_to_later_one(store):
@@ -103,8 +103,7 @@ def test_numeric_within_tolerance_does_not_conflict(store):
     dz = FakeProv("deezer", {"Hyperballad": {"bpm": 120.0}})
     ab = FakeProv("acousticbrainz", {"Hyperballad": {"bpm": 121.0}})
     _run(store, [t], [dz, ab], _cfg(("deezer", True), ("acousticbrainz", True)))
-    assert store.conn.execute("SELECT COUNT(*) n FROM enrichment_conflict WHERE track_id=?",
-                              (t["id"],)).fetchone()["n"] == 0
+    assert store.enrichment_reports.outstanding_conflicts() == 0
 
 
 def test_disabled_provider_is_skipped(store):
@@ -179,3 +178,119 @@ def test_real_provider_request_outcome_controls_completion_and_retains_audit(sto
     attempts = store.enrichment_state.enrichment_attempts(identity_key("Hyperballad", "Bjork"))
     assert attempts["musicbrainz"]["status"] == ("no_match" if checked else "retry")
     assert attempts["musicbrainz"]["fields"] == {}
+
+
+@pytest.mark.parametrize('runtime', [False, True])
+def test_musicbrainz_retry_votes_against_reused_ranked_track_tags(store, runtime):
+    if runtime:
+        store.settings.set_setting('metadata_runtime_active', '1')
+    store.genres.configure_catalog()
+    track = _track(store)
+    now = time.time()
+
+    class RecoveringMusicBrainz(FakeProv):
+        def probe(self, track, store):
+            self.calls.append(track['title'])
+            if len(self.calls) == 1:
+                raise urllib.error.HTTPError('https://musicbrainz.org/ws/2/recording', 503,
+                                             'busy', {}, None)
+            return EnrichmentResult(self.name, {}, genre_tags=('Trip Hop', 'Electronic'))
+
+    class RankedLastFm(FakeProv):
+        def probe(self, track, store):
+            self.calls.append(track['title'])
+            return EnrichmentResult(self.name, {}, genre_tags=('Rock', 'Electronic'))
+
+    mb, lastfm = RecoveringMusicBrainz('musicbrainz'), RankedLastFm('lastfm')
+    config = _cfg(('musicbrainz', True), ('lastfm', True))
+    registry = {'musicbrainz': mb, 'lastfm': lastfm}
+    first = run_waterfall(store, [track], config, lambda _event: None, registry=registry,
+                          now_fn=lambda: now)
+    assert first == []
+    assert store.tracks.get_track_enrichment(track['id'])[0] == 'Rock'
+    recording_id = store.tracks.catalog_subject(track['id'])['recording_id']
+    saved = store.enrichment_state.enrichment_provider_state(recording_id)['lastfm']
+    assert saved['genre_tags'] == ('Rock', 'Electronic')
+    assert saved['run_id']
+
+    second = run_waterfall(store, [track], config, lambda _event: None, registry=registry,
+                           now_fn=lambda: now + 31, reuse_completed=True)
+    assert second == [track['id']]
+    assert mb.calls == ['Hyperballad', 'Hyperballad']
+    assert lastfm.calls == ['Hyperballad']
+    assert store.tracks.get_track_enrichment(track['id'])[0] == 'Electronic'
+    if not runtime:
+        assert store.enrichment.repository.genre_refresh_input(recording_id)['source'] == 'musicbrainz'
+    assert store.enrichment_reports.outstanding_conflicts() == 0
+
+
+@pytest.mark.parametrize('runtime', [False, True])
+@pytest.mark.parametrize('old_provider_fails', [False, True])
+def test_new_musicbrainz_coverage_rechecks_older_answer_without_ranked_tags(
+        store, monkeypatch, runtime, old_provider_fails):
+    if runtime:
+        store.settings.set_setting('metadata_runtime_active', '1')
+    store.genres.configure_catalog()
+    track = _track(store)
+    now = time.time()
+    legacy = {'active': True}
+
+    class RankedLastFm(FakeProv):
+        def probe(self, track, store):
+            self.calls.append(track['title'])
+            if len(self.calls) > 1:
+                legacy['active'] = False
+            if old_provider_fails and len(self.calls) == 2:
+                raise urllib.error.HTTPError('https://ws.audioscrobbler.com/2.0/', 503,
+                                             'busy', {}, None)
+            return EnrichmentResult(self.name, {}, genre_tags=('Rock', 'Electronic'))
+
+    class RankedMusicBrainz(FakeProv):
+        def probe(self, track, store):
+            self.calls.append(track['title'])
+            return EnrichmentResult(self.name, {}, genre_tags=('Trip Hop', 'Electronic'))
+
+    lastfm, mb = RankedLastFm('lastfm'), RankedMusicBrainz('musicbrainz')
+    assert run_waterfall(store, [track], _cfg(('lastfm', True)), lambda _event: None,
+                         registry={'lastfm': lastfm}, now_fn=lambda: now) == [track['id']]
+    recording_id = store.tracks.catalog_subject(track['id'])['recording_id']
+    store.enrichment_queue.mark_recordings_enriched([recording_id], now)
+    real_state = store.enrichment_state.enrichment_provider_state
+
+    def old_state(*args, **kwargs):
+        saved = real_state(*args, **kwargs)
+        if legacy['active'] and kwargs.get('include_previous') and 'lastfm' in saved:
+            saved['lastfm'].pop('genre_tags', None)
+            saved['lastfm'].pop('run_id', None)
+        return saved
+
+    monkeypatch.setattr(store.enrichment_state, 'enrichment_provider_state', old_state)
+    config = _cfg(('musicbrainz', True), ('lastfm', True))
+    registry = {'musicbrainz': mb, 'lastfm': lastfm}
+    coverage = {**track, 'provider_jobs': ['musicbrainz']}
+    completed = run_waterfall(store, [coverage], config, lambda _event: None,
+                              registry=registry, now_fn=lambda: now + 31, reuse_completed=True)
+    queued = lambda: store.conn.execute(
+        "SELECT queued FROM enrichment_provider_state WHERE recording_id=? AND provider='lastfm'",
+        (recording_id,)).fetchone()[0]
+    if old_provider_fails:
+        assert completed == []
+        assert queued() == 1
+        for provider in ('musicbrainz', 'lastfm'):
+            store.conn.execute("INSERT INTO enrichment_provider_config(provider,fingerprint,status) "
+                               "VALUES (?,'test','available') ON CONFLICT(provider) DO UPDATE SET "
+                               "fingerprint='test',status='available'", (provider,))
+        store.conn.commit()
+        due = store.enrichment_queue.next_enrich_batch(40, providers=['musicbrainz', 'lastfm'],
+                                                       now=now + 62)
+        assert any(row['recording_id'] == recording_id for row in due)
+        jobs = store.enrichment_state.enrichment_provider_jobs(recording_id)
+        assert jobs == ['lastfm']
+        completed = run_waterfall(store, [{**track, 'provider_jobs': jobs}], config,
+                                  lambda _event: None, registry=registry,
+                                  now_fn=lambda: now + 62, reuse_completed=True)
+    assert completed == [track['id']]
+    assert queued() == 0
+    assert mb.calls == ['Hyperballad']
+    assert lastfm.calls == ['Hyperballad'] * (3 if old_provider_fails else 2)
+    assert store.tracks.get_track_enrichment(track['id'])[0] == 'Electronic'

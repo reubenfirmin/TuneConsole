@@ -1,0 +1,40 @@
+{% from '_macros.html' import sort_indicator %}
+{% from '_partials/thumbnails.html' import playlist_thumbnail, play_icon %}
+{% macro pl_row(show_created=False, selectable=True) %}
+<tr :data-playlist-id="r.id" :class="{ selrow: sel[r.id] }">
+  {% if selectable %}<td class="selcell" @click="rowCheck(r, $event)">
+    <input type="checkbox" :checked="sel[r.id]" @click.stop="rowCheck(r, $event)"></td>{% endif %}
+  <td class="playlist-art-cell">
+    {% call playlist_thumbnail('r.thumbnail', 'r.title', dynamic=true) %}
+      <a class="pl-play" target="_self" :href="r.is_video ? '/?tv_playlist=' + r.id + '#tv' : playlistUrl(r.id)"
+         @click="if (!r.is_video) { $event.preventDefault(); tcPlayPlaylist(r.id).catch(error => console.debug('[Playlist playback]', error)); }"
+         :title="r.is_video ? 'Play on TV' : 'Play ' + r.title" :aria-label="r.is_video ? 'Play ' + r.title + ' on TV' : 'Play ' + r.title">{{ play_icon() }}</a>
+    {% endcall %}
+  </td>
+  <td class="playlist-title-cell">
+    <a class="ptitle" :href="playlistUrl(r.id)" x-text="r.title" title="Open in TuneConsole"></a>
+    {% if show_created %}<small class="playlist-created" x-text="'Created ' + fmtLast(r.created)"></small>{% endif %}
+    <small class="playlist-playback" x-text="r.last == null ? 'No recorded playlist listening' : 'Last listened ' + fmtLast(r.last)"></small>
+  </td>
+  {% if has_groups %}<td><span class="gtag" x-show="r.group" :title="r.group"><span class="gtag-label" x-text="r.group"></span></span></td>{% endif %}
+  <td class="num mono" x-text="r.count"></td>
+  <td class="num lastcol" x-text="r.last == null ? 'No recorded listen' : fmtLast(r.last)"></td>
+  <td class="pl-activity-cell">
+    <span class="pl-activity" role="img" :title="activityLabel(r)" :aria-label="activityLabel(r)">
+      <i :style="{ '--heat': activity(r) }"></i>
+    </span>
+  </td>
+</tr>
+{% endmacro %}
+
+{% macro pl_head(sortable=False, selectable=True) %}
+<thead><tr>
+  {% if selectable %}<th class="col-action" aria-label="Select"></th>{% endif %}
+  <th class="col-thumb" aria-label="Cover"></th>
+  {% for label, key, cls in [('Playlist', 'title', ''), ('Group', 'group', 'col-group'), ('Songs', 'count', 'num col-count'), ('Last played', 'last', 'num col-last'), ('Activity', 'listens', 'col-length')] %}
+  {% if key != 'group' or has_groups %}
+  <th class="{{ cls }}{% if sortable %} sorth{% endif %}"{% if sortable %} tabindex="0" role="button" @click="sortBy('{{ key }}')" @keydown.enter.prevent="sortBy('{{ key }}')" @keydown.space.prevent="sortBy('{{ key }}')"{% endif %}{% if key == 'last' %} title="Most recent recorded playback from this playlist. Partial listening counts; playing its songs elsewhere does not."{% elif key == 'listens' %} title="Playlist listening sessions, including partial listens. A context change or 30 minutes without playback starts a new session; track changes and repeated reports do not."{% endif %}>{{ label }}{% if sortable %}{{ sort_indicator(key) }}{% endif %}</th>
+  {% endif %}
+  {% endfor %}
+</tr></thead>
+{% endmacro %}

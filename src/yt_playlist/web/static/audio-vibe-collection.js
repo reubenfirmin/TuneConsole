@@ -47,7 +47,8 @@ async function request(url, body) {
   requests.add(controller);
   try {
     const response = await fetch(url, {signal: controller.signal,
-      ...(body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {})});
+      headers: {'Accept': 'application/json', ...(body ? {'Content-Type': 'application/json'} : {})},
+      ...(body ? {method: 'POST', body: JSON.stringify(body)} : {})});
     if (!response.ok) {
       const error = Error(`Vibe request failed (HTTP ${response.status}).`);
       error.status = response.status;

@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from yt_playlist.core import collection_recovery, spotify_job_state
-from yt_playlist.core.migrations.playlist_document_storage import RETIRED
+from yt_playlist.core import collection_recovery
+from yt_playlist.repos import spotify_job_state
 from yt_playlist.web.spotify_import import load_job, save_job
 
 
@@ -27,7 +27,7 @@ def test_stale_import_completion_cannot_replace_report_or_change_account(store):
         save_job(store,{'status':'running','identity_id':999})
 
 
-def test_current_recipe_facets_follow_merge_while_capture_and_backup_remain(store,tmp_path):
+def test_current_recipe_facets_follow_merge_while_capture_remains(store):
     recipe = {'facets':{'genres':['synth pop','Unknown captured','synth pop'],'eras':['1990']}}
     store.playlist_recipes.set_recipe('PLAYLIST',recipe,3)
     before = store.playlist_recipes.repository.document_facts('recipes', 'PLAYLIST')['header']
@@ -39,10 +39,6 @@ def test_current_recipe_facets_follow_merge_while_capture_and_backup_remain(stor
     assert collection_recovery.read(before['recovery_filename'],before['recovery_digest'],before['recovery_bytes'],
                                     kind='playlist-recipe',owner=before['id'])==recipe
     store.playlist_recipes.set_cluster_canvas('PLAYLIST','canvas',5)
-    store.conn.execute('BEGIN')
-    manifest = collection_recovery.export(store.conn,tmp_path/'backup')
-    store.conn.rollback()
-    collection_recovery.restore(store.conn,manifest)
     assert store.playlist_recipes.get_cluster_canvas('PLAYLIST')=='canvas'
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 
@@ -53,12 +49,14 @@ def test_explicit_null_recipe_fields_and_empty_canvas_remain_distinct(store):
     assert store.playlist_recipes.get_recipe('EMPTY')=={'media':None,'facets':None}
     assert store.playlist_recipes.get_cluster_canvas('EMPTY')==''
     assert store.playlist_recipes.get_recipe_created_ats()=={'EMPTY':None}
-    placeholders = ','.join('?' for _ in RETIRED)
-    assert not store.conn.execute(f'SELECT 1 FROM sqlite_schema WHERE name IN ({placeholders})', RETIRED).fetchone()
+    retired = ('playlist_recipe_facets', 'rec_recipes', 'cluster_canvas', 'recipe_artists',
+               'recipe_genres', 'recipe_unresolved_artists', 'recipe_unresolved_genres')
+    placeholders = ','.join('?' for _ in retired)
+    assert not store.conn.execute(f'SELECT 1 FROM sqlite_schema WHERE name IN ({placeholders})', retired).fetchone()
 
 
 def test_recording_alias_rekeys_saved_documents_and_preserves_unknown_formats(store):
-    from yt_playlist.core import catalog
+    from yt_playlist.repos import catalog_writes as catalog
     first = store.tracks.upsert_track('one','One','Artist',None,100)
     second = store.tracks.upsert_track('two','Two','Artist',None,100)
     old = store.tracks.catalog_subject(first)['identity_key']

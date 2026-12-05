@@ -3,14 +3,17 @@ from contextlib import contextmanager
 import hashlib
 import json
 
-from yt_playlist.core import album_note_outputs, clicked_pool_policy, home_outputs, json_cache, listening_outputs, recommendation_reports as reports
+from yt_playlist.core import clicked_pool_policy, home_outputs, json_cache, listening_outputs, recommendation_reports as reports
+from yt_playlist.repos import album_note_outputs
 from yt_playlist.core.proposal_codec import encode_proposals
-from yt_playlist.core.recommendation_work import finite
+from yt_playlist.core.worker_coordinator import finalize
+from yt_playlist.repos.recommendation_work import finite
 
 
 def _retired_surface(surface):
     return surface.startswith('model_pair:') or surface in {
-        'model_live_comparison', 'model_listening_monitor', 'model_album_assignment', 'model_live_report'}
+        'model_live_comparison', 'model_listening_monitor', 'model_album_assignment', 'model_live_report',
+        'home_prepared', 'home_tuned', 'home_choice'}
 
 
 class RecommendationProposals:
@@ -51,7 +54,7 @@ class RecommendationProposals:
                 for position, part in enumerate(prepared.parts):
                     key = str(position)
                     integrity = self.files.describe(part)
-                    identity = self.report_repository.reserve_file(surface, key, integrity)
+                    identity = finalize(self.report_repository.reserve_file, surface, key, integrity)
                     reference = self.files.publish_reserved(identity, part, expected=integrity)
                     durable.append((surface, key, *reference))
                     file_ids.append(identity)
@@ -104,7 +107,7 @@ class RecommendationProposals:
         return self.repository.library_taste_summary()
 
     def publish_library_taste_summary(self, summary, now):
-        self.repository.publish_library_taste_summary(summary, now)
+        finalize(self.repository.publish_library_taste_summary, summary, now)
 
     def revisit_remaining(self):
         return self.repository.revisit_remaining()
@@ -151,6 +154,12 @@ class RecommendationProposals:
     def choice_refresh_inputs(self):
         return self.repository.choice_refresh_inputs()
 
+    def recurring_choice_publication(self):
+        return self.repository.recurring_choice_publication()
+
+    def display_publication_id(self, surface):
+        return self.repository.display_publication_id(surface)
+
     def group_checkpoint(self):
         return self.repository.group_checkpoint()
 
@@ -166,7 +175,7 @@ class RecommendationProposals:
     def discard_learned_outputs(self):
         return self.repository.discard_learned_outputs()
 
-    def publish_prepared_home(self, payload, now, *, surface='home_prepared', input_revision=None):
+    def publish_prepared_home(self, payload, now, *, surface, input_revision=None):
         if _retired_surface(surface):
             raise ValueError('Retired recommendation surface')
         if surface in clicked_pool_policy.SURFACES:
@@ -178,7 +187,7 @@ class RecommendationProposals:
         return self.repository.publish_prepared_home(payload, now, surface=surface, input_revision=input_revision)
 
     @contextmanager
-    def prepare_home(self, payload, now, *, surface='home_prepared'):
+    def prepare_home(self, payload, now, *, surface):
         """Reserve and write display files before a guarded SQL publication."""
         with self.files.retained():
             yield self.home.prepare(surface, payload, now)

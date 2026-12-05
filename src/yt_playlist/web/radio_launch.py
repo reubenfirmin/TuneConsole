@@ -72,7 +72,7 @@ class RadioLaunch:
             saved = (self.persistence.load() if reader is None else self.persistence.view(reader)) or {}
         except (ValueError, KeyError, TypeError):
             saved = {}
-        active = bool(saved.get('playlist') and playing.get('playlist_ytm_id') == saved['playlist']
+        active = bool((saved.get('app_owned') or saved.get('playlist') and playing.get('playlist_ytm_id') == saved['playlist'])
                       and not saved.get('stopped'))
         return saved_view(saved, active=active)
 
@@ -89,16 +89,17 @@ class RadioLaunch:
         seed = (seeds[0] if seeds else candidates.by_video.get(seed_video_id) if seed_video_id
                 else next(iter(candidates.seed_offer(1)), None))
         if seed is None and seed_video_id:
-            # A previously offered upload may outlive the prepared pool that contained it.
+            # A previously offered video may outlive the prepared pool that contained it.
             row = self.store.radio_catalog.details([seed_video_id]).get(seed_video_id)
             if row:
                 seed = dict(row)
         if seed is not None and not seeds:
-            seed = next(iter(eligible_seeds(self.store, [seed], self.now_fn())), None)
+            seed = next(iter(eligible_seeds(self.store, [seed], self.now_fn(),
+                                            automatic=not seed_video_id or bool(menu_id))), None)
             if seed is not None:
                 candidates.retain([seed])
         if seed is None:
-            seed = next(iter(eligible_seeds(self.store, candidates.seed_offer(1), self.now_fn())), None)
+            seed = next(iter(eligible_seeds(self.store, candidates.seed_offer(1), self.now_fn(), automatic=True)), None)
         if seed is None:
             return None
         return self._session(candidates, client, identity, day, seeds or [seed], playlist_id, menu_id,
@@ -109,12 +110,15 @@ class RadioLaunch:
         seeds = list(source_queue or ())
         if playlist_id is None:
             offered = next((track for track in offer or () if track['video_id'] == seed_video_id), None)
-            selected = reader.radio_catalog.launch_seed(seed_video_id)
+            selected = (reader.rec_eligibility.offered_tracks([seed_video_id]).get(seed_video_id)
+                        if offered else reader.radio_catalog.launch_seed(seed_video_id))
             if selected is None:
                 return None
             resolved = eligible_seeds(reader, [offered or {**selected, 'video_id': seed_video_id}], self.now_fn(),
-                                      current={seed_video_id: selected})
+                                      current={seed_video_id: selected}, automatic=offered is not None)
             if not resolved:
+                if offered is not None:
+                    return None
                 raise ValueError('Choose a currently playable On Air song.')
             candidates = RestoredCandidates(self.store, self.now_fn, {}, factory, initial_queue=True)
             candidates.retain(resolved)
@@ -125,7 +129,7 @@ class RadioLaunch:
         if not seeds:
             return None
         maximum = rec_params.max_track_duration_s(reader)
-        preferred = reader.tracks.preferred_playback_uploads(t['video_id'] for t in seeds)
+        preferred = reader.tracks.preferred_playback_sources(t['video_id'] for t in seeds)
         resolved = [{**track, **preferred.get(track['video_id'], {})} for track in seeds]
         facts = reader.radio_catalog.rotation_facts(track['key'] for track in resolved)
         for track in resolved:
@@ -164,16 +168,31 @@ class RadioLaunch:
 
     def create_seeded(self, s):
         seed = s.selected[0]
-        description = seeded_description(s.episode_id) if s.launch_id else GENERATED_DESCRIPTION
+        description = seeded_description(s.episode_id)
+        if getattr(self.store, 'activity_paused', False):
+            # A new provider playlist needs a durable local owner first. An
+            # existing Radio session can keep playing during a repair, but a
+            # new one must wait until its selected queue can be saved.
+            raise WorkClosing('Radio playlist save paused while the library is read-only')
+        s.local_id, _ = self.store.playlists.create_radio_playlist(
+            s.title, [seed], account_id=s.identity, episode_id=s.episode_id,
+            now=self.now_fn(), marker=description)
         with work_span('radio: provider create with seed', announce=True):
             try:
                 playlist = s.client.create_playlist(s.title, description, video_ids=[seed['video_id']])
             except Exception as exc:
+                if s.local_id is not None:
+                    if (http_status(exc) in (400, 401, 403)
+                            or getattr(exc, 'outcome', None) == 'not-dispatched'):
+                        self.store.playlists.repository.clear_rejected_mirror_create(s.local_id, description)
+                    self.store.playlists.release_radio_launch(s.local_id)
                 if (not s.launch_id or getattr(exc, 'outcome', None) == 'not-dispatched'
                         or http_status(exc) in (400, 401, 403)):
                     raise
                 raise SeededCreateUncertain(str(exc)) from exc
         if not isinstance(playlist, str) or not playlist:
+            if s.local_id is not None:
+                self.store.playlists.release_radio_launch(s.local_id)
             error = SeededCreateUncertain if s.launch_id else PlaylistChanged
             raise error('YouTube Music did not confirm playlist creation.')
         return playlist
@@ -209,10 +228,15 @@ class RadioLaunch:
         candidates = RestoredCandidates(self.store, self.now_fn, {}, factory, initial_queue=True)
         seed = recovery['seed']
         candidates.retain([seed])
-        return Session(client, candidates, recovery['identity'], recovery['title'],
+        session = Session(client, candidates, recovery['identity'], recovery['title'],
                        selected=[seed], choices=recovery['choices'], seeded_launch=True,
                        episode_id=recovery['episode_id'], started_at=recovery['started_at'],
                        launch_id=recovery['launch_id'])
+        if not getattr(self.store, 'activity_paused', False):
+            session.local_id, _ = self.store.playlists.create_radio_playlist(
+                session.title, [seed], account_id=session.identity, episode_id=session.episode_id,
+                now=self.now_fn(), marker=seeded_description(session.episode_id))
+        return session
 
     def retain_seeded(self, playlist):
         with self.store._lock:
@@ -237,7 +261,8 @@ class RadioLaunch:
             s.accept_tracks(readback_durations(s.tracks, snapshot['tracks']), self.now_fn())
             if not getattr(self.store, 'activity_paused', False):
                 s.initial_publication = RadioLaunchPublication.for_seeded(
-                    s.title, s.identity, s.playlist, playlist_state(snapshot))
+                    s.title, s.identity, s.playlist, playlist_state(snapshot),
+                    local_id=s.local_id, marker=seeded_description(s.episode_id))
                 s.save_effects = tuple(t['key'] for t in s.tracks)
 
     def create(self, s, *, from_playlist=False):
@@ -249,16 +274,15 @@ class RadioLaunch:
             if s.initial_queue_maximum is None:
                 seeds = self._resolve_playback(s, seeds)
             s.selected = list(seeds)
-            if len(seeds) < INITIAL_TRACKS and not s.stop.is_set() and (
-                    startup := getattr(s.candidates, 'startup_tracks', None)):
-                picks = startup(seeds, INITIAL_TRACKS - len(seeds))
-                seeds.extend(picks or ())
-                s.selected.extend(picks or ())
+            if len(seeds) < INITIAL_TRACKS and not s.stop.is_set():
+                picks = self.policy.startup_tracks(s.candidate_view(), INITIAL_TRACKS - len(seeds))
+                seeds.extend(picks)
+                s.selected.extend(picks)
             for _ in range(max(0, INITIAL_TRACKS - len(seeds))):
                 if s.stop.is_set():
                     return False
                 pick = self.policy.next_track(s.candidate_view())
-                if pick is None and from_playlist:
+                if pick is None and (from_playlist or self.store.tracks.version_policy()['confirmed_memberships']):
                     break
                 if pick is None:
                     raise ValueError("Fewer than three playable songs are available. Sync your YouTube Music library first.")
@@ -272,9 +296,15 @@ class RadioLaunch:
                    if s.initial_queue_maximum is not None else {})
         readback = (partial(self.initial_readback, retry=lambda: not s.stop.is_set())
                     if options else self.initial_readback)
+
+        def remember_destination(playlist, _title):
+            with self.lock:
+                s.playlist = playlist
+
         with work_span('radio: initial saved playlist write', announce=True):
             result = commands(self.store, self.now_fn()).create(s.title, seeds,
-                client=s.client, account_id=s.identity, radio_readback=readback, **options)
+                client=s.client, account_id=s.identity, radio_readback=readback,
+                on_created=remember_destination, episode_id=s.episode_id, **options)
         logger.info("Radio initial write: playlist=%s requested=%s acknowledged=%s",
                     result["new_ytm"], [t['video_id'] for t in seeds], result.get("added_handles", {}))
         allocations = {track['key']: track.get('_radio_rotation_slot') for track in seeds}
@@ -315,7 +345,7 @@ class RadioLaunch:
     def _resolve_playback(self, s, seeds):
         prepared = getattr(s.candidates, 'prepared', None)
         reader = getattr(prepared, 'current_reader', None) or self.store
-        preferred = reader.tracks.preferred_playback_uploads(t['video_id'] for t in seeds)
+        preferred = reader.tracks.preferred_playback_sources(t['video_id'] for t in seeds)
         resolved = [{**track, **preferred.get(track['video_id'], {})} for track in seeds]
         changed = [actual for requested, actual in zip(seeds, resolved) if actual['key'] != requested['key']]
         if changed:
@@ -368,7 +398,7 @@ class RadioLaunch:
             logger.info("Radio playlist preparation pending: playlist=%s expected=%s received=%s",
                         s.playlist, expected, received)
             s.observer_report = report
-        # Music's playback ID can differ from the saved upload ID. The write's
+        # Music's playback ID can differ from the saved video ID. The write's
         # occurrence handle proves the correspondence even when credits differ.
         matched, position = [], -1
         for row in remote:

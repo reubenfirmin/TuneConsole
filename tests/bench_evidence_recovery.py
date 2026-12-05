@@ -21,14 +21,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tests.bench_choice_retention import inventory
 from tests.library_image.fixtures import benchmark_library, report_file
 from yt_playlist.core.activity import Activity, work_budget
 from yt_playlist.core.evidence_ledger import EvidenceBudgetExceeded, EvidenceLedger, _components, canonical
 from yt_playlist.core.store import Store
 from yt_playlist.library.choice_composition import resolve_context
 from yt_playlist.rec import choice_evidence as choices
-from yt_playlist.rec import choice_retention, group_serving, home_prepared, model_setup
+from yt_playlist.rec import choice_retention, group_serving, home_cards, home_prepared, model_setup, taste_analysis
 from yt_playlist.rec.choice_context import checkpoint, learning_context
 from yt_playlist.rec.rec_worker import RecWorker
 
@@ -40,6 +39,14 @@ AUDIT_BUDGET_SECONDS = 7200
 
 def _hash(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def inventory(ledger):
+    result = {}
+    for kind in ('opportunity', 'response', 'artifact', 'checkpoint'):
+        files = list(ledger.directory.glob(kind + '/*/*.json'))
+        result[kind] = {'files': len(files), 'bytes': sum(path.stat().st_size for path in files)}
+    return result
 
 
 def _graph(ledger, roots):
@@ -54,7 +61,7 @@ def _graph(ledger, roots):
 
 
 def _prepared(store):
-    surfaces = ('mode_bundles', 'fresh_pool', group_serving.SURFACE, home_prepared.SURFACE, 'album_prepared')
+    surfaces = ('mode_bundles', 'fresh_pool', group_serving.SURFACE, 'album_prepared')
     return {name: _hash(canonical(store.rec_proposals.get_proposals(name))) for name in surfaces}
 
 
@@ -158,13 +165,14 @@ def test_actual_library_sustained_capture_pressure_restart_and_restore(tmp_path,
         current = Store(path)
         current.init_schema()
         current_worker = RecWorker(SimpleNamespace(store=current, work=Activity(),
-            logger=logging.getLogger(__name__), now_fn=lambda: clock[0]), debounce_s=0)
+            logger=logging.getLogger(__name__), now_fn=lambda: clock[0]))
         # Exercise the real queue/flush synchronously, without starting app jobs.
         monkeypatch.setattr(current_worker, '_start_loop', lambda: None)
         return current, current_worker
 
     def flush():
-        worker._flush_measurements()
+        from yt_playlist.core.playback_feedback import drain
+        worker.work.command(drain, store)
 
     def maintain(phase):
         started = time.monotonic()
@@ -206,7 +214,7 @@ def test_actual_library_sustained_capture_pressure_restart_and_restore(tmp_path,
         clock[0] = max(clock[0], *(row['observed_at'] + 1 for row in offers + responses))
         start = clock[0]
         report.update(start=start, runtime_schema=store.conn.execute(
-            'SELECT MAX(version) FROM schema_migrations').fetchone()[0], before=inventory(ledger))
+            'SELECT MAX(version) FROM schema_changes').fetchone()[0], before=inventory(ledger))
         report['source_hashes'] = {module.__name__: _hash(Path(module.__file__).read_bytes())
                                   for module in (choices, choice_retention, home_prepared,
                                                  sys.modules[EvidenceLedger.__module__])}
@@ -221,15 +229,13 @@ def test_actual_library_sustained_capture_pressure_restart_and_restore(tmp_path,
                             for row in rows if kind == 'response' or row['id'] in durable}
         historical = choices.replay(store, start - 1)
 
-        report['phase'] = 'prepare-full-menus-and-save-restore-point'
+        report['phase'] = 'select-live-home-and-save-restore-point'
         choices.compile_report(store, start)
-        for _ in range(home_prepared.MAX_MENUS + 2):
-            with work_budget(30):
-                home = home_prepared._prepare(store, start)
-            assert home and home['menus']
-            if len(home['menus']) == home_prepared.MAX_MENUS:
-                break
-        assert len(home['menus']) == home_prepared.MAX_MENUS
+        with work_budget(30):
+            service = home_cards.HomeCards.live(store, home_prepared._NoJobs(),
+                logging.getLogger(__name__), taste_analysis.library_summary(store))
+            home = service.cards(home_cards.CardsRequest(start, record=False))
+        assert home.protos
         original_vectors = store.rec_model.get_rec_vectors()
         assert original_vectors
         setup = model_setup.current_setup(store)
@@ -244,7 +250,7 @@ def test_actual_library_sustained_capture_pressure_restart_and_restore(tmp_path,
         store.model_selection.save_selection(restore_id, restore, rows=changed)
         prepared = _prepared(store)
         protected_roots = set()
-        for surface in ('album_prepared', 'home_prepared', 'home_tuned', 'home_choice'):
+        for surface in ('album_prepared', group_serving.SURFACE, 'home_discovery', 'home_revisit'):
             payload = store.rec_proposals.get_proposals(surface) or {}
             for field in ('context', 'choice_context', 'album_choice_context'):
                 if artifact := (payload.get(field) or {}).get('artifact'):

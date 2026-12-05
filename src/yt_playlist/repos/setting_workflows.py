@@ -1,5 +1,5 @@
 """SQL manifests for account workflow settings."""
-from yt_playlist.core import workflow_settings as workflows
+from yt_playlist.repos import workflow_settings as workflows
 from yt_playlist.repos import collection_file_writes
 
 

@@ -100,8 +100,8 @@ def test_detached_walk_conserves_mass_including_isolated_tracks_and_rejects_stal
 def test_mood_components_keep_missing_audio_neutral_and_do_not_renormalize_decay():
     matrix = np.array([[2., 0.], [0., 0.]])
     result = scoring.mood_components_from_inputs([.2, .4], matrix, np.array([.5, 0.]),
-        np.array([-.125, 0.]), session_alpha=.8, audio_boost=None, audio_weight=1.)
-    np.testing.assert_allclose(result['combined'], [.2 + scoring.MOOD_ALPHA * .5 - .1, .4])
+        np.array([-.125, 0.]), recent_weight=.6, session_alpha=.8, audio_boost=None, audio_weight=1.)
+    np.testing.assert_allclose(result['combined'], [.2 + .6 * .5 - .1, .4])
     assert scoring.discovery_multiplier(0., 2., 2.) is None
     assert graduation.mood_contributions(['a', 'a', 'unknown'], {'genre:jazz': ['a']}, 2.) == {'genre:jazz': 1.}
     assert graduation.mood_contributions(['a'], {'genre:jazz': ['a']}, -2.) == {}
@@ -190,7 +190,7 @@ def test_detached_evaluation_retains_missing_and_causal_boundaries(monkeypatch):
 
 def test_candidate_selection_handoff_passes_identity_groups_policy_and_revision():
     context = candidate_policy.SelectionInputs(memberships={'cover': frozenset({'work'})},
-        destination_exclusions=frozenset({'saved'}), playlist_policy={'allow_multiple_versions': True},
+        destination_exclusions=frozenset({'saved'}), playlist_policy={},
         revision='groups-and-policy:7')
     policy = Mock(return_value=['cover'])
     assert candidate_policy.select_candidates(['saved', 'cover'], context, policy=policy) == ['cover']

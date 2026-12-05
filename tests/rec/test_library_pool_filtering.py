@@ -18,7 +18,7 @@ def disable_periodic_library_sync():
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('jazz', 'Jazz'),)) as schema:
-        assert schema.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] > 0
+        assert schema.execute('SELECT count(*) FROM schema_changes').fetchone()[0] > 0
         assert schema._revision_script
         assert not schema.execute('PRAGMA foreign_key_check').fetchone()
         yield schema

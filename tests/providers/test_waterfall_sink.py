@@ -25,4 +25,4 @@ def test_catalog_sink_retains_discovery_findings_and_full_answers():
     assert row["audio"]["bpm"] == 128.0
     assert completed == [s.tracks.catalog_subject(1)["recording_id"]]
     assert s.enrichment_state.enrichment_attempts("a|x")["fake"]["fields"]["label"] == "x"
-    assert s.conn.execute("SELECT label FROM catalog_tracks").fetchone()[0] == "x"
+    assert s.tracks.track_detail('v1')['label'] == 'x'

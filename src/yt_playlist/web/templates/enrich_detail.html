@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "_partials/_conflict_icon.html" import conflict_icon %}
-{% set heading = {'queue': 'Enrichment queue', 'processed': 'Processed tracks', 'conflicts': 'Enrichment conflicts'}[view] %}
+{% set heading = {'queue': 'Enrichment queue', 'processed': 'Tracks checked at least once', 'conflicts': 'Enrichment conflicts'}[view] %}
 {% block title %}{{ heading }} · TuneConsole{% endblock %}
 {% block page_class %}page-workflow page-enrich{% endblock %}
 {% block body %}
@@ -23,10 +23,10 @@
   <nav class="enrich-pagination" aria-label="Enrichment pages">
     <span>{{ '{:,}'.format(start) }}–{{ '{:,}'.format(end) }} of {{ '{:,}'.format(total) }} {{ 'disagreements' if view == 'conflicts' else 'tracks' }}</span>
     {% if page > 1 %}<a href="/enrich/{{ view }}?page={{ page - 1 }}">{{ arrow_icon('left') }} Previous</a>{% endif %}
-    {% if page < pages %}<a href="/enrich/{{ view }}?page={{ page + 1 }}">Next {{ arrow_icon('right') }}</a>{% endif %}
+    {% if page < pages %}<a href="/enrich/{{ view }}?page={{ page + 1 }}">Next</a>{% endif %}
   </nav>
   {% if not rows %}
-  <p>{{ 'Nothing waiting in the queue.' if view == 'queue' else 'No tracks checked yet.' if view == 'processed' else 'No open conflicts.' }}</p>
+  <p>{{ 'Nothing waiting in the queue.' if view == 'queue' else 'No tracks have been checked yet.' if view == 'processed' else 'No open conflicts.' }}</p>
   {% elif view != 'conflicts' %}
   <div class="enrich-table-wrap">
     <table class="enrich-table">
@@ -54,7 +54,7 @@
   <nav class="enrich-pagination" aria-label="More enrichment pages">
     <span>Page {{ page }} of {{ pages }}</span>
     {% if page > 1 %}<a href="/enrich/{{ view }}?page={{ page - 1 }}">{{ arrow_icon('left') }} Previous</a>{% endif %}
-    {% if page < pages %}<a href="/enrich/{{ view }}?page={{ page + 1 }}">Next {{ arrow_icon('right') }}</a>{% endif %}
+    {% if page < pages %}<a href="/enrich/{{ view }}?page={{ page + 1 }}">Next</a>{% endif %}
   </nav>
   {% endif %}
 </div>

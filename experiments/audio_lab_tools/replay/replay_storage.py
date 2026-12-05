@@ -8,6 +8,7 @@ import time
 
 from ..studies.external_checkpoint import RUN
 from ..support.external_experiment import digest, save, stamp
+from .repo_sources import replay as queries
 
 WORK = RUN / 'library-replay'
 COPY_BYTES = 16 * 1024 * 1024
@@ -15,22 +16,7 @@ COPY_BYTES = 16 * 1024 * 1024
 
 def owned_rows(conn):
     from yt_playlist.core import policy_documents
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    rows = []
-    for owner in policy_documents.OWNERS:
-        if owner not in tables:
-            continue
-        rows.extend({'table': owner, 'key': version, 'filename': filename,
-                     'digest': checksum, 'offset': offset, 'bytes': size}
-            for version, filename, checksum, offset, size in conn.execute(
-                f'SELECT version,configuration_filename,content_digest,configuration_offset,byte_size '
-                f'FROM {owner} ORDER BY version'))
-    if 'prepared_outputs' in tables:
-        rows.extend({'table': 'prepared_outputs', 'key': identity, 'surface': surface,
-                     'chunk_key': key, 'filename': filename, 'digest': checksum, 'bytes': size}
-            for identity, surface, key, filename, checksum, size in conn.execute(
-                'SELECT id,surface,chunk_key,filename,content_digest,byte_size FROM prepared_outputs ORDER BY id'))
-    return rows
+    return queries.owned_payload_references(conn, policy_documents.OWNERS)
 
 
 def freeze(database, campaign):
@@ -85,12 +71,7 @@ def freeze(database, campaign):
             relocated.append({**row, 'filename': target})
         # No SQL pointer changes until all copies and every native record pass.
         with conn:
-            for row in relocated:
-                if row['table'] == 'prepared_outputs':
-                    conn.execute('UPDATE prepared_outputs SET filename=? WHERE id=?', (row['filename'], row['key']))
-                else:
-                    conn.execute(f"UPDATE {row['table']} SET configuration_filename=? WHERE version=?",
-                                 (row['filename'], row['key']))
+            queries.relocate_payload_references(conn, relocated)
             if owned_rows(conn) != relocated:
                 raise ValueError('Payload relocation changed an owner or configuration')
     report = {'schema': 1, 'created_at': stamp(), 'source_database_sha256_before_relocation': source_sha256,

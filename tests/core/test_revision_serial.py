@@ -235,7 +235,7 @@ def test_revision_unbind_tolerates_a_trigger_retired_after_enumeration():
         # including the missing trigger followed by the surviving real triggers.
         Revisions.unbind(StaleTriggerEnumeration())
         assert list(conn.execute("SELECT name FROM sqlite_temp_schema WHERE type='trigger'")) == [('unrelated',)]
-        assert conn.execute("SELECT 1 FROM sqlite_temp_schema WHERE name='snapshot_revisions'").fetchone() is None
+        assert all(name != 'tuneconsole_revisions' for _, name, _ in conn.execute('PRAGMA database_list'))
         rebound = Revisions(conn)
         before = rebound.capture({('settings', 'key:after-upgrade')})
         with conn:

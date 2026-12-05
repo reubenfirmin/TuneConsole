@@ -1,56 +1,35 @@
-"""Adaptive group choices over published ranks and immutable memberships."""
-from collections import Counter, defaultdict
+"""Adaptive group choices over ranked pools and current membership."""
+from collections import defaultdict
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.rec import artist_variety, group_roots, group_viz, home_vibe, mode_rules as mode_surfaces, musical_character, rec_params
+from yt_playlist.rec import artist_variety, group_viz, home_vibe, mode_rules as mode_surfaces, musical_character, rec_params
 from yt_playlist.rec.eligibility import comfort_tracks, home_exclusions
 from yt_playlist.repos.group_ordering import GroupOrderingRepo
 
 
-@dataclass
-class PreviewFrame:
-    after: int = -1
-    artists: Counter = field(default_factory=Counter)
-    albums: Counter = field(default_factory=Counter)
-    count: int = 0
-    available: int = 0
-    tracks: list = field(default_factory=list)
-    reserve: list = field(default_factory=list)
-    exhausted: bool = False
+def source(generation, lane):
+    return 'home', generation, 'all', 'explore' if lane == 'temporal' else lane
 
 
-def preview_frame(reader, generation, version, lane, now, artist_cap, album_cap, muted, *, progress=None):
-    progress = progress if progress is not None else PreviewFrame()
-    if not progress.exhausted:
-        check_cancellable_work()
-        source = ('home', generation, 'all', lane)
-        candidates, cursor = reader.recommendations.complete_candidates(
-            [source], group_version=version, after=progress.after)
-        # Finish the reads before advancing the frame.
-        tracks = candidates.get(source, [])
-        blocked = home_exclusions(reader, [track['key'] for track in tracks], now)
-        preview_page(tracks, blocked, muted, artist_cap, album_cap, progress)
-        progress.after, progress.exhausted = cursor, True
-    tracks = progress.tracks + progress.reserve[:max(0, mode_surfaces.PROTO_SIZE - len(progress.tracks))]
-    return {'eligible': max(progress.count, min(progress.available, mode_surfaces.PROTO_SIZE)),
-            'full_mix': progress.available >= mode_surfaces.PROTO_SIZE, 'tracks': tracks}
+def lane_candidates(generation, ranks, lane):
+    tracks = ranks.get(source(generation, lane), ())
+    if lane != 'temporal':
+        return tracks
+    familiar = {row['key']: position for position, row in enumerate(
+        ranks.get(source(generation, 'wheelhouse'), ()))}
+    return sorted((row for row in tracks if row.get('year') is not None),
+                  key=lambda row: (familiar.get(row['key'], float('inf')), row['key']))
 
 
 @contextmanager
 def selection(store, generation, now):
-    close = (None if getattr(store, '_read_only', False) else
-             group_roots.pending(store, {'recommendation_generations': [generation]}, now))
-    try:
-        if not getattr(store, '_read_only', False):
-            with store.read_view() as reader:
-                yield Selection(reader, generation, now)
-        else:
-            yield Selection(store, generation, now)
-    finally:
-        if close:
-            close()
+    # Keep current membership and ranked pool files pinned through selection.
+    if not getattr(store, '_read_only', False):
+        with store.read_view(pinned=True) as reader:
+            yield Selection(reader, generation, now)
+    else:
+        yield Selection(store, generation, now)
 
 
 class Selection:
@@ -73,11 +52,11 @@ class Selection:
             axes=axes, muted=self.muted, weights=self.weights, maximum=self.maximum)
         return comfort_tracks(self.reader, list(eligible), self.now) if lane == 'comfort' else eligible
 
-    def tracks(self, version, lane, epoch, include, avoid, seen, artist_cap, album_cap, meta):
+    def tracks(self, version, lane, epoch, include, avoid, seen, artist_cap, album_cap, meta, *, version_policy=None):
         check_cancellable_work()
         source = self.source(lane)
-        candidates, _ = self.reader.recommendations.complete_candidates([source], group_version=version)
-        eligible = list(self.eligible(candidates.get(source, ()), lane, epoch, include, avoid, seen, meta))
+        candidates, _ = self.reader.recommendations.complete_candidates(self.sources([lane]), group_key=version)
+        eligible = list(self.eligible(self.lane_tracks(candidates, lane), lane, epoch, include, avoid, seen, meta))
         limit = mode_surfaces.PROTO_SIZE * 3
         if self.preset:
             profiles = musical_character.load(self.reader, [track['key'] for track in eligible])
@@ -85,33 +64,40 @@ class Selection:
                 ordering.clear()
                 ordering.add(affinity_rows(eligible, self.preset, profiles))
                 rows = self.reader.artists.credited_rows(ordering.ranked())
-                chosen = artist_variety.select(rows, artist_cap, album_cap, limit=limit)
+                chosen = artist_variety.select(rows, artist_cap, album_cap, limit=limit, version_policy=version_policy)
             by_rank = {track['pool_rank']: track for track in eligible}
             tracks = [by_rank[row['rank']] for row in chosen]
             for track, row in zip(tracks, chosen, strict=True):
                 track['serving_context']['vibe_affinity'] = row['fit']
         else:
-            tracks = artist_variety.select(eligible, artist_cap, album_cap, limit=limit)
+            tracks = artist_variety.select(self.reader.artists.credited_rows(eligible), artist_cap,
+                                           album_cap, limit=limit, version_policy=version_policy)
             self.default_affinity(tracks)
         self.reader.recommendations.explain_candidates(source, tracks)
         return tracks
 
     def source(self, lane):
-        return 'home', self.generation, 'all', lane
+        return source(self.generation, lane)
 
-    def load_lanes(self, group_generation, lanes, mix_candidates=None, memberships=None, *, matching_vibe=True):
-        slots = [self.source(lane) for lane in lanes]
+    def sources(self, lanes):
+        return list(dict.fromkeys([*(self.source(lane) for lane in lanes),
+                                  *([self.source('wheelhouse')] if 'temporal' in lanes else [])]))
+
+    def lane_tracks(self, ranks, lane):
+        return lane_candidates(self.generation, ranks, lane)
+
+    def load_lanes(self, lanes, mix_candidates=None, memberships=None, *, scored_only=True):
+        slots = self.sources(lanes)
         if self.preset:
             mix_candidates = self.reader.recommendations.mix_candidates(
-                slots, (), vibe=self.preset, matching_vibe=matching_vibe)
+                slots, (), vibe=self.preset, scored_only=scored_only)
             self.mix_candidates = mix_candidates
-            self.affinities.update((track['key'], home_vibe.score_or_neutral(track['vibe_fit']))
+            self.affinities.update((track['key'], track['vibe_fit'])
                                    for track in mix_candidates.facts.values())
-        ranks = (mix_candidates.candidates(slots) if mix_candidates is not None
+        ranks = (mix_candidates.candidates(slots, facts_only=not self.preset) if mix_candidates is not None
                  else self.reader.recommendations.complete_candidates(slots)[0])
         if memberships is None:
-            memberships = (group_viz.recording_groups(self.reader, group_generation) if self.preset and ranks else
-                           self.reader.taste_groups.recording_groups(group_generation) if ranks else {})
+            memberships = group_viz.current_recording_groups(self.reader.conn) if ranks else {}
         return ranks, memberships
 
     def lane_eligibility(self, ranks):
@@ -126,8 +112,14 @@ class Selection:
 
     def lane_groups(self, ranks, memberships, lane, epoch, include, avoid, seen, meta, *, eligibility):
         grouped = defaultdict(list)
-        page = ranks.get(self.source(lane), ())
-        for track in self.eligible(page, lane, epoch, include, avoid, seen, meta, eligibility=eligibility):
+        page = self.lane_tracks(ranks, lane)
+        if lane == 'comfort':
+            # Only a recording with a group can contribute to this card.
+            page = (track for track in page if memberships.get(track['recording_id']))
+        # Both candidate readers attach current credits on this pinned reader.
+        # Reuse them across lanes instead of querying the same performers again.
+        eligible = self.eligible(page, lane, epoch, include, avoid, seen, meta, eligibility=eligibility)
+        for track in eligible:
             for version in memberships.get(track['recording_id'], ()):
                 grouped[version].append(track)
         return grouped
@@ -137,15 +129,12 @@ class Selection:
         for track in tracks:
             track['serving_context']['vibe_affinity'] = .5
 
-    def vibe_tracks(self, members, artist_cap, album_cap):
+    def vibe_order(self, members):
         """Rank group members with the scores read alongside the published ranks."""
         def priority(track):
-            fit = self.affinities[track['key']]
-            return (-round((fit - .5) / home_vibe.FIT_STEP), -home_vibe.taste_score(track),
-                    -fit, track['pool_rank'])
+            return (*home_vibe.score_order(track, self.affinities[track['key']]), track['pool_rank'])
 
-        return artist_variety.select(sorted(members, key=priority), artist_cap, album_cap,
-                                     limit=mode_surfaces.PROTO_SIZE * 3)
+        return sorted(members, key=priority)
 
     def hydrate(self, cards):
         tracks = [track for card in cards for track in card['tracks']]
@@ -181,29 +170,5 @@ def affinity_rows(eligible, preset, profiles):
     for track in eligible:
         fit = home_vibe.affinity(track, preset, profiles)
         rows.append((track['pool_rank'], track['key'], track.get('artist') or '',
-                     track.get('album') or '', -round((fit - .5) / home_vibe.FIT_STEP),
-                     -home_vibe.taste_score(track), fit))
+                     track.get('album') or '', -home_vibe.taste_score(track), fit))
     return rows
-
-
-def preview_page(tracks, blocked, muted, artist_cap, album_cap, progress):
-    for track in tracks:
-        artist, album = track.get('artist') or '', track.get('album') or ''
-        if track['key'] in blocked or artist in muted:
-            continue
-        # Availability is not reduced by a soft variety preference.
-        progress.available += 1
-        members = artist_variety.members(track)
-        if (any(progress.artists[member] >= artist_cap for member in members)
-                or album and progress.albums[album] >= album_cap):
-            if len(progress.reserve) < mode_surfaces.PROTO_SIZE:
-                selected = {field: track.get(field) for field in ('key', 'title', 'artist')}
-                progress.reserve.append(selected)
-            continue
-        progress.count += 1
-        progress.artists.update(members)
-        if album:
-            progress.albums[album] += 1
-        if len(progress.tracks) < mode_surfaces.PROTO_SIZE:
-            selected = {field: track.get(field) for field in ('key', 'title', 'artist')}
-            progress.tracks.append(selected)

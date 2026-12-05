@@ -168,7 +168,7 @@ def test_real_history_drives_automatic_comparison_without_manual_action(file_con
                      video_id=f'{group}-{i}', created_at=0)
                 for group in range(8) for i in range(13)]
     seed_publication_subjects(store, subjects)
-    entries = {row['video_id']: row['id'] for row in store.conn.execute('SELECT id,video_id FROM track_sources')}
+    entries = store.tracks.track_ids_for_videos([row['video_id'] for row in subjects])
     for group in range(8):
         rows = subjects[group * 13:(group + 1) * 13]
         tracks = [entries[row['video_id']] for row in rows]

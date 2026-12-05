@@ -5,7 +5,6 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.recommendation_ledger import RecommendationLedger
-from yt_playlist.controllers.policies import Policies
 from yt_playlist.controllers.playback_contexts import PlaybackContexts
 from yt_playlist.controllers.recommendation_impressions import RecommendationImpressions
 from yt_playlist.repos.rec_ledger import RecLedgerRepo
@@ -25,7 +24,7 @@ def ledger():
     facts.video_owners.return_value = []
     facts.catalog_keys.return_value = []
     repository.scorecard_facts.return_value = facts
-    return RecommendationLedger(repository, create_autospec(Policies, instance=True, spec_set=True), nullcontext,
+    return RecommendationLedger(repository, nullcontext,
                                 ledger_factory=Mock(), playback=create_autospec(PlaybackContexts, instance=True),
                                 impressions=create_autospec(RecommendationImpressions, instance=True))
 
@@ -108,38 +107,15 @@ def test_failed_event_write_does_not_start_retention(ledger):
         ledger.record_served_impressions('shown', 'home', [{'key': 'song', 'rank': 1}], 200, prune_before=100)
     ledger.repository._prune_impression_batch.assert_not_called()
     ledger.repository._prune_response_batch.assert_not_called()
-    ledger.policies.prune.assert_not_called()
 
 
-def test_policy_owners_commit_before_the_impression_write(ledger):
-    events = []
-    ledger.policies.publish.side_effect = lambda *args: events.append('policies')
-    ledger.impressions.record.side_effect = lambda *args, **kwargs: events.append('impressions')
-    ledger.record_served_impressions('shown', 'home', [{'key': 'song', 'rank': 1}], 200,
-                                     policies=[('version', '{}', 100)])
-    assert events == ['policies', 'impressions']
-
-
-def test_failed_policy_write_does_not_record_an_unowned_impression(ledger):
-    ledger.policies.publish.side_effect = OSError('disk full')
-    with pytest.raises(OSError, match='disk full'):
-        ledger.record_served_impressions('shown', 'home', [{'key': 'song', 'rank': 1}], 200,
-                                         policies=[('version', '{}', 100)])
-    ledger.impressions.record.assert_not_called()
-
-
-def test_historical_report_uses_the_policy_owner_and_preserves_expired_status(ledger):
+def test_historical_report_uses_captured_facts_without_policy_archive(ledger):
     ledger.impressions.facts.return_value = {
-        'model_version': 'old', 'served_at': 100,
-        'provenance': {'policy_kind': 'counterfactual', 'pool_policy': 'pool'}}
-    ledger.policies.configuration.side_effect = [None, {'ranker': 'pool'}]
-    ledger.policies.configuration_status.return_value = 'expired'
+        'served_at': 100,
+        'provenance': {'policy_kind': 'counterfactual'}}
     result, attribution = ledger.served_recommendation_inputs(1)
-    assert result['configuration'] is None
-    assert result['configuration_status'] == 'expired'
-    assert result['pool_configuration'] == {'ranker': 'pool'}
+    assert result == ledger.impressions.facts.return_value
     assert attribution is None
-    ledger.policies.configuration_status.assert_called_once_with('old')
     ledger.repository.scorecard_facts.assert_not_called()
 
 

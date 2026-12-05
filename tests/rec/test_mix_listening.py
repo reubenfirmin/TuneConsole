@@ -1,12 +1,22 @@
 from datetime import datetime, timezone
-import json
 
 import numpy as np
 import pytest
 
 from yt_playlist.library import listening_composition, mix_listening
-from yt_playlist.rec import embedding_vectors, measurement, mode_inputs, rec_params, scoring, surfaces
+from yt_playlist.rec import candidate_refresh, embedding_vectors, rec_params
+from yt_playlist.rec import scoring, surfaces, taste_viz, transient
 from tests.conftest import seed_catalog_track
+
+
+def test_flat_group_prior_uses_current_stable_identities(monkeypatch):
+    head = {'groups': [{'group_id': 'a'}, {'group_id': 'b'}]}
+    monkeypatch.setattr(mix_listening, '_read', lambda _store, _now: {
+        'group_weights': {'a': .75, 'b': .25}, 'group_gain': .4})
+    assert mix_listening.group_prior(None, head, 100.) == ({'a': .75, 'b': .25}, .4)
+    monkeypatch.setattr(mix_listening, '_read', lambda _store, _now: {
+        'group_weights': {'missing': 1.}, 'group_gain': .4})
+    assert mix_listening.group_prior(None, head, 100.) == ({}, .4)
 
 
 def test_prepared_reading_reuses_plays_and_updates_at_window_boundaries(store, monkeypatch):
@@ -58,6 +68,105 @@ def test_prepared_reading_reuses_plays_and_updates_at_window_boundaries(store, m
     expired = midnight + 1800
     assert mix_listening.prepare(store, expired)
     assert mix_listening.read(store, expired).direction('collaborative', expired, 2) is None
+
+
+@pytest.mark.parametrize('stream_position', [0, 950])
+def test_generated_completion_carries_from_today_to_recent(file_backed_store, monkeypatch, stream_position):
+    store = file_backed_store
+    monkeypatch.setattr('yt_playlist.library.listening_window.machine_timezone', lambda: 'UTC')
+    account = store.accounts.upsert_account('main', None, True)
+    now = datetime(2026, 11, 24, 12, tzinfo=timezone.utc).timestamp()
+    mix = 'PLMIX'
+    store.playlists.upsert_playlist(account, mix, 'Generated mix', 3, 'mix', now - 600)
+    store.playlists.mark_generated_playlist(mix)
+    keys = ('finished', 'skipped', 'autoplay', 'selected')
+    directions = np.eye(len(keys), dtype=np.float32)
+    for key in keys:
+        seed_catalog_track(store, key, key, 'Artist', video_id='v-' + key, duration_s=200)
+    store.rec_model.replace_rec_vectors([(key, direction.tobytes())
+                                         for key, direction in zip(keys, directions, strict=True)])
+    rec_params.set_param(store, 'now_min_events', 2)
+    rec_params.set_param(store, 'now_gain', 0.)
+    for key, age in (('autoplay', 550), ('finished', 300), ('skipped', 90), ('selected', 40)):
+        store.history.record_play_event(account, key, 'v-' + key, now - age,
+            playlist_ytm_id=mix if key != 'selected' else None, source_timezone='UTC')
+    store.player_events.record_player_event(account, 'track_exit', 'v-skipped', 8, 200, mix, None, now - 82)
+    store.player_events.record_player_event(account, 'state', 'v-autoplay', 4, 200, mix,
+                                           '{"state":"paused"}', now - 546)
+    store.player_events.record_player_event(account, 'ended', 'v-autoplay', 200, 200, mix, None, now - 46)
+
+    assert listening_composition.today_coverage(store, now)['eligible_tracks'] == 1
+    assert dict(transient.recent_sources(store, now)[1]) == {'selected': now - 40}
+    assert mix_listening.prepare(store, now)
+    assert mix_listening.read(store, now).spaces == {}
+
+    # A delayed completion and its duplicate both refer to the same live play.
+    if stream_position:
+        store.player_events.record_player_event(account, 'tick', 'v-finished', stream_position,
+                                               stream_position + 30, mix, None, now - 300.1)
+        store.player_events.record_player_event(account, 'tick', 'v-finished', stream_position + 90,
+                                               stream_position + 135, mix, None, now - 210)
+    start = stream_position
+    store.player_events.record_player_event(account, 'ended', 'v-finished', start + 200, start + 200,
+                                           mix, None, now - 100)
+    store.player_events.record_player_event(account, 'track_exit', 'v-finished', start + 198, start + 200,
+                                           'RDAMPL' + mix, None, now - 99)
+    assert mix_listening.prepare(store, now)
+    assert store.history.import_listening_events(account, [('finished', 'v-finished', now - 300)],
+                                                 source_timezone='UTC') == (0, 0)
+    coverage = listening_composition.today_coverage(store, now)
+    assert (coverage['tracks'], coverage['eligible_tracks']) == (4, 2)
+    plays = listening_composition.layer_plays(store, now)
+    assert plays.today == {'selected': now - 40, 'finished': now - 300}
+    assert plays.today_weights == {'finished': .5}
+    half = rec_params.get_param(store, 'session_halflife_h') * 3600
+    expected = [.25 * 2 ** (-300 / half), 0., 0., .5 * 2 ** (-40 / half)]
+    assert mix_listening.read(store, now).spaces['collaborative'][1] == pytest.approx(expected)
+
+    store.history.record_history_plays(account, now, [('finished', 'Today')], source_timezone='UTC')
+    tomorrow = now + 86400
+    index = {key: position for position, key in enumerate(keys)}
+    rec_params.set_param(store, 'audio_transient_w', .3)
+    store.rec_model.replace_rec_content_vectors([(key, direction.tobytes())
+                                                 for key, direction in zip(keys, directions, strict=True)])
+    content = (keys, directions, index)
+    today_scores = scoring.personalized_track_components(store, None, directions, index, now, content_vecs=content)
+    recent_scores = scoring.personalized_track_components(store, None, directions, index, tomorrow, content_vecs=content)
+    finished, chosen = index['finished'], index['selected']
+    assert today_scores['session'][finished] == pytest.approx(expected[finished] * rec_params.get_param(store, 'session_alpha'))
+    for component in ('transient', 'audio'):
+        assert today_scores[component][finished] == today_scores[component][chosen] == 0.
+        assert 0. < recent_scores[component][finished] < recent_scores[component][chosen]
+    assert listening_composition.layer_plays(store, tomorrow).today == {}
+    selected = dict(transient.recent_sources(store, tomorrow)[1])
+    assert selected == {'selected': now - 40, 'finished': transient.CompletedPlay(now - 300, .5)}
+    generated, = [event for event in taste_viz.learning_progress(store, tomorrow)['events']
+                  if event['kind'] == 'play' and event['keys'] == ['finished']]
+    assert generated['at'] == now - 300 and generated['completed_generated']
+    assert generated['original'] == rec_params.get_param(store, 'play_transient_w') * .5
+    half_days = rec_params.get_param(store, 'play_halflife_d')
+    assert generated['strength'] == pytest.approx(generated['original'] * 2 ** (-(86400 + 300) / (86400 * half_days)))
+
+
+@pytest.mark.parametrize('finishes', [False, True])
+def test_generated_play_after_rewind_counts_distinct_progress(store, monkeypatch, finishes):
+    monkeypatch.setattr('yt_playlist.library.listening_window.machine_timezone', lambda: 'UTC')
+    account = store.accounts.upsert_account('main', None, True)
+    now = datetime(2026, 11, 24, 12, tzinfo=timezone.utc).timestamp()
+    start, playlist = now - 400, 'PLMIX'
+    store.playlists.upsert_playlist(account, playlist, 'Generated mix', 1, 'mix', start - 1)
+    store.playlists.mark_generated_playlist(playlist)
+    seed_catalog_track(store, 'rewound', 'Rewound', 'Artist', video_id='video', duration_s=240)
+    store.history.record_play_event(account, 'rewound', 'video', start,
+                                    playlist_ytm_id=playlist, source_timezone='UTC')
+    for elapsed, position in ((0, 0), (119, 119), (120, 0), (239, 119)):
+        store.player_events.record_player_event(account, 'tick', 'video', position, 240, playlist, None,
+                                                start + elapsed)
+    store.player_events.record_player_event(account, 'ended', 'video', 240, 240, playlist, None,
+                                            start + (360 if finishes else 240))
+    coverage = listening_composition.today_coverage(store, now)
+    assert coverage['tracks'] == 1
+    assert coverage['eligible_tracks'] == int(finishes)
 
 
 def test_shared_ranks_work_without_playlists_or_recent_scoring(store, monkeypatch):
@@ -131,7 +240,7 @@ def test_publication_clears_wait_and_the_next_conflict_starts_a_new_one(file_bac
     assert diagnostics.reasons[phase, 'source:recordings'] == 2
 
 
-def test_shared_pool_policy_records_the_applied_listening_result(store):
+def test_prepared_listening_identity_tracks_applied_directions(store):
     account = store.accounts.upsert_account('main', None, True)
     now = 100_000.
     rec_params.set_param(store, 'now_min_events', 2)
@@ -145,19 +254,29 @@ def test_shared_pool_policy_records_the_applied_listening_result(store):
 
     def capture():
         with store.read_snapshot() as snapshot:
-            policies = measurement.PoolPolicies(snapshot.store, now)
-            bundles, _ = mode_inputs._calculate_bundles(snapshot.store, now, policies)
-            pool = bundles['all']['wheelhouse']
-            version = pool[0]['pool_policy']
-            base = json.loads(policies.rows[version][1])['_policy_base']
-            return version, json.loads(policies.bases[base][1])
+            return mix_listening.ranking_policy(mix_listening.read(snapshot.store, now), now)
 
-    neutral, neutral_policy = capture()
+    neutral = capture()
+    freshness = candidate_refresh.preferences(store, now)
+    held_menu = candidate_refresh.preferences(store, now, include_exposure=False)
     assert mix_listening.prepare(store, now)
-    active, active_policy = capture()
+    active = capture()
+    assert candidate_refresh.preferences(store, now) != freshness
+    assert candidate_refresh.preferences(store, now, include_exposure=False) == held_menu
     assert active != neutral
-    assert neutral_policy['mix_listening']['directions'] == {}
-    assert active_policy['mix_listening']['horizons'] == ['NOW', 'TODAY']
-    assert set(active_policy['mix_listening']['directions']) == {'collaborative'}
-    assert 'recent_plays' not in active_policy and 'facet_leans' not in active_policy
-    assert capture() == (active, active_policy)
+    assert neutral['directions'] == {}
+    assert active['horizons'] == ['NOW', 'TODAY']
+    assert set(active['directions']) == {'collaborative'}
+    assert capture() == active
+
+    store.rec_model.replace_rec_vectors([(key, np.frombuffer(blob, dtype=np.float32)[::-1].tobytes())
+                                         for key, blob in rows])
+    assert mix_listening.rank_input(store, now) == ()
+    waiting = candidate_refresh.preferences(store, now)
+    held_menu = candidate_refresh.preferences(store, now, include_exposure=False)
+    assert mix_listening.prepare(store, now)
+    assert candidate_refresh.preferences(store, now) != waiting
+    assert candidate_refresh.preferences(store, now, include_exposure=False) == held_menu
+    replacement = capture()
+    assert replacement['directions'] != active['directions']
+    assert not mix_listening.prepare(store, now)

@@ -85,6 +85,7 @@ def test_waterfall_lists_tracks_with_missing_audio(store):
     pid, (t1, t2) = _seed_playlist(store, ["A", "B"])
     for entry in (t1, t2):
         store.enrichment.apply_provider_fields(entry, 'musicbrainz', {'genre': 'House', 'year': '2001'})
+        store.tracks.set_track_genre(entry, 'House')
         store.tracks.set_track_art(entry, 'https://example.com/cover.jpg')
     store.enrichment.apply_provider_fields(t1, 'deezer', {'bpm': 128.0, 'danceability': .9})
     missing = [r["id"] for r in store.tracks.tracks_for_waterfall(pid)]

@@ -26,6 +26,11 @@ def selected(conn, generation):
     return row[0] if row else None
 
 
+def selected_files(conn):
+    return dict(conn.execute(f"SELECT content_digest,max({_IDENTITY}) FROM collection_file_writes "
+                             f"WHERE {_KIND} AND file_status='ready' GROUP BY content_digest"))
+
+
 def digest(conn, identity):
     row = conn.execute(f'SELECT content_digest FROM collection_file_writes WHERE {_KIND} AND {_IDENTITY}=?',
                        (identity,)).fetchone()

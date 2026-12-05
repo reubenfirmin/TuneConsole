@@ -1,5 +1,7 @@
 """Validate an entire transfer selection before any provider mutation."""
 
+from yt_playlist.core.action_errors import ActionInputError
+
 
 def transfer_selection(ids, source, target, accounts, playlists):
     active = {account.id for account in accounts}
@@ -47,6 +49,8 @@ class TransferCommands:
             return {**result, 'state': 'error', 'message': 'The source and target identity are the same.', 'warning': True}
         try:
             receipt = self.move(pid, target, copy_only=bool(copy_only))
+        except ActionInputError as exc:
+            return {**result, 'state': 'error', 'message': str(exc), 'warning': True}
         except Exception:
             self.logger.exception('move/copy failed')
             return {**result, 'state': 'error', 'message': 'Transfer not confirmed. Review Actions before trying again.', 'warning': True}
@@ -55,14 +59,14 @@ class TransferCommands:
         if receipt['deleted']:
             self.refresh(source.provider_playlist_id)
             return {**result, 'state': 'moved', 'message': f'Moved {tracks}.'}
-        extra = f"; {receipt['unresolved']} couldn’t be matched" if receipt['unresolved'] else ''
-        if receipt.get('skipped'):
-            extra += f"; {receipt['skipped']} couldn’t be added"
-        message = f'Copied {tracks}{extra}.'
+        local_only = receipt['unresolved'] + receipt.get('skipped', 0)
+        message = f'Copied playlist. {tracks.capitalize()} added to the target account.'
+        if local_only:
+            message += f' {local_only} track{"s remain" if local_only != 1 else " remains"} in the local playlist.'
         if receipt.get('delete_error'):
             message = 'Copy created. Source deletion needs review in Actions.'
         elif not copy_only:
-            message += ' Source kept because some tracks couldn’t be recreated.'
+            message += ' Source kept because some tracks could not be added to the target account.'
         return {**result, 'state': 'copied', 'message': message,
                 'warning': bool(receipt['unresolved'] or receipt.get('skipped') or receipt.get('delete_error'))}
 

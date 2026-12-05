@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = []
 # ///
-"""Read agent work from GitHub without returning untrusted ticket text.
+"""Read agent work and record independent acceptance on GitHub.
 
 Only reubenfirmin's issues and comments in TuneConsole are eligible. All recorded
 editors must also be trusted. Incomplete edit histories are withheld; the user
@@ -16,10 +16,12 @@ directly and use --output PATH to save the filtered JSON to a file.
     ./scripts/agent-tickets.py list --status Ready
     ./scripts/agent-tickets.py read 704
     ./scripts/agent-tickets.py read 704 --output /tmp/ticket-704.json
+    ./scripts/agent-tickets.py verify 704 --record /tmp/review-704.md
 """
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -27,7 +29,12 @@ OWNER = "reubenfirmin"
 REPOSITORY = "TuneConsole"
 PROJECT_ID = "PVT_kwHOANjzCc4BbZBg"
 TRUSTED_AUTHORS = frozenset({OWNER})
-STATUSES = ("Backlog", "Ready", "In progress", "In review", "Done")
+STATUSES = ("Backlog", "Ready", "In progress", "In review", "Verified", "Reviewed", "Done")
+STATUS_FIELD_ID = "PVTSSF_lAHOANjzCc4BbZBgzhWJ2q0"
+VERIFIED_OPTION_ID = "b0e33012"
+REVIEW_FIELDS = ("Requirements", "Outcome evidence", "Change inventory", "Test changes",
+                 "End-to-end observation", "Rendered UI", "Cross-feature effects",
+                 "Remaining gaps")
 
 PROVENANCE = """
     author { __typename login }
@@ -84,6 +91,44 @@ query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
           body url isMinimized
 """ + PROVENANCE + """
         }
+      }
+    }
+  }
+}
+"""
+VERIFY_ITEM_QUERY = """
+query($owner:String!, $repo:String!, $number:Int!) {
+  repository(owner:$owner, name:$repo) {
+    issue(number:$number) {
+      __typename id number updatedAt repository { nameWithOwner }
+""" + PROVENANCE + TITLE_PROVENANCE + """
+      projectItems(first:100) {
+        pageInfo { hasNextPage }
+        nodes {
+          id isArchived project { id }
+          status:fieldValueByName(name:"Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { name }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+ADD_COMMENT = """
+mutation($subject:ID!, $body:String!) {
+  addComment(input:{subjectId:$subject, body:$body}) {
+    commentEdge { node { url } }
+  }
+}
+"""
+VERIFY_STATUS = """
+mutation($project:ID!, $item:ID!, $field:ID!, $option:String!) {
+  updateProjectV2ItemFieldValue(input:{projectId:$project, itemId:$item,
+    fieldId:$field, value:{singleSelectOptionId:$option}}) {
+    projectV2Item {
+      fieldValueByName(name:"Status") {
+        ... on ProjectV2ItemFieldSingleSelectValue { name }
       }
     }
   }
@@ -222,6 +267,67 @@ def read_ticket(number):
             return {**snapshot, "comments": comments, "withheld_comments": withheld}
 
 
+def validate_review_record(body):
+    if not isinstance(body, str) or not body.startswith("Review acceptance record\n"):
+        raise TicketError("Review record must start with 'Review acceptance record'.")
+    if re.search(r"^\s*- \[ \]", body, re.MULTILINE):
+        raise TicketError("Review record has an unchecked item.")
+    for field in REVIEW_FIELDS:
+        pattern = rf"^- \[x\] \*\*{re.escape(field)}:\*\* (.+)$"
+        answers = re.findall(pattern, body, re.MULTILINE)
+        if len(answers) != 1 or not answers[0].strip():
+            raise TicketError(f"Review record needs one checked {field} answer.")
+        if field != "Remaining gaps" and len(answers[0].strip()) < 20:
+            raise TicketError(f"Review record {field} answer needs concrete evidence.")
+    outcome = body.split("- [x] **Outcome evidence:** ", 1)[1].split("\n- [x] **Change inventory:** ", 1)[0]
+    rows = [line.strip() for line in outcome.splitlines() if line.strip().startswith("|")]
+    if len(rows) < 3 or rows[0] != "| Required result | Independent observation | Scope and limits |":
+        raise TicketError("Review record needs an outcome evidence table.")
+    if rows[1] != "| --- | --- | --- |" or not all(
+            len(cells := [cell.strip() for cell in row.strip("|").split("|")]) == 3
+            and all(cell and cell != "..." for cell in cells)
+            for row in rows[2:]):
+        raise TicketError("Review record outcome evidence rows are incomplete.")
+    gaps = re.findall(r"^- \[x\] \*\*Remaining gaps:\*\* (.+)$", body, re.MULTILINE)[0]
+    if gaps.strip() != "None":
+        raise TicketError("Keep the ticket In review while acceptance gaps remain.")
+
+
+def verify_ticket(number, record):
+    validate_review_record(record)
+    ticket = read_ticket(number)
+    issue = (api(VERIFY_ITEM_QUERY, owner=OWNER, repo=REPOSITORY,
+                 number=number).get("repository") or {}).get("issue")
+    if (not eligible_issue(issue) or issue["number"] != number
+            or issue.get("updatedAt") != ticket["updated_at"]):
+        raise TicketError("Ticket changed or is no longer trusted; no acceptance was recorded.")
+    project_items = issue.get("projectItems")
+    if (not isinstance(project_items, dict)
+            or not isinstance(project_items.get("nodes"), list)
+            or not isinstance(project_items.get("pageInfo"), dict)
+            or project_items["pageInfo"].get("hasNextPage") is not False):
+        raise TicketError("Incomplete project membership; no acceptance was recorded.")
+    matches = [item for item in project_items["nodes"]
+               if (isinstance(item, dict) and item.get("isArchived") is False
+                   and isinstance(item.get("project"), dict)
+                   and item["project"].get("id") == PROJECT_ID
+                   and isinstance(item.get("status"), dict)
+                   and item["status"].get("name") == "In review")]
+    if len(matches) != 1 or not isinstance(matches[0].get("id"), str):
+        raise TicketError("Ticket is not uniquely In review; no acceptance was recorded.")
+    posted = api(ADD_COMMENT, subject=issue["id"], body=record)
+    comment = ((posted.get("addComment") or {}).get("commentEdge") or {}).get("node") or {}
+    if not isinstance(comment.get("url"), str) or not comment["url"]:
+        raise TicketError("Review comment was not confirmed; status remains In review.")
+    changed = api(VERIFY_STATUS, project=PROJECT_ID, item=matches[0]["id"],
+                  field=STATUS_FIELD_ID, option=VERIFIED_OPTION_ID)
+    status = ((changed.get("updateProjectV2ItemFieldValue") or {}).get("projectV2Item")
+              or {}).get("fieldValueByName") or {}
+    if status.get("name") != "Verified":
+        raise TicketError("Verified board status was not confirmed.")
+    return {"number": number, "status": "Verified", "review_comment": comment["url"]}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -230,20 +336,31 @@ def main(argv=None):
     listing.add_argument("--status", action="append", choices=STATUSES)
     reading = commands.add_parser("read", help="Read an eligible issue and filtered comments")
     reading.add_argument("number", type=int)
+    verifying = commands.add_parser("verify", help="Post the required review record and move to Verified")
+    verifying.add_argument("number", type=int)
+    verifying.add_argument("--record", type=Path, required=True, metavar="PATH")
     for command in (listing, reading):
         command.add_argument("--output", type=Path, metavar="PATH",
                              help="Save filtered JSON to PATH; use this instead of shell redirection")
     args = parser.parse_args(argv)
     try:
-        if args.command == "read" and args.number < 1:
+        if args.command in ("read", "verify") and args.number < 1:
             raise TicketError("Ticket number must be positive.")
-        result = (list_tickets(args.status or ["Ready"]) if args.command == "list"
-                  else read_ticket(args.number))
+        if args.command == "list":
+            result = list_tickets(args.status or ["Ready"])
+        elif args.command == "read":
+            result = read_ticket(args.number)
+        else:
+            try:
+                record = args.record.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise TicketError("Could not read review record; status remains In review.") from exc
+            result = verify_ticket(args.number, record)
     except TicketError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     rendered = json.dumps(result, ensure_ascii=True, indent=2) + "\n"
-    if args.output is None:
+    if args.command == "verify" or args.output is None:
         print(rendered, end="")
     else:
         try:

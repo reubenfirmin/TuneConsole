@@ -251,44 +251,85 @@ def test_runtime_transport_wrapper_is_not_bypassed(boundary, monkeypatch):
     assert spotify.thumbnail(ALBUM) == IMAGE
 
 
-def test_report_and_database_proceed_while_thumbnail_waits_for_http(boundary, store):
-    entered, release = Event(), Event()
 
+def track_page(**changes):
+    entity = {"type": "track", "name": "Song (Named Remix)",
+              "artists": [{"name": "Primary"}, {"name": "Guest"}], "duration": 218032, **changes}
+    return ('<script id="__NEXT_DATA__" type="application/json">' +
+            json.dumps({"props": {"pageProps": {"state": {"data": {"entity": entity}}}}}) +
+            '</script>').encode()
+
+
+def test_track_metadata_is_public_description_and_preserves_full_credits(boundary, store):
+    b = boundary(lambda request: track_page(), store=store)
+    with spotify.access(store):
+        assert spotify.track_metadata("spotify:track:abc123") == {
+            "title": "Song (Named Remix)", "artists": [{"name": "Primary"}, {"name": "Guest"}],
+            "duration_s": 218.032}
+    request, timeout = b.calls[0]
+    assert request.full_url == "https://open.spotify.com/embed/track/abc123"
+    assert request.get_header("Authorization") is None
+    assert request.get_header("Accept") == "text/html"
+    assert timeout == 8 and b.responses[0].closed
+
+
+def test_metadata_request_holds_no_database_lock(boundary, store):
+    entered, release = Event(), Event()
     def fetch(request):
         entered.set()
-        assert release.wait(5), 'Test did not release Spotify request'
-        return oembed()
-
+        assert release.wait(5)
+        return track_page()
     b = boundary(fetch, store=store)
-    app = create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
-    web = TestClient(app, base_url='http://127.0.0.1:8123')
+    def lookup():
+        with spotify.access(store):
+            return spotify.track_metadata("spotify:track:abc123")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        pending = pool.submit(web.get, '/import/spotify-library/spotify-thumbnail',
-                              params={'url': ALBUM}, follow_redirects=False)
+        pending = pool.submit(lookup)
         try:
-            assert entered.wait(3)
-            pool.submit(store.settings.set_setting, 'foreground', 'saved').result(2)
-            assert not app.state.ctx.spotify_import_lock.locked()
-            assert pool.submit(web.get, '/import/spotify-library/status').result(2).status_code == 204
+            assert entered.wait(2)
+            pool.submit(store.settings.set_setting, "foreground", "saved").result(2)
         finally:
             release.set()
-        response = pending.result(3)
-    assert response.status_code == 307 and response.headers['location'] == IMAGE
-    assert response.headers['cache-control'] == 'private, max-age=86400' and len(b.calls) == 1
-
-
-def test_route_persists_cooldown_and_other_requests_use_it(boundary, store):
-    def fetch(request):
-        raise OSError('offline')
-
-    b = boundary(fetch, store=store)
-    web = TestClient(create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False),
-                     base_url='http://127.0.0.1:8123')
-    for album in (ALBUM, 'https://open.spotify.com/album/other'):
-        assert web.get('/import/spotify-library/spotify-thumbnail', params={'url': album},
-                       follow_redirects=False).status_code == 404
+        assert pending.result(3)["duration_s"] == 218.032
     assert len(b.calls) == 1
-    assert store.enrichment_state.integration_cooldown('spotify')['retry_at'] == 1060
+
+
+@pytest.mark.parametrize("code", [404, 410])
+def test_confirmed_missing_track_has_no_description(boundary, code):
+    def fetch(request):
+        raise urllib.error.HTTPError(request.full_url, code, "missing", {}, io.BytesIO())
+    b = boundary(fetch)
+    assert spotify.track_metadata("spotify:track:abc123") is None
+    assert spotify.track_metadata("spotify:track:abc123") is None
+    assert len(b.calls) == 1
+
+
+def test_malformed_track_is_retryable_and_later_success_is_used(boundary, store):
+    responses = [b"<html>unfinished</html>", track_page()]
+    b = boundary(lambda request: responses.pop(0), store=store)
+    with spotify.access(store), pytest.raises(IntegrationUnavailable):
+        spotify.track_metadata("spotify:track:abc123")
+    assert not b.iao._cache
+    b.clock[0] += 61
+    with spotify.access(store):
+        assert spotify.track_metadata("spotify:track:abc123")["duration_s"] == 218.032
+
+
+def test_track_outage_uses_shared_provider_cooldown(boundary, store):
+    def fetch(request):
+        raise OSError("offline")
+    b = boundary(fetch, store=store)
+    for uri in ("spotify:track:one", "spotify:track:two"):
+        with spotify.access(store), pytest.raises(IntegrationUnavailable):
+            spotify.track_metadata(uri)
+    assert len(b.calls) == 1
+    assert store.enrichment_state.integration_cooldown("spotify")["retry_at"] == 1060
+
+
+@pytest.mark.parametrize("uri", [None, "https://evil.example/audio", "spotify:album:abc", "spotify:track:../a"])
+def test_invalid_track_identity_is_never_requested(boundary, uri):
+    b = boundary(lambda request: pytest.fail("Invalid identity reached Spotify"))
+    assert spotify.track_metadata(uri) is None and not b.calls
 
 
 def test_reopened_database_keeps_wait_and_success_cannot_clear_a_newer_deadline(

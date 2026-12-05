@@ -1,4 +1,5 @@
 {% extends "base.html" %}{% block title %}Network · TuneConsole{% endblock %}{% block page_class %}page-workflow page-network{% endblock %}{% block body %}
+{% include "_audit_tabs.html" %}
 <div class="page-head">
   <h1>Network log</h1>
   <p>See where TuneConsole connects.</p>
@@ -19,6 +20,7 @@
     <div class="cluster">
       {% for domain in group.domains %}<span class="tag teal mono">{{ domain }}</span>{% endfor %}
     </div>
+    {% if group.endpoint %}<p class="section-note"><code class="mono break-anywhere">{{ group.endpoint }}</code></p>{% endif %}
   </section>
   {% endfor %}
   <section class="space-before" aria-labelledby="network-updates">

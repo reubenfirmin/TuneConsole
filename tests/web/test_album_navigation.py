@@ -1,4 +1,4 @@
-"""Missing upload metadata must not hide an exactly identified release."""
+"""Missing YouTube video metadata must not hide an exactly identified release."""
 from fastapi.testclient import TestClient
 
 from yt_playlist.web.app import create_app
@@ -24,7 +24,8 @@ def test_radio_playlist_and_track_pages_share_confirmed_album_navigation(store, 
     store.playlists.set_playlist_tracks(playlist, tracks)
     app = create_app(store, lambda: {}, background_work=False)
     state = {'playlist_id': 'PL_radio', 'title': 'Radio Session', 'history_count': 2,
-             'history': [{'video_id': 'cards'}, {'video_id': 'missile'}]}
+             'history': [{'video_id': video, 'key': store.tracks.catalog_subject(track)['identity_key']}
+                         for video, track in zip(('cards', 'missile'), tracks)]}
     monkeypatch.setattr(app.state.ctx.radio, 'state', lambda: state)
     client = TestClient(app, base_url='http://127.0.0.1')
     for path in ('/radio/playlist', f'/playlist/{playlist}', '/track/cards'):
@@ -38,13 +39,13 @@ def test_radio_playlist_and_track_pages_share_confirmed_album_navigation(store, 
 
 def test_album_navigation_requires_one_matching_release_of_the_exact_entry(store):
     seed_radio_albums(store)
-    # A same-name album elsewhere and another upload of the same song are not
-    # evidence that this particular upload belongs to that release.
+    # A same-name album elsewhere and another video of the same song are not
+    # evidence that this particular video belongs to that release.
     store.tracks.upsert_track('copy', 'Cards to Your Heart', 'Groove Armada',
                               'Black Light 15th Anniversary (Deluxe)', 180)
     recording = store.tracks.track_detail('cards')['recording_id']
     store.tracks.associate_youtube_item('copy', recording, source='verified',
-        evidence={'test': 'Confirmed alternate upload'}, now=1)
+        evidence={'test': 'Confirmed alternate video'}, now=1)
     assert store.tracks.track_detail('copy')['album_browse'] is None
     first = store.tracks.track_detail('cards')['id']
     store.albums.link(first, 'MPRE_original', title='Black Light', artist='Groove Armada')

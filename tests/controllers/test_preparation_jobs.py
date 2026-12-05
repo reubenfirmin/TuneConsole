@@ -34,14 +34,13 @@ def test_mode_preparation_returns_the_payload_only_after_publication(accepted):
     snapshot = SimpleNamespace(store=object())
     publish = Mock(return_value=object() if accepted else None)
     payload = {'all': {'fresh': []}}
-    policies = SimpleNamespace(rows={'p': 'policy'}, bases={'b': 'base'})
     settings = {'captured-inputs': 'revision'}
-    capture = Mock(return_value=(payload, [], policies, settings))
+    capture = Mock(return_value=(payload, [], settings))
     preparation = ModePreparation(maintain=Mock(), resume=lambda: (False, None),
         snapshot=lambda: nullcontext(snapshot), capture=capture, publish=publish)
     result = preparation.prepare(100)
     capture.assert_called_once_with(snapshot.store, 100)
-    publish.assert_called_once_with(snapshot, payload, [], policies, settings, 100)
+    publish.assert_called_once_with(snapshot, payload, [], settings, 100)
     assert result is (payload if accepted else None)
 
 

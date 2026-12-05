@@ -1,7 +1,8 @@
 """Canonical embedding subjects, heads and prepared SQL publication."""
-from yt_playlist.core import artists, embedding_files, embeddings
+from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.repos.base import Repo, synchronized, lookup_read
+from yt_playlist.repos import embedding_file_references as references
 
 
 class EmbeddingRepo(Repo):
@@ -18,15 +19,15 @@ class EmbeddingRepo(Repo):
     @lookup_read
     def rows(self, name, keys=None):
         with column_group_reads(self._store, 'recordings', 'identity'):
-            return embeddings.row_facts(self.conn, name, keys=keys)
+            return references.row_facts(self.conn, name, keys=keys)
 
     @lookup_read
     def head(self, name):
-        return embeddings.head(self.conn, name)
+        return references.head(self.conn, name)
 
     @lookup_read
     def count(self, name):
-        return embeddings.count(self.conn, name)
+        return references.count(self.conn, name)
 
     @lookup_read
     def subjects(self, kind, keys, *, retired=False):
@@ -53,7 +54,7 @@ class EmbeddingRepo(Repo):
 
     @lookup_read
     def insertion_orders(self, kind, space, subjects, removed):
-        logical, column = embedding_files.relation(kind), kind + '_id'
+        logical, column = references.relation(kind), kind + '_id'
         orders = {}
         for start in range(0, len(subjects), 500):
             batch = subjects[start:start + 500]
@@ -69,7 +70,7 @@ class EmbeddingRepo(Repo):
     def publish(self, publications):
         with self.conn.atomic():
             for publication in publications:
-                embeddings.publish_prepared(self.conn, publication)
+                references.install_publication(self.conn, publication)
 
     @synchronized
     def file_required(self, kind, reference):

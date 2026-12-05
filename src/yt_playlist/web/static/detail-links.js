@@ -10,12 +10,16 @@
     return params ? config.routes.artist + '?' + query(params) : null;
   };
   window.albumUrl = browse => browse ? config.routes.album + '?' + query({browse}) : null;
-  window.playlistUrl = (playlistId = null, accountId = null, providerId = null) => {
+  window.playlistUrl = (playlistId = null) => {
     if (playlistId !== null) return config.routes.playlist + encode(playlistId);
-    return accountId !== null && providerId ? config.routes.saved_playlist + encode(accountId) + '/' + encode(providerId) : null;
+    return null;
   };
   window.trackUrl = (song, page = null) => {
     if (typeof song === 'string') song = {video_id: song};
+    const recording = song?.recording_id || song?.recordingId;
+    if (recording) return config.routes.track + 'recording/' + encode(recording) +
+      (page !== null ? '?' + query({page}) : '');
+    if (song?.local_id) return config.routes.track + encode(song.local_id);
     const video = song?.video_id || song?.videoId || song?.vid;
     if (!video) return '';
     const hints = {};

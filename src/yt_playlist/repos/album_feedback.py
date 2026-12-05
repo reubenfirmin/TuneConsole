@@ -1,7 +1,9 @@
 """Release-response rows and their durable response intents."""
 from contextlib import contextmanager
 
-from yt_playlist.core import album_feedback_outbox, album_feedback_storage, album_playback_context, albums
+from yt_playlist.repos import album_feedback_outbox
+from yt_playlist.repos import album_playback_context
+from yt_playlist.repos import album_feedback_storage, album_catalog as albums
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.db_writes import atomic_write, reserved_write
 from yt_playlist.repos.base import Repo, lookup_read, synchronized

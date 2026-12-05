@@ -78,7 +78,7 @@ def test_api_rejects_incompatible_embedding_contract(store, monkeypatch, mutatio
         response = client.post('/audio-vibes/samples', content=json.dumps(value),
                                headers={'content-type': 'application/json'})
         assert response.status_code == 422
-    assert store.conn.execute('SELECT COUNT(*) FROM sample_attributes').fetchone()[0] == 0
+    assert not store.audio_vibes.samples(value['run_id'])
 
 
 def test_partial_embeddings_join_independent_feedback_and_skip_newer_legacy_captures(store, tmp_path):

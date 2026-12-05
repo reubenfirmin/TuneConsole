@@ -14,7 +14,7 @@ import pytest
 from yt_playlist.core.activity import Activity
 from yt_playlist.core import schema_inspection
 from yt_playlist.core.store import Store
-from yt_playlist.rec import candidate_refresh, embedding_vectors as embed, measurement, mode_inputs, mode_surfaces, surfaces
+from yt_playlist.rec import candidate_refresh, embedding_vectors as embed, mode_inputs, mode_surfaces, surfaces, vibe_pools
 from tests import model_support
 from tests.group_support import publish_keyed
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
@@ -84,7 +84,7 @@ def ranking_inputs(monkeypatch):
     """Supply ranker output below real snapshot calculation and publication.
 
     Scoring, vibe generation and PPR have independent owners. These cases keep
-    actual model vectors, bucketing, temporal membership, policy capture, typed
+    actual model vectors, bucketing, temporal membership, typed
     file staging and SQL heads while racing the captured work with UI writes.
     """
     from yt_playlist import rec
@@ -98,7 +98,7 @@ def ranking_inputs(monkeypatch):
                 for lane in ('wheelhouse', 'explore', 'comfort', 'fresh')}
 
     monkeypatch.setattr(mode_inputs, '_rank_pools', pools)
-    monkeypatch.setattr(mode_surfaces.vibe_pools, 'prepare', lambda *args, **kwargs: None)
+    monkeypatch.setattr(vibe_pools, 'prepare', lambda *args, **kwargs: None)
     monkeypatch.setattr(rec, 'ppr', SimpleNamespace(
         mode_rankings=lambda *args, **kwargs: {1: ['song|artist']}), raising=False)
 
@@ -130,13 +130,10 @@ def _seed(store):
              'artist': 'New artist', 'genre': 'House'}
     seed_publication_subjects(store, [fresh], discoveries=[fresh['key']])
     # The initial saved publication is a lower input to these replacement and
-    # rollback tests. Policy calculation under test runs after this fixture.
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(measurement, 'serving_policy', lambda *args, **kwargs:
-                      ('isolation-input', {'schema': 4, 'algorithm': 'isolation-input'}))
-        with schema_inspection.reuse_tables(store.conn):
-            publish_bundles(store, {'all': {'wheelhouse': [{'key': keys[0], 'video_id': 'video',
-                'title': 'Song', 'artist': 'Artist', 'genre': 'House'}]}}, 1, fresh=[fresh])
+    # rollback tests. The live calculation under test runs after this fixture.
+    with schema_inspection.reuse_tables(store.conn):
+        publish_bundles(store, {'all': {'wheelhouse': [{'key': keys[0], 'video_id': 'video',
+            'title': 'Song', 'artist': 'Artist', 'genre': 'House'}]}}, 1, fresh=[fresh])
     store._isolation_saved_heads = store.recommendations.heads()
     return store._isolation_saved_heads
 
@@ -158,7 +155,7 @@ def _saved(store):
             'fresh', 'all', 'fresh', limit=4)['tracks']] == ['fresh']
 
 
-def test_ui_read_and_write_complete_while_bundle_scorer_is_still_running(
+def test_ui_read_completes_while_bundle_scorer_is_still_running(
         _worker_store, isolation_model_input, monkeypatch):
     store = _worker_store
     with monkeypatch.context() as patch, mock_snapshot_coordinator(store, patch):
@@ -167,7 +164,7 @@ def test_ui_read_and_write_complete_while_bundle_scorer_is_still_running(
     started = threading.Event()
     work = Activity()
     worker = RecWorker(SimpleNamespace(store=store, work=work,
-        logger=logging.getLogger(__name__), now_fn=lambda: 86400), debounce_s=0)
+        logger=logging.getLogger(__name__), now_fn=lambda: 86400))
 
     def slow_scorer(reader, *_args, **_kwargs):
         assert reader.conn is not store.conn
@@ -179,20 +176,16 @@ def test_ui_read_and_write_complete_while_bundle_scorer_is_still_running(
     monkeypatch.setattr(worker, "_rebuild", worker._refresh_bundles)
 
     async def interact():
-        release = store.priority.enter()
-        try:
-            _saved(store)
-            store.settings.set_setting("ui-write", "saved")
+        _saved(store)
+        with store.read_view() as reader:
             await asyncio.sleep(0)
-            return store.settings.get_setting("ui-write")
-        finally:
-            release()
+            return reader.settings.get_setting('ui-write')
 
     with ThreadPoolExecutor(1) as ui:
         try:
-            worker.trigger()
+            worker._schedule(full=True)
             assert started.wait(5)
-            assert ui.submit(asyncio.run, interact()).result(2) == "saved"
+            assert ui.submit(asyncio.run, interact()).result(2) is None
             assert worker.busy
             work.close_admission()
             worker.shutdown()
@@ -208,31 +201,34 @@ def test_ui_read_and_write_complete_while_bundle_scorer_is_still_running(
 
 
 def test_mutation_during_calculation_finishes_and_serving_applies_current_exclusions(database, monkeypatch):
+    from yt_playlist.rec.eligibility import home_exclusions
     store = database
     calculate = mode_inputs._calculate_bundles
 
-    def mutate(reader, now, policies):
-        result = calculate(reader, now, policies)
+    def mutate(reader, now):
+        result = calculate(reader, now)
         seed_dislike(store, "song|artist", until=None, now=now)
         return result
 
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", mutate)
     result = mode_surfaces.prepare_bundles(store, 100)
-    assert result is not None and result['all']['temporal']
+    assert result is not None and result['all']['explore']
     assert store.recommendations.heads() != store._isolation_saved_heads
-    assert not mode_surfaces.assemble_cards(store, 100, 0)
+    assert 'song|artist' in home_exclusions(store, {'song|artist'}, 100)
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", calculate)
     assert mode_surfaces.prepare_bundles(store, 100) is not None
-    assert "song|artist" not in {item['key'] for item in store.recommendations.candidate_page(
-        'home', 'all', 'temporal', limit=4)['tracks']}
+    # The ranked pool can retain a disliked recording; current serving filters
+    # still reject it, as the current group Home path tests independently.
+    assert any(row['key'] == 'song|artist' for row in store.recommendations.page('home', 'all', 'explore'))
+    assert 'song|artist' in home_exclusions(store, {'song|artist'}, 100)
 
 
-def test_bundle_failure_rolls_back_both_surfaces_and_their_policy_rows(database):
+def test_bundle_failure_rolls_back_both_surfaces(database):
     store = database
-    policies = [tuple(row) for row in store.conn.execute(
-        'SELECT h.surface,g.policy_version FROM recommendation_generation_surfaces h '
-        'JOIN recommendation_generations g ON g.id=h.generation_id WHERE h.selected=1 ORDER BY h.surface')]
-    assert [surface for surface, _ in policies] == ['fresh', 'home']
+    heads = [tuple(row) for row in store.conn.execute(
+        'SELECT surface,generation_id FROM recommendation_generation_surfaces '
+        'WHERE selected=1 ORDER BY surface')]
+    assert [surface for surface, _ in heads] == ['fresh', 'home']
     with store.conn:
         # Inject the failure on the writer without invalidating its main schema admission.
         store.conn.execute("CREATE TEMP TRIGGER reject_fresh BEFORE UPDATE OF selected ON main.recommendation_generation_surfaces "
@@ -240,39 +236,27 @@ def test_bundle_failure_rolls_back_both_surfaces_and_their_policy_rows(database)
     with pytest.raises(sqlite3.IntegrityError, match="rejected bundles"):
         mode_surfaces.prepare_bundles(store, 100)
     _saved(store)
-    # Staged policies can belong to the failed, recoverable build. Neither
-    # surface may expose one until their common publication commits.
+    # Neither surface may expose the failed build until publication commits.
     assert [tuple(row) for row in store.conn.execute(
-        'SELECT h.surface,g.policy_version FROM recommendation_generation_surfaces h '
-        'JOIN recommendation_generations g ON g.id=h.generation_id WHERE h.selected=1 ORDER BY h.surface')] == policies
+        'SELECT surface,generation_id FROM recommendation_generation_surfaces '
+        'WHERE selected=1 ORDER BY surface')] == heads
     assert not store.conn.in_transaction
 
 
-def test_build_fingerprints_models_once_and_stamps_each_pool_with_its_ranker(database, monkeypatch):
-    store = database
-    calls = []
-    original = measurement.serving_policy
-
-    def policy(reader, *args, **kwargs):
-        assert reader.conn is not store.conn
-        calls.append(reader)
-        return original(reader, *args, **kwargs)
-
-    monkeypatch.setattr(measurement, "serving_policy", policy)
-    payload = mode_surfaces.prepare_bundles(store, 100)
-    assert len(calls) == 1
-    temporal = payload["all"]["temporal"][0]
-    configuration = store.rec_ledger.policy_configuration(temporal['pool_policy'])
-    assert configuration['ranker'] == 'temporal'
+def test_build_publishes_ranked_pools_without_policy_identity(database):
+    payload = mode_surfaces.prepare_bundles(database, 100)
+    assert payload['all']['explore']
+    assert all('pool_policy' not in track for track in payload['all']['explore'])
+    columns = {row['name'] for row in database.conn.execute('PRAGMA table_info(recommendation_generations)')}
+    assert 'policy_version' not in columns
 
 
 def test_bundle_publication_finishes_despite_home_views_during_calculation_and_staging(database, monkeypatch):
     calculate = mode_inputs._calculate_bundles
 
-    def write_unrelated(reader, now, policies):
-        result = calculate(reader, now, policies)
+    def write_unrelated(reader, now):
+        result = calculate(reader, now)
         database.settings.set_setting("last-library-sync", str(now))
-        database.rec_ledger.record_serving_policy("concurrent-offer", {}, now)
         database.rec_ledger.bump_card_view('cards', now)
         database.modes.log_impressions(1, [('wheelhouse', 1)], now)
         return result
@@ -287,21 +271,20 @@ def test_bundle_publication_finishes_despite_home_views_during_calculation_and_s
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", write_unrelated)
     assert mode_surfaces.prepare_bundles(database, 100) is not None
     assert database.recommendations.heads() != database._isolation_saved_heads
-    policy = database.recommendations.head('home')['policy_version']
-    assert database.rec_ledger.policy_configuration(policy)['models']['groups'] == database.taste_groups.head_generation()
+    assert database.recommendations.head('home')['id']
     assert database.modes.impression_counts() == {1: 2}
     assert candidate_refresh.due(database, 101)
 
 
-def test_radio_and_trend_updates_do_not_discard_prepared_track_group_pools(database, monkeypatch):
+def test_radio_and_trend_updates_do_not_discard_ranked_pools(database, monkeypatch):
     account = database.accounts.upsert_account('Radio', None, True)
     calculate = mode_inputs._calculate_bundles
 
-    def update_playback(reader, now, policies):
-        result = calculate(reader, now, policies)
-        from yt_playlist.core import radio_storage
+    def update_playback(reader, now):
+        result = calculate(reader, now)
+        from yt_playlist.repos import radio_storage
         with database.conn:
-            radio_storage.save(database.conn, {'episode_id': 'unrelated-radio',
+            radio_storage.save(database.conn, {'version': 2, 'episode_id': 'unrelated-radio',
                 'identity': account, 'phase': 'playing', 'position': 2, 'tracks': []},
                 expected=None, now=now)
         database.rec_proposals.put_proposals("trend_rollups", {"updated": now}, now)
@@ -309,15 +292,15 @@ def test_radio_and_trend_updates_do_not_discard_prepared_track_group_pools(datab
 
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", update_playback)
     assert mode_surfaces.prepare_bundles(database, 100) is not None
-    assert database.recommendations.pool('home', database._isolation_group, 'temporal') is not None
+    assert database.recommendations.pool('home', 'all', 'explore') is not None
     assert database.rec_proposals.get_proposals("trend_rollups") == {"updated": 100}
 
 
-def test_changed_home_genres_leave_captured_group_pools_intact_and_next_round_due(database, monkeypatch):
+def test_changed_home_genres_leave_captured_pools_intact_and_next_round_due(database, monkeypatch):
     calculate = mode_inputs._calculate_bundles
 
-    def change_preferences(reader, now, policies):
-        result = calculate(reader, now, policies)
+    def change_preferences(reader, now):
+        result = calculate(reader, now)
         database.rec_proposals.put_proposals('home_genre_request',
             {'epoch': 1, 'include_genres': ['jazz']}, now)
         return result
@@ -335,8 +318,8 @@ def test_missing_pools_publish_during_reenrichment_and_import(database, monkeypa
         "SELECT id FROM track_sources WHERE video_id='video'").fetchone()[0]
     calculate = mode_inputs._calculate_bundles
 
-    def enrich_and_import(reader, now, policies):
-        result = calculate(reader, now, policies)
+    def enrich_and_import(reader, now):
+        result = calculate(reader, now)
         database.enrichment.apply_provider_fields(entry_id, 'musicbrainz',
             {'genre': 'Techno', 'year': '2009'}, providers=['musicbrainz'])
         database.tracks.upsert_track('imported', 'Imported song', 'Another artist', None, None)
@@ -345,19 +328,17 @@ def test_missing_pools_publish_during_reenrichment_and_import(database, monkeypa
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', enrich_and_import)
     result = mode_surfaces.prepare_bundles(database, 100)
     assert result is not None
-    assert result['all']['temporal']
+    assert result['all']['explore']
     assert [row['key'] for row in database.recommendations.candidate_page(
-        'home', 'all', 'temporal', limit=4)['tracks']] == [row['key'] for row in result['all']['temporal']]
-    # Keep attribution to the model actually used, rather than refitting under a writer lock.
-    policy = result['all']['temporal'][0]['pool_policy']
-    assert database.rec_ledger.policy_configuration(policy)['ranker'] == 'temporal'
+        'home', 'all', 'explore', limit=4)['tracks']] == [row['key'] for row in result['all']['explore']]
+    assert all('pool_policy' not in row for row in result['all']['explore'])
 
 
 def test_replacing_model_during_ranking_keeps_the_captured_publication(database, monkeypatch):
     calculate = mode_inputs._calculate_bundles
 
-    def replace_model(reader, now, policies):
-        result = calculate(reader, now, policies)
+    def replace_model(reader, now):
+        result = calculate(reader, now)
         with database.conn:
             database.conn.execute("DELETE FROM recording_embedding_files WHERE space='content_library'")
         return result
@@ -365,4 +346,4 @@ def test_replacing_model_during_ranking_keeps_the_captured_publication(database,
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', replace_model)
     assert mode_surfaces.prepare_bundles(database, 100) is not None
     assert database.recommendations.heads() != database._isolation_saved_heads
-    assert database.recommendations.pool('home', database._isolation_group, 'temporal')
+    assert database.recommendations.pool('home', 'all', 'explore')

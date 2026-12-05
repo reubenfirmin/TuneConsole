@@ -1,7 +1,7 @@
 """File-backed settings use mock SQL and file collaborators."""
 from contextlib import nullcontext
 import json
-from unittest.mock import create_autospec
+from unittest.mock import Mock, create_autospec
 
 import pytest
 
@@ -9,7 +9,9 @@ from tests.repository_mock_support import no_database
 from yt_playlist.controllers.settings import Settings
 from yt_playlist.core.recommendation_files import RecommendationFiles
 from yt_playlist.core.collection_recovery import RecoveryFiles
-from yt_playlist.core import spotify_job_state, taste_control_state, experiment_decision_state
+from yt_playlist.core import experiment_decision_state
+from yt_playlist.repos import spotify_job_state
+from yt_playlist.repos import taste_control_state
 from yt_playlist.repos.settings import SettingsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -17,7 +19,7 @@ pytestmark = pytest.mark.usefixtures('no_database')
 
 @pytest.fixture
 def settings():
-    repository = create_autospec(SettingsRepo, instance=True, spec_set=True)
+    repository = Mock(spec_set=SettingsRepo)
     files = create_autospec(RecommendationFiles, instance=True, spec_set=True)
     files.retained.side_effect = nullcontext
     files.describe.return_value = ('digest', 50)

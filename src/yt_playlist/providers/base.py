@@ -2,8 +2,8 @@
 
 Each metadata provider exposes ``probe(track, store) -> EnrichmentResult`` that returns
 what it found without applying catalog metadata. Its IAO may persist operational access state
-such as a provider cooldown. The harness logs every finding, fills the
-canonical track fill-only, and compares results across providers to surface disagreements. Field
+such as a provider cooldown. The harness logs every finding, selects a track genre from
+provider tags, and compares results across providers to surface disagreements. Field
 comparison is declared in ``FIELD_SPECS`` so the harness stays provider-agnostic.
 
 A "field" is a neutral concept name (``genre``, ``year``, ``bpm``, …), not a DB column. The store
@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Protocol
 from yt_playlist.util import genre_catalog
-from yt_playlist.core.metadata_observations import MetadataObservation
+from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.integrations.base import RateLimiter
 
 
@@ -28,6 +28,9 @@ class EnrichmentResult:
     fields: dict = field(default_factory=dict)   # only non-empty findings: {"genre": "Rock", ...}
     observations: tuple[MetadataObservation, ...] = ()
     deferred_reason: str = ''           # Local prerequisites; no request outcome or timed retry.
+    genre_tags: tuple[str, ...] = ()     # Ranked raw labels about this recording, before catalog mapping.
+    source_run_id: str | None = None     # Original run when a completed answer is reused.
+    supporting_observations: dict[str, tuple[MetadataObservation, ...]] = field(default_factory=dict)
 
 
 class Provider(Protocol):

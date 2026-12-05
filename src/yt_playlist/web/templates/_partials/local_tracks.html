@@ -1,0 +1,113 @@
+<section id="local-track-results" aria-label="Local tracks"
+         hx-get="{{ refresh_url }}" hx-trigger="every 4s, local-tracks-changed from:body"
+         hx-swap="outerHTML" hx-sync="this:replace" hx-request='{"timeout": 5000}'>
+  {% include "_partials/local_acoustid_warning.html" %}
+  <nav class="local-track-filters" aria-label="Track identification">
+    {% for key, label in [('all', 'All tracks'), ('identified', 'Identified'), ('unidentified', 'Unidentified')] %}
+    <a href="{{ tracks_url(status=key, page=1) }}" {% if key == status %}aria-current="page"{% endif %}>
+      {{ label }} <span>{{ counts[key] }}</span>
+    </a>
+    {% endfor %}
+  </nav>
+  {% if identifying or scan_active %}
+  <div class="local-track-progress section-note" role="status">
+    <span>{{ 'Scanning music folder…' if scan_active else 'Identifying local tracks…' }}</span>
+    {% if identifying and not scan_active %}<span>{{ identifying.checked }} of {{ identifying.total }} checked</span>{% endif %}
+  </div>
+  {% endif %}
+  {% if total %}
+  {% from "_partials/song_menu_button.html" import song_menu %}
+  <div class="card library-table-card local-track-card" role="region" aria-label="Track table">
+    <table class="track-table local-track-table" aria-label="{{ {'all': 'All local tracks', 'identified': 'Identified local tracks', 'unidentified': 'Unidentified local tracks'}[status] }}">
+      <thead><tr>
+        <th scope="col" class="num local-row-number">#</th>
+        <th scope="col" class="col-thumb col-artwork" aria-label="Artwork"></th>
+        <th scope="col" class="liked-col col-like" aria-label="Liked Music"></th>
+        {% for key, label in columns.items() %}
+        <th scope="col" class="local-{{ key }}-column" {% if key == sort %}aria-sort="{{ 'ascending' if direction == 'asc' else 'descending' }}"{% endif %}>
+          {% if key not in ('genre', 'plays') %}
+          <a href="{{ tracks_url(sort=key, direction='desc' if key == sort and direction == 'asc' else 'asc', page=1) }}">
+            {{ label }}
+            {% if key == sort %}
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path fill="currentColor" d="{{ 'M3 10.5 8 5l5 5.5z' if direction == 'asc' else 'M3 5.5 8 11l5-5.5z' }}"/>
+            </svg>
+            {% endif %}
+          </a>
+          {% else %}{{ label }}{% endif %}
+        </th>
+        {% endfor %}
+        <th scope="col" class="col-action" aria-label="Track actions"></th>
+      </tr></thead>
+      <tbody>
+        {% for track in rows %}
+        <tr class="srow" {% if track.available %}data-mixed-tracks='{{ [track.entry]|tojson }}'{% endif %}>
+          <td class="num local-row-number"><div class="track-cell">{{ first + loop.index0 }}</div></td>
+          <td class="col-artwork"><div class="track-cell">
+            {% from '_partials/thumbnails.html' import track_thumbnail %}
+            {% call track_thumbnail(track.entry.thumbnail, track.title, css='local-track-art') %}
+            {% if track.available %}
+            <button class="pl-play local-track-play" type="button" aria-label="Play {{ track.title }}"
+                    data-mixed-index="0">
+              <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+                <path fill="currentColor" d="M6 3.5 16 10 6 16.5z"/>
+              </svg>
+            </button>
+            {% else %}
+            <span class="local-track-unavailable" aria-label="File unavailable" title="File unavailable">
+              <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                <circle cx="10" cy="10" r="7"/><path d="m5 15 10-10"/>
+              </svg>
+            </span>
+            {% endif %}
+            {% endcall %}
+          </div></td>
+          {% with video_id = track.video_id, recording_id = track.recording_id, liked = track.liked %}
+            {% if recording_id and track.identified %}{% include "_partials/liked_cell.html" %}
+            {% else %}<td class="liked-col"><div class="track-cell"></div></td>{% endif %}
+          {% endwith %}
+          <td class="t-wrap local-track-title"><div class="track-cell track-cell--text">
+            {% if track.entry.href != '/library/local' %}<a class="ptitle" href="{{ track.entry.href }}" title="{{ track.title }}">{{ track.title }}</a>
+            {% else %}<strong class="ptitle" title="{{ track.title }}">{{ track.title }}</strong>{% endif %}
+            {% if track.available %}<div class="section-note" role="status" data-mixed-action-status></div>{% endif %}
+            {% set label = (identification_labels|default({})).get(track.reason) or ('Identified' if track.identified else 'Unidentified') %}
+            {% if not track.identified and track.reason is defined %}
+            <button type="button" class="local-track-state{% if status == 'unidentified' %} has-label{% endif %}"
+                    id="local-status-{{ track.id }}"
+                    aria-label="{{ label }}. Identification details for {{ track.title }}" aria-haspopup="dialog"
+                    hx-get="/library/local/{{ track.id }}/review" hx-target="#local-recording-review"
+                    hx-swap="innerHTML" hx-sync="#local-recording-review:replace" hx-request='{"timeout": 5000}'>
+              <span class="local-track-indicator" aria-hidden="true"></span>
+              {% if status == 'unidentified' %}<span>{{ 'Review matches' if track.reason == 'ambiguous' else 'View status' }}</span>{% endif %}
+            </button>
+            {% endif %}
+          </div></td>
+          <td class="t-wrap" title="{{ track.artist }}"><div class="track-cell track-cell--text">{{ track.artist or '—' }}</div></td>
+          <td class="t-wrap" title="{{ track.album }}"><div class="track-cell track-cell--text">{{ track.album or '—' }}</div></td>
+          <td class="num mono mb-year"><div class="track-cell">{{ track.year or '—' }}</div></td>
+          <td class="local-track-genre"><div class="track-cell">{% if track.genre %}<span class="gtag" title="{{ track.genre }}"><span class="gtag-label">{{ track.genre }}</span></span>{% else %}—{% endif %}</div></td>
+          <td class="local-track-folder" title="{{ track.path }}"><div class="track-cell">{{ track.folder }}</div></td>
+          <td class="num mono col-count"><div class="track-cell">{{ track.plays or '—' }}</div></td>
+          <td class="num mono col-length"><div class="track-cell">{{ '%d:%02d'|format(track.duration // 60, track.duration % 60) if track.duration else '—' }}</div></td>
+          <td class="rowmenu"><div class="track-cell">{{ song_menu(track, {"local_id": track.id}) }}</div></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if pages > 1 %}
+  <nav class="local-track-pages" aria-label="Local track pages">
+    <span>{{ first }}–{{ last }} of {{ total }} tracks</span>
+    {% if page > 1 %}<a class="btn btn-ghost" href="{{ tracks_url(page=page-1) }}">Previous</a>{% endif %}
+    <span>Page {{ page }} of {{ pages }}</span>
+    {% if page < pages %}<a class="btn btn-ghost" href="{{ tracks_url(page=page+1) }}">Next</a>{% endif %}
+  </nav>
+  {% endif %}
+  {% elif q %}
+  <p class="section-note">No local tracks match your search.</p>
+  {% elif status != 'all' %}
+  <p class="section-note">No {{ status }} tracks.</p>
+  {% else %}
+  <p class="section-note">Scan a music folder to add tracks.</p>
+  {% endif %}
+</section>

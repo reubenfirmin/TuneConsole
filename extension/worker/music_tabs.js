@@ -20,13 +20,14 @@ function createMusicTabs({origin, inject, pingContent}) {
 
   async function suppressBeforeUnload(tabId) {
     try {
-      await chrome.scripting.executeScript({
+      const [injection] = await chrome.scripting.executeScript({
         target: {tabId}, world: "MAIN",
         func: () => {
           try { window.onbeforeunload = null; } catch (e) {}
           window.addEventListener("beforeunload", e => e.stopImmediatePropagation(), true);
         },
       });
+      return injection?.documentId;
     } catch (e) {}
   }
 

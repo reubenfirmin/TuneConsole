@@ -24,8 +24,11 @@ def record_observations(store, account_id, statuses, *, source, now):
         # A stale/incomplete remote snapshot must not overtake locally retained
         # confirmations. Retry the sync after the bounded playback prefix drains.
         playback_feedback.drain(store)
-        if store.playback_feedback.pending():
+        if store.playback_feedback.next_observation() is not None:
             raise RuntimeError('Playback feedback is awaiting local replay; retry this sync')
+        statuses = {video: status for video, status in statuses.items()
+                    if (queued := store.playback_feedback.queued_rating(account_id, video)) is None
+                    or queued['source'] != 'action' or queued['status'] == status}
     rating_projection.record_observations(store, account_id, statuses, source=source, now=now)
 
 
@@ -36,7 +39,7 @@ def _resolve_track(store, client, video_id, now):
     try:
         response = with_retry(lambda: client.get_song(video_id))
         details = response.get("videoDetails", {}) if isinstance(response, dict) else {}
-        # Reject a fallback player response for another upload; never guess from the current song.
+        # Reject a fallback player response for another source; never guess from the current song.
         title = details.get("title")
         artist = details.get("author")
         if (details.get("videoId") != video_id or not isinstance(title, str) or not title.strip()
@@ -52,7 +55,7 @@ def _resolve_track(store, client, video_id, now):
 def reconcile_pending(store, account_id, client):
     """Resolve live ratings outside the bridge receive loop; failed reads remain retryable.
 
-    Revisit known subjects too: a playlist/history scan may have resolved an upload since its
+    Revisit known subjects too: a playlist/history scan may have resolved a YouTube source since its
     rating arrived. Graduation is once per recording and uses the original action timestamp.
     """
     keys = set()
@@ -97,7 +100,6 @@ def set_rating(store, account_id, video_id, status, client, now, *, after_confir
             if playback is not None and playback['account_id'] == account_id:
                 body['playback'] = {'playlist': playback['playlist'], 'at': playback['at']}
             playback_feedback.capture(store, 'rating', account_id, body, confirmed_at)
-            playback_feedback.try_drain(store)
         except Exception:
             logger.warning('YouTube confirmed rating but local capture failed: video=%s', video_id, exc_info=True)
             errors.append('YouTube saved the rating, but its local history could not be saved. Check storage and sync again.')
@@ -114,11 +116,19 @@ def set_rating(store, account_id, video_id, status, client, now, *, after_confir
 
 
 def main_rating(store, video_id):
+    recording = store.tracks.recording_for_source(video_id)
+    if recording is not None:
+        return {'status': store.tracks.recording_rating_status(recording)}
     try:
         identity = store.accounts.get_master_account()
     except ValueError:
-        return None
-    return main_item_rating(store, identity.id, video_id)
+        identity = None
+    if identity is not None:
+        queued = store.playback_feedback.queued_rating(identity.id, video_id)
+        retained = store.tracks.item_rating(identity.id, video_id)
+        if queued is not None and (retained is None or queued['observed_at'] >= retained['observed_at']):
+            return queued
+    return main_item_rating(store, identity.id, video_id) if identity is not None else None
 
 
 def main_item_rating(store, identity, video):

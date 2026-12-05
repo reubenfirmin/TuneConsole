@@ -10,7 +10,7 @@ def test_new_artists_fragment_serves_cached(store):
     iid = store.accounts.upsert_account("main", None, True)
     store.discovery.upsert_discovered_artist("Donato Dozzy", 1.0, ["Recondite", "Rrose"], ["Deep Focus"], None, now=1.0)
     from yt_playlist.rec import home_prepared
-    home_prepared.prepare(store, 1)
+    home_prepared.prepare_discovery(store, 1)
     c = TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0),
                    base_url="http://127.0.0.1")
     html = c.get("/home/new-artists").text

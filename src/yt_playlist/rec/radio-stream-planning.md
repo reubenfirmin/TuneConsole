@@ -6,6 +6,77 @@ a musical trajectory. Streams may share track groups and still
 offer meaningful alternatives. Discovery/Comfort, Eclectic/Themed and
 Chill/Full On steer all four hypotheses.
 
+Chill/Full On balances calm and energetic choices within a session range. Both
+opens the full range; moving toward either end limits the opposite extreme.
+The slider never sets a minimum or target song score. Chill can include modest
+lifts, while high settings retain softer variety. The range and missing-evidence
+policy live in `radio_intensity.py` and apply to exploration and fallbacks too.
+
+Below Both, calm slots use high Relax or reliable low Energize/Release.
+The strength of high evidence is `confidence * score`; low evidence is
+`confidence * (1 - score)`. Use the greater of Relax evidence and the weakest
+low-score evidence among the available Energize/Release axes. An axis with
+unknown confidence cannot establish low activation. A direct audio output has
+confidence one; sparse or conflicting artist evidence has less influence.
+Missing scores remain unknown. Relax alone can establish positive evidence.
+
+Keep the raw maximum of Energize/Release as a separate range check, so high
+Relax cannot excuse a strongly energetic song. Calm evidence orders Chill
+bands; it never modifies a stored prediction or becomes a confidence cutoff.
+Both, Full On and their softer variety retain their existing band policy.
+Current SQL ranks include all three axes before group shortlisting; persisted
+raw-intensity headings cannot bound Relax or prediction confidence.
+
+Each new choice draws an order for the permitted intensity bands. Calm positions
+give more weight to lower bands; energetic positions give more weight to higher
+bands. Weight is the cube of distance toward the requested end, with a half-band
+floor so every permitted band remains possible. Choose the first occupied,
+eligible band in that order after choosing the due listening category and
+checking artist spacing. A band's song count does not increase its weight. Its
+best-rested song restores its drawing weight as time passes after a play or
+visible offer. Use elapsed rest directly here; the capped score penalty would
+leave even a just-played singleton band with a large chance. A small positive
+weight keeps recent favorites available when alternatives run out. This keeps
+abundant moderate songs from filling a strongly directional session and still
+allows a broad mix. Softer variety at high settings favors songs below the
+preceding song when available. Keep the draw fixed through group probes and the
+final choice; each new choice gets a new draw, including the four Apply heads.
+
+The session owns one song-change count. Starting the seed does not advance it.
+Inactive streams initially expire after five, four and three changes, then
+refresh one at a time. Live and saved decay bars read that same count, including
+while planning or preview fill is pending. A deferred transition stays pending
+until the fill finishes so expiry can catch up. The active stream does not expire.
+Likes, skips, exclusion repairs and explicit retuning do not restart the expiry
+schedule. A repaired preview keeps its deadline; an expired alternative takes
+the next free beat within three changes. Stream switches transfer the selected
+alternative's deadline to the stream that stopped playing. All inactive bars use
+the same five-change scale, so their lengths compare changes remaining rather
+than percentages of different lifetimes.
+
+The active stream and one alternative favor closely related track groups. Two
+other alternatives offer distinct routes beyond the immediate neighborhood.
+The [direction planner](radio_directions.py) draws a temporary role for each
+alternative it regenerates. The [route planner](radio_candidates.py) uses a
+twelve-song horizon to pace a six-song preview toward a held-out recording.
+Stream labels describe the proposed songs.
+
+On ordinary playback or resume, the eligible next song already confirmed in
+the playback queue can carry forward. The active preview's remaining songs are
+tentative. At default tuning, recheck their artist spacing against both heard
+and committed songs before carrying them forward.
+
+The saved playback queue starts with the current recording and two forthcoming
+recordings. At each transition, append the next ordinary selection to keep that
+window populated; retries reuse the same saved successor. The four stream
+previews remain independent background work. Heard history and listening counts
+advance only on observed playback, never when a future song is saved. Local-only
+recordings retain their place; YouTube receives the available exact projection.
+An unconfirmed mirror write must not turn a continuation into a bare-song URL.
+Keep an unchanged confirmed prefix during append readback, or wait for the saved
+attempt's confirmation before dispatching the selected occurrence. After restart,
+saved successors remain playable while the planner warms in the background.
+
 ## Shared facts, separate decisions
 
 One regeneration shares a committed view of catalog eligibility, genre meanings,
@@ -50,10 +121,12 @@ request disconnects. Stop, a newer Apply, a new session or a newer explicit
 stream/song choice supersedes obsolete work. Ordinary observation requires
 rebasing against current listening state rather than silently losing Apply.
 
-Publish only a complete, current plan. Accepted tuning must agree with the
-saved checkpoint before it is confirmed. A partial plan, failed save or missing
-response must not manufacture confirmation or overwrite a newer action.
-Session steering remains separate from durable taste feedback.
+Publish the new first song for each stream before filling the previews in the
+background. Keep those songs and their choice IDs as the fill completes.
+Accepted tuning must agree with the saved checkpoint before it is confirmed.
+A failed save or missing response must not manufacture confirmation or
+overwrite a newer action. Session steering remains separate from durable taste
+feedback.
 
 ## Performance evidence
 

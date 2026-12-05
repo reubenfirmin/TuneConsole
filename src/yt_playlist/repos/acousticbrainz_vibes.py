@@ -1,7 +1,7 @@
 """SQL for locally fitted Vibe estimates and their verified inputs."""
 
-from yt_playlist.core import acousticbrainz_projection as estimates
-from yt_playlist.core.acousticbrainz_vibe_schema import LINKED_CLASSIFIERS, VERIFIED_MATCH
+from yt_playlist.repos import acousticbrainz_projection as estimates
+from yt_playlist.repos.acousticbrainz_vibe_schema import LINKED_CLASSIFIERS, VERIFIED_MATCH
 
 
 def matches(conn, keys):
@@ -14,7 +14,7 @@ def matches(conn, keys):
         f'WHERE r.identity_key IN ({marks}) AND {VERIFIED_MATCH} ORDER BY i.source_key', keys)}
 
 
-def training_rows(conn, version):
+def training_rows(conn):
     # Start with verified provider inputs. There is no need to scan Vibe fits
     # for recordings that couldn't supply a training pair.
     return [tuple(row) for row in conn.execute(
@@ -22,19 +22,19 @@ def training_rows(conn, version):
         'CROSS JOIN recordings r ON r.id=i.recording_id CROSS JOIN recording_vibes v USING(recording_id) '
         'CROSS JOIN measurements m ON m.id=v.measurement_id '
         f"WHERE {VERIFIED_MATCH} AND v.source='audio_measurement' AND m.source='audio_measurement' "
-        'AND m.model_version_id=(SELECT id FROM vibe_versions WHERE value=?) AND m.support>0 AND v.vibe IN '
+        'AND m.support>0 AND v.vibe IN '
         "('cruise','release','relax','uplift','energize','concentrate') "
         'AND EXISTS (SELECT 1 FROM play_events e WHERE e.recording_id=i.recording_id) '
         'AND EXISTS (SELECT 1 FROM measurement_samples ms JOIN sample_attributes s ON s.id=ms.sample_id '
         "WHERE ms.measurement_id=m.id AND s.recording_id=i.recording_id AND s.file_status='ready') "
-        'ORDER BY i.recording_id,v.vibe', (version,))]
+        'ORDER BY i.recording_id,v.vibe')]
 
 
 def estimate_page(conn, cursor, limit):
     return conn.execute(
         f'WITH page AS (SELECT id AS recording_id,{estimates.COLUMN} FROM recordings '
         f'WHERE id>? AND {estimates.PRESENT} ORDER BY id LIMIT ?) '
-        "SELECT page.recording_id,i.classifiers,e.key AS vibe,e.value->>1 AS inputs_version FROM page "
+        "SELECT page.recording_id,i.classifiers,e.key AS vibe,e.value->>1 AS inputs_version,e.value->>0 AS score FROM page "
         f'JOIN ({LINKED_CLASSIFIERS}) i USING(recording_id) JOIN json_each(page.{estimates.COLUMN}) e '
         'ORDER BY page.recording_id,e.key', (int(cursor or 0), limit)).fetchall()
 

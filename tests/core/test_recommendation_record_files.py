@@ -19,12 +19,12 @@ def disable_periodic_library_sync():
 
 
 def save(store, workflow, marker, now):
-    surface = 'home_prepared' if workflow == 'home' else 'listening_edition'
+    surface = 'album_prepared' if workflow == 'home' else 'listening_edition'
     store.rec_proposals.put_proposals(surface, {'title': marker}, now)
 
 
 def read(store, workflow):
-    surface = 'home_prepared' if workflow == 'home' else 'listening_edition'
+    surface = 'album_prepared' if workflow == 'home' else 'listening_edition'
     return store.rec_proposals.get_proposals(surface)
 
 
@@ -74,8 +74,8 @@ def test_interrupted_display_retains_the_prior_head_and_pending_identity_across_
 def test_reused_home_preparation_cannot_replace_a_later_head_with_an_empty_publication(file_consumer_store):
     store = file_consumer_store
     raw = '{"title":"first"}'
-    store.rec_proposals.put_encoded('home_prepared', raw, 10)
-    with store.rec_proposals.prepare_home(raw, 11) as prepared:
+    store.rec_proposals.put_encoded('album_prepared', raw, 10)
+    with store.rec_proposals.prepare_home(raw, 11, surface='album_prepared') as prepared:
         assert not prepared.file_ids
         save(store, 'home', 'winner', 12)
         with pytest.raises(ValueError, match='pending SQL identities'):

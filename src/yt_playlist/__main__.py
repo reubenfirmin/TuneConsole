@@ -8,10 +8,6 @@ import uvicorn
 import webbrowser
 from pathlib import Path
 from yt_playlist.core import logsetup, paths
-from yt_playlist.core.bridge import Bridge
-from yt_playlist.core.store import Store
-from yt_playlist.core.runtime import Runtime
-from yt_playlist.web.app import create_app
 
 
 class AppServer(uvicorn.Server):
@@ -65,6 +61,13 @@ def _wait_for_port(host, port, *, timeout=30):
 
 def build_app(*, updater=None):
     """Construct the ASGI app from on-disk config. Importable so uvicorn --reload can re-import it."""
+    started = time.perf_counter()
+    from yt_playlist.core.bridge import Bridge
+    from yt_playlist.core.store import Store
+    from yt_playlist.core.runtime import Runtime
+    from yt_playlist.web.app import create_app
+    imported = time.perf_counter()
+
     # Both server paths below pass log_config=None. Uvicorn's default logging config
     # sets propagate=False on the `uvicorn` and `uvicorn.access` loggers, which strands their
     # records (including the traceback for any request that 500s) on uvicorn's own stderr
@@ -75,19 +78,30 @@ def build_app(*, updater=None):
     # server-side HTTP request is allowlisted and logged (see yt_playlist.egress, read at /network).
     from yt_playlist import egress
     egress.install()
+    guarded = time.perf_counter()
     store = Store(paths.db_path())
+    opened = time.perf_counter()
     store.init_schema()
+    admitted = time.perf_counter()
     config_path = paths.config_path()
     runtime = Runtime(store, config_path)
     runtime.load()
+    configured = time.perf_counter()
     if not runtime.configured:
         logging.getLogger(__name__).warning("no usable config yet. Open /setup to finish setup")
     # One Bridge instance shared by the extension WebSocket route and the runtime's client
     # provider, so both sides talk to the same in-process connection.
     bridge = Bridge()
     runtime.bridge = bridge
-    return create_app(store, runtime.clients, now_fn=time.time, setup=runtime, bridge=bridge,
-                      updater=updater)
+    app = create_app(store, runtime.clients, now_fn=time.time, setup=runtime, bridge=bridge,
+                     updater=updater)
+    finished = time.perf_counter()
+    logging.getLogger(__name__).info(
+        'Startup build: imports=%.3fs guard=%.3fs store=%.3fs schema=%.3fs '
+        'runtime=%.3fs app=%.3fs total=%.3fs',
+        imported - started, guarded - imported, opened - guarded, admitted - opened,
+        configured - admitted, finished - configured, finished - started)
+    return app
 
 def _print_bridge_banner(host, port):
     """Print the bridge address at startup. The extension authenticates by its origin and connects
@@ -137,16 +151,26 @@ def _cancel_pending_shutdown(host, port):
 def main(argv=None, *, updater=None, server_callback=None):
     # Before anything that can fail: _already_running() and _cancel_pending_shutdown() both do
     # I/O, and the packaged builds have no console to raise on.
+    started = time.perf_counter()
     logsetup.configure()
+    logging.getLogger(__name__).info('Startup launcher entered')
     args = parse_args(argv)
+    parsed = time.perf_counter()
     if args.exit_on_idle:
         os.environ["YT_PLAYLIST_EXIT_ON_IDLE"] = "1"
     target = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
     if args.wait_for_port:
         _wait_for_port(target, args.port)
+    port_ready = time.perf_counter()
     # Relaunched from the app menu while already running? Don't crash with EADDRINUSE — just open the
     # existing instance's tab and exit.
-    if args.open_browser and _already_running(target, args.port):
+    running = args.open_browser and _already_running(target, args.port)
+    probed = time.perf_counter()
+    logging.getLogger(__name__).info('Startup admission: parse=%.3fs port_wait=%.3fs '
+                                      'existing_probe=%.3fs total=%.3fs existing=%s',
+                                      parsed - started, port_ready - parsed, probed - port_ready,
+                                      probed - started, running)
+    if running:
         _cancel_pending_shutdown(target, args.port)   # it may be mid-idle-shutdown; keep it up for the tab
         print(f"TuneConsole is already running on {target}:{args.port} — opening it in your browser.")
         webbrowser.open(f"http://{target}:{args.port}/")

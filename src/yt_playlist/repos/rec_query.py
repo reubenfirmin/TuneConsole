@@ -4,13 +4,11 @@ Listening evidence and training baskets belong to RecEvidenceRepo, exclusions to
 RecEligibilityRepo, and ranked library candidates to RecCandidatesRepo. This owner
 only projects recorded library metadata; it does not forward those other APIs.
 """
-
-
-from yt_playlist.core import recording_library
-from yt_playlist.core.catalog_query import (
-    LIBRARY_RECORDINGS_SQL, LIBRARY_TRACKS_SQL, library_tracks_sql, playable_tracks_sql,
+from yt_playlist.repos import listening_views, recording_library
+from yt_playlist.repos.catalog_query import (
+    LIBRARY_RECORDINGS_SQL, LIBRARY_TRACKS_SQL, is_playable_sql, library_tracks_sql, playable_tracks_sql,
 )
-from yt_playlist.library.rating_policy import LIKED_EXISTS
+from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.util.years import decade as _decade
 
@@ -71,14 +69,13 @@ class RecQueryRepo(Repo):
     def track_last_played(self, keys) -> dict:
         """{identity_key: newest play timestamp} for the given keys with any play history.
         Keys never played are absent (caller treats absence as 'coldest')."""
-        keys = list(keys)
+        keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        qs = ",".join("?" * len(keys))
-        rows = self.conn.execute(
-            f"SELECT identity_key k,MAX(at) last FROM listening_activity "
-            f"WHERE identity_key IN ({qs}) GROUP BY identity_key", keys).fetchall()
-        return {r["k"]: r["last"] for r in rows}
+        inputs, names = listening_views.materialized(keys)
+        return dict(self.conn.execute(
+            f"WITH {inputs} SELECT identity_key,MAX(at) FROM {names['listening_activity']} "
+            'GROUP BY identity_key', keys))
 
     @synchronized
     def track_artists(self, keys) -> dict:
@@ -132,7 +129,7 @@ class RecQueryRepo(Repo):
     def library_keys(self) -> set:
         """All track identity_keys in the library, to filter 'fresh' (unowned) discovery."""
         return {r["identity_key"] for r in self.conn.execute(
-            f"SELECT identity_key FROM ({LIBRARY_RECORDINGS_SQL})")}
+            recording_library.RECORDINGS_SQL)}
 
     @snapshot_read
     def library_artist_ids(self) -> list:
@@ -149,28 +146,29 @@ class RecQueryRepo(Repo):
         if not artist_ids:
             return []
         wanted = sorted(set(artist_ids))
-        out = {}
-        for offset in range(0, len(wanted), 400):
-            batch = wanted[offset:offset + 400]
-            qs = ",".join("?" for _ in batch)
-            requested = (
-                f'SELECT DISTINCT r.id,r.identity_key FROM {self.entry_artists_table} ta '
-                'JOIN track_sources e ON e.id=ta.entry_id JOIN recordings r ON r.id=e.recording_id '
-                f'WHERE ta.artist_id IN ({qs})'
+        slots = ','.join('?' for _ in wanted)
+        # Scope through the credit index once. The same candidate query admits
+        # registered files and YouTube sources; neither gets an extra candidate pass.
+        rows = self.conn.execute(f'''
+            WITH credited AS MATERIALIZED (
+                SELECT DISTINCT ta.entry_id FROM {self.entry_artists_table} ta
+                WHERE ta.artist_id IN ({slots})
+            ), eligible AS (
+                SELECT t.*,s.local_id,s.playback_preferred,
+                    ROW_NUMBER() OVER (PARTITION BY t.recording_id
+                        ORDER BY s.playback_preferred DESC,t.id) choice
+                FROM credited c JOIN track_sources s ON s.id=c.entry_id
+                JOIN catalog_tracks t ON t.id=s.id
+                JOIN ({recording_library.RECORDINGS_SQL}) library ON library.recording_id=t.recording_id
+                WHERE t.title<>'' AND (({is_playable_sql('t')}) OR ({recording_library.local_playable_sql('s')}))
             )
-            eligible = (
-                f"SELECT t.* FROM ({library_tracks_sql(requested)}) t WHERE t.title<>'' "
-                f'AND EXISTS (SELECT 1 FROM {self.entry_artists_table} ta WHERE ta.entry_id=t.id '
-                f'AND ta.artist_id IN ({qs}))'
-            )
-            rows = self.conn.execute(
-                "SELECT t.identity_key k,t.title,t.artist,t.album,t.video_id vid,t.thumbnail thumb,t.genre "
-                f"FROM ({playable_tracks_sql(eligible)}) t", [*batch, *batch])
-            for r in rows:
-                out[r["k"]] = {"key": r["k"], "title": r["title"], "artist": r["artist"],
-                               "album": r["album"] or "", "video_id": r["vid"], "thumbnail": r["thumb"],
-                               "genre": r["genre"] or ""}
-        return [out[key] for key in sorted(out)]
+            SELECT * FROM eligible WHERE choice=1 ORDER BY identity_key
+        ''', wanted)
+        return [{"key": r['identity_key'], "recording_id": r['recording_id'],
+                 "title": r['title'], "artist": r['artist'],
+                 "album": r['album'] or '', "video_id": r['video_id'], "thumbnail": r['thumbnail'],
+                 "genre": r['genre'] or '', **({'local_id': r['local_id']} if r['local_id'] else {})}
+                for r in rows]
 
     @synchronized
     def track_content(self) -> dict:
@@ -232,11 +230,13 @@ class RecQueryRepo(Repo):
         return out
 
     @lookup_read
-    def tracks_by_keys(self, keys) -> dict:
+    def tracks_by_keys(self, keys, *, include_local=False) -> dict:
         """Display metadata for a set of identity_keys: {key: {title, artist, album, video_id, thumbnail}}."""
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
+        if include_local:
+            return self.group_candidates(keys)
         placeholders = ','.join('?' for _ in keys)
         library = recording_library.TRACKS_SQL
         eligible = f'SELECT * FROM ({library}) WHERE identity_key IN ({placeholders})'
@@ -246,6 +246,32 @@ class RecQueryRepo(Repo):
         return {row['identity_key']: {'title': row['title'], 'artist': row['artist'],
                 'album': row['album'] or '', 'video_id': row['video_id'], 'thumbnail': row['thumbnail']}
                 for row in rows}
+
+    @lookup_read
+    def playback_sources_by_key(self, keys=None, *, source='all', maximum_duration=None):
+        """Available sources of the selected recordings, with no storage preference."""
+        if keys is not None:
+            keys = tuple(dict.fromkeys(keys))
+            if not keys:
+                return {}
+        parameters, where = [], []
+        if keys is not None:
+            where.append('identity_key IN (' + ','.join('?' for _ in keys) + ')')
+            parameters.extend(keys)
+        if maximum_duration is not None:
+            where.append('(duration_s IS NULL OR duration_s<=?)')
+            parameters.append(maximum_duration)
+        restrictions = 'WHERE ' + ' AND '.join(where) if where else ''
+        rows = self.conn.execute(f'''
+            WITH {RATING_CTE}
+            SELECT t.*, {LIKED} AS liked
+            FROM ({recording_library.library_playback_sources_sql(source)}) t {RATING_JOIN} {restrictions}
+            ORDER BY t.playback_preferred DESC,t.id
+        ''', parameters)
+        results = {}
+        for row in rows:
+            results.setdefault(row['identity_key'], []).append(dict(row))
+        return results
 
     @synchronized
     def group_candidates(self, keys):
@@ -258,12 +284,14 @@ class RecQueryRepo(Repo):
         if not keys:
             return {}
         placeholders = ','.join('?' for _ in keys)
-        library = recording_library.TRACKS_SQL
-        eligible = f'SELECT * FROM ({library}) WHERE identity_key IN ({placeholders})'
+        library = recording_library.library_playback_sources_sql()
         rows = self.conn.execute(
-            'SELECT t.identity_key,t.title,t.artist,t.album,t.video_id,t.thumbnail,t.genre,t.duration_s,'
-            't.orig_title,t.artist_browse_id '
-            f'FROM ({playable_tracks_sql(eligible)}) t', keys)
+            'SELECT t.identity_key,t.title,t.artist,t.album,t.video_id,t.local_id,t.thumbnail,t.genre,t.duration_s,'
+            't.recording_id,t.orig_title,t.artist_browse_id FROM ('
+            'SELECT s.*,ROW_NUMBER() OVER (PARTITION BY s.recording_id '
+            'ORDER BY s.playback_preferred DESC,s.id) AS choice '
+            f'FROM ({library}) s WHERE s.identity_key IN ({placeholders})'
+            ') t WHERE t.choice=1', keys)
         return {row['identity_key']: dict(row) for row in rows}
 
     @synchronized
@@ -327,16 +355,16 @@ class RecQueryRepo(Repo):
         whole playlist's duration budget by itself."""
         eligible = f'SELECT * FROM ({LIBRARY_TRACKS_SQL}) WHERE duration_s IS NULL OR duration_s<=?'
         rows = self.conn.execute(
-            "SELECT t.identity_key k, MIN(t.video_id) vid, MIN(t.title) title, MIN(t.artist) artist, "
-            "       MIN(t.album) album, MIN(t.thumbnail) thumb, MIN(t.duration_s) dur, "
-            "       MIN(NULLIF(t.genre,'')) genre, MIN(NULLIF(t.mb_year,'')) yr, "
-            f"      MAX(CASE WHEN {LIKED_EXISTS} THEN 1 ELSE 0 END) liked "
+            f"WITH {RATING_CTE} SELECT t.identity_key k,t.recording_id,t.video_id vid,s.local_id,t.title,t.artist, "
+            "       t.album,t.thumbnail thumb,t.duration_s dur,t.genre,t.mb_year yr, "
+            f"      {LIKED} liked "
             f"FROM ({playable_tracks_sql(eligible)}) t "
-            "GROUP BY t.identity_key", (maximum_duration,)).fetchall()
+            f"JOIN track_sources s ON s.id=t.id {RATING_JOIN}", (maximum_duration,)).fetchall()
         out = []
         for r in rows:
             year = str(r["yr"] or "")[:4]
-            out.append({"key": r["k"], "video_id": r["vid"], "title": r["title"] or "",
+            out.append({"key": r["k"], "recording_id": r['recording_id'], "local_id": r['local_id'],
+                        "video_id": r["vid"], "title": r["title"] or "",
                         "artist": r["artist"] or "", "album": r["album"] or "",
                         "thumbnail": r["thumb"], "duration": r["dur"],
                         "genre": r["genre"] or "", "year": int(year) if year.isdigit() else None,
@@ -372,8 +400,8 @@ class RecQueryRepo(Repo):
     def genre_play_distribution(self, *, owned_weight) -> dict:
         """Supplied weighting over distinct song/genre pairs, aggregated in SQLite."""
         # Collapse to one row per (song, genre) FIRST: a song commonly has several `tracks` rows
-        # (same identity_key, different video_id uploads). Without the DISTINCT, the LEFT JOIN below
-        # would add (1 + plays) once per upload, multiplying a song's weight by its duplicate count.
+        # (same identity_key, different video_id sources). Without the DISTINCT, the LEFT JOIN below
+        # would add (1 + plays) once per source, multiplying a song's weight by its duplicate count.
         library = recording_library.TRACKS_SQL
         rows = self.conn.execute(
             "WITH tp AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key, plays c "

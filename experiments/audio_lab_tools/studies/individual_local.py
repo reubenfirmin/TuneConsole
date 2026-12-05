@@ -10,6 +10,9 @@ import sys
 import numpy as np
 from threadpoolctl import threadpool_limits
 
+from yt_playlist.repos.research_audio import sample_filenames
+from yt_playlist.repos.sqlite_lifecycle import enable_query_only
+
 from ..support.external_experiment import LAB, digest, save, stamp
 
 DEFAULT = LAB / 'local/individual-20261030/local-1'
@@ -30,8 +33,8 @@ def export(directory, database):
     old = {row['video_id']: row for row in old_rows}
     directory.mkdir(parents=True)
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
-        conn.execute('PRAGMA query_only=ON')
-        files = dict(conn.execute('SELECT id,filename FROM sample_attributes'))
+        enable_query_only(conn)
+        files = sample_filenames(conn)
     outputs, selected = {}, []
     for original in sorted(rows, key=lambda row: row['video_id']):
         row = {key: value for key, value in original.items()

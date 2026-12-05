@@ -40,14 +40,8 @@
   <ol class="into-songs" aria-label="Songs for {{ card.display }}">
     {% for song in card.songs %}
     <li class="into-song">
-      <a class="into-song-play" href="https://music.youtube.com/watch?v={{ song.video_id|urlencode }}"
-         target="_blank" rel="noopener" aria-label="Play {{ song.title }} by {{ song.artist }} on YouTube Music">
-        <span class="into-song-art art-album">
-          {% if song.thumbnail %}<img src="{{ song.thumbnail }}" alt="" width="44" height="44" loading="lazy"
-               referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
-          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M8 4.5v15L20 12Z"/></svg>
-        </span>
-      </a>
+      {% from '_partials/thumbnails.html' import track_thumbnail %}
+      {{ track_thumbnail(song.thumbnail, song.title, recording_id=song.recording_id, video_id=song.video_id, css='into-song-art') }}
       <a class="into-song-title" href="{{ track_url(song) }}" title="{{ song.title }}">{{ song.title }}</a>
       {% from '_partials/artist_links.html' import artist_credit with context %}{{ artist_credit(song, 'into-song-artist') }}
     </li>

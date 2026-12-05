@@ -44,7 +44,7 @@ def test_scorecard_inputs_remain_usable_after_all_connections_close(tmp_path, pu
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_proposals_and_policies_commit_before_the_publication_marker(tmp_path, fail, publication_schema):
+def test_publication_and_marker_commit_atomically(tmp_path, fail, publication_schema):
     store = Store(tmp_path / "publish.db")
     store.conn.execute('PRAGMA synchronous=OFF')
     initialize_consumer(store, publication_schema)
@@ -60,7 +60,6 @@ def test_proposals_and_policies_commit_before_the_publication_marker(tmp_path, f
                 assert repo._lock is snapshot.store._lock
 
             def finish():
-                store.rec_ledger.publish_prepared_policies([("new-policy", "{}", 2)])
                 store.recommendations.publish(build, 2)
                 if fail:
                     raise sqlite3.IntegrityError("later owner failed")
@@ -76,6 +75,5 @@ def test_proposals_and_policies_commit_before_the_publication_marker(tmp_path, f
         for surface in ('home', 'fresh'):
             assert store.recommendations.head(surface)['id'] == build.generation_id
         assert store.settings.get_setting("publication-marker") == ("old" if fail else "new")
-        assert store.rec_ledger.policy_configuration('new-policy') == {}
     finally:
         store.conn.close()

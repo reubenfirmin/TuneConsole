@@ -1,17 +1,22 @@
 """Map MusicBrainz evidence to enrichment fields; vendor access belongs to its IAO."""
 import logging
 import re
+import urllib.error
+from urllib.parse import urlsplit
+from uuid import UUID
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
 from yt_playlist.integrations.base import AccessState, IntegrationUnavailable
-from yt_playlist.integrations.musicbrainz import MusicBrainzIAO, TIMEOUT_S
+from yt_playlist.integrations.musicbrainz import MusicBrainzIAO, TIMEOUT_S, lucene_escape as _lucene_escape
 from yt_playlist.util.matching import is_remix, normalize, recording_title
 from yt_playlist.providers.base import EnrichmentResult
-from yt_playlist.providers import descriptive_tags, genres
+from yt_playlist.repos.metadata_observations import MetadataObservation
+from yt_playlist.providers import descriptive_tags
 
 logger = logging.getLogger(__name__)
 
 name = "musicbrainz"
 _iao = MusicBrainzIAO()
+ENRICHMENT_INCLUDES = 'artist-credits+genres+tags+releases+isrcs+work-rels'
 
 
 def access(store=None):
@@ -27,20 +32,17 @@ def tripped() -> bool:
     return not _iao.availability().ready(_iao.now())
 
 
-def probe(track, store=None, *, matcher=None) -> EnrichmentResult:
+def probe(track, store=None) -> EnrichmentResult:
     """Look up metadata without applying it; the IAO can persist access cooldowns."""
-    if matcher is None and store is not None:
-        matcher = genres.snapshot(store)
     observations = []
     credits = []
     with access(store):
-        genre, year, mbid, release_ids, isrcs = enrich_full(track["title"], track["artist"],
-                                                        observations=observations, matcher=matcher, credits=credits)
+        tags, year, mbid, release_ids, isrcs = enrich_full(track["title"], track["artist"],
+                                                           recording_id=track.get('mb_recording_id'),
+                                                           observations=observations, credits=credits)
     fields = {}
     if credits:
         fields['artist_credits'] = credits
-    if genre:
-        fields["genre"] = genre
     if year:
         fields["year"] = year
     if mbid:
@@ -49,15 +51,219 @@ def probe(track, store=None, *, matcher=None) -> EnrichmentResult:
         fields["mb_release_ids"] = release_ids
     if isrcs:
         fields["isrc"] = isrcs
-    return EnrichmentResult("musicbrainz", fields, tuple(observations))
+    return EnrichmentResult("musicbrainz", fields, tuple(observations), genre_tags=tuple(tags))
 
 def _get(path, params, *, timeout=TIMEOUT_S):
     return _iao.get(path, params, timeout=timeout)
 
 
-def _lucene_escape(text):
-    # neutralize the Lucene query syntax in user-supplied title/artist
-    return "".join("\\" + c if c in '+-&|!(){}[]^"~*?:\\/' else c for c in (text or ""))
+def enrichment_details(recording_id, *, store=None):
+    """Share the same recording response between enrichment and its work fallback."""
+    with access(store):
+        return _get('recording/' + str(UUID(recording_id)),
+                    {'inc': ENRICHMENT_INCLUDES, 'fmt': 'json'})
+
+
+def work_observation(payload):
+    """Retain the requested work relationships, including a completed empty list.
+
+    This is provider evidence, not an accepted catalog relationship. Keep the
+    recording title, credits and disambiguation so consumers can check identity
+    and version without asking MusicBrainz for the same response again.
+    """
+    reference = recording_id_from_reference(payload.get('id'))
+    if not reference or not isinstance(payload.get('title'), str):
+        return None
+    relations = payload.get('relations', [])
+    if not isinstance(relations, list):
+        return None
+    value = {key: payload[key] for key in ('id', 'title', 'artist-credit', 'disambiguation') if key in payload}
+    value['relations'] = []
+    for relation in relations:
+        if not isinstance(relation, dict) or relation.get('type-id') != PERFORMANCE_RELATION:
+            continue
+        work = relation.get('work')
+        value['relations'].append({
+            **{key: relation[key] for key in ('type', 'type-id', 'target-type', 'direction', 'attributes') if key in relation},
+            'work': {key: work[key] for key in ('id', 'title') if key in work} if isinstance(work, dict) else work})
+    return MetadataObservation('work_relations', value, 'recording', reference, 'reported',
+        source_path=f'recording/{reference}:work-rels')
+
+
+PERFORMANCE_RELATION = 'a3005666-a872-32c3-ad06-98af558e99b0'
+WORK_MATCHER_VERSION = 'recording-work-v1'
+ALBUM_WORK_MATCHER_VERSION = 'official-album-work-v1'
+CREDIT_WORK_MATCHER_VERSION = 'youtube-writer-work-v1'
+SUPPORTED_WORK_MATCHERS = (ALBUM_WORK_MATCHER_VERSION, CREDIT_WORK_MATCHER_VERSION)
+
+
+def work_candidate(recording_id, payload):
+    """Project an exact recording lookup into a reviewable, whole-work suggestion."""
+    if payload.get('id') != recording_id:
+        return None
+    whole = {}
+    for relation in payload.get('relations') or ():
+        if relation.get('type-id') != PERFORMANCE_RELATION or relation.get('direction') != 'forward':
+            continue
+        work = relation.get('work')
+        attributes = relation.get('attributes', [])
+        if not isinstance(work, dict) or not isinstance(attributes, list) or not all(
+                isinstance(attribute, str) for attribute in attributes):
+            return None
+        if set(attributes) & {'medley', 'partial'}:
+            return None
+        identifier, title = work.get('id'), work.get('title')
+        try:
+            external = str(UUID(identifier))
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if not isinstance(title, str) or not 0 < len(title.strip()) <= 500:
+            return None
+        credits = work.get('relations')
+        writers = [{'id': rel['artist'].get('id'), 'name': rel['artist']['name'], 'role': rel['type']}
+                   for rel in (credits if isinstance(credits, list) else [])
+                   if isinstance(rel, dict) and rel.get('type') in ('writer', 'composer', 'lyricist')
+                   and isinstance(rel.get('artist'), dict) and rel['artist'].get('name')]
+        # Duplicate links to one work must not erase an earlier version qualifier.
+        attributes = sorted(set(attributes) | set(whole.get(external, {}).get('attributes', ())))
+        whole[external] = dict(scheme='musicbrainz', recording_reference=recording_id, work_reference=external,
+                               title=title, matcher_version=WORK_MATCHER_VERSION, writers=writers,
+                               attributes=attributes, relation=PERFORMANCE_RELATION,
+                               recording_disambiguation=payload.get('disambiguation') or '')
+    return next(iter(whole.values())) if len(whole) == 1 else None
+
+
+def album_recording_source(payload, sources):
+    """Find official source metadata corroborating a provider search result."""
+    length = payload.get('length')
+    releases = {release['title'].strip().casefold()
+                for release in payload.get('releases') or ()
+                if isinstance(release, dict) and isinstance(release.get('title'), str)}
+    if type(length) is not int or length <= 0 or not releases:
+        return None
+    for source in sources:
+        if (source.get('video_type') != 'MUSIC_VIDEO_TYPE_ATV'
+                or not source.get('artist_browse_id') or not source.get('album_browse_id')
+                or not source.get('album') or not source.get('duration_s')
+                or source['album'].strip().casefold() not in releases
+                or abs(length / 1000 - source['duration_s']) > 3
+                or not matches_recording(payload, source.get('orig_title'), source.get('orig_artist'))):
+            continue
+        return source
+    return None
+
+
+def album_work_candidate(recording_id, payload, sources):
+    """Corroborate a work without claiming that a YouTube video is this recording.
+
+    A search-selected recording ID is only a lead. MusicBrainz must agree with
+    an official YouTube album track on title, artist, release and duration.
+    """
+    candidate = work_candidate(recording_id, payload)
+    source = album_recording_source(payload, sources)
+    if candidate is not None and source is not None:
+        return {**candidate, 'matcher_version': ALBUM_WORK_MATCHER_VERSION,
+                'support': {'video_id': source['video_id'], 'title': source['orig_title'],
+                            'artist': source['orig_artist'], 'album': source['album'],
+                            'duration_s': source['duration_s'],
+                            'artist_browse_id': source['artist_browse_id'],
+                            'album_browse_id': source['album_browse_id'],
+                            'musicbrainz_length_ms': payload['length']}}
+    return None
+
+
+def recording_id_from_reference(reference):
+    """Accept an MBID or a MusicBrainz recording page URL."""
+    try:
+        reference = reference.strip()
+        url = urlsplit(reference)
+        if url.scheme == 'https' and url.netloc == 'musicbrainz.org' and url.path.startswith('/recording/'):
+            reference = url.path.removeprefix('/recording/').rstrip('/')
+        return str(UUID(reference))
+    except (ValueError, AttributeError):
+        return None
+
+
+def recording_reference_and_work(reference, *, store):
+    recording_id = recording_id_from_reference(reference)
+    if recording_id is None:
+        raise ValueError('Enter a MusicBrainz recording link or ID.')
+    with access(store):
+        result = _get('recording/' + recording_id, {'fmt': 'json', 'inc': 'work-rels+work-level-rels+artist-rels'})
+    if result.get('id') != recording_id:
+        raise ValueError('MusicBrainz returned a different recording. Verify its current ID before confirming.')
+    return recording_id, work_candidate(recording_id, result)
+
+
+def recording_details(recording_id, *, store=None):
+    """Fetch metadata for an exact MusicBrainz recording reference."""
+    with access(store):
+        return _iao.recording_details(recording_id)
+
+
+def artist_details(artist_id, *, store=None):
+    """Read aliases and external links for an already attributed artist reference."""
+    with access(store):
+        return _iao.artist_details(artist_id)
+
+
+def linked_releases(url, *, store=None):
+    """Expose the IAO's exact external release identity lookup."""
+    with access(store):
+        return _iao.linked_releases(url)
+
+
+def release_details(release_id, *, store=None):
+    """Read complete edition contents and explicit source links in one request."""
+    with access(store):
+        return _iao.release_details(release_id)
+
+
+def work_candidates(title, writers, *, store=None):
+    """Find compositions using the source's explicit songwriting credits."""
+    query = f'work:"{_lucene_escape(title)}"'
+    for writer in writers:
+        query += f' AND artist:"{_lucene_escape(writer)}"'
+    with access(store):
+        return _get('work', {'query': query, 'fmt': 'json', 'limit': '25'}).get('works') or []
+
+
+def work_details(reference, *, store=None):
+    with access(store):
+        return _get('work/' + str(UUID(reference)), {'fmt': 'json', 'inc': 'artist-rels+aliases'})
+
+
+def writer_work_candidate(reference, payload, title, writers):
+    """Corroborate the whole title and every writer supplied by YouTube.
+
+    Credits need not list every contributor in MusicBrainz. A provider may name
+    additional composers, but it must account for every supplied writer. The
+    caller must still establish that only one composition satisfies these facts.
+    """
+    if payload.get('id') != reference:
+        return None
+    try:
+        reference = str(UUID(reference))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    names = {row['name'].strip().casefold() for row in payload.get('aliases') or ()
+             if isinstance(row, dict) and isinstance(row.get('name'), str)}
+    names.add(payload.get('title', '').strip().casefold())
+    if title.strip().casefold() not in names:
+        return None
+    credits = [row for row in payload.get('relations') or ()
+               if row.get('type') in ('writer', 'composer', 'lyricist')
+               and row.get('direction') == 'backward' and isinstance(row.get('artist'), dict)
+               and isinstance(row['artist'].get('name'), str) and row['artist'].get('id')
+               and not set(row.get('attributes') or ()) & {'partial', 'additional'}]
+    given = {normalize(writer) for writer in writers}
+    found = {normalize(row['artist'].get('name')) for row in credits}
+    if not given or '' in given or not given <= found:
+        return None
+    return dict(scheme='musicbrainz', work_reference=str(UUID(reference)), title=payload['title'],
+                matcher_version=CREDIT_WORK_MATCHER_VERSION,
+                writers=[{'id': row['artist']['id'], 'name': row['artist']['name'], 'role': row['type']}
+                         for row in credits])
 
 
 def tag_artists(tag, decade=None, limit=25, *, store=None):
@@ -117,33 +323,23 @@ def _earliest_year(recordings):
     return min(rg) if rg else None
 
 
-def _top_label(obj, matcher=None):
-    """Vote order chooses the style; a documented child tag can refine its broad parent."""
-    tags = []
-    for field in ("genres", "tags"):
-        items = sorted(obj.get(field) or [], key=lambda x: int(x.get("count") or 0), reverse=True)
-        tags.extend(item.get('name') for item in items)
-    return genres.pick_genre(tags, matcher)
-
-
-def _artist_genre(mbid, *, observations=None, match_evidence=None, matcher=None):
-    """Artist-level genre (MusicBrainz keeps most genre data on artists, not recordings).
-
-    Re-enrichment shares fresh raw evidence: tagged responses live for a day, empty responses
-    for an hour. It does not force another artist lookup for every recording. Worker
-    batches share the IAO's bounded cache and do not reset operational availability.
-    """
-    if not mbid:
-        return None
-    try:
-        art = _get(f"artist/{mbid}", {"inc": "genres+tags", "fmt": "json"})
-    except (WorkClosing, WorkBudgetExceeded):
-        raise
-    except Exception as e:  # noqa: BLE001
-        logger.debug("MB artist lookup failed for %s: %s", mbid, e)
-        return None
-    _retain_tags(observations, art, 'artist', mbid, match_evidence)
-    return _top_label(art, matcher)
+def _ranked_tags(obj):
+    """Keep the recording's tags by vote count, favoring curated genres on ties."""
+    tags, seen = [], set()
+    def count(item):
+        try:
+            return int(item.get('count') or 0)
+        except (TypeError, ValueError):
+            return 0
+    items = [(item, kind) for kind in ('genres', 'tags') for item in obj.get(kind) or []
+             if isinstance(item, dict)]
+    items.sort(key=lambda pair: (-count(pair[0]), pair[1] != 'genres'))
+    for item, _kind in items:
+        name = item.get('name')
+        if isinstance(name, str) and name.strip() and name.casefold() not in seen:
+            tags.append(name)
+            seen.add(name.casefold())
+    return tags
 
 
 def _retain_tags(observations, data, scope, mbid, match):
@@ -171,17 +367,24 @@ def recording_mbid(title, artist, *, store=None):
 def _search_recordings(title, artist):
     """Wide-net MB recording search (limit 25 so the original is in the pool, not just remasters
     near the top). Returns the recordings list, best match first, or [] on no match / error."""
-    query = f'recording:"{_lucene_escape(title)}"'
-    if artist:
-        query += f' AND artist:"{_lucene_escape(artist)}"'
     try:
-        res = _get("recording", {"query": query, "fmt": "json", "limit": "25"})
+        return _iao.recording_candidates(title, artist)
     except (IntegrationUnavailable, WorkClosing, WorkBudgetExceeded):
         raise  # A transient failure must not trigger the alternate search.
     except Exception as e:  # noqa: BLE001
         logger.debug("MB search failed for %r / %r: %s", title, artist, e)
         return []
-    return res.get("recordings") or []
+
+
+def recording_candidates(title, artist, *, album=None, duration_s=None, store=None):
+    """Search full source metadata without stripping version qualifiers.
+
+    Release and duration narrow catalog investigations before the result limit;
+    otherwise popular edits and compilations can hide the known album track.
+    They are search constraints, not proof of exact recording identity.
+    """
+    with access(store):
+        return _iao.recording_candidates(title, artist, album=album, duration_s=duration_s)
 
 
 def _recording_search(title, artist):
@@ -189,19 +392,19 @@ def _recording_search(title, artist):
     blocks the match). The IAO shares successful responses across callers."""
     from yt_playlist.controllers.provider_acquisition import musicbrainz_search
     from types import SimpleNamespace
-    policy = SimpleNamespace(_matches_recording=_matches_recording, _strip_parens=_strip_parens)
+    policy = SimpleNamespace(_matches_recording=matches_recording, _strip_parens=_strip_parens)
     return musicbrainz_search(policy, _search_recordings, title, artist)
 
 
-def _matches_recording(recording, title, artist):
+def matches_recording(recording, title, artist, *, title_key=recording_title):
     """Search ranking is not identity: verify the title and the credited artist(s).
 
     A collaboration can credit the requested artist second (e.g. MAARVN & Deco (BE)). Accept
     individual credits, credited names/aliases, or the combined credit without accepting another
     artist's recording of the same title. Keep meaningful title qualifiers even on the retry.
     """
-    wanted_title, wanted_artist = recording_title(title), normalize(artist)
-    if not wanted_title or not wanted_artist or recording_title(recording.get("title")) != wanted_title:
+    wanted_title, wanted_artist = title_key(title), normalize(artist)
+    if not wanted_title or not wanted_artist or title_key(recording.get("title")) != wanted_title:
         return False
     names, joined = set(), []
     for credit in recording.get("artist-credit") or []:
@@ -230,51 +433,62 @@ def _release_ids(recordings):
     return ids
 
 
-def enrich_full(title, artist, *, observations=None, matcher=None, credits=None):
-    """(genre, year, mb_recording_id, release_ids, isrcs) from one recording search.
+def enrich_full(title, artist, *, recording_id=None, observations=None, credits=None):
+    """(ranked tags, year, mb_recording_id, release_ids, isrcs) for one recording.
 
-    release_ids keys Cover Art Archive (which is keyed by release, not recording). It rides along
-    here rather than in its own function so the cover fallback costs no extra search, and so this
-    stays the single seam where MusicBrainz touches the network."""
+    Verify a known recording ID directly before using the search endpoint. Release IDs key
+    Cover Art Archive, which is keyed by release rather than recording."""
+    known = recording_id_from_reference(recording_id)
+    if known:
+        try:
+            full = enrichment_details(known)
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+        else:
+            if matches_recording(full, title, artist):
+                tags, year = project([full], full, observations=observations)
+                if credits is not None:
+                    from yt_playlist.providers.artist_credits import musicbrainz
+                    credits.extend(musicbrainz([full]))
+                return tags, year, full['id'], _release_ids([full]), full.get('isrcs') or []
     try:
         recs = _recording_search(title, artist)
     except IntegrationUnavailable:
-        return None, None, None, [], []
-    genre, year = _genre_year(recs, title=title, observations=observations, matcher=matcher)
+        return [], None, None, [], []
+    tags, year = _genre_year(recs, title=title, observations=observations)
     if credits is not None:
         from yt_playlist.providers.artist_credits import musicbrainz
         credits.extend(musicbrainz(recs))
-    return (genre, year, (recs[0].get("id") if recs else None), _release_ids(recs),
+    return (tags, year, (recs[0].get("id") if recs else None), _release_ids(recs),
             (recs[0].get("isrcs") or []) if recs else [])
 
 
-def _genre_year(recordings, *, title="", observations=None, matcher=None):
+def _genre_year(recordings, *, title="", observations=None):
     from yt_playlist.controllers.provider_acquisition import musicbrainz_genre_year
     from types import SimpleNamespace
-    policy = SimpleNamespace(project=project, _top_label=_top_label, logger=logger)
-    return musicbrainz_genre_year(policy, _get, recordings, title=title,
-                                 observations=observations, matcher=matcher)
+    policy = SimpleNamespace(project=project, logger=logger)
+    return musicbrainz_genre_year(policy, _get, recordings, includes=ENRICHMENT_INCLUDES, title=title,
+                                 observations=observations)
 
 
-def project(recordings, full, artist, *, observations=None, matcher=None):
+def project(recordings, full, *, observations=None):
     """Project supplied matched recordings and details without provider access."""
     if not recordings:
-        return (None, None)
-    rec = recordings[0]                          # best match drives genre/artist
+        return ([], None)
+    rec = recordings[0]
     year = _earliest_year(recordings)            # but year comes from the earliest candidate
-    credit = rec.get("artist-credit") or []
-    first = credit[0] if credit else None        # MB sometimes returns bare join-phrase strings here
-    artist_mbid = (first.get("artist") or {}).get("id") if isinstance(first, dict) else None
-    genre = _top_label(full, matcher)
+    tags = _ranked_tags(full)
     mbid = rec.get("id")
     match = {'method': 'title_artist_match', 'recording_mbid': mbid,
              'search_score': rec.get('score')}
     if mbid and full:
         _retain_tags(observations, full, 'recording', mbid, match)
+        if observations is not None and full.get('id') == mbid:
+            work = work_observation(full)
+            if work is not None:
+                observations.append(work)
         year = year or _earliest_year([full])
-    if not genre and artist:
-        _retain_tags(observations, artist, 'artist', artist_mbid, match)
-        genre = _top_label(artist, matcher)
-    return (genre, year)
+    return (tags, year)
 
 

@@ -1,11 +1,17 @@
 {% from '_album_actions.html' import album_save_control, album_play_control %}
+{% if play_request %}
+<button type="button" class="album-play btn-primary" data-playback-queue='{{ play_request|tojson }}'
+        data-album-listening='{{ dict(browse=browse_id, title=album.title, artist=album.artist or "", thumbnail=cover or "")|tojson }}'
+        aria-label="Play {{ album.title }}" title="Play {{ album.title }}"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path fill="currentColor" d="M7 3v18l15-9z"/></svg></button>
+{% else %}
 {{ album_play_control(browse_id, album.title, opportunity_id, album.audio_playlist_id or '',
-    fallback=('https://music.youtube.com/browse/' ~ browse_id) if is_upload else '',
+    fallback=('https://music.youtube.com/browse/' ~ browse_id) if is_owned_youtube_album else '',
     artist=album.artist or '', thumbnail=cover or '') }}
-{% if is_upload %}
-<button class="head-icon album-library on" type="button" disabled aria-label="Your upload is in your library" title="Your upload is in your library">
+{% endif %}
+{% if album_owned %}
+<button class="head-icon album-library on" type="button" disabled aria-label="In your library" title="In your library">
   <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M5 3h14v19l-7-4-7 4z"/></svg>
 </button>
 {% else %}
-{{ album_save_control(browse_id, saved, saved_owners, icons=true, opportunity_id=opportunity_id) }}
+{{ album_save_control(browse_id, saved, saved_owners, icons=true, opportunity_id=opportunity_id, local=browse_id.startswith('local-')) }}
 {% endif %}

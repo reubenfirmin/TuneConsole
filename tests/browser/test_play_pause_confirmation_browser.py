@@ -37,13 +37,12 @@ def _card(h, width=1280):
     fragment = Environment(loader=FileSystemLoader(ROOT / "src/yt_playlist/web/templates")).get_template(
         "_partials/now_playing.html").render()
     html = '''<!doctype html><head><style>[x-cloak]{display:none!important}</style>
-        <link rel="stylesheet" href="/static/tokens.css">
-        <link rel="stylesheet" href="/static/components.css">
-        <link rel="stylesheet" href="/static/playback.css">
-        <link rel="stylesheet" href="/static/album-listening.css">
+        <link rel="stylesheet" href="/static/app-styles.css">
         <script src="/static/playback-status.js"></script>
+        <script src="/static/playback-controller.js"></script>
         <script src="/static/playback-controls.js"></script>
         <script src="/static/app.js"></script>
+        <script src="/static/rating-actions.js"></script>
         <script src="/static/player-card.js"></script>
         <script src="/static/album-listening.js"></script>
         <script defer src="/static/vendor/alpine.min.js"></script></head>
@@ -102,12 +101,12 @@ def test_card_resumes_the_selected_playlist_entry_after_backend_restart(playback
         video.loop = false;
         host.playerApi.getCurrentTime = () => state === 'stalled-clock' ? 0 : Math.max(0, video.currentTime - 24);
         host.playerApi.getPlayerResponse = () => ({videoDetails: {
-            videoId: state === 'stale-media' ? 'previous-upload' : fixture.videoId,
+            videoId: state === 'stale-media' ? 'previous-video' : fixture.videoId,
             lengthSeconds: '6',
         }});
         const queue = document.createElement('ytmusic-player-queue');
         const selected = {
-            videoId: state === 'stale-queue' ? 'different-upload' : fixture.videoId,
+            videoId: state === 'stale-queue' ? 'different-video' : fixture.videoId,
             navigationEndpoint: {watchEndpoint: {playlistId: fixture.playlist, index: 7}},
         };
         fixture.setQueueIndex = index => { selected.navigationEndpoint.watchEndpoint.index = index; };
@@ -168,14 +167,19 @@ def test_card_resumes_the_selected_playlist_entry_after_backend_restart(playback
         player.get_by_role("button", name="Play", exact=True).click()
     result = response.value.json()
 
-    if native_state == "audible":
+    if native_state in {"audible", "stale-queue"}:
         assert result == {"ok": True, "paused": False}
         h.eventually(tab_audible)
         assert media.evaluate("(video) => video.currentTime") > 24
         playing = app.request.get(status_url).json()["now_playing"]
         assert (playing["video_id"], playing["duration"]) == (video_id, 6)
         assert 0 < playing["position"] < 6
-        assert playing["queue_item"] == {"video_id": video_id, "playlist": "PL_fixture", "index": 7}
+        if native_state == "stale-queue":
+            # A lagging queue must neither supply the wrong occurrence nor
+            # prevent resuming the exact video verified by the actual player.
+            assert not playing.get("queue_item")
+        else:
+            assert playing["queue_item"] == {"video_id": video_id, "playlist": "PL_fixture", "index": 7}
         expect(player.get_by_role("button", name="Pause", exact=True)).to_be_enabled()
         h.eventually(lambda: len(lifecycle._plays(h)) == 1)
         assert lifecycle._plays(h)[0]["video_id"] == video_id

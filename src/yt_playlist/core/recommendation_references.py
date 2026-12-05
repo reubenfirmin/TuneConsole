@@ -1,5 +1,5 @@
 """Persist explicit recommendation references at the declared output boundaries."""
-from . import recommendation_custody as publication
+from yt_playlist.repos import recommendation_custody as publication
 
 MAX_GENERATIONS = 128
 MAX_TRACKS = 8192

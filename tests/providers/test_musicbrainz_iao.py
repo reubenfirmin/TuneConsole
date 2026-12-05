@@ -19,6 +19,74 @@ def recording(**changes):
     return {'id': 'recording', 'title': 'Song', 'artist-credit': [{'name': 'Artist'}], **changes}
 
 
+def test_external_album_identity_and_release_details_use_the_shared_access_owner(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    identity = '8ab9a62f-b8e6-4719-8e0a-0f9ea94b1955'
+    source = 'https://open.spotify.com/album/ExactSource'
+    calls = []
+    def fetch(request, **kwargs):
+        parts = urlsplit(request.full_url)
+        params = parse_qs(parts.query)
+        calls.append((parts.path, params))
+        if parts.path.endswith('/url'):
+            assert params['resource'] == [source] and params['inc'] == ['release-rels']
+            return {'id': 'url', 'resource': source,
+                    'relations': [{'type': 'streaming', 'release': {'id': identity, 'title': 'Album'}}]}
+        assert params['inc'] == ['recordings+artist-credits+labels+url-rels+genres+tags']
+        return {'id': identity, 'title': 'Album', 'media': [{'track-count': 1, 'tracks': [
+            {'recording': recording(length=180000)}]}]}
+    install(monkeypatch, fetch, [1000.0])
+    for _ in range(2):
+        assert musicbrainz.linked_releases(source) == [identity]
+        payload = musicbrainz.release_details(identity)
+        assert MusicBrainzIAO.release_facts(payload)['tracks'][0]['duration_s'] == 180
+    assert len(calls) == 2
+
+
+def test_external_album_response_must_describe_the_requested_url(monkeypatch):
+    install(monkeypatch, lambda *args, **kwargs: {
+        'id': 'url', 'resource': 'https://open.spotify.com/album/Other', 'relations': []}, [1000.0])
+    with pytest.raises(ValueError, match='different external URL'):
+        musicbrainz.linked_releases('https://open.spotify.com/album/Source')
+
+
+def test_incomplete_release_response_is_retryable_instead_of_a_cached_complete_edition(monkeypatch):
+    identity = '8ab9a62f-b8e6-4719-8e0a-0f9ea94b1955'
+    install(monkeypatch, lambda *args, **kwargs: {'id': identity, 'title': 'Album',
+        'media': [{'track-count': 2, 'tracks': [{'recording': recording(length=180000)}]}]}, [1000.0])
+    with pytest.raises(IntegrationUnavailable):
+        musicbrainz.release_details(identity)
+
+
+def test_vendor_projection_keeps_version_credit_and_order_outside_domain_comparisons():
+    data = recording(title='Song', disambiguation='Named Remix', length=180000,
+        **{'artist-credit': [{'name': 'Credited', 'artist': {'id': 'artist', 'name': 'Canonical'}}]})
+    facts = MusicBrainzIAO.recording_facts(data)
+    assert facts['title'] == 'Song' and facts['version'] == 'Named Remix'
+    assert facts['artists'] == [{'id': 'artist', 'name': 'Credited', 'canonical_name': 'Canonical'}]
+    assert facts['duration_s'] == 180
+    payload = {'id': 'release', 'title': 'Album', 'medium-count': 2, 'media': [
+        {'track-count': 1, 'tracks': [{'recording': recording(title='One', length=180000)}]},
+        {'track-count': 2, 'tracks': [{'recording': recording(title=title, length=180000)}
+                                   for title in ('Two', 'One')]}]}
+    assert [track['title'] for track in MusicBrainzIAO.release_facts(payload)['tracks']] == ['One', 'Two', 'One']
+    payload['medium-count'] = 3
+    assert MusicBrainzIAO.release_facts(payload)['tracks'] is None
+
+
+def test_attributed_artist_lookup_requests_external_links_and_reuses_access_cache(monkeypatch, store):
+    identity = '8ab9a62f-b8e6-4719-8e0a-0f9ea94b1955'
+    data = {'id': identity, 'name': 'Artist', 'relations': []}
+    calls = []
+    def fetch(request, **kwargs):
+        calls.append(request.full_url)
+        return data
+    install(monkeypatch, fetch, [1000.0])
+    assert musicbrainz.artist_details(identity, store=store) == data
+    assert musicbrainz.artist_details(identity, store=store) == data
+    assert len(calls) == 1 and '/artist/' + identity + '?' in calls[0] and 'url-rels' in calls[0]
+
+
 def install(monkeypatch, fetch, clock):
     def open_request(request, **kwargs):
         return io.StringIO(json.dumps(fetch(request, **kwargs)))
@@ -241,6 +309,8 @@ def test_invalid_search_stays_pending_without_caching_a_miss(store, monkeypatch,
     ('recording/recording', recording(tags=[{'name': 'Rock', 'count': '2'}])),
     ('artist/artist', {'id': 'artist', 'name': 'Artist', 'genres': [{'name': 'Rock'}]}),
     ('release-group/release-group', recording(id='release-group', title='Album', relations=[])),
+    ('work', {'works': [{'id': 'work', 'title': 'Song'}]}),
+    ('work/work', {'id': 'work', 'title': 'Song', 'relations': [], 'aliases': [], 'iswcs': []}),
 ])
 def test_malformed_refresh_keeps_last_good_for_every_supported_endpoint(monkeypatch, path, good):
     from yt_playlist.integrations.musicbrainz import POSITIVE_TTL
@@ -278,6 +348,9 @@ def test_malformed_refresh_keeps_last_good_for_every_supported_endpoint(monkeypa
     ('artist/artist', {'id': 'artist', 'name': 'Artist', 'aliases': ['bad']}),
     ('artist/artist', {'id': 'artist', 'name': 'Artist', 'tags': [{'name': {}}]}),
     ('release-group/release-group', recording(id='release-group', relations=[{'url': []}])),
+    ('work', {'works': [{'id': 'work', 'title': 'Song', 'relations': {}}]}),
+    ('work/work', {'id': 'work', 'title': 'Song', 'aliases': ['invalid']}),
+    ('work/work', {'id': 'work', 'title': 'Song', 'relations': [{'artist': {'name': []}}]}),
 ])
 def test_malformed_nested_shapes_defer_only_the_affected_request(monkeypatch, path, payload):
     calls, clock = [], [1000.0]
@@ -297,7 +370,7 @@ def test_malformed_nested_shapes_defer_only_the_affected_request(monkeypatch, pa
 
 
 @pytest.mark.parametrize('path,field', [('recording', 'recordings'), ('artist', 'artists'),
-                                     ('release-group', 'release-groups')])
+                                     ('release-group', 'release-groups'), ('work', 'works')])
 def test_explicit_empty_search_is_a_confirmed_cached_miss(monkeypatch, path, field):
     calls = []
     iao = install(monkeypatch, lambda request, **kwargs: calls.append(request) or {field: []}, [1000.0])
@@ -321,6 +394,18 @@ def test_default_transport_resolves_installed_wrapper_at_request_time(monkeypatc
     monkeypatch.setattr(access.urllib.request, 'urlopen', open_request)
     assert iao.get('recording', {'query': 'Song', 'fmt': 'json'}) == {'recordings': []}
     assert len(calls) == 1 and responses[0].closed
+
+
+def test_catalog_recording_search_constrains_release_and_duration_before_limit(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    calls = []
+    install(monkeypatch, lambda request, **_: calls.append(request.full_url) or {'recordings': []}, [1000.0])
+    assert musicbrainz.recording_candidates('Song (Named Remix)', 'A "Writer"',
+                                          album='A: Release', duration_s=200) == []
+    params = parse_qs(urlsplit(calls[0]).query)
+    assert params['limit'] == ['25']
+    assert params['query'] == ['recording:"Song \\(Named Remix\\)" AND artist:"A \\"Writer\\""'
+                               ' AND release:"A\\: Release" AND dur:[197000 TO 203000]']
 
 
 @pytest.mark.parametrize('code', [404, 429, 503])

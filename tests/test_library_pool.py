@@ -12,7 +12,6 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.test_home_other_genres import (_client as _home_client, genre_bundles, genre_routes,
                                          seed_genres, template_bytecode)
-from tests.rec.test_home_prepared import one_menu_per_attempt
 from tests.home_fixture_support import home_routes_only, returning_listener
 from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import prepared_template
@@ -20,14 +19,14 @@ from tests.recommendation_support import publish_bundles, seed_bundle_subjects, 
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.store import Store
-from yt_playlist.rec import (choice_evidence, fresh_pool, home_cache, home_cards, home_prepared,
+from yt_playlist.rec import (choice_evidence, fresh_pool, home_cards, home_prepared,
                              library_pool, measurement, mode_surfaces, rec_params, surfaces)
 from yt_playlist.util.matching import identity_key
 
 
 # Share compiled templates and controlled diagnostics/tag setup with the genre
 # HTTP owner. Jobs, requests, real template rendering and pool filtering stay real.
-pytestmark = pytest.mark.usefixtures('genre_routes', 'one_menu_per_attempt')
+pytestmark = pytest.mark.usefixtures('genre_routes')
 
 
 @pytest.fixture(scope='module')
@@ -66,17 +65,11 @@ def two_ready_cards(store, monkeypatch, *, bundles=None):
     completed = home_cards._proto(store, 'wheelhouse', 'More in your wheelhouse', tracks, 1000)
     completed.update(mode_id=0, ranker='cosine', recipe={
         'model': 'mode', 'mode_id': 0, 'lane': 'wheelhouse', 'journey': 'shuffle', 'dj': {}})
-    monkeypatch.setattr(mode_surfaces, "assemble_cards", lambda *a, **kw: [
-        {"lane": "wheelhouse", "label": "More in your wheelhouse", "mode_id": 0,
-         "ranker": "cosine", "tracks": tracks}])
     # Job state and rendering consume a completed sibling card. Journey
     # construction, learning and model fingerprints have independent owners in
     # test_journeys, test_choice_evidence and test_measurement_isolation.
     monkeypatch.setattr(home_cards, '_complete_card', lambda *args: deepcopy(completed))
     monkeypatch.setattr(choice_evidence, 'present', lambda *args, **kwargs: None)
-    monkeypatch.setattr(measurement, 'serving_policy', lambda owner, now, **kwargs:
-        ('library-job-inputs', {'schema': 4, 'algorithm': 'library-job-fixture',
-                               'genres': owner.rec_proposals.get_proposals('home_genre_request')}))
     return tracks
 
 
@@ -93,8 +86,9 @@ def two_ready_pools(clicked_schema):
                   'video_id': f'new-{genre}-{i}', 'genre': genre.title()}
                  for genre in genres for i in range(2)]
         seed_publication_subjects(store, library)
-        seed_bundle_subjects(store, {}, fresh=fresh)
-        publish_bundles(store, {'all': {'wheelhouse': library}}, 1, fresh=fresh)
+        seed_publication_subjects(store, fresh, discoveries=[track['key'] for track in fresh])
+        publish_bundles(store, {'all': {'wheelhouse': library},
+            '_radio': {'members': {'all': [track['key'] for track in fresh]}}}, 1, fresh=fresh)
         store.rec_proposals.publish_library_taste_summary({
             'breadth': {'families': {}, 'breadth': 0, 'n_families': 0, 'n_tagged': 0},
             'eras': [], 'genre_plays': {}, 'genre_options': options,
@@ -198,12 +192,6 @@ def clicked_catalog(tmp_path, clicked_schema, monkeypatch):
                  for lane in ('wheelhouse', 'explore', 'fresh', 'comfort')]
         result = home_cards.CardsResult(protos, slots, None, None, options,
                                        parameters['include_genres'], 1, None)
-        home_prepared.remember(store, None, result, 1000.)
-        prepared = home_cache.read(store, 'home_tuned')
-        assert home_prepared._valid(prepared)
-        home_cache.put(store, home_prepared.SURFACE, prepared, 1000.)
-        home_cache.put(store, 'home_tuned', {}, 1000.)
-        home_cache.put(store, 'home_choice', {}, 1000.)
         client = _client(store, prepare=False)
         excluded = [rows[0].key] + [item['key'] for item in siblings]
         data = {**parameters, 'exclude_keys': json.dumps(excluded)}
@@ -278,15 +266,19 @@ def test_completed_catalog_job_renders_filtered_card_and_survives_app_recreation
     client = case.client
     ready = client.get(f"/home/library-pool/{job_id}")
     assert ready.status_code == 200
-    assert 'data-title="Catalog song ' in ready.text
-    assert 'data-title="Catalog song 0"' not in ready.text
-    assert 'data-title="Catalog song 15"' not in ready.text
-    assert ready.text.count('class="gen-row"') == 12
+    tracks = json.loads(html.unescape(re.search(r"data-tracks='([^']*)'", ready.text)[1]))
+    assert len(tracks) == 12
+    assert all(track['title'].startswith('Catalog song ') for track in tracks)
+    assert not {track['key'] for track in tracks} & set(case.excluded)
+    assert 'catalog song 15|catalog artist 15' not in {track['key'] for track in tracks}
     recipe = json.loads(html.unescape(re.search(r"data-recipe='([^']*)'", ready.text)[1]))
     assert recipe["genre_request"] == {"kind": "chosen_genres", "include": ["jazz", "techno", "trance"]}
     # Recreate the HTTP app as in the original case. The same committed Store
     # supplies the saved menu; this does not claim database crash recovery.
-    assert 'data-title="Catalog song ' in _client(case.store).get("/home/cards").text
+    recreated = _client(case.store).get("/home/cards").text
+    assert any(track['title'].startswith('Catalog song ') for payload in re.findall(
+        r"data-tracks='([^']*)'", recreated)
+        for track in json.loads(html.unescape(payload)))
     assert case.calls == [300]
 
 

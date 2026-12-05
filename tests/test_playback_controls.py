@@ -1,4 +1,4 @@
-"""Keyboard shortcuts preserve native editing/activation; media controls target the exact upload."""
+"""Keyboard shortcuts preserve native editing/activation; media controls target the exact video."""
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,21 +14,27 @@ def test_keyboard_and_media_commands_share_current_playback_without_duplicate_li
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const window = new EventTarget(), document = new EventTarget(), calls = [], handlers = {};
 const session = {setActionHandler: (name,handler) => { handlers[name]=handler; }};
-window.navigator = {mediaSession:session};
+window.navigator = {mediaSession:session, locks:{request: (_, __, callback) => callback({})}};
 window.MediaMetadata = class {constructor(data) {Object.assign(this,data);}};
 let refreshes = 0, releaseNext, holdControl = false, timerId = 0;
 const deadlines = new Map();
+const confirmed = {ok:true,json:async () => ({ok:true})};
 window.playbackStatus = {snapshot:{connected:true,now_playing:{video_id:'one',title:'Song',artist:'Artist',paused:false}},
   refresh: () => {refreshes++;}};
 const context = vm.createContext({window,document,fetch: (url,options) => {
   calls.push({url,options});
   if (holdControl) return new Promise((resolve,reject) =>
     options.signal.addEventListener('abort', () => reject(Error('timeout')), {once:true}));
-  return url.endsWith('/next') ? new Promise(resolve => {releaseNext=resolve;}) : Promise.resolve({ok:true});
-}, encodeURIComponent, AbortController,
+  return url.endsWith('/next') ? new Promise(resolve => {releaseNext=resolve;}) : Promise.resolve(confirmed);
+}, URLSearchParams, AbortController, console,
   setTimeout: (fn,ms) => {deadlines.set(++timerId,{fn,ms}); return timerId;},
   clearTimeout: id => deadlines.delete(id)});
 const source = fs.readFileSync('src/yt_playlist/web/static/playback-controls.js','utf8');
+const controllerSource = fs.readFileSync('src/yt_playlist/web/static/playback-controller.js','utf8');
+vm.runInContext(controllerSource,context);
+const controller = window.playbackController;
+vm.runInContext(controllerSource,context);
+assert.equal(window.playbackController,controller);
 vm.runInContext(source,context); vm.runInContext(source,context);
 const key = (properties={}) => {
   const event = new Event('keydown',{cancelable:true});
@@ -42,7 +48,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(session.playbackState,'playing'); assert.equal(session.metadata.title,'Song');
   assert(key().defaultPrevented); await flush();
   assert.equal(calls.length,1,'script remount does not duplicate a Space command');
-  assert.equal(calls[0].url,'/now-playing/toggle'); assert.equal(refreshes,1);
+  assert.equal(calls[0].url,'/now-playing/toggle?action=pause&videoId=one&confirm=true'); assert.equal(refreshes,1);
   for (const property of ['repeat','isComposing','altKey','ctrlKey','metaKey','shiftKey']) {
     assert(!key({[property]:true}).defaultPrevented);
   }
@@ -71,7 +77,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   handlers.nexttrack(); handlers.nexttrack(); await flush();
   assert.equal(calls.length,5,'duplicate media Next stays single while awaiting confirmation');
   assert.deepEqual(JSON.parse(calls.at(-1).options.body),{videoId:'one'});
-  releaseNext({ok:true}); await flush();
+  releaseNext(confirmed); await flush();
   window.playbackStatus.snapshot = {connected:false,now_playing:{video_id:'old'}};
   window.dispatchEvent(new Event('bridge-status'));
   assert.equal(session.playbackState,'none'); assert.equal(session.metadata,null);
@@ -83,9 +89,9 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   window.dispatchEvent(new Event('bridge-status'));
   assert.equal(session.playbackState,'paused'); assert.equal(session.metadata.title,'Paused song');
   assert(key().defaultPrevented); await flush();
-  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=toggle&resume=true&videoId=paused%2Fsong');
+  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=paused%2Fsong&confirm=true&resume=true');
   handlers.play(); await flush();
-  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&resume=true&videoId=paused%2Fsong');
+  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=paused%2Fsong&confirm=true&resume=true');
   const resumedCalls=calls.length;
   handlers.pause(); handlers.nexttrack(); await flush();
   assert.equal(calls.length,resumedCalls,'expired display cannot skip and pause is idempotent');
@@ -93,7 +99,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert(!key().defaultPrevented); handlers.play(); assert.equal(calls.length,resumedCalls);
   // A browser restart has no native paused player. Space/media Play reclaim
   // the checkpoint once, then release the control after a bounded lost reply.
-  const saved = {video_id:'saved-upload',title:'Saved radio',paused:true,
+  const saved = {video_id:'saved-video',title:'Saved radio',paused:true,
     playlist_ytm_id:'PLSAVED',radio_session_id:'episode'};
   window.playbackStatus.snapshot = {connected:true,radio_resume:saved};
   window.dispatchEvent(new Event('bridge-status'));
@@ -105,7 +111,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length,beforeRecovery+1);
   assert.equal(calls.at(-1).url,'/radio/resume');
   assert.deepEqual(JSON.parse(calls.at(-1).options.body),
-    {playlist_id:'PLSAVED',video_id:'saved-upload',episode_id:'episode'});
+    {playlist_id:'PLSAVED',video_id:'saved-video',episode_id:'episode'});
   assert.equal(session.playbackState,'paused','navigation is not playing confirmation');
   [...deadlines.values()].find(timer => timer.ms===12000).fn(); await flush();
   assert(calls.at(-1).options.signal.aborted);
@@ -118,11 +124,392 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   const anchor = {closest: filter => filter.split(',').some(part => part.trim() === 'a') ? anchor : null};
   assert(key({target:anchor}).defaultPrevented); await flush();
   assert.equal(calls.length,recoveredCalls+1);
+  // Recording controls retain the same Space shortcut after a click. A held
+  // key must not rearm their native click and relaunch the recording on keyup.
+  const trackButton = {closest: filter => filter.split(',').some(part =>
+    ['button', 'button.pl-play'].includes(part.trim())) ? trackButton : null};
+  assert(key({target:trackButton}).defaultPrevented); await flush();
+  assert.equal(calls.length,recoveredCalls+2);
+  assert(key({target:trackButton,repeat:true}).defaultPrevented); await flush();
+  assert.equal(calls.length,recoveredCalls+2);
   // Browsers without Media Session retain the keyboard shortcut.
   const plainWindow = new EventTarget(); plainWindow.playbackStatus = window.playbackStatus;
-  vm.runInContext(source,vm.createContext({window:plainWindow,document:new EventTarget(),fetch:()=>{},encodeURIComponent}));
+  const plainContext = vm.createContext({window:plainWindow,document:new EventTarget()});
+  vm.runInContext(controllerSource,plainContext);
+  vm.runInContext(source,plainContext);
 })().catch(error => {console.error(error);process.exitCode=1;});
 """
     result = subprocess.run([node,'-e',script],cwd=Path(__file__).resolve().parents[1],
                             capture_output=True,text=True,timeout=20)
     assert result.returncode==0, result.stdout+result.stderr
+
+
+@pytest.mark.parametrize('order', ['local-first', 'youtube-first'])
+def test_mixed_queue_waits_for_confirmed_output_and_stops_previous_source(order):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise the mixed queue')
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const window = new EventTarget(), document = new EventTarget();
+window.navigator = {locks:{request: (_, __, callback) => callback({})}};
+const starts = [];
+const navigations = [];
+const remoteRequests = [];
+let localEnd, end, uncertainEnd, observation = 0, localPlaying = false, remotePlaying = null;
+let remoteSamples = 0, sequence = 0, connected = true, elapsed = 0, failure, playbackId;
+let remoteEnded = false, observationUnavailable = false, takeoverFails = false;
+const send = json => ({ok: true, json: async () => json});
+const fetch = async (path, options) => {
+  if (path === '/radio/status') return send({active: false});
+  if (path.startsWith('/playback/playlist/42/17?')) return send({entry: remoteA});
+  if (path.startsWith('/playback/local-alternative/first-remote?')) {
+    return send({entry: {source: 'youtube', videoId: 'first-remote'}});
+  }
+  if (path === '/bridge/track-end') {
+    if (observationUnavailable) throw new Error('observation unavailable');
+    const outputReady = remotePlaying != null && ++remoteSamples >= 2 && !remoteEnded;
+    if (remotePlaying != null && remoteSamples === 1) {
+      end = {sequence: ++sequence, video_id: remotePlaying, playback_id: 'previous'};
+    }
+    if (outputReady && remoteSamples === 2) {
+      assert(!localPlaying);
+      starts.push(remotePlaying);
+    }
+    return send({connected, seen_at: ++observation, last_end: end, uncertain_end: uncertainEnd,
+      playing: connected && remotePlaying && {
+      video_id: remotePlaying, playback_id: playbackId, paused: false,
+      output_ready: outputReady, position: remoteSamples / 10,
+    }});
+  }
+  if (path === '/play') {
+    assert(!localPlaying);
+    // A retry may replace an unconfirmed YouTube output without first claiming
+    // that the old tab stopped; navigation itself takes over that source.
+    remoteSamples = 0;
+    remoteEnded = false;
+    uncertainEnd = null;
+    const request = JSON.parse(options.body);
+    remoteRequests.push(request);
+    const {url, continuation} = request;
+    assert.equal(request.mixed, true);
+    remotePlaying = new URL(url).searchParams.get('v');
+    navigations.push([remotePlaying, continuation]);
+    playbackId = 'playback-' + navigations.length;
+    return send({ok: true, playback_id: playbackId});
+  }
+  assert.equal(path, '/home/tv/takeover');
+  if (takeoverFails) return send({ok: false, error: 'pause unconfirmed'});
+  remotePlaying = null;
+  return send({ok: true});
+};
+const context = vm.createContext({window, document, fetch, URLSearchParams, AbortSignal, AbortController,
+  performance: {now: () => performance.now() + elapsed}, setTimeout, clearTimeout, console});
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js','utf8'), context);
+const local = {
+  async start(entry, onEnded) {
+    assert.equal(remotePlaying, null);
+    assert(!localPlaying);
+    localPlaying = true;
+    localEnd = () => { onEnded(); onEnded(); };
+    starts.push(entry.title);
+  },
+  async stop() { localPlaying = false; },
+  async setPaused(paused) { localPlaying = !paused; },
+};
+const queue = new window.playbackController.constructor({local, report(state) {
+  if (state.error) failure = state.error;
+}});
+const first = {source: 'local', title: 'first-local'};
+const second = {source: 'local', title: 'second-local'};
+const remoteA = {source: 'youtube', videoId: 'first-remote', playlistId: 42, occurrenceId: 17};
+const remoteB = {source: 'youtube', videoId: 'second-remote'};
+const entries = process.argv[1] === 'local-first' ? [first, remoteA, second] : [remoteA, first, remoteB];
+
+async function waitFor(index, finished = false) {
+  for (let i = 0; i < 200; i++) {
+    const current = queue.state();
+    if (finished ? current === null : current?.index === index && !current.paused) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail('No playback confirmation for item ' + index + ': ' +
+    JSON.stringify({state: queue.state(), failure: failure?.message, remotePlaying, localPlaying}));
+}
+
+(async () => {
+  await queue.play(entries);
+  for (const [index, entry] of entries.entries()) {
+    await waitFor(index);
+    if (entry.source === 'local') localEnd();
+    else {
+      for (let i = 0; i < 100 && remoteSamples < 3; i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert(remoteSamples >= 3 && queue.state()?.index === index,
+        'an end observed before the new output was ready must not advance the queue');
+      end = {sequence: ++sequence, video_id: entry.videoId, playback_id: playbackId};
+    }
+  }
+  await waitFor(entries.length, true);
+  assert.deepEqual(starts, entries.map(entry => entry.title || entry.videoId));
+  assert.deepEqual(navigations, entries.flatMap((entry, index) =>
+    entry.source === 'youtube' ? [[entry.videoId, index > 0]] : []));
+  assert.deepEqual(remoteRequests.map(request => request.playlistId),
+    entries.filter(entry => entry.source === 'youtube').map(entry => entry.playlistId ?? null));
+  assert.deepEqual(remoteRequests.map(request => request.occurrenceId),
+    entries.filter(entry => entry.source === 'youtube').map(entry => entry.occurrenceId ?? null));
+  assert.equal(failure, undefined);
+
+  await queue.play([remoteA, first]);
+  await waitFor(0);
+  connected = false;
+  elapsed += 9000;
+  const gapRead = observation;
+  while (observation === gapRead) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(failure, undefined, 'telemetry gaps do not establish that audio stopped');
+  assert(queue.state()?.index === 0 && !queue.state().paused && !queue.state().failed);
+  assert(!localPlaying);
+  connected = true;
+  end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: playbackId};
+  await waitFor(1);
+  assert(localPlaying);
+
+  await queue.play([first]);
+  const external = {connected: true, now_playing: {
+    video_id: 'external-remote', paused: false, snapshot_age: 4,
+  }};
+  await queue.observeYouTube(external, performance.now() + elapsed);
+  assert(localPlaying, 'a heartbeat from before takeover must not stop local audio');
+  external.now_playing.snapshot_age = 0;
+  await queue.observeYouTube(external, performance.now() + elapsed + 1);
+  assert(!localPlaying, 'a new YouTube start must release local audio');
+  assert.equal(queue.state(), null);
+
+  await queue.play([first, {...second, mediaUrl: '/local-audio/second',
+    verifiedVideoId: remoteA.videoId, verifiedRecordingId: 'exact', generated: true,
+    recordingKey: 'second-recording', radio: {seed: 'first-recording', source: 'all'}}]);
+  localEnd();
+  await waitFor(1);
+  assert.equal(queue.state().entry.recordingKey, 'second-recording');
+  assert.equal(queue.state().entry.radio.seed, 'first-recording');
+  assert.equal(remoteRequests.at(-1).generated, true);
+  assert.equal(remoteRequests.at(-1).continuation, true);
+  await queue.stop();
+
+  await queue.play([remoteA, remoteA, remoteA, first]);
+  const skipped = playbackId;
+  await queue.command('next');
+  await waitFor(1);
+  assert.notEqual(skipped, playbackId);
+  const currentPlayback = playbackId;
+  const firstRead = observation;
+  end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: skipped};
+  while (observation === firstRead) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(queue.state().index, 1, 'delayed end from the same video must not advance the queue');
+  assert.equal(playbackId, currentPlayback);
+  end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: currentPlayback};
+  await waitFor(2);
+  const nextRead = observation;
+  end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: currentPlayback};
+  while (observation === nextRead) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(queue.state().index, 2, 'a duplicate end must not advance a later occurrence');
+  const audibleRead = observation;
+  uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
+    playback_id: playbackId, seen_at: observation};
+  while (observation <= audibleRead + 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(queue.state().index, 2, 'a stale anonymous end must not interrupt audible playback');
+  assert.equal(remotePlaying, remoteA.videoId);
+  failure = undefined;
+  remoteEnded = true;
+  const uncertainRead = observation;
+  uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
+    playback_id: playbackId, seen_at: observation};
+  while (observation === uncertainRead) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(queue.state().index, 2, 'an anonymous end must not advance a repeated video');
+  observationUnavailable = true;
+  elapsed += 9000;
+  await waitFor(3);
+  assert(localPlaying, 'confirmed remote pause permits the next local entry to start');
+  assert.equal(remotePlaying, null);
+  assert.equal(failure, undefined);
+  observationUnavailable = false;
+  await queue.stop();
+
+  await queue.play([remoteA, remoteA, first]);
+  await queue.command('next');
+  await waitFor(1);
+  takeoverFails = true;
+  failure = undefined;
+  remoteEnded = true;
+  uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
+    playback_id: playbackId, seen_at: observation};
+  const failedRead = observation;
+  while (observation === failedRead) await new Promise(resolve => setTimeout(resolve, 10));
+  observationUnavailable = true;
+  elapsed += 9000;
+  for (let i = 0; i < 200 && !queue.state()?.failed; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(queue.state()?.index, 1, 'unconfirmed pause must retain the current queue entry');
+  assert(queue.state().failed && queue.state().paused);
+  assert.equal(remotePlaying, remoteA.videoId);
+  assert(!localPlaying, 'local audio cannot start before remote pause is confirmed');
+  assert.match(failure?.message ?? '', /pause unconfirmed/);
+  takeoverFails = false;
+  observationUnavailable = false;
+  await queue.command('next');
+  await waitFor(2);
+  assert.equal(remotePlaying, null);
+  await queue.stop();
+})().catch(error => {console.error(error); process.exit(1);});
+"""
+    result = subprocess.run([node, '-e', script, order], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('action', ['next', 'stop', 'replace', 'pause'])
+def test_user_command_interrupts_unconfirmed_youtube_start(action):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise playback handoff')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget(), document = new EventTarget(), operations = [], states = [];
+window.navigator = {locks:{request: (_, __, callback) => callback({})}};
+const [action] = process.argv.slice(1);
+let sent = false, observed;
+const waiting = new Promise(resolve => { observed = resolve; });
+const confirmed = body => ({ok: true, json: async () => body});
+const fetch = async (url, {signal}) => {
+  if (url === '/radio/status') return confirmed({active: false});
+  if (url === '/bridge/track-end') {
+    if (!sent) return confirmed({connected: true});
+    observed();
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), {once: true}));
+  }
+  if (url === '/play') {
+    operations.push('youtube play');
+    sent = true;
+    return confirmed({ok: true, playback_id: 'unconfirmed-start'});
+  }
+  assert.equal(url, '/home/tv/takeover');
+  assert(sent);
+  operations.push('youtube stop');
+  sent = false;
+  return confirmed({ok: true});
+};
+const context = vm.createContext({window, document, fetch, AbortController, AbortSignal, performance,
+  setTimeout, clearTimeout, console});
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+const local = {async start() {
+  assert(!sent, 'local can only start after the remote stop is confirmed');
+  operations.push('local play');
+}};
+const controller = new window.playbackController.constructor({local, report: state => states.push(state)});
+const timeout = setTimeout(() => { throw Error('Playback command stalled'); }, 3000);
+(async () => {
+  const launching = controller.play([{source: 'youtube', videoId: 'waiting'}, {source: 'local'}]);
+  await waiting;
+  assert(controller.state().starting);
+  const interrupt = {
+    next: () => controller.command('next'),
+    stop: () => controller.stop(),
+    replace: () => controller.play([{source: 'local'}]),
+    pause: () => controller.command('pause'),
+  };
+  await Promise.all([launching, interrupt[action]()]);
+  assert(!states.some(state => state.error || (state.entry?.source === 'youtube' && !state.paused)));
+  const expected = ['youtube play', 'youtube stop'];
+  if (action === 'next' || action === 'replace') expected.push('local play');
+  assert.deepEqual(operations, expected);
+  if (action === 'pause') {
+    assert.equal(controller.state().entry.videoId, 'waiting');
+    assert(controller.state().paused && !controller.state().starting);
+  } else {
+    assert.equal(controller.state()?.entry.source, action === 'stop' ? undefined : 'local');
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; })
+  .finally(() => clearTimeout(timeout));
+"""
+    result = subprocess.run([node, '-e', script, action], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('storage', ['local', 'youtube'])
+@pytest.mark.parametrize('initial_failure', [False, True])
+def test_saved_queue_keeps_unavailable_occurrences_for_retry_and_explicit_next(storage, initial_failure):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise playback recovery')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const [storage, initialFailure] = process.argv.slice(1);
+const window = new EventTarget(), document = new EventTarget();
+window.navigator = {locks: {request: (_, __, callback) => callback({})}};
+const entries = [1, 2, 3].map(id => ({playlistId: 7, occurrenceId: id, recordingId: id, title: `Song ${id}`}));
+const saved = new Map([['tuneconsole.playback.queue', JSON.stringify({entries, index: 0, position: 0})]]);
+window.localStorage = {
+  get length() { return saved.size; }, key(index) { return [...saved.keys()][index]; },
+  getItem(key) { return saved.get(key) ?? null; },
+  setItem(key, value) { saved.set(key, value); }, removeItem(key) { saved.delete(key); },
+};
+const starts = [], checks = [], errors = [];
+let failing = initialFailure === 'true', recovered = false, ended;
+const fetch = async url => {
+  if (url === '/commands/local-playback') return {ok: true};
+  if (url.includes('/continuation?')) return {ok: true, json: async () => ({entries: []})};
+  const occurrence = Number(url.match(/playlist\/7\/(\d+)/)?.[1]);
+  checks.push(occurrence);
+  if (failing) { failing = false; return {ok: false}; }
+  const entry = occurrence === 3 || occurrence === 1 && recovered ? {
+    ...entries[occurrence - 1], source: storage, mediaUrl: '/local-audio/song', videoId: 'youtube-video',
+  } : null;
+  return {ok: true, json: async () => ({entry})};
+};
+const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController, AbortSignal,
+  performance, setTimeout, clearTimeout, console, crypto});
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+const source = {
+  async start(entry, finish) { starts.push(entry.recordingId); ended = finish; },
+  async stop() {}, async setPaused() {}, async pauseIfPlaying() {},
+};
+const queue = new window.playbackController.constructor({local: source, youtube: source, rememberQueue: true,
+  report: state => { if (state.error) errors.push(state.error); }});
+(async () => {
+  assert.equal(queue.state().entry.occurrenceId, 1, 'an unavailable occurrence must not discard the queue');
+  await queue.command('play');
+  assert.equal(queue.state().index, 0, 'failed checks must not authorize skipping');
+  assert(queue.state().failed && queue.state().paused);
+  assert.equal(starts.length, 0);
+  assert.deepEqual(checks, [1]);
+  const held = JSON.parse(saved.get('tuneconsole.playback.queue'));
+  assert.equal(held.index, 0);
+  assert.equal(held.entries.length, 3);
+  await queue.command('play');
+  assert.equal(queue.state().index, 0, 'Retry must check the same saved occurrence');
+  assert.deepEqual(checks, [1, 1]);
+  assert.equal(starts.length, 0);
+  recovered = true;
+  await queue.command('play');
+  assert.deepEqual(starts, [1], 'the same occurrence can play after its source recovers');
+  ended();
+  for (let i = 0; i < 100 && !queue.state()?.failed; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(queue.state().entry.occurrenceId, 2);
+  assert(queue.state().failed && queue.state().paused);
+  assert.deepEqual(starts, [1], 'a natural end must not silently skip unavailable successors');
+  await queue.command('next');
+  assert.equal(queue.state().entry.recordingId, 3);
+  assert.deepEqual(starts, [1, 3]);
+  assert.equal(errors.length, 3);
+  assert.deepEqual(checks, [1, 1, 1, 2, 3]);
+  ended();
+  for (let i = 0; i < 100 && queue.state(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(queue.state(), null);
+  assert.equal(saved.has('tuneconsole.playback.queue'), false);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script, storage, str(initial_failure).lower()],
+                            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr

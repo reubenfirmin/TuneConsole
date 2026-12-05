@@ -4,7 +4,13 @@ import json
 
 from tests.conftest import seed_catalog_track
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.rec import measurement, mode_surfaces
+from yt_playlist.rec import mode_surfaces
+
+
+def mark_video_unavailable(store, video, *, now):
+    track = store.tracks.track_detail(video)
+    assert track is not None
+    store.tracks.observe_track_entry(video, track['title'], track['artist'], available=False, now=now)
 
 
 def seed_library_favorites(store, tracks, *, now=1):
@@ -19,8 +25,13 @@ def seed_library_favorites(store, tracks, *, now=1):
         account_id = account['id']
     playlist = store.playlists.get_playlist_for_account(account_id, 'LM')
     ids = store.playlists.get_playlist_track_ids(playlist.id) if playlist else []
-    ids.extend(store.conn.execute('SELECT id FROM catalog_tracks WHERE identity_key=?',
-                                 (track['key'],)).fetchone()[0] for track in tracks)
+    keys = list(dict.fromkeys(track['key'] for track in tracks))
+    if keys:
+        marks = ','.join('?' for _ in keys)
+        entries = dict(store.conn.execute(
+            f'SELECT identity_key,min(id) FROM catalog_tracks WHERE identity_key IN ({marks}) GROUP BY identity_key',
+            keys))
+        ids.extend(entries[key] for key in keys)
     ids = list(dict.fromkeys(ids))
     playlist_id = store.playlists.upsert_playlist(account_id, 'LM', 'Liked Music', len(ids),
                                                  'prepared-favorites', now)
@@ -28,9 +39,20 @@ def seed_library_favorites(store, tracks, *, now=1):
 
 
 def seed_compact_group_history(store):
-    """Two real published group generations below recommendation consumers."""
+    """Seed current group identities below recommendation consumers."""
     with store.conn:
-        store.conn.executemany('INSERT INTO recordings(id,identity_key) VALUES (?,?)', [(1, 'one'), (2, 'two')])
+        store.conn.executemany('INSERT INTO recordings(id,identity_key,has_saved_source) VALUES (?,?,1)',
+                               [(1, 'one'), (2, 'two')])
+    if any(row[1] == 'current_definition' for row in store.conn.execute('PRAGMA table_info(taste_groups)')):
+        with store.conn:
+            store.conn.executemany('''INSERT INTO taste_groups(external_key,created_at,current_definition)
+                VALUES(?,?,?)''', [('first-leaf', 1, json.dumps({'name': 'first', 'rep_keys': ['one']})),
+                                  ('second-leaf', 2, json.dumps({'name': 'second', 'rep_keys': ['two']}))])
+            groups = dict(store.conn.execute('SELECT external_key,id FROM taste_groups '
+                                             "WHERE external_key IN ('first-leaf','second-leaf')"))
+            store.conn.executemany('INSERT INTO group_members(recording_id,group_id) VALUES (?,?)',
+                                   [(1, groups['first-leaf']), (2, groups['second-leaf'])])
+        return {'generation': None, 'groups': []}
     for generation, at in (('first', 1), ('second', 2)):
         groups = []
         for key, parent, members in (
@@ -61,8 +83,7 @@ def seed_publication_subjects(store, items, *, discoveries=(), unowned=(), now=1
     These owners require real catalog membership, identities and metadata,
     rather than provider ingestion, artist inference or metadata delivery files.
     """
-    from yt_playlist.core import discovery_candidates
-    from yt_playlist.core.track_sources import folded, save_to_library
+    from yt_playlist.repos import discovery_candidates
 
     items = {item['key']: item for item in items}
     discovered = set(discoveries)
@@ -84,28 +105,26 @@ def seed_publication_subjects(store, items, *, discoveries=(), unowned=(), now=1
             [(rid, item['key'], item['title'], item['artist'], item.get('created_at')) +
              ((resolved[item.get('genre')][0],) if genre_input else ())
              for rid, item in subjects])
-        source_columns = 'video_id,recording_id,title,artist,orig_title,orig_artist,album,mb_year,duration_s'
+        source_columns = 'video_id,recording_id,title,artist,orig_title,orig_artist,album,mb_year,duration_s,thumbnail'
         sources = [(item['video_id'], rid, item['title'], item['artist'], item['title'], item['artist'],
-                    item.get('album'), item.get('year'), item.get('duration_s')) for rid, item in subjects]
-        if folded(store.conn):
-            store.conn.executemany(f'INSERT INTO track_sources(id,{source_columns}) VALUES (?,?,?,?,?,?,?,?,?,?)',
-                                   [(source[1], *source) for source in sources])
-        else:
-            store.conn.executemany(f'INSERT INTO youtube_items({source_columns}) VALUES (?,?,?,?,?,?,?,?,?)', sources)
-            store.conn.executemany('INSERT INTO catalog_entries(id,recording_id,video_id) VALUES (?,?,?)',
-                                   [(rid, rid, item['video_id']) for rid, item in subjects])
+                    item.get('album'), item.get('year'), item.get('duration_s'), item.get('thumbnail'))
+                   for rid, item in subjects]
+        library_ids = {rid for rid, item in subjects if item['key'] not in discovered | unowned}
+        # These fixtures seed already admitted library sources.
+        columns = f'id,{source_columns},library_origin'
+        rows = [(source[1], *source, 'fixture' if source[1] in library_ids else None) for source in sources]
+        if 'source_type' in {row[1] for row in store.conn.execute('PRAGMA table_info(track_sources)')}:
+            columns += ',source_type'
+            rows = [(*row, 'youtube') for row in rows]
+        store.conn.executemany(
+            f'INSERT INTO track_sources({columns}) VALUES ({",".join("?" for _ in columns.split(","))})', rows)
         store.conn.executemany("INSERT INTO recording_aliases VALUES (?,?,'fixture')",
                                [(item['key'], rid) for rid, item in subjects])
-        save_to_library(store.conn, (rid for rid, item in subjects if item['key'] not in discovered | unowned),
-                        None, origin='fixture')
         if discovered:
-            if discovery_candidates.tracks_folded(store.conn):
-                for rid, item in subjects:
-                    if item['key'] in discovered:
-                        discovery_candidates.admit_track(store.conn, rid, rid, now)
-            else:
-                store.conn.executemany('INSERT INTO discovery_memberships(recording_id,entry_id,found_at) VALUES (?,?,?)',
-                                       [(rid, rid, now) for rid, item in subjects if item['key'] in discovered])
+            for rid, item in subjects:
+                if item['key'] in discovered:
+                    discovery_candidates.admit_track(store.conn, rid, rid, now)
+    return {item['key']: rid for rid, item in subjects}
 
 
 def seed_bundle_subjects(store, bundle, *, fresh=()):
@@ -144,30 +163,18 @@ def seed_bundle_subjects(store, bundle, *, fresh=()):
 def publish_bundles(store, bundle, now=1000, *, fresh=(), vibes=False,
                     retain_vibe_readiness=True, genre_reserves=True, retain_payload=True):
     with store.read_snapshot() as snapshot:
-        policies = measurement.PoolPolicies(snapshot.store, now)
         if vibes:
             from yt_playlist.rec import vibe_pools
-            vibe_pools.prepare(snapshot.store, bundle, now, policies)
+            vibe_pools.prepare(snapshot.store, bundle, now)
         if not retain_vibe_readiness:
             # Publish genuine prepared candidates without the optional summary
             # in one transition; callers still exercise real typed publication.
             bundle.get('_meta', {}).pop('vibe_readiness', None)
-        prepared = {key: value if key.startswith('_') else {
-            lane: policies.stamp(items, lane) for lane, items in value.items()}
-            for key, value in bundle.items()}
-        if '_vibes' in prepared:
-            # Stamping creates new dictionaries for every candidate. Copy only
-            # this container; cloning all profile trees first duplicates the
-            # same completed input across every preset and genre reserve.
-            selected = dict(prepared['_vibes'])
-            selected['pools'] = {preset: {lane: policies.stamp(items, 'vibe:' + preset)
-                for lane, items in lanes.items()} for preset, lanes in selected.get('pools', {}).items()}
-            selected['genres'] = {preset: {lane: {genre: policies.stamp(items, 'vibe:' + preset)
-                for genre, items in groups.items()} for lane, groups in lanes.items()}
-                for preset, lanes in selected.get('genres', {}).items()} if genre_reserves else {}
-            prepared['_vibes'] = selected
+        prepared = bundle
+        if '_vibes' in prepared and not genre_reserves:
+            prepared = {**prepared, '_vibes': {**prepared['_vibes'], 'genres': {}}}
         generation = mode_surfaces._publish_typed_bundles(store, snapshot, prepared,
-            policies.stamp(list(fresh), 'fresh'), policies, {}, now)
+            list(fresh), {}, now)
     assert generation is not None
     if retain_payload:
         retained = bundle

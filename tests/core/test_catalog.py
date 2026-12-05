@@ -5,7 +5,7 @@ import pytest
 from tests.enrichment_support import complete_entries, seed_audio, seed_enrichment
 
 
-def test_exact_uploads_versions_and_verified_grouping_keep_item_choices_and_likes(store):
+def test_exact_videos_versions_and_verified_grouping_keep_item_choices_and_likes(store):
     s = store
     iid = s.accounts.upsert_account('main',None,True)
     a = s.tracks.upsert_track('a','Song','Artist','Original',200,True)
@@ -21,6 +21,7 @@ def test_exact_uploads_versions_and_verified_grouping_keep_item_choices_and_like
     seed_audio(s, c, danceability=.7)
     c_key = s.tracks.catalog_subject(c)['identity_key']
     s.enrichment_state.record_enrichment_attempt(c_key,'provider',{'danceability':.7},video_id='c',now=1)
+    assert s.conn.execute("SELECT status FROM enrichment_provider_state WHERE provider='provider'").fetchone()
     s.tracks.set_track_genre(c,'')
     s.tracks.set_track_year(a,'1990')
     s.tracks.set_track_year(c,'2020')
@@ -28,6 +29,9 @@ def test_exact_uploads_versions_and_verified_grouping_keep_item_choices_and_like
     assert s.tracks.resolve_identity_key(c_key) == s.tracks.catalog_subject(a)['identity_key']
     assert s.playlists.get_playlist_track_ids(pid) == [a,b,c]
     assert s.tracks.get_track_audio(c)[0] == 123
+    target_recording = s.tracks.catalog_subject(a)['recording_id']
+    assert s.conn.execute("SELECT 1 FROM enrichment_provider_state WHERE recording_id=? AND provider='provider'",
+                          (target_recording,)).fetchone()
     assert s.enrichment_state.enrichment_attempts(s.tracks.catalog_subject(a)['identity_key'])['provider']['fields'] == {'danceability':.7}
     assert s.conn.execute('SELECT danceability FROM catalog_tracks WHERE id=?',(a,)).fetchone()[0] == .7
     seed_enrichment(s, a, 'House', None)
@@ -47,11 +51,14 @@ def test_discovery_promotion_expiry_and_attempts_share_catalog_without_ownership
     assert not s.rec_query.library_keys()
     s.enrichment_state.record_enrichment_attempt(key,'provider',{'art':'cover','isrc':['ONE']},video_id='cold',now=3)
     s.enrichment_state.record_enrichment_attempt(key,'provider',{},video_id='cold',now=4)
-    assert s.conn.execute('SELECT COUNT(*) FROM provider_attempts').fetchone()[0] == 2
+    assert s.conn.execute("SELECT COUNT(*) FROM enrichment_provider_state WHERE provider='provider'").fetchone()[0] == 1
+    assert s.enrichment_state.enrichment_attempts(key, video_id='cold')['provider']['fields'] == {
+        'art': 'cover', 'isrc': ['ONE']}
     tid = s.tracks.upsert_track('cold','Cold','Artist','Album',200)
     assert len(s.enrichment_queue.next_enrich_batch(20)) == 1
     assert key in s.rec_query.library_keys()
     assert key in s.discovery.discovered_tracks_by_keys([key])
+    s.discovery.mark_offered('track', [key], 5)
     s.discovery.gc_discovery_pool(100*86400,30,set())
     assert not s.discovery.get_discovered_tracks()
     assert s.tracks.identity_key_for_video('cold') == key
@@ -130,18 +137,17 @@ def test_repeated_observation_of_an_ambiguous_alias_keeps_rebuilt_vectors(store)
 
 
 @pytest.mark.parametrize('keep_sibling', [False, True])
-def test_upload_correction_invalidates_both_derived_owners_atomically(store, keep_sibling):
-    from yt_playlist.core import catalog, prepared_inputs
+def test_video_correction_invalidates_both_derived_owners_and_resumes(store, monkeypatch, keep_sibling):
+    from yt_playlist.repos import prepared_inputs
 
-    old_entry = store.tracks.upsert_track('old-upload', 'Old', 'Artist', None, 200)
-    target_entry = store.tracks.upsert_track('target-upload', 'Target', 'Artist', None, 200)
+    old_entry = store.tracks.upsert_track('old-video', 'Old', 'Artist', None, 200)
+    target_entry = store.tracks.upsert_track('target-video', 'Target', 'Artist', None, 200)
     old = store.tracks.catalog_subject(old_entry)
     target = store.tracks.catalog_subject(target_entry)
     if keep_sibling:
-        sibling = store.tracks.upsert_track('retained-upload', 'Retained', 'Artist', None, 200)
-        with store.conn:
-            catalog.associate_item(store.conn, 'retained-upload', old['recording_id'],
-                                   source='fixture', evidence={'verified': True}, now=201)
+        sibling = store.tracks.upsert_track('retained-video', 'Retained', 'Artist', None, 200)
+        store.tracks.associate_youtube_item('retained-video', old['recording_id'],
+                                            source='fixture', evidence={'verified': True}, now=201)
     vector = b'\x00\x00\x80\x3f'
     expected = sorted([(old['identity_key'], vector), (target['identity_key'], vector)])
     store.rec_model.replace_rec_vectors(expected)
@@ -151,31 +157,28 @@ def test_upload_correction_invalidates_both_derived_owners_atomically(store, kee
                 {'library': {'genre': 'Rock', 'year': None, 'audio': {}}, 'discovered': None},
                 'a' * 64, 202, 1)
     prepared_query = 'SELECT * FROM prepared_recording_inputs ORDER BY recording_id'
-    prepared = store.conn.execute(prepared_query).fetchall()
-    assert len(prepared) == 2
-    serial = store.taste_groups.serial()
+    assert len(store.conn.execute(prepared_query).fetchall()) == 2
 
-    def interrupted(conn, video_id, *_args, **_kwargs):
-        assigned = conn.execute('SELECT recording_id FROM track_sources WHERE video_id=?', (video_id,)).fetchone()
+    def interrupted(*_args, **_kwargs):
+        assigned = store.conn.execute(
+            "SELECT recording_id FROM track_sources WHERE video_id='old-video'").fetchone()
         assert assigned[0] == target['recording_id']
-        assert not conn.execute('SELECT 1 FROM recording_embedding_files').fetchone()
-        assert not conn.execute(prepared_query).fetchall()
+        assert not store.conn.execute('SELECT 1 FROM recording_embedding_files').fetchone()
+        assert not store.conn.execute(prepared_query).fetchall()
         raise RuntimeError('controlled correction interruption')
 
-    with pytest.raises(RuntimeError, match='controlled correction interruption'), store.conn:
-        catalog.associate_item(store.conn, 'old-upload', target['recording_id'],
-                               source='fixture', evidence={'corrected': True}, now=203,
-                               finish_discovery=interrupted)
-    assert store.rec_model.get_rec_vectors() == expected
-    assert store.conn.execute(prepared_query).fetchall() == prepared
-    assert store.taste_groups.serial() == serial
-    assert store.tracks.catalog_subject(old_entry)['recording_id'] == old['recording_id']
-    with store.conn:
-        catalog.associate_item(store.conn, 'old-upload', target['recording_id'],
-                               source='fixture', evidence={'corrected': True}, now=203)
+    with monkeypatch.context() as patch:
+        patch.setattr(store.discovery, 'finish_track_reassociation', interrupted)
+        with pytest.raises(RuntimeError, match='controlled correction interruption'):
+            store.tracks.associate_youtube_item('old-video', target['recording_id'],
+                                                source='fixture', evidence={'corrected': True}, now=203)
+    assert store.tracks.catalog_subject(old_entry)['recording_id'] == target['recording_id']
+    assert store.conn.execute('SELECT 1 FROM track_sources WHERE association_work IS NOT NULL').fetchone()
+    store.tracks.associate_youtube_item('old-video', target['recording_id'],
+                                        source='fixture', evidence={'corrected': True}, now=203)
     assert store.rec_model.get_rec_vectors() == []
     assert not store.conn.execute('SELECT 1 FROM prepared_recording_inputs').fetchone()
-    assert store.taste_groups.serial() == serial + 2
+    assert not store.conn.execute('SELECT 1 FROM track_sources WHERE association_work IS NOT NULL').fetchone()
     assert store.tracks.catalog_subject(old_entry)['recording_id'] == target['recording_id']
     assert store.tracks.resolve_identity_key(old['identity_key']) == old['identity_key']
     if keep_sibling:
@@ -209,9 +212,9 @@ def test_identity_changes_preserve_but_refuse_incompatible_model_rollback(store)
         store.model_selection.restore_model_selection(run,3)
 
 
-def test_unavailable_last_upload_keeps_its_recording_and_history(store):
+def test_unavailable_last_video_keeps_its_recording_and_history(store):
     account = store.accounts.upsert_account('main', None, True)
-    video = 'only-upload'
+    video = 'only-video'
     entry = store.tracks.upsert_track(video, 'Song', 'Artist', None, 200, True)
     original = store.tracks.catalog_subject(entry)
     key = original['identity_key']
@@ -226,7 +229,7 @@ def test_unavailable_last_upload_keeps_its_recording_and_history(store):
     assert store.history.listening_day_counts(account) == {key: 1}
 
 
-def test_retired_keys_deduplicate_ingestion_without_losing_exact_upload_plays(store):
+def test_retired_keys_deduplicate_ingestion_without_losing_exact_video_plays(store):
     iid = store.accounts.upsert_account('main',None,True)
     a = store.tracks.upsert_track('a','Song','Artist',None,200)
     b = store.tracks.upsert_track('b','Song','Artist',None,200)
@@ -246,25 +249,25 @@ def test_retired_keys_deduplicate_ingestion_without_losing_exact_upload_plays(st
     assert store.history.listening_day_counts()=={store.tracks.catalog_subject(a)['identity_key']:2}
 
 
-@pytest.mark.parametrize('video_id',[None,'',' ','unknown-upload'])
+@pytest.mark.parametrize('video_id',[None,'',' ','unknown-video'])
 def test_play_observations_only_use_text_when_video_is_missing(store,video_id):
     iid = store.accounts.upsert_account('main',None,True)
     tid = store.tracks.upsert_track('known','Song','Artist',None,200)
     subject = store.tracks.catalog_subject(tid)
     store.history.import_play_events(iid,[(subject['identity_key'],video_id,100)])
-    expected = None if video_id == 'unknown-upload' else subject['recording_id']
+    expected = None if video_id == 'unknown-video' else subject['recording_id']
     assert store.conn.execute('SELECT recording_id FROM play_events').fetchone()[0] == expected
-    if video_id == 'unknown-upload':
+    if video_id == 'unknown-video':
         assert subject['identity_key'] not in dict(store.history.recent_plays_with_ts())
         assert store.history.import_play_events(iid,[(subject['identity_key'],video_id,100)]) == 0
 
 
 def test_later_catalog_observation_only_resolves_history_for_the_exact_video(store):
     iid = store.accounts.upsert_account('main',None,True)
-    store.history.import_play_events(iid,[('song|artist','unknown-upload',100)])
+    store.history.import_play_events(iid,[('song|artist','unknown-video',100)])
     known = store.tracks.upsert_track('known','Song','Artist',None,200)
     assert store.tracks.catalog_subject(known)['identity_key'] not in dict(store.history.recent_plays_with_ts())
-    observed = store.tracks.upsert_track('unknown-upload','Song','Artist',None,200)
+    observed = store.tracks.upsert_track('unknown-video','Song','Artist',None,200)
     row = store.conn.execute('SELECT identity_key,raw_identity_key,recording_id FROM play_event_subjects').fetchone()
     assert row[:] == (store.tracks.catalog_subject(observed)['identity_key'],'song|artist',store.tracks.catalog_subject(observed)['recording_id'])
     assert store.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0] == 1

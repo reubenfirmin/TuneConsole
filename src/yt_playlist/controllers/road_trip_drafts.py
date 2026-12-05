@@ -47,6 +47,8 @@ class RoadTripDrafts:
         state['generation'] = uuid4().hex
         state['revision'] = uuid4().hex
         state['build_error'] = None
+        if client is None and state.get('building'):
+            state.update(self.transitions.finish(state, self.now()))
         self.repository.save_road_trip_draft(recipe_id, state, self.now())
         self._jobs.pop(recipe_id, None)
         job = None
@@ -56,7 +58,7 @@ class RoadTripDrafts:
         return job
 
     def save_recipe(self, recipe_id, name, own_pct, artists, genres, target_minutes, *,
-                    familiarity_pct, blacklist_genres, client):
+                    familiarity_pct, blacklist_genres, client, song_source='all'):
         """Resolve a genre for any newly added artist, save the recipe, then refresh its draft."""
         artists, genres = list(artists), list(genres)
         previous = self.repository.get_road_trip_recipe(recipe_id) if recipe_id is not None else None
@@ -72,7 +74,7 @@ class RoadTripDrafts:
         with self._lock:
             recipe_id = self.repository.save_road_trip_recipe(
                 recipe_id, name, own_pct, artists, genres, target_minutes, self.now(),
-                familiarity_pct=familiarity_pct, blacklist_genres=blacklist_genres)
+                familiarity_pct=familiarity_pct, blacklist_genres=blacklist_genres, song_source='all')
             state = self.repository.get_road_trip_draft(recipe_id)
             job = None
             if state is not None:
@@ -92,6 +94,10 @@ class RoadTripDrafts:
             previous = self.repository.get_road_trip_draft(recipe_id) or {}
             state = self.transitions.start(recipe, self.now(), random.randrange(1 << 30),
                                          previous.get('picks'))
+            if client is None:
+                state = self.transitions.finish(state, self.now())
+                if not state['picks']:
+                    return state
             job = self._replace(recipe_id, state, client)
         self._launch(job)
         return state
@@ -162,7 +168,7 @@ class RoadTripDrafts:
         request_id = f"road-trip:{rid}:{fingerprint}"
         if not self.served(request_id):
             self.record("road_trip", [
-                {**track, "key": self.identity(track["video_id"]) or
+                {**track, "key": track.get('key') or (self.identity(track['video_id']) if track['video_id'] else None) or
                                 identity_key(track["title"], track["artist"]),
                  "out_of_corpus": track.get("source") == "theirs"} for track in tracks],
                 self.now(), lane="draft", ranker="road-trip-mix", request_id=request_id,
@@ -183,19 +189,21 @@ class RoadTripDrafts:
         with self._lock:
             return self.repository.get_road_trip_recipe(recipe_id), self._read(recipe_id)
 
-    def saved(self, recipe_id, source, playlist_id):
-        job = None
+    def save_playlist(self, recipe_id, source, create):
         with self._lock:
-            self.repository.set_road_trip_last_playlist(recipe_id, playlist_id)
-            current = self.repository.get_road_trip_draft(recipe_id)
-            if (current is not None and current.get('generation') == source.get('generation')
-                    and current.get('revision') == source.get('revision')):
-                # Persist the normalized selection that was actually saved.
-                # The raw draft can still contain obsolete passenger picks.
-                current = {**source, 'saved_playlist_id': playlist_id}
-                previous_job = self._jobs.get(recipe_id)
-                job = self._replace(recipe_id, current, previous_job.client if previous_job else None)
-        self._launch(job)
+            current = self._read(recipe_id)
+            if current is None:
+                return None
+            if current.get('saved_revision', current.get('device_saved_revision')) == source.get('revision'):
+                return int(current['saved_playlist_id'].split(':', 1)[-1])
+            if current.get('revision') != source.get('revision'):
+                return None
+            playlist_id = create()
+            reference = f'playlist:{playlist_id}'
+            self.repository.set_road_trip_last_playlist(recipe_id, reference)
+            self._replace(recipe_id, {**source, 'saved_playlist_id': reference,
+                                     'saved_revision': source['revision']}, None)
+            return playlist_id
 
     def _current(self, job):
         if self._jobs.get(job.recipe_id) is not job:
@@ -220,7 +228,7 @@ class RoadTripDrafts:
             return
         run = None
         try:
-            run = self.work.wrap('Road Trip build', self._run, job)
+            run = self.work.worker('road_trip', self._run, job, outcome=lambda: job)
             self.spawn(run)
         except BaseException:
             if run is not None:

@@ -3,7 +3,10 @@ import pytest
 
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing
-from yt_playlist.core import audio_vibe_metadata, genre_classifications, genre_identity, metadata, schema_inspection
+from yt_playlist.core import audio_vibe_metadata, schema_inspection
+from yt_playlist.core import metadata_values
+from yt_playlist.repos import metadata_writes as metadata
+from yt_playlist.repos import genre_classifications, genre_identity, metadata_runtime
 from yt_playlist.core.store import Store
 from yt_playlist.providers import genres
 from yt_playlist.rec import album_choices, content_model, group_similarity, radio_genres, transient
@@ -87,7 +90,7 @@ def test_alias_edit_does_not_change_existing_selected_key(store):
         store.conn.execute("UPDATE genre_alias SET genre_key='drum bass' WHERE label_key='a historical label'")
     assert genre_identity.resolve(store.conn,'A historical label') == ('drum bass',None)
     assert store.conn.execute('SELECT genre_key FROM recordings').fetchone()[0] == 'synth pop'
-    assert store.conn.execute("SELECT text_value,genre_key FROM metadata_observations WHERE field='genre'").fetchone()[:] == ('A historical label','synth pop')
+    assert store.conn.execute("SELECT value,genre_key FROM recording_metadata_history WHERE field='genre'").fetchone()[:] == ('A historical label','synth pop')
 
 
 def test_historical_family_changes_reach_model_inputs_and_live_filters(store):
@@ -143,7 +146,32 @@ def test_detached_family_consumers_use_current_relationships(store):
         {'inputs':{'genres':['Jazz']},'genre_families':{g:row[0] for g,row in axes.items()}})
 
 
-@pytest.mark.parametrize('operation', ['replay', 'transfer'])
+def retained_genre(store, recording):
+    return store.conn.execute("SELECT * FROM recording_metadata_history WHERE recording_id=? "
+                              "AND field='genre' AND operation='select' ORDER BY id DESC LIMIT 1",
+                              (recording,)).fetchone()
+
+
+def replay_or_transfer(store, operation, entry, original):
+    if operation == 'replay':
+        prepared = metadata_values.prepare_value('genre', original['value'], genre=original['genre_key'])
+        with store.conn:
+            metadata_runtime.select(store.conn, entry, 'genre', original['value'], original['source'],
+                                    now=original['changed_at'], prepared=prepared)
+        return entry, original['recording_id']
+    target = store.tracks.upsert_track('equivalent', 'Equivalent song', 'Artist', None, 200)
+    recording = store.tracks.catalog_subject(target)['recording_id']
+    assert recording != original['recording_id']
+    if operation == 'controller':
+        store.metadata_choices.reuse_recording_selections(original['recording_id'], recording)
+    else:
+        with store.conn:
+            store.conn.execute('BEGIN')
+            metadata.reuse_recording_selections(store.conn, original['recording_id'], recording)
+    return target, recording
+
+
+@pytest.mark.parametrize('operation', ['replay', 'repository', 'controller'])
 def test_retained_genre_evidence_keeps_captured_identity_after_alias_reassignment(store, operation):
     store.genres.configure_catalog()
     label = 'A retained provider label'
@@ -153,10 +181,8 @@ def test_retained_genre_evidence_keeps_captured_identity_after_alias_reassignmen
     with store.conn:
         metadata.select(store.conn, entry, 'genre', label, 'provider', now=10)
     recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
-    original = store.conn.execute(
-        "SELECT o.* FROM current_metadata_selections s JOIN metadata_observations o ON o.id=s.observation_id "
-        "WHERE s.recording_id=? AND s.field='genre'", (recording,)).fetchone()
-    assert (original['text_value'], original['genre_key']) == (label, 'synth pop')
+    original = retained_genre(store, recording)
+    assert (original['value'], original['genre_key']) == (label, 'synth pop')
     original_row = tuple(original)
 
     with store.conn:
@@ -170,33 +196,13 @@ def test_retained_genre_evidence_keeps_captured_identity_after_alias_reassignmen
         'SELECT r.genre_key FROM track_sources e JOIN recordings r ON r.id=e.recording_id WHERE e.id=?',
         (fresh_entry,)).fetchone()[0] == 'drum bass'
 
-    target_entry, target_recording = entry, recording
-    if operation == 'replay':
-        with store.conn:
-            metadata.select(store.conn, entry, 'genre', label, 'provider', now=30,
-                            observation_id=original['id'])
-    else:
-        # The production transfer boundary receives a verified-equivalent target recording.
-        target_entry = store.tracks.upsert_track('equivalent', 'Equivalent song', 'Artist', None, 200)
-        target_recording = store.conn.execute(
-            'SELECT recording_id FROM track_sources WHERE id=?', (target_entry,)).fetchone()[0]
-        assert target_recording != recording
-        with store.conn:
-            store.conn.execute('BEGIN')
-            metadata.reuse_recording_selections(store.conn, recording, target_recording)
-
-    selected = store.conn.execute(
-        "SELECT o.* FROM current_metadata_selections s JOIN metadata_observations o ON o.id=s.observation_id "
-        "WHERE s.recording_id=? AND s.field='genre'", (target_recording,)).fetchone()
+    target_entry, target_recording = replay_or_transfer(store, operation, entry, original)
+    selected = retained_genre(store, target_recording)
     assert selected is not None
-    assert (selected['text_value'], selected['genre_key']) == (label, 'synth pop')
-    if operation == 'replay':
-        assert selected['id'] == original['id']
-    else:
-        assert selected['origin'] == 'selection_transfer'
-        assert selected['derived_from_observation_id'] == original['id']
-        assert (selected['entry_id'], selected['recording_id']) == (target_entry, target_recording)
-    assert tuple(store.conn.execute('SELECT * FROM metadata_observations WHERE id=?',
+    assert (selected['value'], selected['genre_key'], selected['source'], selected['changed_at']) == (
+        label, 'synth pop', 'provider', 10)
+    assert (selected['entry_id'], selected['recording_id']) == (target_entry, target_recording)
+    assert tuple(store.conn.execute('SELECT * FROM recording_metadata_history WHERE id=?',
                                     (original['id'],)).fetchone()) == original_row
     classification = tuple(store.conn.execute(
         'SELECT genre_key,unresolved_genre FROM recordings WHERE id=?', (target_recording,)).fetchone())
@@ -206,7 +212,7 @@ def test_retained_genre_evidence_keeps_captured_identity_after_alias_reassignmen
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (target_entry,)).fetchone()[0] == expected_label
 
 
-@pytest.mark.parametrize('operation', ['replay', 'transfer'])
+@pytest.mark.parametrize('operation', ['replay', 'repository', 'controller'])
 def test_retained_genre_evidence_follows_chained_merges_without_rewriting_capture(store, operation):
     store.genres.configure_catalog()
     for label in ('Captured original style', 'Merged middle style', 'Merged final style'):
@@ -215,10 +221,8 @@ def test_retained_genre_evidence_follows_chained_merges_without_rewriting_captur
     with store.conn:
         metadata.select(store.conn, entry, 'genre', 'Captured original style', 'provider', now=10)
     recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
-    original = store.conn.execute(
-        "SELECT o.* FROM current_metadata_selections s JOIN metadata_observations o ON o.id=s.observation_id "
-        "WHERE s.recording_id=? AND s.field='genre'", (recording,)).fetchone()
-    assert (original['text_value'], original['genre_key']) == ('Captured original style', 'captured original style')
+    original = retained_genre(store, recording)
+    assert (original['value'], original['genre_key']) == ('Captured original style', 'captured original style')
     original_row = tuple(original)
 
     # Installed redirects flatten successive merges without rewriting captures.
@@ -230,31 +234,12 @@ def test_retained_genre_evidence_follows_chained_merges_without_rewriting_captur
         store.conn.execute("UPDATE genre_catalog SET redirect_key='merged final style' WHERE key='merged middle style'")
         store.conn.execute("UPDATE recordings SET genre_key='merged final style' WHERE id=?", (recording,))
     assert genre_identity.resolve(store.conn, 'Captured original style') == ('merged final style', None)
-    target_entry, target_recording = entry, recording
-    if operation == 'replay':
-        with store.conn:
-            metadata.select(store.conn, entry, 'genre', 'Captured original style', 'provider', now=30,
-                            observation_id=original['id'])
-    else:
-        target_entry = store.tracks.upsert_track('merged-equivalent', 'Equivalent song', 'Artist', None, 200)
-        target_recording = store.conn.execute(
-            'SELECT recording_id FROM track_sources WHERE id=?', (target_entry,)).fetchone()[0]
-        assert target_recording != recording
-        with store.conn:
-            store.conn.execute('BEGIN')
-            metadata.reuse_recording_selections(store.conn, recording, target_recording)
-
-    selected = store.conn.execute(
-        "SELECT o.* FROM current_metadata_selections s JOIN metadata_observations o ON o.id=s.observation_id "
-        "WHERE s.recording_id=? AND s.field='genre'", (target_recording,)).fetchone()
-    assert (selected['text_value'], selected['genre_key']) == ('Captured original style', 'captured original style')
-    if operation == 'replay':
-        assert selected['id'] == original['id']
-    else:
-        assert selected['origin'] == 'selection_transfer'
-        assert selected['derived_from_observation_id'] == original['id']
-        assert (selected['entry_id'], selected['recording_id']) == (target_entry, target_recording)
-    assert tuple(store.conn.execute('SELECT * FROM metadata_observations WHERE id=?',
+    target_entry, target_recording = replay_or_transfer(store, operation, entry, original)
+    selected = retained_genre(store, target_recording)
+    assert (selected['value'], selected['genre_key'], selected['source'], selected['changed_at']) == (
+        'Captured original style', 'captured original style', 'provider', 10)
+    assert (selected['entry_id'], selected['recording_id']) == (target_entry, target_recording)
+    assert tuple(store.conn.execute('SELECT * FROM recording_metadata_history WHERE id=?',
                                     (original['id'],)).fetchone()) == original_row
     assert tuple(store.conn.execute('SELECT genre_key,unresolved_genre FROM recordings WHERE id=?',
                                     (target_recording,)).fetchone()) == ('merged final style', None)
@@ -262,19 +247,16 @@ def test_retained_genre_evidence_follows_chained_merges_without_rewriting_captur
                               (target_entry,)).fetchone()[0] == 'Merged final style'
 
 
-@pytest.mark.parametrize('operation', ['replay', 'transfer'])
+@pytest.mark.parametrize('operation', ['replay', 'repository', 'controller'])
 def test_retained_unresolved_genre_is_not_reinterpreted_by_a_new_alias(store, operation):
     store.genres.configure_catalog()
     label = 'An unresolved historical provider label'
     entry = store.tracks.upsert_track('unknown-genre', 'Original song', 'Artist', None, 200)
     with store.conn:
         metadata.select(store.conn, entry, 'genre', label, 'provider', now=10)
-    original = store.conn.execute(
-        "SELECT o.* FROM current_metadata_selections s JOIN metadata_observations o ON o.id=s.observation_id "
-        "JOIN track_sources e ON e.recording_id=s.recording_id WHERE e.id=? AND s.field='genre'",
-        (entry,)).fetchone()
+    original = retained_genre(store, store.tracks.catalog_subject(entry)['recording_id'])
     assert original['genre_key'] is None
-    assert original['text_value'] == label
+    assert original['value'] == label
     original_row = tuple(original)
 
     with store.conn:
@@ -286,31 +268,12 @@ def test_retained_unresolved_genre_is_not_reinterpreted_by_a_new_alias(store, op
         'SELECT r.genre_key FROM recordings r JOIN track_sources e ON e.recording_id=r.id WHERE e.id=?',
         (fresh,)).fetchone()[0] == 'synth pop'
 
-    target_entry, target_recording = entry, original['recording_id']
-    if operation == 'replay':
-        with store.conn:
-            metadata.select(store.conn, entry, 'genre', label, 'provider', now=30,
-                            observation_id=original['id'])
-    else:
-        target_entry = store.tracks.upsert_track('unresolved-equivalent', 'Equivalent song', 'Artist', None, 200)
-        target_recording = store.conn.execute(
-            'SELECT recording_id FROM track_sources WHERE id=?', (target_entry,)).fetchone()[0]
-        assert target_recording != original['recording_id']
-        with store.conn:
-            store.conn.execute('BEGIN')
-            metadata.reuse_recording_selections(store.conn, original['recording_id'], target_recording)
-    selected = store.conn.execute(
-        "SELECT o.* FROM current_metadata_selections s JOIN metadata_observations o ON o.id=s.observation_id "
-        "WHERE s.recording_id=? AND s.field='genre'", (target_recording,)).fetchone()
-    assert (selected['text_value'], selected['genre_key'], selected['resolution_reason']) == (
-        label, None, original['resolution_reason'])
-    if operation == 'replay':
-        assert selected['id'] == original['id']
-    else:
-        assert selected['origin'] == 'selection_transfer'
-        assert selected['derived_from_observation_id'] == original['id']
-        assert (selected['entry_id'], selected['recording_id']) == (target_entry, target_recording)
-    assert tuple(store.conn.execute('SELECT * FROM metadata_observations WHERE id=?',
+    target_entry, target_recording = replay_or_transfer(store, operation, entry, original)
+    selected = retained_genre(store, target_recording)
+    assert (selected['value'], selected['genre_key'], selected['source'], selected['changed_at']) == (
+        label, None, 'provider', 10)
+    assert (selected['entry_id'], selected['recording_id']) == (target_entry, target_recording)
+    assert tuple(store.conn.execute('SELECT * FROM recording_metadata_history WHERE id=?',
                                     (original['id'],)).fetchone()) == original_row
     assert tuple(store.conn.execute(
         'SELECT r.genre_key,r.unresolved_genre FROM recordings r '
@@ -329,10 +292,8 @@ def test_legacy_unattributed_genre_transfer_preserves_unresolved_label_without_n
     # A migrated base value can have known text and no provable supplying observation.
     with store.conn:
         genre_classifications.write(store.conn, 'recordings', previous, label)
-        store.conn.execute("UPDATE recordings SET metadata_selections=json_object('genre',"
-                           "json_array(NULL,'legacy_unresolved','old_provider',10,NULL)) WHERE id=?", (previous,))
-    original = tuple(store.conn.execute(
-        "SELECT * FROM current_metadata_selections WHERE recording_id=? AND field='genre'", (previous,)).fetchone())
+    original = tuple(store.conn.execute('SELECT genre_key,unresolved_genre,metadata_selections,metadata_provider_history '
+                                        'FROM recordings WHERE id=?', (previous,)).fetchone())
     with store.conn:
         store.conn.execute("INSERT INTO genre_alias VALUES (?,?,'synth pop','custom')", (label.casefold(), label))
     assert genre_identity.resolve(store.conn, label) == ('synth pop', None)
@@ -342,12 +303,12 @@ def test_legacy_unattributed_genre_transfer_preserves_unresolved_label_without_n
     assert tuple(store.conn.execute('SELECT genre_key,unresolved_genre FROM recordings WHERE id=?',
                                     (target,)).fetchone()) == (None, label)
     assert store.conn.execute('SELECT genre FROM catalog_tracks WHERE id=?', (target_entry,)).fetchone()[0] == label
-    assert tuple(store.conn.execute('SELECT observation_id,attribution_status,legacy_source,selected_at '
-        "FROM current_metadata_selections WHERE recording_id=? AND field='genre'", (target,)).fetchone()) == (
-            None, 'legacy_unresolved', 'old_provider', 10)
+    selected = retained_genre(store, target)
+    assert (selected['value'], selected['genre_key'], selected['source']) == (label, None, 'catalog_merge')
     assert tuple(store.conn.execute(
-        "SELECT * FROM current_metadata_selections WHERE recording_id=? AND field='genre'", (previous,)).fetchone()) == original
+        'SELECT genre_key,unresolved_genre,metadata_selections,metadata_provider_history '
+        'FROM recordings WHERE id=?', (previous,)).fetchone()) == original
     assert tuple(store.conn.execute('SELECT genre_key,unresolved_genre FROM recordings WHERE id=?',
                                     (previous,)).fetchone()) == (None, label)
-    assert store.conn.execute("SELECT count(*) FROM metadata_observations WHERE field='genre' "
-                              'AND recording_id IN (?,?)', (previous, target)).fetchone()[0] == 0
+    assert store.conn.execute("SELECT metadata_provider_history->'$[#-1][8]'->>'recording_id' "
+                              'FROM recordings WHERE id=?', (target,)).fetchone()[0] == previous

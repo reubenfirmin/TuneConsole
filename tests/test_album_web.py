@@ -54,7 +54,7 @@ def album_routes(store, monkeypatch, home_page_bytecode):
 @pytest.fixture
 def returning_album_listener(store):
     from tests.rec.test_album_menu import records
-    from yt_playlist.core import albums
+    from yt_playlist.repos import album_catalog as albums
     # These consumers serve an earned destination even while its output is
     # unavailable. Fresh-user progression tests retain the real readiness gates.
     store.rec_proposals.put_proposals('listening_choices', {
@@ -83,13 +83,21 @@ def test_unsaved_album_reads_plays_without_album_membership_and_refreshes_locall
     response = client.get('/album/track-plays?videos=v1,v2,unknown')
     assert response.status_code == 200 and response.json() == {'plays': {'v1': 1, 'v2': 0, 'unknown': 0}}
     assert response.headers['cache-control'] == 'no-store'
-    assert client.get('/album/track-plays?videos=' + ','.join(f'v{i}' for i in range(501))).status_code == 400
+    # A large table is still one request, not 500-item batches.
+    response = client.post('/album/track-plays', json={'videos': [f'v{i}' for i in range(1001)]})
+    assert response.status_code == 200 and len(response.json()['plays']) == 1001
+    recording = store.charts.video_tracks_detail(['v1'])[0]['recording_id']
+    response = client.post('/album/track-plays', json={'recordings': [recording]})
+    assert response.json()['recordings'] == {str(recording): 1}
+    assert response.headers['cache-control'] == 'no-store'
+    assert client.post('/album/track-plays', json={'recordings': [-1]}).status_code == 422
+    assert client.post('/album/track-plays', json={'videos': ['v' * 129]}).status_code == 400
 
 
 def test_album_choices_serve_independently_of_missing_mix_preparation(store, monkeypatch, returning_album_listener):
     from yt_playlist.rec import album_choices, home_prepared
     c, _fc, _iid = _client(store)
-    assert store.rec_proposals.get_proposals(home_prepared.SURFACE) is None
+    assert store.rec_proposals.get_proposals('home_prepared') is None
     store.rec_proposals.put_proposals(album_choices.SURFACE, {
         'built_at': 1, 'context': {'at': 1},
         'items': [{'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X',
@@ -99,7 +107,7 @@ def test_album_choices_serve_independently_of_missing_mix_preparation(store, mon
         raise AssertionError('Album serving must not rank or wait for Mix tapes')
 
     monkeypatch.setattr(album_choices, 'prepare', forbidden)
-    monkeypatch.setattr(home_prepared, 'load', forbidden)
+    assert not hasattr(home_prepared, 'load')
     response = c.get('/home/album-choices')
     assert response.status_code == 200
     assert 'aria-label="Play The Album"' in response.text
@@ -207,7 +215,7 @@ def test_album_controls_capture_policy_and_surface_effective_values_in_taste(sto
     count = len(offers)
     c.get('/home/album-choices')
     assert len(store.rec_ledger.evidence().records('opportunity')) == count
-    taste = c.get('/taste/panels/recommendations')
+    taste = c.get('/taste/panels/settings')
     assert 'Effective in Albums: 100% · temporary' in taste.text
     assert 'Current genre filter: Jazz.' in taste.text
     assert taste.text.count('id="param-album_menu_novelty"') == 1
@@ -333,8 +341,9 @@ def test_album_page_renders_table_and_create_form(store):
     assert "/album/create-playlist" in r.text                  # the create-playlist form
     assert 'aria-label="Save album to library" aria-pressed="false"' in r.text
     assert f'class="alink" href="/artist?artist_id={store.artists.resolve("Artist X")}"' in r.text
-    assert '<a class="ptitle" href="/track/v1?' in r.text
-    assert 'class="pl-play" href="https://music.youtube.com/watch?v=v1"' in r.text
+    recording = store.tracks.track_detail('v1')['recording_id']
+    assert f'<a class="ptitle" href="/track/recording/{recording}"' in r.text
+    assert f'data-playback-queue=\'{{"id": {recording}, "kind": "track"}}\'' in r.text
     assert 'library-hero release-hero album-release-hero has-art' in r.text
     assert 'album-page-head' not in r.text and 'album-detail.css' not in r.text
     assert 'data-vid="v1"' in r.text and 'data-vid="v2"' in r.text
@@ -346,8 +355,9 @@ def test_album_page_renders_table_and_create_form(store):
     # from the serving catalog. Preserve the full sequence in the save form.
     companion = [{'key': f'prepared-{i}', 'video_id': f'prepared-v{i}',
                   'title': f'Prepared companion {i}', 'artist': 'Worker artist'} for i in range(12)]
-    store.rec_proposals.put_proposals('home_prepared', {
-        'album_choices': [{'browse_id': 'MPREb_x', 'companion': companion}]}, 1)
+    store.rec_proposals.put_proposals('album_prepared', {
+        'built_at': 1, 'context': {},
+        'items': [{'browse_id': 'MPREb_x', 'companion': companion}]}, 1)
     r = c.get('/album?browse=MPREb_x')
     assert r.status_code == 200
     assert r.context['companion'] == companion
@@ -361,10 +371,10 @@ def test_open_album_inline_keeps_the_complete_tracklist_and_simple_controls(stor
     assert r.status_code == 200
     assert 'One' in r.text and 'Two' in r.text
     assert '<html' not in r.text and 'album-page-head' not in r.text
-    assert '/track/v1?' in r.text
+    assert f'/track/recording/{store.tracks.track_detail("v1")["recording_id"]}' in r.text
     assert '/album/feedback' not in r.text and 'Album page' not in r.text
     assert 'value="held-menu"' in r.text
-    assert '/collection/save-album' in r.text
+    assert 'data-album-library="MPREb_x"' in r.text and 'albumLibrary(' in r.text
     assert re.search(r'<table class="track-table(?: [^"]*)?"', r.text)
     assert 'data-vid="v1"' in r.text
     assert 'album-inline-tracks' not in r.text
@@ -382,10 +392,10 @@ def test_unsaved_album_and_expansion_reuse_identical_standard_rows(store):
     assert page.count('<th ') == 10
     assert not store.collection.saved_album_ids()
     assert [t['video_id'] for t in store.charts.album_tracks_detail('MPREb_x')] == ['v1','v2']
-    assert not store.conn.execute('SELECT 1 FROM track_sources WHERE library_origin IS NOT NULL').fetchone()
+    assert not store.rec_query.library_keys()
 
 
-def test_album_fetch_retains_exact_upload_lengths_for_the_shared_clock_without_saving(store):
+def test_album_fetch_retains_exact_video_lengths_for_the_shared_clock_without_saving(store):
     from yt_playlist.web.routes.bridge import _now_playing_snapshot
     c, fc, _iid = _client(store)
     fc._albums['MPREb_x']['audioPlaylistId'] = 'OLAK5uy_album'
@@ -402,7 +412,7 @@ def test_album_fetch_retains_exact_upload_lengths_for_the_shared_clock_without_s
     assert c.get('/bridge/status').json()['now_playing']['duration'] == 160
     assert not store.collection.saved_album_ids()
     assert [t['video_id'] for t in store.charts.album_tracks_detail('MPREb_x')] == ['v1','v2']
-    assert not store.conn.execute('SELECT 1 FROM track_sources WHERE library_origin IS NOT NULL').fetchone()
+    assert not store.rec_query.library_keys()
 
 
 def test_inline_fetch_failure_does_not_show_incidental_library_subset(store):
@@ -419,22 +429,44 @@ def test_create_playlist_from_album_redirects_to_new_playlist(store, monkeypatch
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     c, fc, iid = _client(store)
     if failed_first:
-        from yt_playlist.library.ops import PlaylistOps
+        from yt_playlist.controllers.music_api import MusicAPI
         def unavailable(*args):
             raise RuntimeError('Private provider diagnostic')
         with monkeypatch.context() as fault:
-            fault.setattr(PlaylistOps, 'create_playlist_from_album', unavailable)
+            fault.setattr(MusicAPI, 'create_playlist', unavailable)
             response = c.post('/album/create-playlist', data={'browse_id': 'MPREb_x', 'name': 'My Album Mix'})
             assert response.status_code == 503 and response.content == b''
             assert not fc.created
     r = c.post("/album/create-playlist", data={"browse_id": "MPREb_x", "name": "My Album Mix"})
     assert r.status_code == 200
     new_pl = next(p for p in store.playlists.get_playlists() if p.title == "My Album Mix")
-    assert new_pl.created_at == 1.0
+    assert new_pl.created_at > 0
     assert new_pl.thumbnail == "http://t/1.jpg"
     assert r.headers["hx-redirect"] == f"/playlist/{new_pl.id}"
-    assert store.playlists.get_playlist_track_ids(new_pl.id)             # tracks were added
-    assert fc.created and fc.added[0][1] == ["v1", "v2"]       # created on YouTube with the album's tracks
+    assert not fc.created and not fc.added
+    saved = store.playlists.device_playlist(new_pl.id)
+    assert [entry['recording_id'] for entry in saved['entries']] == [
+        store.tracks.track_detail(video)['recording_id'] for video in ('v1', 'v2')]
+
+
+def test_create_playlist_from_album_keeps_confirmed_versions_in_album_order(store):
+    client, remote, _ = _client(store)
+    remote._albums['MPREb_x']['tracks'][1]['title'] = 'One (live)'
+    assert client.get('/album?browse=MPREb_x').status_code == 200
+    store.tracks.edit_recording_relationships(
+        'v1', 'link', now=20, kind='version_group', other_video='v2')
+    assert store.tracks.version_policy()['confirmed_memberships']
+
+    response = client.post('/album/create-playlist',
+                           data={'browse_id': 'MPREb_x', 'name': 'Complete album'})
+
+    assert response.status_code == 200
+    playlist = next(p for p in store.playlists.get_playlists() if p.title == 'Complete album')
+    assert response.headers['hx-redirect'] == f'/playlist/{playlist.id}'
+    saved = store.playlists.device_playlist(playlist.id)
+    assert [entry['recording_id'] for entry in saved['entries']] == [
+        store.tracks.track_detail(video)['recording_id'] for video in ('v1', 'v2')]
+    assert not remote.created and not remote.added
 
 
 def test_unsaved_album_shows_full_live_tracks_not_incidental_library_subset(store):
@@ -527,7 +559,7 @@ def test_successive_deliberate_album_selections_from_one_menu_are_retained(store
 ], ids=['same-queue', 'within-exact-window', 'within-repeat-window', 'standalone-to-exact',
         'browse-to-other-exact-nearby', 'browse-to-other-exact', 'exact-to-other-browse',
         'browse-to-same-exact'])
-def test_like_credits_the_verified_album_queue_even_when_the_upload_repeats(
+def test_like_credits_the_verified_album_queue_even_when_the_video_repeats(
         store, first_report, second_report, second_start):
     from yt_playlist.core import playback_feedback
     from yt_playlist.library import live_plays, player_events
@@ -597,7 +629,11 @@ def test_album_share_uses_full_live_album_not_incidental_library_track(store):
     assert "https://music.youtube.com/watch?v=v1" in r.text
     assert "https://music.youtube.com/watch?v=v2" in r.text
     assert "attachment" in r.headers["content-disposition"]
-    assert len([ln for ln in r.text.splitlines() if ln.strip()]) == 2
+    assert r.text.splitlines() == [
+        '# TuneConsole album: MPREb_x',
+        'https://music.youtube.com/watch?v=v1',
+        'https://music.youtube.com/watch?v=v2',
+    ]
 
 
 def test_create_playlist_from_album_requires_browse(store):
@@ -623,7 +659,7 @@ def test_saved_album_folds_in_durations_and_renders_liked_and_plays(store):
     # the ownership explanation without issuing a destructive account request.
     assert 'aria-label="Unsave album"' in r.text and 'Sync accounts to confirm ownership' in r.text
     assert 'hx-post="/collection/unsave-album"' not in r.text
-    assert '<a class="ptitle" href="/track/v1?' in r.text
+    assert f'<a class="ptitle" href="/track/recording/{store.tracks.track_detail("v1")["recording_id"]}"' in r.text
     assert f'class="alink" href="/artist?artist_id={store.artists.resolve("Artist X")}"' in r.text
     # the folded-in tracks actually carry the parsed duration (seconds), not None
     assert {t["title"]: t["duration"] for t in store.charts.album_tracks_detail("MPREb_x")} \

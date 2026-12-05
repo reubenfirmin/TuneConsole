@@ -3,6 +3,7 @@
         aria-labelledby="album-listening-title"
         @album-listening-requested.window="request($event.detail)"
         @playback-requested.window="pending = candidate = null"
+        @playback-state.window="update(window.playbackStatus?.snapshot)"
         @album-play-started.window="accept($event.detail)"
         @album-artwork-open.window="show()"
         @bridge-status.window="update($event.detail)"

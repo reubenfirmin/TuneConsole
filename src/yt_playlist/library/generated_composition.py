@@ -6,10 +6,9 @@ from yt_playlist.rec import choice_evidence, measurement
 
 
 def commands(store, now):
-    return GeneratedPlaylists(AccountAccess(store.accounts, store.playlists, {}), None, store.modes,
+    return GeneratedPlaylists(AccountAccess(store.accounts, store.playlists, {}), store.modes,
         create=lambda *args, **kwargs: playlist_generated.create_generated_playlist(store, *args, **kwargs),
         now=lambda: now, measure=lambda *args, **kwargs: measurement.record_action(store, *args, **kwargs),
         respond=lambda *args, **kwargs: choice_evidence.safe_respond(store, *args, **kwargs),
-        enrich=lambda pid: None, navigate=lambda *args: None, refresh=lambda: None,
-        query=lambda account, remote: playlist_generated.saved_playlist_query(store, None, lambda: {}, account, remote),
+        enrich=lambda pid: None, navigate=lambda *args: None,
         recipes=store.playlist_recipes)

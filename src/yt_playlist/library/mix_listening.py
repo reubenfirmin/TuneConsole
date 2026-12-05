@@ -7,14 +7,15 @@ import numpy as np
 
 from yt_playlist.controllers.listening_layers import ListeningLayers
 from yt_playlist.core.work_diagnostics import maintenance_job
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library.listening_composition import layer_plays
 from yt_playlist.library.listening_window import listening_window
-from yt_playlist.rec import embedding_vectors, group_viz, layers, rec_params, taste_modes
+from yt_playlist.rec import embedding_vectors, group_viz, layers, rec_params, taste_modes, transient
+from yt_playlist.repos import live_group_queries
 
 
 SURFACE = 'mix_listening'
 PHASE = 'prepare Mix Tape listening'
-VERSION = 2
 PARAMETERS = ('now_min_events', 'now_gain', 'session_halflife_h', 'session_alpha')
 
 
@@ -58,7 +59,7 @@ def _capture(store, now, checkpoint):
     minimum, now_gain, half_life, today_gain = params
     parameters = dict(zip(PARAMETERS, params, strict=True))
     reading = ListeningLayers(parameter=parameters.__getitem__, evidence=None, plays=lambda _: plays)
-    generation = store.taste_groups.head_generation()
+    head = group_viz.prepared(store, shared=True)
     spaces = {}
     mode_prior = ({}, 0.)
     for space, rows in (
@@ -70,21 +71,33 @@ def _capture(store, now, checkpoint):
             tilts = reading.track_tilts(now, matrix, index)
             if any(tilt is not None for tilt in tilts):
                 spaces[space] = [tilt.tolist() if tilt is not None else None for tilt in tilts]
-            if space == 'content' and generation is None:
+            if space == 'content' and head is None:
                 modes = taste_modes.live_modes(store)
                 if modes:
                     evidence = layers.RecentEvidence({}, modes, matrix, index, plays)
                     current, _, _ = reading.now_mode_mix(now, evidence=evidence)
                     today, _, _ = reading.session_mode_mix(now, evidence=evidence)
                     mode_prior = (current, now_gain) if current and now_gain else (today or {}, today_gain)
-    members = store.taste_groups.leaf_members(generation, keys=keys) if generation and keys else {}
-    current, _, _ = group_viz.reading(now, plays.current, members, minimum)
-    today, _, _ = group_viz.reading(now, plays.today, members, minimum, half=half_life)
+    members = live_group_queries.member_keys(store.conn, keys) if head and keys else {}
+    current, _, _ = group_viz.reading(now, plays.current, members, minimum, play_weights=plays.current_weights)
+    today, _, _ = group_viz.reading(now, plays.today, members, minimum, half=half_life,
+                                     play_weights=plays.today_weights)
     group_weights, group_gain = (current, now_gain) if current and now_gain else (today, today_gain)
-    play_signature = hashlib.sha256(json.dumps([plays.current, plays.today], sort_keys=True).encode()).hexdigest()
-    return {'checkpoint': checkpoint, 'at': now, 'expires_at': window.expires_at, 'play_signature': play_signature,
+    last = plays.today | {key: at for key, at in plays.current.items() if at > plays.today.get(key, 0.)}
+    recent_keys = sorted(last, key=last.__getitem__)[-2:]
+    genres = store.rec_query.track_genres(recent_keys)
+    axes = store.genres.feature_axes(genres.values()) if genres else {}
+    trajectory = [axes.get(genres.get(key), (None, None))[0] for key in recent_keys]
+    direction_inputs = {space: hashlib.sha256(json.dumps([current, today, now if today is not None else None])
+                                             .encode()).hexdigest()
+                        for space, (current, today) in spaces.items()}
+    return {'checkpoint': checkpoint, 'at': now, 'expires_at': window.expires_at, 'direction_inputs': direction_inputs,
             'basis': _basis(store), 'parameters': params, 'spaces': spaces,
-            'group_generation': generation, 'group_weights': group_weights, 'group_gain': group_gain,
+            'group_weights': group_weights, 'group_gain': group_gain,
+            'supported_now': bool(current) or any(directions[0] is not None for directions in spaces.values()),
+            'session_started_at': window.active.started_at if window.active else None,
+            'session_plays': len(plays.current), 'last_play_at': last[recent_keys[-1]] if recent_keys else None,
+            'trajectory': trajectory,
             'mode_prior': mode_prior}
 
 
@@ -98,16 +111,23 @@ def prepare(store, now):
         reader = snapshot.store
         previous = getattr(reader, '_prepared_mix_listening', None)
         checkpoint = previous['checkpoint'] if _valid(previous, now) else now
-        result = reader.memoized_read((SURFACE, VERSION, checkpoint),
-            lambda: _capture(reader, now, checkpoint), owner=SURFACE)
+        result = reader.memoized_read(checkpoint, lambda: _capture(reader, now, checkpoint), owner=SURFACE)
+        if group_viz.prepared(reader, shared=True):
+            result = {**result, 'recent_group_leans': transient.prepared_facet_leans(
+                reader, now, include_groups=True)}
         if result == previous:
             return False
-        with store._lock:
-            if getattr(store, '_prepared_mix_listening', None) is not previous or not snapshot.is_current():
-                return False
-            store._prepared_mix_listening = result
-            store.maintenance_diagnostics.record('completed', phase=PHASE)
-        return True
+        return _publish(store, snapshot, previous, result)
+
+
+@finalizer
+def _publish(store, snapshot, previous, result):
+    with store._lock:
+        if getattr(store, '_prepared_mix_listening', None) is not previous or not snapshot.is_current():
+            return False
+        store._prepared_mix_listening = result
+        store.maintenance_diagnostics.record('completed', phase=PHASE)
+    return True
 
 
 def _read(store, now):
@@ -122,15 +142,21 @@ def read(store, now):
     if not value or not value['spaces']:
         return MixListening()
     _, now_gain, half_life, today_gain = value['parameters']
-    basis = _basis(store)
-    spaces = {name: directions for name, directions in value['spaces'].items()
-              if value['basis'].get(name) == basis[name]}
+    spaces = {name: value['spaces'][name] for name in _compatible_spaces(store, value)}
     return MixListening(value['at'], now_gain, today_gain, half_life, spaces)
 
 
+def _compatible_spaces(store, value):
+    basis = _basis(store)
+    return [name for name in value['spaces'] if value['basis'].get(name) == basis[name]]
+
+
 def rank_input(store, now):
+    """Identify the currently usable directions without reloading plays or vectors."""
     value = _read(store, now)
-    return value['play_signature'] if value and value['spaces'] else None
+    if not value or not value['spaces']:
+        return ()
+    return tuple((name, value['direction_inputs'][name]) for name in _compatible_spaces(store, value))
 
 
 def ranking_policy(reading, now):
@@ -140,16 +166,28 @@ def ranking_policy(reading, now):
         size = len(current if current is not None else today)
         direction = reading.direction(space, now, size)
         directions[space] = hashlib.sha256(np.asarray(direction, dtype='<f8').tobytes()).hexdigest()
-    return {'version': VERSION, 'horizons': ['NOW', 'TODAY'], 'directions': directions}
+    return {'horizons': ['NOW', 'TODAY'], 'directions': directions}
 
 
 def group_prior(store, head, now):
     value = _read(store, now)
-    if value.get('group_generation') != head['generation']:
-        return {}, 0.
     weights = value.get('group_weights', {})
-    return {group['group_id']: weights[group['version']] for group in head['groups']
-            if group['version'] in weights}, value.get('group_gain', 0.)
+    return {group['group_id']: weights[group['group_id']] for group in head['groups']
+            if group['group_id'] in weights}, value.get('group_gain', 0.)
+
+
+def recent_group_leans(store, now):
+    """Keep the last prepared Recent preferences across NOW and TODAY expiry."""
+    value = getattr(store, '_prepared_mix_listening', None)
+    if value is None or now < value['at']:
+        return {}
+    return value.get('recent_group_leans', {})
+
+
+def observed_context(store, now):
+    value = _read(store, now)
+    return {key: value[key] for key in ('supported_now', 'session_started_at', 'session_plays', 'last_play_at', 'trajectory')
+            if key in value}
 
 
 def mode_prior(store, now):

@@ -2,6 +2,8 @@
 from pathlib import Path
 import tempfile
 
+from yt_playlist.repos.sqlite_lifecycle import database_path
+
 
 def root_for_database(path, memory_key, domain):
     if path:
@@ -11,5 +13,5 @@ def root_for_database(path, memory_key, domain):
 
 
 def directory(conn, domain):
-    path = conn.execute('PRAGMA database_list').fetchone()[2]
+    path = database_path(conn)
     return root_for_database(path, getattr(conn, '_policy_memory_key', id(conn)), domain)

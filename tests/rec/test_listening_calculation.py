@@ -29,9 +29,11 @@ def reader_for(samples, *, now=NOW, zone='UTC'):
     repo.prepared.return_value = {}
     repo.impressions.return_value = {}
     reader = SimpleNamespace(listening_analytics=repo,
-        settings=Mock(spec=('get_setting',)), playlists=Mock(spec=('radio_playlist_ids',)))
+        settings=Mock(spec=('get_setting',)), playlists=Mock(spec=('radio_playlist_ids',)),
+        player_events=Mock(spec=('skips',)))
     reader.settings.get_setting.return_value = zone
     reader.playlists.radio_playlist_ids.return_value = []
+    reader.player_events.skips.return_value = []
     return reader
 
 

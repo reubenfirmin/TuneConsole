@@ -8,7 +8,8 @@ from tests.core.test_predecessor_writes import installed
 from tests.store_fixture_support import (
     bounded_consumer_schema, file_consumer_store as store, native_sql_calls,
 )
-from yt_playlist.core import choice_learning_state, mix_choices
+from yt_playlist.repos import choice_learning_publications as choice_learning_state
+from yt_playlist.repos import mix_choices
 from yt_playlist.rec import album_feedback_state, candidate_refresh, choice_learning, rec_params
 from yt_playlist.rec.radio_intensity import VERSION as RADIO_INTENSITY_VERSION
 
@@ -36,9 +37,10 @@ def full_fingerprint(store, now):
 
     ranking = candidate_refresh.ranking_configuration(store)
     ranking['listener_layers'] = candidate_refresh.listener_inputs(store, now)
-    ranking['radio_intensity_version'] = RADIO_INTENSITY_VERSION
-    if ranking['listener_layers']['permanent'] is None:
-        ranking['startup_weight_policy'] = 'exclude-legacy-dislikes'
+    ranking['radio_intensity_format'] = RADIO_INTENSITY_VERSION
+    if ranking['listener_layers']['permanent'] is None and ranking['records']:
+        ranking['startup_weights'] = store.rec_model.baseline_weights(
+            int(now // 3600) * 3600, ranking['params']['weight_revert_halflife_d'])
     ranking['recording_exclusions'] = sorted({row['item_key'] for row in store.rec_model.list_dislikes()
                                               if row['until'] is None or row['until'] > now})
     ranking['mix_listening'] = mix_listening.rank_input(store, now)
@@ -56,7 +58,10 @@ def full_fingerprint(store, now):
                      'album_feedback': album_feedback_state.state(store),
                      'models': {'content': store.rec_model.recording_state().generation,
                                 'collaborative': store.rec_model.recording_state().fit_fingerprint,
-                                'groups': store.taste_groups.head_generation()},
+                                'artist': store.rec_model.artist_state().fit_fingerprint,
+                                'vector_bases': {name: store.embeddings.head(name) for name in (
+                                    'rec_vectors', 'rec_content_vectors', 'rec_discovered_content_vectors',
+                                    'rec_artist_vectors', 'rec_artist_content_vectors')}},
                      'card_views': store.rec_ledger.card_views('cards'),
                      'home': {'genre_request': store.rec_proposals.get_proposals('home_genre_request'),
                               'vibe': store.settings.get_setting('home_mix_vibe'),
@@ -147,15 +152,15 @@ def test_tracked_refresh_rechecks_replacement_choice_publications(file_backed_st
     store, now = file_backed_store, 1000
     store.modes.replace_modes([{'mode_id': 101, 'label': 'House', 'families': [['house', 1]],
                                'centroid': [1.0], 'size': 1, 'rep_keys': []}], [], now)
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         original = candidate_refresh.preferences(reader, now)
     store.rec_proposals.put_proposals('choice_interests', {'interest_version': 'new'}, now)
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         changed = candidate_refresh.preferences(reader, now)
         assert changed != original
         assert changed == full_fingerprint(reader, now)
     store.rec_proposals.put_proposals('choice_bandit', {'state_version': 'new'}, now)
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         bandit = candidate_refresh.preferences(reader, now)
         assert bandit != changed
         assert candidate_refresh.preferences(reader, now) == full_fingerprint(reader, now)

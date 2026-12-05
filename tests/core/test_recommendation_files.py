@@ -14,7 +14,7 @@ pytestmark = pytest.mark.usefixtures('no_database')
 
 def test_identical_bytes_have_distinct_record_owned_paths_and_checked_content(tmp_path):
     files = RecommendationFiles(tmp_path)
-    encoded = content.encode('home_prepared', '0', 'Ready')
+    encoded = content.encode('album_prepared', '0', 'Ready')
     integrity = files.describe(encoded)
     first = files.publish_reserved(41, encoded, expected=integrity)
     second = files.publish_reserved(42, encoded, expected=integrity)
@@ -24,18 +24,18 @@ def test_identical_bytes_have_distinct_record_owned_paths_and_checked_content(tm
     assert first[0] != second[0]
     assert Path(first[0]).stem != hashlib.sha256(encoded).hexdigest()
     reference = dict(zip(('filename', 'content_digest', 'byte_size'), first))
-    assert files.read(reference, surface='home_prepared', chunk_key='0') == 'Ready'
+    assert files.read(reference, surface='album_prepared', chunk_key='0') == 'Ready'
     with pytest.raises(ValueError, match='owner'):
-        files.read(reference, surface='home_tuned', chunk_key='0')
+        files.read(reference, surface='home_discovery', chunk_key='0')
     fao.write(first[0], b'changed')
     with pytest.raises(ValueError, match='digest'):
-        files.read(reference, surface='home_prepared', chunk_key='0')
+        files.read(reference, surface='album_prepared', chunk_key='0')
 
 
 @pytest.mark.parametrize('identity', [0, -1, True, '41', '../41'])
 def test_invalid_ids_never_create_files(tmp_path, identity):
     files = RecommendationFiles(tmp_path)
-    encoded = content.encode('home_prepared', '0', 'Ready')
+    encoded = content.encode('album_prepared', '0', 'Ready')
     with pytest.raises(ValueError, match='ID'):
         files.publish_reserved(identity, encoded, expected=files.describe(encoded))
     assert not list(tmp_path.rglob('*'))
@@ -43,8 +43,8 @@ def test_invalid_ids_never_create_files(tmp_path, identity):
 
 def test_changed_prepared_content_is_rejected_before_file_creation(tmp_path):
     files = RecommendationFiles(tmp_path)
-    before = content.encode('home_prepared', '0', 'Before')
-    after = content.encode('home_prepared', '0', 'After')
+    before = content.encode('album_prepared', '0', 'Before')
+    after = content.encode('album_prepared', '0', 'After')
     with pytest.raises(ValueError, match='changed after reservation'):
         files.publish_reserved(41, after, expected=files.describe(before))
     assert not list(tmp_path.rglob('*'))
@@ -52,7 +52,7 @@ def test_changed_prepared_content_is_rejected_before_file_creation(tmp_path):
 
 def test_bounded_cleanup_keeps_live_and_fresh_files_and_expires_abandoned_record_files(tmp_path):
     files = RecommendationFiles(tmp_path)
-    encoded = content.encode('home_prepared', '0', 'Ready')
+    encoded = content.encode('album_prepared', '0', 'Ready')
     integrity = files.describe(encoded)
     current, fresh, expired = [files.publish_reserved(identity, encoded, expected=integrity)[0]
                                for identity in (41, 42, 43)]

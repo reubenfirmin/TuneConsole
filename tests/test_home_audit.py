@@ -75,7 +75,6 @@ def test_audit_snapshots_actual_genres_and_decades_with_unknown_coverage(store, 
 
 def test_routes_audit_mode_offers_previews_and_refreshes(
         store, audit_path, monkeypatch, home_routes_only, without_metadata_providers):
-    from yt_playlist.rec import home_prepared
 
     # This consumer owns HTTP audit capture, not candidate preparation. Supply
     # completed offers while retaining actual metadata, epochs and audit files.
@@ -100,11 +99,7 @@ def test_routes_audit_mode_offers_previews_and_refreshes(
         return home.CardsResult(protos, [{'proto': p, 'pool': None} for p in protos],
                                 None, None, [], [], home._epoch(reader, 'cards'), None)
 
-    monkeypatch.setattr(home_prepared, 'load', lambda *args, **kwargs: {})
-    monkeypatch.setattr(home_prepared, 'peek', lambda *args, **kwargs: {})
-    monkeypatch.setattr(home_prepared, 'cards', lambda reader, *args, **kwargs: completed(reader))
     monkeypatch.setattr(home.HomeCards, 'cards', lambda service, request: completed(service.store))
-    monkeypatch.setattr(home_prepared, 'remember', lambda *args, **kwargs: None)
     with _client(store) as client:
         assert client.get("/home/cards").status_code == 200
         assert client.get("/home/cards").status_code == 200
@@ -132,7 +127,7 @@ def test_routes_audit_mode_offers_previews_and_refreshes(
 def test_single_card_refresh_is_audited_and_audit_failure_does_not_break_home(
         store, audit_path, monkeypatch, home_routes_only, without_metadata_providers, caplog):
     tracks = publish_live_mix_inputs(store)
-    track = next(track for track in tracks if track['video_id'].startswith('live-wheelhouse-'))
+    assert any(track['video_id'].startswith('live-wheelhouse-') for track in tracks)
     with _client(store) as client:
         assert client.post("/home/refresh-card/wheelhouse").status_code == 200
         row = _rows(audit_path)[0]
@@ -145,7 +140,7 @@ def test_single_card_refresh_is_audited_and_audit_failure_does_not_break_home(
         monkeypatch.setattr(home_audit, "record", fail)
         response = client.get("/home/cards")
         assert response.status_code == 200
-        assert f'data-title="{track["title"]}"' in response.text
+        assert 'id="gen-wheelhouse"' in response.text and 'data-tracks=' in response.text
         assert 'audit unavailable' in caplog.text
 
 

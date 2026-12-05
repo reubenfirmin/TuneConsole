@@ -99,35 +99,40 @@ def test_album_operation_round_trips_through_live_bridge_without_blocking_loop(s
                 pending = pool.submit(http.post, '/collection/' + ('save-album' if saved else 'unsave-album'),
                                       data={'browse_id': 'MPREb_x'})
                 if failure == 'dispatch':
-                    with pytest.raises(pytest.fail.Exception, match='finished before its bridge request: 503'):
-                        _request_frame(ws, pending)
-                    return
-                lookup = _request_frame(ws, pending)
-                assert lookup['body']['browseId'] == 'MPREb_x'
-                assert http.get('/health').json() == {'ok': True}
-                assert not pending.done() and store.collection.get_saved_albums() == before
-                assert _receive_json(ws) == {'ping': 1}  # Keepalives run during the blocked lookup.
-                ws.send_json({'id': lookup['id'], 'status': 403 if failure == 'lookup' else 200,
-                              'body': json.dumps({'error': {'message': 'lookup refused'}}
-                                                 if failure == 'lookup' else _album_response())})
-                if failure != 'lookup':
-                    rating = _request_frame(ws, pending)
-                    assert urlsplit(rating['url']).path.endswith('/like/' + ('like' if saved else 'removelike'))
-                    assert rating['body']['target']['playlistId'] == 'PLAUDIO'
-                    assert http.get('/health').status_code == 200
+                    response = pending.result(timeout=5)
+                    assert http.get('/health').json() == {'ok': True}
+                else:
+                    lookup = _request_frame(ws, pending)
+                    assert lookup['body']['browseId'] == 'MPREb_x'
+                    assert http.get('/health').json() == {'ok': True}
                     assert not pending.done() and store.collection.get_saved_albums() == before
-                    assert _receive_json(ws) == {'ping': 1}
-                    ws.send_json({'id': rating['id'], 'status': 403 if failure == 'rating' else 200,
-                                  'body': json.dumps({'error': {'message': 'rating refused'}}
-                                                     if failure == 'rating' else {})})
-                response = pending.result(timeout=5)
+                    assert _receive_json(ws) == {'ping': 1}  # Keepalives run during the blocked lookup.
+                    ws.send_json({'id': lookup['id'], 'status': 403 if failure == 'lookup' else 200,
+                                  'body': json.dumps({'error': {'message': 'lookup refused'}}
+                                                     if failure == 'lookup' else _album_response())})
+                    if failure != 'lookup':
+                        rating = _request_frame(ws, pending)
+                        assert urlsplit(rating['url']).path.endswith('/like/' + ('like' if saved else 'removelike'))
+                        assert rating['body']['target']['playlistId'] == 'PLAUDIO'
+                        assert http.get('/health').status_code == 200
+                        assert not pending.done() and store.collection.get_saved_albums() == before
+                        assert _receive_json(ws) == {'ping': 1}
+                        ws.send_json({'id': rating['id'], 'status': 403 if failure == 'rating' else 200,
+                                      'body': json.dumps({'error': {'message': 'rating refused'}}
+                                                         if failure == 'rating' else {})})
+                    response = pending.result(timeout=5)
+    assert 'hx-refresh' not in response.headers
     if failure:
-        assert response.status_code == 503 and response.headers['hx-reswap'] == 'none'
-        assert response.content == b''
+        assert response.status_code == 202 and response.json() == {'outcome': 'pending'}
         assert store.collection.get_saved_albums() == before
     else:
-        assert response.status_code == 200 and response.headers['hx-refresh'] == 'true'
+        assert response.status_code == 200
+        result = response.json()
+        assert result['outcome'] == 'confirmed' and result['saved'] is saved
+        assert result['browse_id'] == 'MPREb_x'
+        assert [owner['account_id'] for owner in result['owners']] == ([iid] if saved else [])
         assert bool(store.collection.get_saved_albums()) == saved
+        assert bool(store.collection.get_saved_albums(account_id=iid)) == saved
 
 
 def test_frame_wait_is_bounded_even_without_keepalives():

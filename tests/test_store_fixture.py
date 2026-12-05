@@ -6,9 +6,8 @@ from contextlib import closing
 import pytest
 
 from tests.home_fixture_support import browser_store
-from yt_playlist.core.group_preparation_state import ROOTS
 from yt_playlist.core.store import Store
-from yt_playlist.core.worker_settings import save
+from yt_playlist.repos.worker_settings import save
 
 
 def _logical_state(conn):
@@ -66,11 +65,13 @@ def test_consumer_fixture_matches_a_genuine_fresh_bootstrap(
         "SELECT type,name,sql FROM sqlite_temp_schema ORDER BY type,name"))
     assert vars(store._snapshot_revisions).keys() == vars(fresh._snapshot_revisions).keys()
     assert store._snapshot_revisions.conn is store.conn
-    for name in vars(fresh._snapshot_revisions).keys() - {'conn', 'schema_version'}:
+    for name in vars(fresh._snapshot_revisions).keys() - {'conn', 'schema_version', '_lock'}:
         actual, expected = getattr(store._snapshot_revisions, name), getattr(fresh._snapshot_revisions, name)
         assert actual == expected
         if isinstance(actual, (dict, list, set)):
             assert actual is not expected
+    assert type(store._snapshot_revisions._lock) is type(fresh._snapshot_revisions._lock)
+    assert store._snapshot_revisions._lock is not fresh._snapshot_revisions._lock
     assert store._snapshot_revisions.schema_version == store.conn.execute(
         'PRAGMA main.schema_version').fetchone()[0]
     assert store.__dict__.keys() == fresh.__dict__.keys()
@@ -123,7 +124,7 @@ def test_consumer_mutations_never_reach_another_fixture(request, fixture_name, _
         with store.read_snapshot() as snapshot:
             assert snapshot._schema == store.conn.execute('PRAGMA main.schema_version').fetchone()[0]
             with store.conn:
-                save(store.conn, ROOTS, 1)
+                save(store.conn, 'fixture_unrelated_write', 1)
             assert snapshot.store.settings.get_setting('fixture_private_value') == value
             assert snapshot.is_current()
             store.settings.set_setting('fixture_private_value', 'changed input')

@@ -2,8 +2,7 @@
 import pytest
 
 from yt_playlist.rec import musical_character as character
-from yt_playlist.rec import vibe_joint_state
-from yt_playlist.rec.vibe_score_policy import joint_suffix, serving_prefix
+from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 
 def specialist_vibes(fits):
@@ -53,7 +52,7 @@ def test_provenance_names_the_exact_valid_fit_used_for_scoring(energize, release
     fits = {'energize': {'score': energize, 'support': .6, 'source': 'audio_measurement'},
             'release': {'score': release, 'support': .8, 'source': 'artist_genre'}}
     vibes = specialist_vibes(fits)
-    fits['release']['inputs_version'] = vibes['inputs_version'] + '/' + joint_suffix(vibe_joint_state.config_identity())
+    fits['release']['inputs_version'] = vibes['inputs_version'] + '/historical-calculation'
     item = {'musical': {'version': 'profile-v1', 'digest': 'digest', 'vibes': vibes}}
     expected = fits[winner]
     assert character.intensity_evidence(item) == (expected['score'], expected['support'])
@@ -72,16 +71,16 @@ def test_missing_source_does_not_supply_full_on_evidence():
     assert context['intensity_source'] is None
 
 
-def test_retired_prepared_intensity_cannot_supply_full_on_evidence():
+def test_older_prepared_intensity_supplies_full_on_evidence():
     item = {'musical': {'dimensions': {'intensity': {'value': .2, 'support': .8}},
         'vibes': {'inputs_version': 'recording-vibes-1/retired-shared-model',
                   'intensity_fits': {'release': {'score': .9, 'support': 1., 'source': 'audio_measurement'}}}}}
-    assert character.intensity_evidence(item) == (None, 0)
-    assert character.provenance(item)['intensity_ensemble'] is None
+    assert character.intensity_evidence(item) == (.9, 1.)
+    assert character.provenance(item)['intensity_ensemble'] is not None
 
 
 @pytest.mark.parametrize('stamp', [None, 'mixed-training-policy'])
-def test_full_on_rejects_unversioned_or_superseded_predictions(stamp):
+def test_full_on_accepts_supported_predictions_independent_of_stamp(stamp):
     fits = {'energize': {'score': .99, 'support': 1., 'source': 'artist_genre'}}
     vibes = specialist_vibes(fits)
     if stamp is None:
@@ -89,14 +88,14 @@ def test_full_on_rejects_unversioned_or_superseded_predictions(stamp):
     else:
         fits['energize']['inputs_version'] = vibes['inputs_version'] + '/' + stamp
     item = {'musical': {'vibes': vibes}}
-    assert character.intensity_evidence(item) == (None, 0)
-    assert character.intensity(item) == .5
+    assert character.intensity_evidence(item) == (.99, 1.)
+    assert character.intensity(item) == .99
 
 
 def test_full_on_rejects_predictions_from_genre_alone():
     fit = {'score': .99, 'support': 1., 'source': 'genre'}
     vibes = specialist_vibes({'energize': fit})
-    fit['inputs_version'] = vibes['inputs_version'] + '/' + joint_suffix(vibe_joint_state.config_identity())
+    fit['inputs_version'] = vibes['inputs_version'] + '/historical-calculation'
     assert character.intensity_evidence({'musical': {'vibes': vibes}}) == (None, 0)
 
 

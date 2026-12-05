@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 
 from tests.conftest import FakeClient, _track
-from tests.test_spotify_library_import import observed_catalog
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.library.spotify_library import import_spotify_library
 from yt_playlist.library.executor import add_tracks_to_playlist
@@ -50,6 +49,14 @@ def spotify_zip(count=1):
 
 
 class SearchClient(FakeClient):
+    def add_playlist_items(self, playlistId, videoIds, *, duplicates=False):
+        result = super().add_playlist_items(playlistId, videoIds, duplicates=duplicates)
+        tracks = self._tracks[playlistId]
+        for index, track in enumerate(tracks):
+            if not track.get('setVideoId'):
+                tracks[index] = {**track, 'setVideoId': f'{playlistId}:{index}'}
+        return result
+
     def search(self, query, filter="songs"):
         title = query.removesuffix(" Artist")
         track = _track("vid_" + title.replace(" ", "_"), title, "Artist")
@@ -72,29 +79,39 @@ def test_22_unrelated_same_name_in_other_account_does_not_block_import(db):
     assert report["playlists_imported"] == 1, report["details"]["playlists"]
 
 
-def test_22_retry_resumes_playlist_after_second_batch_failure(db, observed_catalog):
+def test_22_retry_resumes_playlist_after_second_batch_failure(db):
     class FailSecondBatch(SearchClient):
         calls = 0
 
-        def add_playlist_items(self, playlistId, videoIds):
+        def add_playlist_items(self, playlistId, videoIds, *, duplicates=False):
             self.calls += 1
             if self.calls == 2:
                 raise RuntimeError("transient failure after first 100 tracks")
-            return super().add_playlist_items(playlistId, videoIds)
+            return super().add_playlist_items(playlistId, videoIds, duplicates=duplicates)
 
     client = FailSecondBatch()
     raw = spotify_zip(101)
     first = import_spotify_library(db, raw, client, 1, 100)
     assert first["playlists_failed"] == 1
     assert first["tracks_imported"] == 100
-    assert first["details"]["playlists"][0]["tracks_added"] == 100
-    assert db.playlists.get_playlists()[0].track_count == 100
+    assert first["details"]["playlists"][0]["tracks_unmatched"] == 1
+    assert db.playlists.get_playlists()[0].track_count == 101
+    expected = [f"vid_Song_{index}" for index in range(101)]
+    remote_id = client.created[0][0]
+    assert [row["videoId"] for row in client._tracks[remote_id]] == expected[:100]
     again = import_spotify_library(db, raw, client, 1, 101)
     assert again["playlists_imported"] == 1
-    assert again["tracks_imported"] == 1
+    # The saved result reports this attempt's additions, as the UI labels it.
+    # The completed playlist includes the previously confirmed 100-song prefix.
+    assert again["tracks_imported"] == again["details"]["playlists"][0]["tracks_added"] == 1
+    assert again["details"]["playlists"][0]["reason"] == "resumed"
+    assert again["tracks_unmatched"] == 0
+    assert again["details"]["unmatched_tracks"] == []
     assert len(client.created) == 1, {"remote_playlists_created": client.created}
-    assert len(client._tracks[client.created[0][0]]) == 101
-    assert db.playlists.get_playlists()[0].track_count == 101
+    assert [row["videoId"] for row in client._tracks[remote_id]] == expected
+    saved, = db.playlists.get_playlists()
+    assert saved.track_count == 101
+    assert [row["primary_video_id"] for row in db.playlists.device_playlist(saved.id)["entries"]] == expected
 
 
 def test_113_later_impression_outside_report_owns_the_outcome(db):
@@ -164,6 +181,7 @@ def test_44_cold_discovery_long_mix_is_excluded_before_saving(db):
                               ("two|b", "two", "Song two")]:
         db.discovery.upsert_discovered_track(key, video, title, key.split("|")[1], "", None,
                                    "Techno", None, "source", 100)
+        db.tracks.set_track_genre(db.tracks.track_ids_for_videos([video])[video], 'Techno')
     candidates = surfaces.cold_candidates(db, 100)
     tracks = [{"video_id": t.video_id, "title": t.title, "artist": t.artist} for t in candidates]
     client = FakeClient(catalog={row['video_id']: _track(row['video_id'], row['title'], row['artist'])
@@ -182,6 +200,7 @@ def test_86_boosting_cold_genre_does_not_lower_its_rank(db, monkeypatch):
     for key, genre in [("one|a", "jazz"), ("two|b", "ambient")]:
         db.discovery.upsert_discovered_track(key, key[0], key, key[-1], "", None,
                                    genre, None, "source", 100)
+        db.tracks.set_track_genre(db.tracks.track_ids_for_videos([key[0]])[key[0]], genre)
     monkeypatch.setattr(discover.ContentProjection, "fit", classmethod(lambda cls, store, **kwargs: Projection()))
     monkeypatch.setattr(surfaces, "playlist_taste", lambda store, *, now: scoring.PlaylistTaste(
         ["context"], np.array([[1., 0.]]), np.array([1.])))

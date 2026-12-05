@@ -8,7 +8,6 @@ from yt_playlist.core import home_outputs
 class Publication:
     prepared: home_outputs.Prepared
     filenames: tuple
-    policies: frozenset
     roots: tuple | None
     file_ids: tuple = ()
 
@@ -27,7 +26,7 @@ class HomeOutputs:
         if self.repository.unchanged(prepared):
             try:
                 if self.encoded(surface) == prepared.raw:
-                    return Publication(prepared, (), frozenset(), None)
+                    return Publication(prepared, (), None)
             except (OSError, ValueError):
                 pass  # A matching SQL digest cannot establish file health.
         roots = self.references.prepare_references(surface, prepared.value, now)
@@ -39,11 +38,10 @@ class HomeOutputs:
             reference = self.files.publish_reserved(identity, encoded, expected=integrity)
             file_ids.append(identity)
             filenames.append((surface, key, *reference))
-        return Publication(prepared, tuple(filenames), frozenset(home_outputs.policy_references(prepared.value)),
-                           roots, tuple(file_ids))
+        return Publication(prepared, tuple(filenames), roots, tuple(file_ids))
 
     def publish(self, publication, *, input_revision=None):
-        return self.repository.publish(publication.prepared, publication.filenames, publication.policies,
+        return self.repository.publish(publication.prepared, publication.filenames,
                                        publication.roots, input_revision=input_revision, file_ids=publication.file_ids)
 
     def put(self, surface, raw, now, *, input_revision=None):

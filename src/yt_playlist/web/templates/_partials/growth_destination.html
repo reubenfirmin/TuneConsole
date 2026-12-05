@@ -24,7 +24,6 @@
     <a class="btn btn-primary" x-show="selectedNode.href" :href="selectedNode.href"
        @click="if (selectedNode.href.startsWith('/#')) { $event.preventDefault(); visit(selectedNode); }">
       <span x-text="({vibes: 'Open Mix tapes', foundation: 'Browse your music', takeout: 'Add past listening', lastfm: 'Set up Last.fm', deepseek: 'Set up album descriptions'})[selectedNode.id] || 'Open ' + selectedNode.label"></span>
-      {{ arrow_icon('right') }}
     </a>
     <button class="btn-ghost" type="button" x-show="isNew(selectedNode)" @click="markSeen(selectedNode)">Mark as seen</button>
     <button class="btn-ghost" type="button" x-show="selectedNode.bonus" @click="closeNode()">Back to the festival</button>

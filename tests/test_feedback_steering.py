@@ -1,9 +1,9 @@
-"""Suggestion feedback adjusts the current listening session and leaves long-term taste alone."""
+"""Suggestion feedback adjusts the current session within the scope of the action."""
 from fastapi.testclient import TestClient
 from tests.enrichment_support import seed_audio
 from tests.repository_mock_support import no_database, transient_store
 
-from yt_playlist.rec import rec_params, scoring
+from yt_playlist.rec import rec_params, recommendation_feedback, scoring
 from yt_playlist.util import genre_map
 from yt_playlist.web.app import create_app
 
@@ -13,56 +13,64 @@ def _post(store, now=1000.0, **data):
     return c.post("/recs/feedback", data=data)
 
 
+def _playlist(store):
+    account = store.accounts.upsert_account('main', None, True)
+    pid = store.playlists.upsert_playlist(account, 'PLFeedback', 'Target', 0, '', 0.)
+    return store.playlists.get_playlist(pid)
+
+
 def test_wrong_vibe_steers_genre_for_the_current_session(store):
-    store.accounts.upsert_account("main", None, True)
+    playlist = _playlist(store)
     tid = store.tracks.upsert_track("v1", "Song", "Band", None, None)
     store.tracks.set_track_genre(tid, "Techno")
     fam = genre_map.family("Techno")
-    r = _post(store, item="song|band", surface="suggest", scope="7", kind="dismiss", reason="vibe")
+    r = _post(store, item="song|band", surface="suggest", scope=playlist.id, kind="dismiss", reason="vibe")
     assert r.status_code == 200
-    assert store.rec_model.get_session_weights(now=1000)[f"genre:{fam}"] == .85
+    assert recommendation_feedback.playlist_weights(store, playlist, 1000.)[f"genre:{fam}"] == .85
+    assert f"genre:{fam}" not in store.rec_model.get_session_weights(now=1000)
     assert f"genre:{fam}" not in store.rec_model.weight_records()
     assert store.rec_signals.get_theme(f"genre:{fam}") is None
 
 
 def test_wrong_era_steers_the_decade(store):
-    store.accounts.upsert_account("main", None, True)
+    playlist = _playlist(store)
     tid = store.tracks.upsert_track("v1", "Song", "Band", None, None)
     store.tracks.set_track_year(tid, "1995")
-    _post(store, item="song|band", surface="suggest", scope="7", kind="dismiss", reason="era")
-    assert store.rec_model.get_session_weights(now=1000)["era:1990"] == .85
+    _post(store, item="song|band", surface="suggest", scope=playlist.id, kind="dismiss", reason="era")
+    assert recommendation_feedback.playlist_weights(store, playlist, 1000.)["era:1990"] == .85
 
 
 def test_not_this_artist_steers_artist_for_the_current_session(store):
-    store.accounts.upsert_account("main", None, True)
+    playlist = _playlist(store)
     store.tracks.upsert_track("v1", "Song", "Band", None, None)
-    _post(store, item="song|band", surface="suggest", scope="7", kind="dismiss",
+    _post(store, item="song|band", surface="suggest", scope=playlist.id, kind="dismiss",
           reason="artist", axis="artist:Band")                     # the template sends an explicit axis
-    assert store.rec_model.get_session_weights(now=1000)["artist:Band"] == .85
+    assert recommendation_feedback.playlist_weights(store, playlist, 1000.)["artist:Band"] == .85
     assert "artist:Band" not in store.rec_model.weight_records()
 
 
 def test_already_know_it_suppresses_without_any_taste_steer(store):
-    store.accounts.upsert_account("main", None, True)
+    playlist = _playlist(store)
     tid = store.tracks.upsert_track("v1", "Song", "Band", None, None)
     store.tracks.set_track_genre(tid, "Techno")
     fam = genre_map.family("Techno")
-    _post(store, item="song|band", surface="suggest", scope="7", kind="dismiss", reason="own_it")
-    assert f"genre:{fam}" not in store.rec_model.get_session_weights(now=1000)
-    assert "song|band" in store.rec_model.suppressed_keys("suggest", now=1001.0, scope="7")   # but suppressed
+    _post(store, item="song|band", surface="suggest", scope=playlist.id, kind="dismiss", reason="own_it")
+    assert f"genre:{fam}" not in recommendation_feedback.playlist_weights(store, playlist, 1000.)
+    assert store.player_events.recommendation_feedback(0., 1000.) == []
+    assert "song|band" in store.rec_model.suppressed_keys("suggest", now=1001.0, scope=str(playlist.id))
 
 
 def test_too_mainstream_steers_pop_only_when_track_is_mainstream(store):
-    store.accounts.upsert_account("main", None, True)
+    playlist = _playlist(store)
     thresh = int(rec_params.get_param(store, "pop_mainstream_min"))
     hot = store.tracks.upsert_track("v1", "Hot", "A", None, None)
     seed_audio(store, hot, popularity=thresh + 1000)
     cold = store.tracks.upsert_track("v2", "Cold", "B", None, None)
     seed_audio(store, cold, popularity=1)
-    _post(store, item="hot|a", surface="suggest", scope="7", kind="dismiss", reason="mainstream")
-    assert store.rec_model.get_session_weights(now=1000)["pop:mainstream"] == .85
-    _post(store, item="cold|b", surface="suggest", scope="7", kind="dismiss", reason="mainstream")
-    assert store.rec_model.get_session_weights(now=1000)["pop:mainstream"] == .85
+    _post(store, item="hot|a", surface="suggest", scope=playlist.id, kind="dismiss", reason="mainstream")
+    assert recommendation_feedback.playlist_weights(store, playlist, 1000.)["pop:mainstream"] == .85
+    _post(store, item="cold|b", surface="suggest", scope=playlist.id, kind="dismiss", reason="mainstream")
+    assert recommendation_feedback.playlist_weights(store, playlist, 1000.)["pop:mainstream"] == .85
 
 
 def test_why_chip_axis_steers_the_current_session(store):

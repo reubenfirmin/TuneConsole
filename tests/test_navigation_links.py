@@ -13,35 +13,36 @@ def test_detail_link_identity_and_encoding():
     assert artist_url(7, browse='UC_wrong') == '/artist?artist_id=7'
     assert artist_url(browse='UC_actual') == '/artist?browse=UC_actual'
     assert artist_url() is None
-    assert playlist_url(9, account_id=2, provider_id='remote') == '/playlist/9'
-    assert playlist_url(account_id=2, provider_id='remote/a+b') == '/playlist/saved/2/remote%2Fa%2Bb'
-    assert playlist_url(provider_id='remote') is None
+    assert playlist_url(9) == '/playlist/9'
+    assert playlist_url() is None
     assert album_url('album/a+b&c') == '/album?browse=album%2Fa%2Bb%26c'
-    assert track_url({'video_id': 'upload/a+b', 'title': 'A & B', 'artist_browse_id': 'UC_actual'}, page=0) == (
-        '/track/upload%2Fa%2Bb?title=A+%26+B&artist_browse=UC_actual&page=0')
+    assert track_url({'video_id': 'video/a+b', 'title': 'A & B', 'artist_browse_id': 'UC_actual'}, page=0) == (
+        '/track/video%2Fa%2Bb?title=A+%26+B&artist_browse=UC_actual&page=0')
 
 
 def test_browser_and_server_detail_links_agree():
     node = shutil.which('node')
     if node is None:
         pytest.skip('node is required for browser navigation contracts')
-    song = {'video_id': 'upload/a+b', 'title': "A & B's ~ (!*) café", 'duration': 0,
+    song = {'video_id': 'video/a+b', 'title': "A & B's ~ (!*) café", 'duration': 0,
             'album_browse': '', 'album_browse_id': 'album/+&', 'artist_browse_id': 'UC_actual'}
     calls = [
         ['artistUrl', [7, 'UC_wrong']], ['artistUrl', [None, 'UC_actual']], ['artistUrl', []],
         ['albumUrl', ['album/a+b&c']], ['albumUrl', [None]],
-        ['playlistUrl', [9, 2, 'remote']], ['playlistUrl', [None, 2, 'remote/a+b']],
-        ['playlistUrl', [None, None, 'remote']], ['playlistUrl', []],
-        ['trackUrl', [song]], ['trackUrl', [song, 0]], ['trackUrl', ['upload/a+b']],
+        ['playlistUrl', [9]], ['playlistUrl', []],
+        ['trackUrl', [song]], ['trackUrl', [song, 0]], ['trackUrl', ['video/a+b']],
         ['trackUrl', [{'videoId': 'external', 'artist': 'Outside'}]],
+        ['trackUrl', [{'recording_id': 12, 'video_id': 'video'}]],
+        ['trackUrl', [{'recordingId': 12, 'local_id': 'local-file'}, 0]],
+        ['trackUrl', [{'local_id': 'local-file'}]],
         ['trackUrl', [{}]],
     ]
     expected = [artist_url(7, browse='UC_wrong'), artist_url(browse='UC_actual'), artist_url(),
         album_url('album/a+b&c'), album_url(None),
-        playlist_url(9, account_id=2, provider_id='remote'),
-        playlist_url(account_id=2, provider_id='remote/a+b'), playlist_url(provider_id='remote'), playlist_url(),
-        track_url(song), track_url(song, page=0), track_url('upload/a+b'),
-        track_url({'videoId': 'external', 'artist': 'Outside'}), track_url({})]
+        playlist_url(9), playlist_url(),
+        track_url(song), track_url(song, page=0), track_url('video/a+b'),
+        track_url({'videoId': 'external', 'artist': 'Outside'}),
+        '/track/recording/12', '/track/recording/12?page=0', '/track/local-file', track_url({})]
     source = Path(__file__).parents[1] / 'src/yt_playlist/web/static/detail-links.js'
     runner = """
         const fs = require('node:fs'), vm = require('node:vm');

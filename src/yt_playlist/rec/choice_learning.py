@@ -13,6 +13,11 @@ def interest_key(row):
             row["option_id"] if row["format"] == "albums" or row.get("mode_id") is None else None)
 
 
+def has_standing_support(row, required_days=3):
+    return (min(row['days'], row['episodes']) >= max(3, required_days)
+            and row.get('sustained', True))
+
+
 def contexts(store, now=None):
     now = time.time() if now is None else now
     return store.memoized_read(('choice-contexts', now), lambda: _contexts(store, now))
@@ -72,9 +77,7 @@ def weighted_contexts(projection, now, parameters, *, window=None, day=None):
             session = parameters['session_alpha'] if not current and session_at >= start_of_day else 0.
             recent = (parameters['choice_recent_w'] if not current and not session
                       and age <= 86400 * parameters['recent_horizon_days'] else 0.)
-            minimum = max(3, parameters['choice_saved_days'])
-            sustained = (min(latest['days'], latest['episodes']) >= minimum
-                         and latest.get('sustained', True))
+            sustained = has_standing_support(latest, parameters['choice_saved_days'])
         session *= 2 ** (-age / (3600 * parameters['session_halflife_h']))
         recent *= 2 ** (-age / (86400 * parameters['choice_halflife_d']))
         saved = parameters['choice_saved_w'] if sustained else 0.

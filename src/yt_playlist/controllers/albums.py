@@ -1,11 +1,13 @@
 """Observe release metadata and resolve credits through their owning controllers."""
 from yt_playlist.core import album_policy as policy
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class Albums:
     def __init__(self, repository, artists, genres):
         self.repository, self.artists, self.genres = repository, artists, genres
 
+    @finalizer
     def observe(self, browse_id, *, title=None, artist=None, year=None, type=None,
                 thumbnail=None, genre=None, credits=None, artist_id=None, rank=0):
         if not browse_id:
@@ -38,6 +40,7 @@ class Albums:
             self.repository.store_credits(aid, subjects)
         return aid
 
+    @finalizer
     def link(self, entry_id, browse_id=None, *, title=None, artist=None, source='youtube'):
         if not browse_id:
             return None

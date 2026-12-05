@@ -1,0 +1,309 @@
+"""Local folder setup and playback through the TuneConsole app shell."""
+
+from pathlib import Path
+import re
+from typing import Literal
+from urllib.parse import urlencode
+from uuid import UUID
+
+from fastapi import APIRouter, Form, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+from yt_playlist.library.local_music import AUDIO_FORMATS, open_registered_audio, read_artwork
+from yt_playlist.library import local_filename_formats
+from yt_playlist.providers import acoustid
+from yt_playlist.library.device_queue import youtube_entry
+from yt_playlist.web.commands import journal_endpoint
+
+
+TRACKS_PER_PAGE = 200
+TRACK_COLUMNS = {'title': 'Song', 'artist': 'Artist', 'album': 'Album', 'year': 'Year',
+                 'genre': 'Genre', 'folder': 'Folder', 'plays': 'Plays', 'duration': 'Length'}
+IDENTIFICATION_LABELS = {
+    'identified': 'Identified', 'fingerprint_pending': 'Waiting for fingerprint lookup',
+    'metadata_pending': 'Checking recording details', 'ambiguous': 'Recording match needs review',
+    'weak_match': 'No strong fingerprint match', 'no_match': 'No fingerprint match',
+    'tag_conflict': 'File tags conflict with the match', 'rejected': 'Match rejected',
+    'missing_metadata': 'Recording details are incomplete', 'metadata_duration': 'Recording length could not be verified',
+    'acoustid_deferred': 'Waiting for AcoustID', 'musicbrainz_deferred': 'Waiting for MusicBrainz',
+    'fingerprint_unavailable': 'Fingerprint unavailable', 'key_needed': 'AcoustID key needed',
+    'file_changed': 'File changed. Scan again.', 'unverified': 'Previous match could not be verified',
+}
+
+
+class LocalListen(BaseModel):
+    capture: UUID
+    recording: UUID
+    audible: float = Field(gt=0, le=86400, allow_inf_nan=False)
+    generated: bool = False
+    completed: bool = False
+    timezone: str = Field(default='', max_length=100)
+    playlist: int | None = Field(default=None, gt=0)
+
+
+class _AudioResponse(StreamingResponse):
+    def __init__(self, file, start, length, **options):
+        self.file = file
+
+        def chunks():
+            file.seek(start)
+            remaining = length
+            while remaining and (chunk := file.read(min(remaining, 64 * 1024))):
+                remaining -= len(chunk)
+                yield chunk
+
+        super().__init__(chunks(), **options)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.file.close()
+
+
+def _byte_range(value, size):
+    if not value:
+        return 0, size
+    match = re.fullmatch(r'bytes=([0-9]{0,19})-([0-9]{0,19})', value)
+    if not match or not any(match.groups()):
+        return None
+    first, last = match.groups()
+    if not first:
+        start, end = max(0, size - int(last)), size
+    else:
+        start, end = int(first), min(size, int(last) + 1) if last else size
+    return (start, end) if start < end else None
+
+
+def build(ctx, music):
+    router = APIRouter()
+    templates = ctx.templates
+
+    def setup(request, library=False, error=None):
+        return templates.TemplateResponse(request, '_partials/local_music_setup.html', {
+            **music.setup_status(), 'local_action_status': error, 'local_library_setup': library,
+        }, headers={'HX-Trigger-After-Swap': 'local-tracks-changed'} if library else {})
+
+    @router.get('/setup/local-music')
+    def scan_status(request: Request, library: bool = False):
+        return setup(request, library)
+
+    @router.post('/setup/local-music/filename-formats')
+    def filename_formats(request: Request, pattern: list[str] = Form(default=[]),
+                         enabled: list[str] = Form(default=[]), sample: str = Form('', max_length=500),
+                         action: Literal['preview', 'save'] = Form('preview')):
+        rows = [{'pattern': value, 'enabled': value in enabled} for value in pattern]
+        message, preview = None, None
+        try:
+            rows = local_filename_formats.validate(rows)
+            preview = local_filename_formats.parse(sample, local_filename_formats.enabled(rows)) if sample.strip() else None
+            if action == 'save':
+                music.save_filename_formats(rows)
+                message = 'Filename formats saved.'
+        except ValueError as error:
+            message = str(error)
+        return templates.TemplateResponse(request, '_partials/local_filename_formats.html', {
+            'local_filename_formats': rows, 'filename_sample': sample,
+            'filename_preview': preview, 'filename_format_message': message,
+        })
+
+    @router.post('/setup/local-music')
+    def add_folder(request: Request, folder: str = Form(max_length=4096), library: bool = False):
+        error = music.start_scan(folder)
+        if error or request.headers.get('HX-Request') == 'true':
+            return setup(request, library, error)
+        return RedirectResponse('/library/local' if library else '/setup?tab=local-music', status_code=303)
+
+    @router.post('/setup/local-music/remove')
+    def remove_folder(request: Request, folder: str = Form(max_length=4096), library: bool = False):
+        error = music.remove_folder(folder)
+        if error or request.headers.get('HX-Request') == 'true':
+            return setup(request, library, error)
+        return RedirectResponse('/library/local' if library else '/setup?tab=local-music', status_code=303)
+
+    @router.post('/setup/local-music/cancel')
+    def cancel_scan(request: Request, library: bool = False):
+        music.cancel_scan()
+        if request.headers.get('HX-Request') == 'true':
+            return setup(request, library)
+        return RedirectResponse('/library/local' if library else '/setup?tab=local-music', status_code=303)
+
+    @router.get('/library/local')
+    @router.get('/library/local/tracks')
+    def local_tracks(request: Request, q: str = Query('', max_length=300), page: int = 1,
+                     status: Literal['all', 'identified', 'unidentified'] = 'all',
+                     sort: Literal['title', 'artist', 'album', 'year', 'folder', 'duration', 'identified'] = 'title',
+                     direction: Literal['asc', 'desc'] = 'asc', revision: str = Query('', max_length=80)):
+        configured = acoustid.configured(music.store.settings)
+        identifying = music.identification_progress
+        scan_active = music.progress is not None
+        progress_key = f"{identifying['checked']}-{identifying['total']}" if identifying else 'idle'
+        current_revision = f'{music.library_revision}-{int(configured)}-{progress_key}-{int(scan_active)}'
+        partial = request.url.path.endswith('/tracks')
+        if partial and revision == current_revision:
+            return Response(status_code=204)
+        rows = list(music.local_tracks())
+        terms = q.casefold().split()
+        if terms:
+            matching = []
+            for row in rows:
+                searchable = ' '.join(row[key] for key in ('title', 'artist', 'album', 'year', 'path')).casefold()
+                if all(term in searchable for term in terms):
+                    matching.append(row)
+            rows = matching
+        identified = sum(row['identified'] for row in rows)
+        counts = {'all': len(rows), 'identified': identified, 'unidentified': len(rows) - identified}
+        if status != 'all':
+            rows = [row for row in rows if row['identified'] == (status == 'identified')]
+        rows.sort(key=lambda row: (row['title'].casefold(), row['folder'].casefold(), row['file'].casefold(), row['id']))
+        rows.sort(key=lambda row: row[sort].casefold() if isinstance(row[sort], str) else row[sort],
+                  reverse=direction == 'desc')
+        pages = max(1, (len(rows) + TRACKS_PER_PAGE - 1) // TRACKS_PER_PAGE)
+        page = max(1, min(page, pages))
+        first = (page - 1) * TRACKS_PER_PAGE
+        visible = rows[first:first + TRACKS_PER_PAGE]
+        # The playlist row projection already resolves one canonical recording per local file,
+        # including ratings and play counts. Read only the visible page, not the whole folder.
+        details = {track['requested_local_id']: track for track in
+                   music.store.charts.registered_album_tracks([row['id'] for row in visible])}
+        for row in visible:
+            detail = details.get(row['id'], {})
+            if row['identified'] and detail:
+                row.update({field: detail[field] for field in ('title', 'artist', 'album', 'year')})
+                row['entry'] = {**row['entry'], **{field: row[field] for field in
+                    ('title', 'artist', 'album', 'year')}}
+            row.update(recording_id=detail.get('recording_id'), video_id=detail.get('video_id'),
+                       genre=detail.get('genre') or '', plays=detail.get('plays') or 0,
+                       liked=bool(detail.get('liked')), local_id=row['id'],
+                       local_metadata=not row['identified'],
+                       thumbnail=row['entry'].get('thumbnail'))
+        parameters = {'q': q, 'page': page, 'status': status, 'sort': sort, 'direction': direction}
+
+        def tracks_url(partial=False, **changes):
+            query = {**parameters, **changes}
+            path = '/library/local/tracks' if partial else '/library/local'
+            return f'{path}?{urlencode(query)}'
+
+        return templates.TemplateResponse(request, '_partials/local_tracks.html' if partial else 'local_tracks.html', {
+            **(music.setup_status() if not partial else {}),
+            **parameters, 'columns': TRACK_COLUMNS, 'counts': counts, 'tracks_url': tracks_url,
+            'rows': visible, 'first': first + 1,
+            'last': min(first + TRACKS_PER_PAGE, len(rows)), 'total': len(rows), 'pages': pages,
+            'refresh_url': tracks_url(partial=True, revision=current_revision),
+            'local_acoustid_needed': not configured, 'identifying': identifying, 'scan_active': scan_active,
+            'identification_labels': IDENTIFICATION_LABELS,
+        })
+
+    def render_review(request, media_id):
+        review = music.identity_review(media_id)
+        if review is None:
+            return Response(status_code=204)
+        revision = f"{review['token']}-{review['reason']}-{int(review['can_retry'])}-{music.library_revision}"
+        return templates.TemplateResponse(request, '_partials/local_recording_review.html', {
+            'review': review, 'review_revision': revision,
+            'identification_labels': IDENTIFICATION_LABELS,
+        })
+
+    @router.get('/library/local/{media_id}/review')
+    def local_recording_review(request: Request, media_id: str):
+        return render_review(request, media_id)
+
+    def render_association(request, media_id, previous='', message=None, *, changed=False, selected=None):
+        review = music.identity_review(media_id)
+        if review is None:
+            return Response(status_code=204)
+        revision = f"{review['token']}-{review['reason']}-{int(review['can_retry'])}-{music.library_revision}"
+        if previous == revision:
+            return Response(status_code=204)
+        headers = {'HX-Trigger': 'local-tracks-changed'} if changed else {}
+        if selected:
+            headers['X-Local-Recording-Selected'] = selected
+        return templates.TemplateResponse(request, '_partials/local_recording_association.html', {
+            'review': review, 'review_revision': revision, 'action_message': message,
+            'identification_labels': IDENTIFICATION_LABELS,
+        }, headers=headers)
+
+    @router.get('/track/{media_id}/recording-review')
+    def recording_association(request: Request, media_id: str, revision: str = Query('', max_length=90)):
+        return render_association(request, media_id, previous=revision)
+
+    @router.post('/track/{media_id}/recording-review/{action}')
+    def recording_association_decision(request: Request, media_id: str,
+                                       action: Literal['confirm', 'confirm_conflict', 'reject', 'unlink', 'undo', 'unlink_source'],
+                                       token: str = Form(max_length=40), recording: UUID | None = Form(None),
+                                       video: str | None = Form(None, max_length=200)):
+        saved = music.review_identity(media_id, token, action, str(recording) if recording else video)
+        return render_association(request, media_id, message=None if saved else
+                                  'This recording changed. Check the current details before choosing again.',
+                                  changed=saved, selected=str(recording) if saved and action in (
+                                      'confirm', 'confirm_conflict') else None)
+
+    @router.post('/playback/local-listen/{media_id}', status_code=204)
+    @journal_endpoint
+    def record_local_listen(media_id: str, listen: LocalListen):
+        outcome = music.record_listen(media_id, str(listen.capture), str(listen.recording), listen.audible,
+                                      listen.generated, listen.completed, listen.timezone, playlist_id=listen.playlist)
+        if outcome == 'retry':
+            raise HTTPException(503)
+        if outcome != 'accepted':
+            raise HTTPException(409)
+        return Response(status_code=204)
+
+    @router.get('/playback/local-alternative/{video_id}')
+    def local_alternative(video_id: str, media_id: str, recording_id: str, resume: bool = False):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,200}', video_id):
+            raise HTTPException(404)
+        with ctx.store.read_view() as reader:
+            youtube_source = reader.tracks.track_detail(video_id)
+            exact = reader.tracks.musicbrainz_recordings_for_videos((video_id,)).get(video_id)
+        if exact is None or exact != recording_id:
+            return {'entry': None}
+        if entry := music.available_source(media_id, exact, allow_other_copy=not resume):
+            return {'entry': entry}
+        if not resume and youtube_source and youtube_source['available'] != 0:
+            return {'entry': youtube_entry(video_id, title=youtube_source['title'], artist=youtube_source['artist'],
+                                          album=youtube_source['album'], thumbnail=youtube_source['thumbnail'])}
+        return {'entry': None}
+
+    @router.api_route('/local-audio/{media_id}', methods=['GET', 'HEAD'])
+    def serve_audio(request: Request, media_id: str):
+        row = music.registered_source(media_id)
+        if row is None:
+            raise HTTPException(404)
+        headers = {'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff',
+                   'Cache-Control': 'no-store', 'Cross-Origin-Resource-Policy': 'same-origin'}
+        try:
+            file = open_registered_audio(Path(row['root']), row)
+        except OSError:
+            music.observe_unavailable_folder(row['root'])
+            raise HTTPException(404, 'This local file is unavailable') from None
+        size = row['revision'][2]
+        requested = request.headers.get('range')
+        bounds = _byte_range(requested, size)
+        if bounds is None:
+            file.close()
+            return Response(status_code=416, headers={**headers, 'Content-Range': f'bytes */{size}'})
+        start, end = bounds
+        status = 206 if requested else 200
+        if requested:
+            headers['Content-Range'] = f'bytes {start}-{end - 1}/{size}'
+        headers['Content-Length'] = str(end - start)
+        media_type = AUDIO_FORMATS[Path(row['file']).suffix.lower()][0]
+        if request.method == 'HEAD':
+            file.close()
+            return Response(status_code=status, headers=headers, media_type=media_type)
+        return _AudioResponse(file, start, end - start, status_code=status, headers=headers, media_type=media_type)
+
+    @router.get('/local-artwork/{media_id}')
+    def artwork(media_id: str):
+        row = music.registered_source(media_id)
+        if row is None:
+            raise HTTPException(404)
+        image = read_artwork(Path(row['root']), row)
+        if image is None:
+            raise HTTPException(404)
+        return Response(image, media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=3600',
+                                                                  'X-Content-Type-Options': 'nosniff'})
+
+    return router

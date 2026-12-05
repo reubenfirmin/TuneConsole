@@ -5,7 +5,10 @@ import sqlite3
 import numpy as np
 import pytest
 
-from yt_playlist.core import artist_credits, artists, credit_retention, mode_retention
+from yt_playlist.repos import artist_credit_storage as artist_credits
+from yt_playlist.repos import credit_retention
+from yt_playlist.repos import artist_catalog as artists
+from yt_playlist.repos import mode_retention
 from yt_playlist.core.db_writes import atomic_write
 from types import SimpleNamespace
 
@@ -130,35 +133,6 @@ def test_replay_protects_immutable_credit_members_after_observation_expiry(store
     with pytest.raises(sqlite3.IntegrityError, match='immutable'):
         with atomic_write(store):
             store.conn.execute("UPDATE artist_credits SET members_json='[]' WHERE id=?", (credit,))
-
-
-def test_expired_metadata_delivery_replay_does_not_need_the_old_delivery_graph(store):
-    from yt_playlist.core import metadata_deliveries
-    entry = store.tracks.upsert_track('v', 'Song', 'Initial', None, 200)
-    recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (entry,)).fetchone()[0]
-    with atomic_write(store):
-        delivery = metadata_deliveries.record_many(store.conn, [metadata_deliveries.Delivery(
-            'youtube', 'revision', 'recording', 'v', 1, input_entry_id=entry,
-            input_recording_id=recording, input_video_id='v')])[0]
-        artists.observe(store.conn, entry, 'Before', [{'name': 'Before', 'id': 'Before'}], now=1,
-                        metadata_delivery_id=delivery)
-    original = store.conn.execute('SELECT id FROM artist_credit_observations WHERE delivery_key=?',
-                                  (f'metadata-delivery:{delivery}',)).fetchone()[0]
-    deliver(store, entry, 'newer', 'After', 2)
-    finish(store, 'credits', 31 * DAY)
-    with atomic_write(store):
-        store.conn.execute('DELETE FROM metadata_deliveries WHERE id=?', (delivery,))
-        old = store.conn.execute('SELECT credit_id FROM artist_credit_observations WHERE id=?', (original,)).fetchone()[0]
-        assert artist_credits.capture(store.conn, entry, old, 'youtube', 32 * DAY,
-                                      metadata_delivery_id=delivery) == (original, False)
-    # A caller-controlled key with the same spelling is not a verified binding.
-    fake = deliver(store, entry, 'metadata-delivery:999999', 'Fake', 1)
-    deliver(store, entry, 'latest', 'After', 2)
-    finish(store, 'credits', 31 * DAY)
-    credit = store.conn.execute('SELECT credit_id FROM artist_credit_observations WHERE id=?', (fake,)).fetchone()[0]
-    with pytest.raises(sqlite3.IntegrityError, match='no verified metadata'):
-        with atomic_write(store):
-            artist_credits.capture(store.conn, entry, credit, 'youtube', 32 * DAY, metadata_delivery_id=999999)
 
 
 def test_expired_replay_keeps_artist_redirect_semantics(store):

@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core.file_receipts import collection
+from tests.store_fixture_support import install_file_receipts
 from yt_playlist.repos import collection_file_writes as writes
 
 
@@ -26,7 +26,7 @@ def test_reservation_requires_an_admitted_file_owner():
 def test_completion_requires_the_exact_pending_identity_and_content(changed):
     with closing(sqlite3.connect(':memory:')) as conn:
         with conn:
-            collection.install(conn)
+            install_file_receipts(conn)
             identity = writes.reserve(conn, 'radio-session', 'episode', ('a' * 64, 12))
         values = dict(identity=identity, kind='radio-session', owner='episode', digest='a' * 64, size=12)
         values[changed] = dict(identity=identity + 1, kind='library-sync', owner='another-episode',
@@ -47,7 +47,7 @@ def test_completion_requires_the_exact_pending_identity_and_content(changed):
 def test_completion_rejects_crossed_or_noncanonical_file_receipts(filename):
     with closing(sqlite3.connect(':memory:')) as conn:
         with conn:
-            collection.install(conn)
+            install_file_receipts(conn)
             identity = writes.reserve(conn, 'radio-session', 'episode', ('a' * 64, 12))
             other = writes.reserve(conn, 'radio-session', 'episode', ('a' * 64, 12))
         assert (identity, other) == (1, 2)

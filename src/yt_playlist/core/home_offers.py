@@ -1,8 +1,8 @@
 """The current Home offer deduplication window, independent of display output."""
 import json
 
-from . import worker_settings
-from .recommendation_work import finite
+from yt_playlist.repos import worker_settings
+from yt_playlist.repos.recommendation_work import finite
 
 KEY = 'home_shown'
 MAX_SIGNATURES = 100

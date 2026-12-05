@@ -60,19 +60,26 @@ def build(ctx) -> APIRouter:
 
         try:
             with opening() as timing:
+                now = ctx.now_fn()
                 with open_home(
-                    ctx, ctx.now_fn(), jobs=PoolJobs(ctx), schedule=views.schedule, timing=timing, defer=defer,
+                    ctx, now, jobs=PoolJobs(ctx), timing=timing, defer=defer,
                     requested=panel if panel in PANELS else None, fragment=fragment,
                     launch=request.query_params.get('radio_playlist'), flash=request.query_params.get('flash'),
                     toast=request.query_params.get('toast'), attempt=prepare_attempt(request),
                 ) as (model, reader):
                     request.state.account_growth = model['growth']
-                    context = {**page_view(model, reader.artists), 'home_fragment': fragment}
+                    local_music = request.app.state.local_music
+                    context = {**page_view(model, reader.artists), 'home_fragment': fragment,
+                               'has_local_starter': bool(local_music.catalog['entries']) and not ctx.clients(),
+                               'show_acoustid_nudge': local_music.acoustid_reminder_due(reader.settings, now)}
                     template = '_partials/home_panel.html' if fragment else 'home.html'
                     with timing.measure('template'):
                         request.state.home_shell = reader, defer
                         try:
-                            return ctx.templates.TemplateResponse(request, template, context, background=background)
+                            response = ctx.templates.TemplateResponse(request, template, context, background=background)
+                            if fragment:
+                                response.headers['X-App-Asset-Version'] = str(ctx.templates.env.globals['asset_v'])
+                            return response
                         finally:
                             del request.state.home_shell
         except PanelLocked:
@@ -81,9 +88,5 @@ def build(ctx) -> APIRouter:
     @router.get('/privacy')
     def privacy(request: Request):
         return ctx.templates.TemplateResponse(request, 'privacy.html', {})
-
-    @router.get('/home/generating')
-    def home_generating(request: Request):
-        return ctx.templates.TemplateResponse(request, 'generating.html', {})
 
     return router

@@ -1,5 +1,6 @@
 """Album menu, tuning, note demand and choice evidence workflows."""
 from yt_playlist.rec import album_tuning
+from yt_playlist.util.genre_catalog import family_label
 
 
 def familiarity(summary):
@@ -18,12 +19,13 @@ def familiarity(summary):
 class AlbumMenu:
     def __init__(self, proposals, notes, ledger, genres, settings, *, prepared, current, epoch,
                  tuning, defaults, excluded, select, listening, read_notes, present, close,
-                 opportunity, schedule, worker_available, logger):
+                 opportunity, capture, worker_available, logger):
         self.proposals, self.notes, self.ledger, self.genres, self.settings = proposals, notes, ledger, genres, settings
         self.prepared, self.current, self.epoch, self.tuning = prepared, current, epoch, tuning
         self.defaults, self.excluded, self.select, self.listening = defaults, excluded, select, listening
         self.read_notes, self.present, self.close, self.opportunity = read_notes, present, close, opportunity
-        self.schedule, self.worker_available, self.logger = schedule, worker_available, logger
+        self.worker_available, self.logger = worker_available, logger
+        self.capture = capture
 
     def selection(self, now):
         prepared = self.prepared(now)
@@ -40,22 +42,23 @@ class AlbumMenu:
         oid = None
         if options:
             try:
-                oid = self.present(options, now, context={**payload.get('context', {}), 'album_menu': policy}, window=epoch)
+                oid = self.present(options, now, context={**payload.get('context', {}),
+                    'album_pool': payload['album_pool'], 'album_menu': policy}, window=epoch)
             except Exception:
                 self.logger.warning('Album choice capture failed', exc_info=True)
-        self.notes.request(items, now)
+        requested = self.notes.capture_request(self.capture, items, now)
         pending = self.proposals.get_proposals('album_note_requests') or {}
-        if self.worker_available and pending:
-            self.schedule()
         listening = self.listening(album['browse_id'] for album in items)
         items = [{**album, 'notes': self.read_notes(album), 'familiarity': familiarity(listening[album['browse_id']]),
-                  'notes_pending': album['browse_id'] in pending and self.worker_available} for album in items]
+                  'notes_pending': (album['browse_id'] in pending or album['browse_id'] in requested)
+                                   and self.worker_available} for album in items]
         genres = {axis[0] for axis in self.genres.feature_axes(album.get('genre') for album in pool).values()} - {''}
         genres = sorted(genres | set(tuning['genres']))
         return {'albums': items, 'opportunity_id': oid, 'preparing': prepared is None,
                 'filtered': bool(tuning['genres']), 'tuning': tuning, 'tuning_axes': album_tuning.AXES,
                 'tuning_defaults': defaults,
-                'genres': [{'key': genre, 'label': genre.removeprefix('other:').title()} for genre in genres]}
+                'genres': [{'key': genre, 'label': family_label(genre.removeprefix('other:').title())}
+                           for genre in genres]}
 
     def rotate(self, now, previous=''):
         held = self.close(now, opportunity_id=previous)
@@ -85,10 +88,8 @@ class AlbumMenu:
         album = next((row for row in albums if row.get('browse_id') == browse), None)
         if album is None:
             return None
-        self.notes.request([album], now, visible=True)
-        if self.worker_available:
-            self.schedule()
-        pending = browse in (self.proposals.get_proposals('album_note_requests') or {})
+        requested = self.notes.capture_request(self.capture, [album], now, visible=True)
+        pending = browse in requested or browse in (self.proposals.get_proposals('album_note_requests') or {})
         return {'a': album, 'notes': self.read_notes(album), 'opportunity_id': opportunity, 'notes_scene': True,
                 'notes_pending': pending and self.worker_available and attempt < 80,
                 'notes_attempt': max(0, attempt) + 1}

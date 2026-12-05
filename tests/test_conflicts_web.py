@@ -65,7 +65,7 @@ def test_resolve_overwrites_column_and_clears_conflict(store):
     r = c.post(f"/playlist/{a}/conflicts/resolve", data={f"{tid}:genre": "Art Pop"})
     assert r.status_code == 200
     # canonical column overwritten with the user's pick...
-    assert store.conn.execute("SELECT genre FROM catalog_tracks WHERE id=?", (tid,)).fetchone()["genre"] == "Art Pop"
+    assert store.tracks.get_track_enrichment(tid)[0] == "Art Pop"
     # ...and the conflict no longer counts
     assert store.enrichment_reports.conflict_count_for_playlist(a) == 0
     assert "Nothing left to resolve" in r.text

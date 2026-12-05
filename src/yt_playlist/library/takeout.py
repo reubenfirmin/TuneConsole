@@ -5,7 +5,7 @@ Everything is processed locally; nothing leaves the machine. The parser is delib
 Takeout format drifts, entries are frequently partial (removed videos, missing subtitles), and the
 same file mixes YouTube and YouTube Music rows. Bad rows are skipped, never fatal.
 
-Takeout's DEFAULT export format is HTML, not JSON (most users' first upload is
+Takeout's DEFAULT export format is HTML, not JSON (most users' first import is
 watch-history.html), so both are parsed (`load_watch_history` dispatches to whichever the input
 actually is). JSON stays the recommended path -- it carries real ISO timestamps for every row --
 but the HTML export is no longer a dead end: it is parsed English-locale-first, with honest
@@ -20,7 +20,7 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 
 from yt_playlist.library.live_plays import resolve_identity
-from yt_playlist.controllers.history_loading import TakeoutHistory, seed_takeout
+from yt_playlist.controllers.history_loading import TakeoutHistory
 
 
 class TakeoutFormatError(ValueError):
@@ -154,7 +154,7 @@ def _parse_watch_history(raw) -> tuple[list, int]:
 
 # --- HTML export parser (#61 option B) -----------------------------------------------------
 #
-# Takeout's DEFAULT export format is HTML, not JSON, so most users' first upload is this. Parsed
+# Takeout's DEFAULT export format is HTML, not JSON, so most users' first import is this. Parsed
 # with the stdlib html.parser only (no bs4/lxml dependency). Structure (observed live, and
 # defended against drift): each history entry is a `div.outer-cell`; inside it a sibling
 # `div.header-cell` names the product ("YouTube Music" vs plain "YouTube"), and the first
@@ -384,31 +384,10 @@ def import_takeout(store, raw, *, on_progress=None) -> dict:
     None-means-nothing-to-attribute-to semantics; there is nothing sensible to import into)."""
     return TakeoutHistory(identity=lambda: resolve_identity(store, ''), parse=load_watch_history,
         library_keys=store.rec_query.library_keys, video_key=store.tracks.identity_key_for_video,
-        match_recording=store.tracks.match_recording, history=store.history,
+        matcher=store.tracks.recording_matcher, history=store.history,
         now=time.time).run(raw, on_progress=on_progress)
 
 
-def seed_discovery_from_unmatched(store, unmatched_artists, now, min_plays=3) -> int:
-    """#61 Task 5: opt-in seeding of the discovered-artists pool from Takeout plays that didn't
-    match anything already in the library (`import_takeout`'s `unmatched_artists`). An artist with
-    at least `min_plays` unmatched plays is upserted via the same `upsert_discovered_artist` API
-    `run_discovery` uses for the taste-bridged pool (rec/discover.py), scored by play count.
-
-    That reuse is deliberate, not a shortcut: `pick_discovered_artists` (rec/discover.py) only ever
-    uses `score` as a relative sort key (`score * facet_weight`, descending, ties broken by
-    least-recently-shown) -- never against an absolute threshold or in a formula mixed with other
-    pools' scores -- so a play-count-derived score is a legitimate opaque rank here, not a
-    fabricated taste score.
-
-    `because`/`fits` are left empty (None -> stored as `[]`): unlike the taste-bridge pool, we have
-    no bridge anchors or per-playlist fit to honestly report for a Takeout-derived artist, so the
-    "because you play ..." / "fits your ..." lines in the New Artists tile simply don't render for
-    these, rather than fabricating an explanation.
-
-    Artists ALREADY in the discovered pool retain their metadata: upsert_discovered_artist overwrites every
-    field on conflict, so re-seeding would clobber a taste-bridge entry's richer because/fits/
-    thumbnail with our empty ones (final-review finding). Retain the independent source of interest
-    even for existing suggestions, so removing another import cannot discard this contribution.
-
-    Returns how many artists were seeded."""
-    return seed_takeout(store.discovery, unmatched_artists, now, min_plays)
+def seed_discovery_from_unmatched(store, unmatched_artists, now, min_plays=3, *, import_id) -> int:
+    """Add unmatched artists with attribution to this import; preserve existing suggestions."""
+    return store.discovery.seed_takeout_artists(import_id, unmatched_artists, now, min_plays=min_plays)

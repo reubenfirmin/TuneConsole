@@ -1,6 +1,7 @@
 """Enrichment's shared genre vocabulary and two-level recommendation hierarchy."""
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse
+from yt_playlist.core.activity import activity_for
 
 from yt_playlist.providers import genres as genre_lib
 from yt_playlist.util import genre_catalog
@@ -65,19 +66,19 @@ def build(ctx) -> APIRouter:
         name = (form.get("name") or "").strip()
         if not genre_catalog.normalize(name):
             return _toast(request, "enter a genre name")
-        genre_lib.add(store, name)
+        await activity_for(ctx).to_thread(genre_lib.add, store, name)
         return _list(request, form.get("q") or "")
 
     @router.post("/genres/remove")
     async def genres_remove(request: Request):
         form = await request.form()
-        genre_lib.remove(store, form.get("name") or "")
+        await activity_for(ctx).to_thread(genre_lib.remove, store, form.get("name") or "")
         return _list(request, form.get("q") or "")
 
     @router.post("/genres/reset")
     async def genres_reset(request: Request):
         form = await request.form()
-        genre_lib.reset(store)
+        await activity_for(ctx).to_thread(genre_lib.reset, store)
         return _list(request, form.get("q") or "")
 
     return router

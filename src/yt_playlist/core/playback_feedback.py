@@ -1,11 +1,7 @@
 """Replay durable playback observations through their local domain projectors."""
-import logging
-
-from yt_playlist.core.playback_inbox import capture, deferred, inbox
-from yt_playlist.core.work_errors import WorkBudgetExceeded
-
-log = logging.getLogger(__name__)
-
+from yt_playlist.core.playback_inbox import capture, inbox
+from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.util.music_catalog import source_fields
 
 def record_next(store, identity, video, position, duration, playlist, now, *, rating_advance=False):
     body = {'kind': 'next', 'videoId': video, 'position': position,
@@ -13,7 +9,6 @@ def record_next(store, identity, video, position, duration, playlist, now, *, ra
     if rating_advance:
         body['ratingAdvance'] = True
     capture(store, 'player', identity, body, now)
-    try_drain(store)
 
 
 def _prepare(store, row):
@@ -23,8 +18,9 @@ def _prepare(store, row):
         from yt_playlist.library.playback_composition import observations
         return {**row, 'live_subject': observations(store).live_subject(body, now)}
     if row['kind'] == 'rating' and (acquisition := body.get('acquisition')) is not None:
-        store.tracks.upsert_track(body['video_id'], acquisition['title'], acquisition['artist'],
-                                  acquisition.get('album'), None, created_at=now)
+        store.tracks.upsert_track(
+            body['video_id'], acquisition['title'], acquisition['artist'],
+            **source_fields(acquisition), created_at=now)
     return row
 
 
@@ -39,7 +35,7 @@ def _apply(store, row):
                                            playlist=context.get('playlist'), capture_id=row['capture_id'])
         if body['status'] == 'LIKE':
             from yt_playlist.rec import measurement
-            measurement.record_action(store, 'save', now, video_id=body['video_id'],
+            measurement.project_action(store, 'save', now, video_id=body['video_id'],
                 keys=[acquisition['identity_key']] if acquisition else (), event_id=row['capture_id'])
         return True
     from yt_playlist.controllers.playback_observations import Observation
@@ -51,6 +47,7 @@ def _apply(store, row):
     return projector.project_live(observation, row['live_subject'], inline_analytics=True, attribute=False)
 
 
+@finalizer
 def _attribute(store, row, result):
     """Publish choice evidence from committed events using stable action IDs."""
     from yt_playlist.controllers.playback_observations import player_projection
@@ -67,16 +64,27 @@ def _attribute(store, row, result):
             event_id = store.player_events.event_for_capture(account, now, row['capture_id'])
             if event_id is not None:
                 choices = playback(store, synchronous=True)
+                playlist = body.get('playlistContext') or event['playlist']
                 if event['exit']:
-                    choices.observe(account, event['playlist'], event['video'], event['kind'],
+                    choices.observe(account, playlist, event['video'], event['kind'],
                                     event['position'], event['duration'], event_id, now)
                 else:
-                    choices.observe_like(account, event['playlist'], event['video'], event_id,
+                    choices.observe_like(account, playlist, event['video'], event_id,
                                          event['payload'].get('requestedAt'), now)
+    from yt_playlist.library import command_hooks
+    if row['kind'] == 'live':
+        command_hooks.playback_started(store, video_id=body.get('videoId'), at=now,
+                                       account_id=account, body=body)
+    elif row['kind'] == 'player':
+        if event['kind'] in {'state', 'tick'}:
+            command_hooks.playback_state(store, video_id=event['video'], at=now, account_id=account, body=body)
+        elif event['exit']:
+            command_hooks.playback_exit(store, video_id=event['video'], at=now, account_id=account,
+                body=body, kind=event['kind'], position=event['position'], duration=event['duration'])
 
 
-def drain(store, *, limit=32):
-    """Replay a bounded prefix without waiting for the serving writer or another replay."""
+def drain(store, *, limit=8):
+    """Apply an ordered bounded batch on the coordinator's writer."""
     repository = store.playback_feedback
     with repository.replaying() as admitted:
         if not admitted:
@@ -88,14 +96,20 @@ def drain(store, *, limit=32):
             row = repository.next_observation()
             if row is None:
                 break
-            result = repository.apply_observation(row, _prepare, _apply)
-            if result is None or store.activity_paused:
-                break
-            try:
-                with store._lock.nonblocking_admission():
-                    _attribute(store, row, result)
-            except WorkBudgetExceeded:
-                break
+            if row['kind'] == 'recording_rating':
+                from yt_playlist.library.rating_actions import project
+                project(store, row)
+                repository.queue.file.mark_projected(row)
+                completed += 1
+                continue  # Retain until independent provider delivery completes.
+            if row['kind'] in {'rating', 'player', 'live'}:
+                result = repository.apply_observation(row, _prepare, _apply)
+                if result is None or store.activity_paused:
+                    break
+                _attribute(store, row, result)
+            else:
+                from yt_playlist.library.observation_projection import apply
+                apply(store, row)
             if store.activity_paused:
                 break
             # A retained receipt makes a failed acknowledgement safe to retry.
@@ -104,10 +118,3 @@ def drain(store, *, limit=32):
         return completed
 
 
-def try_drain(store):
-    """Remote confirmation remains valid if local projection must retry."""
-    try:
-        return drain(store)
-    except Exception:
-        log.warning('Retained playback feedback awaits local replay', exc_info=True)
-        return 0

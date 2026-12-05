@@ -59,7 +59,8 @@ def test_merge_with_liked_only_offers_keep_liked_or_all(store):
     assert f'value="{lm}" checked' in body                # Liked is the default keeper
     assert 'value="all"' in body and "can’t be deleted" in body   # "all" still offered + the hint
     # the keep field rejects a non-Liked keeper even if posted directly
-    c.post(f"/merge/update?ids={lm},{pl}", data={"field": "keep", "value": str(pl)})
+    from tests.web_support import complete_merge_update
+    complete_merge_update(c, f"/merge/update?ids={lm},{pl}", data={"field": "keep", "value": str(pl)})
     assert f'value="{lm}" checked' in c.get(f"/merge?ids={lm},{pl}").text   # unchanged: still Liked
 
 
@@ -72,7 +73,11 @@ def test_add_tracks_to_liked_music_likes_each_song(store):
     client = FakeClient()
     c = _client(store, lambda: {iid: client})
     # a brand-new alternate version not yet in the local catalog
-    alt = {"videoId": "v9", "title": "Alt Take", "artist": "X", "album": "", "thumbnail": ""}
+    alt = {"videoId": "v9", "title": "Alt Take", "artist": "X", "album": "Album",
+           "album_browse": "MPRE-release", "artist_browse_id": "UC-artist",
+           "artists": [{"name": "X", "id": "UC-artist"},
+                       {"name": "Guest", "id": "UC-guest"}],
+           "video_type": "MUSIC_VIDEO_TYPE_ATV", "thumbnail": ""}
 
     r = c.post(f"/playlist/{lm}/add-tracks", data={"track": json.dumps(alt)})
 
@@ -80,6 +85,15 @@ def test_add_tracks_to_liked_music_likes_each_song(store):
     assert client.rated == [("v9", "LIKE")]                        # liked on YouTube, not a doomed add
     lm_meta = store.playlists.get_playlist_tracks_with_meta(lm)
     assert [m[1] for m in lm_meta] == ["v9"]                       # now shows in Liked Music locally
+    source = store.conn.execute(
+        "SELECT artist_browse_id,album_browse_id,video_type FROM track_sources WHERE video_id=?",
+        ("v9",)).fetchone()
+    assert tuple(source) == ("UC-artist", "MPRE-release", "MUSIC_VIDEO_TYPE_ATV")
+    entry = store.tracks.track_ids_for_videos(["v9"])["v9"]
+    assert [(credit['credit'], credit['browse_ids']) for credit in store.artists.track_credits(entry)] == [
+        ("X", ["UC-artist"]), ("Guest", ["UC-guest"])]
+    assert store.conn.execute(
+        "SELECT available FROM track_sources WHERE video_id=?", ("v9",)).fetchone()[0] is None
 
 
 def test_track_like_without_master_returns_toast(store):

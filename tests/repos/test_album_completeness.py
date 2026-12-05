@@ -2,7 +2,7 @@
 import pytest
 
 from yt_playlist.library.album_catalog import remember_album
-from yt_playlist.core import album_tracklists
+from yt_playlist.repos import album_tracklists
 
 
 def _cache_album(store, browse_id):

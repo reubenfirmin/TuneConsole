@@ -13,6 +13,7 @@ import pytest
 
 from yt_playlist.core import repair
 from yt_playlist.core.db_revisions import Revisions
+from yt_playlist.repos.connection import ConnectionRepo
 
 
 def install_file_receipts(conn):
@@ -125,7 +126,9 @@ def publication_preparation_input(request, monkeypatch):
 
 
 def _publication_preparation_input(store, monkeypatch):
-    assert store.conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == 107
+    from yt_playlist.core.migrations import regular
+
+    assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
 
 
 def mock_preparation_schema(monkeypatch, job, conn):
@@ -166,13 +169,11 @@ def publication_consumer_reads(request, monkeypatch):
 
 
 def assert_installed_consumer_input(store, version):
-    """Check completed numbered SQL and private guards beneath consumers."""
-    from yt_playlist.core.migrations import registry, regular
+    """Check the admitted schema and private guards beneath consumers."""
+    from yt_playlist.core.migrations import regular, runner
 
     source = store._fixture_installed_template.source
     assert source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
-    assert list(map(tuple, store.conn.execute('SELECT version,name FROM schema_migrations ORDER BY version'))) == [
-        (entry.version, entry.name) for entry in registry.MIGRATIONS[:version]]
     # Admission belongs to its independent owners. Check the private copy's
     # actual completed regular history, including an unfinished regular prefix.
     def history(conn):
@@ -183,37 +184,37 @@ def assert_installed_consumer_input(store, version):
     expected = history(source.conn)
     assert history(store.conn) == expected
     assert regular.validate(store.conn) == len(expected)
+    assert runner.release_version(store.conn, len(expected)) == version
     assert store._snapshot_revisions.conn is store.conn
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
 
 
 def revision_definitions(conn):
-    """Read the complete connection-local snapshot guard definitions."""
+    """Read the snapshot trigger definitions from the private TEMP schema."""
     return tuple(conn.execute(
-        "SELECT type,name,sql FROM sqlite_temp_schema WHERE "
-        "(type='trigger' AND name LIKE 'snapshot_revision_%') OR "
-        "(type='table' AND name='snapshot_revisions') ORDER BY type,name").fetchall())
+        "SELECT type,name,sql FROM sqlite_temp_schema "
+        "WHERE type='trigger' AND name LIKE 'snapshot_revision_%' ORDER BY name").fetchall())
 
 
 class PristineSchema(sqlite3.Connection):
     """Keep genuinely generated connection-local guards beside the SQL seed."""
 
     def capture_revisions(self, revisions):
-        assert not revisions.conn.execute('SELECT 1 FROM temp.snapshot_revisions').fetchone()
+        assert revisions.capture() == {}
         statements = [sql.replace('CREATE ', 'CREATE TEMP ', 1)
                       for _, _, sql in revision_definitions(revisions.conn)]
         self._revision_script = 'BEGIN;\n' + ';\n'.join(statements) + ';\nCOMMIT;'
         self._revision_state = deepcopy({name: value for name, value in vars(revisions).items()
-                                         if name != 'conn'})
+                                         if name not in {'conn', '_lock'}})
 
     def bind_revisions(self, conn):
-        # SQLite backup excludes TEMP. Install the original generated SQL in a
-        # new private TEMP namespace, avoiding its repeated Python construction.
+        # SQLite backup copies neither the private counters nor the TEMP guards.
         assert not conn.in_transaction
+        Revisions.attach_workspace(conn)
         conn.executescript(self._revision_script)
         revisions = Revisions.__new__(Revisions)
+        ConnectionRepo.__init__(revisions, conn)
         vars(revisions).update(deepcopy(self._revision_state))
-        revisions.conn = conn
         revisions.schema_version = conn.execute('PRAGMA main.schema_version').fetchone()[0]
         return revisions
 
@@ -243,7 +244,9 @@ def consumer_schema(*, entries=None, snapshot_guards=True):
 
 def _bootstrap_consumer_schema(conn, *, use_active_catalog):
     import pytest
-    from yt_playlist.core import destination_schema, genre_identity, schema_bootstrap
+    from yt_playlist.core import destination_schema
+    from yt_playlist.repos import genre_identity
+    from yt_playlist.core.migrations import schema_bootstrap
     from yt_playlist.core.migrations import registry, regular
 
     with pytest.MonkeyPatch.context() as patch, conn:
@@ -311,13 +314,16 @@ def mock_snapshot_coordinator(store, monkeypatch):
     their own tests. This helper supplies uncontended publication only.
     """
     from yt_playlist.core.db_revisions import Reads, Revisions
+    from yt_playlist.core.worker_coordinator import finalizer
 
+    @finalizer
     def publish(target, **kwargs):
         target()
         return True
 
     with reuse_reporting_reader(store, monkeypatch) as reader:
         reader._snapshot_reads = Reads()
+        @finalizer
         def snapshot(**kwargs):
             if getattr(store, '_snapshot_revisions', None) is None:
                 store._snapshot_revisions = Revisions(store.conn)
@@ -325,6 +331,7 @@ def mock_snapshot_coordinator(store, monkeypatch):
             revisions = store._snapshot_revisions
             version = store.conn.execute('PRAGMA data_version').fetchone()[0]
 
+            @finalizer
             def is_current(*, allow_stale_tables=frozenset()):
                 if (store._snapshot_revisions is not revisions
                         or store.conn.execute('PRAGMA data_version').fetchone()[0] != version):

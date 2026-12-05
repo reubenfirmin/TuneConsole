@@ -2,6 +2,14 @@
 from threading import RLock
 
 
+def database_filename(conn):
+    return conn.execute('PRAGMA database_list').fetchone()[2]
+
+
+def reserve_writer(conn):
+    conn.execute('BEGIN IMMEDIATE')
+
+
 class ConnectionRepo:
     """Reuse the serving owner's lock, or guard an exclusively owned connection.
 

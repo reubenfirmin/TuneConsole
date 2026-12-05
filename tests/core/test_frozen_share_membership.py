@@ -1,7 +1,7 @@
 """The last cached share retains exact provider order independently of tracklists."""
 import pytest
 
-from yt_playlist.core import album_tracklists, albums
+from yt_playlist.repos import album_tracklists, album_catalog as albums
 
 
 def test_exact_share_and_album_fallback_preserve_order_and_empty_captures(store):

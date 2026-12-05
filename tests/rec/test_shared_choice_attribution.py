@@ -125,3 +125,47 @@ def test_verified_choices_share_graduation_support_with_organic_playback(store, 
         permanent_only = scoring.facet_preferences(store, expired)
         assert permanent_only.weights[axis] == baseline['weights'][axis] > 1
         assert axis not in permanent_only.recent
+
+
+@pytest.mark.parametrize('format', ['albums', 'mixes', 'radio'])
+def test_new_one_off_choices_preserve_standing_context_and_withdrawal(store, format):
+    day = 86400
+    first = 20 * day + 600
+    account = store.accounts.upsert_account('listener', None, True)
+    store.tracks.upsert_track('heard', 'Track', 'Artist')
+    key = store.tracks.identity_key_for_video('heard')
+    option = {'id': 'standing', 'genres': ['techno'], 'tracks': [{'key': key, 'video_id': 'heard'}]}
+    for index in range(3):
+        at = first + index * day
+        menu = choice_evidence.issue(store, format, [option], at, context={})
+        action = 'standing-' + str(index)
+        choice_evidence.respond(store, menu, 'choice', at + 1, option_id='standing', action_id=action)
+        store.history.record_play_event(account, key, 'heard', at + 2, context_choice=True, source_timezone='UTC')
+        choice_evidence.respond(store, menu, 'start', at + 2, option_id='standing',
+                                details={'video_id': 'heard', 'account_id': account})
+
+    quiet = first + (rec_params.get_param(store, 'recent_horizon_days') + 5) * day
+    choice_evidence.refresh_report(store, quiet)
+    original, = choice_learning.contexts(store, quiet)
+    assert original['layer_weights']['saved'] == rec_params.get_param(store, 'choice_saved_w')
+    assert original['layer_weights']['recent'] == 0
+
+    for index in range(130):
+        at = quiet + index * 30 + 1
+        other = f'one-off-{index}'
+        offer = choice_evidence.issue(store, 'albums', [{'id': other}], at, context={})
+        choice_evidence.respond(store, offer, 'choice', at + 1, option_id=other)
+    now = quiet + 2 * day
+    choice_evidence.refresh_report(store, now)
+    reading = {row['option_id']: row for row in choice_learning.contexts(store, now)}
+    assert reading['standing']['layer_weights'] == original['layer_weights']
+    assert reading['one-off-129']['layer_weights']['recent'] > 0
+    assert reading['one-off-129']['layer_weights']['saved'] == 0
+    assert len(reading) == 129
+    if format == 'albums':
+        published = store.rec_proposals.get_proposals('choice_interests')
+        assert published['album_track_days']['standing'] == {key: 3}
+
+    choice_evidence.respond(store, menu, 'withdraw', now + 1, details={'action_id': action})
+    choice_evidence.refresh_report(store, now + 2)
+    assert 'standing' not in {row['option_id'] for row in choice_learning.contexts(store, now + 2)}

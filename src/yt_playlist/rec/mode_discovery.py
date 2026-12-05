@@ -172,9 +172,8 @@ def reconcile(existing, discovered, *, threshold):
       matches modes through a reordered basis.
     * TIER 1, across a rebuild: >= REP_MATCH_THRESHOLD of the existing mode's `rep_keys` fall inside
       the discovered cluster's membership. identity_keys are independent of the basis. Without this
-      tier every mode_id is reallocated whenever the space changes, which silently discards the picks,
-      impressions, and Thompson posterior keyed to the old id (mode_eval.mode_bandit_stats feeds
-      mode_surfaces.thompson_mode_scores, which looks up stats by LIVE mode_id and finds nothing).
+      tier every mode_id is reallocated whenever the space changes, which loses the stable identity
+      used by group membership and historical choice evidence.
 
     A same-space match always beats a cross-space one, so tier is the primary sort key. When several
     existing modes contain into one discovered cluster (the space merged them), greedy assignment gives

@@ -1,0 +1,37 @@
+{% from '_macros.html' import sort_indicator %}
+{% from '_album_actions.html' import album_save_control with context %}
+{% from '_partials/thumbnails.html' import album_thumbnail %}
+<div class="card library-table-card">
+  <table class="artist-album-table" aria-label="{{ 'Albums by ' ~ artist if artist is defined else 'Albums' }}" x-data="{ ...rowSort(), key: 'year', dir: -1 }">
+    <colgroup class="artist-album-columns">
+      <col class="album-art-col"><col class="album-title-col"><col class="album-year-col">
+      <col class="album-songs-col"><col class="album-playlists-col"><col class="album-plays-col">
+      <col class="album-save-col">
+    </colgroup>
+    <thead><tr>
+      <th class="col-avatar"></th>
+      {% for label, key, cls in [('Album','album',''),('Year','year','num'),('Songs','songs','num'),('Playlists','pls','num'),('Plays','plays','num'),('Saved','saved','text-end')] %}
+      {% if key == 'year' and not album_year_sortable|default(true) %}
+      <th class="{{ cls }}">{{ label }}</th>
+      {% else %}
+      <th class="sorth {{ cls }}" tabindex="0" role="button" @click="sortBy('{{ key }}')" @keydown.enter.prevent="sortBy('{{ key }}')" @keydown.space.prevent="sortBy('{{ key }}')">{{ label }}{{ sort_indicator(key) }}</th>
+      {% endif %}
+      {% endfor %}
+    </tr></thead>
+    <tbody x-ref="body">
+    {% for al in albums %}
+      <tr class="srow" data-album="{{ al.album|lower }}" data-year="{{ al.year or 0 }}"
+          data-songs="{{ al.songs or 0 }}" data-pls="{{ al.n_pls or 0 }}" data-plays="{{ al.plays or 0 }}"
+          data-saved="{{ '1' if al.saved else '0' }}">
+        <td><span class="album-art-slot">{{ album_thumbnail(al.thumb, al.album, browse_id=al.browse or '', album_id=al.id) }}</span></td>
+        <td>{% if al.browse %}<a class="ptitle" href="{{ album_url(al.browse) }}">{{ al.album }}</a>{% else %}<span class="ptitle">{{ al.album }}</span>{% endif %}</td>
+        <td class="num mono">{{ al.year or '' }}</td>
+        <td class="num mono">{{ al.songs or '' }}</td>
+        <td class="num mono">{{ al.n_pls or '' }}</td>
+        <td class="num mono">{{ al.plays or '' }}</td>
+        <td class="text-end">{% if al.browse %}{{ album_save_control(al.browse, al.saved, saved_owners.get(al.browse, []), local=al.browse.startswith('local-')) }}{% elif al.saved %}<span class="kind kind-audio" title="In your library">✓</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>

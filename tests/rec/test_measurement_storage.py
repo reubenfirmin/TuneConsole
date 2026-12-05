@@ -1,6 +1,4 @@
-"""Foreground action lookup and reusable, bounded experiment policy snapshots."""
-from contextlib import nullcontext
-import json
+"""Foreground action lookup and bounded served-recommendation facts."""
 
 import pytest
 
@@ -85,53 +83,47 @@ def test_discovery_video_lookup_uses_recording_candidate_index(store):
     assert any("SEARCH r USING" in row and "ix_recording_discovery_candidate" in row for row in plan), plan
 
 
-def test_experiment_policy_reuses_definition_and_retains_opportunity_linkage(store, monkeypatch):
-    # Policy calculation has independent owners in test_serving_policy. Keep
-    # policy packing, deduplication and trace reads real. The capture lifetime
-    # has separate owners in test_measurement_isolation; these identical inputs
-    # can share one completed snapshot below the storage boundary.
-    monkeypatch.setattr(measurement, 'serving_policy', lambda *args, **kwargs:
-                        ('completed', {'ranker': 'lane', 'weights': {'genre:rock': 1.4}}))
-    with store.read_snapshot() as snapshot, monkeypatch.context() as patch:
-        patch.setattr(store, 'read_snapshot', lambda: nullcontext(snapshot))
-        for i in range(30):
-            _offer(store, f"opportunity-{i}")
-    assert store.conn.execute("SELECT COUNT(*) FROM recommendation_policies").fetchone()[0] == 1
+def test_experiment_offers_retain_opportunity_linkage_without_policy_storage(store):
+    for i in range(30):
+        _offer(store, f"opportunity-{i}")
     rows = store.conn.execute("SELECT id FROM rec_served_impressions ORDER BY id").fetchall()
     assert len(rows) == 30
     for i, row in enumerate(rows):
         trace = scorecard.served_recommendation(store, row[0])
-        assert trace["configuration"]["experiment"] == {"name": "comparison", "cohort": "stable", "share": .5}
+        assert trace["provenance"]["experiment"]["cohort"] == "stable"
+        assert trace["provenance"]["experiment"]["share"] == .5
         assert trace["provenance"]["experiment"]["comparison_id"] == f"opportunity-{i}"
         assert trace["provenance"]["experiment"]["cluster"] == f"opportunity-{i}:mode"
     _offer(store, "changed-definition", share=.25)
-    assert store.conn.execute("SELECT COUNT(*) FROM recommendation_policies").fetchone()[0] == 2
+    changed = store.conn.execute("SELECT id FROM rec_served_impressions WHERE request_id='changed-definition'").fetchone()
+    assert scorecard.served_recommendation(store, changed[0])["provenance"]["experiment"]["share"] == .25
+    assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='recommendation_policies'").fetchone()
 
 
-def test_retired_mode_pick_history_stays_readable_without_changing_active_policy(store):
+def test_retired_mode_pick_history_stays_readable_without_changing_served_facts(store):
     store.modes.replace_modes([{"mode_id": 7, "label": "Rock", "families": [],
         "centroid": [1., 0.], "size": 1, "rep_keys": []}], [], 1)
     for i in range(100):
         store.modes.log_pick(i + 1, 7, i + 1)
     store.modes.log_impressions(1, [("wheelhouse", 7)], 1)
 
-    version, config = measurement.serving_policy(store, 100)
+    _offer(store, "before-picks")
+    served_id = store.conn.execute("SELECT id FROM rec_served_impressions").fetchone()[0]
+    before = scorecard.served_recommendation(store, served_id)
     assert store.modes.pick_counts() == {7: 100}
     for i in range(100, 200):
         store.modes.log_pick(i + 1, 7, i + 1)
-    changed, updated = measurement.serving_policy(store, 100)
-    assert changed == version and updated == config
+    after = scorecard.served_recommendation(store, served_id)
+    assert after['provenance'] == before['provenance']
     assert store.modes.pick_counts() == {7: 200}
     assert store.modes.pick_counts(50, before=100) == {7: 50}
 
 
-def test_reused_old_policy_remains_traceable_until_last_reference_expires(store):
+def test_served_facts_remain_traceable_until_impression_retention_expires(store):
     _offer(store, "old", now=1)
     _offer(store, "recent", now=100)
     store.rec_ledger._prune_impression_batch(50)
-    store.rec_ledger._prune_policy_batch(50)
     impression = store.conn.execute("SELECT id FROM rec_served_impressions").fetchone()[0]
-    assert scorecard.served_recommendation(store, impression)["configuration"]["experiment"]["cohort"] == "stable"
+    assert scorecard.served_recommendation(store, impression)["provenance"]["experiment"]["cohort"] == "stable"
     store.rec_ledger._prune_impression_batch(101)
-    store.rec_ledger._prune_policy_batch(101)
-    assert store.conn.execute("SELECT COUNT(*) FROM recommendation_policies").fetchone()[0] == 0
+    assert scorecard.served_recommendation(store, impression) is None

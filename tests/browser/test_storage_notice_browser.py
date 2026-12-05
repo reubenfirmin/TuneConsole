@@ -44,7 +44,7 @@ def notice_app(store):
 def test_history_cleanup_with_available_cards_keeps_library_quiet_and_writable(notice_app,store,page,width):
     url, _ = notice_app
     store._evidence_recovery_pending = True
-    store.rec_proposals.put_proposals('home_prepared',{'schema':1,'protos':[
+    store.rec_proposals.put_proposals('album_prepared',{'schema':1,'protos':[
         {'label':'Available mix','tracks':[{'videoId':'prepared-track'}]}]},1)
     page.set_viewport_size({'width':width,'height':900})
     page.goto(url+'/playlists')
@@ -119,8 +119,8 @@ def test_single_line_notice_with_sidebar_and_without_polling(
     with page.expect_response(lambda response: response.url.endswith('/storage-maintenance/status')) as initial:
         measured('navigation', page.goto, url + '/playlists')
     assert initial.value.json()['active']
-    served_css = page.request.get(url + '/static/storage-maintenance.css')
-    assert served_css.body() == (Path(app_module.__file__).parent / 'static/storage-maintenance.css').read_bytes()
+    served_css = page.request.get(url + '/static/app-styles.css')
+    assert served_css.body() == (Path(app_module.__file__).parent / 'static/app-styles.css').read_bytes()
     banner = page.locator('#storage-maintenance')
 
     def check_notice():

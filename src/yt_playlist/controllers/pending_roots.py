@@ -5,6 +5,7 @@ import threading
 import uuid
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class PendingRoots:
@@ -15,11 +16,14 @@ class PendingRoots:
     def capture(self, resolve, at, *, sql_only=False):
         identity = uuid.uuid4().hex
         marker = self.files.reserve(identity)
+        @finalizer
+        def publish_root():
+            with self.writer():
+                captured = resolve()
+                return captured, self.retain(identity, captured, at)
         try:
             with nullcontext() if sql_only else self.admission(blocking=False):
-                with self.writer():
-                    captured = resolve()
-                    retained = self.retain(identity, captured, at)
+                captured, retained = publish_root()
         except BaseException:
             marker.close(retired=True)
             raise

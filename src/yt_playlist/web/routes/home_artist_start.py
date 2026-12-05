@@ -13,11 +13,7 @@ class Selection(BaseModel):
 def build(ctx):
     router = APIRouter()
 
-    def trigger_refresh():
-        if ctx.rec_worker:
-            ctx.rec_worker.trigger_mode_refresh()
-
-    catalog = artist_start.ArtistCatalog(ctx.client_provider, trigger_refresh=trigger_refresh)
+    catalog = artist_start.ArtistCatalog(ctx.client_provider)
     store = ctx.store
 
     @router.get('/home/onboard/artists/search')

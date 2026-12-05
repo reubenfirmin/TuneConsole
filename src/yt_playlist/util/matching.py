@@ -1,3 +1,4 @@
+import math
 import re
 import unicodedata
 from rapidfuzz import fuzz
@@ -49,6 +50,19 @@ def recording_title(title: str) -> str:
     folded = unicodedata.normalize("NFKD", title).casefold()
     folded = "".join(c for c in folded if not unicodedata.combining(c))
     return _WS_RE.sub(" ", _PUNCT_RE.sub(" ", folded)).strip()
+
+
+def recording_duration_matches(expected, candidate):
+    """Use positive durations as supporting evidence for a recording match."""
+    def seconds(value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if number > 0 and math.isfinite(number) else None
+
+    expected, candidate = seconds(expected), seconds(candidate)
+    return not expected or not candidate or abs(expected - candidate) <= max(3, expected * .02)
 
 
 def is_remix(title: str) -> bool:

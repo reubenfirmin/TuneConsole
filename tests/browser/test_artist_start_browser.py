@@ -21,15 +21,13 @@ from tests.browser.quiet_action_support import (  # noqa: F401 - shared evidence
 
 @pytest.fixture
 def artist_flow_evidence(page, tmp_path):
-    from yt_playlist.web.fao_static import HOME_SHELL_SCRIPTS, HOME_SHELL_STYLES
+    from yt_playlist.web.fao_static import HOME_SHELL_SCRIPTS
 
     root = Path(__file__).resolve().parents[2]
     static = root / 'src/yt_playlist/web/static'
     assets = {name: (static / name).read_bytes() for name in (
-        'artist-start.js', 'artist-start.css', 'account-growth.js',
-        'account-growth.css')}
+        'artist-start.js', 'account-growth.js', 'app-styles.css')}
     script_paths = [static / (name + '.js') for name in HOME_SHELL_SCRIPTS]
-    style_paths = [static / (name + '.css') for name in HOME_SHELL_STYLES]
     paths = [root / name for name in (
         'src/yt_playlist/rec/artist_start.py',
         'src/yt_playlist/rec/onboarding.py',
@@ -44,9 +42,8 @@ def artist_flow_evidence(page, tmp_path):
         'src/yt_playlist/web/templates/home.html',
         'src/yt_playlist/web/templates/_partials/account_growth.html',
         'src/yt_playlist/web/templates/_partials/onboarding_start.html',
-    )] + [static / name for name in assets] + script_paths + style_paths + [Path(__file__).resolve()]
+    )] + [static / name for name in assets] + script_paths + [Path(__file__).resolve()]
     assets['home-shell.js'] = b'\n;\n'.join(path.read_bytes() for path in script_paths)
-    assets['home-shell.css'] = b'\n'.join(path.read_bytes() for path in style_paths)
     hashes = lambda: {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
                       for path in paths}
     report = {'status': 'incomplete', 'source_before': hashes(), 'served_assets': {},
@@ -122,7 +119,10 @@ def _save_artists(page, base, count):
 @pytest.mark.parametrize('width', [1440])
 @pytest.mark.parametrize('catalog_state', ['empty'])
 def test_required_picker_suggestions_spotify_draft_and_first_listen(
-        artist_app, store, page, width, catalog_state, tmp_path, artist_flow_evidence):
+        artist_app, store, page, width, catalog_state, tmp_path, artist_flow_evidence, pytestconfig):
+    artifacts = Path(pytestconfig.getoption('--output'))
+    artifacts.mkdir(parents=True, exist_ok=True)
+    artist_flow_evidence['report_path'] = str(artifacts / 'artist-first-listen-evidence.json')
     if catalog_state in ('partial_history', 'incidental_live', 'unread_albums'):
         from tests.test_artist_start import EmptyLibraryCatalog
         from yt_playlist.library.sync import sync_all
@@ -144,6 +144,22 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     page.route('https://example.com/**', lambda route: route.fulfill(
         path='src/yt_playlist/web/static/onboarding-albums.png', content_type='image/png'))
     page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
+    remote = {'started': False, 'sample': 0}
+
+    def start_video(route):
+        remote['started'] = True
+        route.fulfill(json={'ok': True, 'playback_id': 'artist-first-set'})
+
+    def video_state(route):
+        remote['sample'] += 1
+        route.fulfill(json={'connected': True, 'seen_at': remote['sample'],
+                            'playing': {'video_id': 'song00', 'playback_id': 'artist-first-set',
+                                        'paused': False, 'output_ready': True}
+                            if remote['started'] else None})
+
+    page.route(f'{artist_app}/play', start_video)
+    page.route('**/bridge/track-end', video_state)
+    page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     page.set_viewport_size({'width': width, 'height': 1000})
     page.goto(artist_app)
     from tests.browser.welcome_support import dismiss_welcome
@@ -175,27 +191,53 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     expect(page.get_by_role('button', name='Remove Artist 0', exact=True)).to_be_visible()
     expect(page.get_by_role('button', name='Remove Artist 1', exact=True)).to_be_visible()
     page.get_by_role('button', name='Choose Artist 2', exact=True).click()
-    page.get_by_role('button', name='Find my first set', exact=True).click()
+    find_first_set = page.get_by_role('button', name='Find my first set', exact=True)
+    expect(find_first_set.locator('svg')).to_have_count(0)
+    find_first_set.click()
     expect(page.get_by_role('button', name='Play my first set', exact=True)).to_be_visible()
     assert len(store.discovery.starter_artists()) == 3
-    assert store.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0] == (5 if catalog_state == 'incidental_live' else 0)
+    plays = store.history.play_events_since(0)
+    assert len(plays) == (5 if catalog_state == 'incidental_live' else 0)
     assert page.locator('body').evaluate('(body) => body.scrollWidth <= innerWidth')
     assert page.locator('.artist-start h2:visible').evaluate('(el) => getComputedStyle(el).textAlign') == 'left'
     expect(page.locator('.festival-intro-sub')).to_have_text('Your first set is ready')
     page.screenshot(path=tmp_path / f'artist-picks-{catalog_state}-{width}.png', full_page=True)
+    selected = page.get_by_role('button', name='Play my first set', exact=True).evaluate(
+        '''button => JSON.parse(button.closest('section').querySelector('[data-tracks]').dataset.tracks)''')
+    assert len(selected) == 12
+    assert len({track['video_id'] for track in selected}) == 12
+    expect(page.locator('#app-page')).to_have_css('opacity', '1')
+    page.screenshot(path=artifacts / 'artist-first-set-ready.png', full_page=True)
     page.get_by_role('button', name='Play my first set', exact=True).click()
     expect(page.get_by_role('heading', name='Your music is on its way.')).to_be_visible()
+    page.wait_for_function('''() => {
+        const state = window.playbackController.state();
+        return state?.entry.playlistId && !state.starting && state.paused === false;
+    }''')
+    playback = page.evaluate('window.playbackController.state()')
+    saved = store.playlists.device_playlist(playback['entry']['playlistId'])
+    assert [row['primary_video_id'] for row in saved['entries']] == [
+        track['video_id'] for track in selected]
+    assert [row['recording_id'] for row in saved['entries']] == [
+        store.tracks.recording_for_source(track['video_id']) for track in selected]
+    artist_flow_evidence['selected'] = selected
+    artist_flow_evidence['saved_entries'] = saved['entries']
+    artist_flow_evidence['playback'] = playback
+    expect(page.locator('#app-page')).to_have_css('opacity', '1')
+    page.screenshot(path=artifacts / 'artist-first-set-playing.png', full_page=True)
     assert page.url.rstrip('/') == artist_app
     page.reload()
     expect(page.get_by_role('heading', name='Your first set is waiting.')).to_be_visible()
     page.evaluate('window.artistDocument = document; window.artistMap = document.querySelector(".festival-map"); window.artistPlayer = document.querySelector(".global-now-playing")')
-    playing = {'connected': True, 'now_playing': {'video_id': 'song00', 'title': 'Song 0-0',
-               'artist': 'Artist 0', 'paused': False, 'playlist_ytm_id': 'PL_NEW_0'}}
-    page.evaluate('(data) => window.dispatchEvent(new CustomEvent("bridge-status", {detail:data}))', playing)
+    page.get_by_role('button', name='Play my first set', exact=True).click()
+    page.wait_for_function('''() => {
+        const state = window.playbackController.state();
+        return state?.entry.videoId === 'song00' && !state.starting && state.paused === false;
+    }''')
     expect(page.get_by_role('heading', name='Your first set is waiting.')).to_be_visible()
     # A playback snapshot alone cannot graduate setup before durable live evidence.
-    store.history.record_play_event(1, 'song 0-0|artist 0', 'song00', 1001, playlist_ytm_id='PL_NEW_0')
-    page.evaluate('(data) => window.dispatchEvent(new CustomEvent("bridge-status", {detail:data}))', playing)
+    store.history.record_play_event(1, 'song 0-0|artist 0', 'song00', 1001, context_choice=True)
+    page.evaluate('window.dispatchEvent(new CustomEvent("bridge-status", {detail:{connected:true}}))')
     expect(page.get_by_role('region', name='Festival roadmap', exact=True)).to_be_visible()
     first_set = page.locator('button.festival-first-set')
     expect(first_set).to_have_count(1)
@@ -234,5 +276,7 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
         starter: document.querySelector('#gen-onboard_library').getBoundingClientRect().toJSON()
     })''')
     page.screenshot(path=tmp_path / f'artist-first-listen-durable-{width}.png', full_page=True)
+    expect(page.locator('#app-page')).to_have_css('opacity', '1')
+    page.screenshot(path=artifacts / 'artist-first-listen-durable.png', full_page=True)
     assert not errors
     artist_flow_evidence['status'] = 'passed'

@@ -17,7 +17,7 @@ def isolated_genre_matcher(monkeypatch):
 def test_musicbrainz_remix_uses_only_its_recording_genre(monkeypatch, title, recording_genre):
     calls = []
 
-    def get(path, params):
+    def get(path, params, **kwargs):
         calls.append(path)
         if path == 'recording':
             return {'recordings': [{'id': 'mix', 'title': title, 'first-release-date': '1993',
@@ -26,23 +26,29 @@ def test_musicbrainz_remix_uses_only_its_recording_genre(monkeypatch, title, rec
             return {'genres': [{'name': recording_genre, 'count': 1}]} if recording_genre else {}
         raise AssertionError('A remix must not inherit the original artist genre')
 
-    monkeypatch.setattr(musicbrainz, '_get', get)
-    assert musicbrainz.enrich_full(title, 'Artist')[:3] == (recording_genre, '1993', 'mix')
+    monkeypatch.setattr(musicbrainz._iao, 'get', get)
+    assert musicbrainz.enrich_full(title, 'Artist')[:3] == ([recording_genre] if recording_genre else [], '1993', 'mix')
     assert calls == ['recording', 'recording/mix']
 
 
 @pytest.mark.parametrize('recording_genre', [None, 'Ambient'])
 def test_lastfm_remix_does_not_fall_back_to_artist_tags(monkeypatch, recording_genre):
+    calls = []
     def get(params):
-        assert params['method'] == 'track.getinfo'
-        return {'track': {'toptags': {'tag': [{'name': recording_genre}]}}} if recording_genre else {}
+        calls.append(params['method'])
+        if params['method'] == 'track.getinfo':
+            return {'track': {'name': 'Song (Club Mix)', 'artist': {'name': 'Artist'},
+                'toptags': {'tag': [{'name': recording_genre}]} if recording_genre else {}}}
+        assert params['method'] == 'track.gettoptags'
+        return {}
 
     monkeypatch.setattr(lastfm, '_get', get)
-    assert lastfm.enrich('Song (Club Mix)', 'Artist', 'key') == (recording_genre, None)
+    assert lastfm.enrich('Song (Club Mix)', 'Artist', 'key') == ([recording_genre] if recording_genre else [], None)
+    assert 'artist.gettoptags' not in calls
 
 
 @pytest.mark.parametrize('title', ['Song', 'Mixed Emotions'])
-def test_unremixed_song_can_still_use_artist_genre(monkeypatch, title):
+def test_unremixed_song_does_not_use_artist_genre(monkeypatch, title):
     calls = []
 
     def get(params):
@@ -50,16 +56,16 @@ def test_unremixed_song_can_still_use_artist_genre(monkeypatch, title):
         return {'toptags': {'tag': [{'name': 'Jazz'}]}} if params['method'] == 'artist.gettoptags' else {}
 
     monkeypatch.setattr(lastfm, '_get', get)
-    assert lastfm.enrich(title, 'Artist', 'key') == ('Jazz', None)
-    assert calls == ['track.getinfo', 'artist.gettoptags']
+    assert lastfm.enrich(title, 'Artist', 'key') == ([], None)
+    assert calls == ['track.getinfo']
 
 
-def test_discogs_original_recording_cannot_supply_remix_genre_or_year(monkeypatch):
+def test_discogs_original_recording_cannot_supply_remix_release_year(monkeypatch):
     monkeypatch.setattr(discogs, '_search', lambda *a: [
         {'id': 1, 'title': 'Artist - Song', 'genre': ['Rock'], 'year': 1970},
         {'id': 2, 'title': 'Artist - Song (Club Remix)', 'style': ['Deep House'], 'year': 2024},
     ])
     monkeypatch.setattr(discogs, '_get', lambda *a, **kw: {'tracklist': [{'title': 'Song'}],
                                                   'artists': [{'name': 'Artist'}]})
-    assert discogs.enrich('Song (Club Remix)', 'Artist') == ('Deep House', '2024')
+    assert discogs.enrich('Song (Club Remix)', 'Artist') == '2024'
 

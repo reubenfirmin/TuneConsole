@@ -48,10 +48,16 @@ def publish_live_mix_inputs(store, now=1000, count=4, *, tracks_per_lane=4, fres
 
 
 def publish_personal_album(store, now=1000, count=1):
+    from yt_playlist.core import album_choice_capture
+    from yt_playlist.rec.choice_evidence import freeze_context
     seed_catalog_track(store, 'album track|artist', 'Album track', 'Artist', video_id='album-track')
-    store.rec_proposals.put_proposals('album_prepared', {
-        'built_at': now, 'context': {}, 'items': [{
+    items = [{
             'browse_id': 'first-album' if index == 0 else f'next-album-{index}',
             'title': 'Your next record' if index == 0 else f'Another record {index}',
             'artist': 'Artist' if index == 0 else f'Another artist {index}',
-            'classification': 'discovery', 'score': .9, 'genre': 'Jazz'} for index in range(count)]}, now)
+            'classification': 'discovery', 'score': .9, 'genre': 'Jazz'} for index in range(count)]
+    payload = {'built_at': now, 'context': freeze_context(store, {}),
+               'album_pool': store.rec_ledger.evidence().artifact(album_choice_capture.pool(items))}
+    store.rec_proposals.put_proposals('album_prepared', payload, now)
+    from yt_playlist.library.onboarding_evidence import albums
+    albums(store, now, {**payload, 'items': items})

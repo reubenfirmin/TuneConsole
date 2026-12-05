@@ -4,21 +4,26 @@
   <h1>Taste Model</h1>
 </div>
 
-<div x-data="tastePage()" @hashchange.window="readHash()">
-  {{ tt.bar([('overview', 'Overview'), ('groups', 'Music groups'), ('experiment', 'Experiment'), ('profile', 'Taste profile'),
-             ('generated', 'Listening choices'),
-             ('recommendations', 'Recommendations'), ('learning', 'Recent & learning'),
-             ('health', 'Model health'), ('feedback', 'Feedback')]) }}
+<div x-data="tastePage()" @hashchange.window="readHash()" @resize.window="revealCurrentTab()">
+  {{ tt.bar([('overview', 'Overview'), ('groups', 'Music groups'), ('profile', 'Taste profile'),
+             ('vibes', 'Vibes'), ('generated', 'Listening choices'), ('learning', 'Recent & learning'),
+             ('patterns', 'Listening patterns'), ('health', 'Model health'), ('feedback', 'Feedback'),
+             ('settings', 'Settings'), ('experiment', 'Experiment')]) }}
 
-  {% for key, title in [('overview', 'Overview'), ('groups', 'music groups'), ('experiment', 'experiments'), ('profile', 'taste profile'),
-                         ('generated', 'listening choices'), ('recommendations', 'recommendations'),
-                         ('learning', 'recent listening and learning'), ('health', 'model health'),
-                         ('feedback', 'feedback')] %}
+  {% for key, title in [('overview', 'Overview'), ('groups', 'music groups'), ('profile', 'taste profile'),
+                         ('vibes', 'Vibes'), ('generated', 'listening choices'), ('learning', 'recent listening and learning'),
+                         ('patterns', 'listening patterns'), ('health', 'model health'), ('feedback', 'feedback'),
+                         ('settings', 'settings'), ('experiment', 'experiments')] %}
   <div {{ tt.panel(key) }}>
     <div class="taste-panel-content" hx-get="/taste/panels/{{ key }}" hx-trigger="intersect once, taste-retry" hx-swap="innerHTML settle:0ms"
-         hx-on::after-request="if(event.detail.elt === this &amp;&amp; !event.detail.successful) { this.querySelector('[role=status]').textContent = 'Could not load {{ title }}.'; this.querySelector('button').hidden = false; }">
-      <p class="section-note" role="status">Loading {{ title }}…</p>
-      <button type="button" class="btn-ghost btn-sm" hidden onclick="htmx.trigger(this.parentElement, 'taste-retry')">Try again</button>
+         hx-on::after-request="if(event.detail.elt === this &amp;&amp; (event.detail.xhr.status === 0 || event.detail.xhr.status >= 400)) {
+           const loading = this.querySelector(':scope > [data-taste-loading]');
+           const retry = this.querySelector(':scope > [data-taste-retry]');
+           if(loading) loading.hidden = true;
+           if(retry) retry.hidden = false;
+         }">
+      <p class="section-note" role="status" data-taste-loading>Loading {{ title }}…</p>
+      <button type="button" class="btn-ghost btn-sm" data-taste-retry hidden onclick="htmx.trigger(this.parentElement, 'taste-retry')">Try again</button>
     </div>
   </div>
   {% endfor %}
@@ -28,29 +33,28 @@
 function tastePage(){
   return {
     tab: 'overview',
-    tabs: ['overview', 'groups', 'experiment', 'profile', 'generated', 'recommendations', 'learning', 'health', 'feedback'],
-    recommendationTab: 'intro',
-    recommendationTabs: ['intro', 'main', 'genres', 'features'],
+    tabs: ['overview', 'groups', 'profile', 'vibes', 'generated', 'learning', 'patterns', 'health', 'feedback', 'settings', 'experiment'],
+    settingsTab: 'main',
+    settingsTabs: ['main', 'genres', 'features', 'learning', 'mix'],
     experimentTab: 'starting',
     experimentTabs: ['starting', 'preview'],
     init(){ this.readHash(); },
+    revealCurrentTab(){
+      this.$nextTick(() => revealTasteTab(document.getElementById('taste-' + this.tab + '-tab')));
+    },
     readHash(){
       var [topic, subtopic] = location.hash.slice(1).split('/');
-      if(topic === 'recommendations' && subtopic === 'preview'){
-        this.selectExperiment('preview');
-        return;
-      }
       if(!this.tabs.includes(topic)) return;
-      if(topic === 'recommendations')
-        this.recommendationTab = this.recommendationTabs.includes(subtopic) ? subtopic : 'intro';
+      if(topic === 'settings')
+        this.settingsTab = this.settingsTabs.includes(subtopic) ? subtopic : 'main';
       if(topic === 'experiment')
         this.experimentTab = this.experimentTabs.includes(subtopic) ? subtopic : 'starting';
       this.select(topic, false);
     },
-    selectRecommendation(topic){
-      if(!this.recommendationTabs.includes(topic)) return;
-      this.recommendationTab = topic;
-      this.select('recommendations');
+    selectSettings(topic){
+      if(!this.settingsTabs.includes(topic)) return;
+      this.settingsTab = topic;
+      this.select('settings');
     },
     selectExperiment(topic){
       if(!this.experimentTabs.includes(topic)) return;
@@ -60,16 +64,44 @@ function tastePage(){
     select(topic, updateHash = true){
       this.tab = topic;
       var subtopic = '';
-      if(topic === 'recommendations' && this.recommendationTab !== 'intro') subtopic = this.recommendationTab;
+      if(topic === 'settings' && this.settingsTab !== 'main') subtopic = this.settingsTab;
       if(topic === 'experiment' && this.experimentTab !== 'starting') subtopic = this.experimentTab;
       if(updateHash) history.replaceState(null, '', '#' + topic + (subtopic ? '/' + subtopic : ''));
       this.$nextTick(() => {
         var ids = ['taste-' + topic + '-tab'];
-        if(topic === 'recommendations') ids.push('taste-recommendation-' + this.recommendationTab + '-tab');
+        if(topic === 'settings') ids.push('taste-settings-' + this.settingsTab + '-tab');
         if(topic === 'experiment') ids.push('taste-experiment-' + this.experimentTab + '-tab');
         for(var id of ids) revealTasteTab(document.getElementById(id));
       });
     }
+  };
+}
+function musicGroups(){
+  return {
+    query: '', sortKey: 'size', sortDir: -1,
+    sortBy(key){
+      this.sortDir = this.sortKey === key ? -this.sortDir : key === 'name' ? 1 : -1;
+      this.sortKey = key;
+    },
+    sortDirection(key){
+      return this.sortKey === key ? (this.sortDir === 1 ? 'ascending' : 'descending') : null;
+    },
+    ind(key){
+      const direction = this.sortDirection(key);
+      return direction ? 'is-' + direction : '';
+    },
+    orderGroups(body){
+      const {sortKey, sortDir} = this;
+      const rows = Array.from(body.rows).sort((left, right) => {
+        const a = left.dataset, b = right.dataset;
+        const order = sortKey === 'name' ? a.name.localeCompare(b.name) : Number(a[sortKey]) - Number(b[sortKey]);
+        return order * sortDir || a.name.localeCompare(b.name);
+      });
+      body.append(...rows);
+    },
+    matchesGroup(row){
+      return row.dataset.search.includes(this.query.trim().toLocaleLowerCase());
+    },
   };
 }
 function revealTasteTab(button){
@@ -134,53 +166,104 @@ function learningRows(rows){
     }
   };
 }
-function learningCard(rows, kind = 'progress', maximum = 3){
+function learningCard(rows, kind = 'progress', weightRange = null){
   rows = rows.map(row => {
     if(kind === 'choices') return {...row, facet: row.mode_id, name: row.label,
       direction: row.picked ? 'chosen' : 'unchosen'};
     if(kind === 'sources') return {...row, facet: row.name, name: row.label,
-      percent: Math.max(0, Math.min(100, row.weight / maximum * 100)),
       direction: row.weight > 1.005 ? 'boost' : row.weight < .995 ? 'reduction' : 'neutral'};
     if(kind === 'changes') return {...row, facet: row.id};
     return row;
   });
   var browser = learningRows(rows);
   Object.defineProperties(browser, {
-    current: {get(){ return this.rows.find(row => row.facet === this.selected) || null; }},
+    current: {get(){ return this.rows.find(row => row.facet === this.selected) || this.visible[0] || null; }},
     emptyTitle: {get(){
-      if(this.query.trim()) return kind === 'progress' ? 'No matching preference' : 'No matching entry';
+      if(this.query.trim()) return 'No matches';
       if(kind === 'choices') return this.filter === 'chosen' ? 'No groups chosen yet' : this.filter === 'unchosen' ? 'No unchosen groups' : 'No mix choices yet';
-      if(kind === 'sources') return this.filter === 'boost' ? 'No sources above neutral' : this.filter === 'reduction' ? 'No sources below neutral' : 'No sources yet';
-      if(kind === 'changes') return this.filter === 'boost' ? 'No recorded boost steps' : this.filter === 'reduction' ? 'No recorded reduction steps' : 'No saved changes yet';
-      return this.filter === 'boost' ? 'No boosts building' : this.filter === 'reduction' ? 'No reductions building' : 'No evidence yet';
+      if(kind === 'sources') return this.filter === 'boost' ? 'No categories boosted' : this.filter === 'reduction' ? 'No categories reduced' : 'No categories yet';
+      if(kind === 'changes') return this.filter === 'boost' ? 'No recorded boosts' : this.filter === 'reduction' ? 'No recorded reductions' : 'No saved changes yet';
+      return this.filter === 'boost' ? 'No activity toward more' : this.filter === 'reduction' ? 'No activity toward less' : 'No listening or choices yet';
     }}
   });
-  browser.selected = rows.length ? rows[0].facet : null;
-  browser.selectFirst = function(){ this.selected = this.visible.length ? this.visible[0].facet : null; };
+  browser.selected = null;
+  browser.selectFirst = function(){ this.selected = null; };
+  function multiplier(value){ return '×' + value.toFixed(2); }
+  function votes(row){ return Number(Math.abs(row.score).toFixed(2)); }
+  var totalPicks = rows.reduce((total, row) => total + (row.picked || 0), 0);
+  browser.dialAvailable = function(row){ return kind !== 'progress' || row.support_percent != null; };
+  browser.dialFraction = function(row){
+    if(kind === 'progress') return row.support_percent / 100;
+    // A pick may have no matching recorded offer, so picked/offered is not a valid scale.
+    if(kind === 'choices') return totalPicks ? row.picked / totalPicks : 0;
+    var value = kind === 'sources' ? row.weight : row.new_weight;
+    return Math.max(0, Math.min(1, (value - weightRange.min) / (weightRange.max - weightRange.min)));
+  };
+  browser.dialValue = function(row){
+    if(kind === 'progress') return Math.round(row.support_percent) + '%';
+    if(kind === 'choices') return row.picked;
+    return multiplier(kind === 'sources' ? row.weight : row.new_weight);
+  };
+  browser.dialLabel = function(row){
+    if(kind === 'progress') return votes(row) + ' of ' + row.support_capacity + ' daily votes';
+    if(kind === 'choices') return 'mix selections';
+    return kind === 'sources' ? 'current source weight' : 'weight saved then';
+  };
+  browser.dialDetail = function(row){
+    if(kind === 'progress'){
+      var dayWord = count => count === 1 ? 'day' : 'days';
+      return row.days + ' activity ' + dayWord(row.days) + ' · ' + row.deliberate_days + ' ' +
+        dayWord(row.deliberate_days) + ' with a like or confirmed/repeated choice';
+    }
+    if(kind === 'choices') return row.picked + ' selected · ' + row.offered + ' offered · ' + totalPicks + ' selections overall';
+    return 'Neutral ' + multiplier(1) + ' · range ' + multiplier(weightRange.min) + ' to ' + multiplier(weightRange.max);
+  };
+  browser.selectedReading = function(row){
+    if(kind === 'progress' && row.last_day) return 'Last activity ' + row.last_day;
+    if(kind === 'changes') return row.direction === 'boost' ? 'Boost step' : row.direction === 'reduction' ? 'Reduction step' : 'Saved step';
+    if(kind === 'sources') return row.direction === 'boost' ? 'More from this category' : row.direction === 'reduction' ? 'Less from this category' : 'Neutral balance';
+    return this.reading(row);
+  };
   browser.reading = function(row){
-    if(!row) return '—';
-    if(kind === 'choices') return row.picked.toLocaleString();
-    if(kind === 'sources') return '×' + row.weight.toFixed(2);
-    if(kind === 'changes') return '×' + row.new_weight.toFixed(2);
-    return row.percent + '%';
+    if(kind === 'choices') return row.picked + ' selected';
+    if(kind === 'sources') return multiplier(row.weight);
+    if(kind === 'changes') return multiplier(row.new_weight);
+    if(row.weight == null) return 'Earlier listening and choices';
+    return votes(row) + ' retained votes · ' +
+      (row.direction === 'boost' ? 'More' : row.direction === 'reduction' ? 'Less' : 'Balanced');
   };
-  browser.direction = function(row){
-    if(!row) return this.query.trim() || this.filter !== 'all' ? 'Try another search or filter' :
-      kind === 'progress' ? 'Listening and feedback build evidence here' : kind === 'choices' ? 'Choose a mix on Home to start' : 'Completed learning steps will appear here';
-    if(kind === 'choices') return row.offered ? row.picked + ' selected · ' + row.offered + ' offered' : 'Waiting for an offer before these choices affect mixes';
-    if(kind === 'sources') return row.direction === 'boost' ? 'Favors this source' : row.direction === 'reduction' ? 'Less of this source' : 'Neutral balance';
-    if(kind === 'changes') return row.direction === 'boost' ? 'Boost step' : row.direction === 'reduction' ? 'Reduction step' : 'Neutral step';
-    return row.direction === 'boost' ? 'Evidence toward a boost' : row.direction === 'reduction' ? 'Evidence toward a reduction' : 'No change building';
+  browser.reason = function(row){
+    if(kind === 'choices') return row.picked + ' selected · ' + row.offered + ' offered';
+    if(kind === 'sources'){
+      if(row.session) return 'Adjusted for this session.';
+      if(!row.has_record) return 'Default recommendation setting.';
+      return 'Saved at ' + multiplier(row.saved_weight) + '. Returns toward the default over time.';
+    }
+    if(kind === 'changes'){
+      var effect = row.direction === 'boost' ? 'Boost' : row.direction === 'reduction' ? 'Reduction' : 'Unchanged';
+      var support = row.dated ? ' Evidence score: ' + Number(row.support.toFixed(3)) + '.' : '';
+      return row.source + '. ' + effect + ' of ' + multiplier(row.factor) + ' at the time of this change.' + support;
+    }
+    return row.reason;
   };
-  browser.entryDirection = function(row){
-    if(kind === 'choices') return row.offered + ' offered';
-    if(kind === 'sources') return row.direction === 'boost' ? 'More' : row.direction === 'reduction' ? 'Less' : 'Neutral';
-    return row.direction === 'boost' ? 'Boost' : row.direction === 'reduction' ? 'Reduce' : 'Balanced';
+  browser.dateValue = function(row){
+    return row.last_day || (row.updated_at == null ? null : new Date(row.updated_at * 1000).toISOString());
   };
-  browser.axisName = function(row){ return ({artist: 'Artist', genre: 'Genre', era: 'Era'})[row.axis] || 'Preference'; };
   browser.updatedDate = function(row){
-    if(row.updated_at == null) return kind === 'sources' ? (row.has_record ? 'Saved date unavailable' : 'No adjustment recorded') : 'Update time unavailable';
-    return (kind === 'changes' ? this.axisName(row) + ' · ' : 'Updated ') + learningDate(row.updated_at);
+    if(row.last_day) return 'Last activity ' + row.last_day;
+    if(row.updated_at == null) return kind === 'sources' && !row.has_record ? 'No adjustment recorded' : '';
+    var axis = ({artist: 'Artist', genre: 'Genre', era: 'Era'})[row.axis];
+    return (kind === 'changes' && axis ? axis + ' · ' : '') + learningDate(row.updated_at);
+  };
+  browser.facetEvidence = function(details, facet, through){
+    var result = details.querySelector('.learning-facet-result');
+    if(!details.open || result.dataset.state) return;
+    result.dataset.state = 'loading';
+    result.textContent = 'Loading listening and choices…';
+    var query = new URLSearchParams({facet, through});
+    htmx.ajax('GET', '/taste/learning/evidence?' + query, {target: result, swap: 'innerHTML'})
+      .then(() => { result.dataset.state = 'loaded'; })
+      .catch(() => { delete result.dataset.state; result.textContent = 'Close and reopen to try again.'; });
   };
   return browser;
 }
@@ -201,14 +284,14 @@ function resetKnob(btn){
 }
 document.body.addEventListener('htmx:afterRequest', function(event){
   var path = event.detail.requestConfig && event.detail.requestConfig.path;
-  if(!['/taste/param', '/taste/weight', '/taste/reset-param'].includes(path)) return;
-  var learning = event.detail.elt && event.detail.elt.closest('#taste-learning-panel');
-  if(event.detail.successful && learning)
+  if(!['/taste/param', '/taste/weight', '/taste/genre-preference', '/taste/reset-param'].includes(path)) return;
+  var learning = event.detail.elt && event.detail.elt.closest('#taste-settings-learning-panel');
+  if(event.detail.successful && learning && document.getElementById('taste-learning-readings'))
     htmx.ajax('GET', '/taste/panels/learning', {target: '#taste-learning-readings', select: '#taste-learning-readings', swap: 'outerHTML'});
-  var generated = event.detail.elt && event.detail.elt.closest('#taste-generated-panel');
-  var status = document.getElementById(generated ? 'taste-generated-save-status' : learning ? 'taste-learning-save-status' : 'taste-save-status');
+  var mix = event.detail.elt && event.detail.elt.closest('#taste-settings-mix-panel');
+  var status = document.getElementById(mix ? 'taste-mix-save-status' : learning ? 'taste-learning-save-status' : 'taste-save-status');
   if(status) status.textContent = event.detail.successful
-    ? (generated ? 'Change saved. This source weight will be used when the candidate pool next refreshes.' : learning ? 'Change saved.' : 'Change saved. Check your picks in Experiment.')
+    ? (mix ? 'Change saved. This source weight will be used when the candidate pool next refreshes.' : learning ? 'Change saved.' : 'Change saved. Check your picks in Experiment.')
     : 'This change could not be saved. Reload the page to see your saved settings, then try again.';
 });
 function markWeightSaved(control){

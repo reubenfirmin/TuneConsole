@@ -1,4 +1,8 @@
-"""Measure serving-lock waits without importing connection or cancellation owners."""
+"""Measure connection-lock contention; scheduling belongs to WorkerCoordinator.
+
+There is no request/worker priority gate or scheduler wait inside this lock.
+Record actual lock acquisition time without introducing admission machinery.
+"""
 from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
@@ -11,25 +15,10 @@ from yt_playlist.core.work_diagnostics import current_phase
 logger = logging.getLogger("yt_playlist.database")
 SLOW_LOCK_SECONDS = .1
 _operation = ContextVar("tuneconsole_database_operation", default="direct")
-_lock_timing = ContextVar("tuneconsole_lock_timing", default=None)
-
-
-@contextmanager
-def cooperative_lock_yield():
-    """Attribute only scheduler condition waits to the current lock acquisition."""
-    timing = _lock_timing.get()
-    if timing is None:
-        yield
-        return
-    started = monotonic()
-    try:
-        yield
-    finally:
-        timing[0] += monotonic() - started
 
 
 class LockWaitDiagnostics:
-    """Per-serving-lock, bounded background summaries; foreground and failures stay immediate."""
+    """Bounded background summaries; foreground and failures stay immediate."""
 
     def __init__(self, *, interval=60., max_groups=32):
         self.interval, self.max_groups = interval, max_groups
@@ -37,9 +26,9 @@ class LockWaitDiagnostics:
         self.started = None
         self.groups = {}
 
-    def record(self, wait, yielded, outcome, *, background):
+    def record(self, wait, outcome, *, background):
         now = monotonic()
-        interesting = wait + yielded >= SLOW_LOCK_SECONDS or outcome in {'failed', 'cancelled'}
+        interesting = wait >= SLOW_LOCK_SECONDS or outcome in {'failed', 'cancelled'}
         started = self.started
         if not interesting and (started is None or now - started < self.interval):
             return
@@ -49,8 +38,7 @@ class LockWaitDiagnostics:
                 return
             operation, phase = _operation.get(), current_phase()
             logger.debug('Database lock acquisition: operation=%s phase=%s background=%s '
-                         'wait=%.3fs yield=%.3fs outcome=%s', operation, phase, background,
-                         wait, yielded, outcome)
+                         'wait=%.3fs outcome=%s', operation, phase, background, wait, outcome)
             warn = wait >= SLOW_LOCK_SECONDS or outcome in {'failed', 'cancelled'}
             if background and outcome == 'ok':
                 if self.started is None:
@@ -59,20 +47,17 @@ class LockWaitDiagnostics:
                 if key not in self.groups and len(self.groups) >= self.max_groups:
                     key = 'other', 'other'
                 stats = self.groups.setdefault(key, dict(count=0, wait_total=0., wait_max=0.,
-                    yield_total=0., yield_max=0., warned_wait=0.))
+                    warned_wait=0.))
                 stats['count'] += 1
                 stats['wait_total'] += wait
                 stats['wait_max'] = max(stats['wait_max'], wait)
-                stats['yield_total'] += yielded
-                stats['yield_max'] = max(stats['yield_max'], yielded)
                 # First real contention and each doubling remain actionable within the interval.
                 warn = warn and wait >= max(SLOW_LOCK_SECONDS, 2 * stats['warned_wait'])
                 if warn:
                     stats['warned_wait'] = wait
             if warn:
                 logger.warning('Slow database lock wait: operation=%s phase=%s elapsed=%.3fs '
-                               'yield=%.3fs outcome=%s background=%s', operation, phase,
-                               wait, yielded, outcome, background)
+                               'outcome=%s background=%s', operation, phase, wait, outcome, background)
 
     def flush(self, *, force=False):
         with self._lock:
@@ -83,9 +68,9 @@ class LockWaitDiagnostics:
             return
         for (operation, phase), stats in self.groups.items():
             logger.info('Database lock summary: interval=%.1fs operation=%s phase=%s outcome=ok '
-                        'count=%d wait_total=%.3fs wait_max=%.3fs yield_total=%.3fs yield_max=%.3fs',
+                        'count=%d wait_total=%.3fs wait_max=%.3fs',
                         now - self.started, operation, phase, stats['count'], stats['wait_total'],
-                        stats['wait_max'], stats['yield_total'], stats['yield_max'])
+                        stats['wait_max'])
         self.groups.clear()
         self.started = None
 
@@ -110,8 +95,6 @@ def _outcome(error):
 
 def database_lock_wait(acquire, *args, background=False, diagnostics=None):
     started = monotonic()
-    timing = [0.]
-    token = _lock_timing.set(timing)
     error = None
     acquired = False
     try:
@@ -122,9 +105,7 @@ def database_lock_wait(acquire, *args, background=False, diagnostics=None):
         raise
     finally:
         elapsed = monotonic() - started
-        _lock_timing.reset(token)
-        yielded = min(elapsed, timing[0])
         outcome = _outcome(error) if error is not None or acquired else "busy"
         if diagnostics is None:
             diagnostics = LockWaitDiagnostics()
-        diagnostics.record(elapsed - yielded, yielded, outcome, background=background)
+        diagnostics.record(elapsed, outcome, background=background)

@@ -1,13 +1,116 @@
 """Canonical artist references, ordered credits, and name lookup for display boundaries."""
 from contextlib import contextmanager
+import json
 
-from yt_playlist.core import artist_credits, artists
-from yt_playlist.core.artist_keys import canonical_id
-from yt_playlist.core.catalog_query import LIBRARY_RECORDINGS_SQL
+from yt_playlist.repos import artist_credit_storage as artist_credits
+from yt_playlist.repos import artist_catalog as artists
+from yt_playlist.repos.artist_keys import canonical_id
+from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL, enrichment_recordings_sql
+from yt_playlist.repos import worker_settings
+from yt_playlist.repos import catalog_grooming
 from yt_playlist.repos.base import Repo, lookup_read, synchronized, snapshot_read
 
 
+def _credit_rows(rows):
+    return [{**dict(row), 'browse_ids': sorted(json.loads(row['browse_ids']))} for row in rows]
+
+
 class ArtistRepo(Repo):
+    def _groom_subject(self, identity):
+        candidates = {identity}
+        candidates.update(row[0] for row in self.conn.execute('''
+            WITH aliases AS MATERIALIZED (
+                SELECT artist_id,groom_artist_name(alias) AS name FROM artist_aliases)
+            SELECT DISTINCT COALESCE(a.redirect_artist_id,a.id)
+            FROM aliases own JOIN aliases peer ON peer.name=own.name AND own.name<>''
+            JOIN artists a ON a.id=peer.artist_id
+            WHERE own.artist_id=?
+        ''', (identity,)))
+        placeholders = ','.join('?' for _ in candidates)
+        bindings = {}
+        for row in self.conn.execute(f'''
+            SELECT a.id,a.contextual_credit,p.provider,p.provider_id
+            FROM artists a JOIN artist_provider_ids p ON p.artist_id=a.id
+            WHERE a.id IN ({placeholders}) AND a.redirect_artist_id IS NULL
+            ORDER BY a.id,p.provider,p.provider_id
+        ''', sorted(candidates)):
+            artist = bindings.setdefault(row['id'], {'id': row['id'],
+                'ambiguous': bool(row['contextual_credit']), 'providers': []})
+            artist['providers'].append([row['provider'], row['provider_id']])
+        return {'artist_id': identity, 'artists': list(bindings.values())}
+
+    def next_groom_subject(self, now, *, independent_only=False):
+        """Names select investigation candidates; explicit provider links judge them."""
+        with self._store.read_snapshot() as snapshot:
+            reader = type(self)(snapshot.store)
+            state = json.loads(worker_settings.read(reader.conn, 'catalog_artist_identity_sweep', '{}'))
+            cursor, next_at = ('independent_cursor', 'independent_next_at') if independent_only else ('cursor', 'next_at')
+            if now < state.get(next_at, 0):
+                return None
+            scope = enrichment_recordings_sql(
+                'SELECT id,identity_key FROM recordings WHERE id=s.recording_id')
+            independent = '''JOIN artist_provider_ids available
+                ON available.artist_id IN (a.id,other.id)
+                AND available.provider IN ('musicbrainz','discogs')''' if independent_only else ''
+            row = reader.conn.execute(f'''
+                WITH aliases AS MATERIALIZED (
+                    SELECT artist_id,groom_artist_name(alias) AS name FROM artist_aliases)
+                SELECT DISTINCT a.id FROM artists a
+                JOIN aliases own ON own.artist_id=a.id
+                JOIN aliases peer ON peer.name=own.name AND own.name<>''
+                JOIN artists other ON other.id=peer.artist_id
+                {independent}
+                JOIN entry_artists c ON c.artist_id=a.id
+                JOIN track_sources s ON s.id=c.entry_id
+                WHERE a.id>? AND a.redirect_artist_id IS NULL AND a.provisional=0
+                  AND a.contextual_credit=0 AND other.redirect_artist_id IS NULL
+                  AND other.id<>a.id AND other.provisional=0 AND other.contextual_credit=0
+                  AND EXISTS (SELECT 1 FROM ({scope}))
+                ORDER BY a.id LIMIT 1
+            ''', (0 if next_at in state else state.get(cursor, 0),)).fetchone()
+            if row is None:
+                state.pop(cursor, None)
+                state[next_at] = now + 3600
+
+                def save_checkpoint():
+                    with self._lock:
+                        worker_settings.save(self.conn, 'catalog_artist_identity_sweep', json.dumps(state))
+
+                snapshot.publish(save_checkpoint)
+                return None
+            return reader._groom_subject(row[0])
+
+    @synchronized
+    def groom_subject_unchanged(self, subject):
+        return self._groom_subject(subject['artist_id']) == subject
+
+    @synchronized
+    def finish_groom_subject(self, subject, *, independent_only=False):
+        with self.conn.atomic(join=True):
+            state = json.loads(worker_settings.read(self.conn, 'catalog_artist_identity_sweep', '{}'))
+            cursor, next_at = ('independent_cursor', 'independent_next_at') if independent_only else ('cursor', 'next_at')
+            state.pop(next_at, None)
+            state[cursor] = subject['artist_id']
+            worker_settings.save(self.conn, 'catalog_artist_identity_sweep',
+                                 json.dumps(state))
+
+    @synchronized
+    def move_provider_ids(self, previous, target):
+        self.conn.execute('UPDATE artist_provider_ids SET artist_id=? WHERE artist_id=?', (target, previous))
+
+    @synchronized
+    def queue_version_groom(self, identity):
+        first = self.conn.execute('''
+            SELECT MIN(s.recording_id) FROM entry_artists c
+            JOIN track_sources s ON s.id=c.entry_id WHERE c.artist_id=?
+        ''', (identity,)).fetchone()[0]
+        if first is None:
+            return
+        state = catalog_grooming._state(self.conn)
+        state['version_cursor'] = min(state.get('version_cursor', first - 1), first - 1)
+        state.update(song_versions_done=False, album_done=False)
+        worker_settings.save(self.conn, catalog_grooming.STATE, json.dumps(state))
+
     @contextmanager
     def transaction(self):
         with self._lock:
@@ -67,6 +170,19 @@ class ArtistRepo(Repo):
         return dict(self.conn.execute('SELECT provider,provider_id FROM artist_provider_ids WHERE artist_id=?',
                                       (identity,)))
 
+    @lookup_read
+    def enrichment_artist_inputs(self, entry_id, recording_mbid):
+        """Known primary credit for this exact current recording, without a name search."""
+        return [dict(row) for row in self.conn.execute('''
+            SELECT a.name,a.contextual_credit,p.provider,p.provider_id
+            FROM track_sources e JOIN recordings r ON r.id=e.recording_id
+            JOIN entry_artists c ON c.entry_id=e.id AND c.position=0
+            JOIN artists original ON original.id=c.artist_id
+            JOIN artists a ON a.id=COALESCE(original.redirect_artist_id,original.id)
+            JOIN artist_provider_ids p ON p.artist_id=a.id
+            WHERE e.id=? AND r.effective_mb_recording_id=?
+        ''', (entry_id, recording_mbid))]
+
     @synchronized
     def create(self, name, *, provisional):
         return self.conn.execute('INSERT INTO artists(name,provisional) VALUES (?,?)',
@@ -120,9 +236,9 @@ class ArtistRepo(Repo):
             artists.mark_ambiguity(self.conn, identity)
 
     @synchronized
-    def reconcile_identity(self, previous, target, source, now):
+    def reconcile_identity(self, previous, target, source, now, *, redirect_source=None):
         with self.conn.atomic(join=True):
-            artists.redirect(self.conn, previous, target, source, now)
+            artists.redirect(self.conn, previous, target, redirect_source or source, now)
             artist_credits.reconcile_current(self.conn, previous, target, source, now)
             self.conn.execute('UPDATE album_artists SET artist_id=? WHERE artist_id=?', (target, previous))
             self.conn.execute('INSERT OR IGNORE INTO artist_aliases SELECT ?,alias,source FROM artist_aliases WHERE artist_id=?',
@@ -141,11 +257,16 @@ class ArtistRepo(Repo):
             f'SELECT * FROM {self.entry_artists_table} WHERE entry_id=? ORDER BY position', (entry_id,))]}
 
     @synchronized
-    def store_credit(self, entry_id, credit, source, now, *, delivery_key=None, metadata_delivery_id=None):
+    def credit_observation_count(self, entry_id):
+        return self.conn.execute(
+            'SELECT count(*) FROM artist_credit_observations WHERE entry_id=?', (entry_id,)).fetchone()[0]
+
+    @synchronized
+    def store_credit(self, entry_id, credit, source, now, *, delivery_key=None):
         with self.conn.atomic(join=True):
             version = artist_credits.intern(self.conn, credit)
             observation, select = artist_credits.capture(self.conn, entry_id, version, source, now,
-                delivery_key=delivery_key, metadata_delivery_id=metadata_delivery_id)
+                delivery_key=delivery_key)
             if select:
                 artist_credits.select(self.conn, entry_id, observation)
 
@@ -164,19 +285,21 @@ class ArtistRepo(Repo):
 
     @synchronized
     def album_credits(self, browse_id):
-        return [dict(row) for row in self.conn.execute(
-            'SELECT aa.*,a.name,ap.provider_id browse_id FROM album_provider_ids p '
+        # Provider aliases belong to one artist, not additional credit positions.
+        # Keep their lookup scalar so identity grooming cannot multiply credits.
+        return _credit_rows(self.conn.execute(
+            'SELECT aa.*,a.name,(SELECT json_group_array(provider_id) FROM artist_provider_ids '
+            "WHERE artist_id=a.id AND provider='youtube') browse_ids FROM album_provider_ids p "
             'JOIN album_artists aa ON aa.album_id=p.album_id JOIN artists a ON a.id=aa.artist_id '
-            "LEFT JOIN artist_provider_ids ap ON ap.artist_id=a.id AND ap.provider='youtube' "
-            "WHERE p.provider='youtube' AND p.provider_id=? ORDER BY aa.position", (browse_id,))]
+            "WHERE p.provider='youtube' AND p.provider_id=? ORDER BY aa.position", (browse_id,)))
 
     @synchronized
     def track_credits(self, entry_id):
-        return [dict(r) for r in self.conn.execute(
-            f'SELECT ta.*,a.name,ap.provider_id browse_id FROM {self.entry_artists_table} ta '
-            'JOIN artists a ON a.id=ta.artist_id LEFT JOIN artist_provider_ids ap '
-            "ON ap.artist_id=a.id AND ap.provider='youtube' WHERE entry_id=? ORDER BY position",
-            (entry_id,))]
+        return _credit_rows(self.conn.execute(
+            'SELECT ta.*,a.name,(SELECT json_group_array(provider_id) FROM artist_provider_ids '
+            "WHERE artist_id=a.id AND provider='youtube') browse_ids "
+            f'FROM {self.entry_artists_table} ta JOIN artists a ON a.id=ta.artist_id '
+            'WHERE entry_id=? ORDER BY position', (entry_id,)))
 
     @synchronized
     def video_credits(self, video_id):

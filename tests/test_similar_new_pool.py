@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from yt_playlist.rec import embed, embedding_vectors as vectors
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
+from tests.recommendation_support import mark_video_unavailable
 
 SEED = "painkiller|judas priest"
 
@@ -73,32 +74,30 @@ def test_modal_renders_a_neighbour_that_only_exists_in_the_new_pool(store, monke
     assert tid is not None and seed_key
 
 
-def test_similar_modal_uses_an_available_discovery_upload_or_skips_the_recording(store, monkeypatch):
+def test_similar_modal_uses_an_available_discovery_video_or_skips_the_recording(store, monkeypatch):
     account = store.accounts.upsert_account('main', None, True)
     store.tracks.upsert_track('seed-video', 'Seed', 'Seed Artist', None, 240)
     preferred, other = [store.discovery.upsert_discovered_track(
         f'{title.lower()}|artist', video, title, 'Artist', None, None, 'Metal', None, None, 1000.)
         for video, title in [('preferred-video', 'Favorite'), ('other-video', 'Other')]]
     representative = store.discovery.discovered_tracks_by_keys([preferred])[preferred]
-    store.tracks.upsert_track('alternate-video', 'Favorite (alternate upload)', 'Artist', library=False)
+    store.tracks.upsert_track('alternate-video', 'Favorite (alternate video)', 'Artist', library=False)
     store.tracks.associate_youtube_item('alternate-video', representative['recording_id'], source='verified',
                                         evidence={'isrc': 'same recording'}, now=1000., same_recording=True)
     monkeypatch.setattr(embed, 'track_neighbors', lambda store, key, topn: [(preferred, .9), (other, .8)])
     client = TestClient(create_app(store, lambda: {account: FakeClient()}, now_fn=lambda: 1000.),
                         base_url='http://127.0.0.1')
 
-    def offered_uploads():
+    def offered_videos():
         response = client.get('/track/seed-video/similar')
         assert response.status_code == 200
-        return re.findall(r'music\.youtube\.com/watch\?v=([^"&]+)', response.text)
+        return re.findall(r'tcPlaySong\(\{[^}]*"video_id": "([^"]+)"', response.text)
 
-    assert offered_uploads() == ['preferred-video', 'other-video']
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='preferred-video'")
-    assert offered_uploads() == ['alternate-video', 'other-video']
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='alternate-video'")
-    assert offered_uploads() == ['other-video']
+    assert offered_videos() == ['preferred-video', 'other-video']
+    mark_video_unavailable(store, 'preferred-video', now=1000.)
+    assert offered_videos() == ['alternate-video', 'other-video']
+    mark_video_unavailable(store, 'alternate-video', now=1000.)
+    assert offered_videos() == ['other-video']
 
 
 def test_similar_modal_uses_artist_credits_when_the_seed_has_no_vectors(store):

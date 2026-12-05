@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from tests.radio_session_support import poc, play
-from yt_playlist.core import radio_storage
-from yt_playlist.web.radio_persistence import migrate
+from yt_playlist.repos import radio_storage
+from yt_playlist.web.radio_persistence import decode
 from yt_playlist.web.radio_edits import AppendOperation
 from yt_playlist.web.radio_playlist_io import PlaylistChanged, PlaylistPending, RadioPlaylistIO
 from yt_playlist.web.radio_playlist_tail import RadioPlaylistTail, TailView
@@ -32,24 +32,15 @@ def test_lifecycle_rejects_restarting_a_stopped_session():
         s.move(Phase.APPENDING)
 
 
-@pytest.mark.parametrize(("changes", "phase"), [
-    ({}, Phase.PLAYING), ({"initial_tracks": [{}]}, Phase.PREPARING),
-    ({"pending": {"video_id": "pending"}}, Phase.APPENDING),
-    ({"replacement": {"slot": 1}}, Phase.REPLACING),
-    ({"pending": {}, "halted": True}, Phase.CONFLICT),
-    ({"stopped": True, "halted": True}, Phase.STOPPED),
-])
-def test_legacy_flags_have_explicit_migration_precedence(changes, phase):
-    old = {"version": 1, **changes}
-    assert migrate(old)["phase"] == phase
-    assert old["version"] == 1
+def test_checkpoint_rejects_unsupported_version():
     with pytest.raises(ValueError, match="Unsupported"):
-        migrate({"version": 9000})
+        decode({"version": 1})
+    with pytest.raises(ValueError, match="Unsupported"):
+        decode({"version": 9000})
 
 
-@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("replacement", [False, True])
-def test_restart_checks_an_uncertain_write_before_sending_another(poc, monkeypatch, version, replacement):
+def test_restart_checks_an_uncertain_write_before_sending_another(poc, monkeypatch, replacement):
     c, remote, *_ = poc
     with c.launch_request('restorable-launch') as launch:
         c.start(launch=launch)
@@ -71,9 +62,6 @@ def test_restart_checks_an_uncertain_write_before_sending_another(poc, monkeypat
     assert c.session.phase == phase
     saved = c.persistence.load()
     assert saved["phase"] == phase
-    saved["version"] = version
-    if version == 1:
-        saved.pop("phase")
     with c.ctx.store.conn:
         radio_storage.save(c.ctx.store.conn, saved, expected=c.persistence.revision)
     remote.after_add = lambda: None
@@ -90,28 +78,24 @@ def test_restart_checks_an_uncertain_write_before_sending_another(poc, monkeypat
     assert len(remote.adds) == before + 1
     assert [t["video_id"] for t in restored.session.tracks] == remote.ids
     assert restored.session.tracks[0]["video_id"] == "v1"
-    if version == 1:
-        # Cancel can reach a restarted process while another launch already
-        # owns admission. Persist the old owner's cancellation without
-        # restoring its playback or cancelling that new request.
-        deferred = PlaylistRadio(c.ctx)
-        with deferred.launch_request('pending-new-launch') as pending:
-            deferred.stop(launch_id='restorable-launch')
-            assert deferred.session is None and not pending.cancelled.is_set()
+    # Cancel can reach a restarted process while another launch already
+    # owns admission. Persist the old owner's cancellation without
+    # restoring its playback or cancelling that new request.
+    deferred = PlaylistRadio(c.ctx)
+    with deferred.launch_request('pending-new-launch') as pending:
+        deferred.stop(launch_id='restorable-launch')
+        assert deferred.session is None and not pending.cancelled.is_set()
 
-            def cancelled_read(*args, **kwargs):
-                pytest.fail('Restored a cancelled launch through a remote playlist read')
+        def cancelled_read(*args, **kwargs):
+            pytest.fail('Restored a cancelled launch through a remote playlist read')
 
-            monkeypatch.setattr(remote, 'get_playlist', cancelled_read)
-            deferred.join()
-            assert deferred.session is None and not pending.cancelled.is_set()
-            checkpoint = deferred.persistence.load()
-            assert checkpoint['launch_id'] == 'restorable-launch'
-            assert checkpoint['stopped'] and checkpoint['phase'] == Phase.STOPPED
-            assert len(remote.adds) == before + 1
-    else:
-        restored.stop(launch_id='restorable-launch')
-        assert restored.session.stopped_by_user
+        monkeypatch.setattr(remote, 'get_playlist', cancelled_read)
+        deferred.join()
+        assert deferred.session is None and not pending.cancelled.is_set()
+        checkpoint = deferred.persistence.load()
+        assert checkpoint['launch_id'] == 'restorable-launch'
+        assert checkpoint['stopped'] and checkpoint['phase'] == Phase.STOPPED
+        assert len(remote.adds) == before + 1
 
 
 def test_stop_during_a_tail_write_cannot_reactivate_the_session(poc):
@@ -132,16 +116,12 @@ def test_stop_during_a_tail_write_cannot_reactivate_the_session(poc):
     assert checkpoint["stopped"] and checkpoint["phase"] == Phase.STOPPING
 
 
-@pytest.mark.parametrize("version", [1, 2])
-def test_restart_does_not_adopt_a_session_the_user_stopped(poc, version):
+def test_restart_does_not_adopt_a_session_the_user_stopped(poc):
     c, remote, frames, workers, _ = poc
     c.start()
     play(c, "v1")
     c.stop()
     saved = c.persistence.load()
-    saved["version"] = version
-    if version == 1:
-        saved.pop("phase")
     with c.ctx.store.conn:
         radio_storage.save(c.ctx.store.conn, saved, expected=c.persistence.revision)
     before = (list(remote.adds), list(remote.removes), list(frames), len(workers))

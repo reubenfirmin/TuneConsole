@@ -47,11 +47,15 @@ def established_vibe_access(monkeypatch):
     # exercised without readiness overrides in test_growth_readiness and
     # test_growth_journey.
     from yt_playlist.rec import account_growth
-    monkeypatch.setattr(account_growth, 'vibe_access', lambda *_args, **_kwargs: True)
+    from yt_playlist.library import vibes_access_composition
+    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *_args, **_kwargs: True)
 
     monkeypatch.setattr(account_growth, 'view', lambda *_args, **_kwargs: {
         'vibes_ready': True, 'ready_areas': {'directions': True},
         'ready_formats': {'mixes': True}})
+    retained_access = account_growth.retained_access
+    monkeypatch.setattr(account_growth, 'retained_access', lambda store, area:
+        area in {'directions', 'vibes'} or retained_access(store, area))
 
 
 def sound_inputs(*, by_mode=False):
@@ -147,7 +151,7 @@ def test_vibe_http_schema_keeps_every_offered_family_and_snapshot_guards(vibe_ht
 
 @pytest.fixture
 def vibe_http_inputs(journey_store, monkeypatch, home_routes_only, without_metadata_providers):
-    from yt_playlist.rec import home_cache, home_cards, home_prepared, measurement
+    from yt_playlist.rec import home_cards, home_prepared
 
     # One lifecycle consumes this private input once. Seed it directly instead
     # of building, inventorying and restoring a second prepared Store first.
@@ -162,18 +166,10 @@ def vibe_http_inputs(journey_store, monkeypatch, home_routes_only, without_metad
     with store.read_view() as reader:
         baseline = cards(home_cards.HomeCards(reader, home_prepared._NoJobs(), None),
                          home_cards.CardsRequest(1000, record=False))
-    home_prepared.remember(store, None, baseline, 1000)
-    payload = home_cache.read(store, 'home_tuned')
-    assert home_prepared._valid(payload)
-    home_cache.put(store, home_prepared.SURFACE, payload, 1000)
-    home_cache.put(store, 'home_tuned', {}, 1000)
-    home_cache.put(store, 'home_choice', {}, 1000)
-    # A genuine typed head detects unintended candidate publication. Its policy
-    # is a completed lower input; SQL and published files remain real.
-    with monkeypatch.context() as patch:
-        patch.setattr(measurement, 'serving_policy', lambda _store, _now, ranker='lane':
-                      ('controlled', {'schema': 4, 'algorithm': 'vibe-http-fixture', 'ranker': ranker}))
-        publish_bundles(store, {'all': {'wheelhouse': baseline.protos[0]['tracks']}}, 1000)
+    payload = {'menus': [{'protos': baseline.protos}]}
+    # A genuine typed head detects unintended candidate publication. SQL and
+    # published files remain real for the HTTP checks.
+    publish_bundles(store, {'all': {'wheelhouse': baseline.protos[0]['tracks']}}, 1000)
     return SimpleNamespace(store=store, payload=payload, cards=cards, selection=selection)
 
 
@@ -242,13 +238,13 @@ def test_vibes_favor_their_measured_sound_before_selection(file_backed_store, pr
 
 def test_missing_audio_preserves_taste_and_does_not_invent_mood():
     items = [{"key": "a", "score": .1}, {"key": "b", "score": .9}]
-    assert home_vibe.affinity(items[0], "relax", {}) == .5
-    assert home_vibe.affinity({"key": "a", "genre": "Ambient"}, "relax", {}) == .5
+    assert home_vibe.affinity(items[0], "relax", {}) is None
+    assert home_vibe.affinity({"key": "a", "genre": "Ambient"}, "relax", {}) is None
     ambient = {"key": "a", "musical": musical_character.compact(musical_profiles.resolve([], genre='Ambient'))}
-    assert home_vibe.affinity(ambient, 'relax') == .5
-    assert home_vibe.affinity(ambient, 'release') == .5
-    assert home_vibe.affinity(items[0], "relax", {"a": {"energy": float("nan")}}) == .5
-    assert home_vibe.affinity(items[0], "cruise", {}) == .5
+    assert home_vibe.affinity(ambient, 'relax') is None
+    assert home_vibe.affinity(ambient, 'release') is None
+    assert home_vibe.affinity(items[0], "relax", {"a": {"energy": float("nan")}}) is None
+    assert home_vibe.affinity(items[0], "cruise", {}) is None
     assert home_vibe.Ranker('relax')(items) == items[::-1]
 
 
@@ -318,18 +314,20 @@ def test_mix_journey_uses_profiles_and_keeps_visible_choice_after_preparation_ch
         'label': 'Energy arc', 'intent': 'energy_arc', 'genres': ['House'],
         'recipe': {'vibe': None, 'vibe_policy': home_vibe.VERSION,
                    'musical_version': musical_character.VERSION}}], 1000, context={})
+    from yt_playlist.core.playback_feedback import drain
+    assert drain(store)
     captured = store.rec_ledger.evidence().get('opportunity', oid)
     publish_intensities(store, {key: .2}, now=1002)
     assert musical_character.load(store, [key])[key] != profile
-    prior_menu_key = home_prepared.tuning_key(store, 1002)
     monkeypatch.setattr(home_vibe, 'VERSION', 'next-policy')
-    assert home_prepared.tuning_key(store, 1002) != prior_menu_key
     assert choice_evidence.respond(store, oid, 'experience', 1002, option_id='chosen',
                                   details={'video_id': 'measured'})
+    from yt_playlist.core.playback_feedback import drain
+    assert drain(store)
     event = store.rec_ledger.evidence().records('response')[-1]
     assert event['opportunity_id'] == oid
     assert store.rec_ledger.evidence().get('opportunity', event['opportunity_id']) == captured
-    from yt_playlist.core import mix_choices
+    from yt_playlist.repos import mix_choices
     option = mix_choices.expand(store.conn, captured['options'][0])
     assert (option['label'], option['intent'], option['genres']) == ('Energy arc', 'energy_arc', ['House'])
     assert 'tracks' not in option and 'recipe' not in option
@@ -347,36 +345,41 @@ def test_vibe_changes_offered_styles_as_well_as_track_order(monkeypatch):
     assert all(c['mode_id'] is None for c in [*gentle, *boost])
 
 
-def seed_sounds(store, *, by_mode=False):
+def seed_sounds_catalog(store):
     # These prepared consumers use completed catalog/audio inputs. Provider
     # ingestion and measured-source attribution have independent owners in
     # test_musical_preparation and test_vibe_prediction. Keep all six genres,
     # four lanes and twenty tracks, plus actual profile/file publication.
     bundles = genre_bundles(store)
-    intensities = {}
-    for mid in range(6):
-        for lane, items in bundles[str(mid)].items():
-            for i, item in enumerate(items):
-                # Put the soft tracks beyond a full card, so a post-selection reordering fails.
-                energy = mid / 5 if by_mode else .1 if i >= 12 else .9
-                item['video_id'] = item['key']
-                intensities[item['key']] = energy
     bundles['all'] = {lane: [item for mid in range(6) for item in bundles[str(mid)][lane]]
                       for lane in mode_surfaces.CARD_SURFACES}
-    seed_publication_subjects(store, [item for items in bundles['all'].values() for item in items],
+    subjects = [item for items in bundles['all'].values() for item in items]
+    for item in subjects:
+        item['video_id'] = item['key']
+    seed_publication_subjects(store, subjects,
                               discoveries=[item['key'] for item in bundles['all']['fresh']])
     seed_library_favorites(store, bundles['all']['comfort'])
-    prepare_profiles(store)
+    return bundles
+
+
+def publish_sounds(store, bundles):
+    # Put the soft tracks beyond a full card, so a post-selection reordering fails.
+    intensities = {item['key']: .1 if index >= 12 else .9
+                   for mid in range(6) for items in bundles[str(mid)].values()
+                   for index, item in enumerate(items)}
     publish_intensities(store, intensities, now=1)
     # Ordinary Fresh reads have a separate owner from Vibes' candidate pools.
-    publish_bundles(store, bundles, 1, fresh=bundles['all']['fresh'], vibes=True)
+    publish_bundles(store, bundles, 1, fresh=bundles['all']['fresh'], vibes=True, retain_payload=False)
+    # This local bundle is only used by the producer, then frozen by the
+    # template. The producer can transfer it without a second copy.
+    store._fixture_bundle_payload = bundles
 
 
 @pytest.fixture
 def ordinary_menu_client(vibe_http_schema, vibe_template_bytecode,
                          home_routes_only, without_metadata_providers, monkeypatch):
     from fastapi.testclient import TestClient
-    from tests.home_fixture_support import seed_menu_cards
+    from tests.home_fixture_support import returning_listener, seed_menu_cards
     from yt_playlist.core.store import Store
     from yt_playlist.rec import home_cards
     from yt_playlist.web.app import create_app
@@ -385,6 +388,7 @@ def ordinary_menu_client(vibe_http_schema, vibe_template_bytecode,
     store = Store(':memory:')
     try:
         initialize_consumer(store, vibe_http_schema)
+        returning_listener(store, 'mixes', now=1000)
         protos = seed_menu_cards(store, tracks_per_card=1)
         for proto in protos:
             proto['experiment_id'] = home_cards.experiment_id(proto)
@@ -432,7 +436,8 @@ def test_vibe_renders_changed_selection_with_visible_choice_evidence(vibe_http_i
     with monkeypatch.context() as patch:
         def old_board(*args, **kwargs):
             pytest.fail('Returning the just-built Vibe cards must not reopen the Home board')
-        patch.setattr(home_prepared, 'load', old_board)
+        from yt_playlist.library import home_board_composition
+        patch.setattr(home_board_composition, 'board', old_board)
         response = select_vibe(client, 'relax')
     assert response.status_code == 200
     assert 'data-vibe="relax"' in response.text
@@ -441,11 +446,13 @@ def test_vibe_renders_changed_selection_with_visible_choice_evidence(vibe_http_i
     # vibe change; #688 deliberately retires hidden recipe/profile precision.
     recipes = [json.loads(html.unescape(value)) for value in re.findall(r"data-recipe='([^']*)'", response.text)]
     assert len(recipes) == 4 and all(recipe['vibe'] == 'relax' for recipe in recipes)
+    from yt_playlist.core.playback_feedback import drain
+    client.app.state.ctx.work.command(drain, store)
     offered = choice_evidence.opportunity(store, recipes[0]['opportunity_id'])
     assert offered and offered['format'] == 'mixes' and offered['vibe'] == 'relax'
     rendered_genres = [json.loads(html.unescape(value)) for value in
                        re.findall(r"data-genres='([^']*)'", response.text)]
-    from yt_playlist.core import mix_choices
+    from yt_playlist.repos import mix_choices
     options = [mix_choices.expand(store.conn, option) for option in offered['options']]
     assert all(recipe['opportunity_id'] == offered['id'] for recipe in recipes)
     assert all('descriptor_id' in row and not {'recipe', 'tracks', 'keys'} & row.keys() for row in offered['options'])
@@ -454,7 +461,9 @@ def test_vibe_renders_changed_selection_with_visible_choice_evidence(vibe_http_i
                and 'tracks' not in option for option in options)
     baseline_keys = {track['key'] for proto in vibe_http_inputs.payload['menus'][0]['protos']
                      for track in proto['tracks']}
-    rendered_keys = set(re.findall(r'data-key="([^"]*)"', response.text))
+    rendered_tracks = [track for value in re.findall(r"data-tracks='([^']*)'", response.text)
+                       for track in json.loads(html.unescape(value))]
+    rendered_keys = {track['key'] for track in rendered_tracks}
     assert rendered_keys and rendered_keys != baseline_keys
     assert store.rec_model.get_weights() == learned and store.rec_model.get_leans() == {}
     assert store.recommendations.head('home') == before
@@ -472,6 +481,7 @@ def test_vibe_renders_changed_selection_with_visible_choice_evidence(vibe_http_i
     response = select_vibe(client, 'relax')
     match = re.search(r"hx-vals='([^']*opportunity_id[^']*)'", response.text)
     assert match
+    client.app.state.ctx.work.command(drain, store)
     revised = choice_evidence.opportunity(store, json.loads(html.unescape(match[1]))['opportunity_id'])
     assert revised['id'] != offered['id']
     assert revised['options'] != offered['options']
@@ -480,6 +490,9 @@ def test_vibe_renders_changed_selection_with_visible_choice_evidence(vibe_http_i
     clock[0] += mix_tuning.TTL_S
     response = client.get("/home/fingerprint")
     assert 'data-vibe="relax"' not in response.text
+    assert not home_vibe.current(store, clock[0])
+    assert store.settings.get_setting(home_vibe.SETTING) == 'relax'
+    client.app.state.ctx.work.command(mix_tuning.expire, store, clock[0])
     assert store.settings.get_setting(home_vibe.SETTING) is None
     assert store.rec_model.get_weights() == learned and store.rec_model.get_leans() == {}
     assert store.recommendations.head('home') == before
@@ -557,9 +570,8 @@ def genre_vibe_template(genre_vibe_candidates):
 
 
 def test_genre_vibe_input_keeps_real_prepared_home(genre_vibe_template):
-    from yt_playlist.rec import home_cache, home_prepared
 
-    assert home_prepared._valid(home_cache.read(genre_vibe_template.source, home_prepared.SURFACE))
+    assert genre_vibe_template.source.recommendations.head('home')
     assert genre_vibe_template.source.recommendations.head('home')
 
 

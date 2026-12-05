@@ -1,15 +1,15 @@
 """Durable profiles share the accepted worker and its private publication guards."""
 from dataclasses import replace
-from pathlib import Path
-import shutil
 
 import pytest
 
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing
-from yt_playlist.core import catalog, metadata_runtime, schema_inspection
+from yt_playlist.core import schema_inspection
+from yt_playlist.repos import metadata_runtime
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.metadata_contract import ACTIVE
+from yt_playlist.core.metadata_file_contract import owner_key
 from yt_playlist.core.store import Store
 from yt_playlist.providers.base import MetadataObservation
 from yt_playlist.rec import musical_preparation, musical_profiles as profiles, vibe_preparation
@@ -51,7 +51,7 @@ def completed_vibe_producer(monkeypatch):
 
 @pytest.fixture
 def store(profile_schema, tmp_path, monkeypatch):
-    from yt_playlist.core import genre_identity
+    from yt_playlist.repos import genre_identity
 
     bound_shipped_catalog(monkeypatch, ('metal', 'ambient', 'techno', 'electronic', 'rock'))
     database = Store(tmp_path / 'profiles.db')
@@ -67,7 +67,10 @@ def store(profile_schema, tmp_path, monkeypatch):
         database.conn.close()
 
 
-def observe(store, tid, value, *, entity='shared', scope='artist', field='tags', run='one', title=None, now=10):
+def observe(store, tid, value, *, entity='shared', scope='artist', field='tags', run='one', title=None, now=None):
+    if now is None:
+        latest = store.conn.execute('SELECT max(accepted_at) FROM rec_musical_sources').fetchone()[0]
+        now = max(10, (latest or 9) + 1)
     store.enrichment_state.record_metadata_observations(tid, 'fixture', [MetadataObservation(
         field, value, scope, entity, 'reported' if field == 'tags' else 'prediction',
         match_evidence={'method': 'title_artist_match', 'input_title': title})], run_id=run, now=now)
@@ -116,12 +119,7 @@ def test_source_slice_tracks_only_its_source_and_referenced_metadata(store, monk
     assert musical_preparation.source_step(store, 1000)
     expected = {(table, 'key:' + key) for table in (
         'rec_musical_sources', 'rec_musical_links')}
-    references = store.conn.execute('SELECT o.id,o.delivery_id FROM rec_musical_sources s '
-        'JOIN json_each(s.selected_observations) f JOIN native_metadata_observations o ON o.id=f.atom '
-        'WHERE s.source_key=?', (key,)).fetchall()
-    expected.update(('native_metadata_observations', 'key:' + str(row[0])) for row in references)
-    expected.update(('metadata_deliveries', 'key:' + str(row[1])) for row in references)
-    expected.add(('settings', 'key:' + ACTIVE))
+    expected.add(('collection_file_writes', 'key:' + owner_key('native', (key,))))
     # Pinning records a scalar serial; only publication seeks consumed inputs.
     assert captures == [expected]
 
@@ -146,11 +144,10 @@ def test_unrelated_metadata_arrival_does_not_discard_a_source_slice(store, monke
     assert get(store, 'two|other')['intensity']['value'] < .5
 
 
-@pytest.mark.parametrize('runtime', [False, True])
-def test_source_reference_change_before_snapshot_pinning_defers_without_a_scope_error(store, monkeypatch, runtime):
-    if runtime:
-        with store.conn:
-            metadata_runtime.activate(store.conn)
+def test_source_reference_change_before_snapshot_pinning_defers_without_a_scope_error(store, monkeypatch):
+    # The installed current schema already serves native metadata files.
+    # Replacing its views here would invalidate this Store's schema admission.
+    assert metadata_runtime.active(store.conn)
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', '', 200)
     observe(store, tid, [{'name': 'Metal'}])
     original = MusicalProfilesRepo.source_dependencies
@@ -171,11 +168,12 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     from contextlib import closing
     import sqlite3
 
-    from yt_playlist.core import audio_vibe_metadata, metadata_native, metadata_runtime_files
+    from yt_playlist.core import audio_vibe_metadata, metadata_runtime_files
+    from yt_playlist.repos import metadata_native
+    from yt_playlist.repos import audio_vibe_inputs
     from yt_playlist.core.metadata_file_contract import record_path
 
-    with store.conn:
-        metadata_runtime.activate(store.conn)
+    assert metadata_runtime.active(store.conn)
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', '', 200)
     other = store.tracks.upsert_track('other', 'Other', 'Other', '', 200)
     observe(store, tid, .9, field='mood_aggressive', scope='recording')
@@ -190,7 +188,7 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     with closing(sqlite3.connect(store._db_path)) as observer:
         observer.row_factory = sqlite3.Row
         assert metadata_native.source_reference(observer, key) == reference
-    facts = audio_vibe_metadata.read_facts(store.conn, 'v')
+    facts = audio_vibe_inputs.read_facts(store.conn, 'v')
     assert facts['sources'] == [reference]
     assert audio_vibe_metadata.read(store.conn, 'v')['mood_aggressive'] == .8
     original = profiles.source_profile
@@ -207,46 +205,13 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
                               (key,)).fetchone()[0]
 
 
-def test_file_backed_delivery_relocation_preserves_last_good_and_retries(store, tmp_path, monkeypatch):
-    try:
-        tid = store.tracks.upsert_track('v', 'Song', 'Artist', '', 200)
-        observe(store, tid, [{'name': 'Metal'}])
-        drain(store)
-        previous = get(store)
-        observe(store, tid, [{'name': 'Ambient'}], run='new')
-        delivery = store.conn.execute('SELECT d.id,d.raw_filename FROM rec_musical_sources s '
-            'JOIN json_each(s.selected_observations) f JOIN native_metadata_observations o ON o.id=f.atom '
-            'JOIN metadata_deliveries d ON d.id=o.delivery_id WHERE s.source_key=?',
-            (store.musical_profiles.pending(),)).fetchone()
-        original = profiles.source_profile
-        def relocate(source):
-            result = original(source)
-            # Relocate the owning root while preserving the ID-derived locator.
-            target = tmp_path / 'relocated' / Path(*Path(delivery['raw_filename']).parts[-3:])
-            target.parent.mkdir(parents=True)
-            shutil.copyfile(delivery['raw_filename'], target)
-            with store.conn:
-                store.conn.execute('UPDATE metadata_deliveries SET raw_filename=? WHERE id=?',
-                                   (str(target), delivery['id']))
-            return result
-        with monkeypatch.context() as patch:
-            patch.setattr(profiles, 'source_profile', relocate)
-            assert not musical_preparation.source_step(store, 1001)
-        assert get(store) == previous
-        assert store.musical_profiles.pending()
-        drain(store)
-        assert get(store)['intensity']['value'] < .5
-    finally:
-        store.conn.close()
-
-
-def test_identical_artist_tags_from_new_recording_retain_history_without_restarting_fanout(store):
+def test_identical_artist_tags_from_new_recording_reuse_source_without_restarting_fanout(store):
     one = store.tracks.upsert_track('one', 'One', 'Artist', '', 200)
     two = store.tracks.upsert_track('two', 'Two', 'Artist', '', 200)
     observe(store, one, [{'name': 'Metal'}], title='One')
     drain(store)
     observe(store, two, [{'name': 'Metal'}], run='another', title='Two')
-    assert store.conn.execute('SELECT COUNT(*) FROM native_metadata_observations').fetchone()[0] == 2
+    assert store.conn.execute('SELECT COUNT(*) FROM rec_musical_links').fetchone()[0] == 2
     assert not store.musical_profiles.pending()
     drain(store)
     assert get(store, 'one|artist') == get(store, 'two|artist')
@@ -302,13 +267,14 @@ def test_source_snapshot_rejects_changed_evidence_and_preserves_last_good(store,
     assert get(store)['intensity']['value'] > .5
 
 
-def test_recording_snapshot_rejects_override_race_and_explicit_null_blocks_fallback(store, monkeypatch):
+def test_recording_capture_keeps_newer_null_override_queued_and_blocks_fallback(store, monkeypatch):
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', '', 200)
     observe(store, tid, .1, field='mood_relaxed', scope='recording')
     drain(store)
     before = get(store)
     with store.conn:
         catalog.choose_field(store.conn, tid, 'mood_relaxed', .8)
+    pending = dict(store.prepared_content.pending())
     original = MusicalProfiles.recording_inputs
     def change(repo, keys, **kwargs):
         result = original(repo, keys, **kwargs)
@@ -317,11 +283,18 @@ def test_recording_snapshot_rejects_override_race_and_explicit_null_blocks_fallb
         return result
     with monkeypatch.context() as patch:
         patch.setattr(MusicalProfiles, 'recording_inputs', change)
-        assert not Preparation(store).capture(1001)
-    assert get(store) == before
+        # Completed recording calculations publish; a later correction remains
+        # queued through revision-conditional acknowledgement for the next pass.
+        assert Preparation(store).capture(1001)
+    assert get(store) != before
+    assert get(store)['relaxed']['value'] == .8
+    assert get(store)['relaxed']['override']
+    assert dict(store.prepared_content.pending())['song|artist'] > pending['song|artist']
     drain(store)
     assert get(store)['intensity']['value'] is None
+    assert get(store)['relaxed']['value'] is None
     assert get(store)['relaxed']['override']
+    assert not store.prepared_content.has_pending()
 
 
 def test_restart_budget_exhaustion_empty_tag_retraction_and_version_rebuild(store, monkeypatch):

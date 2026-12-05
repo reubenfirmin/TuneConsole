@@ -11,9 +11,9 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.genre_catalog_support import bound_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
-from yt_playlist.core import recording_selection
+from yt_playlist.repos import recording_selection
 from yt_playlist.core.migrations import schema_definition as current
-from yt_playlist.core.migrations import runner
+from yt_playlist.core.migrations import regular, runner
 from yt_playlist.core.migrations.audit import audit
 from yt_playlist.core.store import Store
 from yt_playlist.rec.rec_worker import RecWorker
@@ -40,7 +40,7 @@ def installed_library(tmp_path, _pristine_current_schema):
         initialize_consumer(setup, _pristine_current_schema)
         seed_catalog_track(setup, 'committed song|artist', 'Committed song', 'Artist', video_id='committed')
         with setup.conn:
-            from yt_playlist.core import track_sources
+            from yt_playlist.repos import track_sources
             entry = setup.conn.execute("SELECT id FROM track_sources WHERE video_id='committed'").fetchone()[0]
             track_sources.write_field(setup.conn, entry, 'duration_s', 213)
     return path
@@ -75,7 +75,7 @@ def test_current_schema_admits_without_data_scans_or_writer_reservation(installe
                     assert reader.tracks.identity_key_for_video('committed')
                 assert time.monotonic() - started < 2
             assert not store.activity_paused
-            assert store.conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == current.VERSION
+            assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
             assert not any(sql.upper().startswith('BEGIN IMMEDIATE') for sql in statements)
             assert not any(sql.upper().startswith('PRAGMA FOREIGN_KEY_CHECK') for sql in statements)
             assert not recording_selection.ready(store.conn)
@@ -99,7 +99,8 @@ def test_current_schema_admits_without_data_scans_or_writer_reservation(installe
 def test_explicit_audit_reports_bad_data_separately_from_admission(installed_library):
     path = installed_library
     with closing(sqlite3.connect(path)) as corrupt, corrupt:
-        corrupt.execute("INSERT INTO track_sources(video_id,recording_id) VALUES ('dangling',999999)")
+        corrupt.execute("INSERT INTO track_sources(video_id,source_type,recording_id) "
+                        "VALUES ('dangling','youtube',999999)")
     store = Store(path)
     try:
         store.init_schema()
@@ -109,7 +110,7 @@ def test_explicit_audit_reports_bad_data_separately_from_admission(installed_lib
             with pytest.raises(runner.MigrationError, match='foreign-key'):
                 audit(reader)
         assert list(store.conn.iterdump()) == before
-        assert store.conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == current.VERSION
+        assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
     finally:
         store.conn.close()
 
@@ -121,11 +122,11 @@ def test_explicit_audit_uses_private_snapshot_without_gating_admission(installed
     original = current._validate_data
     scanned = []
 
-    def held_validation(conn, version, *, compact_artists=False):
+    def held_validation(conn):
         scanned.append(threading.get_ident())
         entered.set()
         assert release.wait(10)
-        return original(conn, version, compact_artists=compact_artists)
+        return original(conn)
 
     monkeypatch.setattr(current, '_validate_data', held_validation)
     errors, results = [], []
@@ -153,9 +154,9 @@ def test_explicit_audit_uses_private_snapshot_without_gating_admission(installed
         thread.join(10)
         assert not thread.is_alive()
         assert not errors
-        assert [result.version for result in results] == [current.VERSION]
+        assert [result.version for result in results] == [len(regular.CHANGES)]
         assert scanned and all(owner != threading.get_ident() for owner in scanned)
-        assert store.conn.execute('SELECT max(version) FROM schema_migrations').fetchone()[0] == current.VERSION
+        assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
         assert store.settings.get_setting('during-explicit-audit') == 'writable'
     finally:
         release.set()
@@ -175,7 +176,7 @@ def test_audit_interruption_preserves_writes_history_and_revisions(installed_lib
         entered.set()
         return int(stop.is_set())
 
-    def slow_validation(conn, version, *, compact_artists=False):
+    def slow_validation(conn):
         conn.set_progress_handler(progress, 1000)
         conn.execute('WITH RECURSIVE counter(n) AS (VALUES(0) UNION ALL '
                      'SELECT n+1 FROM counter) SELECT max(n) FROM counter').fetchone()
@@ -192,7 +193,7 @@ def test_audit_interruption_preserves_writes_history_and_revisions(installed_lib
     try:
         store.init_schema()
         revisions = store._snapshot_revisions
-        before = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')]
+        before = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')]
         monkeypatch.setattr(current, '_validate_data', slow_validation)
         thread.start()
         assert entered.wait(5)
@@ -204,14 +205,14 @@ def test_audit_interruption_preserves_writes_history_and_revisions(installed_lib
         assert 'interrupt' in str(errors[0]).lower()
         assert not store.activity_paused
         assert store._snapshot_revisions is revisions
-        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')] == before
+        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')] == before
         assert store.tracks.duration_for_video('committed') == 213
         assert store.settings.get_setting('during-cancelled-audit') == 'retained'
         # Retrying is explicit and does not require restarting the application.
         monkeypatch.setattr(current, '_validate_data', original)
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as reader, reader:
             reader.row_factory = sqlite3.Row
-            assert audit(reader).version == current.VERSION
+            assert audit(reader).version == len(regular.CHANGES)
     finally:
         stop.set()
         if thread.ident is not None:

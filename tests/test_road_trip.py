@@ -57,6 +57,48 @@ def test_road_trip_draft_crud_and_recipe_delete_cascade(store):
     assert store.road_trip.get_road_trip_draft(rid) is None
 
 
+def test_draft_capture_uses_registered_source_type_not_id_prefix(store, tmp_path):
+    from yt_playlist.library.local_music import file_revision
+
+    store.accounts.upsert_account('Main', None, True)
+    path = tmp_path / 'song.mp3'
+    path.write_bytes(b'local audio fixture')
+    store.tracks.publish_local_music({'folders': {str(tmp_path): {'available': True}},
+        'files': {'file-without-prefix': {'root': str(tmp_path), 'file': path.name,
+            'revision': file_revision(path.stat()), 'title': 'Song', 'artist': 'Artist',
+            'duration': 180, 'tagged': True}}}, 1)
+    rid = store.road_trip.save_road_trip_recipe(None, 'Source identity', 50, [], [], 20, 1000)
+    store.road_trip.save_road_trip_draft(rid, {'revision': 'first',
+        'picks': ['file-without-prefix', 'local-youtube-video'], 'banned': []}, 1000)
+    assert store.conn.execute('SELECT COUNT(*) FROM track_sources WHERE video_id=?',
+                              ('file-without-prefix',)).fetchone()[0] == 0
+    assert store.conn.execute('SELECT source_type FROM track_sources WHERE video_id=?',
+                              ('local-youtube-video',)).fetchone()[0] == 'youtube'
+
+
+def test_road_trip_draws_distinct_local_only_recordings_from_shared_library(store, tmp_path):
+    from yt_playlist.library.local_music import file_revision
+    from yt_playlist.rec import road_trip
+
+    files = {}
+    for index in range(5):
+        path = tmp_path / f'song-{index}.mp3'
+        path.write_bytes(b'local audio fixture')
+        files[f'file-{index}'] = {
+            'root': str(tmp_path), 'file': path.name, 'revision': file_revision(path.stat()),
+            'title': f'Song {index}', 'artist': f'Artist {index}',
+            'duration': 180, 'tagged': True,
+        }
+    store.tracks.publish_local_music({'folders': {str(tmp_path): {'available': True}},
+                                      'files': files}, 1)
+    recipe_id = store.road_trip.save_road_trip_recipe(None, 'Local drive', 100, [], [], 15, 1000)
+
+    draft = road_trip.start_draft(store, store.road_trip.get_road_trip_recipe(recipe_id), 1000, seed=1)
+
+    assert {row['local_id'] for row in draft['picked']} == set(files)
+    assert all(row['video_id'] is None for row in draft['picked'])
+
+
 @pytest.mark.parametrize('field,value', [
     ('own_pct', -1), ('own_pct', 101), ('own_pct', True), ('own_pct', 50.5), ('own_pct', '50'),
     ('familiarity_pct', -1), ('familiarity_pct', 101), ('familiarity_pct', False),

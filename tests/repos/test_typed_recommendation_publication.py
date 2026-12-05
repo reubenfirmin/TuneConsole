@@ -6,14 +6,14 @@ import pytest
 
 from tests.recommendation_support import seed_compact_group_history
 from tests.file_custody_support import expire_file
-from tests.repos.test_group_retention import drain, enable
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, native_sql_calls,
     reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import recommendation_custody, recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.repos import recommendation_custody, recommendation_pool_membership
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
-from yt_playlist.repos import group_retention, recommendation_publication as publication
+from yt_playlist.repos import recommendation_publication as publication
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing', 'native_sql_calls')
@@ -31,8 +31,8 @@ def recommendations(tmp_path, _pristine_current_schema, monkeypatch):
     with _file_consumer_store(tmp_path, _pristine_current_schema) as store:
         with reuse_reporting_reader(store, monkeypatch):
             seed_compact_group_history(store)
-        assert store.taste_groups.head_generation() == 'second'
-        assert store.taste_groups.head(members=True)['groups'][1]['members'] == {'one': (.9, .8)}
+        assert {group['group_id'] for group in store.taste_groups.head()['groups']} == {
+            'first-leaf', 'second-leaf'}
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
         yield store
 
@@ -52,10 +52,9 @@ def recommendation_reads(recommendations, monkeypatch):
 
 
 def plan(store, key='one', *, candidates=None, fingerprint='a' * 64, group=1):
-    policy = store.conn.execute('SELECT policy_version FROM group_generations WHERE id=1').fetchone()[0]
-    pool = pools.prepare('wheelhouse', policy, fingerprint, 'card',
+    pool = pools.prepare('wheelhouse', fingerprint, 'card',
                          candidates if candidates is not None else [pools.Candidate(1, .9), pools.Candidate(2, .7)])
-    return publication.Plan(key, policy, group, 1, 10,
+    return publication.Plan(key, 1, 10,
         (publication.Slot('home', 'all', 'wheelhouse', pool), publication.Slot('home', 'small-genre', 'wheelhouse', pool)),
         (publication.Output('home', 'framing', outputs.encode('home', 'framing', {'title': key})),))
 
@@ -123,6 +122,29 @@ def test_queried_bundle_framing_is_typed_and_frozen_with_its_generation(recommen
                                             framing=replace(framing, year_high=1900)))
 
 
+def test_publication_checkpoints_release_the_writer_between_candidate_prefixes(recommendations):
+    store = recommendations
+    count = publication.BATCH_ROWS + 1
+    with store.conn:
+        store.conn.executemany('INSERT INTO recordings(id,identity_key) VALUES (?,?)',
+                               [(i, f'recording-{i}') for i in range(3, count + 1)])
+    prepared = plan(store, candidates=[pools.Candidate(i, 1 / i) for i in range(1, count + 1)])
+    build = store.recommendations.claim(prepared)
+    prefixes = []
+
+    def flush_measurements():
+        assert not store.conn.in_transaction
+        assert store.recommendations.head('home') is None
+        prefixes.append(store.conn.execute('SELECT count(*) FROM recommendation_candidates').fetchone()[0])
+        store.rec_ledger.bump_card_view('card', len(prefixes))
+
+    assert store.recommendations.stage(prepared, build, checkpoint=flush_measurements)
+    assert publication.BATCH_ROWS in prefixes
+    assert prefixes[-1] == count
+    store.recommendations.publish(build, 12)
+    assert store.recommendations.head('home')['id'] == build.generation_id
+
+
 @pytest.mark.parametrize('interruption', ['closing', 'superseded'])
 def test_interrupted_members_resume_the_exact_committed_prefix(recommendations, monkeypatch, interruption):
     store = recommendations
@@ -131,7 +153,7 @@ def test_interrupted_members_resume_the_exact_committed_prefix(recommendations, 
                                [(i, f'recording-{i}') for i in range(3, 303)])
     prepared = plan(store, candidates=[pools.Candidate(i, 1 / i) for i in range(1, 303)])
     build = store.recommendations.claim(prepared)
-    original, interrupted = publication.pools.append, False
+    original, interrupted = recommendation_pool_membership.append, False
 
     def append(conn, pool, candidates, start):
         nonlocal interrupted
@@ -142,7 +164,7 @@ def test_interrupted_members_resume_the_exact_committed_prefix(recommendations, 
         if interruption == 'superseded':
             interrupted = True
         return result
-    monkeypatch.setattr(publication.pools, 'append', append)
+    monkeypatch.setattr(recommendation_pool_membership, 'append', append)
     if interruption == 'closing':
         with pytest.raises(WorkClosing):
             store.recommendations.stage(prepared, build)
@@ -233,7 +255,7 @@ def test_changed_pool_does_not_replace_unchanged_ranking_facts(recommendations):
     publish(store, first)
     unchanged = store.recommendations.pool('home', 'all', 'wheelhouse')['id']
     original = [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY rank')]
-    changed = pools.prepare('explore', first.policy_version, 'b' * 64, 'card', [pools.Candidate(2, .8)])
+    changed = pools.prepare('explore', 'b' * 64, 'card', [pools.Candidate(2, .8)])
     second = replace(first, external_key='two', input_revision=2, slots=first.slots +
                      (publication.Slot('home', 'all', 'explore', changed),))
     publish(store, second)
@@ -381,7 +403,7 @@ def test_radio_membership_and_typed_filters_have_no_global_head_cutoff(recommend
         store.conn.executemany('INSERT INTO recordings(id,identity_key) VALUES (?,?)',
                                [(i, f'recording-{i}') for i in range(3, 1003)])
     prepared = plan(store)
-    radio = pools.prepare('style-radio', prepared.policy_version, 'c' * 64, 'radio',
+    radio = pools.prepare('style-radio', 'c' * 64, 'radio',
         [pools.Candidate(i, None, 12 if i > 950 else 40, 'rare' if i > 950 else 'common') for i in range(1, 1003)])
     publish(store, replace(prepared, slots=(publication.Slot('radio', 'style', 'membership', radio),), outputs=()))
     assert store.recommendations.pool('radio', 'style', 'membership')['eligible_count'] == 1002
@@ -404,40 +426,36 @@ def test_missing_historical_recordings_keep_exact_raw_rank_without_inventing_an_
                                  'WHERE raw_key IS NOT NULL').fetchone()
     assert tuple(unknown) == ('removed-old-key', 1, .8, None)
     assert store.conn.execute("SELECT 1 FROM recordings WHERE identity_key='removed-old-key'").fetchone() is None
-    pools.verify(store.conn, store.recommendations.pool('home', 'all', 'wheelhouse')['id'], prepared.slots[0].pool)
+    recommendation_pool_membership.verify(store.conn, store.recommendations.pool('home', 'all', 'wheelhouse')['id'], prepared.slots[0].pool)
     with pytest.raises(sqlite3.IntegrityError), store.conn:
         store.conn.execute('UPDATE recommendation_candidates SET rank=0 WHERE raw_key IS NOT NULL')
 
 
-def test_recommendation_generation_protects_group_history_without_a_permanent_parent_chain(recommendations):
+def test_pool_verification_requires_the_canonical_zero_score(recommendations):
     store = recommendations
-    prepared = plan(store)
-    first = publish(store, prepared)
-    enable(store)
-    assert store.recommendations.head('home')['id'] == first.generation_id
-    assert store.conn.execute('SELECT group_generation_id FROM recommendation_generations WHERE id=?',
-                              (first.generation_id,)).fetchone()[0] == prepared.group_generation_id
-    drain(store)
-    assert store.taste_groups.definition('first-leaf', generation='first') is not None
-    publish(store, replace(plan(store, 'two'), group_generation_id=2))
-    collect(store)
-    drain(store)
-    assert not store.conn.execute('SELECT 1 FROM recommendation_generations WHERE id=?',
-                                  (first.generation_id,)).fetchone()
-    assert store.taste_groups.definition('first-leaf') is None
+    prepared = plan(store, candidates=[pools.Candidate(1, -0.0)])
+    publish(store, prepared)
+    identity = store.recommendations.pool('home', 'all', 'wheelhouse')['id']
+    pool = prepared.slots[0].pool
+    recommendation_pool_membership.verify(store.conn, identity, pool)
+    changed = replace(pool, candidates=(pools.Candidate(1, -0.0),))
+    with pytest.raises(ValueError, match='incomplete membership'):
+        recommendation_pool_membership.verify(store.conn, identity, changed)
 
 
 def test_prepared_context_can_retain_recommendations_without_group_roots(recommendations):
     store = recommendations
     publish(store, plan(store))
     generation = store.recommendations.head('home')['id']
-    store.group_evidence.replace_prepared('home_prepared', {'context': {'recommendation_generations': [generation]}}, 10)
-    identity = 'proposal:home_prepared:context'
+    store.group_evidence.replace_prepared('album_prepared', {'context': {'recommendation_generations': [generation]}}, 10)
+    identity = 'proposal:album_prepared:context'
     assert recommendation_custody.retainers(store.conn, 'prepared', identity) == [generation]
-    assert not store.conn.execute('SELECT 1 FROM group_evidence_contexts WHERE external_key=?', (identity,)).fetchone()
+    assert not store.conn.execute(
+        "SELECT 1 FROM settings WHERE key GLOB 'musical_group_evidence:*'"
+    ).fetchone()
 
 
-def test_output_files_survive_old_reader_and_backup_relocates_exact_owners(recommendations, tmp_path):
+def test_output_files_survive_old_reader_and_expire_after_release(recommendations):
     store = recommendations
     first = publish(store, plan(store))
     old_filename = store.conn.execute('SELECT filename FROM recommendation_chunks WHERE generation_id=?',
@@ -452,12 +470,6 @@ def test_output_files_survive_old_reader_and_backup_relocates_exact_owners(recom
     assert outputs.collect_orphans(store.conn) == 0
     expire_file(old_filename)
     assert outputs.collect_orphans(store.conn) == 1
-    with store.read_snapshot() as snapshot:
-        reader = snapshot.store
-        manifest = outputs.export(reader.conn, tmp_path / 'recommendation-backup')
-    before = [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_chunks')]
-    outputs.restore(store.conn, manifest)
-    assert [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_chunks')] == before
     assert store.recommendations.output('home', 'framing') == {'title': 'two'}
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 
@@ -466,4 +478,4 @@ def test_output_files_survive_old_reader_and_backup_relocates_exact_owners(recom
     pools.Candidate(1, float('inf')), pools.Candidate(1, 1, True, 'genre'), pools.Candidate(1, 1, 51, 'genre')])
 def test_invalid_candidate_rejected_before_any_database_write(candidate):
     with pytest.raises(ValueError):
-        pools.prepare('pool', 'policy', 'a' * 64, 'radio', [candidate])
+        pools.prepare('pool', 'a' * 64, 'radio', [candidate])

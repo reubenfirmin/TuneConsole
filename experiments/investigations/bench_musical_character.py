@@ -30,22 +30,18 @@ from yt_playlist.rec import (home_vibe, mix_tuning, mode_surfaces,
 from yt_playlist.rec.progressive import Preparation
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
+from yt_playlist.repos import research_benchmarks as storage
+from yt_playlist.repos.research_replay import musical_profiles as stored_profiles
 
 
 def _catalog(store):
     artists, albums = defaultdict(set), defaultdict(set)
-    for key, artist in store.conn.execute('SELECT r.identity_key,COALESCE(a.redirect_artist_id,a.id) '
-            'FROM entry_artists t JOIN track_sources e ON e.id=t.entry_id '
-            'JOIN recordings r ON r.id=e.recording_id JOIN artists a ON a.id=t.artist_id'):
+    for key, artist in storage.recording_artists(store.conn):
         artists[key].add(artist)
-    for key, album in store.conn.execute('SELECT r.identity_key,t.album_id FROM album_tracks t '
-            'LEFT JOIN track_sources e ON e.id=t.entry_id '
-            'JOIN recordings r ON r.id=COALESCE(e.recording_id,t.recording_id)'):
+    for key, album in storage.recording_albums(store.conn):
         albums[key].add(album)
     rows = {}
-    for row in store.conn.execute('SELECT identity_key AS key,video_id,title,artist,album,genre,mb_year AS year,'
-            'bpm,energy,instrumental,duration_s FROM catalog_tracks '
-            'WHERE video_id IS NOT NULL AND available IS NOT 0 ORDER BY id'):
+    for row in storage.musical_catalog(store.conn):
         item = dict(row)
         item['artist_ids'], item['album_ids'] = sorted(artists[item['key']]), sorted(albums[item['key']])
         rows.setdefault(item['key'], item)
@@ -54,8 +50,7 @@ def _catalog(store):
 
 def _lookup_evidence(store):
     counts = Counter()
-    for provider, raw in store.conn.execute('SELECT provider,provenance_json FROM metadata_findings '
-                                           'WHERE provenance_json IS NOT NULL'):
+    for provider, raw in storage.metadata_evidence(store.conn):
         value = json.loads(raw)
         counts['observations'] += 1
         counts['provider:' + provider] += 1
@@ -137,26 +132,23 @@ def test_saved_catalog_musical_character_audit(tmp_path, monkeypatch):
                 preparation.capture(now)
                 steps += 1
                 if time.monotonic() >= next_progress:
-                    print(json.dumps({'capture_progress': steps, 'remaining': {
-                        table: store.conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
-                        for table in ('rec_musical_pending', 'rec_content_pending')}}), flush=True)
+                    remaining = storage.table_counts(store.conn, ('rec_musical_pending', 'rec_content_pending'))
+                    print(json.dumps({'capture_progress': steps, 'remaining': remaining}), flush=True)
                     next_progress = time.monotonic() + 30
             return steps
         report['capture_steps'] = measure('progressive_profile_capture', prepare, seconds=capture_seconds + 5)
-        report['remaining_preparation'] = {table: store.conn.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
-            for table in ('rec_content_pending', 'rec_musical_pending')}
+        report['remaining_preparation'] = storage.table_counts(
+            store.conn, ('rec_content_pending', 'rec_musical_pending'))
         report['preparation_complete'] = not (store.prepared_content.has_pending() or musical_preparation.due(store))
-        report['profile_versions'] = dict(store.conn.execute(
-            'SELECT version,COUNT(*) FROM rec_musical_profiles GROUP BY version'))
+        report['profile_versions'] = storage.musical_profile_versions(store.conn)
         rows = measure('catalog_read', lambda: _catalog(store))
-        profiles = {key: json.loads(payload) for key, payload in store.conn.execute(
-            'SELECT identity_key,payload FROM rec_musical_profiles')}
+        profiles = {key: json.loads(payload) for key, payload in stored_profiles(store.conn)}
         report['catalog_recordings'] = len(rows)
         report['profiles'] = len(profiles)
         report['coverage'] = coverage(profiles, [row['key'] for row in rows])
         playable = {row['key'] for row in rows}
         library = store.rec_query.library_keys() & playable
-        discovery = {row[0] for row in store.conn.execute('SELECT identity_key FROM discovered_tracks')} & playable
+        discovery = storage.discovered_keys(store.conn) & playable
         report['coverage_by_membership'] = {
             name: {'recordings': len(keys), 'coverage': coverage(profiles, keys)}
             for name, keys in (('library', library), ('discovery', discovery),

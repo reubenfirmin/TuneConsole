@@ -11,6 +11,7 @@ import threading
 import time
 
 from yt_playlist.core.activity import check_stopping
+from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.db_diagnostics import PublicationTimings
 from yt_playlist.core.numerics import limit_native_threads
 from yt_playlist.core.store import Store
@@ -77,7 +78,7 @@ def test_continual_writes_publish_thin_then_richer_catalog(tmp_path, monkeypatch
     now = 1000
     svd = {}
     try:
-        with store.priority.background(check_stopping):
+        with background_reads():
             for phase in ('thin', 'richer'):
                 if phase == 'richer':
                     with store._lock, store.conn:
@@ -103,7 +104,7 @@ def test_continual_writes_publish_thin_then_richer_catalog(tmp_path, monkeypatch
         assert all(row['library_vectors'] >= n - 2 for row in phases)
         cache = model_refresh.FitCache()
         before, fit_wall, fit_cpu = len(writes), time.monotonic(), time.process_time()
-        with store.priority.background(check_stopping):
+        with background_reads():
             result = model_refresh.rebuild(store, now, fit_cache=cache,
                                            memory_bytes=p.budget.full_memory_bytes)
         svd = {'deferred_during_writes': result is None, 'concurrent_writes': len(writes) - before,

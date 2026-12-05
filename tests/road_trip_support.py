@@ -2,6 +2,27 @@
 import pytest
 
 from yt_playlist.rec import road_trip, road_trip_candidates as candidates
+from yt_playlist.core.activity import Activity
+
+
+@pytest.fixture(autouse=True)
+def route_worker_dispatch(monkeypatch):
+    """Control Road Trip acquisition timing without restoring its old executor."""
+    original = Activity.start_worker
+    monkeypatch.setattr(Activity, '_road_trip_test_dispatch', None, raising=False)
+
+    def start(work, target, *args, **kwargs):
+        dispatch = work._road_trip_test_dispatch
+        release = getattr(target, 'release', None)
+        if dispatch is not None and release is not None and work._active.get(release.token) == 'road_trip':
+            return dispatch(target)
+        return original(work, target, *args, **kwargs)
+
+    monkeypatch.setattr(Activity, 'start_worker', start)
+
+
+def dispatch_route_workers(monkeypatch, dispatch):
+    monkeypatch.setattr(Activity, '_road_trip_test_dispatch', staticmethod(dispatch))
 
 
 def complete_draft(store, client, recipe, now, seed, previous=None):

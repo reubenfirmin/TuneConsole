@@ -2,7 +2,8 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import catalog, metadata
+from yt_playlist.repos import metadata_writes as metadata
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.providers.waterfall import TrackSink, run_waterfall
 from tests.test_waterfall import FakeProv
 from tests.metadata_provenance_support import metadata_provenance
@@ -71,7 +72,7 @@ def test_provider_refresh_selection_and_blank_override_with_worker_sink(store):
     fields = metadata_provenance(store, track)['fields']
     assert fields['genre'] == {'value':'','override':True,'source':'user'}
     assert fields['bpm'] == {'value':None,'override':True,'source':'user'}
-    from yt_playlist.core import genre_classifications
+    from yt_playlist.repos import genre_classifications
     recording = store.tracks.catalog_subject(track)['recording_id']
     assert genre_classifications.read(store.conn, 'recordings', recording) == 'House'
     assert tuple(store.conn.execute('SELECT bpm,typeof(bpm) FROM recordings WHERE id=?',
@@ -81,9 +82,9 @@ def test_provider_refresh_selection_and_blank_override_with_worker_sink(store):
         catalog.withdraw_choice(store.conn, track, 'bpm')
     fields = metadata_provenance(store, track)['fields']
     assert fields['genre'] == {'value':'House','override':False,'source':'musicbrainz'}
-    assert store.conn.execute("SELECT COUNT(*) FROM metadata_observations o JOIN metadata_deliveries d "
-                              "ON d.id=o.delivery_id WHERE d.provider IN ('musicbrainz','discogs') "
-                              "AND o.field IN ('genre','bpm')").fetchone()[0] == 12
+    provider_state = store.enrichment_state.enrichment_provider_state(recording)
+    assert provider_state['musicbrainz']['fields'] == {'genre': 'House', 'bpm': 128}
+    assert provider_state['discogs']['fields'] == {'genre': 'Pop', 'bpm': 125}
 
 
 def test_resolution_failure_preserves_choice_and_retry_completes(store):
@@ -96,15 +97,13 @@ def test_resolution_failure_preserves_choice_and_retry_completes(store):
     with pytest.raises(sqlite3.IntegrityError,match='interrupted resolution'):
         store.enrichment.resolve_conflict(track,'genre','')
     assert store.tracks.get_track_enrichment(track)[0] == ''
-    assert store.conn.execute('SELECT COUNT(*) FROM track_sources s,json_each(s.choice_observations)').fetchone()[0] == 1
     assert store.conn.execute("SELECT operation,source,value FROM recording_metadata_history WHERE operation='resolve'").fetchone()[:] == (
         'resolve', 'conflict_resolution', '')
-    assert store.conn.execute('SELECT COUNT(*) FROM current_runtime_choices').fetchone()[0] == 0
-    assert store.conn.execute('SELECT COUNT(*) FROM metadata_decisions').fetchone()[0] == 1
+    assert store.conn.execute('SELECT COUNT(*) FROM current_runtime_choices').fetchone()[0] == 1
     assert store.conn.execute('SELECT resolved FROM enrichment_conflict').fetchone()[0] == 0
     assert not store.conn.in_transaction
     store.conn.execute('DROP TRIGGER reject_resolution')
     store.enrichment.resolve_conflict(track, 'genre', '')
     assert store.tracks.get_track_enrichment(track)[0] == ''
-    assert store.conn.execute('SELECT resolved,resolved_value FROM enrichment_conflict').fetchone()[:] == (1, '')
+    assert store.conn.execute('SELECT resolved FROM enrichment_conflict').fetchone()[0] == 1
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()

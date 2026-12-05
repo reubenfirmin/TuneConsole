@@ -28,12 +28,10 @@ def required(store):
 
     Unread playlists or albums retain their retry status. Choosing artists does
     not declare those resources empty or require a globally successful sync.
+    Use the caller's view so evidence producers see their current transaction.
     """
-    if not getattr(store, '_read_only', False):
-        with store.read_view() as reader:
-            return required(reader)
     if store.settings.get_setting(DRAFT) == '1':
-        # Completion follows the recorded choices even if an upload later
+        # Completion follows the recorded choices even if a YouTube source later
         # becomes unavailable. Playable rows still govern the first-set offer.
         videos = [*store.discovery.starter_song_videos(),
                   *(row['video_id'] for row in store.discovery.starter_tracks())]
@@ -109,12 +107,11 @@ class ArtistCatalog:
     """Small coalesced cache. Slow catalog calls never hold the Store connection.
 
     Owns the First sounds artist-start commands/queries end to end: selection
-    persistence (with the one worker refresh it requires), starter readiness,
+    persistence, starter readiness,
     and the listen fragment's starter-set context.
     """
-    def __init__(self, clients, *, trigger_refresh=None):
+    def __init__(self, clients):
         self.clients = clients
-        self.trigger_refresh = trigger_refresh
         self._cache = OrderedDict()
         self._pending = {}
         self._lock = Lock()
@@ -260,8 +257,6 @@ class ArtistCatalog:
                 duration_s=song.get('duration_seconds') or parse_duration(song.get('duration')))
         result = self._related_choices(store, choice, page,
             {row['browse_id'] for row in store.discovery.starter_artists()})
-        if self.trigger_refresh:
-            self.trigger_refresh()
         return result
 
     def choose(self, store, browse_id, selected, now):

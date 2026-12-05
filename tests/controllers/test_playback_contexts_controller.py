@@ -20,7 +20,7 @@ def playback():
         create_autospec(CollectionRepo, instance=True, spec_set=True), nullcontext)
 
 
-def test_unknown_upload_is_observed_before_its_binding(playback):
+def test_unknown_video_is_observed_before_its_binding(playback):
     playback.repository.video_exists.return_value = False
     events = []
     playback.tracks.observe_track_entry.side_effect = lambda *args, **kwargs: events.append('catalog')
@@ -40,7 +40,7 @@ def test_failed_catalog_observation_cannot_publish_a_binding(playback):
     playback.repository.put_choice_binding.assert_not_called()
 
 
-def test_known_upload_is_not_reobserved_and_lookup_receives_explicit_window(playback):
+def test_known_video_is_not_reobserved_and_lookup_receives_explicit_window(playback):
     playback.repository.video_exists.return_value = True
     playback.bind_choice(2, 'LM', 'video', 'menu', 3, 1000, 100)
     playback.tracks.observe_track_entry.assert_not_called()
@@ -58,7 +58,7 @@ def test_album_validation_precedes_every_catalog_write(playback):
     playback.repository.put_album_context.assert_not_called()
 
 
-def test_album_and_unique_uploads_commit_before_queue_with_repeated_occurrences(playback):
+def test_album_and_unique_videos_commit_before_queue_with_repeated_occurrences(playback):
     value = {'opportunity_id': 'menu', 'browse': 'album', 'playlist': 'queue', 'at': 10,
              'videos': ['video', 'video', 'known']}
     events = []

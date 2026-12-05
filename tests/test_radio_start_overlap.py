@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from tests.radio_session_support import (
-    controlled_radio_checkpoints, play, radio_controller, seed_completed_pool,
+    play, radio_controller, seed_completed_pool,
 )
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, use_native_sql_calls, without_query_timing,
@@ -19,7 +19,7 @@ from yt_playlist.library import generated_acquisition
 from yt_playlist.web.routes import radio_session
 
 
-pytestmark = pytest.mark.usefixtures('without_query_timing', 'controlled_radio_checkpoints')
+pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
 @pytest.fixture(autouse=True)

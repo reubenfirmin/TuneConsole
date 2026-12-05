@@ -5,8 +5,9 @@ import pytest
 
 from tests.conftest import seed_catalog_track
 from tests.historical_captures import retained_capture
-from yt_playlist.core import catalog, listening
-from yt_playlist.core.catalog_query import PLAYABLE_LIBRARY_SQL
+from yt_playlist.repos import listening_writes as listening
+from yt_playlist.repos import catalog_writes as catalog
+from yt_playlist.repos.catalog_query import PLAYABLE_LIBRARY_SQL
 from yt_playlist.rec import taste_analysis
 
 
@@ -65,8 +66,8 @@ def test_small_metadata_lookup_does_not_scan_unrequested_library(store):
         for n in range(1500):
             rid = store.conn.execute('INSERT INTO recordings(identity_key,title,artist) VALUES (?,?,?)',
                                      (f'unrelated-{n}', 'Other', 'Artist')).lastrowid
-            eid = store.conn.execute('INSERT INTO track_sources(video_id,recording_id,title,artist) VALUES (?,?,?,?)',
-                                     (f'other-{n}', rid, 'Other', 'Artist')).lastrowid
+            eid = store.conn.execute('INSERT INTO track_sources(video_id,recording_id,title,artist,source_type) VALUES (?,?,?,?,?)',
+                                     (f'other-{n}', rid, 'Other', 'Artist', 'youtube')).lastrowid
             store.conn.execute("UPDATE track_sources SET library_origin='fixture',library_added_at=NULL WHERE id=? AND library_origin IS NULL", (eid,))
     after, large = _work(store, lambda: store.rec_query.tracks_by_keys(['wanted']))
     assert after == before
@@ -115,7 +116,7 @@ WHERE (e.event_id IS NOT NULL AND e.is_generated=0)
     assert counts['song'] == (1 if generated == 1 and not independent else 2)
 
 
-def test_shared_facets_use_canonical_genre_and_keep_upload_years(store):
+def test_shared_facets_use_canonical_genre_and_keep_video_years(store):
     iid = store.accounts.upsert_account('main', None, True)
     a = store.tracks.upsert_track('a', 'Song', 'Artist', 'First', 200)
     b = store.tracks.upsert_track('b', 'Song', 'Artist', 'Second', 200)
@@ -123,7 +124,7 @@ def test_shared_facets_use_canonical_genre_and_keep_upload_years(store):
                                         source='verified', evidence={'same': True}, now=1)
     key = store.tracks.catalog_subject(a)['identity_key']
     store.tracks.set_track_genre(a, 'Techno')
-    # The latest genre applies to the recording. Release years belong to the uploads.
+    # The latest genre applies to the recording. Release years belong to the YouTube sources.
     with store.conn:
         catalog.choose_field(store.conn, b, 'genre', 'Ambient')
         catalog.choose_field(store.conn, a, 'mb_year', '1990')

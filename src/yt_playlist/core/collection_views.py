@@ -59,14 +59,17 @@ def collection_albums(inputs):
     for row in inputs['tracks']:
         album = albums.setdefault(row['album_id'], {
             'album': row['album'], 'artist': row['artist'], 'browse': row['browse'],
-            'thumb': None, 'songs': 0, 'plays': 0, '_pls': set()})
-        album['songs'] += 1
-        album['plays'] += inputs['plays'].get(row['key'], 0)
+            'thumb': None, 'songs': 0, 'plays': 0, '_pls': set(), '_songs': set()})
+        if row['key'] not in album['_songs']:
+            album['songs'] += 1
+            album['plays'] += inputs['plays'].get(row['key'], 0)
+            album['_songs'].add(row['key'])
         album['thumb'] = album['thumb'] or row['thumb']
         album['_pls'].update(filter(None, (row['pls'] or '').split(',')))
     for album in albums.values():
+        album.pop('_songs')
         album['n_pls'] = len(album.pop('_pls'))
-    return sorted(albums.values(), key=lambda album: (-album['plays'], album['album'].lower()))
+    return sorted(albums.values(), key=lambda album: (-album['plays'], album['album'].casefold()))
 
 
 def collection_artists(inputs):
@@ -91,10 +94,11 @@ def collection_artists(inputs):
         artist['_albums'].add(row['album_id'])
         artist['thumbnail'] = artist['thumbnail'] or row['thumbnail']
     for artist in artists.values():
-        artist['songs'] = len(artist.pop('_songs'))
+        keys = artist.pop('_songs')
+        artist['songs'] = len(keys)
         artist['n_albums'] = len(artist.pop('_albums'))
         artist['n_pls'] = len(artist.pop('_pls'))
-    return sorted(artists.values(), key=lambda artist: (-artist['plays'], artist['artist'].lower()))
+    return sorted(artists.values(), key=lambda artist: (-artist['plays'], artist['artist'].casefold()))
 
 
 def artist_albums(inputs):

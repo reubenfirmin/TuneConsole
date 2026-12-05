@@ -5,12 +5,13 @@ from dataclasses import replace
 
 import pytest
 
-from tests.group_support import publish, recordings
-from tests.radio_session_support import controlled_radio_checkpoints, poc, play
+from tests.group_support import publish_current as publish, recordings
+from yt_playlist.repos import live_group_queries
+from tests.radio_session_support import controlled_radio_checkpoints, poc, play, run_monitor
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from yt_playlist.core.store import Store
-from yt_playlist.rec import embedding_vectors as embed, measurement, radio_tuning, rec_params
+from yt_playlist.rec import embedding_vectors as embed, radio_tuning, rec_params
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.web import radio_session
 
@@ -34,23 +35,16 @@ def prepare_now_candidates(store):
     tracks = [{'key': f'track-{index}|artist {index}', 'video_id': f'track-{index}',
                'title': f'Track {index}', 'artist': f'Artist {index}', 'genre': track.genre}
               for index, track in enumerate(corpus)]
-    bundles = {'_radio': {'space': embed.content_space_id(store), 'members': {}}}
+    bundles = {'all': {'wheelhouse': [], 'fresh': []},
+               '_radio': {'space': embed.content_space_id(store), 'members': {'all': [t['key'] for t in tracks]}}}
     seed_publication_subjects(store, tracks)
-    head = publish(store, [replace(track, key=row['key']) for track, row in zip(corpus, tracks)])
-    membership = store.taste_groups.leaf_members(head['generation'])
+    publish(store, [replace(track, key=row['key']) for track, row in zip(corpus, tracks)])
+    membership = live_group_queries.member_keys(store.conn)
     assert len(set(membership.values())) == 2
-    for track in tracks:
-        version = membership[track['key']]
-        bundle = bundles.setdefault(version, {'wheelhouse': [], 'fresh': []})
-        lane = 'wheelhouse' if len(bundle['wheelhouse']) < 3 else 'fresh'
-        bundle[lane].append(track)
-        bundles['_radio']['members'].setdefault(version, []).append(track['key'])
-    # Policy hashing is a lower-layer input to these NOW refresh cases. The
-    # real NOW policy (including the concurrent gain change) remains live.
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(measurement, 'serving_policy', lambda *args, **kwargs:
-                      ('now-fixture', {'schema': 4, 'algorithm': 'now-fixture'}))
-        publish_bundles(store, bundles)
+    for index, track in enumerate(tracks):
+        lane = 'wheelhouse' if index % 6 < 3 else 'fresh'
+        bundles['all'][lane].append(track)
+    publish_bundles(store, bundles)
     return tracks
 
 
@@ -72,7 +66,7 @@ def store(now_schema, tmp_path, monkeypatch):
 def prepared(store, monkeypatch):
     tracks = prepare_now_candidates(store)
     entries = store.tracks.track_ids_for_videos([track['video_id'] for track in tracks])
-    # Playlist confirmation consumes these already observed uploads. Preserve
+    # Playlist confirmation consumes these already observed videos. Preserve
     # actual membership/publication SQL without repeating metadata ingestion.
     monkeypatch.setattr(store.tracks, 'upsert_track', lambda video, *args, **kwargs: entries[video])
     return tracks
@@ -137,7 +131,7 @@ def test_hidden_radio_monitor_refreshes_invalid_now_evidence(active, monkeypatch
         return False
 
     monkeypatch.setattr(session.wake, "wait", wait)
-    controller._monitor(session)
+    run_monitor(controller, session, before_turn=wait)
     assert not session.error and remote.adds
     assert len(workers) == 1
     cached = session.candidates
@@ -146,17 +140,19 @@ def test_hidden_radio_monitor_refreshes_invalid_now_evidence(active, monkeypatch
         assert cached.now_gain == 0 and not reads
     cached.configure({**radio_tuning.DEFAULTS, "theme": 0})
     cached.rng.seed(3)
-    cached_genre = cached.next_track([])["genre"]
+    anchor = session.tracks[0]
+    cached_genre = cached.next_track([anchor])["genre"]
     fresh = RadioCandidates(store, clock[0], cached.tuning)
     fresh.rng.seed(3)
-    assert cached_genre == fresh.next_track([])["genre"]
+    assert fresh.now_posterior == cached.now_posterior and fresh.now_gain == cached.now_gain
+    assert cached_genre == fresh.next_track([anchor])["genre"]
 
 
 def test_refresh_preserves_plans_and_rejects_concurrently_changed_policy(active, monkeypatch):
     controller, remote, workers, clock, reads = active
     session, store = controller.session, controller.ctx.store
     candidates = session.candidates
-    before = json.dumps(session.directions.public([]), sort_keys=True)
+    before = json.dumps(session.directions.public([], transition=session.transition), sort_keys=True)
     saved_tracks, saved_remote = list(session.tracks), list(remote.ids)
     clock[0] += radio_tuning.NOW_REFRESH_SECONDS + 1
     original = candidates.sample_now
@@ -184,7 +180,7 @@ def test_refresh_preserves_plans_and_rejects_concurrently_changed_policy(active,
     workers.pop()[0][0]()
     assert candidates.now_gain == today_gain and candidates.now_posterior
     assert candidates.now_sampled_at == clock[0]
-    assert json.dumps(session.directions.public([]), sort_keys=True) == before
+    assert json.dumps(session.directions.public([], transition=session.transition), sort_keys=True) == before
     assert session.tracks == saved_tracks and remote.ids == saved_remote
 
 
@@ -192,8 +188,7 @@ def test_new_session_crosses_groups_without_any_fixed_modes(store, prepared):
     assert not store.modes.list_modes()
     c = RadioCandidates(store, 100_000, {**radio_tuning.DEFAULTS, 'theme': 0})
     try:
-        assert set(c.pools) == set(store.taste_groups.leaf_members(
-            store.taste_groups.head_generation()).values())
+        assert set(c.pools) == set(live_group_queries.member_keys(store.conn).values())
         seeds = c.seed_offer(2)
         assert len({c.cluster_for(track) for track in seeds}) == 2
         anchor = seeds[0]

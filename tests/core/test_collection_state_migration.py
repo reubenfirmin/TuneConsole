@@ -7,8 +7,11 @@ import sqlite3
 import pytest
 
 from tests.file_custody_support import expire_file
-from yt_playlist.core import album_feedback_storage, albums, collection_recovery, genre_identity, radio_storage, sync_state
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.core import collection_recovery
+from yt_playlist.repos import sync_state
+from yt_playlist.repos import album_feedback_storage, album_catalog as albums, genre_identity
+from yt_playlist.repos import radio_storage
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.library.retention_composition import collect_collections
 from yt_playlist.core.migrations import current, migrate, registry
 from yt_playlist.core.store import Store
@@ -54,14 +57,15 @@ def test_scoped_feedback_does_not_withdraw_another_accounts_legacy_fallback(stor
     assert tuple(store.conn.execute('SELECT account_id,withdrawn_at FROM album_feedback WHERE account_id IS NULL').fetchone())==(None,None)
 
 
-def test_draft_revision_fences_other_connection_and_requires_account(tmp_path):
+def test_draft_revision_fences_other_connection_and_allows_local_only_draft(tmp_path):
     path = tmp_path/'draft.db'
     store = Store(path)
     store.init_schema()
     recipe = store.road_trip.save_road_trip_recipe(None,'Trip',50,[],[],60,1)
-    with pytest.raises(ValueError,match='account'):
-        store.road_trip.save_road_trip_draft(recipe,{'revision':'first'},2)
+    store.road_trip.save_road_trip_draft(recipe,{'revision':'local'},2)
+    assert store.road_trip.get_road_trip_draft(recipe)['revision'] == 'local'
     store.accounts.upsert_account('Main',None,True)
+    recipe = store.road_trip.save_road_trip_recipe(None,'Account trip',50,[],[],60,2)
     store.road_trip.save_road_trip_draft(recipe,{'revision':'first','picks':['one'],'banned':[]},3)
     other = Store(path)
     other._bind_repositories()
@@ -81,7 +85,12 @@ def test_radio_stale_worker_cannot_overwrite_stop_or_replay_pending_write(store)
     with store.conn:
         revision = radio_storage.save(store.conn,state,expected=None,now=10)
     loaded,token = radio_storage.load(store.conn)
-    assert loaded==state and token==revision
+    assert token==revision
+    assert loaded['episode_id']==state['episode_id'] and loaded['phase']==state['phase']
+    assert [track['video_id'] for track in loaded['tracks']]==['one']
+    assert loaded['tracks'][0]['recording_id']==store.tracks.track_detail('one')['recording_id']
+    assert loaded['pending']['video_id']=='two'
+    assert loaded['pending']['recording_id']==store.tracks.track_detail('two')['recording_id']
     assert loaded['pending_sent'] is True
     with store.conn:
         newer = radio_storage.save(store.conn,{**state,'phase':'stopped','stopped':True},expected=token,now=11)
@@ -108,30 +117,25 @@ def test_sync_interruption_and_superseded_completion(store):
     assert (attempt['revision'], attempt['phase']) == (third, 'running')
 
 
-def test_collection_backup_exact_coverage_and_reader_fenced_cleanup(store,tmp_path):
+def test_collection_reader_fences_cleanup_of_owned_files(store):
     store.accounts.upsert_account('Main',None,True)
     recipe = store.road_trip.save_road_trip_recipe(None,'Trip',50,[],[],60,1)
     state = {'revision':'held','picks':['one'],'banned':[],'seed':7}
     store.road_trip.save_road_trip_draft(recipe,state,2)
     store.rec_model.publish_model_state(recording=RecordingModelUpdate(encoder='{"ncat":0,"cont":[]}'))
-    store.conn.execute('BEGIN')
-    manifest = collection_recovery.export(store.conn,tmp_path/'export')
-    store.conn.rollback()
-    collection_recovery.restore(store.conn,manifest)
     assert store.road_trip.get_road_trip_draft(recipe)==state
-    filenames = [Path(row[3]) for row in collection_recovery.references(store.conn)]
+    filenames = [Path(row[0]) for row in store.conn.execute(
+        'SELECT recovery_filename FROM road_trip_recipes WHERE id=?', (recipe,))]
     for filename in filenames:
         expire_file(filename)
     with store.conn:
         store.road_trip.delete_road_trip_draft(recipe)
-    from yt_playlist.core import policy_documents
-    with policy_documents.retained_reader(collection_recovery.directory(store.conn)):
+    from yt_playlist.core.file_collection import retained_reader
+    with retained_reader(collection_recovery.directory(store.conn)):
         assert collect_collections(store.conn)==0
         assert all(path.is_file() for path in filenames)
     assert collect_collections(store.conn)>=1
     assert store.rec_model.recording_encoder() == '{"ncat":0,"cont":[]}'
-    with pytest.raises(ValueError,match='owners'):
-        collection_recovery.restore(store.conn,manifest)
 
 
 def test_temporary_genre_choices_keep_identity_after_alias_edit_and_merge(store):
@@ -171,7 +175,8 @@ def test_account_auth_updates_and_clears_do_not_replace_other_context(store):
 
 
 def test_collection_sql_rejects_cross_account_scope_and_incomplete_draft(store):
-    from yt_playlist.core import album_playback_context, playlist_scopes
+    from yt_playlist.repos import album_playback_context
+    from yt_playlist.repos import playlist_scopes
     first = store.accounts.upsert_account('First',None,True)
     second = store.accounts.upsert_account('Second',None,False)
     recipe = store.road_trip.save_road_trip_recipe(None,'Trip',50,[],[],60,1)

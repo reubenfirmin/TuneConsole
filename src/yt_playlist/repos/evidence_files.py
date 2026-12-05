@@ -1,5 +1,6 @@
 """Listening evidence receipts, independent of captured JSON and file access."""
-from yt_playlist.core import evidence_maintenance, playback_bindings
+from yt_playlist.repos import playback_bindings
+from yt_playlist.repos import evidence_maintenance
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos import evidence_file_writes as writes
 

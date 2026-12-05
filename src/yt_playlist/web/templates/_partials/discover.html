@@ -8,7 +8,7 @@
 <div{% if stale %} hx-get="/home/discover" hx-trigger="intersect once delay:3s" hx-swap="outerHTML"{% endif %}>
 <h2 class="section">Explore your artists' catalogs{% if stale %} <span class="refreshing">refreshing…</span>{% endif %}</h2>
 <p class="section-note">Albums by your most-played artists that you don't own or have saved.</p>
-<div class="album-grid" id="album-grid">
+<div class="album-grid" id="album-grid" data-discovery-offer="{{ discovery_offer_id|default('') }}">
   {% for a in albums %}
   {{ tile('album', a.thumbnail, a.title, a.artist ~ (' · ' ~ a.year if a.year else ''),
           album_url(a.browse_id), discovery_id=a.browse_id, badge=false) }}

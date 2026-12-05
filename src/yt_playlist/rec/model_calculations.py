@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, replace
 
 from yt_playlist.core.activity import check_stopping
-from yt_playlist.core.model_state import ArtistModelUpdate, RecordingModelUpdate
+from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
 from yt_playlist.rec import artist_model, content_character, content_model, embedding_training as training
 from yt_playlist.util import genre_catalog
 

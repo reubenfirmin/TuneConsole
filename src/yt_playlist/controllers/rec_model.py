@@ -4,8 +4,9 @@ import json
 import time
 import uuid
 
-from yt_playlist.core import embeddings, model_state, rating_feedback, rec_model_policy
-from yt_playlist.core.model_state import (
+from yt_playlist.core import embeddings, rating_feedback, rec_model_policy
+from yt_playlist.repos import model_state
+from yt_playlist.repos.model_state import (
     ArtistModelState, ArtistModelUpdate, RecordingModelState, RecordingModelUpdate, UNCHANGED,
 )
 from yt_playlist.core.rec_model_policy import WEIGHT_MIN, WEIGHT_MAX
@@ -37,7 +38,7 @@ class RecommendationModel:
     def baseline_weights(self, now=None, revert_halflife_d=60., *, records=None):
         permanent = self.permanent()
         records = self.weight_records() if records is None else records
-        if permanent is not None:
+        if permanent:
             return {**permanent['weights'], **{axis: 0. for axis, row in records.items()
                     if axis.startswith('genre:') and row['weight'] == 0.}}
         now = time.time() if now is None else now
@@ -68,6 +69,18 @@ class RecommendationModel:
 
     def clear_session_weights(self):
         self.settings.delete_setting(rec_model_policy.SESSION_WEIGHTS)
+
+    def clear_session_weight(self, axis):
+        with self.guard():
+            raw = self.settings.get_setting(rec_model_policy.SESSION_WEIGHTS)
+            document = json.loads(raw or '{}')
+            if axis not in document:
+                return
+            del document[axis]
+            if document:
+                self.settings.set_setting(rec_model_policy.SESSION_WEIGHTS, json.dumps(document, sort_keys=True))
+            else:
+                self.clear_session_weights()
 
     def nudge_weight(self, axis, factor, lo=WEIGHT_MIN, hi=WEIGHT_MAX, now=None, revert_halflife_d=60.):
         now = time.time() if now is None else now
@@ -378,8 +391,8 @@ class RecommendationModel:
     def recent_liked_keys(self, limit=None):
         return self.repository.recent_liked_keys(limit)
 
-    def recent_liked_with_ts(self, limit=None):
-        return self.repository.recent_liked_with_ts(limit)
+    def recent_liked_with_ts(self, limit=None, *, since=None, until=None):
+        return self.repository.recent_liked_with_ts(limit, since=since, until=until)
 
     def like_provenance(self, identity_key):
         return self.repository.like_provenance(identity_key)
@@ -434,6 +447,3 @@ class RecommendationModel:
 
     def feedback_summary(self):
         return self.repository.feedback_summary()
-
-    def recent_rating_inputs(self, since, until):
-        return self.repository.recent_rating_inputs(since, until)

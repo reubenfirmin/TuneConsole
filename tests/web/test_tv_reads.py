@@ -73,8 +73,8 @@ def test_playlist_response_stays_consistent_during_replacement_and_refreshes_nex
         make_reader = source._make_reader
         readers = []
 
-        def open_reader():
-            reader = make_reader()
+        def open_reader(**kwargs):
+            reader = make_reader(**kwargs)
             assert not reader.conn.in_transaction
             readers.append(reader)
             return reader

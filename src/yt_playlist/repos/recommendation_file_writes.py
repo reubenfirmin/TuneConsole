@@ -4,7 +4,7 @@ The calling repository owns its transaction. These functions never access files
 or open a transaction.
 """
 from yt_playlist.core.document_paths import record_id
-from yt_playlist.core.recommendation_chunks import OWNER as CHUNK_OWNER
+from yt_playlist.repos.recommendation_chunks import OWNER as CHUNK_OWNER
 from yt_playlist.core.recommendation_content import FILE_IDENTITY, FILE_KIND
 
 OWNERS = frozenset({CHUNK_OWNER, 'listening_output_files', 'home_display_files',

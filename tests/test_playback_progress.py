@@ -14,6 +14,7 @@ def test_shared_progress_reconciles_seeks_pause_navigation_expiry_and_invalid_du
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const root = 'src/yt_playlist/web/static/';
 const window = new EventTarget(), document = new EventTarget();
+window.playbackController = {state: () => null, observeYouTube() {}};
 let now = 0, next = 0, calls = 0;
 const frames = new Map(), timers = new Map(), deadlines = new Map();
 window.performance = {now: () => now};
@@ -32,6 +33,7 @@ const context = vm.createContext({window, document, CustomEvent, AbortController
   fetch: async () => { calls++; return {ok: true, json: async () => status}; },
 });
 vm.runInContext(fs.readFileSync(root+'playback-status.js','utf8'),context);
+vm.runInContext(fs.readFileSync(root+'rating-actions.js','utf8'),context);
 vm.runInContext(fs.readFileSync(root+'player-card.js','utf8'),context);
 const owner = window.playbackStatus;
 const dock = vm.runInContext('playerStatus()',context);
@@ -67,7 +69,7 @@ async function snapshot(changes={}, connected=true) {
   assert.equal(dock.timing.duration,null); assert.equal(deadlines.size,0);
   await snapshot({position:4}); tick(1000); assert.equal(dock.timing.position,5);
   await snapshot({video_id:'two',position:0,duration:60});
-  assert.equal(dock.timing.position,0,'new upload does not borrow the previous position');
+  assert.equal(dock.timing.position,0,'new video does not borrow the previous position');
   tick(500); assert.equal(dock.timing.position,.5);
   await snapshot({video_id:'two',position:59.95,duration:60});
   tick(60); assert.equal(dock.timing.position,60); assert.equal(frames.size,0);
@@ -85,6 +87,14 @@ async function snapshot(changes={}, connected=true) {
   assert.equal(frames.size,0);
   await snapshot({position:30});
   assert.equal(dock.timing.position,30,'fresh reconnect restores authoritative position');
+  for (const changes of [{output_ready:false}, {ended:true}, {muted:true}, {tab_muted:true}]) {
+    await snapshot(changes); tick(500);
+    assert.equal(dock.timing.position,10,'unready, ended or muted output cannot animate');
+    assert.equal(frames.size,0);
+  }
+  await snapshot({resume_unverified:true}); tick(500);
+  assert.equal(dock.timing.position,null,'a failed resume clock is not playback progress');
+  assert.equal(dock.controlPaused(),true,'an unconfirmed resume keeps the Play control');
   await snapshot({},false); tick(1000);
   assert.equal(dock.timing.position,null); assert.equal(frames.size,0);
   status = {connected:true,now_playing:null};

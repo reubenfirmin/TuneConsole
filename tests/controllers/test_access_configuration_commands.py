@@ -87,15 +87,11 @@ def test_failed_removal_keeps_authentication_and_last_account():
 
 
 def test_earned_vibes_skips_all_tv_mix_and_preparation_reads():
-    proposals = Mock(spec_set=['choice_usage'])
-    proposals.choice_usage.return_value = {'vibe_episodes': 1}
-    reader = SimpleNamespace(rec_proposals=proposals)
-    @contextmanager
-    def read_view():
-        yield reader
-    store = SimpleNamespace(read_view=read_view)
+    progress = Mock(spec_set=['read'])
+    progress.read.return_value = {'unlocked': ['vibes']}
+    store = SimpleNamespace(onboarding_progress=progress)
     assert access.check(store, 'vibes', now=10)
-    assert account_growth._vibe_access(reader, 10)
+    progress.read.assert_called_once_with()
 
 
 def test_detached_starter_completion_and_defaults():
@@ -104,9 +100,8 @@ def test_detached_starter_completion_and_defaults():
     assert not artist_start.requires_artists(owned=True, imported=True)
     assert onboarding.select_starter(preference='radio', bootstrap={
         'seeds': [], 'state': {}, 'seedMenu': None}) == {'kind': 'library', 'radio_fallback': True}
-    assert onboarding.completion(artists_required=True, remembered=True, mixes_ready=True,
-                                 albums_ready=True, imported=True) == (False, 'artists')
-    assert not onboarding.presented_offer('choice_window:mixes', {'opportunity_id': 'menu'}, {'options': []})
+    from yt_playlist.library.onboarding_upgrade_outputs import presented_offer
+    assert not presented_offer('choice_window:mixes', {'opportunity_id': 'menu'}, {'options': []})
     assert home_preferences.select_format(override='albums', usage={'scores': {'mixes': 10}}) == 'albums'
 
 

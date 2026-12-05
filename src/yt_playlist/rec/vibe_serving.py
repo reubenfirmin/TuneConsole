@@ -2,18 +2,20 @@
 from yt_playlist.rec import vibe_pools, vibe_readiness
 
 
-def assemble(store, now, preset, epoch=0, *, bundles=None, include_genres=(), avoid_genres=()):
+def assemble(store, now, preset, epoch=0, *, bundles=None, include_genres=(), avoid_genres=(), version_policy=None):
     if bundles is None:
         if not getattr(store, '_read_only', False):
             with store.read_view() as reader:
                 return assemble(reader, now, preset, epoch,
-                                include_genres=include_genres, avoid_genres=avoid_genres)
-        if not (include_genres or avoid_genres):
+                                include_genres=include_genres, avoid_genres=avoid_genres, version_policy=version_policy)
+        if version_policy is None and callable(query := getattr(getattr(store, 'tracks', None), 'version_policy', None)):
+            version_policy = query()
+        if not (include_genres or avoid_genres or (version_policy or {}).get('confirmed_memberships')):
             indexed = _indexed_cards(store, now, preset, epoch)
             if indexed is not None:
                 return vibe_pools._finish_cards(store, preset, indexed)
     return vibe_pools.assemble(store, now, preset, epoch, bundles=bundles,
-                               include_genres=include_genres, avoid_genres=avoid_genres)
+                               include_genres=include_genres, avoid_genres=avoid_genres, version_policy=version_policy)
 
 
 def _indexed_cards(store, now, preset, epoch):

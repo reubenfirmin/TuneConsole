@@ -24,6 +24,9 @@ class RecommendationEligibility:
     def offered_tracks(self, videos):
         return self.repository.offered_tracks(videos)
 
+    def offered_recordings(self, keys):
+        return self.repository.offered_recordings(keys)
+
     def offer_metadata(self, videos):
         return self.repository.offer_metadata(videos)
 

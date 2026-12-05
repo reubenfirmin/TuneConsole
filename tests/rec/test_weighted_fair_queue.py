@@ -27,10 +27,16 @@ def test_overlaps_suppression_muting_and_traces_preserve_selection():
     queues = [_lane([_row("blocked"), _row("shared"), _row("muted", "Muted"), _row("a")], "a", 2),
               _lane([_row("shared"), _row("b"), _row("c")], "b")]
     traces = {"shared": {"score": 3}}
-    out = _weighted_fair_queue(queues, 10, {"blocked"}, {"Muted"}, traces)
+    decisions = {}
+    out = _weighted_fair_queue(queues, 10, {"blocked"}, {"Muted"}, traces, decisions)
     assert [(item.key, item.lane) for item in out] == [("shared", "a"), ("a", "a"), ("b", "b"), ("c", "b")]
     assert out[0].trace is traces["shared"]
     assert out[0].reason == "Reason shared"
+    assert decisions["shared"]["next"] == ("a", "a")
+    assert decisions["a"]["previous"] == ("shared", "shared")
+    assert decisions["a"]["competing_lane"] == ("b", 1)
+    assert decisions["a"]["priority"] == 1
+    assert decisions["b"]["competing_lane"] is None
     assert [q[4] for q in queues] == [2, 2]
 
 

@@ -1,27 +1,47 @@
-{% extends "base.html" %}{% from "_macros.html" import pllink, banner, sort_indicator with context %}{% block title %}Cleanup · TuneConsole{% endblock %}{% block page_class %}page-workflow page-cleanup{% endblock %}{% block body %}
+{% extends "playlist_organizer.html" %}
+{% from "_macros.html" import pllink, banner, sort_indicator with context %}
+{% block page_class %}page-workflow page-cleanup{% endblock %}
+{% block organizer_content %}
 {% if flash %}{% call banner('ok') %}{{ flash }}{% if flash_pl %}
-  &nbsp;<a href="https://music.youtube.com/playlist?list={{ flash_pl }}" target="_blank" rel="noopener">Open in YouTube Music {{ arrow_icon('external') }}</a>{% endif %}{% endcall %}{% endif %}
+  &nbsp;<a href="https://music.youtube.com/playlist?list={{ flash_pl }}" target="_blank" rel="noopener">Open in YouTube Music</a>{% endif %}{% endcall %}{% endif %}
 {% if flasherr %}{% call banner('err') %}{{ flasherr }}{% endcall %}{% endif %}
-<div class="page-head">
-  <h1>Cleanup</h1>
-  <p>Remove duplicate playlists, combine similar ones, and delete playlists you no longer need.</p>
-</div>
-
-<div class="metrics workflow-metrics">
-  <a class="metric warn" href="#dupes"><div class="n">{{ n_groups }}</div><div class="l">Duplicate groups {{ arrow_icon('down') }}</div></a>
-  <a class="metric" href="#overlaps"><div class="n">{{ n_overlaps }}</div><div class="l">Overlapping pairs {{ arrow_icon('down') }}</div></a>
-</div>
-
-{% if n_playlists == 0 %}
-<div class="card space-before">
-  <p class="muted flush">No library data yet. Hit <strong>Sync now</strong> to pull your playlists
-  and listening history from each identity.</p>
-</div>
+{% set sections = [
+  ('dupes', 'Exact duplicates', groups), ('near', 'Near-duplicates', near_pairs),
+  ('empty', 'Empty playlists', empties), ('overlaps', 'Overlaps', overlaps),
+  ('tiny', 'Playlists with 1–3 songs', tiny)
+] %}
+{% set active_sections = sections | selectattr('2') | list %}
+{% if active_sections | length > 1 %}
+<nav class="cleanup-links" aria-label="Cleanup sections">
+  {% for id, label, rows in active_sections %}
+  <a href="#{{ id }}">{{ label }}</a>
+  {% endfor %}
+</nav>
 {% endif %}
 
-<h2 class="section" id="dupes">Exact duplicates <span class="count">{{ n_groups }} group{{ '' if n_groups == 1 else 's' }}</span></h2>
-<p class="section-note">Each group contains identical playlists. Choose the copy to <strong>keep</strong>;
-   the others are backed up, checked on YouTube, and deleted.</p>
+{% if not active_sections %}
+  {% if n_playlists %}
+  <section class="cleanup-clear" aria-labelledby="cleanup-clear-title">
+    <div class="cleanup-clear-mark" aria-hidden="true">
+      <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3.5"
+           stroke-linecap="round" stroke-linejoin="round" focusable="false">
+        <path d="m11 20 6 6 12-12"/>
+      </svg>
+    </div>
+    <div>
+      <h2 id="cleanup-clear-title">No cleanup suggestions</h2>
+      <p>New suggestions will appear here as your playlists change.</p>
+    </div>
+  </section>
+  {% else %}
+  <p class="cleanup-empty">Sync your playlists to check for duplicates and overlaps.</p>
+  {% endif %}
+{% endif %}
+
+{% if groups %}
+<section class="cleanup-section" aria-labelledby="dupes">
+<h2 class="section" id="dupes">Exact duplicates</h2>
+<p class="section-note">Choose a copy to keep. The other copies are backed up before deletion.</p>
 {% for g in groups %}
   {% set member_ytms = g.playlists | map(attribute="playlist_scope_id") | join(',') %}
   <div class="card group section-block workflow-case">
@@ -52,19 +72,20 @@
       </tbody>
     </table>
   </div>
-{% else %}
-  {% with message='No exact duplicates to review.' %}{% include "_partials/cleanup_empty.html" %}{% endwith %}
 {% endfor %}
+</section>
+{% endif %}
 
 {% if near_pairs %}
-<h2 class="section" id="near">Near-duplicates <span class="count">{{ n_near }} pair{{ '' if n_near == 1 else 's' }}</span></h2>
-<p class="section-note">These playlists are at least 70% similar. Review a pair to combine tracks in the merge editor, or use its menu to manage overlap suggestions.</p>
+<section class="cleanup-section" aria-labelledby="near">
+<h2 class="section" id="near">Near-duplicates</h2>
 {% with pairs=near_pairs, section='near' %}{% include "_partials/cleanup_pairs.html" %}{% endwith %}
+</section>
 {% endif %}
 
 {% if empties %}
-<h2 class="section" id="empty">Empty playlists <span class="count">{{ empties|length }}</span></h2>
-<p class="section-note">Playlists with no tracks. Delete the ones you don't need (a backup is written first).</p>
+<section class="cleanup-section" aria-labelledby="empty">
+<h2 class="section" id="empty">Empty playlists</h2>
 <div class="card workflow-sheet">
   <table>
     <thead><tr><th>Playlist</th><th></th></tr></thead>
@@ -73,19 +94,19 @@
     {% endfor %}
   </table>
 </div>
+</section>
 {% endif %}
 
-<h2 class="section" id="overlaps">Overlaps <span class="count">shared tracks · {{ n_overlaps }}</span></h2>
-<p class="section-note">Playlists that share songs without being duplicates.</p>
 {% if overlaps %}
+<section class="cleanup-section" aria-labelledby="overlaps">
+<h2 class="section" id="overlaps">Overlaps</h2>
 {% with pairs=overlaps, section='overlaps' %}{% include "_partials/cleanup_pairs.html" %}{% endwith %}
-{% else %}
-  {% with message='No overlapping playlists to review.' %}{% include "_partials/cleanup_empty.html" %}{% endwith %}
+</section>
 {% endif %}
 
 {% if tiny %}
-<h2 class="section" id="tiny">Tiny playlists <span class="count">{{ tiny|length }}</span></h2>
-<p class="section-note">Playlists with 1–3 tracks. Open one to decide whether to keep it, combine it with another playlist, or delete it.</p>
+<section class="cleanup-section" aria-labelledby="tiny">
+<h2 class="section" id="tiny">Playlists with 1–3 songs</h2>
 <div class="card workflow-sheet">
   <table>
     <thead><tr><th>Playlist</th><th class="num">Songs</th><th></th></tr></thead>
@@ -105,17 +126,18 @@
     </tbody>
   </table>
 </div>
+</section>
 {% endif %}
 
+{% if ignored or ignored_empty or ignored_tiny or ignored_merges or hidden %}
+<section class="cleanup-section cleanup-dismissed" aria-labelledby="cleanup-dismissed-title">
+<h2 class="section" id="cleanup-dismissed-title">Dismissed suggestions</h2>
+
 {% if ignored %}
-<div x-data="{ open: false }">
-  <h2 class="section toggle" tabindex="0" role="button" @click="open = !open"
-      @keydown.enter.space.prevent="open = !open" :aria-expanded="open">
-    <span class="chev" :class="{ 'is-closed': !open }">{{ arrow_icon('disclosure') }}</span> Playlists excluded from overlap checks <span class="count">{{ ignored|length }}</span>
-  </h2>
-  <div x-show="open" x-cloak>
-    <p class="section-note">These playlists are excluded from overlap detection (still checked for exact duplicates).</p>
-    <div class="card">
+<details>
+  <summary>Playlists excluded from overlap checks</summary>
+  <p class="section-note">These playlists still appear in exact duplicate checks.</p>
+  <div class="card workflow-sheet">
       <table>
         <tbody>
         {% for g in ignored %}
@@ -129,22 +151,14 @@
         {% endfor %}
         </tbody>
       </table>
-    </div>
   </div>
-</div>
+</details>
 {% endif %}
 
 {% if ignored_empty or ignored_tiny or ignored_merges %}
-<div x-data="{ open: false }">
-  <h2 class="section toggle" tabindex="0" role="button" @click="open = !open"
-      @keydown.enter.space.prevent="open = !open" :aria-expanded="open">
-    <span class="chev" :class="{ 'is-closed': !open }">{{ arrow_icon('disclosure') }}</span> Skipped cleanup suggestions
-    <span class="count">{{ ignored_empty|length + ignored_tiny|length + ignored_merges|length }}</span>
-  </h2>
-  <div x-show="open" x-cloak>
-    <p class="section-note">Suggestions you've dismissed. Each is scoped: an ignored empty/tiny
-       playlist is still checked everywhere else, and an ignored merge only hides that exact set.</p>
-    <div class="card">
+<details>
+  <summary>Skipped cleanup suggestions</summary>
+  <div class="card workflow-sheet">
       <table>
         <tbody>
         {% for g in ignored_empty %}
@@ -176,20 +190,14 @@
         {% endfor %}
         </tbody>
       </table>
-    </div>
   </div>
-</div>
+</details>
 {% endif %}
 
 {% if hidden %}
-<div x-data="{ open: false }">
-  <h2 class="section toggle" tabindex="0" role="button" @click="open = !open"
-      @keydown.enter.space.prevent="open = !open" :aria-expanded="open">
-    <span class="chev" :class="{ 'is-closed': !open }">{{ arrow_icon('disclosure') }}</span> Hidden overlaps <span class="count">{{ hidden|length }}</span>
-  </h2>
-  <div x-show="open" x-cloak>
-    <p class="section-note">Overlaps you've suppressed. Unhide any to bring it back.</p>
-    <div class="card">
+<details>
+  <summary>Hidden overlaps</summary>
+  <div class="card workflow-sheet">
       <table x-data="rowSort()">
         <thead><tr>
           <th class="sorth" tabindex="0" role="button" @click="sortBy('a')" @keydown.enter.space.prevent="sortBy('a')">Playlist A{{ sort_indicator('a') }}</th>
@@ -209,8 +217,9 @@
         {% endfor %}
         </tbody>
       </table>
-    </div>
   </div>
-</div>
+</details>
+{% endif %}
+</section>
 {% endif %}
 {% endblock %}

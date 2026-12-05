@@ -34,7 +34,8 @@ def test_recent_layers_read_and_decode_only_window_keys_once(store, monkeypatch,
     track_keys = dict.fromkeys((key, video) for key, video, _ in old + imported + live)
     for key, video in track_keys:
         seed_catalog_track(store, key, video, 'Artist', video_id=video)
-    if consumer is taste_viz.mode_layers:
+    observed = consumer is taste_viz.mode_layers
+    if observed:
         publish_keyed(store, [('Jazz', [key for key, _video in track_keys], .5)])
     rec_params.set_param(store, 'now_min_events', 2)
     store.rec_model.replace_rec_content_vectors([
@@ -43,15 +44,20 @@ def test_recent_layers_read_and_decode_only_window_keys_once(store, monkeypatch,
     store.modes.replace_modes([{'mode_id': 1, 'label': 'A', 'families': [['house', 1]],
         'centroid': np.array([1., 0.], dtype=np.float32), 'size': len(track_keys), 'rep_keys': []}],
         retired_ids=[], now=now)
-    history, generations, decoded = [], [], []
-    read_plays = store.history.play_events_since
+    history = {'play_events_since': [], 'listening_window_plays': []}
+    generations, decoded = [], []
     generation = store.rec_model.content_generation
     load = embedding_vectors.load_content_vectors
 
-    def plays(since, *args, **kwargs):
-        rows = read_plays(since, *args, **kwargs)
-        history.append((since, len(rows)))
-        return rows
+    def watch_plays(name):
+        read = getattr(store.history, name)
+
+        def plays(*args, **kwargs):
+            rows = read(*args, **kwargs)
+            history[name].append((args, kwargs, len(rows)))
+            return rows
+
+        monkeypatch.setattr(store.history, name, plays)
 
     def content(*, keys=None):
         assert keys is not None
@@ -62,18 +68,22 @@ def test_recent_layers_read_and_decode_only_window_keys_once(store, monkeypatch,
         decoded.append(len(kwargs['snapshot']['library']))
         return load(*args, **kwargs)
 
-    monkeypatch.setattr(store.history, 'play_events_since', plays)
+    watch_plays('play_events_since')
+    watch_plays('listening_window_plays')
     monkeypatch.setattr(store.rec_model, 'content_generation', content)
     monkeypatch.setattr(embedding_vectors, 'load_content_vectors', vectors)
     result = consumer(store, now)
     expected = set() if quiet else {'now1|artist', 'now2|artist', 'today|artist'}
-    expected_read = (midnight, 0) if quiet else (midnight - 600, 5)
-    assert history == [expected_read]
-    if consumer is taste_viz.mode_layers:
+    start, count = (midnight, 0) if quiet else (midnight - 600, 5)
+    assert history['listening_window_plays'] == [((start, now), {}, count)]
+    if observed:
+        # The display also reports heard tracks alongside recommendation evidence.
+        assert history['play_events_since'] == [((start,), {'include_live': True}, count)]
         assert generations == decoded == []
         assert result['now']['n'] == (0 if quiet else 2)
         assert result['session']['n'] == (0 if quiet else 2)
         assert result['evidence']['session']['total'] == (0 if quiet else 2)
     else:
+        assert history['play_events_since'] == []
         assert generations == [expected]
         assert decoded == [len(expected)]

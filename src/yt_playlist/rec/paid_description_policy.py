@@ -63,22 +63,22 @@ def validate_limit(daily_limit):
         raise ValueError('Invalid paid request daily limit')
 
 
-def validate_admission(album_id, version, credential, daily_limit, now):
+def validate_admission(album_id, credential, daily_limit, now):
     validate_time(now)
     validate_limit(daily_limit)
-    if (type(album_id) is not int or not isinstance(version, str) or not version
-            or not isinstance(credential, str) or not credential):
+    if type(album_id) is not int or not isinstance(credential, str) or not credential:
         raise ValueError('Invalid paid album request admission')
 
 
-def policy_version(configuration):
+def prompt_key(configuration):
     if not isinstance(configuration, dict):
-        raise ValueError('Paid description policy must be an object')
+        raise ValueError('Paid description configuration must be an object')
+    # Keep the original hash input so older attempts keep their identity.
     return hashlib.sha256(canonical(['album-description-policy-1', configuration])).hexdigest()
 
 
-def request_key(album_id, version):
-    return hashlib.sha256(canonical(['album-description-1', album_id, version])).hexdigest()
+def request_key(album_id, prompt_key):
+    return hashlib.sha256(canonical(['album-description-1', album_id, prompt_key])).hexdigest()
 
 
 def period(now):

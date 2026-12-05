@@ -35,7 +35,10 @@ def evaluation_values(prediction, vocabulary):
         if (len(ranking) != len(vocabulary) or set(scores) != set(vocabulary)
                 or not all(isinstance(score, (float, int)) and not isinstance(score, bool)
                            and math.isfinite(score) and 0 <= score <= 1 for score in scores.values())
-                or not isinstance(predicted, list) or not predicted or len(set(predicted)) != len(predicted)
+                or not isinstance(predicted, list)
+                or (not predicted and prediction.get('selection_method') not in
+                    ('independent_scores', 'measured_score_ranges'))
+                or len(set(predicted)) != len(predicted)
                 or not set(predicted) <= set(vocabulary)):
             return None
         captured_model = prediction.get('model')

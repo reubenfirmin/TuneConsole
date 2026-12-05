@@ -11,13 +11,20 @@ from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.core.activity import Activity
 from yt_playlist.core.bridge import BridgeError
-from yt_playlist.core import sync_state
+from yt_playlist.repos import sync_state
 from yt_playlist.library import sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.library.sync_outcomes import sync_due
 from yt_playlist.rec.actions import sync_status
-from yt_playlist.web.app import create_app, _background_sync_loop as automatic_sync
+from yt_playlist.web.app import create_app
+from yt_playlist.web.background_jobs import BackgroundJobs
 from yt_playlist.web.jobs import SyncJobs
+
+
+@pytest.fixture(autouse=True)
+def disable_periodic_library_sync():
+    # These tests exercise the real coordinator sync turn explicitly.
+    pass
 
 
 @pytest.fixture(scope='session')
@@ -216,15 +223,6 @@ def test_production_playlist_listing_reads_all_pages():
     assert len(bridge.calls) == 2
 
 
-class Ticks:
-    def __init__(self, count):
-        self.remaining = count
-
-    def wait(self, timeout):
-        self.remaining -= 1
-        return self.remaining < 0
-
-
 @pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize("failure", ["provider", "sync"])
 def test_manual_and_automatic_failures_publish_error_before_terminal_and_retry(
@@ -250,14 +248,16 @@ def test_manual_and_automatic_failures_publish_error_before_terminal_and_retry(
         return real_sync(*args, **kwargs)
 
     monkeypatch.setattr(acquisition, "sync_all", execute)
-    monkeypatch.setattr("yt_playlist.web.app._maybe_check_update", lambda ctx: None)
     clock = [200]
     app = create_app(store, provider, now_fn=lambda: clock[0], background_work=False)
     ctx = app.state.ctx
     ctx.rec_worker = ctx.enrich_worker = None
+    ctx.setup = None
+    ctx.bridge = SimpleNamespace(connected=True, connection_id=1)
+    background = BackgroundJobs(ctx)
     browser = TestClient(app, base_url="http://127.0.0.1")
     if automatic:
-        automatic_sync(ctx, None, SimpleNamespace(connected=True), stop=Ticks(1))
+        background._sync()
         jid = 1
     else:
         jid = browser.post("/sync").json()["job_id"]
@@ -269,14 +269,17 @@ def test_manual_and_automatic_failures_publish_error_before_terminal_and_retry(
     assert terminal["error"]
     assert terminal["result"]["status"] == "failed"
     assert store.settings.get_setting("last_sync_at") is None
-    assert ctx.sync_lock.acquire(blocking=False)
-    ctx.sync_lock.release()
     assert ctx.work.wait(1)
     # Once backoff expires the automatic loop survives the exception and recovers.
     clock[0] = 500
-    automatic_sync(ctx, None, SimpleNamespace(connected=True), stop=Ticks(1))
-    assert ctx.jobs.get(jid + 1).outcome == "complete"
+    background._sync()
+    result = ctx.jobs.get(jid + 1).result
+    assert ctx.jobs.get(jid + 1).outcome == "complete", {
+        key: value for key, value in result['accounts'][str(iid)]['resources'].items()
+        if value['status'] != 'complete'}
     assert float(store.settings.get_setting("last_sync_at")) == 500
+    ctx.work.coordinator.shutdown()
+    assert ctx.work.coordinator.join(5)
 
 
 def test_automatic_loop_waits_until_partial_resource_retry_is_due(store, monkeypatch):
@@ -291,20 +294,18 @@ def test_automatic_loop_waits_until_partial_resource_retry_is_due(store, monkeyp
         calls.append(True)
         return {iid: client}
 
-    monkeypatch.setattr("yt_playlist.web.app._maybe_check_update", lambda ctx: None)
     clock = [0]
-
-    class ScheduledTicks:
-        ticks = iter([200, 260, 500])
-
-        def wait(self, timeout):
-            clock[0] = next(self.ticks, None)
-            return clock[0] is None
-
-    ctx = SimpleNamespace(store=store, work=Activity(), jobs=SyncJobs(), sync_lock=threading.Lock(),
+    ctx = SimpleNamespace(store=store, work=Activity(), jobs=SyncJobs(), setup=None,
+        bridge=SimpleNamespace(connected=True, connection_id=1),
         client_provider=provider, now_fn=lambda: clock[0], rec_worker=None, enrich_worker=None,
         flag_auth_expired=None, clear_auth_expired=None, logger=logging.getLogger(__name__))
-    automatic_sync(ctx, None, SimpleNamespace(connected=True), stop=ScheduledTicks())
+    background = BackgroundJobs(ctx)
+    try:
+        for clock[0] in (200, 260, 500):
+            background._sync()
+    finally:
+        ctx.work.coordinator.shutdown()
+        assert ctx.work.coordinator.join(5)
     assert len(calls) == 2
     assert ctx.jobs.get(1).outcome == "partial"
     assert ctx.jobs.get(2).outcome == "complete"
@@ -316,7 +317,6 @@ def test_shutdown_stops_automatic_sync_after_inflight_disconnect(store, monkeypa
     from yt_playlist.util.retry import with_retry
 
     monkeypatch.setattr(acquisition, "with_retry", with_retry)
-    monkeypatch.setattr("yt_playlist.web.app._maybe_check_update", lambda ctx: None)
     entered, release = threading.Event(), threading.Event()
     reads = []
 
@@ -329,22 +329,23 @@ def test_shutdown_stops_automatic_sync_after_inflight_disconnect(store, monkeypa
 
     iid = store.accounts.upsert_account("Main", None, True)
     client = Disconnected()
-    client._playlists = [{"playlistId": f"PL-{n}", "title": str(n)} for n in range(100)]
+    client._playlist_metadata = {f"PL-{n}": {"playlistId": f"PL-{n}", "title": str(n)}
+                                 for n in range(100)}
     app = create_app(store, lambda: {iid: client}, now_fn=lambda: 200, background_work=False)
     ctx = app.state.ctx
-    worker = threading.Thread(target=automatic_sync, args=(ctx, None, SimpleNamespace(connected=True)),
-                              kwargs={"stop": Ticks(2)}, daemon=True)
-    worker.start()
+    ctx.setup = None
+    ctx.bridge = SimpleNamespace(connected=True, connection_id=1)
+    worker = ctx.work.start_worker(BackgroundJobs(ctx)._sync)
     try:
         assert entered.wait(5)
         ctx.work.close_admission()
         release.set()
-        worker.join(timeout=2)
-        assert not worker.is_alive()
+        worker.result(timeout=2)
         assert reads == ["PL-0"]
         assert ctx.jobs.get(1).done and not ctx.jobs.has_active()
         assert ctx.work.wait(0)
         assert store.settings.get_setting("last_sync_at") is None
     finally:
         release.set()
-        worker.join(timeout=5)
+        ctx.work.coordinator.shutdown()
+        assert ctx.work.coordinator.join(5)

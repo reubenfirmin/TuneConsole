@@ -6,6 +6,7 @@ from uuid import uuid4
 from yt_playlist.controllers.action_documents import ActionDocuments
 from yt_playlist.core import action_policy
 from yt_playlist.core.evidence_ledger import canonical
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.util.action_kinds import COPY_PLAYLIST, UNDO
 
 
@@ -38,6 +39,9 @@ class Actions:
     def get_draft(self, signature):
         return self._one(self.repository.get_draft, signature)
 
+    def merge_attempt(self, draft_id):
+        return self._one(self.repository.merge_attempt, draft_id)
+
     def get_pending_deletion(self, account_id, provider_playlist_id):
         return self._one(self.repository.deletion_owner, account_id, provider_playlist_id, 'delete_pending')
 
@@ -47,9 +51,13 @@ class Actions:
     def get_pending_actions(self, kind):
         return self._many(self.repository.pending_actions, kind)
 
+    def playlist_deletions(self, status):
+        return self._many(self.repository.playlist_deletions, status)
+
     def get_pending_placements(self, membership_id):
         return self._many(self.repository.pending_placements, membership_id)
 
+    @finalizer
     def record_action(self, kind, params_json, plan_json, status, undo_json, created_at, *, idempotency_key=None, reviewed_draft=None):
         with self.guard(), self.files.retained():
             prepared = self._prepare_record(kind, params_json, plan_json, status, undo_json, created_at,
@@ -68,6 +76,7 @@ class Actions:
         reference = self.files.publish_reserved(file_id, kind, owner, value, expected=integrity)
         return file_id, reference
 
+    @finalizer
     def reserve_radio_copy(self, params_json, undo_json, now):
         return self._prepare_record(COPY_PLAYLIST, params_json, '{}', 'executed', undo_json, now, reserve=True)
 
@@ -147,13 +156,14 @@ class Actions:
                               state=action_policy.step_state(header, operation, value)))
         return dict(previous_backups=previous_backups, backups=added_backups, targets=targets, steps=steps, now=now)
 
-    def update_action(self, action_id, status, executed_at, undo_json=None, *, params_json=None, expected_revision=None, target_claims=()):
+    @finalizer
+    def update_action(self, action_id, status, executed_at, undo_json=None, *, params_json=None, expected_revision=None, target_claims=(), plan_json=None):
         with self.guard(), self.files.retained():
             prepared = self._prepare_update(action_id, status, executed_at, undo_json, params_json,
-                                            expected_revision, target_claims)
+                                            expected_revision, target_claims, plan_json)
             self.repository.publish_update(prepared)
 
-    def _prepare_update(self, action_id, status, executed_at, undo_json, params_json=None, expected_revision=None, target_claims=()):
+    def _prepare_update(self, action_id, status, executed_at, undo_json, params_json=None, expected_revision=None, target_claims=(), plan_json=None):
         self._require_targets(target_claims)
         facts = self.repository.get_action(action_id)
         if facts is None:
@@ -166,6 +176,8 @@ class Actions:
             value['undo'] = undo_json
         if params_json is not None:
             value['params'] = params_json
+        if plan_json is not None:
+            value['plan'] = plan_json
         params, plan, undo = (action_policy.decode(value[field]) for field in ('params', 'plan', 'undo'))
         progress = action_policy.progress(row['kind'], params, plan, undo, status)
         return dict(identity=action_id, status=status, executed_at=executed_at,
@@ -187,6 +199,7 @@ class Actions:
     def delete_action(self, action_id):
         self.repository.delete_action(action_id)
 
+    @finalizer
     def claim_undo(self, action_id, now):
         with self.guard(), self.files.retained():
             action = self.get_action(action_id)
@@ -200,6 +213,7 @@ class Actions:
         for target, token in claims:
             self.repository.require_claim(target, token)
 
+    @finalizer
     def save_undo_progress(self, action_id, undo, now, *, failed=False, claim_token=None, target_claims=()):
         with self.guard(), self.files.retained():
             status = 'undo_failed' if failed else 'undoing'
@@ -207,6 +221,7 @@ class Actions:
             prepared = self._prepare_update(action_id, status, now, json.dumps(undo), target_claims=target_claims)
             self.repository.publish_update(prepared, execution_token=claim_token, require_execution=True)
 
+    @finalizer
     def finish_undo(self, action_id, undo, now, *, claim_token=None, target_claims=()):
         with self.guard(), self.files.retained():
             params, key = json.dumps({'undid': action_id}), 'undo:' + str(action_id)
@@ -228,6 +243,7 @@ class Actions:
                                      previous=prior['id'] if prior else None)
         return token
 
+    @finalizer
     def claim_undo_targets(self, action_id, execution_token, now):
         with self.guard(), self.repository.transaction():
             self.repository.require_execution(action_id, execution_token)
@@ -239,17 +255,18 @@ class Actions:
                     claims.append((target['id'], self._claim_target(target['id'], now, reconcile=True)))
             return claims
 
-    def target_lock_keys(self, action_id, role):
-        return self.repository.target_lock_keys(action_id, role)
-
-    def require_known_remote_outcome(self, account, remote):
-        if self.repository.uncertain_owner(account, remote, action_policy.FINISHED) is not None:
+    def require_known_remote_outcome(self, account, remote, *, action_id=None):
+        owner = self.repository.uncertain_owner(account, remote, action_policy.FINISHED)
+        if owner is not None and owner != action_id:
             raise ValueError('The prior remote outcome is unknown; reconcile it before another write')
 
-    def claim_forward_targets(self, action_id, role, now):
+    @finalizer
+    def claim_forward_targets(self, action_id, role, now, *, reconcile=False):
         with self.guard(), self.repository.transaction():
-            return [(target['id'], self._claim_target(target['id'], now)) for target in self.repository.targets(action_id, role)]
+            return [(target['id'], self._claim_target(target['id'], now, reconcile=reconcile))
+                    for target in self.repository.targets(action_id, role)]
 
+    @finalizer
     def begin_deletion(self, action_id, account, remote, now, *, reconcile=False):
         with self.guard(), self.files.retained():
             step = self.repository.deletion_step(action_id, account, remote)
@@ -269,6 +286,7 @@ class Actions:
                     self.repository.mark_step(step['id'], 'uncertain', 'unknown')
                 return step['target_id'], token
 
+    @finalizer
     def release_deletion(self, claim):
         if claim is not None:
             self.repository.release_deletion(claim)

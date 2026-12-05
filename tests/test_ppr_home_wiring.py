@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from tests.group_support import publish_keyed
 from tests.onboarding_support import publish_live_mix_inputs
-from yt_playlist.core import mix_choices
+from yt_playlist.repos import mix_choices
 from yt_playlist.rec import choice_evidence, home_cards, rec_params
 from yt_playlist.web.app import create_app
 
@@ -56,4 +56,4 @@ def test_home_keeps_assignment_and_visible_options_without_hidden_ranker_recipes
         assert option['assignment'] == assignment
         assert not {'tracks', 'recipe', 'mode_id', 'ranker', 'counterfactual', 'centroid', 'vectors'} & option.keys()
     # Theme visibility does not claim exposure to any of its possible songs.
-    assert store.conn.execute('SELECT count(*) FROM rec_served_impressions').fetchone()[0] == 0
+    assert store.rec_ledger.repository.impression_count() == 0

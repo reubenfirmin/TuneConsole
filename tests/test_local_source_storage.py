@@ -1,0 +1,280 @@
+"""Registered source rows own local paths and survive installed-registry cutover."""
+import json
+import sqlite3
+import wave
+
+import pytest
+from fastapi.testclient import TestClient
+
+from yt_playlist.library.local_music import LocalMusic, file_revision
+from yt_playlist.core.migrations import local_source_cutover
+from yt_playlist.core.migrations.runner import Context
+from yt_playlist.core.store import Store
+from yt_playlist.repos import local_sources
+from yt_playlist.repos.local_sources import CONFIG_KEY
+
+REGISTRY_KEY = local_source_cutover.REGISTRY_KEY
+from yt_playlist.web.app import create_app
+
+
+def snapshot(folder):
+    files = {}
+    for index in range(2):
+        path = folder / f'{index}.wav'
+        with wave.open(str(path), 'wb') as audio:
+            audio.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
+            audio.writeframes(b'\x00\x01' * 8000)
+        files[f'local-file-{index}'] = {
+            'root': str(folder), 'file': path.name, 'revision': file_revision(path.stat()),
+            'duration': 1, 'title': f'Song {index}', 'artist': 'Artist', 'album': 'Album',
+            'tagged': True, 'audio_digest': str(index), 'artwork_stream': None,
+        }
+    return {'folders': {str(folder): {'identity': file_revision(folder.stat())[:2]}}, 'files': files}
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_startup_restores_missing_local_albums_without_republishing_sources(store, tmp_path, monkeypatch, interrupted):
+    monkeypatch.setattr(LocalMusic, 'schedule_identification', lambda _: None)
+    saved = snapshot(tmp_path)
+    saved['files']['local-file-0']['identification'] = {
+        'verified': True, 'recording_id': '11111111-1111-4111-8111-111111111111',
+        'title': 'Song 0', 'artist': 'Artist', 'release_details': [],
+    }
+    # Reproduce registered files from before startup album recovery: source
+    # publication and confirmed identification already exist, albums do not.
+    with monkeypatch.context() as setup:
+        setup.setattr(local_sources, 'publish_albums', lambda *_: None)
+        store.tracks.publish_local_music(saved, 10)
+    sources = [tuple(row) for row in store.conn.execute(
+        "SELECT id,recording_id,local_details FROM track_sources WHERE source_type='local' ORDER BY id")]
+    assert not store.conn.execute("SELECT 1 FROM album_provider_ids WHERE provider='local'").fetchone()
+    if interrupted:
+        publish = local_sources.publish_albums
+
+        def fail_after_publication(*args):
+            publish(*args)
+            raise RuntimeError('Interrupted album publication')
+
+        with monkeypatch.context() as failure:
+            failure.setattr(local_sources, 'publish_albums', fail_after_publication)
+            with pytest.raises(RuntimeError, match='Interrupted album publication'):
+                create_app(store, dict, background_work=False)
+        assert store.conn.execute('SELECT count(*) FROM albums').fetchone()[0] == 0
+        assert store.conn.execute('SELECT count(*) FROM album_tracklists').fetchone()[0] == 0
+    app = create_app(store, dict, background_work=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        albums = client.get('/albums')
+        assert albums.status_code == 200
+        album, = albums.context['albums']
+        assert album['album'] == 'Album' and album['songs'] == 2
+        assert app.state.local_music.snapshot['files']['local-file-0']['identification'] == \
+            saved['files']['local-file-0']['identification']
+    assert [tuple(row) for row in store.conn.execute(
+        "SELECT id,recording_id,local_details FROM track_sources WHERE source_type='local' ORDER BY id")] == sources
+
+
+def test_source_row_authorizes_media_from_the_explicit_local_locator(store, tmp_path):
+    saved = snapshot(tmp_path)
+    store.tracks.publish_local_music(saved, 10)
+    media = 'local-file-0'
+    source = store.conn.execute('SELECT id,local_path,source_type,source_ref FROM track_sources WHERE local_id=?',
+                                (media,)).fetchone()
+    assert (source['local_path'], source['source_type'], source['source_ref']) == (
+        str(tmp_path / '0.wav'), 'local', None)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.conn.execute('UPDATE track_sources SET source_ref=? WHERE id=?',
+                           ('local-audio:' + media, source['id']))
+    store.conn.commit()
+    app = create_app(store, dict, background_work=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        response = client.get(f'/local-audio/{media}', headers={'Range': 'bytes=0-15'})
+        assert response.status_code == 206
+        assert response.content == (tmp_path / '0.wav').read_bytes()[:16]
+        assert store.tracks.repository.local_playback_sources()[0]['local_id'] == media
+        # Neither a stale settings record nor the process's in-memory catalog
+        # grants access once its registered source has gone away.
+        store.settings.set_setting(REGISTRY_KEY, json.dumps(saved))
+        store.conn.execute('UPDATE track_sources SET local_id=? WHERE id=?', ('different-file-id', source['id']))
+        store.conn.commit()
+        # Inspect the retained in-memory value without refreshing it from SQL.
+        # The public snapshot property deliberately observes source changes.
+        assert media in app.state.local_music._published[0]['files']
+        assert client.get(f'/local-audio/{media}').status_code == 404
+        assert client.get(f'/local-artwork/{media}').status_code == 404
+
+
+def test_offline_startup_preserves_sources_without_matching_the_catalog(store, tmp_path, monkeypatch):
+    from yt_playlist.library import local_music
+
+    saved = snapshot(tmp_path)
+    saved['files']['local-file-0']['identification'] = {
+        'verified': True, 'recording_id': '11111111-1111-4111-8111-111111111111',
+        'title': 'Song 0', 'artist': 'Artist', 'release_details': [],
+    }
+    store.tracks.publish_local_music(saved, 10)
+    sources = [tuple(row) for row in store.conn.execute(
+        "SELECT id,recording_id,local_details FROM track_sources WHERE source_type='local' ORDER BY id")]
+    monkeypatch.setattr(local_music, '_folder_available', lambda *_: False)
+    monkeypatch.setattr(store.tracks, 'associate_local_metadata',
+                        lambda *_: pytest.fail('Availability-only startup matched the entire catalog'))
+    monkeypatch.setattr(local_sources, 'musicbrainz_targets_for_sources',
+                        lambda *_: pytest.fail('Availability-only startup resolved unchanged identities'))
+    app = create_app(store, dict, background_work=False)
+    assert not app.state.local_music.snapshot['folders'][str(tmp_path)]['available']
+    assert not store.tracks.load_local_music(11)['folders'][str(tmp_path)]['available']
+    assert [tuple(row) for row in store.conn.execute(
+        "SELECT id,recording_id,local_details FROM track_sources WHERE source_type='local' ORDER BY id")] == sources
+    assert store.conn.execute(
+        "SELECT count(*) FROM track_sources WHERE source_type='local' AND available=0").fetchone()[0] == 2
+    monkeypatch.setattr(local_music, '_folder_available', lambda *_: True)
+    assert app.state.local_music.registered_source('local-file-0') is not None
+    assert app.state.local_music.snapshot['folders'][str(tmp_path)]['available']
+    assert [tuple(row) for row in store.conn.execute(
+        "SELECT id,recording_id,local_details FROM track_sources WHERE source_type='local' ORDER BY id")] == sources
+    assert store.conn.execute(
+        "SELECT count(*) FROM track_sources WHERE source_type='local' AND available=1").fetchone()[0] == 2
+
+
+def test_verified_local_metadata_publishes_year_without_guessing_album(store, tmp_path):
+    saved = snapshot(tmp_path)
+    reference = '11111111-1111-4111-8111-111111111111'
+    row = saved['files']['local-file-0']
+    row.update(tagged=False, album='', artist='', original_tags={}, identification={
+        'verified': True, 'recording_id': reference, 'title': 'Song 0', 'artist': 'Artist',
+        'year': '1999', 'release_details': [
+            {'id': 'a', 'title': 'Original album', 'date': '1999'},
+            {'id': 'b', 'title': 'Greatest hits', 'date': '2011'},
+        ], 'release_references': ['a', 'b'],
+    })
+    store.tracks.publish_local_music(saved, 10)
+    source = store.conn.execute('SELECT recording_id,album,mb_year,local_details FROM track_sources WHERE local_id=?',
+                                ('local-file-0',)).fetchone()
+    assert source['album'] is None and source['mb_year'] == '1999'
+    assert json.loads(source['local_details'])['identification']['release_details'][1]['title'] == 'Greatest hits'
+    assert store.conn.execute('SELECT effective_mb_year FROM track_sources WHERE local_id=?',
+                              ('local-file-0',)).fetchone()[0] == '1999'
+
+    # A deliberate file edit remains authoritative over provider metadata.
+    changed = {**saved, 'files': {**saved['files'], 'local-file-0': {
+        **row, 'metadata': {'year': '2001', 'album': 'My copy'}}}}
+    store.tracks.publish_local_music(changed, 11, previous=saved)
+    updated = store.conn.execute('SELECT album,mb_year FROM track_sources WHERE local_id=?',
+                                 ('local-file-0',)).fetchone()
+    assert (updated['album'], updated['mb_year']) == ('My copy', '2001')
+
+
+def test_cutover_rolls_back_then_preserves_source_ids_and_intervening_edits(tmp_path, monkeypatch):
+    path = str(tmp_path / 'cutover.db')
+    store = Store(path)
+    store.init_schema()
+    saved = snapshot(tmp_path)
+    store.tracks.publish_local_music(saved, 10)
+    originals = list(store.conn.execute('SELECT id,recording_id,local_id FROM track_sources ORDER BY id'))
+    # One row already has a newer edit; the other still needs conversion from
+    # the installed settings registry. The newer row must win at cutover.
+    edited = {**saved, 'files': {**saved['files'], 'local-file-0': {
+        **saved['files']['local-file-0'], 'metadata': {'title': 'Changed before cutover'}}}}
+    store.tracks.publish_local_music(edited, 11, previous=saved)
+    for name in (*local_source_cutover.source_locators.GUARDS,
+                 *local_source_cutover.source_locators.ALBUM_GUARDS):
+        sql = store.conn.execute("SELECT sql FROM sqlite_schema WHERE name=?", (name,)).fetchone()[0]
+        store.conn.execute(f'DROP TRIGGER {name}')
+        store.conn.execute(local_source_cutover.predecessor_trigger(sql, name))
+    store.conn.execute('''UPDATE track_sources SET source_type=NULL,source_ref='local-audio:'||local_id,local_id=NULL,
+        local_root=NULL,local_path=NULL,local_revision=NULL,local_details=NULL WHERE local_id='local-file-1' ''')
+    store.conn.commit()
+    store.settings.set_setting(CONFIG_KEY, None)
+    store.settings.set_setting(REGISTRY_KEY, json.dumps(saved))
+    original = local_source_cutover.local_sources._stored_file
+    def interrupted(*args, **kwargs):
+        raise RuntimeError('interrupted conversion')
+    monkeypatch.setattr(local_source_cutover.local_sources, '_stored_file', interrupted)
+    store.conn.execute('BEGIN IMMEDIATE')
+    with pytest.raises(RuntimeError, match='interrupted conversion'):
+        local_source_cutover.install(store.conn, Context(12))
+    store.conn.rollback()
+    monkeypatch.setattr(local_source_cutover.local_sources, '_stored_file', original)
+    resumed = Store(path)
+    assert resumed.conn.execute('SELECT 1 FROM settings WHERE key=?', (REGISTRY_KEY,)).fetchone() is not None
+    resumed.conn.execute('BEGIN IMMEDIATE')
+    local_source_cutover.install(resumed.conn, Context(14))
+    local_source_cutover.validate(resumed.conn)
+    resumed.conn.commit()
+    resumed.init_schema()
+    assert [tuple(row) for row in resumed.conn.execute('SELECT id,recording_id,local_id FROM track_sources ORDER BY id')] == [
+        tuple(row) for row in originals]
+    assert resumed.conn.execute("SELECT COUNT(*) FROM track_sources WHERE source_type='local' AND source_ref IS NOT NULL").fetchone()[0] == 0
+    with pytest.raises(sqlite3.IntegrityError, match='Invalid source locator'):
+        resumed.conn.execute("UPDATE track_sources SET source_type=NULL WHERE local_id='local-file-0'")
+    loaded = resumed.tracks.load_local_music(14)
+    assert loaded['files']['local-file-0']['metadata']['title'] == 'Changed before cutover'
+    config = json.loads(resumed.settings.get_setting(CONFIG_KEY))
+    assert 'files' not in config and 'missing_files' not in config
+    assert resumed.settings.get_setting(REGISTRY_KEY) is None
+    resumed.settings.set_setting(REGISTRY_KEY, json.dumps({'files': {'stale': {'file': '/etc/passwd'}}}))
+    assert resumed.tracks.load_local_music(15) == loaded
+    resumed.conn.close()
+
+
+def test_cutover_publishes_registry_only_files_with_artist_credits(tmp_path):
+    store = Store(str(tmp_path / 'registry-only.db'))
+    store.init_schema()
+    saved = snapshot(tmp_path)
+    for name in (*local_source_cutover.source_locators.GUARDS,
+                 *local_source_cutover.source_locators.ALBUM_GUARDS):
+        sql = store.conn.execute("SELECT sql FROM sqlite_schema WHERE name=?", (name,)).fetchone()[0]
+        store.conn.execute(f'DROP TRIGGER {name}')
+        store.conn.execute(local_source_cutover.predecessor_trigger(sql, name))
+    store.conn.commit()
+    store.settings.set_setting(REGISTRY_KEY, json.dumps(saved))
+    store.conn.execute('BEGIN IMMEDIATE')
+    local_source_cutover.install(store.conn, Context(14))
+    local_source_cutover.validate(store.conn)
+    store.conn.commit()
+    sources = store.conn.execute("SELECT id,local_id FROM track_sources WHERE source_type='local' ORDER BY local_id").fetchall()
+    assert [row['local_id'] for row in sources] == ['local-file-0', 'local-file-1']
+    assert {row['entry_id'] for row in store.conn.execute('SELECT entry_id FROM entry_artists')} == {
+        row['id'] for row in sources}
+    assert store.conn.execute("SELECT COUNT(*) FROM album_provider_ids WHERE provider='local'").fetchone()[0] == 1
+    assert store.settings.get_setting(REGISTRY_KEY) is None
+    store.conn.close()
+
+
+def test_edit_writes_only_the_changed_source_details(store, tmp_path):
+    saved = snapshot(tmp_path)
+    saved['files']['local-file-1'].update(artist='Other artist', album='Other album')
+    store.tracks.publish_local_music(saved, 10)
+    music = create_app(store, dict, background_work=False).state.local_music
+    before = music.catalog
+    statements = []
+    store.conn.set_trace_callback(statements.append)
+    try:
+        assert music.edit_metadata('local-file-0', {'title': 'Changed'})
+    finally:
+        store.conn.set_trace_callback(None)
+    writes = {statement for statement in statements
+              if statement.startswith('UPDATE track_sources SET source_type=')}
+    assert len(writes) == 1
+    assert all('local-file-1' not in statement for statement in writes)
+    assert store.settings.get_setting(REGISTRY_KEY) is None
+    assert music.catalog['tracks']['local-file-0']['title'] == 'Changed'
+    assert music.catalog['tracks']['local-file-1'] is before['tracks']['local-file-1']
+    untouched_artist = next(key for key, artist in before['artists'].items() if artist['artist'] == 'Other artist')
+    assert music.catalog['artists'][untouched_artist] is before['artists'][untouched_artist]
+
+
+def test_album_occurrence_uses_the_explicit_local_source_kind(store, tmp_path):
+    from yt_playlist.repos import album_tracklists
+
+    store.tracks.publish_local_music(snapshot(tmp_path), 10)
+    source = store.conn.execute("SELECT id FROM track_sources WHERE source_type='local' ORDER BY id").fetchone()[0]
+    store.collection.add_saved_album({'browse': 'controlled-release', 'title': 'Album', 'artist': 'Artist'})
+    album = store.collection.album_id('controlled-release')
+    with store.conn:
+        publication = album_tracklists.begin(store.conn, album, 'controlled-release')
+        occurrence = album_tracklists.occurrence(store.conn, publication, entry_id=source, position=0)
+        assert store.conn.execute('SELECT provider FROM album_occurrence_sources WHERE occurrence_id=?',
+                                  (occurrence,)).fetchone()[0] == 'local'
+        with pytest.raises(sqlite3.IntegrityError, match='source disagrees'):
+            store.conn.execute("UPDATE album_occurrence_sources SET provider='youtube' WHERE occurrence_id=?",
+                               (occurrence,))

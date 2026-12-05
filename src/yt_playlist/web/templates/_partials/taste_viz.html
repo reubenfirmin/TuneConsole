@@ -7,7 +7,7 @@
    ordered rows, so a given genre/decade is the SAME color in all four - making the layers directly
    comparable. Sign is carried by geometry (beyond the neutral ring = boosted, inside = muted), so
    color is free to encode identity. The mode ribbons index this same palette by mode. #}
-{# Indexes the --rose-N role tokens in static/tokens.css; the hues themselves live there. #}
+{# Indexes the --rose-N role tokens in app-styles.css; the hues themselves live there. #}
 {% set ROSE_PALETTE = ['var(--rose-0)', 'var(--rose-1)', 'var(--rose-2)', 'var(--rose-3)', 'var(--rose-4)',
                        'var(--rose-5)', 'var(--rose-6)', 'var(--rose-7)', 'var(--rose-8)', 'var(--rose-9)'] %}
 
@@ -16,96 +16,165 @@
 {%- endmacro %}
 
 {% macro layers() -%}
-<details class="advanced">
-<summary>How recommendation layers work</summary>
-{# ── The stack, stated once ──────────────────────────────────────────────── #}
-<section class="card card--data viz-dim layer-key">
-  <h2 class="section section-flush">The four layers</h2>
-  <p class="section-note">Recommendations combine the current session, listening from earlier today, recent feedback, and lasting preferences.</p>
-  <ol class="layer-key-list">
-    <li><span class="layer-name">NOW</span><span class="layer-scale muted">active session</span>
-      <span class="layer-what">Playback and choices guide the active session. Inferred listening styles require at least
-        {{ viz.modes.min_events }} distinct tracks with enough information. Manual steering applies immediately.</span></li>
-    <li><span class="layer-name">TODAY</span><span class="layer-scale muted">local calendar day</span>
-      <span class="layer-what">Listening across today's sessions. Its influence halves every {{ '%.0f'|format(viz.modes.session.halflife_h) }} hours and resets at local midnight.
-        <em>See Listening styles and Recent sound.</em></span></li>
-    <li><span class="layer-name">RECENT</span><span class="layer-scale muted">days to weeks</span>
-      <span class="layer-what">Recent plays, likes, dislikes, mood taps and skips, each fading on its
-        own schedule. These raise or lower scores for genres, eras, and artists.
-        <em>See Genre families, Eras, Artists, and Recent sound.</em></span></li>
-    <li><span class="layer-name">PERMANENT</span><span class="layer-scale muted">lasting</span>
-      <span class="layer-what">Preferences learned from sustained listening and deliberate actions across independent days.
-        <em>See Taste profile and Recent &amp; learning.</em></span></li>
-  </ol>
-  <p class="section-note flush">Read your preferences in <em>Taste profile</em>, adjust them in
-    <em>Recommendations</em>, and control learning in <em>Recent &amp; learning</em>.</p>
-</section>
-
-<section class="card card--data viz-dim">
-  <h2 class="section section-flush">What each layer changes</h2>
-  <p class="section-note">Each layer affects a different part of the recommendation process, such as choosing a listening style or ranking individual tracks.</p>
-  <div class="chain-bars routing-list">
-    {% for r in viz.routing %}
-    <div class="chain-row routing-row">
-      <span class="layer-name">{{ r.layer }}</span>
-      <span class="muted">{{ r.evidence }}</span>
-      <span>{{ r.consumers }}</span>
-    </div>
-    {% endfor %}
-  </div>
-</section>
-</details>
-{%- endmacro %}
-
-{# Listening styles show NOW and TODAY balances alongside library coverage. #}
-{% macro mode_ribbon(segments, layer, scale, note) -%}
-<div class="breadth-ribbon layer-ribbon">
-  {% for seg in segments %}{% set pc = ROSE_PALETTE[seg.color_idx % ROSE_PALETTE|length] %}<i class="seg"
-    style="width:{{ '%.1f'|format(seg.share*100) }}%; --petal-c:{{ pc }}" {{ vt.mode_tip(seg, layer, scale, note, dot=pc) }}></i>{% endfor %}
+<h2 class="section section-flush" id="taste-layer-heading">How recommendation layers work</h2>
+<div class="taste-layer-grid">
+  {% for layer in viz.routing %}
+  {% set id = layer.layer|lower %}
+  <section class="taste-layer-card taste-layer-{{ id }}" aria-labelledby="taste-layer-{{ id }}">
+    <header>
+      <h3 id="taste-layer-{{ id }}">{{ layer.layer }}</h3>
+      <span>{{ layer.timescale }}</span>
+    </header>
+    <p>{{ layer.evidence }}</p>
+    {% if id == 'now' %}
+      {{ listening_reading(id, viz.modes.now.segments, viz.modes.evidence.now, viz.modes.recommendation_evidence.now) }}
+    {% elif id == 'today' %}
+      {{ listening_reading(id, viz.modes.session.segments, viz.modes.evidence.session, viz.modes.recommendation_evidence.session) }}
+    {% elif id == 'recent' %}
+      {{ activity_reading(viz.sources) }}
+    {% elif viz.genres %}
+      {{ layer_genres(viz.genres) }}
+    {% endif %}
+    <footer>{{ layer.consumers }}</footer>
+    {% if id == 'today' %}
+      <a href="#learning" @click.prevent="select('learning')">Recent &amp; learning</a>
+    {% elif id == 'permanent' %}
+      <a href="#settings" @click.prevent="select('settings')">Settings</a>
+    {% endif %}
+  </section>
+  {% endfor %}
 </div>
 {%- endmacro %}
 
-{% macro styles() -%}
-<section class="card card--data viz-dim mode-layers">
-  <h2 class="section section-flush">Listening styles</h2>
-  <p class="section-note">{% if viz.modes.adaptive %}These are the dynamic music groups used by Home. Tracks connect through supported genre and sound similarities; groups can split or rejoin as details arrive. <a href="#groups" @click.prevent="select('groups')">Explore music groups</a>.{% else %}Styles are groups of similar songs that can span genres. The model automatically groups tracks using genre, release decade and available sound features such as tempo, energy and mood. One genre can contain several styles.{% endif %}</p>
-  {% if viz.modes.modes and not viz.modes.styles_current %}<p class="section-note">The groups are from the previous model. Listening comparisons resume when the groups update.</p>{% endif %}
+{% macro library_groups(segments) -%}
+<div class="taste-library-styles">
+  <h3 class="taste-style-tracks-title">Music groups in your library</h3>
+  {% if segments %}
+  <p class="layer-scale">Share of grouped library tracks</p>
+  {{ mode_ribbon(segments, "Library size", "grouped tracks", "each listening style's share of the tracks grouped in your library", detailed=true) }}
+  {% else %}<p class="rose-quiet">Music groups appear as Library tracks are placed.</p>{% endif %}
+</div>
+{%- endmacro %}
 
-  <div class="layer-row">
-    <div class="layer-meta"><span class="layer-name">NOW</span><span class="layer-scale muted">active session · {{ viz.modes.evidence.now.mapped }}/{{ viz.modes.evidence.now.total }} plays matched · minimum {{ viz.modes.min_events }}</span></div>
-    <div class="layer-reading">
-      {% if viz.modes.now.segments %}{{ mode_ribbon(viz.modes.now.segments, "Now", "active session", "each distinct recording in this session counts once") }}
-      {% elif not viz.modes.modes %}<p class="rose-quiet">No listening styles found yet.</p>
-      {% elif not viz.modes.styles_current or viz.modes.evidence.now.mapped >= viz.modes.min_events %}<p class="rose-quiet">Comparison unavailable until the style model is ready.</p>
-      {% else %}<p class="rose-quiet">The current session has fewer than {{ viz.modes.min_events }} plays with a known sound.</p>{% endif %}
-    </div>
+{# Listening styles show NOW and TODAY balances alongside library coverage. #}
+{% macro mode_ribbon(segments, layer, scale, note, detailed=false) -%}
+<div class="breadth-ribbon layer-ribbon">
+  {% for seg in segments %}{% set pc = ROSE_PALETTE[seg.color_idx % ROSE_PALETTE|length] %}<i class="seg{{ ' other' if seg.other else '' }}"
+    role="img" tabindex="0" aria-label="{{ seg.label }}, {{ ('%.3f' if detailed else '%.0f')|format(seg.share*100) }}%"
+    style="width:{{ ('%.4f' if detailed else '%.1f')|format(seg.share*100) }}%; --petal-c:{{ pc }}" {{ vt.mode_tip(seg, layer, scale, note, dot=pc, detailed=detailed) }}></i>{% endfor %}
+</div>
+{%- endmacro %}
+
+{% macro layer_meter(label, value, maximum=1, color='var(--layer-accent)', neutral=none) -%}
+<div class="taste-layer-meter">
+  <div><span>{{ label }}</span><strong>{% if neutral is not none %}{{ '%.2f'|format(value) }}×{% else %}{{ '%.0f'|format(value * 100) }}%{% endif %}</strong></div>
+  <div class="taste-layer-track" aria-hidden="true" style="--layer-fill:{{ value / maximum * 100 }}%; --meter-color:{{ color }}">
+    <i></i>{% if neutral is not none %}<b style="--layer-neutral:{{ neutral / maximum * 100 }}%"></b>{% endif %}
   </div>
+</div>
+{%- endmacro %}
 
-  <div class="layer-row">
-    <div class="layer-meta"><span class="layer-name">TODAY</span><span class="layer-scale muted">since local midnight · {{ viz.modes.evidence.session.mapped }}/{{ viz.modes.evidence.session.total }} plays matched · minimum {{ viz.modes.min_events }}</span></div>
-    <div class="layer-reading">
-      {% if viz.modes.session.segments %}{{ mode_ribbon(viz.modes.session.segments, "Today", "since local midnight", "more recent plays today carry more weight") }}
-      {% elif not viz.modes.modes %}<p class="rose-quiet">No listening styles found yet.</p>
-      {% elif not viz.modes.styles_current or viz.modes.evidence.session.mapped >= viz.modes.min_events %}<p class="rose-quiet">Comparison unavailable until the style model is ready.</p>
-      {% else %}<p class="rose-quiet">Today has fewer than {{ viz.modes.min_events }} plays with a known sound.</p>{% endif %}
-    </div>
+{% macro listening_reading(id, segments, evidence, recommendation) -%}
+<div class="taste-layer-evidence" x-data="{group: '0'}">
+  {% if recommendation.qualified %}
+  <p class="layer-scale">{{ recommendation.matched }} eligible matches for group recommendations ({{ viz.modes.min_events }} required).</p>
+  {% elif viz.modes.modes and evidence.total %}
+  <div class="taste-layer-quiet">
+    <strong>{{ recommendation.matched }} of {{ viz.modes.min_events }} eligible matches.</strong>
+    <span>Too few to guide group recommendations.</span>
   </div>
-
-  <div class="layer-row">
-    <div class="layer-meta"><span class="layer-name">Library size</span><span class="layer-scale muted">by listening style</span></div>
-    <div class="layer-reading">
-      {% if viz.modes.permanent.segments %}{{ mode_ribbon(viz.modes.permanent.segments, "Library size", "grouped tracks", "each listening style's share of the tracks grouped in your library") }}
-      {% else %}<p class="rose-quiet">Listening styles appear once enough tracks have genre, era, and audio information.</p>{% endif %}
-    </div>
+  {% endif %}
+  {% if segments %}
+  <p class="layer-scale">Observed listening · {{ evidence.mapped }} distinct tracks matched{% if evidence.total > evidence.mapped %} out of {{ evidence.total }}{% endif %}.</p>
+  {{ mode_ribbon(segments, id|upper, 'observed listening', 'share of matched listening') }}
+  {% if segments|length > 1 %}
+  <div class="taste-layer-picker">
+    <label for="taste-{{ id }}-group">Music group</label>
+    <select id="taste-{{ id }}-group" x-model="group">
+      {% for part in segments %}<option value="{{ loop.index0 }}">{{ part.label }}</option>{% endfor %}
+    </select>
   </div>
+  {% else %}
+  <p class="layer-scale">{{ segments[0].label }}</p>
+  {% endif %}
+  {% for part in segments %}
+  <div class="taste-layer-detail" x-show="group === '{{ loop.index0 }}'" {% if not loop.first %}x-cloak{% endif %}>
+    <div><strong>{{ part.tracks }}</strong> {{ 'track' if part.tracks == 1 else 'tracks' }} · <strong>{{ '%.0f'|format(part.share * 100) }}%</strong> of matched listening{% if id == 'today' %} by weight{% endif %}</div>
+    {% if id == 'today' %}
+    {{ layer_meter('Average play weight remaining', part.weight / part.tracks, color=ROSE_PALETTE[part.color_idx % ROSE_PALETTE|length]) }}
+    {% endif %}
+  </div>
+  {% endfor %}
+  {% else %}
+  <div class="taste-layer-quiet">
+    {% if not viz.modes.modes %}<strong>Music groups are still forming.</strong>
+    {% elif evidence.total %}<strong>No played tracks match a music group.</strong>
+    {% elif id == 'now' %}<strong>No active listening yet.</strong>
+    {% else %}<strong>No listening recorded today.</strong>{% endif %}
+    {% if not evidence.total or not viz.modes.modes %}<span>Group recommendations need at least {{ viz.modes.min_events }} distinct tracks with a group.</span>{% endif %}
+  </div>
+  {% endif %}
+</div>
+{%- endmacro %}
 
-</section>
+{% macro layer_genres(genres) -%}
+<div class="taste-layer-evidence" x-data="{genre: '0'}">
+  {% if genres|length > 1 %}
+  <div class="taste-layer-picker">
+    <label for="taste-layer-genre">Compare by genre</label>
+    <select id="taste-layer-genre" x-model="genre">
+      {% for row in genres %}<option value="{{ loop.index0 }}">{{ row.name }}</option>{% endfor %}
+    </select>
+  </div>
+  {% else %}
+  <p class="layer-scale">{{ genres[0].name }}</p>
+  {% endif %}
+  <div aria-live="polite">
+    {% for row in genres %}
+    {% set scale = [1, row.transient_mult, row.lasting]|max * 1.1 %}
+    <div class="taste-layer-factors" x-show="genre === '{{ loop.index0 }}'" {% if not loop.first %}x-cloak{% endif %}>
+      {{ layer_meter('Saved starting weight', row.lasting, scale, neutral=1) }}
+      {{ layer_meter('Recent adjustment', row.transient_mult, scale, color='var(--ov-2)', neutral=1) }}
+    </div>
+    {% endfor %}
+  </div>
+  <p class="layer-scale">The mark at 1× means neutral.
+    <a href="#taste-genre-portrait"
+       @click.prevent="const portrait = document.querySelector($el.hash); portrait.focus({preventScroll: true}); portrait.scrollIntoView()">See the full genre chart</a>
+  </p>
+</div>
+{%- endmacro %}
+
+{% macro activity_reading(sources) -%}
+{% set activity = [
+  {'id': 'play', 'name': 'Plays', 'count': sources.plays},
+  {'id': 'like', 'name': 'Likes', 'count': sources.likes},
+  {'id': 'mood', 'name': 'More/less requests', 'count': sources.mood_pos + sources.mood_neg},
+  {'id': 'skip', 'name': 'Skips', 'count': sources.skips}
+] %}
+{% set initial = activity|selectattr('count')|first|default(activity[0]) %}
+<div class="taste-layer-evidence" x-data="{source: '{{ initial.id }}'}">
+  <div class="taste-layer-picker">
+    <label for="taste-recent-activity">Activity</label>
+    <select id="taste-recent-activity" x-model="source">
+      {% for item in activity %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}
+    </select>
+  </div>
+  {% for item in activity %}
+  <div class="taste-layer-detail" x-show="source === '{{ item.id }}'" {% if item.id != initial.id %}x-cloak{% endif %} aria-live="polite">
+    <p class="layer-scale">Weight halves every {{ '%g'|format(sources.halflife_days[item.id]) }} days.</p>
+    {% if sources.remaining[item.id] is not none %}
+    <div><strong>{{ item.count }}</strong> recent {{ 'event' if item.count == 1 else 'events' }}</div>
+    {{ layer_meter('Activity weight remaining', sources.remaining[item.id]) }}
+    {% elif item.count %}<div>{{ item.count }} recent {{ 'event' if item.count == 1 else 'events' }} · activity weight set to zero</div>
+    {% else %}<div>No recent {{ item.name|lower }}.</div>{% endif %}
+  </div>
+  {% endfor %}
+</div>
 {%- endmacro %}
 
 {% macro style_tracks() -%}
-{% if viz.modes.adaptive %}
-<p class="section-note">See broad groups, smaller interests, representative artists and mix availability in <a href="#groups" @click.prevent="select('groups')">Music groups</a>.</p>
-{% else %}
+{% if not viz.modes.adaptive %}
 <section class="card taste-modes">
   <h3 class="taste-style-tracks-title">Inside the styles</h3>
   <p class="section-note">Names reflect each group’s most common genres, so different styles can share a name. These tracks are the closest matches to each group’s center. Matching colors connect them to the bars above.</p>
@@ -122,9 +191,8 @@
       <ul class="mode-tracks">
         {% for t in m.tracks[:3] %}
         <li>
-          <span class="mode-track-art art-album" aria-hidden="true">
-            {% if t.thumbnail %}<img src="{{ t.thumbnail }}" alt="" width="48" height="48" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
-          </span>
+          {% from '_partials/thumbnails.html' import track_thumbnail %}
+          {{ track_thumbnail(t.thumbnail, t.title, recording_id=t.recording_id, video_id=t.video_id, css='mode-track-art') }}
           <span class="mode-track-copy">{% if t.video_id %}<a class="t-title" href="{{ track_url(t) }}">{{ t.title }}</a>{% else %}<span class="t-title">{{ t.title }}</span>{% endif %}<span class="t-artist">{{ t.artist }}</span></span>
         </li>
         {% endfor %}
@@ -170,7 +238,7 @@
     {{ rose(rows, 'petal_tran', 'Recent') }}
     {% if not (rows | selectattr('transient_mult', 'ne', 1.0) | list) %}
     <p class="rose-quiet">Neutral: recent activity has not changed {{ unit }} scores.</p>{% endif %}
-    <figcaption class="rose-foot">plays, likes, mood, skips - fading</figcaption>
+    <figcaption class="rose-foot">plays, likes, more/less requests, skips - fading</figcaption>
   </figure>
   <figure class="rose">
     <div class="rose-cap">Combined <span class="muted"> - applied to rankings</span></div>
@@ -180,7 +248,6 @@
     <figcaption class="rose-foot">session or baseline × standing × recent</figcaption>
   </figure>
 </div>
-<p class="vb-legend"><span class="muted">Dashed ring: <strong>×1.00</strong>, neutral. Outside boosts a {{ unit }}; inside lowers it. Saved, Recent, and Combined share one scale. Hover a petal for the calculation.</span></p>
 {%- endmacro %}
 
 {% macro genres() -%}
@@ -268,11 +335,11 @@
 <section class="card card--data viz-dim">
   <h2 class="section section-flush">Recent activity</h2>
   <p>
-    <span class="tag" {{ vt.tip("Mood taps", [
+    <span class="tag" {{ vt.tip("More like this requests", [
           {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.mood) ~ "d", "t": "strong"},
-          {"l": "Remaining influence", "v": "%.2f"|format(viz.sources.effective.mood), "n": "total event weight after fading over time"}]) }}>👍 mood +{{ viz.sources.mood_pos }}</span>
-    <span class="tag" {{ vt.tip("Mood taps", [
-          {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.mood) ~ "d", "t": "strong"}]) }}>👎 mood −{{ viz.sources.mood_neg }}</span>
+          {"l": "Remaining influence", "v": "%.2f"|format(viz.sources.effective.mood), "n": "total event weight after fading over time"}]) }}>More like this {{ viz.sources.mood_pos }}</span>
+    <span class="tag" {{ vt.tip("Less like this requests", [
+          {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.mood) ~ "d", "t": "strong"}]) }}>Less like this {{ viz.sources.mood_neg }}</span>
     <span class="tag" {{ vt.tip("Recent plays", [
           {"l": "Half-life", "v": "%.0f"|format(viz.sources.halflife_days.play) ~ "d", "t": "strong"},
           {"l": "Remaining influence", "v": "%.2f"|format(viz.sources.effective.play), "n": "total play weight after fading over time"}]) }}>▶ recent plays {{ viz.sources.plays }}</span>

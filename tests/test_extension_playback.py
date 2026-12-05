@@ -1,5 +1,6 @@
 """Exercise playback ownership and playlist replacement with the real service worker."""
 import shutil
+import json
 import subprocess
 from pathlib import Path
 
@@ -8,19 +9,28 @@ import pytest
 
 @pytest.mark.parametrize("scenario", [
     "audible", "heartbeat", "pending", "concurrent", "no_music", "leaving", "tab_muted", "media_muted",
-    "sole_tab_muted", "sole_media_muted", "sole_zero_volume", "selected_muted", "native_upload",
+    "sole_tab_muted", "sole_media_muted", "sole_zero_volume", "selected_muted", "native_video",
     "rating_handoff",
     "next_account", "next_account_legacy", "next_account_upgrade",
     "paused_resume", "paused_closed", "paused_legacy",
     "tv_pause", "tv_pause_failed", "tv_pause_legacy", "tv_pause_no_music",
     "tv_delayed_play", "tv_delayed_heartbeat", "tv_delayed_state",
     "confirmed_pause", "confirmed_lost_reply", "confirmed_missing_receiver", "confirmed_legacy",
+    "generated_mixed_track",
+    "playlist_context_standalone", "playlist_context_account", "playlist_context_video",
+    "playlist_context_document", "playlist_context_end", "playlist_context_mirror",
+    "playlist_context_mirror_prefixed", "playlist_context_mirror_queue",
     "radio_loaded_tab", "radio_loading_tab",
     "radio_native_playing", "radio_native_during_dispatch", "radio_native_stale",
     "radio_native_wrong_queue", "radio_native_muted",
     "radio_native_behind_relay", "radio_native_verifying", "radio_native_verifying_muted",
+    "early_playback_start", "early_playback_stale",
 ])
 def test_playlist_launch_reuses_and_controls_the_playing_tab(scenario):
+    run_playlist_scenario(scenario)
+
+
+def run_playlist_scenario(scenario, navigation=None):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to exercise the extension service worker")
@@ -40,7 +50,7 @@ if (scenario==='radio_loading_tab') browsing.status='loading';
 if (scenario === 'tab_muted') Object.assign(browsing, {audible: true, mutedInfo: {muted: true}});
 if (scenario === 'media_muted') browsing.audible = true;
 let tabs = [app, old, browsing];
-if (scenario.startsWith('sole_') || scenario==='native_upload') tabs=[app,old];
+if (scenario.startsWith('sole_') || scenario==='native_video') tabs=[app,old];
 if (['sole_tab_muted','selected_muted'].includes(scenario)) old.mutedInfo={muted:true};
 if (scenario==='selected_muted') {old.active=true;browsing.active=false;}
 if (scenario === 'pending') {
@@ -88,8 +98,11 @@ const chrome = {
     },
     sendMessage: async (id, msg) => {
       messages.push({id, ...msg});
+      if (scenario.startsWith('early_playback_') && msg.type === 'ensure-playing')
+        return {playing:true,videoId:'song',playlist:'PL_new',
+          playbackId:(scenario==='early_playback_stale'?'b':'a').repeat(32)};
       if (scenario.startsWith('next_account') && msg.type === 'sensor-ping')
-        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?15:14};
+        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?31:14};
       if (scenario.startsWith('confirmed_')) {
         if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?13:14};
         if (msg.type==='player-control') {
@@ -115,6 +128,7 @@ const chrome = {
       if (scenario==='radio_native_during_dispatch') await reportNativeStart();
       return [{result:true}];
     }
+    return [{documentId: 'departing'}];
   }},
   storage: {session: {get: async () => ({})}},
   windows: {onRemoved: event()},
@@ -142,6 +156,121 @@ const nativeStart = () => ({
 const reportNativeStart = () => report(browsing.id, nativeStart());
 const next = 'https://music.youtube.com/watch?list=PL_new';
 (async () => {
+  if (scenario.startsWith('early_playback_')) {
+    tabs = [app, old];
+    const target = 'https://music.youtube.com/watch?v=song&list=PL_new';
+    await sockets[0].onmessage({data:JSON.stringify({type:'navigate',url:target,playbackId:'a'.repeat(32)})});
+    await new Promise(setImmediate);
+    const resume = messages.filter(message => message.type==='ensure-playing');
+    assert.equal(resume.length, 1, 'resume must begin without waiting for the foreground fallback');
+    assert.equal(resume[0].playbackId, 'a'.repeat(32));
+    assert(!updated.some(change => change.active), 'quiet resume must not steal focus');
+    assert.equal(rescueTimers.size, scenario==='early_playback_stale'?1:0,
+      'only output from the requested document can cancel recovery');
+    return;
+  }
+  if (scenario === 'playlist_context_capture') {
+    tabs = [app, old];
+    const navigation = JSON.parse(process.argv[2]);
+    await sockets[0].onmessage({data: JSON.stringify(navigation)});
+    await new Promise(setImmediate);
+    const sample = {type:'pevent', kind:'state', state:'playing',
+      videoId:new URL(navigation.url).searchParams.get('v'), playbackId:navigation.playbackId,
+      position:12, duration:300, paused:false, volume:1, brandKnown:true, brandId:''};
+    for (const message of [sample, {...sample, type:'play', title:'Song 0', artist:'Artist',
+        videoVerified:true, outputReady:true}]) {
+      playback.receive(message, {tab:old, url:old.url, documentId:'current'});
+      await playback.drained;
+    }
+    process.stdout.write(JSON.stringify(frames.filter(frame => frame.type==='pevent' || frame.type==='play')));
+    return;
+  }
+  if (scenario.startsWith('playlist_context_')) {
+    tabs = [app, old];
+    const mirror = scenario.includes('_mirror') ? 'PL_saved_radio' : '';
+    const sampledPlaylist = scenario.endsWith('_prefixed') ? 'RDAMPL' + mirror : mirror;
+    const target = 'https://music.youtube.com/watch?v=song' + (mirror ? '&list=' + mirror + '&index=22' : '');
+    const token = 'a'.repeat(32), scope = '@playlist:canonical';
+    const launch = async (playlistContext, playbackId = token) => {
+      await sockets[0].onmessage({data: JSON.stringify({type:'navigate', url:target,
+        playbackId, playlistContext})});
+      await new Promise(setImmediate);
+    };
+    const sample = {type:'pevent', kind:'state', state:'playing', videoId:'song',
+      position:12, duration:300, paused:false, volume:1, brandKnown:true, brandId:'main', playbackId:token,
+      playlist:sampledPlaylist};
+    const receive = async (sample, documentId = 'current') => {
+      playback.receive(sample, {tab:old, url:old.url, documentId});
+      await playback.drained;
+      return frames.at(-1);
+    };
+    await launch(scope);
+    const dispatched = new URL(updated.at(-1).url);
+    assert.equal(dispatched.searchParams.get('tcPlayback'), token);
+    assert.equal(dispatched.searchParams.get('list') || '', mirror);
+    if (mirror) assert.equal(dispatched.searchParams.get('index'), '22');
+    assert.equal((await receive(sample, 'departing')).playlistContext, undefined);
+    // Native playing events arrive before the richer now-playing frame.
+    assert.equal((await receive(sample)).playlistContext, scope);
+    const live = {...sample, type:'play', title:'Song', artist:'Artist',
+      videoVerified:true, outputReady:true};
+    const observed = await receive(live);
+    assert.equal(observed.playlistContext, scope);
+    assert.equal(observed.playlist, sampledPlaylist, 'the native queue must remain unchanged');
+    assert.equal(observed.generatedSelection, false);
+    if (scenario.endsWith('_standalone')) {
+      const next = 'b'.repeat(32);
+      await launch(undefined, next);
+      assert.equal((await receive({...live, playbackId:next}, 'next')).playlistContext, undefined);
+      assert.equal((await receive(live)).playlistContext, undefined, 'old output cannot revive playlist attribution');
+    } else if (scenario.endsWith('_account')) {
+      assert.equal((await receive({...live, brandId:'other'})).playlistContext, undefined);
+      assert.equal((await receive(live)).playlistContext, undefined);
+    } else if (scenario.endsWith('_video')) {
+      assert.equal((await receive({...live, videoId:'different'})).playlistContext, undefined);
+      assert.equal((await receive(live)).playlistContext, undefined);
+    } else if (scenario.endsWith('_document')) {
+      assert.equal((await receive(live, 'other-document')).playlistContext, undefined);
+      assert.equal((await receive(live)).playlistContext, undefined);
+    } else if (scenario.endsWith('_queue')) {
+      assert.equal((await receive({...live, playlist:'PL_unrelated'})).playlistContext, undefined);
+      assert.equal((await receive(live)).playlistContext, undefined);
+    } else {
+      await receive({...sample, kind:'mixed-ended'});
+      assert.equal((await receive(live)).playlistContext, undefined);
+    }
+    // A fresh request may select the same video from a different playlist.
+    const next = 'c'.repeat(32);
+    await launch('@playlist:next', next);
+    assert.equal((await receive(live)).playlistContext, undefined);
+    assert.equal((await receive({...live, playbackId:next}, 'next')).playlistContext, '@playlist:next');
+    return;
+  }
+  if (scenario === 'generated_mixed_track') {
+    tabs = [app, old];
+    const target = 'https://music.youtube.com/watch?v=song';
+    await sockets[0].onmessage({data: JSON.stringify({type:'navigate', url:target, generatedSelection:true})});
+    await new Promise(setImmediate);
+    assert.deepEqual(updated, [{id:2, url:target}]);
+    const sample = {type:'play', videoId:'song', title:'Song', artist:'Artist',
+      videoVerified:true, outputReady:true, brandKnown:true, brandId:'main'};
+    const receive = async (sample, documentId) => {
+      playback.receive(sample, {tab:old, url:target, documentId});
+      await playback.drained;
+      return frames.at(-1);
+    };
+    assert.equal((await receive(sample, 'departing')).generatedSelection, false);
+    assert.equal((await receive(sample, 'current')).generatedSelection, true);
+    await receive({type:'now-heartbeat'}, 'current');
+    await receive({type:'pevent', kind:'rate', videoId:'other', brandId:'main', brandKnown:true}, 'current');
+    assert.equal((await receive(sample, 'current')).generatedSelection, true,
+      'unrelated curation and sparse legacy presence must not clear the selected track');
+    const different = await receive({...sample, brandId:'other'}, 'current');
+    assert.equal(different.brandId, 'other');
+    assert.equal(different.generatedSelection, false);
+    assert.equal((await receive(sample, 'current')).generatedSelection, false);
+    return;
+  }
   if (scenario.startsWith('radio_')) {
     const target='https://music.youtube.com/watch?v=song&list=PL_new';
     await playback.navigate(target,'radio-start');
@@ -222,13 +351,14 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     return;
   }
   if (scenario.startsWith('next_account')) {
-    await sockets[0].onmessage({data:JSON.stringify({id:89,type:'next',videoId:'song',brandId:'main'})});
-    const result = JSON.parse(frames.at(-1).body);
-    assert.equal(frames.at(-1).id,89);
-    assert.equal(result.ok,scenario!=='next_account_legacy');
+    const before = frames.length;
+    await sockets[0].onmessage({data:JSON.stringify({type:'next',videoId:'song',brandId:'main',
+      playlist:'PL',queueIndex:3})});
+    assert.equal(frames.length,before,'Skip sends no acknowledgement to the app');
     const skips = messages.filter(message=>message.type==='next');
     assert.equal(skips.length,scenario==='next_account_legacy'?0:1);
-    if (skips.length) assert.deepEqual(skips[0],{id:3,type:'next',videoId:'song',brandId:'main'});
+    if (skips.length) assert.deepEqual(skips[0],{id:3,type:'next',videoId:'song',brandId:'main',
+      playlist:'PL',queueIndex:3});
     assert.equal(created.length,0); assert.equal(updated.length,0);
     return;
   }
@@ -273,19 +403,34 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     assert.equal(created.length,0); assert.equal(updated.length,0);
     return;
   }
-  if (scenario==='native_upload') {
+  if (scenario==='native_video') {
     const queueItem = {videoId:'planned',playlist:'PL',index:6};
-    await report(2,{type:'play',title:'Uploader title',videoId:'native-known',
+    await report(2,{type:'play',title:'Video title',videoId:'native-known',
       metadataVerified:false,videoVerified:true,brandKnown:true,brandId:'brand-A',paused:false,queueItem});
     assert.deepEqual(frames.at(-1).queueItem,queueItem);
     assert.equal(frames.at(-1).type,'play');
     assert.equal(frames.at(-1).metadataVerified,false);
     assert.equal(frames.at(-1).videoVerified,true);
     assert.equal(frames.at(-1).brandKnown,true);
-    await report(2,{type:'now-heartbeat',title:'Uploader title',videoId:'native-known',
+    await report(2,{type:'now-heartbeat',title:'Video title',videoId:'native-known',
       metadataVerified:false,videoVerified:true,brandKnown:true,brandId:'brand-A',paused:false,queueItem});
     assert.deepEqual(frames.at(-1).queueItem,queueItem);
     assert.equal(frames.at(-1).type,'now-heartbeat');
+    assert.equal(frames.at(-1).brandKnown,true,'native occurrence checks need the sampled account');
+    assert.equal(frames.at(-1).brandId,'brand-A');
+    await report(2,{type:'now-heartbeat',title:'Video title',videoId:'native-known',
+      videoVerified:true,brandKnown:false,paused:false,queueItem});
+    assert.equal(frames.at(-1).brandKnown,false,'an unknown account must invalidate previous identity');
+    assert.equal(frames.at(-1).brandId,'');
+    await report(2,{type:'now-heartbeat',title:'Video title',videoId:'native-known',
+      videoVerified:true,paused:true,outputReady:false,ended:true});
+    assert.equal(frames.at(-1).ended,true,'completion survives heartbeat forwarding');
+    await report(2,{type:'now-heartbeat',title:'Video title',videoId:'native-known',
+      videoVerified:true,paused:true,outputReady:false,playbackFailure:'media_unsupported'});
+    assert.equal(frames.at(-1).playbackFailure,'media_unsupported', 'explicit failure survives heartbeat forwarding');
+    await report(2,{type:'now-heartbeat',title:'Video title',videoId:'native-known',
+      videoVerified:true,paused:true,outputReady:true,ended:false});
+    assert.equal(frames.at(-1).ended,false,'an ordinary pause is not completion');
     old.mutedInfo={muted:true};
     await report(2,{type:'play',title:'Next native title',videoId:'native-next',
       metadataVerified:false,videoVerified:true,brandKnown:true,brandId:'brand-A',paused:false});
@@ -367,7 +512,7 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     old.mutedInfo = {muted: true};
     browsing.mutedInfo = {muted: false};
     const beforeVerified = frames.filter(frame => frame.type === 'play').length;
-    await report(3, {type: 'now-heartbeat', title: 'Unverified player title', artist: 'Uploader',
+    await report(3, {type: 'now-heartbeat', title: 'Unverified player title', artist: 'Video artist',
       videoId: 'muted-video', metadataVerified: false,
       brandKnown: true, brandId: 'brand-A', paused: false, muted: false});
     assert.equal(frames.at(-1).type, 'now-heartbeat', 'unverified credits must not promote a pending play');
@@ -396,11 +541,11 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
   if (['audible', 'heartbeat'].includes(scenario)) {
     await playback.playPause();
     await playback.rate('like', 'v');
-    await sockets[0].onmessage({data:JSON.stringify({id:78,type:'next',videoId:'v'})});
+    const before = frames.length;
+    await sockets[0].onmessage({data:JSON.stringify({type:'next',videoId:'v'})});
     assert.deepEqual(messages.filter(m=>m.type!=='sensor-ping').map(m => [m.id, m.type]),
       [[2, 'playpause'], [2, 'rate'], [2, 'next']]);
-    assert.equal(frames.at(-1).id,78);
-    assert.equal(JSON.parse(frames.at(-1).body).ok,true);
+    assert.equal(frames.length,before,'Skip dispatch has no reply handshake');
   }
   if (scenario === 'pending') {
     const ready = musicTabs.ensure();
@@ -431,9 +576,10 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
-    result = subprocess.run([node, "-e", script, scenario], cwd=Path(__file__).resolve().parents[1],
+    result = subprocess.run([node, "-e", script, scenario, json.dumps(navigation)], cwd=Path(__file__).resolve().parents[1],
                             text=True, capture_output=True, check=False, timeout=10)
     assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout) if result.stdout else None
 
 
 @pytest.mark.parametrize("scenario", [

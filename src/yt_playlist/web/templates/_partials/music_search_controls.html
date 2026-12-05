@@ -1,0 +1,28 @@
+{% macro query_field(id='music-search-query', placeholder='Song, album, artist or playlist') %}
+<form class="music-search-query" role="search" @submit.prevent="search()">
+  <label class="sr-only" for="{{ id }}">Search music</label>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+  <input id="{{ id }}" x-ref="query" type="search" x-model="query" maxlength="80"
+         placeholder="{{ placeholder }}" autocomplete="off" @input="scheduleSearch()">
+</form>
+{% endmacro %}
+
+{% macro track_results() %}
+<section aria-label="Matching tracks" x-show="query.trim().length >= 2" data-music-results>
+  <p class="music-search-note" role="status" x-show="loading">Searching tracks…</p>
+  <p class="music-search-note" x-show="tracksDone && !trackResults.length">No matching tracks in your Library or Discovery.</p>
+  <button class="btn-ghost" type="button" x-show="!loading && !tracksDone" @click="search()">Search tracks again</button>
+  <template x-for="track in trackResults" :key="track.track_id">
+    <div class="music-search-entity">
+      {% from '_partials/thumbnails.html' import track_thumbnail %}
+      {{ track_thumbnail('track.artwork', "track.title || 'Untitled track'", dynamic=true, request="{kind: 'track', id: track.track_id}") }}
+      <div class="music-search-entity-copy"><strong x-text="track.title || 'Untitled track'"></strong><span x-text="track.artist || 'Unknown artist'"></span></div>
+      <button type="button" :aria-label="`Select ${track.title || 'Untitled track'}`" @click="chooseTrack(track)">Select</button>
+    </div>
+  </template>
+  <div class="music-search-actions" x-show="trackMore || trackOffset">
+    <button type="button" :disabled="!trackOffset || loading" @click="searchTracks(Math.max(0, trackOffset - 20))">Previous tracks</button>
+    <button type="button" :disabled="!trackMore || loading" @click="searchTracks(trackOffset + 20)">Next tracks</button>
+  </div>
+</section>
+{% endmacro %}

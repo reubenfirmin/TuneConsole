@@ -4,74 +4,79 @@ import math
 import random
 
 from yt_playlist.core.activity import check_stopping
-from yt_playlist.rec import artist_variety, group_learning, group_serving, group_viz, home_vibe, mode_surfaces, rec_params
+from yt_playlist.util.version_policy import VersionSelection
+from yt_playlist.rec import artist_variety, group_fallback, group_learning, group_viz, home_vibe, mode_surfaces, rec_params
+from yt_playlist.repos import live_group_queries
 
 
 def inputs(store, now, preparation=None):
     head = (preparation['group_head'] if preparation is not None and 'group_head' in preparation
-            else group_viz.prepared(store))
+            else group_viz.prepared(store, shared=True))
     if not head:
         return None
     vibe_rank = preparation['vibe_rank'] if preparation is not None else home_vibe.ranker(store, now)
-    if vibe_rank.preset:
-        # Vibe assembly reads ranks and group membership directly. The saved
-        # preview owns the recommendation generation, but its candidate lists are unused.
-        generations = (store.rec_proposals.preview_recommendations(head['generation'], group_serving.SCHEMA)
-                       if group_serving.enabled(store) else [])
-        preview = _selection_preview(head, generations[0]) if len(generations) == 1 else None
-    else:
-        preview = (preparation['group_preview'] if preparation is not None and 'group_preview' in preparation else
-                   group_serving.matching_preview(store, head['generation']))
-    generations = (preview or {}).get('recommendation_generations', [])
-    uses_preview = bool(preview and preview['generation'] == head['generation'] and len(generations) == 1)
-    if not uses_preview:
-        preview = _published_fallback(store, head)
-        if preview is None:
-            return None
-        generations = preview['recommendation_generations']
-    allocation = group_learning.mix_allocation(store, preview, now)
-    return {'preview': preview, 'uses_preview': uses_preview,
-            'recommendation_generation': generations[0], 'allocation': allocation,
-            'context': {**preview['context'], 'at': now, 'group_allocation': allocation,
-                        'group_choice_policy': group_learning.POLICY,
-                        'group_choice_parameters': group_learning.choice_bandit.parameters(store)},
-            'by_version': {group['version']: group for group in preview['groups']},
-            'meta': mode_surfaces.bundle_metadata(store, generation=generations[0]),
-            'vibe_rank': vibe_rank}
+    return _flat_inputs(store, now, head, vibe_rank, preparation)
 
 
-def _published_fallback(store, head):
-    """Assemble over published membership while the Home preview catches up."""
+def _flat_inputs(store, now, head, vibe_rank, preparation):
     publication = store.recommendations.head('home')
     if publication is None:
         return None
-    return _selection_preview(head, publication['id'])
+    generation = publication['id']
+    context = {'schema': 1, 'musical_groups': [
+        {key: group.get(key) for key in ('group_id', 'name', 'size')}
+        for group in head['groups']]}
+    preview = {**head, 'context': context, 'recommendation_generations': [generation]}
+    recent = {} if vibe_rank.preset else (preparation or {}).get('recent_group_leans')
+    allocation = group_learning.mix_allocation(store, head, now, recent=recent)
+    return {'preview': preview, 'uses_preview': False, 'preview_manifest': False,
+            'recommendation_generation': generation, 'allocation': allocation,
+            'context': {**context, 'at': now, 'group_allocation': allocation,
+                        'group_choice_policy': group_learning.POLICY,
+                        'group_choice_parameters': group_learning.choice_bandit.parameters(store)},
+            'by_version': {group['group_id']: group for group in head['groups']},
+            'meta': mode_surfaces.bundle_metadata(store, generation=generation),
+            'vibe_rank': vibe_rank}
 
 
-def _selection_preview(head, generation):
-    context = {'schema': 1, 'group_generation': head['generation'],
-               'musical_groups': [{key: group.get(key) for key in
-                   ('group_id', 'version', 'parent_version', 'name', 'size')} for group in head['groups']]}
-    return {**head, 'context': context, 'recommendation_generations': [generation]}
+def current_context(store, data, now, *, steered):
+    """Compose NOW when issuing a board, including when its pools are reused."""
+    from yt_playlist.library import mix_listening
+    from yt_playlist.rec import recurring_choices
+
+    observed = mix_listening.observed_context(store, now)
+    captured = recurring_choices.local_context(store, now, started_at=observed.get('session_started_at'),
+        play_count=observed.get('session_plays'), previous_at=observed.get('last_play_at'),
+        trajectory=observed.get('trajectory', ()))
+    preview, baseline = data['preview'], data['allocation']
+    correction = recurring_choices.correction(store, now, 'mix_card', preview.get('generation'), captured,
+        steered=steered, live=observed.get('supported_now', False))
+    allocation = (group_learning.recurring_mix_allocation(store, preview, baseline, correction)
+                  if correction else baseline)
+    provenance = {'context': captured, 'projection': correction.capture() if correction else None}
+    return {**data, 'allocation': allocation, 'base_allocation': baseline,
+            'context': {**data['context'], 'recurring_selection': provenance}}
 
 
-def assemble(store, now, epoch, data, *, include=(), avoid=(), mix_candidates=None):
-    """Spend each leaf's allocation once, combining mass at a usable parent as needed."""
+def assemble(store, now, epoch, data, *, include=(), avoid=(), mix_candidates=None, version_policy=None):
+    """Spend each current group's allocation once, borrowing a ready neighbor when needed."""
     from yt_playlist.rec import stored_groups
     with stored_groups.selection(store, data['recommendation_generation'], now) as selected:
-        return _assemble(store, epoch, data, include, avoid, selected, mix_candidates)
+        boundary = selected.reader.vibe_predictions.match_boundary(selected.preset) if selected.preset else None
+        return _assemble(store, epoch, data, include, avoid, selected, mix_candidates, version_policy,
+                         boundary=boundary)
 
 
-def library_lanes(store, meta):
+def library_lanes(store, meta, *, include_fallback=True):
     comfort = meta.get('comfort_pool', 0) >= rec_params.get_param(store, 'comfort_min_pool')
     fourth = 'comfort' if comfort else 'temporal' if meta.get('year_cuts') else None
     lanes = ['wheelhouse', 'explore'] + ([fourth] if fourth else [])
-    if comfort and meta.get('year_cuts'):
+    if comfort and meta.get('year_cuts') and include_fallback:
         lanes.append('temporal')
     return lanes
 
 
-def _assemble(store, epoch, data, include, avoid, selected, mix_candidates):
+def _assemble(store, epoch, data, include, avoid, selected, mix_candidates, version_policy=None, *, boundary=None):
     cap_artist = int(rec_params.get_param(store, 'modes_artist_cap'))
     cap_album = int(rec_params.get_param(store, 'modes_album_cap'))
     filter_key = (tuple(sorted(include)), tuple(sorted(avoid)))
@@ -79,83 +84,110 @@ def _assemble(store, epoch, data, include, avoid, selected, mix_candidates):
     meta = data['meta']
     lanes = library_lanes(store, meta)
     vibe = data['vibe_rank']
-    group_generation = data['preview']['generation']
-    rng = random.Random(f"{group_generation}:{epoch}:{filter_key}:{vibe.preset}")
-    defer_temporal = selected.preset and lanes[-2:] == ['comfort', 'temporal']
+    rng = random.Random(f"{data['recommendation_generation']}:{epoch}:{filter_key}:{vibe.preset}")
+    defer_temporal = (selected.preset or mix_candidates is not None) and lanes[-2:] == ['comfort', 'temporal']
     initial_lanes = lanes[:-1] if defer_temporal else lanes
-    ranks, memberships = selected.load_lanes(group_generation, initial_lanes, mix_candidates, data.get('memberships'))
-    use_matches = bool(selected.preset and ranks)
-    if selected.preset and not use_matches:
-        ranks, memberships = selected.load_lanes(group_generation, initial_lanes, memberships=memberships or None,
-                                                  matching_vibe=False)
+    ranks, memberships = selected.load_lanes(initial_lanes, mix_candidates, data.get('memberships'))
+    scored_only = bool(selected.preset and ranks)
+    if selected.preset and not scored_only:
+        ranks, memberships = selected.load_lanes(initial_lanes, memberships=memberships or None,
+                                                  scored_only=False)
     eligibility = selected.lane_eligibility(ranks)
     cards, seen, used = [], set(), set()
     pending_display = []
+    adjacent = {}
+
+    def neighbors(identity):
+        if identity not in adjacent:
+            adjacent[identity] = live_group_queries.adjacent_groups(selected.reader.conn, identity)
+        return adjacent[identity]
+
     for lane in lanes:
         if lane == 'temporal' and any(card['lane'] == 'comfort' for card in cards):
             continue
         check_stopping()
-        lane_ranks, lane_eligibility, lane_uses_matches = ranks, eligibility, use_matches
+        lane_batch = mix_candidates
+        lane_ranks, lane_eligibility, lane_scored_only = ranks, eligibility, scored_only
         if lane == 'temporal' and defer_temporal:
-            lane_ranks, memberships = selected.load_lanes(group_generation, [lane], memberships=memberships or None)
+            lane_batch = (selected.reader.recommendations.mix_candidates(selected.sources([lane]), ())
+                          if mix_candidates is not None else None)
+            lane_ranks, memberships = selected.load_lanes(
+                [lane], lane_batch, memberships=memberships)
             lane_eligibility = selected.lane_eligibility(lane_ranks)
-            lane_uses_matches = True
+            lane_scored_only = bool(selected.preset)
         groups = selected.lane_groups(lane_ranks, memberships, lane, epoch, include, avoid, seen, meta,
                                       eligibility=lane_eligibility)
         fallback = {}
+        memberships_active = bool((version_policy or {}).get('confirmed_memberships'))
 
         def choose_tracks(version):
-            if groups is None:
-                if version not in fallback:
+            if version not in fallback:
+                if groups is None:
                     fallback[version] = selected.tracks(version, lane, epoch, include, avoid, seen,
-                                                        cap_artist, cap_album, meta)
-                return fallback[version]
-            return artist_variety.select(groups[version], cap_artist, cap_album,
-                                        limit=mode_surfaces.PROTO_SIZE * 3)
+                                                        cap_artist, cap_album, meta, version_policy=version_policy)
+                elif version in groups:
+                    fallback[version] = _group_tracks(version, groups, data, cap_artist, cap_album,
+                        neighbors=neighbors,
+                        version_policy=version_policy,
+                        order=selected.vibe_order if selected.preset else None)
+                else:
+                    fallback[version] = []
+            return fallback[version]
 
-        weights = _group_weights(data, used, choose_tracks if groups is None else groups.get,
-                                 distinct=bool(selected.preset))
-        if not weights and lane_uses_matches and groups is not None:
+        def choose(minimum=mode_surfaces.PROTO_SIZE):
+            return _choose_group(data, used, rng, choose_tracks, neighbors,
+                minimum=minimum,
+                affinity=(lambda track: selected.affinities[track['key']]) if selected.preset else None)
+
+        choice = None
+        if boundary is not None and groups:
+            available_groups = groups
+            groups = {version: [track for track in members if
+                       (score := selected.affinities[track['key']]) is not None and score >= boundary]
+                      for version, members in available_groups.items()}
+            choice = choose()
+            if choice is None:
+                groups = available_groups
+                fallback.clear()
+        if choice is None:
+            choice = choose()
+        if choice is None and lane_scored_only and groups is not None:
             # Sparse scores or active filters may leave no group with a full mix.
-            lane_ranks, memberships = selected.load_lanes(group_generation, [lane], memberships=memberships or None,
-                                                          matching_vibe=False)
+            lane_ranks, memberships = selected.load_lanes([lane], memberships=memberships or None,
+                                                          scored_only=False)
             groups = selected.lane_groups(lane_ranks, memberships, lane, epoch, include, avoid, seen, meta,
                                           eligibility=selected.lane_eligibility(lane_ranks))
-            weights = _group_weights(data, used, groups.get, distinct=True)
-        if not weights:
+            fallback.clear()
+            choice = choose()
+        if choice is None and memberships_active:
+            choice = choose(minimum=4)
+        if choice is None:
             continue
-        if selected.preset and groups is not None:
-            version, items = _vibe_group(groups, weights, rng, selected, cap_artist, cap_album)
-        else:
-            def priority(version):
-                weight = weights[version]
-                if vibe.preset:
-                    weight *= _vibe_weight(choose_tracks(version), vibe.affinity)
-                return -math.log(max(rng.random(), 1e-12)) / max(weight, 1e-12)
-
-            version = min(weights, key=priority)
-            items = choose_tracks(version)
+        version, items, allocation = choice
         group = by_version[version]
         # Rotate through a bounded ranked head rather than replaying the same
         # twelve tracks each time this region returns.
         start = (epoch * 3) % max(1, min(len(items), mode_surfaces.PROTO_SIZE * 2))
         rotated = items[start:] + items[:start]
-        if selected.preset:
-            rotated = artist_variety.distinct_edits(rotated)
         size = mode_surfaces.PROTO_SIZE
         items = list(islice(rotated, size))
-        if selected.preset and groups is not None and len(items) < size:
-            items = artist_variety.select(groups[version], cap_artist, cap_album,
-                                          limit=size, minimum=size, initial=items, unique_edits=True)
         if not selected.preset:
+            if lane_batch is not None and groups is not None:
+                items = lane_batch.selected_tracks(selected.source(lane), items)
             selected.default_affinity(items)
             if mix_candidates is None:
                 selected.reader.recommendations.explain_candidates(selected.source(lane), items)
         cards.append({'lane': lane, 'label': mode_surfaces._CARD_LABELS.get(lane,
                          mode_surfaces._BAND_LABELS[epoch % 3]),
                       'mode_id': None, 'ranker': 'musical-group', 'tracks': items,
-                      'group_id': group['group_id'], 'group_version': version,
-                      'group_generation': data['preview']['generation'], 'group_name': group['name']})
+                      'group_id': group['group_id'],
+                      'group_name': group['name'],
+                      'allocation_evidence': allocation})
+        if memberships_active and groups is not None and len(items) < size:
+            chosen = {track['key'] for track in items}
+            versions = VersionSelection(version_policy, existing=chosen)
+            if any(track['key'] not in chosen and not versions.permits(track['key']) for track in groups[version]):
+                cards[-1]['version_notice'] = 'Additional versions were left out of this mix.'
         if selected.preset and groups is not None:
             pending_display.append(cards[-1])
         seen.update(t['key'] for t in items)
@@ -163,56 +195,73 @@ def _assemble(store, epoch, data, include, avoid, selected, mix_candidates):
     if pending_display:
         selected.hydrate(pending_display)
         cards = [card for card in cards if len(card['tracks']) >= 4]
+    for card in cards:
+        if card['lane'] == 'temporal':
+            card['tracks'] = [{**track, 'reason': '', 'lane': 'temporal'} for track in card['tracks']]
     return cards
 
 
-def _group_weights(data, used, members, *, distinct=False):
-    weights = {}
-    full = {}
-    for leaf in data['preview']['groups']:
-        if not leaf.get('leaf'):
-            continue
-        group = leaf
-        while group:
-            version = group['version']
-            if group.get('display'):
-                if version not in full:
-                    pool = members(version) or ()
-                    if distinct and len(pool) >= mode_surfaces.PROTO_SIZE:
-                        pool = list(islice(artist_variety.distinct_edits(pool), mode_surfaces.PROTO_SIZE))
-                    # Variety caps can relax to fill a mix. Edit uniqueness still applies.
-                    full[version] = len(pool) >= mode_surfaces.PROTO_SIZE
-                if full[version]:
-                    break
-            group = data['by_version'].get(group['parent_version'])
-        if group and version not in used:
-            weights[version] = weights.get(version, 0.) + data['allocation'].get(leaf['group_id'], 0.)
-    return weights
+def _group_tracks(version, groups, data, artist_cap, album_cap, *, neighbors, version_policy=None, order=None):
+    """Exhaust artist variety along musical connections before relaxing caps."""
+    size = mode_surfaces.PROTO_SIZE
+    selection = artist_variety.Selection(artist_cap, album_cap, limit=size * 3,
+        minimum=size, unique_edits=order is not None, version_policy=version_policy)
+    group = data['by_version'][version]
+    versions = {item['id']: item['group_id'] for item in data['preview']['groups']}
+    for identity in group_fallback.nearby(group['id'], neighbors):
+        rows = groups.get(versions.get(identity), ())
+        for track in order(rows) if order else rows:
+            full = selection.add(track)
+            if full or identity != group['id'] and len(selection.selected) >= size:
+                break
+        if len(selection.selected) >= size:
+            break
+    return selection.finish()
 
 
 def _vibe_weight(items, affinity):
-    size = mode_surfaces.PROTO_SIZE
-    fit = sum(affinity(track) for track in items[:size]) / size
-    return math.exp(6 * (fit - .5))
+    scores = [fit for track in items[:mode_surfaces.PROTO_SIZE] if (fit := affinity(track)) is not None]
+    # Keep similar groups available for rotation. Missing scores add no evidence.
+    return math.exp(sum(scores) / len(scores)) if scores else 1
 
 
-def _vibe_group(grouped, weights, rng, selected, artist_cap, album_cap):
-    # Keep the same random draw and tie position for every feasible group.
-    # A perfect fit bounds the best possible score before sorting its tracks.
+def _choose_group(data, used, rng, choose_tracks, neighbors, *, minimum, affinity=None):
+    """Draw a starting group before checking its tracks or walking its boundary."""
     bounds = []
-    maximum = math.exp(3)
-    for position, (version, weight) in enumerate(weights.items()):
+    maximum = math.e if affinity is not None else 1.
+    groups = {group['id']: group for group in data['preview']['groups']}
+    for position, group in enumerate(groups.values()):
+        version = group['group_id']
+        weight = data['allocation'].get(version, 0.)
+        if weight <= 0 or version in used or not group.get('display', True):
+            continue
         draw = -math.log(max(rng.random(), 1e-12))
-        bounds.append((draw / max(weight * maximum, 1e-12), position, version, weight, draw))
+        bounds.append((draw / max(weight * maximum, 1e-12), position, group['id'], weight, draw))
     best = (math.inf, math.inf)
     winner = None
-    for lower, position, version, weight, draw in sorted(bounds):
+    baseline = data.get('base_allocation', data['allocation'])
+    for lower, position, identity, weight, draw in sorted(bounds):
         check_stopping()
         if (lower, position) >= best:
             break
-        items = selected.vibe_tracks(grouped[version], artist_cap, album_cap)
-        factor = _vibe_weight(items, lambda track: selected.affinities[track['key']])
+        # Yield the source before fetching neighbors. Only a source unable to
+        # supply this card needs a route to a related usable group.
+        candidate = None
+        for other in group_fallback.nearby(identity, neighbors):
+            group = groups.get(other)
+            if group is None or not group.get('display', True) or group['group_id'] in used:
+                continue
+            items = choose_tracks(group['group_id'])
+            if len(items) >= minimum:
+                candidate = group['group_id'], items
+                break
+        if candidate is None:
+            continue
+        version, items = candidate
+        factor = _vibe_weight(items, affinity) if affinity is not None else 1.
         score = (draw / max(weight * factor, 1e-12), position)
         if score < best:
-            best, winner = score, (version, items)
+            best = score
+            winner = version, items, {'baseline': baseline.get(groups[identity]['group_id'], 0.),
+                                      'projected': weight}
     return winner

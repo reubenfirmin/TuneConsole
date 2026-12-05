@@ -7,6 +7,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.prepared_fixture_support import prepared_template
+from tests.browser.quiet_action_support import action_evidence  # noqa: F401
 from tests.visual_support import capture
 from yt_playlist.util.matching import identity_key
 
@@ -53,11 +54,16 @@ def _add(page, label, kind):
     expect(page.locator(".cluster-center")).to_have_attribute("aria-busy", "false")
 
 
-def test_seed_songs_wrapping_and_restore(page, cluster_library):
+def test_seed_songs_wrapping_and_restore(page, cluster_library, action_evidence, store):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_viewport_size({"width": 1440, "height": 1050})
-    page.goto(f"{cluster_library}/clusters")
+    page.goto(cluster_library)
+    page.get_by_role('button', name='Explore my festival', exact=True).click()
+    cluster_link = page.locator('#app-navigation-menu a[href="/clusters"]')
+    expect(cluster_link).to_be_visible()
+    page.screenshot(path='/tmp/tuneconsole-root-review-1968-navigation-20261204.png', full_page=True)
+    cluster_link.click()
     expect(page.locator(".cluster-graph canvas")).to_have_count(1)
     _add(page, ARTISTS[0], "artist")
     name = page.locator('.cluster-savebar input[name="name"]')
@@ -71,6 +77,12 @@ def test_seed_songs_wrapping_and_restore(page, cluster_library):
     artists = page.evaluate(f"{DATA}.nodes.filter(n => n.kind === 'track').map(n => n.sub)")
     assert artists.count(ARTISTS[0]) == 3 and artists.count(ARTISTS[1]) == 3
     _add(page, SONG, "song")
+    seed_identity = f"JSON.parse(JSON.stringify({DATA}.centralSeeds().map(({{kind, label, keys, recordingId}}) => ({{kind, label, keys, recordingId}}))))"
+    seeds = page.evaluate(seed_identity)
+    assert seeds[-1] == {
+        'kind': 'song', 'label': SONG, 'keys': [identity_key(SONG, ARTISTS[0])],
+        'recordingId': store.conn.execute(
+            "SELECT recording_id FROM track_sources WHERE video_id='v0-0'").fetchone()[0]}
     expected_name = " + ".join(ARTISTS + [SONG]) + " cluster"
     expect(name).to_have_value(expected_name)
     center = page.locator(".cluster-center")
@@ -85,6 +97,7 @@ def test_seed_songs_wrapping_and_restore(page, cluster_library):
     page.reload()
     expect(page.locator(".cluster-center .cn-seed")).to_have_count(3)
     expect(name).to_have_value(expected_name)
+    assert page.evaluate(seed_identity) == seeds
     assert page.evaluate(f"{DATA}.randomSeed") == saved_seed
     page.wait_for_function(f"{DATA}._pendingView == null", timeout=5000)
     restored = page.evaluate(f"({{zoom: {DATA}._fg.zoom(), view: JSON.parse(localStorage.getItem({DATA}._canvasKey({DATA}.activeId))).view}})")
@@ -135,7 +148,18 @@ def test_removing_an_artist_keeps_developed_branches(page, cluster_library):
 
 
 @pytest.fixture
-def curated_canvas(page, cluster_library):
+def curated_canvas(page, cluster_library, action_evidence):
+    page.add_init_script(f"""window.canvasShape = saved => {{
+      const c = {DATA};
+      const s = saved ? JSON.parse(localStorage.getItem(c._canvasKey(c.activeId))) : c._stateBlob();
+      return {{nodes: s.nodes.map(n => ({{id: n.id, parentId: n.parentId, key: n.key,
+          state: n.state,
+          // Optional seed fields have the same meaning before and after JSON storage.
+          seeds: n.seeds && JSON.parse(JSON.stringify(n.seeds)),
+          pinned: n._userPinned ? [n.fx, n.fy] : null}})),
+        nextId: s.nextId, rootId: s.rootId, trunk: s.trunk, boosted: s.boosted,
+        subHues: s.subHues, allowedFamilies: s.allowedFamilies, playlistName: s.playlistName}};
+    }};""")
     page.goto(f"{cluster_library}/clusters")
     expect(page.locator(".cluster-graph canvas")).to_have_count(1)
     page.evaluate(f"""() => {{
@@ -152,13 +176,6 @@ def curated_canvas(page, cluster_library):
           track(2, 1), track(3, 1), track(4, 1, {{state: 'pruned'}}),
           track(5, 1), track(6, 1, {{fx: 600, fy: 0, _userPinned: true}}),
           track(7, 2), track(8, 2, {{state: 'pruned'}})]}});
-      window.canvasShape = saved => {{
-        const s = saved ? JSON.parse(localStorage.getItem(c._canvasKey(c.activeId))) : c._stateBlob();
-        return {{nodes: s.nodes.map(n => ({{id: n.id, parentId: n.parentId, key: n.key,
-            state: n.state, seeds: n.seeds, pinned: n._userPinned ? [n.fx, n.fy] : null}})),
-          nextId: s.nextId, rootId: s.rootId, trunk: s.trunk, boosted: s.boosted,
-          subHues: s.subHues, allowedFamilies: s.allowedFamilies, playlistName: s.playlistName}};
-      }};
       window.changeSeeds = action => action === 'add'
         ? c.addSeed({{kind: 'artist', label: 'C', keys: ['seedC']}}) : c.removeSeed(1);
     }}""")
@@ -219,14 +236,33 @@ def test_refinement_failure_preserves_canvas_and_allows_retry(page, curated_canv
 
 @pytest.mark.parametrize("action", ["add"])
 def test_refinement_accepts_authoritative_empty_rings(page, curated_canvas, action):
+    page.set_viewport_size({"width": 1440, "height": 1050})
+    page.screenshot(path='/tmp/tuneconsole-root-review-1968-canvas-before-20261204.png', full_page=True)
+    before = page.evaluate("canvasShape(false)")
+    active_id = page.evaluate(f"{DATA}.activeId")
     page.route("**/clusters/expand", lambda route: route.fulfill(json={"ring": []}))
     page.evaluate("action => changeSeeds(action)", action)
     expect(page.locator(".cluster-error")).not_to_be_visible()
     shape = page.evaluate("canvasShape(false)")
     assert [n["id"] for n in shape["nodes"]] == [1, 2, 4, 5, 6, 8]
+    assert shape["nodes"][0]["seeds"] == [
+        {"kind": "artist", "label": label, "keys": ["seed" + label]}
+        for label in ("A", "B", "C")]
+    for kept in shape["nodes"][1:]:
+        assert kept == next(n for n in before["nodes"] if n["id"] == kept["id"])
+    for field in ("boosted", "allowedFamilies", "playlistName"):
+        assert shape[field] == before[field]
     assert shape["trunk"] == [2]
     page.evaluate(f"{DATA}._flushState()")
     assert page.evaluate("canvasShape(true)") == shape
+    page.screenshot(path='/tmp/tuneconsole-root-review-1968-canvas-empty-ring-20261204.png', full_page=True)
+    page.reload()
+    expect(page.locator(".cluster-center .cn-seed")).to_have_text(["A", "B", "C"])
+    expect(page.locator('.cluster-savebar input[name="name"]')).to_have_value("Curated canvas")
+    assert page.evaluate(f"{DATA}.activeId") == active_id
+    assert page.evaluate("canvasShape(false)") == shape
+    assert page.evaluate("canvasShape(true)") == shape
+    page.screenshot(path='/tmp/tuneconsole-root-review-1968-canvas-reloaded-20261204.png', full_page=True)
 
 
 def test_refinement_does_not_overwrite_curation_during_fetch(page, curated_canvas):
@@ -256,6 +292,27 @@ def test_failed_growth_is_not_recommendation_exhaustion(page, curated_canvas):
     page.get_by_role("button", name="Try again", exact=True).click()
     expect(page.locator(".cluster-error")).not_to_be_visible()
     assert page.evaluate(f"{DATA}.exhaustedIds") == [1]
+
+
+def test_genre_family_displays_full_name_and_keeps_filter_key(page, cluster_library):
+    requests = []
+    page.route('**/clusters/genres', lambda route: route.fulfill(json={
+        'families': [{'family': 'electro-synth', 'n': 8}], 'genres': []}))
+
+    def expand(route):
+        requests.append(route.request.post_data_json)
+        route.fulfill(json={'ring': []})
+
+    page.route('**/clusters/expand', expand)
+    page.goto(f'{cluster_library}/clusters')
+    expect(page.locator('.cluster-graph canvas')).to_have_count(1)
+    page.locator('.cluster-genres input').fill('Electronic')
+    page.locator('.cg-suggest li').filter(has_text='Electronic & Synth').click()
+    expect(page.locator('.cluster-center .cn-seed')).to_have_text('Electronic & Synth')
+    expect(page.locator('.cg-chip')).to_have_text('Electronic & Synth')
+    expect(page.locator('.cluster-savebar input[name="name"]')).to_have_value('Electronic & Synth cluster')
+    assert requests[0]['allow_genres'] == ['electro-synth']
+    assert 'electro-synth' not in page.locator('.cluster-page').inner_text().lower()
 
 
 @pytest.mark.parametrize("kind", ["artist"])

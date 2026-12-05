@@ -32,10 +32,9 @@ def _client(store):
                       base_url="http://127.0.0.1")
 
 
-def test_fresh_cold_item_gets_feedback_radio_does_not(store):
-    # Port from /home/fresh (removed) to /home/cards. assemble_cards filters keyless items at bundle
-    # assembly, so radio-fallback items (no key) never reach the card; keyed cold items get the
-    # dismiss control. Seed a credible fresh bucket (>= the _MIN_CARD floor) so the card renders.
+def test_fresh_cold_item_is_offered_without_per_track_controls(store):
+    # The Fresh mix exposes its tracks as a playable selection. Seed enough
+    # cold recordings for the card to render and retain their identities.
     store.modes.replace_modes([
         {"mode_id": 1, "label": "a", "families": [["house", 1]],
          "centroid": np.array([1.0, 0.0], dtype=np.float32), "size": 80, "rep_keys": []},
@@ -54,7 +53,7 @@ def test_fresh_cold_item_gets_feedback_radio_does_not(store):
     c = _client(store)
     html = c.get("/home/cards").text
     assert "Cold Song 0" in html
-    assert "cold|0" in html                                    # cold item's dismiss is wired
-    assert 'song-menu-trigger' in html                        # global song actions, no per-row popup
+    assert "cold|0" in html
+    assert 'song-menu-trigger' not in html                    # mix card offers a playlist, not a track list
     assert 'class="rowmenu-pop"' not in html
-    assert 'hx-post="/recs/feedback"' in html                  # dismiss fires from the cold items' ✕
+    assert 'hx-post="/home/generate"' in html

@@ -1,4 +1,7 @@
-"""Immutable bounded model bytes; SQL lives in core.vibe_model_queries."""
+"""Archived model bytes retained for historical prediction receipts and backup.
+
+The retired Bayesian estimator is not loaded or run by this archive reader.
+"""
 import hashlib
 import json
 import math
@@ -9,6 +12,7 @@ from pathlib import Path
 
 from . import fao, file_collection
 from .evidence_ledger import canonical
+from .vibe_accuracy_files import VibeAccuracyFiles
 
 MAX_BYTES = 16 * 1024 * 1024
 FILE_KIND = 'vibe-model'
@@ -21,9 +25,13 @@ _DIGEST = re.compile(r'[0-9a-f]{64}\Z')
 class VibeModelFiles:
     def __init__(self, root):
         self.root = Path(root)
+        self.accuracy = VibeAccuracyFiles(self.root)
 
     def read(self, generation, file_id=None):
         return read(self.root, generation, file_id)
+
+    def exists(self, generation, file_id=None):
+        return (self.root / relative(file_id or generation)).is_file()
 
     def stage(self, value):
         return stage(self.root, value)

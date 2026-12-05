@@ -21,13 +21,15 @@ const tableSource = fs.readFileSync(root + 'track-tables.js', 'utf8');
 const homeSource = fs.readFileSync(root + 'home.js', 'utf8');
 const statusSource = fs.readFileSync(root + 'playback-status.js', 'utf8');
 const window = new EventTarget(), document = new EventTarget();
+window.playbackController = {state: () => null, observeYouTube() {}};
 const homePage = process.argv[1] === '/';
 const location = new URL('http://localhost' + process.argv[1]);
 let table = {isConnected: true};
 function row(vid) {
   const classes = new Set();
-  return {vid, classList: {add: c => classes.add(c), remove: c => classes.delete(c),
-    contains: c => classes.has(c)}, getAttribute: () => vid, closest: () => table};
+  return {vid, dataset: {vid}, classList: {add: c => classes.add(c), remove: c => classes.delete(c),
+    contains: c => classes.has(c)}, getAttribute: name => name === 'data-vid' ? vid : null,
+    closest: selector => selector === 'table' ? table : null};
 }
 let rows = [row('one'), row('two')];
 document.readyState = 'loading';
@@ -57,6 +59,7 @@ function fetch(url, options) {
 const context = vm.createContext({window, document, location, URL, CustomEvent, AbortController,
   fetch, console, setInterval: interval, clearInterval: clear, setTimeout: interval, clearTimeout: clear});
 vm.runInContext(statusSource, context);
+vm.runInContext(fs.readFileSync(root+'rating-actions.js','utf8'),context);
 vm.runInContext(playerSource, context);
 vm.runInContext(tableSource, context);
 vm.runInContext(homeSource, context);

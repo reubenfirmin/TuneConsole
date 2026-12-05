@@ -7,6 +7,7 @@ import pytest
 
 from yt_playlist.core import activity, db_reads
 from yt_playlist.core.store import Store
+from yt_playlist.core.read_role import background_reads
 
 
 def test_background_snapshots_leave_capacity_for_foreground(file_backed_store):
@@ -16,7 +17,7 @@ def test_background_snapshots_leave_capacity_for_foreground(file_backed_store):
     release = threading.Event()
 
     def background(index):
-        with store.priority.background(activity.check_stopping), store.read_view() as reader:
+        with background_reads(), store.read_view() as reader:
             value = reader.settings.get_setting('reader-priority-probe')
             entered[index].set()
             assert release.wait(3), 'Foreground read could not finish while background readers were held'
@@ -32,8 +33,8 @@ def test_background_snapshots_leave_capacity_for_foreground(file_backed_store):
             for event in entered[:-1]:
                 assert event.wait(2)
             pending.append(pool.submit(background, db_reads.MAX_READERS - 1))
-            # The old admission policy lets the fourth worker occupy the final
-            # slot. A reservation must leave it queued until a snapshot closes.
+            # Background work has its own three-reader limit. Filling that pool
+            # must leave the independent frontend pool available.
             entered[-1].wait(.1)
             store.settings.set_setting('reader-priority-probe', 'new')
             with activity.work_budget(.3), store.read_view() as reader:
@@ -61,28 +62,29 @@ def _assert_capacity_released(store):
     assert not store._reader_diagnostics.owners
 
 
-def test_background_wait_for_full_pool_is_bounded_and_releases_quota(file_backed_store):
+def test_background_wait_for_its_full_pool_is_bounded_and_releases_quota(file_backed_store):
     store = file_backed_store
     with ExitStack() as held:
-        for _ in range(db_reads.MAX_READERS):
-            held.enter_context(store.read_view())
+        for _ in range(db_reads.MAX_READERS - 1):
+            with background_reads():
+                held.enter_context(store.read_view())
         # The complete budget checks its deadline again on exit. Keep that
         # boundary inside the expected failure as well as reader admission.
         with pytest.raises(activity.WorkBudgetExceeded), \
-                store.priority.background(activity.check_stopping), \
+                background_reads(), \
                 activity.work_budget(.05), store.read_view():
-            pytest.fail('Background read bypassed the full global limit')
+            pytest.fail('Background read bypassed its own limit')
     _assert_capacity_released(store)
 
 
-def test_failed_background_reader_setup_releases_both_limits(file_backed_store, monkeypatch):
+def test_failed_background_reader_setup_releases_capacity(file_backed_store, monkeypatch):
     store = file_backed_store
 
     def fail(reader):
         raise ValueError('reader setup failed')
 
     monkeypatch.setattr(Store, '_bind_repositories', fail)
-    with store.priority.background(activity.check_stopping):
+    with background_reads():
         with pytest.raises(ValueError, match='reader setup failed'), store.read_view():
             pytest.fail('Failed reader setup was exposed')
     _assert_capacity_released(store)

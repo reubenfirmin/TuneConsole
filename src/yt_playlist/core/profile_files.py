@@ -12,8 +12,8 @@ from . import fao, file_pack
 from .evidence_ledger import canonical
 from .activity import WorkBudgetExceeded, check_cancellable_work
 from .profile_paths import record_id, record_path
-from .file_receipts import native_profile_definition, profile_head_definitions
-from yt_playlist.repos.profile_file_references import KINDS, identity as _identity, install_references
+from yt_playlist.repos import profile_file_references
+from yt_playlist.repos.profile_file_references import KINDS, identity as _identity, install_references, reference_rows
 
 MAX_ROWS = file_pack.MAX_ROWS
 MAX_BYTES = file_pack.MAX_BYTES
@@ -34,28 +34,8 @@ class ProfileFiles:
         self.root = Path(root)
 
     def retained(self):
-        from .policy_documents import retained_reader
+        from .file_collection import retained_reader
         return retained_reader(self.root)
-
-    def cursor(self, kind):
-        path = self.root / ('.prepare-' + kind + '.json')
-        return json.loads(fao.read(path).bytes)['after'] if path.exists() else ''
-
-    def advance(self, kind, after):
-        fao.write(self.root / ('.prepare-' + kind + '.json'), canonical({'after': after}))
-
-    def write_legacy(self, records):
-        """Explicit offline conversion; runtime writes use write_reserved."""
-        references = []
-        for record in records:
-            fao.write(self.root / relative(record['kind'], record['digest']), record['raw'])
-            references.extend((key, owner, record['digest'], size, version, digest)
-                              for key, owner, size, version, digest in record['rows'])
-        return references
-
-    def originals(self, kind, references):
-        cache = {}
-        return [self._original(kind, reference, cache) for reference in references]
 
     def _original(self, kind, reference, cache):
         _, identity, publication, size, version, digest = reference[:6]
@@ -168,34 +148,6 @@ def _head_size(row):
     return len(row[1].encode()) if row[1] else max(1, row[6] or 0)
 
 
-def definitions():
-    yield from profile_head_definitions()
-    yield ('recording_profile_file_delete', 'CREATE TRIGGER recording_profile_file_delete AFTER DELETE ON rec_musical_profiles '
-        'BEGIN DELETE FROM recording_profile_files WHERE recording_id=(SELECT id FROM recordings WHERE identity_key=OLD.identity_key); END')
-    for kind, (table, key, marker, column) in KINDS.items():
-        subject = '(SELECT id FROM recordings WHERE identity_key=OLD.identity_key)' if kind == 'recording' else 'OLD.source_key'
-        name = kind + '_profile_plain_update'
-        yield name, (f'CREATE TRIGGER {name} AFTER UPDATE OF payload ON {table} WHEN NEW.payload<>\'\' '
-                     f'BEGIN DELETE FROM {marker} WHERE {column}={subject}; END')
-
-
-def install(conn, context=None):
-    for name, sql in definitions():
-        conn.execute(sql)
-
-
-def validate(conn):
-    from .schema_contract import tokens as _tokens
-    from .schema_inspection import definitions as read_definitions
-    expected = tuple(definitions())
-    actual = read_definitions(conn, (name for name, _ in expected))
-    for name, sql in expected:
-        if name in ('recording_profile_files', 'source_profile_files') and 'file_id' in _tokens(actual.get(name) or ''):
-            sql = native_profile_definition(sql)
-        if actual.get(name) is None or _tokens(actual[name]) != _tokens(sql):
-            raise ValueError('Incompatible musical-profile file owner: ' + name)
-
-
 def directory(conn):
     return file_paths.directory(conn, 'profiles')
 
@@ -283,23 +235,6 @@ def read_page(conn, kind, keys, *, max_bytes=MAX_BYTES):
     return ProfileFiles(directory(conn)).read_page(kind, reference_rows(conn, kind, keys), max_bytes=max_bytes)
 
 
-def reference_rows(conn, kind, keys):
-    """Read the selected file heads before accessing the files."""
-    keys = list(dict.fromkeys(keys))
-    if len(keys) > 512:
-        raise ValueError('Musical profile page exceeds 512 identities')
-    if not keys:
-        return []
-    marks = ','.join('?' for _ in keys)
-    table, key, identity = {'recording': ('recordings', 'identity_key', 'id'),
-                            'source': ('rec_musical_sources', 'source_key', 'source_key')}[kind]
-    rows = conn.execute(f"SELECT {key},'',musical_profile_version,musical_profile_digest,{identity},"
-        f'musical_profile_publication,musical_profile_size,musical_profile_file_id FROM {table} '
-        f'WHERE {key} IN ({marks}) AND musical_profile_version IS NOT NULL '
-        'ORDER BY musical_profile_publication', keys)
-    return [tuple(row[:5]) + ((row[5], row[7]) if row[7] is not None else row[5], row[6]) for row in rows]
-
-
 def publish(conn, kind, values):
     """Publish bodies durably, then point already-written SQL heads at them."""
     if not conn.in_transaction:
@@ -316,39 +251,14 @@ def publish(conn, kind, values):
     install_references(conn, kind, references)
 
 
-def prepare_batch(conn, kind, limit=MAX_ROWS):
-    from yt_playlist.controllers.profile_preparation import ProfilePreparation
-    from yt_playlist.repos.profile_file_references import ProfileSources
-    return ProfilePreparation(ProfileSources(conn), ProfileFiles(directory(conn))).prepare(kind, limit)
-
-
 def available(conn):
-    return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name IN "
-                        "('ix_recordings_musical_profile_version','recording_profile_files') LIMIT 1").fetchone() is not None
+    return profile_file_references.available(conn)
 
 
 def references(conn):
-    from .schema_contract import tokens
-    from .schema_inspection import definitions as schema_objects
-
-    # Snapshot export also reads installed databases before the cutover.
-    owners = (('recording', 'recordings', 'recording_profile_files'),
-              ('source', 'rec_musical_sources', 'source_profile_files'))
-    names = [name for _, table, old_table in owners
-             for name in (f'ix_{table}_musical_profile_version', old_table)]
-    objects = schema_objects(conn, names)
     root = directory(conn)
-    for kind, table, old_table in owners:
-        if f'ix_{table}_musical_profile_version' in objects:
-            sql = ('SELECT DISTINCT musical_profile_publication,musical_profile_file_id FROM ' + table +
-                   ' WHERE musical_profile_version IS NOT NULL')
-        elif old_table in objects:
-            column = 'file_id' if 'file_id' in tokens(objects[old_table]) else 'NULL'
-            sql = f'SELECT DISTINCT publication,{column} FROM {old_table}'
-        else:
-            continue
-        for digest, file_id in conn.execute(sql):
-            yield root / relative(kind, (digest, file_id) if file_id is not None else digest)
+    for kind, digest, file_id in profile_file_references.selected_documents(conn):
+        yield root / relative(kind, (digest, file_id) if file_id is not None else digest)
 
 
 @contextmanager

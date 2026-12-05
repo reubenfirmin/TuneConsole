@@ -78,10 +78,10 @@ def feedback(store):
 
 def responses(store):
     from yt_playlist.controllers.choice_responses import ChoiceResponses
-    from yt_playlist.library import group_lifetimes
-    return ChoiceResponses(store.rec_ledger.evidence(), capture=getattr(store, 'choice_capture', None),
-        paused=lambda: store.activity_paused, admission=lambda **kw: group_lifetimes.admission(store, **kw),
-        pending=lambda *args: group_lifetimes.pending(store, *args), persist=evidence(store).respond)
+    from yt_playlist.rec import group_roots
+    return ChoiceResponses(store.rec_ledger.evidence(), capture=store.choice_capture,
+        paused=lambda: store.activity_paused, admission=lambda **kw: group_roots.admission(store, **kw),
+        pending=lambda *args: group_roots.pending(store, *args), persist=evidence(store).respond)
 
 
 def reports(store):
@@ -92,14 +92,18 @@ def reports(store):
     @contextmanager
     def learners():
         with store.read_view() as reader:
-            yield learning(reader), getattr(reader.taste_groups, 'learning_head', reader.taste_groups.head)()
+            from yt_playlist.rec import group_viz
+            yield learning(reader), group_viz.prepared(reader)
 
     return ChoiceReports(store.rec_ledger.evidence(),
         parameters=lambda: (rec_params.get_param(store, 'choice_halflife_d'),
                             rec_params.get_param(store, 'choice_attribution_h') * 3600),
         album_ids=store.collection.preferred_album_ids, learners=learners, publish=store.choice_findings.publish,
         timezone=lambda: choice_timezone(store), calendars=store.history.listening_calendars,
-        playback_episodes=lambda moments: choice_playback_episodes(store, moments))
+        playback_episodes=lambda moments: choice_playback_episodes(store, moments),
+        mix_descriptor=store.rec_ledger.mix_descriptor,
+        recording_for_source=store.tracks.recording_for_source,
+        resolve_recording=store.tracks.resolve_recording)
 
 
 def replay(store):
@@ -114,29 +118,24 @@ def replay(store):
 def storage(store):
     from yt_playlist.controllers.choice_storage import ChoiceStorage, EvidenceProtection
     from yt_playlist.rec import choice_retention, group_roots
-    from yt_playlist.library.group_composition import backfill
-    from yt_playlist.rec import home_cache, rec_params
-    capture_queue = getattr(store, 'choice_capture', None)
+    from yt_playlist.rec import rec_params
+    capture_queue = store.choice_capture
 
     @contextmanager
     def capture():
         with store.read_view() as reader:
             yield EvidenceProtection(reader.rec_proposals, reader.radio_checkpoints, reader.model_selection,
-                home=lambda surface: home_cache.read(reader, surface)
-                    if surface in home_cache.SURFACES else reader.rec_proposals.get_proposals(surface))
-
-    def inventory():
-        if not hasattr(store, '_group_root_backfill'):
-            store._group_root_backfill = backfill(store)
-        return store._group_root_backfill.step()
+                home=reader.rec_proposals.get_proposals)
 
     return ChoiceStorage(store.rec_ledger.evidence(), store.evidence_files,
-        inventory=inventory,
+        # Captured choice descriptors are the attribution record; live group
+        # membership needs no historical root inventory or protection gate.
+        inventory=lambda: False,
         acknowledge=lambda now: choice_retention.acknowledge(store, now,
             lambda _store, at: reports(store).compile(at)),
         more=lambda: getattr(store, '_choice_retention_more', False), capture=capture,
-        pending=lambda: (capture_queue.artifacts(), capture_queue.opportunities()) if capture_queue is not None else ((), ()),
-        protected=lambda: not store.group_evidence.roots_complete(),
+        pending=lambda: (capture_queue.artifacts(), capture_queue.opportunities()),
+        protected=lambda: False,
         pending_protection=lambda: store.album_feedback.protection(capture_queue),
         retired=lambda offers, checkpoints: group_roots.retired(store, offers, checkpoints),
         phase=lambda value: setattr(store, '_evidence_phase', value),

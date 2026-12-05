@@ -31,12 +31,11 @@ class ListeningLayers:
         captured = self.plays(now)
         minimum = int(self.parameter('now_min_events'))
         current = (layers.session_tilt(captured.current, now, vectors, index, min_events=minimum,
-                                       halflife_h=None, since=float('-inf'))
+                                       halflife_h=None, since=float('-inf'), play_weights=captured.current_weights)
                    if self.parameter('now_gain') else None)
         today = captured.earlier_today() if current is not None else captured.today
-        decayed = self._today_tilt(today, now, vectors, index, minimum) if self.parameter('session_alpha') else None
+        decayed = (layers.session_tilt(today, now, vectors, index, min_events=minimum,
+                                      halflife_h=self.parameter('session_halflife_h'), since=float('-inf'),
+                                      play_weights=captured.today_weights)
+                   if self.parameter('session_alpha') else None)
         return current, decayed
-
-    def _today_tilt(self, latest, now, vectors, index, minimum):
-        return layers.session_tilt(latest, now, vectors, index,
-            min_events=minimum, halflife_h=self.parameter('session_halflife_h'), since=float('-inf'))

@@ -145,7 +145,7 @@ def test_native_transition_during_tail_removal_stays_in_history(poc, monkeypatch
     assert state["browser"]["player"]["video_id"] == "v2"
     assert state["browser"]["playback_synced"]
     assert c.ctx.bridge.native_ids == ["v2", "v3", target]
-    assert "v2" in c.session.directions.retired
+    assert c.session.candidates.by_video['v2']['key'] in c.session.directions.retired
     assert all(t["video_id"] != "v2" for b in state["directions"] for t in b["tracks"])
     assert PlaylistRadio(c.ctx).bootstrap()["state"]["history"] == state["history"]
 
@@ -184,7 +184,7 @@ def test_delayed_playback_of_removed_track_recovers_saved_future(poc, monkeypatc
     if rejoin:
         c.suspend()
         c = PlaylistRadio(c.ctx)
-        monkeypatch.setattr(c.work, "start_thread", lambda *args, **kwargs: workers.append((args, kwargs)))
+        monkeypatch.setattr(c, '_start_monitor', lambda *args, **kwargs: workers.append((args, kwargs)))
         assert c.join()["active"]
 
     play(c, "v4", playlist="OTHER")
@@ -216,6 +216,51 @@ def test_delayed_playback_of_removed_track_recovers_saved_future(poc, monkeypatc
     assert [t["video_id"] for t in c.status()["history"]] == ["v1", "v2", "v3", "v4", successor, "v4"]
 
 
+@pytest.mark.parametrize('action', ['ended', 'unplayable', 'skip'])
+def test_removed_native_song_continues_to_confirmed_stream_without_returning_to_seed(poc, monkeypatch, action):
+    from types import SimpleNamespace
+    from time import monotonic
+    from yt_playlist.web import radio_session as radio_module
+
+    controller, remote, frames, *_ = poc
+    successor = replace_native_future(controller, remote)
+    session = controller.session
+    bridge = controller.ctx.bridge
+    play(controller, 'v4')
+    assert session.replacement.saved
+    assert not session.browser['playback_synced']
+    assert bridge.now_playing['video_id'] == 'v4'
+
+    navigate = controller.playback.navigate
+
+    def adopt(playlist, video, **options):
+        assert video == successor
+        sent = navigate(playlist, video, **options)
+        if sent:
+            bridge.native_ids = remote.ids.copy()
+            bridge.now_playing.update(video_id=video, position=0, paused=False, ended=False, error=None)
+        return sent
+
+    monkeypatch.setattr(controller.playback, 'navigate', adopt)
+    clock = [monotonic()]
+    monkeypatch.setattr(radio_module, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    if action == 'skip':
+        assert controller.skip('v4') == {'ok': True}
+    else:
+        terminal = {'ended': True} if action == 'ended' else {'error': 'UNPLAYABLE'}
+        play(controller, 'v4', paused=True, **terminal)
+        assert len(frames) == 1
+        clock[0] += 5
+        controller.advance(session)
+    bridge.auto_adopt = True
+    play(controller, successor)
+    assert len(frames) == 2
+    assert frames[-1]['url'].endswith(f'v={successor}&list=PLSESSION')
+    assert [track['video_id'] for track in session.heard] == ['v1', 'v2', 'v3', 'v4', successor]
+    assert remote.ids[:4] == ['v1', 'v2', 'v3', successor]
+    assert not controller.status()['updating']
+
+
 def test_tuning_honors_a_pending_explicit_stream_selection(poc):
     c, *_ = poc
     c.start()
@@ -223,9 +268,13 @@ def test_tuning_honors_a_pending_explicit_stream_selection(poc):
     branch = c.status()["directions"][2]
     c.select(branch["id"], c.status()["menu_id"])
     choice = dict(c.session.requested_direction["choice"])
+    deadlines = dict(c.session.directions.decay)
+    previous_active = c.session.directions.active
     result = c.tune({"comfort": .1, "theme": .9, "energy": .2})
     assert result["ok"] and result["pending_slot"] == 2
-    assert [b["decay_remaining"] for b in result["directions"] if not b["active"]] == [5, 4, 3]
+    deadlines[previous_active] = deadlines.pop(2)
+    assert c.session.directions.decay == deadlines
+    assert [b["decay_remaining"] for b in result["directions"] if not b["active"]] == [4, 5, 3]
     assert c.session.requested_direction["choice"] == choice
     c.advance(c.session)
     assert c.session.directions.active == 2

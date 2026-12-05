@@ -15,6 +15,16 @@ ROOT = Path(__file__).parents[1]
 generator = runpy.run_path(ROOT / "packaging/generate_deps.py")
 
 
+def test_default_source_install_includes_the_mcp_companion(tmp_path):
+    exported = subprocess.run(
+        ["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--no-hashes",
+         "--no-header", "--no-annotate"], cwd=ROOT,
+        env={**os.environ, "UV_CACHE_DIR": str(tmp_path / "uv")},
+        check=True, capture_output=True, text=True).stdout
+    packages = {line.split('==', 1)[0] for line in exported.splitlines() if '==' in line}
+    assert {'mcp', 'httpx'} <= packages
+
+
 def test_checked_in_flatpak_inputs_match_current_lock_and_markers(tmp_path):
     subprocess.run([sys.executable, "packaging/generate_deps.py", "--check"], cwd=ROOT,
                    env={**os.environ, "UV_CACHE_DIR": str(tmp_path / "uv")}, check=True)
@@ -24,7 +34,8 @@ def test_checked_in_flatpak_inputs_match_current_lock_and_markers(tmp_path):
               for p in lock["package"] for w in p.get("wheels", [])}
     for module in manifest["modules"]:
         command = module["build-commands"][0]
-        for required in ("requests==", "websockets==", "watchfiles==", "dbus-next==", "scipy=="):
+        for required in ("requests==", "websockets==", "watchfiles==", "dbus-next==", "scipy==",
+                         "mcp==", "httpx=="):
             assert required in command
         assert "tomli==" not in command and "colorama==" not in command
         assert "--no-index --no-deps --no-build-isolation" in command

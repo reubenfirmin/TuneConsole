@@ -1,6 +1,7 @@
 """Coalesced, restart-safe scheduling for disposable listening/library summaries."""
 import threading
 import time
+from contextlib import nullcontext
 from typing import Callable
 
 from yt_playlist.core.activity import WorkClosing
@@ -9,9 +10,10 @@ from yt_playlist.rec.summary_inputs import DEPENDENCIES, SURFACES, input_fingerp
 
 class Projections:
     def __init__(self, store, now_fn, logger, *, accepting: Callable[[], bool],
-                 schedule: Callable[[dict[str, bool]], bool], execute: Callable):
+                 schedule: Callable[[dict[str, bool]], bool], execute: Callable, worker_run=None):
         self.store, self.now_fn, self.logger = store, now_fn, logger
         self.accepting, self.schedule, self.execute = accepting, schedule, execute
+        self.worker_run = worker_run or (lambda job: nullcontext())
         self.lock = threading.Lock()
         self.completed = {}
         self.active = set()
@@ -52,11 +54,12 @@ class Projections:
         from yt_playlist.rec import actions, listening_analytics, model_health, taste_analysis, trend_rollups
         result = None
         try:
-            fingerprint = inputs(self.store, kind, self.now_fn())
-            target = {'trends': trend_rollups.build, 'cleanup': actions.refresh_cleanup,
-                      'analytics': listening_analytics.build, 'model_health': model_health.prepare,
-                      'library_taste': taste_analysis.prepare_library_summary}[kind]
-            result = self.execute(kind + ' summary', target, self.store, self.now_fn())
+            with self.worker_run(kind):
+                fingerprint = inputs(self.store, kind, self.now_fn())
+                target = {'trends': trend_rollups.build, 'cleanup': actions.refresh_cleanup,
+                          'analytics': listening_analytics.build, 'model_health': model_health.prepare,
+                          'library_taste': taste_analysis.prepare_library_summary}[kind]
+                result = self.execute(kind + ' summary', target, self.store, self.now_fn())
             return result
         except WorkClosing:
             raise

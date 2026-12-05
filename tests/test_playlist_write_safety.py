@@ -51,7 +51,7 @@ def _run(t, operation):
 
 @pytest.mark.parametrize("operation", ["merge", "move"])
 @pytest.mark.parametrize("failure", ["exception", "failed_status", "missing_status", "timeout",
-                                    "partial_delivery", "wrong_upload"])
+                                    "partial_delivery", "wrong_video"])
 def test_failed_delivery_never_deletes_source(transfer, monkeypatch, operation, failure):
     t = transfer
     add = t.target_client.add_playlist_items
@@ -60,7 +60,7 @@ def test_failed_delivery_never_deletes_source(transfer, monkeypatch, operation, 
     def fail_add(playlist, videos):
         attempts.append((playlist, list(videos)))
         if failure == "exception":
-            raise ValueError("Unavailable upload")
+            raise ValueError("Unavailable YouTube video")
         if failure == "timeout":
             raise TimeoutError("Bridge response timed out")
         if failure == "failed_status":
@@ -68,9 +68,9 @@ def test_failed_delivery_never_deletes_source(transfer, monkeypatch, operation, 
         if failure == "missing_status":
             return {}
         result = add(playlist, [v for v in videos if v != "v2"])
-        if failure == "wrong_upload":
-            # Matching title/artist does not establish preservation of the exact playable upload.
-            t.target_client._tracks[playlist].append(_track("other-upload", "Two", "Artist"))
+        if failure == "wrong_video":
+            # Matching title/artist does not establish preservation of the exact playable video.
+            t.target_client._tracks[playlist].append(_track("other-video", "Two", "Artist"))
         return result
 
     monkeypatch.setattr(t.target_client, "add_playlist_items", fail_add)
@@ -89,7 +89,7 @@ def test_failed_delivery_never_deletes_source(transfer, monkeypatch, operation, 
         else:
             assert undo["new_ytm"] == caught.value.playlist_id == "PL_NEW_0"
             created = next(p for p in t.store.playlists.get_playlists() if p.provider_playlist_id == "PL_NEW_0")
-            assert t.store.playlists.get_playlist_track_ids(created.id) == []
+            assert t.store.playlists.get_playlist_track_ids(created.id) == t.store.playlists.get_playlist_track_ids(t.source)
             assert not params["deleted"]
         assert len(attempts) == 1
     elif operation == "merge":
@@ -166,12 +166,12 @@ def test_uncertain_source_does_not_fall_back_to_cached_contents(transfer, monkey
 
 
 @pytest.mark.parametrize("operation", ["merge", "move"])
-def test_unseen_remote_uploads_must_survive_too(transfer, operation):
+def test_unseen_remote_videos_must_survive_too(transfer, operation):
     from fastapi.testclient import TestClient
     from yt_playlist.web.app import create_app
 
     t = transfer
-    t.source_client._tracks["SOURCE"].append(_track("new-upload", "New", "Artist"))
+    t.source_client._tracks["SOURCE"].append(_track("new-video", "New", "Artist"))
     if operation == "move":
         result = _run(t, operation)
         assert not result["deleted"] and "missing 1 required" in result["delete_error"]

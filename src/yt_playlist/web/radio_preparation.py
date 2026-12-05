@@ -8,8 +8,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 from yt_playlist.core.activity import cancellable_work, check_stopping
+from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.work_diagnostics import work_span
-from yt_playlist.rec.stored_radio import HOME_LANES, PUBLICATION_SURFACES
+from yt_playlist.rec.stored_radio import PUBLICATION_SURFACES
 
 
 @dataclass(frozen=True)
@@ -30,11 +31,8 @@ class RadioPreparation:
                 or time.monotonic() - s.candidates_checked_at < 6):
             return None
         s.candidates_checked_at = time.monotonic()
-        ready = self.store.recommendations.radio_group_pools_ready(PUBLICATION_SURFACES, HOME_LANES)
+        ready = self.store.recommendations.radio_group_pools_ready(PUBLICATION_SURFACES)
         if not ready:
-            if ready is None and worker and not worker.busy and not s.preparation_requested:
-                worker.trigger_mode_refresh()
-                s.preparation_requested = True
             return None
         candidates = candidates_factory(self.store, self.now_fn(), s.candidates.tuning,
                                         now_source=s.candidates)
@@ -50,7 +48,7 @@ class RadioPreparation:
     @contextmanager
     def sample_now(self, s, candidates, now):
         """Keep the source snapshot open through the caller's guarded publication."""
-        with (self.store.priority.background(check_stopping),
+        with (background_reads(),
               cancellable_work(lambda: s.stop.is_set() or not self.work.accepting),
               work_span('radio: current listening'), self.store.read_snapshot() as snapshot):
             yield snapshot, candidates.sample_now(now, store=snapshot.store)

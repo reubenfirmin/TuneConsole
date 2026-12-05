@@ -130,8 +130,8 @@ def test_discovery_exposure_counts_only_returned_ring_tracks(store, monkeypatch,
         store.tracks.upsert_track("d0", "Candidate 0", "Artist", "Shared Album", 200)
 
     def exposures():
-        return {row["identity_key"]: tuple(row)[1:] for row in store.conn.execute(
-            "SELECT identity_key,first_shown,last_shown,offered_count FROM discovered_tracks")}
+        return {key: (row['first_shown'], row['last_shown'], row['offered_count'])
+                for key, row in store.discovery.discovered_tracks_by_keys(keys).items()}
 
     before = exposures()
     monkeypatch.setattr(cluster_ranking, "rank_candidates", lambda *args, **kwargs:

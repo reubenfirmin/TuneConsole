@@ -1,10 +1,10 @@
 """Compatibility acquisition for bounded video storyboard inspection."""
 from io import BytesIO
-import threading
 import time
 from PIL import Image
 
 from yt_playlist.integrations.youtube_music import storyboards
+from yt_playlist.core.domain_lock import DomainLock
 from yt_playlist.controllers.visual_inspection import VisualInspection
 from yt_playlist.rec.storyboard_frames import SURFACE, VERSION, TIMES, LIMIT, RETRY_S, MAX_PIXELS, samples, compare
 
@@ -32,9 +32,11 @@ def _read_image(url, deadline):
 
 class Inspector:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = DomainLock('TV inspection')
+        self.pending = set()
 
     def inspect(self, store, client, item, now):
         return VisualInspection(cached=lambda video, at: cached(store, video, at),
             publish=store.tv.publish_visual, storyboard=getattr(client, 'get_video_storyboard', lambda video: {}),
-            read_image=_read_image, lock=self.lock, monotonic=time.monotonic).inspect(item, now)
+            read_image=_read_image, lock=self.lock, pending=self.pending,
+            monotonic=time.monotonic).inspect(item, now)

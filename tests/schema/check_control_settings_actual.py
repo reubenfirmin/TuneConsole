@@ -6,9 +6,11 @@ import sqlite3
 import pytest
 
 from tests.library_image.fixtures import managed_database, report_file
-from yt_playlist.core import album_tuning_state, credit_retention, metadata_runtime, mode_retention
+from yt_playlist.repos import metadata_runtime
+from yt_playlist.repos import album_tuning_state, credit_retention
+from yt_playlist.repos import mode_retention
 from yt_playlist.core.metadata_contract import ACTIVE, CAUGHT_UP, EXPIRY
-from yt_playlist.core.recommendation_requests import read
+from yt_playlist.repos.recommendation_requests import read
 from yt_playlist.core.store import Store
 from yt_playlist.rec import album_tuning
 

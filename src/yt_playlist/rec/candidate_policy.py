@@ -31,14 +31,6 @@ def select_candidates(candidates: Sequence[Candidate], inputs: SelectionInputs, 
     """Run a detached policy against one captured revision; never acquire missing facts."""
     return policy(candidates, inputs)
 
-# SQL executes these domain-owned projections over persisted aggregates. Keeping
-# the order in the query avoids loading a whole library merely to rank a page.
-COMFORT_ORDER = 'COALESCE(h.plays,0) DESC,h.last_played,n.key'
-ROTATION_ORDER = 'sp DESC, plays ASC, key'
-DEEP_CUT_ORDER = 'atot DESC, plays ASC, key'
-PLAYLIST_ORDER = '(sa*:artist_weight+cooc) DESC, cooc DESC, key'
-
-
 @dataclass(frozen=True)
 class RevisitCriteria:
     month: float

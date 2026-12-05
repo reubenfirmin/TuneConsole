@@ -1,6 +1,7 @@
 {% extends "base.html" %}{% from "_macros.html" import banner, library_icon, sort_indicator %}{% block title %}Playlists · TuneConsole{% endblock %}{% block page_class %}page-playlists{% endblock %}{% block body %}
+{% from '_partials/playlist_index.html' import pl_head, pl_row with context %}
 {% if flash %}{% call banner('ok') %}{{ flash }}{% if flash_pl %}
-  &nbsp;<a href="https://music.youtube.com/playlist?list={{ flash_pl }}" target="_blank" rel="noopener">Open in YouTube Music {{ arrow_icon('external') }}</a>{% endif %}{% endcall %}{% endif %}
+  &nbsp;<a href="https://music.youtube.com/playlist?list={{ flash_pl }}" target="_blank" rel="noopener">Open in YouTube Music</a>{% endif %}{% endcall %}{% endif %}
 <div x-data='playlistsTab({{ rows|tojson }}, {{ action_result|tojson }})'
      @app-page-leaving.window="saveRecoverySelection($event)"
      @app-page-changed.window="restoreRecoverySelection($event)"{% if not has_groups %} class="playlists-no-groups"{% endif %}>
@@ -32,63 +33,25 @@
   <template x-teleport="body">
     <div class="pl-actionbar" x-show="count() > 0" x-cloak x-transition.scale.origin.bottom>
       <strong x-text="count() + ' selected'"></strong>
+      <button type="button" class="btn-primary btn-sm" x-show="selectedGenerated().length" x-cloak
+              :disabled="promoteBusy" @click="promoteSelected()"
+              title="Keep selected generated playlists in your library and use them to shape your recommendations"
+              x-text="promoteBusy ? 'Promoting…' : 'Promote to library'"></button>
       <button type="button" class="btn-sm" x-show="count() > 1"
-              @click="merge()" title="Open the merge editor with the selected playlists">Merge</button>
-      <button type="button" class="btn-sm" @click="openCopy()"
+              :disabled="promoteBusy" @click="merge()" title="Open the merge editor with the selected playlists">Merge</button>
+      <button type="button" class="btn-sm" :disabled="promoteBusy" @click="openCopy()"
               :title="count() > 1 ? 'Combine the selected playlists into a new one' : 'Duplicate the selected playlist'"
               x-text="count() > 1 ? 'Combine' : 'Copy'"></button>
-      <button type="button" class="btn-sm" @click="openCopyInto()"
+      <button type="button" class="btn-sm" :disabled="promoteBusy" @click="openCopyInto()"
               title="Copy the selected playlists' songs into an existing playlist">Copy into</button>
-      <button type="button" class="btn-sm" @click="openGroup()"
+      <button type="button" class="btn-sm" :disabled="promoteBusy" @click="openGroup()"
               title="Assign the selected playlists to a named group">Group</button>
-      <button type="button" class="btn-danger btn-sm" @click="delModal = true">Delete</button>
-      <button type="button" class="btn-ghost btn-sm" @click="selectAll(false)"
+      <button type="button" class="btn-danger btn-sm" :disabled="promoteBusy || busy" @click="remove()">Delete</button>
+      <button type="button" class="btn-ghost btn-sm" :disabled="promoteBusy" @click="selectAll(false)"
               title="Deselect all selected playlists">Deselect all</button>
+      <span class="pl-promote-status" role="status" x-show="promoteStatus" x-text="promoteStatus"></span>
     </div>
   </template>
-
-  {% macro pl_row(promote=False, show_created=False) %}
-  <tr :data-playlist-id="r.id" :class="{ selrow: sel[r.id] }">
-    <td class="selcell" @click="rowCheck(r, $event)">
-      <input type="checkbox" :checked="sel[r.id]" @click.stop="rowCheck(r, $event)"></td>
-    <td class="playlist-art-cell">
-      <span class="pl-cover art-playlist">
-        <img class="pl-thumb" :src="r.thumbnail" x-show="r.thumbnail" alt="" referrerpolicy="no-referrer" onerror="this.remove()">
-        <a class="pl-play" :href="r.is_video ? '/?tv_playlist=' + r.id + '#tv' : 'https://music.youtube.com/playlist?list=' + r.ytm"
-           :target="r.is_video ? '_self' : '_blank'" rel="noopener" :title="r.is_video ? 'Play on TV' : 'Play on YouTube Music'">▶</a>
-      </span>
-    </td>
-    <td>
-      {% if promote %}<div class="generated-title-actions">{% endif %}
-        <a class="ptitle" :href="playlistUrl(r.id)" x-text="r.title" title="Open in TuneConsole"></a>
-        {% if show_created %}<small class="playlist-created" x-text="'Created ' + fmtLast(r.created)"></small>{% endif %}
-        <small class="playlist-playback" x-text="r.last == null ? 'No recorded playlist listening' : 'Last listened ' + fmtLast(r.last)"></small>
-        {% if promote %}<button type="button" class="promote-btn" x-show="r.is_generated" @click.stop="promote(r)"
-                title="Keep this playlist in your library and use it to shape your recommendations">Promote to library</button>
-      </div>{% endif %}
-    </td>
-    {% if has_groups %}<td><span class="gtag" x-show="r.group" :title="r.group"><span class="gtag-label" x-text="r.group"></span></span></td>{% endif %}
-    <td class="num mono" x-text="r.count"></td>
-    <td class="num lastcol" x-text="r.last == null ? 'No recorded listen' : fmtLast(r.last)"></td>
-    <td class="pl-activity-cell">
-      <span class="pl-activity" role="img" :title="activityLabel(r)" :aria-label="activityLabel(r)">
-        <i :style="{ '--heat': activity(r) }"></i>
-      </span>
-    </td>
-  </tr>
-  {% endmacro %}
-
-  {% macro pl_head(sortable=False) %}
-      <thead><tr>
-        <th class="col-action" aria-label="Select"></th>
-        <th class="col-thumb" aria-label="Cover"></th>
-        {% for label, key, cls in [('Playlist', 'title', ''), ('Group', 'group', 'col-group'), ('Songs', 'count', 'num col-count'), ('Last played', 'last', 'num col-last'), ('Activity', 'listens', 'col-length')] %}
-        {% if key != 'group' or has_groups %}
-        <th class="{{ cls }}{% if sortable %} sorth{% endif %}"{% if sortable %} tabindex="0" role="button" @click="sortBy('{{ key }}')" @keydown.enter.space.prevent="sortBy('{{ key }}')"{% endif %}{% if key == 'last' %} title="Most recent recorded playback from this playlist. Partial listening counts; playing its songs elsewhere does not."{% elif key == 'listens' %} title="Playlist listening sessions, including partial listens. A context change or 30 minutes without playback starts a new session; track changes and repeated reports do not."{% endif %}>{{ label }}{% if sortable %}{{ sort_indicator(key) }}{% endif %}</th>
-        {% endif %}
-        {% endfor %}
-      </tr></thead>
-  {% endmacro %}
 
   {# Recent playlists are shortcuts to the same rows, with shared selection and actions. #}
   <section class="card gen-grp playlist-pinned playlist-new" x-show="newRows().length && !collapsed.New" x-cloak
@@ -122,14 +85,13 @@
     <table id="generated-playlists" class="playlist-index" x-show="!collapsed.Generated" x-cloak>
       {{ pl_head() }}
       <tbody>
-        <template x-for="r in genRows()" :key="r.id">{{ pl_row(promote=True) }}</template>
+        <template x-for="r in genRows()" :key="r.id">{{ pl_row() }}</template>
       </tbody>
     </table>
     <p class="section-note gen-gc-note" x-show="!collapsed.Generated" x-cloak>
-      Generated playlists you never play are cleaned up automatically: if fewer than half its tracks
-      are played within {{ gc_days }} day{{ 's' if gc_days != 1 }} of being created, it's deleted here
-      and on YouTube. Each deletion is backed up and can be undone from <a href="/actions">Actions</a>.
-      <strong>Promote</strong> one to your library to keep it.
+      Cleanup removes generated playlists here and on YouTube if you haven’t played them in the
+      last {{ gc_days }} day{{ 's' if gc_days != 1 }}.
+      Select generated playlists and use <strong>Promote to library</strong> to keep them.
     </p>
   </div>
 
@@ -211,24 +173,5 @@
     </div>
   </template>
 
-  <!-- delete modal -->
-  <template x-teleport="body">
-    <div class="modal-backdrop" x-show="delModal" x-cloak x-transition.opacity
-         @click="busy || (delModal = false)" @keydown.escape.window="busy || (delModal = false)">
-      <div class="modal" @click.stop x-transition.scale.origin.center>
-        <h3>Delete <span x-text="count()"></span> playlist<span x-show="count() !== 1">s</span>?</h3>
-        <p>Each is backed up first and can be undone from <strong>Actions</strong>. System playlists
-           (e.g. Liked Music, Episodes for Later) can't be deleted from YouTube, so they're just
-           <strong>hidden</strong> from this tab instead.</p>
-        <div class="modal-actions">
-          <button type="button" class="btn-ghost" :disabled="busy" @click="delModal = false">Cancel</button>
-          <button type="button" class="btn-danger" :disabled="busy" @click="remove()">
-            <span class="spinner" x-show="busy" x-cloak></span>
-            <span x-text="busy ? 'Deleting…' : 'Delete them'"></span>
-          </button>
-        </div>
-      </div>
-    </div>
-  </template>
 </div>
 {% endblock %}

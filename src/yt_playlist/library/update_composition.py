@@ -11,11 +11,13 @@ def checks(store):
 
 def desktop(ctx, stop_server):
     ctx.pending_restart = pending = PendingRestart(
-        activity_for(ctx), ctx.updater, (ctx.sync_lock, ctx.spotify_import_lock),
+        activity_for(ctx), ctx.updater, (ctx.spotify_import_lock,),
         ctx.jobs, ctx.logger, stop_server)
     return UpdateCommands(ctx.updater, pending)
 
 
 def acquire_shutdown(ctx, **options):
-    return acquire_restart_locks(activity_for(ctx), (ctx.sync_lock, ctx.spotify_import_lock),
+    # Activity drains every admitted coordinator job, including sync. Only the
+    # import's user-operation admission gate remains; it is not a writer mutex.
+    return acquire_restart_locks(activity_for(ctx), (ctx.spotify_import_lock,),
                                  ctx.jobs, getattr(ctx, 'updater', None), **options)

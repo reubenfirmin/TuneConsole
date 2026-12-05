@@ -47,6 +47,13 @@ def project_response(items, cursor=None):
                      "items": connection(items, cursor)}}
 
 
+def verify_issue_response(ticket, status="In review", cursor=None):
+    project_item = {"id": f"item-{ticket['number']}", "isArchived": False,
+                    "project": {"id": gate.PROJECT_ID}, "status": {"name": status}}
+    return {"repository": {"issue": {
+        **ticket, "projectItems": connection([project_item], cursor)}}}
+
+
 def comment(login=gate.OWNER, body="Approved clarification"):
     return {**provenance(login), "body": body, "url": "https://github.com/comment/1",
             "isMinimized": False}
@@ -65,6 +72,24 @@ def fake_api(monkeypatch, responses):
 
     monkeypatch.setattr(gate, "api", request)
     return calls
+
+
+def review_record():
+    return "\n".join([
+        "Review acceptance record",
+        "- [x] **Requirements:** Owner ticket and related comments establish the complete expected flow.",
+        "- [x] **Outcome evidence:** Each required result has a separate observed outcome below.",
+        "| Required result | Independent observation | Scope and limits |",
+        "| --- | --- | --- |",
+        "| The installed tool is available | Opened the installed MCP client and listed the tool | Current installed build; no controlled transport |",
+        "- [x] **Change inventory:** Compared the prior and current rendered flow; owner approved the change.",
+        "- [x] **Test changes:** Reviewed every changed assertion against the owner requirement.",
+        "- [x] **End-to-end observation:** Installed desktop app completed the full workflow on a private library.",
+        "- [x] **Rendered UI:** Inspected the installed page and its relevant interaction states.",
+        "- [x] **Cross-feature effects:** Checked adjacent flows that share the changed controller.",
+        "- [x] **Remaining gaps:** None",
+        "",
+    ])
 
 
 @pytest.mark.parametrize("change", [
@@ -143,17 +168,24 @@ def test_ready_status_and_public_metadata_cannot_admit_outside_text(monkeypatch,
     assert ATTACK not in captured.out + captured.err
 
 
-def test_queue_paginates_and_honors_board_status_even_for_closed_issues(monkeypatch):
+def test_queue_paginates_and_honors_board_status_even_for_closed_issues(monkeypatch, capsys):
     archived = item(issue(2))
     archived["isArchived"] = True
     closed = issue(3)
     closed["state"] = "CLOSED"
+    untrusted = issue(6)
+    untrusted.update(title=ATTACK, titleEdits=connection([{"actor": actor("outsider")}]))
     calls = fake_api(monkeypatch, [
         project_response([item(issue()), archived, item(closed, "In review"), item(issue(4), "Backlog")], "page2"),
-        project_response([item(issue(5), "In review")]),
+        project_response([item(issue(5), "Verified"), item(untrusted, "Verified")]),
     ])
-    result = gate.list_tickets(["Ready", "In review"])
-    assert [ticket["number"] for ticket in result["tickets"]] == [1, 3, 5]
+    assert gate.main(["list", "--status", "Ready", "--status", "In review", "--status", "Verified"]) == 0
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert [(ticket["number"], ticket["status"]) for ticket in result["tickets"]] == [
+        (1, "Ready"), (3, "In review"), (5, "Verified")]
+    assert result["withheld_items"] == 1
+    assert ATTACK not in captured.out + captured.err
     assert [call["cursor"] for call in calls] == [None, "page2"]
 
 
@@ -286,6 +318,74 @@ def test_transport_pins_github_and_passes_query_as_json_without_a_shell(monkeypa
 
     monkeypatch.setattr(gate.subprocess, "run", run)
     assert gate.api("query {}", number=1) == {"ok": True}
+
+
+@pytest.mark.parametrize("record", [
+    "Review acceptance record\n- [x] **Requirements:** Only one field.\n",
+    review_record().replace("- [x] **Rendered UI:**", "- [ ] **Rendered UI:**"),
+    review_record().replace("**Remaining gaps:** None", "**Remaining gaps:** Installed app pending"),
+    review_record().replace("| The installed tool is available | Opened the installed MCP client and listed the tool | Current installed build; no controlled transport |", "| ... | ... | ... |"),
+])
+def test_verify_rejects_incomplete_review_before_any_api_call(monkeypatch, tmp_path, record):
+    def unexpected_api(*args, **kwargs):
+        pytest.fail("Incomplete review must not call GitHub")
+
+    monkeypatch.setattr(gate, "api", unexpected_api)
+    path = tmp_path / "review.md"
+    path.write_text(record, encoding="utf-8")
+    assert gate.main(["verify", "1", "--record", str(path)]) == 1
+
+
+def test_verify_posts_record_then_confirms_board_status(monkeypatch, capsys, tmp_path):
+    approved = issue()
+    posted = {"addComment": {"commentEdge": {"node": {
+        "url": "https://github.com/comment/verified"}}}}
+    verified = {"updateProjectV2ItemFieldValue": {"projectV2Item": {
+        "fieldValueByName": {"name": "Verified"}}}}
+    calls = fake_api(monkeypatch, [
+        {"repository": {"issue": approved}},
+        verify_issue_response(approved),
+        posted,
+        verified,
+    ])
+    path = tmp_path / "review.md"
+    path.write_text(review_record(), encoding="utf-8")
+    assert gate.main(["verify", "1", "--record", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "number": 1, "status": "Verified",
+        "review_comment": "https://github.com/comment/verified"}
+    assert calls[2] == {"subject": approved["id"], "body": review_record()}
+    assert calls[3] == {"project": gate.PROJECT_ID, "item": "item-1",
+                        "field": gate.STATUS_FIELD_ID, "option": gate.VERIFIED_OPTION_ID}
+
+
+def test_verify_refuses_ticket_changed_during_review(monkeypatch, tmp_path):
+    approved = issue()
+    changed = {**approved, "updatedAt": "2026-11-04T12:01:00Z"}
+    calls = fake_api(monkeypatch, [
+        {"repository": {"issue": approved}},
+        verify_issue_response(changed),
+    ])
+    path = tmp_path / "review.md"
+    path.write_text(review_record(), encoding="utf-8")
+    assert gate.main(["verify", "1", "--record", str(path)]) == 1
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("status,cursor", [
+    ("Ready", None), ("Verified", None), ("In review", "more-projects"),
+])
+def test_verify_requires_complete_in_review_membership(monkeypatch, tmp_path,
+                                                        status, cursor):
+    approved = issue()
+    calls = fake_api(monkeypatch, [
+        {"repository": {"issue": approved}},
+        verify_issue_response(approved, status, cursor),
+    ])
+    path = tmp_path / "review.md"
+    path.write_text(review_record(), encoding="utf-8")
+    assert gate.main(["verify", "1", "--record", str(path)]) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("failure", [FileNotFoundError(), subprocess.TimeoutExpired("gh", 60)])

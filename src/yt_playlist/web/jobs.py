@@ -9,14 +9,13 @@ from yt_playlist.core.activity import activity_for
 
 
 def run_library_sync(ctx, job, *, automatic=False, retry_now=False, max_age_s=86400):
-    """Run with the caller's sync lock held; publish terminal state only after error handling."""
+    """Run through the coordinator; publish terminal state after error handling."""
     from yt_playlist.library.sync_composition import commands
     return commands(ctx).run(job, automatic=automatic, retry_now=retry_now, max_age_s=max_age_s)
 
 
 def start_library_sync(ctx):
-    """Start a manual library sync job on a background thread, under the shared sync lock
-    (never overlapping the automatic background sync). Shared by the manual /sync route."""
+    """Queue a manual sync on the same coordinator as automatic sync and workers."""
     from yt_playlist.library.sync_composition import commands
     return commands(ctx).start()
 
@@ -24,7 +23,7 @@ def start_library_sync(ctx):
 def start_playlist_enrichment(ctx, playlist_id):
     """Start or rejoin a playlist waterfall, shared by creation and the manual enrich action."""
     return waterfall.start_or_rejoin_enrichment(ctx.jobs, ctx.store, ctx.logger,
-        activity_for(ctx).start_thread, playlist_id=playlist_id)
+        lambda target: activity_for(ctx).start_worker(target, worker='playlist_enrichment'), playlist_id=playlist_id)
 
 
 def start_fresh_pool(ctx, parameters):
@@ -47,7 +46,7 @@ def start_fresh_pool(ctx, parameters):
             job.done = job.outcome != 'waiting'
 
     try:
-        activity_for(ctx).start_thread(run)
+        activity_for(ctx).start_worker(run, worker='fresh_pool', outcome=lambda: job)
     except BaseException as exc:
         job.error = str(exc) or type(exc).__name__
         job.outcome = 'failed'
@@ -75,7 +74,7 @@ def start_library_pool(ctx, parameters, exclude_keys):
         finally:
             job.done = True
 
-    activity_for(ctx).start_thread(run)
+    activity_for(ctx).start_worker(run, worker='library_pool', outcome=lambda: job)
     return job
 
 

@@ -9,8 +9,10 @@ import json
 
 import numpy as np
 
-from yt_playlist.core import legacy_mode_payloads, mode_offers, mode_retention, recording_library
-from yt_playlist.core.catalog_query import LIBRARY_TRACKS_SQL
+from yt_playlist.repos import recording_library
+from yt_playlist.repos import legacy_mode_payloads, mode_offers
+from yt_playlist.repos import mode_retention
+from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 
 
@@ -168,6 +170,11 @@ class ModesRepo(Repo):
             "SELECT picked_mode_id AS mode_id,COUNT(*) n FROM playlists WHERE picked_mode_id IS NOT NULL "
             "AND (? IS NULL OR mode_picked_at>=?) AND (? IS NULL OR mode_picked_at<?) GROUP BY picked_mode_id",
             (since, since, before, before))}
+
+    @snapshot_read
+    def playlist_mode_picks(self):
+        """Mode choices retained with their playlist membership IDs."""
+        return dict(self.conn.execute('SELECT id,picked_mode_id FROM playlists WHERE picked_mode_id IS NOT NULL'))
 
     @synchronized
     def choice_learning_rows(self) -> list[dict]:

@@ -1,9 +1,11 @@
 """Versioned radio checkpoints. Restoring never performs a remote read or write."""
 import json
+import logging
 import threading
 import time
 
 from yt_playlist.core import radio_checkpoint
+from yt_playlist.core.worker_coordinator import finalizer
 
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.web.radio_edits import AppendOperation, PlaylistOperation, SongContinuation
@@ -11,12 +13,12 @@ from yt_playlist.web.radio_playlist_io import PendingWrite, PlaylistEdit
 from yt_playlist.web.radio_playlist_tail import RadioPlaylistTail
 from yt_playlist.web.radio_state import Phase, Session
 
-SESSION_KEY = "radio_current_session"
 PREPARATION_TIMEOUT = 60
+logger = logging.getLogger(__name__)
 
 
-def migrate(state: dict) -> dict:
-    """v1 used overlapping flags; v2 stores one explicit lifecycle phase."""
+def decode(state: dict) -> dict:
+    """Validate the current checkpoint and restore its lifecycle phase."""
     state = radio_checkpoint.normalize(state)
     state["phase"] = Phase(state["phase"])
     return state
@@ -58,11 +60,11 @@ def restore_append(state: dict) -> AppendOperation:
 def encode(s: Session) -> str:
     directions = s.directions
     state = {"version": 2, "phase": s.phase.value, "playlist": s.playlist, "local_id": s.local_id,
-        "identity": s.identity, "title": s.title, "episode_id": s.episode_id,
+        "identity": s.identity, "title": s.title, "episode_id": s.episode_id, "app_owned": s.app_owned,
         "started_at": s.started_at, "tracks": s.tracks, "position": s.position, "furthest": s.furthest,
-        "fingerprint": s.candidates.fingerprint, "heard": s.heard, "transition": s.transition,
+        "heard": s.heard, "transition": s.transition,
         **operation_values(s.edits.active), "initial_tracks": s.initial_tracks,
-        "initial_handles": s.initial_handles, "launch_id": s.launch_id,
+        "initial_handles": s.initial_handles, "launch_id": s.launch_id, "seed_playback_id": s.seed_playback_id,
         "tuning": s.candidates.tuning, "recent_states": s.edits.recent_states,
         'candidate_context': {'choice_context': getattr(s.candidates, 'choice_context', {}),
             'group_allocation': getattr(s.candidates, 'group_allocation', {}),
@@ -91,8 +93,9 @@ def encode(s: Session) -> str:
 
 
 def restore(state: dict, client, identity, candidates) -> Session:
-    state = migrate(state)
+    state = decode(state)
     s = Session(client, candidates, identity, state["title"], phase=state["phase"])
+    s.app_owned = state.get('app_owned', False)
     for key in ("playlist", "local_id", "episode_id", "started_at", "tracks", "position",
                 "heard", "transition", "choices"):
         setattr(s, key, state[key])
@@ -103,6 +106,7 @@ def restore(state: dict, client, identity, candidates) -> Session:
     s.initial_tracks = state.get("initial_tracks", [])
     s.initial_handles = state.get("initial_handles", {})
     s.launch_id = state.get("launch_id")
+    s.seed_playback_id = state.get('seed_playback_id')
     s.edits.recent_states = state.get("recent_states", [])
     s.edits.requested = state.get("requested_direction")
     if handoff := state.get('song_handoff'):
@@ -128,7 +132,6 @@ def restore(state: dict, client, identity, candidates) -> Session:
         s.directions.feedback = {key: strength for key, strength in saved_directions['feedback'].items()
                                  if strength >= 0 or saved_directions.get('skip_feedback_only')}
         s.directions.decay = {int(k): v for k, v in saved_directions.get("decay", {}).items()}
-        s.directions.transition = s.transition
         s.directions.filling = saved_directions.get('filling', False)
         s.directions.energy_start = saved_directions.get('energy_start')
         s.directions.continuation_excluded = set(saved_directions.get('continuation_excluded', ()))
@@ -164,45 +167,38 @@ class RadioPersistence:
         self.transient = None
         self.last_saved = None
         self.lock = threading.RLock()
-        state, self.revision = checkpoints.load()
-        self.legacy_checkpoint = state if self.revision is None else None
-        self.unrecorded_launch = None
-        if state and state.get('launch_id') and state.get('episode_id'):
-            self.unrecorded_launch = (state['launch_id'], state['episode_id'])
+        _, self.revision = checkpoints.load()
 
     def launch_receipts(self):
-        receipts = self.checkpoints.launch_receipts()
-        if self.unrecorded_launch is not None:
-            key, episode = self.unrecorded_launch
-            if key in receipts:
-                self.unrecorded_launch = None
-            else:
-                receipts[key] = episode
-        return receipts
+        return self.checkpoints.launch_receipts()
 
     def reserve_launch(self, launch_id, episode, *, clear_seeded=False, seeded_recovery=None):
-        if launch_id is None and self.unrecorded_launch is None and not clear_seeded and seeded_recovery is None:
+        if launch_id is None and not clear_seeded and seeded_recovery is None:
             return True
-        recorded = self.checkpoints.reserve_launch(launch_id, episode, predecessor=self.unrecorded_launch,
-                                                   clear_seeded=clear_seeded, seeded_recovery=seeded_recovery)
-        self.unrecorded_launch = None
-        return recorded
+        return self.checkpoints.reserve_launch(launch_id, episode,
+                                               clear_seeded=clear_seeded, seeded_recovery=seeded_recovery)
 
     def load(self) -> dict | None:
-        if self.transient is not None:
-            return migrate(json.loads(self.transient))
-        state, self.revision = self.checkpoints.load()
-        self.legacy_checkpoint = state if self.revision is None else None
-        return migrate(state) if state else None
+        # Reads replace our write revision too. Serialize them with saves so
+        # an older read cannot overwrite the revision of a completed save.
+        with self.lock:
+            if self.transient is not None:
+                return decode(json.loads(self.transient))
+            state, self.revision = self.checkpoints.load()
+            return decode(state) if state else None
 
     def view(self, reader) -> dict | None:
         """Project a committed page snapshot without changing our write token."""
         if self.transient is not None:
-            return migrate(json.loads(self.transient))
+            return decode(json.loads(self.transient))
         state, _ = reader.radio_checkpoints.load()
-        return migrate(state) if state else None
+        return decode(state) if state else None
 
+    @finalizer
     def save(self, session: Session, *, store=None, now=None):
+        # Enter the writer BEFORE taking checkpoint ownership. A reader holding
+        # this lock while awaiting a SQL finalizer can deadlock a foreground
+        # progress save on the writer. Capture and save together on that writer.
         with self.lock:
             # Capture after acquiring save/journal ownership, so a waiting save
             # cannot publish a snapshot older than an intervening Stop or edit.
@@ -215,10 +211,11 @@ class RadioPersistence:
                 state = json.loads(encoded)
                 state['local_id'] = session.local_id
                 self.last_saved = json.dumps(state, sort_keys=True)
-                self.legacy_checkpoint = self.transient = None
+                self.transient = None
             elif encoded is not None:
                 self._write(encoded)
 
+    @finalizer
     def record_edit(self, episode_id: str, operation: PlaylistOperation):
         """Journal only this episode's edit, retaining a concurrent Stop or newer choice."""
         with self.lock:
@@ -228,15 +225,21 @@ class RadioPersistence:
             state.update(operation_values(operation))
             self._write(json.dumps(state, sort_keys=True))
 
-    def stop_saved(self, launch_id: str | None = None):
+    @finalizer
+    def stop_saved(self, launch_id: str | None = None, *, episode_id: str):
         """Cancel saved recovery without requiring a live native player."""
         with self.lock:
             state = self.load()
             if (not state or state.get('stopped')
+                    or state.get('episode_id') != episode_id
                     or (launch_id is not None and state.get('launch_id') != launch_id)):
                 return
             # Retain queue contents and any uncertain operation journal. The
             # ordinary compare-and-save token fences a concurrent replacement.
+            logger.info('Radio stopped: reason=%s episode=%s local_playlist=%s playlist=%s position=%s phase=%s',
+                        'cancel_saved_launch' if launch_id else 'stop_saved_request',
+                        state.get('episode_id'), state.get('local_id'), state.get('playlist'),
+                        state.get('position'), state.get('phase'))
             state.update(phase=Phase.STOPPED, stopped=True, halted=False)
             self._write(json.dumps(state, sort_keys=True))
 
@@ -248,9 +251,7 @@ class RadioPersistence:
             self.transient = encoded
             return
         if encoded != self.last_saved or self.transient is not None:
-            self.revision = self.checkpoints.save(encoded, expected=self.revision,
-                                                 predecessor=self.legacy_checkpoint)
-            self.legacy_checkpoint = state if self.revision is None else None
+            self.revision = self.checkpoints.save(encoded, expected=self.revision)
         if encoded != self.last_saved:
             self.last_saved = encoded
         self.transient = None

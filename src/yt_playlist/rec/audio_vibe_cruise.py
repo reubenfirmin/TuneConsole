@@ -9,7 +9,7 @@ import binascii
 import hashlib
 import json
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 import zlib
 
 from yt_playlist.core import audio_embedding
@@ -22,7 +22,7 @@ MAX_BYTES = 256 * 1024
 MAX_PAYLOAD = 1024 * 1024
 MAX_EXCERPTS = bounded.MAX_EXCERPTS
 SOURCES = ('pmemo', 'deam')
-VERSION = 'cruise-routing-1'
+VERSION = 'cruise-routing-2'
 DEFAULT_PATH = Path(__file__).with_name('data') / 'cruise-vibes.json'
 ENVIRONMENT_KEY = 'YT_PLAYLIST_AUDIO_VIBE_CRUISE_MODEL'
 MODE_KEY = 'YT_PLAYLIST_AUDIO_VIBE_CRUISE_MODE'
@@ -85,16 +85,20 @@ load = artifact_loader(_unpack, MAX_BYTES, exact_size=False)
 
 def score(model, values):
     values = bounded.chunks(values)
-    native, scores = {}, []
+    native, scores = {}, {}
     for source in SOURCES:
         expert = model['experts'][source]
         predicted = [bounded.predict(expert['model'], row) for row in values]
-        averaged = [mean(column) for column in zip(*predicted, strict=True)]
-        native[source] = dict(zip(expert['target_names'], averaged, strict=True))
-        scores.append((1 - 2 * abs(native[source]['arousal'] - .5) + native[source]['valence']) / 2)
-    return {'score': mean(scores), 'source_scores': dict(zip(SOURCES, scores, strict=True)),
+        targets = dict(zip(expert['target_names'], zip(*predicted, strict=True), strict=True))
+        native[source] = {name: mean(observations) for name, observations in targets.items()}
+        # Give gentle movement and positive affect the same zero-to-one range.
+        # The two movement terms meet at arousal 1/3, with a peak of 2/3.
+        scores[source] = [(1.5 * min(2 * arousal, 1 - arousal) + valence) / 2
+                          for arousal, valence in zip(targets['arousal'], targets['valence'], strict=True)]
+    return {'score': median(mean(pair) for pair in zip(*scores.values(), strict=True)),
+            'source_scores': {source: median(observations) for source, observations in scores.items()},
             'native': native, 'sample_count': len(values),
-            'aggregation': 'mean_native_then_map', 'sha256': model['sha256'],
+            'aggregation': 'middle_excerpt', 'sha256': model['sha256'],
             'score_semantics': 'independent_uncalibrated_suitability'}
 
 

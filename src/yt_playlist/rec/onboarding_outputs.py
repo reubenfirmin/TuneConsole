@@ -1,34 +1,6 @@
-"""Read actual starter and Mix Tapes capacity without the onboarding flow."""
-import logging
-import time
-
-from yt_playlist.rec import home_cards, home_prepared, home_vibe, taste_analysis
+"""Select the actual First sounds album at its listening entry point."""
 
 MIN_MIXES = 4
-
-
-def mixes_ready(store, now):
-    def check():
-        with home_vibe.natural():
-            service = home_cards.HomeCards.live(store, home_prepared._NoJobs(), logging.getLogger(__name__),
-                                               taste_analysis.library_summary(store))
-            request = home_cards.CardsRequest(now, use_genre_request=False, record=False)
-            return len(service.cards(request).protos) >= MIN_MIXES
-
-    return store.memoized_read(('live-mix-tape-readiness', now), check)
-
-
-def prepared_mixes_ready(store, now=None) -> bool:
-    """Open Mix tapes with four playable offers; the first artist set is a starter."""
-    now = time.time() if now is None else now
-    service = home_cards.HomeCards(store, home_prepared._NoJobs(), logging.getLogger(__name__))
-    try:
-        payload = home_prepared.peek(store, now, readiness_only=True)
-        return bool(payload and len(home_prepared.cards(
-            store, payload, now, service, record=False, readiness_only=True).protos) >= MIN_MIXES)
-    except (ValueError, TypeError, KeyError):
-        pass
-    return False
 
 
 def starter_album(store):
@@ -50,10 +22,10 @@ def starter_album(store):
 
 def select_starter_album(albums, *, saved):
     """Detached release selection; an incidental track never supplies a tracklist."""
-    from yt_playlist.library.album_fetch import is_upload_album
+    from yt_playlist.library.album_fetch import is_owned_youtube_album
     usable = [album for album in albums if bool(album.get('title')) and (
-        (album.get('browse') or '').startswith('MPRE') or is_upload_album(album.get('browse') or ''))]
+        (album.get('browse') or '').startswith('MPRE') or is_owned_youtube_album(album.get('browse') or ''))]
     if not usable:
         return None
     album = next((album for album in usable if album.get('type') != 'Single'), usable[0]) if saved else usable[0]
-    return {**album, 'saved': saved, 'upload': is_upload_album(album['browse'])}
+    return {**album, 'saved': saved, 'owned_youtube_album': is_owned_youtube_album(album['browse'])}

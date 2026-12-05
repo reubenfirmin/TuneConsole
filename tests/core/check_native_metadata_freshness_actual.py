@@ -14,8 +14,9 @@ import sqlite3
 import sys
 import tempfile
 
-from yt_playlist.core import metadata_native, metadata_runtime_files as files
-from yt_playlist.core.metadata_observations import MetadataObservation
+from yt_playlist.core import metadata_runtime_files as files
+from yt_playlist.repos import metadata_native
+from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.core.store import Store
 
 

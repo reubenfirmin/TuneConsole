@@ -5,6 +5,7 @@ import time
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, work_budget
 
 logger = logging.getLogger(__name__)
+PLAYLIST_READY_TIMEOUT_S = 30
 
 
 def _playlist_ready(client, playlist_id):
@@ -15,7 +16,7 @@ def _playlist_ready(client, playlist_id):
 
 
 def navigate_when_ready(client, bridge, ytm_id, watch_url, *, intent, tries=20, interval_s=1.5,
-                        sleep=None, timeout_s=30):
+                        sleep=None, timeout_s=PLAYLIST_READY_TIMEOUT_S):
     """Poll on a background thread; leave the current tab alone when propagation times out."""
     sleep = sleep or time.sleep
     deadline = time.monotonic() + timeout_s

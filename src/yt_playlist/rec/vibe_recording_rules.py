@@ -3,26 +3,11 @@ import json
 import hashlib
 
 from yt_playlist.core import audio_vibe_metadata
-from yt_playlist.core.audio_vibe_contract import EXCERPT_SUPPORT_POLICY, INTENSITY_CHANNELS, JOINT_AUDIO_POLICY, PREDICTION_VERSION
+from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS, PREDICTION_VERSION
 from yt_playlist.core.activity import check_stopping
-from yt_playlist.rec import acousticbrainz_vibes, audio_vibe_specialists, vibe_intensity, vibe_presets, vibe_score_versions
+from yt_playlist.rec import acousticbrainz_vibes
 from yt_playlist.rec import musical_profiles as profiles
-from yt_playlist.rec import audio_vibe_arc
-from yt_playlist.rec.vibe_score_versions import compatible_version, serving_prefix
-
-
-def version():
-    return serving_prefix() + '/'.join((audio_vibe_arc.VERSION, vibe_intensity.VERSION,
-                                       audio_vibe_specialists.identity()))
-
-
-def joint_policy():
-    return version() + '/' + JOINT_AUDIO_POLICY
-
-
-def rebuild_version():
-    return '/'.join((version(), EXCERPT_SUPPORT_POLICY, 'compatible-capture-selection-1',
-                     vibe_score_versions.joint_prediction_policy(), acousticbrainz_vibes.version_prefix()))
+from yt_playlist.rec.vibe_score_versions import measurement_version as version
 
 
 def measured(inputs, sources, overrides, *, prediction=None):
@@ -86,46 +71,24 @@ def recording_values(rows, inputs, source_inputs, axes, predictor, stamp, *, mat
     return tracks
 
 
-def posterior_values(posterior, eligible, recording_ids, tracks, albums, masked, vibe):
+def heuristic_values(index, eligible, recording_ids, tracks, albums):
     credits = {key: json.loads(tracks[key]['artist'] or '[]') for key in eligible}
-    sampled_genres = {artist: set() for artists in credits.values() for artist in artists}
-    if not sampled_genres:
-        return {}
-
-    training = set()
-    for row in posterior.rows:
-        check_stopping()
-        training.add(row['recording'])
-        if row['source'].startswith('audio_measurement/'):
-            for artist in row['artists']:
-                if artist in sampled_genres:
-                    sampled_genres[artist].add(row['genre'])
     estimates = {}
     for key, artists in credits.items():
         check_stopping()
-        # A retraction in this batch may precede durable invalidation.
-        if recording_ids[key] in training:
-            continue
-        related = [sampled_genres[artist] for artist in artists if sampled_genres[artist]]
-        if not related:
-            continue
         genre = tracks[key]['genre']
-        source = 'artist_genre' if genre and any(genre in genres for genres in related) else 'artist'
-        estimate = posterior.predict(artists, genre, album=albums.get(key), recording=recording_ids[key],
-            metadata_prior=vibe_presets.heuristic_affinity(masked[key], INTENSITY_CHANNELS.get(vibe, vibe))
-                if masked[key] is not None else .5)
+        estimate = index.predict(artists, genre, album=albums.get(key), recording=recording_ids[key])
         if estimate:
-            estimates[key] = {**estimate, 'source': source}
+            estimates[key] = estimate
     return estimates
 
 
-def conditioning(track, album, masked_profile, vibe):
-    prior = vibe_presets.heuristic_affinity(masked_profile, INTENSITY_CHANNELS.get(vibe, vibe)) if masked_profile is not None else .5
-    return {'genre': track['genre'], 'album': album, 'metadata_prior': prior}
+def resolved_values(musical, tracks, pooled, stamp):
+    """Attach transient fits for encoding and return their SQL publication input.
 
-
-def resolved_values(musical, tracks, pooled, retained, albums, masked, empty, stamp, joint_stamp,
-                    retained_conditioning):
+    MusicalProfiles.publish_recordings strips this projection before writing
+    files. Readers reconstruct it from served_vibe_fits instead.
+    """
     updated, resolved = [], {}
     for key, payload, profile_version, _digest in musical:
         track = tracks[key]
@@ -142,20 +105,8 @@ def resolved_values(musical, tracks, pooled, retained, albums, masked, empty, st
         for vibe, prepared in pooled.items():
             if vibe in fits or track is None:
                 continue
-            if prepared:
-                generation, estimates = prepared
-                estimate = estimates.get(key)
-                if estimate:
-                    profile['vibes']['fits'][vibe] = {**estimate, 'generation': generation,
-                        'model_version': joint_stamp, 'inputs_version': stamp + '/' + joint_stamp,
-                        'conditioning': conditioning(track, albums.get(key), masked.get(key), vibe)}
-            elif vibe in retained.get(key, {}) and vibe not in empty:
-                old = retained[key][vibe]
-                if (old['artist_key'] == track['artist'] and old['subgenre_key'] == track['genre']
-                        and retained_conditioning(old['prediction_id'])
-                        == conditioning(track, albums.get(key), masked.get(key), vibe)):
-                    profile['vibes']['fits'][vibe] = {**{name: old[name] for name in
-                        ('score', 'support', 'source', 'recordings', 'variance', 'inputs_version')}, 'retain': True}
+            if estimate := prepared.get(key):
+                profile['vibes']['fits'][vibe] = estimate
         profile['vibes']['inputs_version'] = stamp
         resolved[key] = dict(profile['vibes']['fits'])
         profile['vibes']['intensity_fits'] = {

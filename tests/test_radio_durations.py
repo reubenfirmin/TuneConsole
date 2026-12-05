@@ -1,4 +1,4 @@
-"""Confirmed Radio uploads retain their exact duration in the session and catalog."""
+"""Confirmed Radio videos retain their exact duration in the session and catalog."""
 import pytest
 from fastapi import FastAPI
 from tests.template_support import web_templates
@@ -100,8 +100,25 @@ def test_same_queue_accepts_later_duration_without_resetting_playback(poc):
     assert session.metadata_revision == before + 1
 
 
+def test_player_duration_refreshes_radio_and_survives_an_old_history_snapshot(poc):
+    c, remote, *_ = poc
+    c.start()
+    play(c, 'v1')
+    session = c.session
+    before = session.metadata_revision
+    state = c.status()
+    c.ctx.store.tracks.learn_youtube_duration('v1', 242, now=c.ctx.now_fn())
+    c.learn_duration('v1', 242)
+    assert session.tracks[0]['duration'] == 242
+    assert session.position == 0 and session.furthest == 0
+    assert session.metadata_revision == before + 1
+    assert c.history_tracks(state)[0]['duration'] == 242
+    c.learn_duration('v1', 242)
+    assert session.metadata_revision == before + 1
+
+
 @pytest.mark.parametrize('invalid', [None, '', 0, -1, True, 'nan', float('inf'), {}, 'bad'])
-def test_bad_durations_are_unknown_and_never_borrowed_from_another_upload(invalid):
+def test_bad_durations_are_unknown_and_never_borrowed_from_another_video(invalid):
     tracks = [{'video_id': 'exact', 'duration': invalid}, {'video_id': 'unknown'}]
     result = readback_durations(tracks, [
         {'videoId': 'exact', 'duration_seconds': invalid},

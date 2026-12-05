@@ -1,5 +1,5 @@
 """One durable cursor for the independently completed Revisit summaries."""
-from . import worker_settings
+from yt_playlist.repos import worker_settings
 
 KEY = 'home_revisit_cursor'
 FIELDS = ('rediscover', 'rediscover_albums', 'rediscover_tracks')

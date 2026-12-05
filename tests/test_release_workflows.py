@@ -173,8 +173,10 @@ def test_platform_ci_exercises_release_build_and_packaged_smoke_on_both_architec
             assert 'test "$(uname -m)" = "${{ matrix.arch }}"' in commands
             build = next(step for step in job["steps"]
                          if "packaging/macos/build.sh --build-only" in step.get("run", ""))
-            assert "if" not in build
-            assert "build-release.sh" not in commands
+            assert build["if"] == "inputs.tag == ''"
+            signed = next(step for step in job["steps"]
+                          if "packaging/macos/build-release.sh" in step.get("run", ""))
+            assert signed["if"] == "inputs.tag != ''"
             assert "bin/sign_update" in commands
             assert "packaging/macos/smoke.sh" in commands
         else:
@@ -194,7 +196,8 @@ def test_platform_ci_exercises_release_build_and_packaged_smoke_on_both_architec
     assert workflow("release")["jobs"]["promote"]["runs-on"] == "ubuntu-24.04"
 
 
-def test_tagged_macos_build_starts_without_an_apple_identity(tmp_path):
+@pytest.mark.parametrize("tag", ["", "v1.2.3"])
+def test_only_untagged_macos_build_starts_without_an_apple_identity(tmp_path, tag):
     macos = tmp_path / "packaging/macos"
     prepared = macos / ".build-venv/bin"
     prepared.mkdir(parents=True)
@@ -202,10 +205,67 @@ def test_tagged_macos_build_starts_without_an_apple_identity(tmp_path):
     script = macos / "build.sh"
     script.write_bytes((ROOT / "packaging/macos/build.sh").read_bytes())
     completed = subprocess.run(["bash", script, "--build-only"], capture_output=True, text=True,
-                               env={"PATH": os.environ["PATH"], "RELEASE_TAG": "v1.2.3",
+                               env={"PATH": os.environ["PATH"], "RELEASE_TAG": tag,
                                     "SPARKLE_PUBLIC_ED_KEY": "configured"})
+    if tag:
+        assert completed.returncode != 0
+        assert "Tagged builds require Developer ID signing" in completed.stderr
+        assert not completed.stdout
+        return
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == "prepared environment loaded\n"
+
+
+def test_apple_credentials_reach_both_signed_candidate_entry_points_only():
+    secrets = {"MACOS_CERTIFICATE_P12", "MACOS_CERTIFICATE_PASSWORD",
+               "MACOS_NOTARY_APPLE_ID", "MACOS_NOTARY_APP_PASSWORD"}
+    for name, job in (("ci", "release-candidate"), ("prepare-release", "prepared"),
+                      ("prepared-candidates", "macos")):
+        forwarded = workflow(name)["jobs"][job]["secrets"]
+        assert all(forwarded[key] == "${{ secrets." + key + " }}" for key in secrets)
+    for name in ("prepared-candidates", "macos"):
+        assert secrets.issubset(workflow(name)["on"]["workflow_call"]["secrets"])
+    steps = workflow("macos")["jobs"]["build"]["steps"]
+    signed = next(step for step in steps if "packaging/macos/build-release.sh" in step.get("run", ""))
+    assert all(signed["env"][key] == "${{ secrets." + key + " }}" for key in secrets)
+    assert signed["env"]["MACOS_TEAM_ID"] == "${{ vars.MACOS_TEAM_ID }}"
+    assert signed["env"]["MACOS_SIGNING_IDENTITY"] == "${{ vars.MACOS_SIGNING_IDENTITY }}"
+    feed = next(step for step in steps if "bin/generate_appcast" in step.get("run", ""))
+    assert steps.index(signed) < steps.index(feed)
+    assert feed["env"]["SPARKLE_PRIVATE_ED_KEY"] == "${{ secrets.SPARKLE_PRIVATE_ED_KEY }}"
+    assert secrets.isdisjoint(workflow("macos")["jobs"]["build"]["env"])
+
+
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
+@pytest.mark.parametrize("tag", ["", "v1.2.3"])
+def test_staging_keeps_the_stapled_download_and_arm64_alias_identical(tmp_path, arch, tag):
+    dist = tmp_path / "packaging/macos/dist"
+    dist.mkdir(parents=True)
+    (dist / "TuneConsole-1.2.3.dmg").write_bytes(b"original unstapled image")
+    download = tmp_path / f"TuneConsole-macos-{arch}.dmg"
+    if tag:
+        download.write_bytes(b"signed and stapled image")
+    stage = next(step for step in workflow("macos")["jobs"]["build"]["steps"]
+                 if step.get("name") == "Stage architecture-specific downloads")
+    completed = subprocess.run(["bash", "-e", "-c", stage["run"].replace("${{ matrix.arch }}", arch)],
+                               cwd=tmp_path, env={**os.environ, "RELEASE_TAG": tag}, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert download.read_bytes() == (b"signed and stapled image" if tag else b"original unstapled image")
+    alias = tmp_path / "TuneConsole-macos.dmg"
+    assert alias.read_bytes() == download.read_bytes() if arch == "arm64" else not alias.exists()
+
+
+def test_notarization_receipts_survive_artifact_upload_and_recovery():
+    steps = workflow("macos")["jobs"]["build"]["steps"]
+    diagnostic = next(step for step in steps if step.get("name") == "Retain Apple notarization diagnostics")
+    assert diagnostic["if"] == "always() && inputs.tag != ''"
+    assert "TuneConsole-macos-*.notary-log.json" in diagnostic["with"]["path"]
+    for name, job, artifact in (("macos", "build", "release-macos-"),
+                                ("prepared-candidates", "provenance", "release-recovered-platforms")):
+        uploads = [step for step in workflow(name)["jobs"][job]["steps"]
+                   if step.get("with", {}).get("name", "").startswith(artifact)]
+        assert uploads
+        assert all("macos-notarization-*.json" in step["with"]["path"] for step in uploads)
 
 
 def test_publisher_rehearsal_is_trusted_isolated_and_cleans_up_after_failure():

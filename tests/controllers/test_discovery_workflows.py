@@ -1,5 +1,5 @@
 """Positive acquisition, ranking and save workflows without a database connection."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -35,7 +35,7 @@ def test_artist_profile_read_leaves_alias_reconciliation_to_discovery():
     access = YouTubeMusicAccess(provider)
     command = DiscoveryCatalog(catalog=lambda: access, radio_client=Mock(), collection=collection,
         discovery=Mock(), query=Mock(), tracks=Mock(), charts=Mock(), settings=Mock(),
-        rebuild=Mock(), now=lambda: 1000, logger=Mock())
+        rebuild=Mock(), remember_album=Mock(), now=lambda: 1000, logger=Mock())
 
     profile = access.artist_profile('UCartist')
     assert [album['browse_id'] for album in profile['albums']] == ['MPREnew']
@@ -54,25 +54,28 @@ def test_catalog_population_bounds_requests_respects_exact_ownership_and_remembe
                                'upsert_discovered_track', 'remember_album_fetch'])
     discovery.discovered_source_tokens.return_value = set()
     discovery.fetched_albums.return_value = {'fetched'}
-    discovery.get_discovered_albums.return_value = [dict(browse_id=bid, artist='Artist', title='Album')
+    discovery.get_discovered_albums.return_value = [dict(browse_id=bid, artist='Artist', title='Album',
+                                                        catalog_fetched=bid == 'fetched')
                                                    for bid in ('fetched', 'first', 'second')]
     client = Mock(spec_set=['get_album'])
     client.get_album.return_value = {'tracks': [dict(videoId=video, title=title)
-        for video, title in [('owned-upload', 'Live song'), ('fresh-upload', 'Song (Remix)')]]}
+        for video, title in [('owned-video', 'Live song'), ('fresh-video', 'Song (Remix)')]]}
     tracks = Mock(spec_set=['identity_key_for_video'])
-    tracks.identity_key_for_video.side_effect = lambda video: 'owned' if video == 'owned-upload' else None
+    tracks.identity_key_for_video.side_effect = lambda video: 'owned' if video == 'owned-video' else None
     query = Mock(spec_set=['library_keys'])
     query.library_keys.return_value = {'owned'}
-    rebuild = Mock()
+    rebuild, remember = Mock(), Mock()
     command = DiscoveryCatalog(catalog=lambda: YouTubeMusicAccess(client), radio_client=Mock(), collection=Mock(),
         discovery=discovery, query=query, tracks=tracks, charts=Mock(), settings=Mock(),
-        rebuild=rebuild, now=lambda: 1000, logger=Mock())
+        rebuild=rebuild, remember_album=remember, now=lambda: 1000, logger=Mock())
     assert command.populate(1000, budget=1) == 1
     client.get_album.assert_called_once_with('first')
-    tracks.identity_key_for_video.assert_has_calls([call('owned-upload'), call('fresh-upload')])
+    tracks.identity_key_for_video.assert_has_calls([call('owned-video'), call('fresh-video')])
     written = discovery.upsert_discovered_track.call_args.args
-    assert written[1:5] == ('fresh-upload', 'Song (Remix)', 'Artist', 'Album')
+    assert written[1:5] == ('fresh-video', 'Song (Remix)', 'Artist', 'Album')
     discovery.remember_album_fetch.assert_called_once_with('first')
+    remember.assert_called_once_with('first', client.get_album.return_value,
+                                    discovery.get_discovered_albums.return_value[1])
     rebuild.assert_called_once()
 
 
@@ -167,30 +170,38 @@ def test_suggestions_capture_cold_metadata_and_record_exact_ranked_offer():
 def test_feedback_applies_interpretation_and_lane_change_but_own_it_does_not_teach_taste():
     store = repository_store(model={'record_feedback': None, 'get_weights': {}, 'set_session_weight': None},
                              signals={}, playlists={}, recipes={})
-    facts = Mock(return_value={})
+    facts, sound, vote = Mock(return_value={}), Mock(), Mock()
+    write = Mock(side_effect=nullcontext)
     command = SuggestionFeedback(store.model, store.signals, store.playlists, store.recipes, facts=facts,
-        parameter=lambda name: 1., lanes={'comfort'})
+        parameter=lambda name: 1., lanes={'comfort'}, sound=sound, vote=vote, write=write)
     command.feedback('exact', 'less', 'genre', 'for_you', 'track', 'comfort', 'genre:jazz', 1000)
     assert [call.args for call in store.model.set_session_weight.call_args_list] == [
         ('genre:jazz', .85, 1000), ('lane:comfort', .85, 1000)]
     store.model.set_session_weight.reset_mock()
-    command.feedback('exact', 'less', 'own_it', 'for_you', 'track', '', '', 1001)
+    command.feedback('exact', 'less', 'own_it', 'for_you', 'track', 'comfort', 'genre:jazz', 1001)
     store.model.set_session_weight.assert_not_called()
     facts.assert_not_called()
-    assert store.model.record_feedback.call_count == 2
+    sound.assert_not_called()
+    vote.assert_not_called()
+    assert write.call_args_list == [call(), call()]
+    assert store.model.record_feedback.call_args_list == [
+        call('for_you', 'exact', 'less', reason='genre', scope='track', until=None, now=1000),
+        call('for_you', 'exact', 'less', reason='own_it', scope='track', until=None, now=1001),
+    ]
 
 
-def test_acquisition_preflights_account_then_passes_exact_identity_to_confirmed_rating_owner():
-    store = repository_store(discovery={'discovered_tracks_by_keys': {'recording-with-version': {
-        'video_id': 'exact-video', 'title': 'Song (Live)', 'artist': 'Artist', 'album': 'Live'}}})
-    account, rating = Mock(return_value=(1, object())), Mock(return_value={})
-    command = DiscoveryActions(store.discovery, retention_days=lambda: 30, account=account, rating=rating, logger=Mock())
-    assert command.acquire('track', 'recording-with-version')['status'] == 'confirmed'
-    rating.assert_called_once_with('exact-video', 'LIKE', acquisition={'title': 'Song (Live)',
-        'artist': 'Artist', 'album': 'Live', 'identity_key': 'recording-with-version'})
-    account.side_effect = ValueError('Account missing')
-    assert command.acquire('track', 'other')['status'] == 'unavailable'
-    assert store.discovery.discovered_tracks_by_keys.call_count == 1
+def test_discovery_page_reads_each_pool_and_impressions_use_the_existing_owner():
+    store = repository_store(discovery={'discovery_track_view': [{'title': 'Song'}],
+        'discovery_album_view': [], 'discovery_artist_view': [], 'record_discovery_impressions': None},
+        collection={'saved_album_owners': {}})
+    command = DiscoveryActions(store.discovery, store.collection, retention_days=lambda: 30)
+    assert command.page(1000) == {'gc_days': 30, 'now': 1000, 'tracks': [{'title': 'Song'}],
+                                 'albums': [], 'artists': [], 'saved_owners': {}}
+    for name in ('discovery_track_view', 'discovery_album_view', 'discovery_artist_view'):
+        getattr(store.discovery, name).assert_called_once_with(1000, 30)
+    command.impressions('track', ['song'], 'visit', 1010)
+    store.discovery.record_discovery_impressions.assert_called_once_with(
+        'track', ['song'], 'visit', 1010, recording_ids=(), surface=None, offer_id=None)
 
 
 def test_cluster_save_owns_recipe_metadata_order_and_complete_generated_command():
@@ -198,18 +209,19 @@ def test_cluster_save_owns_recipe_metadata_order_and_complete_generated_command(
             for key in ('library', 'cold', 'central')}
     store = repository_store(query={'tracks_by_keys': {'library': rows['library'], 'central': rows['central']}},
         discovery={'playable_discoveries_by_keys': {'cold': rows['cold']}}, recipes={}, evidence={}, model={})
-    generated = Mock(spec_set=['create'])
-    generated.create.return_value = {'status': 'confirmed', 'new_ytm': 'remote', 'pid': 9, 'added': 3}
+    save_playlist = Mock(return_value=9)
+    saved_selection = Mock()
     recipe = Mock(return_value=({'model': 'cluster'}, ['cold', 'library', 'central']))
     command = Clusters(store.query, store.discovery, store.recipes, store.evidence, store.model,
-        scans=Mock(), expand=Mock(), explain=Mock(), recipe=recipe, generated=lambda: generated,
-        record=Mock(), now=lambda: 1000, logger=Mock())
-    result = command.save('Mix', ['library', 'cold'], ['central'], ['Artist'], ['jazz'], 'shuffle', {'nodes': []}, 'intent')
+        scans=Mock(), expand=Mock(), explain=Mock(), recipe=recipe, save_playlist=save_playlist,
+        record=Mock(), saved_selection=saved_selection, now=lambda: 1000, logger=Mock())
+    result = command.save('Mix', ['library', 'cold'], ['central'], ['Artist'], ['jazz'], 'shuffle', {'nodes': []})
     assert result['added'] == 3 and result['pid'] == 9
     recipe.assert_called_once_with(['library', 'cold', 'central'], ['Artist'], ['jazz'], journey='shuffle')
-    assert [track['video_id'] for track in generated.create.call_args.args[1]] == ['cold', 'library', 'central']
-    assert generated.create.call_args.kwargs == {'recipe': {'model': 'cluster'}, 'navigate': True,
-                                               'intent': 'intent', 'canvas': {'nodes': []}}
+    assert [track['video_id'] for track in save_playlist.call_args.args[1]] == ['cold', 'library', 'central']
+    assert save_playlist.call_args.kwargs == {'membership_revision': None, 'recipe': {'model': 'cluster'},
+                                              'canvas': {'nodes': []}, 'now': 1000}
+    saved_selection.assert_called_once_with(9, save_playlist.call_args.args[1], {'model': 'cluster'})
 
 
 def test_draft_transitions_capture_once_before_real_repick_and_preserve_exact_recording_ids():
@@ -219,10 +231,12 @@ def test_draft_transitions_capture_once_before_real_repick_and_preserve_exact_re
               'genre': 'Jazz', 'year': 2000, 'liked': False} for i in range(8)]
     store = repository_store(query={'library_songs': songs, 'play_counts': {}, 'artist_genre_years': {}},
         model={'suppressed_keys': {'exact-0'}, 'muted_artists': set()}, genres={'feature_axes': {'Jazz': ('jazz', None)}})
+    versions = {'confirmed_memberships': {}, 'destination_recordings': [],
+                'membership_revision': '1'}
     @contextmanager
     def inputs():
         events.append('capture')
-        yield RoadTripFacts(store.query, store.model, store.genres)
+        yield RoadTripFacts(store.query, store.model, store.genres, version_policy=lambda **options: versions)
         events.append('released')
     command = RoadTripTransitions(inputs)
     recipe = {'id': 1, 'name': 'Trip', 'own_pct': 100, 'target_minutes': 15,
@@ -233,12 +247,19 @@ def test_draft_transitions_capture_once_before_real_repick_and_preserve_exact_re
     assert all(row['title'].endswith('(Live)') and row['video_id'] in {song['video_id'] for song in songs}
                for row in state['picked'])
     store.query.library_songs.assert_called_once_with()
+    state['version_policy']['policy_revision'] = '0'
+    original = [row['video_id'] for row in state['picked']]
+    state = command.normalize(state, 1001)
+    assert [row['video_id'] for row in state['picked']] == original
+    store.query.library_songs.assert_called_once_with()
     state = command.reroll(state, 0, 1001)
     assert len(state['picked']) == 3 and store.query.library_songs.call_count == 2
+    assert state['picked'][0]['video_id'] not in original
+    assert [row['video_id'] for row in state['picked'][1:]] == original[1:]
 
 
 def test_draft_owner_rejects_cancelled_worker_and_keeps_new_revision_with_real_transitions():
-    from yt_playlist.web.road_trip_drafts import RoadTripDrafts
+    from yt_playlist.controllers.road_trip_drafts import RoadTripDrafts
     recipe = {'id': 1, 'name': 'Trip', 'own_pct': 100, 'target_minutes': 15,
               'familiarity_pct': 50, 'artists': ['Guest'], 'genres': []}
     songs = [dict(key=str(i), video_id=f'v{i}', title=f'Song {i}', artist=f'Artist {i}',
@@ -262,8 +283,9 @@ def test_draft_owner_rejects_cancelled_worker_and_keeps_new_revision_with_real_t
         persisted[rid] = deepcopy(state)
         return True
     repository.replace_road_trip_draft.side_effect = replace
-    work = Mock(spec_set=['wrap'])
+    work = Mock(spec_set=['wrap', 'worker'])
     work.wrap.side_effect = lambda label, run, job: lambda: run(job)
+    work.worker.side_effect = lambda label, run, job, **options: lambda: run(job)
     acquisition = Mock(spec_set=['add', 'fill'])
     acquisition.add.side_effect = lambda state, client, item, now: state['done_inputs'].append(item['name'])
     owner = RoadTripDrafts(repository, transitions, acquisition, now=lambda: 1000, work=work,
@@ -313,7 +335,7 @@ def test_catalog_hydrates_bounded_batches_and_replenishes_after_ineligible_or_mi
     query.play_counts.return_value = {}
     query.library_keys.return_value = set(keys)
     query.track_genres.side_effect = lambda batch: {key: 'Muted' if key == '00002' else 'Jazz' for key in batch}
-    def documents(batch):
+    def documents(batch, **_options):
         return {key: dict(title=key, artist='Muted artist' if key == '00001' else 'Artist',
                          album='', video_id=key, thumbnail=None) for key in batch if key != '00003'}
     query.tracks_by_keys.side_effect = documents
@@ -345,21 +367,23 @@ def test_version_policy_handoff_keeps_many_to_many_memberships_through_draft_and
     from yt_playlist.rec import road_trip, recipes
     from yt_playlist.controllers.road_trip_commands import RoadTripCommands
     policy = {'confirmed_memberships': {'one': ['work-a'], 'medley': ['work-a', 'work-b'], 'two': ['work-b']},
-        'destination_recordings': ['destination-live'], 'allow_multiple': True,
-        'policy_revision': 'policy-3', 'membership_revision': 'membership-7'}
+        'destination_recordings': ['destination-live'],
+        'membership_revision': 'membership-7'}
     own = [dict(video_id=f'v{i}', title=f'Song {i} (Live)', artist=f'Artist {i}',
         album='', thumbnail=None, duration=300, source='mine', genre='Jazz', family='jazz', year=2000,
         decade='2000', cluster_genre='', liked=False, plays=0, score=1., fam=.5) for i in range(6)]
     recipe = dict(id=1, name='Trip', own_pct=100, target_minutes=15, artists=[], genres=[])
     state = road_trip.start_values(recipe, 7, road_trip.DraftInputs(own, {'Jazz': ('jazz', None)}, {}, policy))
     assert state['version_policy'] == policy and state['version_policy'] is not policy
-    drafts, generated = Mock(spec_set=['for_save']), Mock(spec_set=['road_trip'])
+    drafts, generated = Mock(spec_set=['for_save', 'save_playlist', 'now']), Mock(spec_set=['saved_selection'])
     drafts.for_save.return_value = recipe, state
-    generated.road_trip.return_value = {'status': 'confirmed', 'new_ytm': 'remote', 'pid': 9, 'added': 3}
+    drafts.save_playlist.side_effect = lambda _id, _state, save: save()
+    drafts.now.return_value = 1000
+    save_playlist = Mock(return_value=9)
     command = RoadTripCommands(Mock(), drafts, account=Mock(), generated=lambda: generated,
-                               artist_genre=Mock(), logger=Mock())
+                               artist_genre=Mock(), logger=Mock(), save_playlist=save_playlist)
     assert command.save(1, 'intent')['pid'] == 9
-    assert generated.road_trip.call_args.args[5]['version_policy'] == policy
+    assert save_playlist.call_args.kwargs['recipe']['version_policy'] == policy
     cluster, order = recipes.cluster_values(['one', 'medley', 'two'], [], [], 'shuffle',
         {}, {}, {}, {}, {}, {}, {}, version_policy=policy)
     assert set(order) == {'one', 'medley', 'two'}

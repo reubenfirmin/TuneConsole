@@ -126,16 +126,16 @@ def test_destination_additions_and_duplicate_occurrences_keep_their_slots(transf
                for _, kwargs in client.edited if isinstance(kwargs["moveItem"], tuple))
 
 
-def test_previous_source_positions_survive_a_different_failed_lookup_on_retry(transfer):
+def test_retry_reuses_previous_recordings_when_their_provider_search_would_fail(transfer):
     t = transfer
     t[3].failed_title = "Two"
     _run(t)
     t[3].failed_title = "One"
-    assert _run(t, 101)["playlists_failed"] == 1
+    assert _run(t, 101)["playlists_imported"] == 1
     assert _order(t) == ["yt-One", "yt-Two", "yt-Three"]
-    assert not _state(t)["complete"]
+    assert _state(t)["complete"]
     t[3].failed_title = None
-    assert _run(t, 102)["playlists_imported"] == 1
+    assert _run(t, 102)["playlists_skipped"] == 1
     assert len(t[3].created) == 1
 
 

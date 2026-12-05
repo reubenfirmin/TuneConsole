@@ -15,10 +15,10 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, native_sql_calls,
     reuse_reporting_reader,
 )
-from yt_playlist.core import db_checkpoint, recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import db_checkpoint, recommendation_outputs as outputs
 from yt_playlist.core.activity import WorkClosing
 from yt_playlist.core.store import Store
-from yt_playlist.repos import recommendation_publication as publication
+from yt_playlist.repos import recommendation_publication as publication, recommendation_pool_membership as pools
 
 
 @pytest.fixture(autouse=True)

@@ -20,7 +20,6 @@ def evidence():
     repo = create_autospec(GroupEvidenceRepo, instance=True, spec_set=True)
     ledger = create_autospec(EvidenceLedger, instance=True, spec_set=True)
     files = create_autospec(GroupEvidenceFiles, instance=True, spec_set=True)
-    repo.has_owner.return_value = False
     active = []
 
     @contextmanager
@@ -36,7 +35,7 @@ def evidence():
 
 
 def context():
-    return {'group_generation': 'generation', 'musical_groups': [{'group_id': 'group', 'version': 'alias'}]}
+    return {'group_id': 'current-group', 'recommendation_generations': [7]}
 
 
 def test_retained_owner_is_prepared_before_sql(evidence):
@@ -44,73 +43,56 @@ def test_retained_owner_is_prepared_before_sql(evidence):
     service.retain('pending', 'reader', context(), 10, strict=True, recommendations=[7])
     owner = service.repository.retain.call_args.args[0]
     assert (owner.kind, owner.identity, owner.generation, owner.versions) == (
-        'pending', 'reader', 'generation', (('alias', 'group'),))
+        'pending', 'reader', None, ())
     assert service.repository.retain.call_args.kwargs == {'strict': True, 'recommendations': [7]}
 
 
-def test_invalid_references_are_rejected_before_sql(evidence):
+def test_invalid_owner_is_rejected_before_sql(evidence):
     service, _ledger, _active = evidence
-    with pytest.raises(ValueError, match='Invalid served musical group generation'):
-        service.retain('pending', 'reader', {'group_generation': 7}, 10, strict=True, recommendations=[])
+    with pytest.raises(ValueError, match='Invalid musical group evidence owner'):
+        service.retain('pending', '', context(), 10, strict=True, recommendations=[])
     service.repository.retain.assert_not_called()
 
 
-def test_prepared_context_is_resolved_from_the_ledger_before_sql(evidence):
+def test_prepared_publication_reference_is_resolved_from_the_ledger_before_sql(evidence):
     service, ledger, _active = evidence
     ledger.get.return_value = context()
-    service.replace_prepared('home_prepared', {'context': {'artifact': 'saved-context'}}, 10)
+    service.replace_prepared('album_prepared', {'context': {'artifact': 'saved-context'}}, 10)
     kind, surface, operations, generations = service.repository.replace_prepared.call_args.args
-    assert (kind, surface, generations) == ('prepared', 'home_prepared', [])
-    assert operations[0][1].generation == 'generation'
+    assert (kind, surface, generations) == ('prepared', 'album_prepared', [])
+    assert operations[0] == ('proposal:album_prepared:context', [7])
     ledger.get.assert_called_once_with('artifact', 'saved-context')
-    assert all(operation[1] is None for operation in operations[1:])
+    assert all(operation[1] == [] for operation in operations[1:])
 
 
-def test_already_resolved_historical_context_does_not_read_files(evidence):
-    service, ledger, _active = evidence
-    service.replace_prepared('home_prepared', {'context': {'artifact': 'old'}}, 10,
-                             historical=True, resolved_contexts={'context': context()})
-    ledger.get.assert_not_called()
-    assert service.repository.replace_prepared.call_args.args[2][0][1].generation == 'generation'
-
-
-def test_missing_historical_context_is_explicitly_unresolved(evidence):
+def test_missing_prepared_context_is_rejected(evidence):
     service, _ledger, _active = evidence
-    service.replace_prepared('home_prepared', {'context': {'artifact': 'missing'}}, 10,
-                             historical=True, resolved_contexts={})
-    assert service.repository.replace_prepared.call_args.args[2][0] == (
-        'proposal:home_prepared:context', None, ('missing', 'missing_context', 10), [])
-
-
-def test_existing_historical_owner_is_never_reinterpreted(evidence):
-    service, ledger, _active = evidence
-    service.repository.has_owner.return_value = True
-    service.replace_prepared('home_prepared', {'context': {'artifact': 'missing'}}, 10, historical=True)
-    ledger.get.assert_not_called()
-    assert service.repository.replace_prepared.call_args.args[2] == ()
+    with pytest.raises(ValueError, match='Listening group context is no longer retained'):
+        service.replace_prepared('album_prepared', {'context': {'artifact': 'missing'}}, 10)
+    service.repository.replace_prepared.assert_not_called()
 
 
 def test_choice_contexts_do_not_create_group_dependencies(evidence):
     service, ledger, _active = evidence
-    service.replace_prepared('home_prepared', {'choice_context': context(), 'album_choice_context': context()}, 10)
+    service.replace_prepared('album_prepared', {'choice_context': context(), 'album_choice_context': context()}, 10)
     ledger.get.assert_not_called()
-    assert all(owner is None and unknown is None for _identity, owner, unknown, _refs in
+    assert all(references == [] for _identity, references in
                service.repository.replace_prepared.call_args.args[2])
 
 
 def test_recommendation_only_context_keeps_its_explicit_references(evidence):
     service, _ledger, _active = evidence
-    service.replace_prepared('home_prepared', {'context': {'recommendation_generations': [7]}}, 10)
+    service.replace_prepared('album_prepared', {'context': {'recommendation_generations': [7]}}, 10)
     assert service.repository.replace_prepared.call_args.args[2][0] == (
-        'proposal:home_prepared:context', None, None, [7])
+        'proposal:album_prepared:context', [7])
 
 
 def test_prepared_envelope_does_not_decode_its_unrelated_payload(evidence):
     service, _ledger, _active = evidence
-    service.replace_prepared('home_prepared', {'codec': 'opaque', 'data': 'not decoded', 'context': context()}, 10)
+    service.replace_prepared('album_prepared', {'codec': 'opaque', 'data': 'not decoded', 'context': context()}, 10)
     kind, surface, operations, _generations = service.repository.replace_prepared.call_args.args
-    assert (kind, surface) == ('prepared', 'home_prepared')
-    assert operations[0][1].versions == (('alias', 'group'),)
+    assert (kind, surface) == ('prepared', 'album_prepared')
+    assert operations[0] == ('proposal:album_prepared:context', [7])
 
 
 def test_retired_trial_namespace_does_not_retain_references(evidence):

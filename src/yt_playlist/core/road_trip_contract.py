@@ -55,8 +55,12 @@ def custom_genre_key(label):
     return key
 
 
-def recipe_selections(artists, genres):
+def recipe_selections(artists, genres, *, song_source='all'):
+    if song_source not in ('all', 'local', 'youtube'):
+        raise ValueError('Invalid Road Trip track source')
     result = {'artists': [], 'genres': []}
+    if song_source != 'all':
+        result['song_source'] = song_source
     seen = set()
     for position, (label, identity) in enumerate(artists):
         selection = dict(position=position, artist_id=identity, label=label)
@@ -81,16 +85,14 @@ def draft_document(state):
     revision = state.get('revision')
     if not isinstance(revision, str) or not revision:
         raise ValueError('A draft requires a nonempty revision')
-    candidates = {row['video_id']:row for row in state.get('pool', [])
-                  if isinstance(row, dict) and row.get('video_id')}
-    candidates.update({row['video_id']:row for row in state.get('picked', [])
-                       if isinstance(row, dict) and row.get('video_id')})
+    candidates = {row.get('local_id') or row.get('video_id'): row
+                  for row in [*state.get('pool', []), *state.get('picked', [])] if isinstance(row, dict)}
     selections = []
     for kind, values in (('picked', state.get('picks', [])), ('excluded', state.get('banned', []))):
-        for video in values:
-            if not isinstance(video, str) or not video:
-                raise ValueError('A draft selection requires an exact upload ID')
-            selections.append((kind, video, candidates.get(video, {})))
+        for source in values:
+            if not isinstance(source, str) or not source:
+                raise ValueError('A draft selection requires an exact source ID')
+            selections.append((kind, source, candidates.get(source, {})))
     recovery = {key:value for key, value in state.items() if key not in ('picks', 'banned')}
     return revision, 'building' if state.get('building') else 'ready', recovery, selections
 

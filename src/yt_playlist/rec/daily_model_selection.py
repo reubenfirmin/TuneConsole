@@ -15,7 +15,7 @@ import numpy as np
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_stopping
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core import embeddings
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.rec import embedding_training as training, model_refresh, model_setup, progressive
 from yt_playlist.rec.vector_math import rank_by_context
 from yt_playlist.core.rec_model_policy import VectorChanges
@@ -189,7 +189,6 @@ def _publish_fit(store, snapshot, run, now):
         if not applied:
             store.rec_model.publish_training_generation(changes)
         store.rec_model.publish_model_state(recording=RecordingModelUpdate(fit_fingerprint=fit_inputs))
-        store.model_selection.retire_model_display()
         store.model_selection.schedule_daily(run['ran_at'] + DAY, now)
     if not snapshot.publish_ordered(publish):
         raise ValueError('Model inputs changed before publication; the serving model was kept')
@@ -291,7 +290,6 @@ def maintain(store, now, *, checkpoint=None):
     except (ValueError, np.linalg.LinAlgError, model_refresh.MemoryBudgetExceeded) as exc:
         durable = store.model_selection.selection_run(run['id'])
         if durable and durable.get('phase') == 'complete':
-            store.model_selection.retire_model_display()
             store.model_selection.schedule_daily(durable['ran_at'] + DAY, now)
             return durable
         run['selected'] = run['previous']

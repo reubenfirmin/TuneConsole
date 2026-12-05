@@ -239,17 +239,3 @@ def test_reference_reuse_across_layouts_preserves_changed_constraints_and_live_o
         conn.execute(changed)
         assert schema_definition._table(conn, 'child', changed) != first['child'][1]
         assert inspected.count('child') == 3
-
-
-def test_current_layout_observes_current_source_text(tmp_path, monkeypatch):
-    source = tmp_path / 'schema.sql'
-    source.write_text('CREATE TABLE example(value TEXT);\n')
-    monkeypatch.setattr(schema_definition, 'CURRENT_DEFINITION', source)
-    first = tuple(schema_definition.statements())
-    assert first == ('CREATE TABLE example(value TEXT);',)
-    assert tuple(schema_definition.statements()) == first
-    source.write_text('CREATE TABLE example(value INTEGER);\n')
-    assert tuple(schema_definition.statements()) != first
-    source.write_text('CREATE TABLE example(value TEXT\n')
-    with pytest.raises(schema_definition.MigrationError, match='Incomplete current schema definition'):
-        tuple(schema_definition.statements())

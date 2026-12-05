@@ -3,8 +3,12 @@
   <summary>{{ action_result.operation|capitalize }}: {{ {'complete': 'completed', 'partial': 'partially completed', 'failed': 'not confirmed'}[action_result.status] }}</summary>
   <p>{{ action_result.message }}</p>
   {% if action_result.get('copy') %}
+  {% if action_result['copy'].pid %}
+  <p><a href="{{ playlist_url(action_result['copy'].pid) }}">Inspect {{ action_result['copy'].title }}</a></p>
+  {% else %}
   <p><a href="https://music.youtube.com/playlist?list={{ action_result['copy'].new_ytm|urlencode }}"
-        target="_blank" rel="noopener">Inspect {{ action_result['copy'].title }} on YouTube Music {{ arrow_icon('external') }}</a></p>
+        target="_blank" rel="noopener">Inspect {{ action_result['copy'].title }} on YouTube Music</a></p>
+  {% endif %}
   {% if action_result['copy'].skipped_video_ids %}
   <p>Skipped songs:</p>
   <ul>{% for video in action_result['copy'].skipped_video_ids %}

@@ -114,8 +114,11 @@ for(const fn of polls)fn();flush();
         assert [event["played_at"] for event in events] == [1000.0, 1300.0]
         assert all(event["account_id"] == iid and event["playlist_ytm_id"] == "PL_current" for event in events)
         assert store.settings.get_setting("last_plays_sync_at") == "1300.0"
-        assert [row[0] for row in store.conn.execute("SELECT is_generated FROM play_events")] == \
-            [int(scenario == "generated")] * 2
+        for event in events:
+            recording = store.tracks.track_detail(event['video_id'])['recording_id']
+            ledger, _ = store.tracks.track_play_ledger(recording)
+            recorded, = [row for row in ledger if row['kind'] == 'play' and row['video_id'] == event['video_id']]
+            assert recorded['is_generated'] == int(scenario == 'generated')
     else:
         assert events == []
         assert store.settings.get_setting("last_plays_sync_at") is None

@@ -106,8 +106,8 @@ def test_slow_analytics_do_not_block_foreground_writes(library, monkeypatch, rep
     connections, timed_out = [], []
     original = store._make_reader
 
-    def make_reader():
-        reader = original()
+    def make_reader(**options):
+        reader = original(**options)
         connections.append(reader.conn)
 
         def trace(sql):
@@ -171,8 +171,8 @@ def test_chart_sections_allow_commits_between_queries(library, monkeypatch, char
     store, account, _ = library
     original, changed = AnalyticsQueries.ticker, []
 
-    def ticker(reader, dimension, periods):
-        result = original(reader, dimension, periods)
+    def ticker(reader, dimension, periods, playlist_sessions):
+        result = original(reader, dimension, periods, playlist_sessions)
         if not changed:
             changed.append(True)
             store.tracks.upsert_track('late', 'Later', 'Later artist', None, 180)

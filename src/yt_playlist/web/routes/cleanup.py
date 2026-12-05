@@ -48,8 +48,6 @@ def build(ctx) -> APIRouter:
             "empties": empties, "tiny": tiny, "kinds": kinds,
             "identities": {i.id: i.label for i in identities},
             "n_playlists": len(playlists),
-            "n_identities": len(identities),
-            "n_groups": len(groups), "n_near": len(near_pairs), "n_overlaps": len(overlaps),
             "hidden": hidden, "ignored": ignored,
             "ignored_empty": ignored_empty, "ignored_tiny": ignored_tiny, "ignored_merges": ignored_merges,
             "flash": request.query_params.get("flash"),

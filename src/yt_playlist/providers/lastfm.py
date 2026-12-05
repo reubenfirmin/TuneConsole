@@ -1,11 +1,10 @@
-"""Last.fm enrichment: pin a clean genre from a track's (or artist's) top tags.
+"""Last.fm track enrichment uses only that track's genre tags.
 
 Last.fm has dense, crowd-sourced tags where MusicBrainz genres are sparse, but the tags are noisy
-(moods, decades, "seen live"...). We match them against genres.py's whitelist and take the highest-
-count tag that is a recognized genre. Year comes from a year tag or the album page's Release Date.
-Matching stays here; credentials, transport, caching and retry admission belong to LastFmIAO.
+(moods, decades, "seen live"...). This adapter returns the ranked track tags; the waterfall
+maps and selects genres. Year comes from a year tag or the album page's Release Date.
 
-Needs a (free) Last.fm API key: set $LASTFM_API_KEY, or `lastfm_api_key = "..."` in config.toml.
+Needs a Last.fm API key: set $LASTFM_API_KEY, or `lastfm_api_key = "..."` in config.toml.
 """
 import logging
 import re
@@ -15,7 +14,7 @@ from yt_playlist.integrations.base import CredentialedAccessState, IntegrationUn
 from yt_playlist.controllers.access_configuration import AccessConfiguration, resolve
 from yt_playlist.integrations.lastfm import LastFmIAO, TIMEOUT_S
 from yt_playlist.providers import descriptive_tags, genres
-from yt_playlist.util.matching import is_remix, normalize, recording_title
+from yt_playlist.util.matching import normalize, recording_title
 from yt_playlist.providers.base import EnrichmentResult
 from yt_playlist.util import net
 
@@ -47,28 +46,24 @@ def tripped() -> bool:
     return not _iao.availability().ready(_iao.now())
 
 
-def probe(track, store=None, key=None, *, matcher=None) -> EnrichmentResult:
-    """Read-only lookup: genre (and a year-ish tag/page year). Empty if no API key."""
+def probe(track, store=None, key=None) -> EnrichmentResult:
+    """Read-only lookup: ranked track tags and a year. Empty if no API key."""
     reason = provider_queries.deferred_reason(name, track)
     if reason:
         return EnrichmentResult(name, deferred_reason=reason)
     key = key or api_key(store)
     if not key:
         return EnrichmentResult("lastfm", {})
-    if matcher is None and store is not None:
-        matcher = genres.snapshot(store)
     observations = []
     credits = []
     with access(store):
-        genre, year = enrich(track["title"], track["artist"], key, observations=observations, matcher=matcher, credits=credits)
+        tags, year = enrich(track["title"], track["artist"], key, observations=observations, credits=credits)
     fields = {}
     if credits:
         fields['artist_credits'] = credits
-    if genre:
-        fields["genre"] = genre
     if year:
         fields["year"] = year
-    return EnrichmentResult("lastfm", fields, tuple(observations))
+    return EnrichmentResult("lastfm", fields, tuple(observations), genre_tags=tuple(tags))
 
 
 def _get(params, *, timeout=TIMEOUT_S):
@@ -126,10 +121,10 @@ def artist_genre(artist, key, *, matcher=None):
     return lastfm_artist_genre(policy, _get, artist, key, matcher=matcher)
 
 
-def enrich(title, artist, key, *, observations=None, matcher=None, credits=None):
-    """Return (genre, year) from Last.fm. One track.getInfo gives the tags (genre, via the whitelist)
-    and the canonical page URL; the release year is read off that page's metadata (Last.fm exposes it
-    as primary metadata, not in the API). Genre falls back to artist tags; year to a year-like tag."""
+def enrich(title, artist, key, *, observations=None, credits=None):
+    """Return (ranked track tags, year) from Last.fm. One track.getInfo gives the tags
+    and the canonical page URL. When getInfo has no track tags, getTopTags checks
+    that same track; the release year is read from the album page or a year tag."""
     from types import SimpleNamespace
     from yt_playlist.controllers.provider_acquisition import lastfm_enrich
     def project_with_credit(*args, **kwargs):
@@ -139,11 +134,11 @@ def enrich(title, artist, key, *, observations=None, matcher=None, credits=None)
             credits.extend(entities([result['credit']], 'musicbrainz', identity='mbid'))
         return result
     policy = SimpleNamespace(_record_failure=_record_failure, logger=logger, project=project_with_credit,
-                             project_artist=project_artist, _page_release_year=_page_release_year)
-    return lastfm_enrich(policy, _get, _fetch_text, title, artist, key, observations=observations, matcher=matcher)
+                             project_top_tags=project_top_tags, _page_release_year=_page_release_year)
+    return lastfm_enrich(policy, _get, _fetch_text, title, artist, key, observations=observations)
 
 
-def project(info, title, artist, *, observations=None, matcher=None):
+def project(info, title, artist, *, observations=None):
     """Project supplied track information and attributable matching evidence."""
     track = (info or {}).get("track") or {}
     credit = track.get('artist') or {}
@@ -153,20 +148,26 @@ def project(info, title, artist, *, observations=None, matcher=None):
              'title_artist_match': bool(recording_title(track.get('name')) == recording_title(title)
                                        and normalize(credit.get('name')) == normalize(artist)
                                        and normalize(artist))}
-    descriptive_tags.retain(observations, scope='recording',
-        entity_id=track.get('mbid') or track.get('url'), tags=_tags(track),
-        source_path='track.getinfo:track.toptags', match_evidence=match)
     track_tags = _tag_names(track)   # _tag_names guards the single-tag-as-dict case the API returns
-    return {'genre': genres.pick_genre(track_tags, matcher), 'year': _year_from_tags(track_tags),
-            'album_url': (track.get('album') or {}).get('url'), 'match': match, 'credit': credit}
+    if track_tags and match['title_artist_match']:
+        descriptive_tags.retain(observations, scope='recording',
+            entity_id=track.get('mbid') or track.get('url'), tags=_tags(track),
+            source_path='track.getinfo:track.toptags', match_evidence=match)
+    return {'genre_tags': track_tags if match['title_artist_match'] else [],
+            'year': _year_from_tags(track_tags) if match['title_artist_match'] else None,
+            'album_url': (track.get('album') or {}).get('url'), 'match': match, 'credit': credit,
+            'entity_id': track.get('mbid') or track.get('url')}
 
 
-def project_artist(tags, track, *, observations=None, matcher=None):
-    if track['match']['title_artist_match']:
-        descriptive_tags.retain(observations, scope='artist',
-            entity_id=track['credit'].get('mbid') or track['credit'].get('url'), tags=_tags(tags),
-            source_path='artist.gettoptags:toptags', match_evidence=track['match'])
-    return genres.pick_genre(_tag_names(tags), matcher)
+def project_top_tags(payload, track, *, observations=None):
+    """Retain only tags for the recording verified by track.getInfo."""
+    if not track['match']['title_artist_match']:
+        return []
+    tags = _tags(payload)
+    if tags:
+        descriptive_tags.retain(observations, scope='recording', entity_id=track['entity_id'],
+            tags=tags, source_path='track.gettoptags:toptags', match_evidence=track['match'])
+    return _tag_names(payload)
 
 
 def tag_top_artists(tag, key, limit=25):

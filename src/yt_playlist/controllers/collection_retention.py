@@ -3,6 +3,7 @@ import sqlite3
 
 from yt_playlist.core.activity import work_budget, WorkBudgetExceeded
 from yt_playlist.core.collection_candidates import CollectionCandidates
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos.collection_retention import OwnershipScan
 
 
@@ -24,6 +25,10 @@ class CollectionCollector:
         if not self.files.batch:
             self.files.batch = None
             return 0
+        return self._collect(repository)
+
+    @finalizer
+    def _collect(self, repository):
         with repository.reservation() as active:
             if not active:
                 return 0

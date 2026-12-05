@@ -5,6 +5,7 @@ import time
 import uuid
 
 from yt_playlist.core import embeddings
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class Embeddings:
@@ -14,6 +15,7 @@ class Embeddings:
     def retained(self):
         return self.files.retained()
 
+    @finalizer
     def discard_history_models(self):
         return self.repository.delete_spaces(('collaborative',), None)
 
@@ -69,6 +71,7 @@ class Embeddings:
             files = self.files.write(kind, size, values)
         return embeddings.Publication(name, model_version, tuple(admitted), tuple(retracted), replace, now, size, files)
 
+    @finalizer
     def publish(self, publications):
         return self.repository.publish(publications)
 

@@ -1,4 +1,4 @@
-{# Shared by the playlist popup and On Air. Both use generating.js for motion and status. #}
+{# On Air and TV use generating.js for motion and status. #}
 <div class="gen-loader"{% if loader_radio|default(false) %}
      x-data="launchLoaderView(8)"
      x-effect="update({active: visible && launching, thumbs: launchTracks.map(song => song.thumbnail).filter(Boolean),

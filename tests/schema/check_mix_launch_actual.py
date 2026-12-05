@@ -1,17 +1,13 @@
 """Opt-in actual-library Mix POST with real workers and a controlled player."""
 import asyncio
-from dataclasses import replace
 from html.parser import HTMLParser
 import hashlib
 import json
-import logging
 from pathlib import Path
 import sys
 import threading
 import time
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
-from unittest.mock import patch
 
 import pytest
 import uvloop
@@ -41,7 +37,10 @@ class OfferedMixes(HTMLParser):
             return
         if 'gen-card-body' in classes:
             self.current.update(name=attrs.get('data-name', ''), recipe=attrs.get('data-recipe', ''))
-        if 'gen-row' in classes:
+            if 'data-tracks' in attrs:
+                self.current['tracks'] = json.loads(attrs['data-tracks'])
+                self.current['encoded_tracks'] = True
+        if 'gen-row' in classes and not self.current.get('encoded_tracks'):
             self.current['tracks'].append({key: attrs.get('data-' + attribute, '') for key, attribute in (
                 ('key', 'key'), ('video_id', 'vid'), ('title', 'title'), ('artist', 'artist'),
                 ('album', 'album'), ('thumbnail', 'thumb'))})
@@ -50,12 +49,15 @@ class OfferedMixes(HTMLParser):
         if tag == 'section' and self.current is not None:
             self.sections -= 1
             if not self.sections:
+                self.current.pop('encoded_tracks', None)
                 self.cards.append(self.current)
                 self.current = None
 
 
 async def exercise_mix(client, ctx, store, bridge, report):
+    from yt_playlist.controllers.playback_observations import account_for_brand
     from yt_playlist.library.sync import sync_identity
+    from yt_playlist.rec import choice_attribution, rec_params, recurring_choice_fit
 
     class Provider(FakeClient):
         def create_playlist(self, title, description):
@@ -66,8 +68,8 @@ async def exercise_mix(client, ctx, store, bridge, report):
             return playlist
 
     provider, frames = Provider(), []
-    account = store.accounts.get_master_account().id
-    ctx.client_provider = lambda: {account: provider}
+    account = store.accounts.get_master_account()
+    ctx.client_provider = lambda: {account.id: provider}
 
     async def send(frame):
         if frame.get('type') == 'navigate':
@@ -80,20 +82,36 @@ async def exercise_mix(client, ctx, store, bridge, report):
             bridge.resolve(frame['id'], 503, '{}')
 
     bridge.connect(send, asyncio.get_running_loop())
+    maintenance_at_offer = bool(getattr(store, '_evidence_maintenance', 0))
     before = time.monotonic()
-    response = await client.get('/')
+    response = await client.get('/', params={'panel': 'directions'})
     assert response.status_code == 200
     cards = [card for card in OfferedMixes(response.text).cards if card['tracks']]
-    report['mix_offer'] = {'seconds': time.monotonic() - before,
+    report['mix_offer'] = {'seconds': time.monotonic() - before, 'maintenance_at_offer': maintenance_at_offer,
                           'cards': [{'id': card['id'], 'tracks': len(card['tracks'])} for card in cards]}
     assert cards, 'The actual copied account did not render a playable prepared Mix'
     selected = cards[0]
+    recipes = [json.loads(card['recipe']) for card in cards]
+    assert all(recipe.get('opportunity_id') for recipe in recipes), {
+        'activity_paused': store.activity_paused,
+        'evidence_maintenance': getattr(store, '_evidence_maintenance', 0),
+        'offered': len(recipes),
+    }
+    opportunity = recipes[0]['opportunity_id']
+    options = [recipe['option_id'] for recipe in recipes]
+    assert len(set(options)) == 4
+    assert {recipe['opportunity_id'] for recipe in recipes} == {opportunity}
+    for option in options:
+        exposure = await client.post('/home/listening-response', json={
+            'opportunity_id': opportunity, 'option_id': option, 'kind': 'visible'})
+        assert exposure.status_code == 204
     for track in selected['tracks']:
         provider._catalog[track['video_id']] = _track(track['video_id'], track['title'], track['artist'])
     report['controls'] += (' Mix launch uses the actual rendered card with controlled provider '
-        'create/add/readback, a one-second create delay and simulated extension navigation. '
+        'create/add/readback, a one-second create delay, browser exposure requests for the '
+        'rendered cards, and controlled extension navigation and verified play reports. '
         'A real sync runs on a separate controlled account; no account unlocks or pause flags are reset.')
-    sync_account = store.accounts.upsert_account('Isolated Mix sync', None, False)
+    sync_account = store.accounts.upsert_account('Isolated Mix sync', 'isolated-mix-sync', False)
     sync_client = FakeClient(playlists=[{'playlistId': 'MIX_SYNC', 'title': 'Sync check', 'count': 2}],
         tracks={'MIX_SYNC': [_track('mix-sync-a', 'Sync A', 'Fixture'), _track('mix-sync-b', 'Sync B', 'Fixture')]})
     sync = asyncio.create_task(asyncio.to_thread(sync_identity, store, sync_account, sync_client, now=time.time()))
@@ -103,13 +121,11 @@ async def exercise_mix(client, ctx, store, bridge, report):
         'launch_id': 'isolated-actual-mix'}))
     probes = report['mix_probes'] = []
     while not pending.done():
-        for route in ('/home/generating', '/bridge/status', '/radio/status'):
+        for route in ('/bridge/status', '/radio/status'):
             at = time.monotonic()
             probe = await asyncio.wait_for(client.get(route), 3)
             probes.append({'path': route, 'seconds': time.monotonic() - at, 'status': probe.status_code})
             assert probe.status_code == 200
-            if route == '/home/generating':
-                assert 'data-generation-terminal' in probe.text
         assert time.monotonic() - started < 60
         await asyncio.sleep(.1)
     response = pending.result()
@@ -127,54 +143,74 @@ async def exercise_mix(client, ctx, store, bridge, report):
     assert bridge.now_playing['playlist_ytm_id'] == 'ISOLATED_MIX' and not bridge.now_playing['paused']
     report['mix_navigation'] = frames
     report['mix_queue'] = [track['videoId'] for track in provider._tracks['ISOLATED_MIX']]
+
+    saved_recipe = store.playlist_recipes.get_recipe('ISOLATED_MIX')
+    assert (saved_recipe.get('opportunity_id'), saved_recipe.get('option_id')) == (opportunity, options[0])
+    assert account_for_brand(store.accounts.get_accounts(), account.brand_account_id) == account.id
+    observations = ctx.bridge_observations()
+    accepted = report['mix_play_observations'] = []
+    first, next_track = selected['tracks'][:2]
+    observed_at = time.monotonic()
+    for track in (first, next_track):
+        received = observations.receive('live', {
+            'type': 'play', 'title': track['title'], 'artist': track['artist'], 'videoId': track['video_id'],
+            'playlist': 'ISOLATED_MIX', 'brandId': account.brand_account_id or '', 'brandKnown': True,
+            'videoVerified': True, 'metadataVerified': True, 'paused': False}, ctx.now_fn())
+        accepted.append(await asyncio.wrap_future(received))
+    assert accepted == [True, True]
+    ledger = store.rec_ledger.evidence()
+    playlist = store.collection.playback_source('ISOLATED_MIX')
+    assert playlist['kind'] == 'playlist'
+    prefix = f"mix:{playlist['id']}"
+    deadline = time.monotonic() + 150
+    while not ledger.get('response', f"{prefix}:track:{next_track['video_id']}"):
+        if time.monotonic() < deadline:
+            await asyncio.sleep(.25)
+            continue
+        pending = store.playback_feedback.pending()
+        report['pending_mix_attribution'] = {
+            'offer_saved': ledger.get('opportunity', opportunity) is not None,
+            'choice_saved': ledger.get('response', 'generate:ISOLATED_MIX:choice') is not None,
+            'start_saved': ledger.get('response', f'{prefix}:start') is not None,
+            'first_experience_saved': ledger.get('response', f"{prefix}:track:{first['video_id']}") is not None,
+            'player_observations_accepted': accepted, 'awaiting_playback_replay': store.playback_feedback.pending(),
+            'evidence_maintenance': bool(getattr(store, '_evidence_maintenance', 0)),
+            'maintenance_phase': getattr(store, '_evidence_phase', None),
+            'maintenance_progress': getattr(store, '_evidence_progress', None),
+            'capture_pending': pending, 'offer_pending': store.choice_capture.get(opportunity) is not None,
+        }
+        pytest.fail(f"Mix playback evidence did not settle: {report['pending_mix_attribution']}")
+    offer = ledger.get('opportunity', opportunity)
+    assert offer['recurring']['decision'] == 'mix_card'
+    assert set(offer['recurring']['options']) == set(options)
+    assert all(option['label'] and option['artwork'] for option in offer['recurring']['options'].values())
+    events = [row for row in ledger.records('response') if row['opportunity_id'] == opportunity]
+    events = choice_attribution.observed_responses(events, ctx.now_fn())
+    horizon = rec_params.get_param(store, 'choice_attribution_h') * 3600
+    visible, _, decisions = choice_attribution.trace(offer, events, horizon)
+    assert visible == set(options)
+    assert [(row['choice']['id'], row['option']['id'], row['shown']) for row in decisions] == [
+        ('generate:ISOLATED_MIX:choice', options[0], True)]
+    outcomes = decisions[0]['outcomes']
+    assert [row['details']['video_id'] for row in outcomes if row['kind'] == 'start'] == [first['video_id']]
+    assert [row['details']['video_id'] for row in outcomes if row['kind'] == 'experience'] == [
+        first['video_id'], next_track['video_id']]
+    now = ctx.now_fn()
+    scope = {'attribution': horizon, 'since': offer['at']}
+    autoplay_id = f"{prefix}:track:{next_track['video_id']}"
+    learned = recurring_choice_fit.observations([offer], events, now, **scope)
+    assert len(learned['mix_card']) == 1
+    assert learned['mix_card'][0].corroborated_at is not None
+    assert learned['radio_seed'] == learned['radio_switch'] == []
+    assert learned == recurring_choice_fit.observations(
+        [offer], [row for row in events if row['id'] != autoplay_id], now, **scope)
+    report['mix_attribution'] = {'visible_cards': len(visible), 'choices': len(decisions),
+                                 'linked_starts': 1, 'autoplay_experiences': 1,
+                                 'recurring_observations': {kind: len(rows) for kind, rows in learned.items()},
+                                 'saved_after_seconds': time.monotonic() - observed_at}
     return 'ISOLATED_MIX'
 
 
-def exercise_retained_mix(path):
-    """Challenge replacement with real offers after normal workers have drained."""
-    from yt_playlist.core.store import Store
-    from yt_playlist.rec import home_cards, home_prepared
-    import logging
-
-    report = {'controls': 'The held board and the single replacement card come from the copied library. '
-              'Only the replacement generation and assembly result are controlled.'}
-    store = Store(path)
-    try:
-        store.init_schema()
-        now = time.time()
-        previous = home_prepared.peek(store, now)
-        assert home_prepared.batch_complete(previous)
-        complete = next(menu for menu in previous['menus'] if home_prepared._complete_menu(menu))
-        proto = complete['protos'][0]
-        one_card = home_cards.CardsResult(**{**complete, 'protos': [proto],
-                                           'slots': [{'proto': proto, 'pool': None}]})
-        originals = {surface: store.rec_proposals.get_proposals(surface)
-                     for surface in (home_prepared.SURFACE, 'home_tuned')}
-        original_generation = home_prepared._proposal_generation
-        calls = []
-
-        def partial(service, request):
-            calls.append(len(one_card.protos))
-            return replace(one_card, epoch=request.epoch)
-
-        with patch.object(home_prepared, '_proposal_generation',
-                          lambda *a, **kw: original_generation(*a, **kw) + '-partial'), \
-                patch.object(home_cards.HomeCards, 'cards', partial):
-            assert home_prepared._prepare(store, now) is None
-        assert calls and all(count == 1 for count in calls)
-        assert originals == {surface: store.rec_proposals.get_proposals(surface) for surface in originals}
-        selected = home_prepared.peek(store, now + 1)
-        result = home_prepared.cards(store, selected, now + 1,
-            home_cards.HomeCards(store, home_prepared._NoJobs(), logging.getLogger(__name__)), record=False)
-        assert len(result.protos) >= 4
-        report.update(status='passed', selected_generation=selected['generation'],
-                      retained_cards=len(result.protos), partial_attempts=calls)
-    except BaseException as exc:
-        report.update(status='failed', error=repr(exc))
-        raise
-    finally:
-        report_file('/tmp/tuneconsole-649-actual-retention.json').write_text(json.dumps(report, indent=2) + '\n')
-        store.conn.close()
 
 
 @pytest.mark.parametrize('during_selection', [False, True])
@@ -284,7 +320,7 @@ def test_actual_library_mix_launch(request, tmp_path, monkeypatch):
     report = {'source': str(source), 'source_access': 'SQLite mode=ro; files read only',
               'python': sys.version, 'status': 'copying', 'source_hashes': {}}
     for name in ('web/routes/home_generation.py', 'web/routes/home.py', 'web/static/playlist-generation.js',
-                 'web/templates/generating.html', 'library/playlist_navigation.py'):
+                 'web/templates/playlist.html', 'library/playlist_navigation.py'):
         path = Path(__file__).resolve().parents[2] / 'src/yt_playlist' / name
         report['source_hashes'][name] = hashlib.sha256(path.read_bytes()).hexdigest()
     try:
@@ -298,7 +334,6 @@ def test_actual_library_mix_launch(request, tmp_path, monkeypatch):
                              launch_mix=exercise_mix, check_ownership=True))
         finally:
             asyncio.set_event_loop_policy(policy)
-        exercise_retained_mix(destination)
         report['status'] = 'passed'
     except BaseException as exc:
         report.update(status='failed', error=repr(exc))
@@ -376,61 +411,3 @@ def test_actual_library_ordinary_mix_replaces_an_excluded_lane(managed_library, 
                 assert [option['id'] for option in opportunity['options']] == replacement_options
     finally:
         report_file('/tmp/tuneconsole-1491-ordinary-eligibility.json').write_text(json.dumps(report, indent=2) + '\n')
-
-
-def test_actual_vibe_publishes_during_worker_state_updates(managed_library, monkeypatch):
-    from yt_playlist.core import activity, recording_selection
-    from yt_playlist.core.store import Store
-    from yt_playlist.library.vibe_composition import requests
-    from yt_playlist.rec import home_cache, home_cards
-
-    store = Store(managed_library)
-    work = activity.Activity()
-    entered, release = threading.Event(), threading.Event()
-    builds = []
-    report = {'preset': 'relax', 'builds': builds}
-    try:
-        store.init_schema()
-        assert recording_selection.prepare(store)
-        report['regular_schema'] = store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0]
-        report['recordings'] = store.conn.execute('SELECT count(*) FROM recordings').fetchone()[0]
-        compose = home_cards.HomeCards.cards
-
-        def overlapping(calculation, request):
-            build = {'seconds': None}
-            builds.append(build)
-            entered.set()
-            assert release.wait(30)
-            start = time.monotonic()
-            result = compose(calculation, request)
-            build.update(seconds=time.monotonic() - start, lanes=[card['lane'] for card in result.protos],
-                         preparing=result.preparing)
-            return result
-
-        monkeypatch.setattr(home_cards.HomeCards, 'cards', overlapping)
-        ctx = SimpleNamespace(store=store, work=work, now_fn=time.time, rec_worker=None,
-                              logger=logging.getLogger(__name__))
-        worker = requests(ctx)
-        launch = 'test-vibe-overlap-launch'
-        episode = 'test-vibe-overlap-episode'
-        assert store.radio_checkpoints.reserve_launch(launch, episode, seeded_recovery={
-            'launch_id': launch, 'episode_id': episode})
-        before = time.monotonic()
-        accepted, _ = worker.select(report['preset'], time.time())
-        assert entered.wait(30)
-        assert store.radio_checkpoints.update_seeded_dispatch(launch, 'ISOLATED_OVERLAP', started=True)
-        store.evidence_files.update_maintenance(pending=True, phase='checkpoint', checkpoint_after='test-vibe-overlap')
-        release.set()
-        assert work.wait(30)
-        report['seconds'] = time.monotonic() - before
-        report['state'] = worker.state()
-        assert report['state'] == {**accepted, 'phase': 'ready'}
-        assert len(builds) == 1
-        menu = home_cache.read(store, 'home_tuned')['menus'][0]
-        assert len(menu['protos']) >= 4
-        assert {card['recipe']['vibe'] for card in menu['protos']} == {report['preset']}
-    finally:
-        release.set()
-        work.wait(30)
-        report_file('/tmp/tuneconsole-1432-vibe-overlap.json').write_text(json.dumps(report, indent=2) + '\n')
-        store.conn.close()

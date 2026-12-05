@@ -3,7 +3,8 @@ import hashlib
 import json
 from contextlib import nullcontext
 
-from yt_playlist.core import evidence_contract, playback_bindings
+from yt_playlist.core import evidence_contract
+from yt_playlist.repos import playback_bindings
 from yt_playlist.core.choice_checkpoints import validate as validate_checkpoint
 from yt_playlist.core.evidence_inventory import Inventory
 from yt_playlist.core.evidence_ledger import EvidenceConflict
@@ -11,6 +12,7 @@ from yt_playlist.core.evidence_paths import MAX_BYTES, record_key, record_id, ma
 from yt_playlist.core.evidence_record_files import EvidenceRecordFiles
 from yt_playlist.core.evidence_retirement import Retirements, BATCH
 from yt_playlist.core import fao
+from yt_playlist.core.worker_coordinator import finalize
 
 
 class EvidenceLedger:
@@ -29,7 +31,14 @@ class EvidenceLedger:
         self.files.byte_budget = value
 
     def project_opportunity(self, value):
-        return self.opportunity_projection(value) if self.opportunity_projection else value
+        value = self.opportunity_projection(value) if self.opportunity_projection else value
+        if value and value.get('album_pool'):
+            from yt_playlist.core.album_choice_capture import expand
+            captured = self.get('artifact', value['album_pool'])
+            if captured is None:
+                raise ValueError('Offered album pool is no longer retained')
+            value = {**value, 'options': expand(value['options'], captured)}
+        return value
 
     def _view(self, keys=None):
         return self.files.with_references(self.repository.references(keys))
@@ -110,38 +119,46 @@ class EvidenceLedger:
         encoded = {key: evidence_contract.canonical(value) for key, value in records.items()}
         if any(not 0 < len(data) <= MAX_BYTES for data in encoded.values()):
             raise ValueError('Listening evidence exceeds its record byte budget')
-        # The existing domain publication lock serializes immutable identity and
-        # capacity decisions. No file operation runs inside either SQL unit.
-        with self.files._budget() as budget:
-            previous = self.repository.references([*records, *dependencies])
-            files = self.files.with_references(previous)
-            missing = {}
-            for record, data in encoded.items():
-                path = files._path(*record)
-                if path.is_file():
-                    if files._read_bytes(path) != data:
-                        raise EvidenceConflict(f'Conflicting {record[0]} evidence: {record[1]}')
-                else:
-                    missing[record] = hashlib.sha256(data).hexdigest(), len(data)
-            if key not in missing:
-                return files.put(kind, identity, value, artifact=artifact, _budget_state=budget)
-            reserved = self.repository.reserve(missing)
-            files = self.files.with_references({**previous, **reserved})
-            result = files.put(kind, identity, value, artifact=artifact, _budget_state=budget)
-            if kind == 'response' and playback_bindings.coordinates(value) is not None:
-                self.repository.complete(reserved, previous, playback=value)
+        previous = self.repository.references([*records, *dependencies])
+        files = self.files.with_references(previous)
+        missing = {}
+        for record, data in encoded.items():
+            path = files._path(*record)
+            if path.is_file():
+                if files._read_bytes(path) != data:
+                    raise EvidenceConflict(f'Conflicting {record[0]} evidence: {record[1]}')
             else:
-                self.repository.complete(reserved, previous)
-            return result
+                missing[record] = hashlib.sha256(data).hexdigest(), len(data)
+        if key not in missing:
+            with self.files._budget() as budget:
+                return files.put(kind, identity, value, artifact=artifact, _budget_state=budget)
+        # Never hold the file-capacity lock while waiting for the writer: another
+        # publication may need that same lock. SQL completion checks the exact
+        # previous identities after the immutable bytes have been published.
+        reserved = finalize(self.repository.reserve, missing)
+        files = self.files.with_references({**previous, **reserved})
+        with self.files._budget() as budget:
+            result = files.put(kind, identity, value, artifact=artifact, _budget_state=budget)
+        finalize(self.repository.complete, reserved, previous,
+            **({'playback': value} if kind == 'response' and playback_bindings.coordinates(value) is not None else {}))
+        return result
 
-    def maintain(self, *args, pending_protection=None, retire_references=None, progress=None, **kwargs):
+    def maintain(self, *args, pending_protection=None, retire_references=None, progress=None,
+                 should_yield=None, **kwargs):
         with self.files._budget() as budget:
             files = self._view()
             files.inventory_path = maintenance_path(self.directory, 1, 'inventory')
             files.retirement_path = maintenance_path(self.directory, 1, 'retirements')
-            inventory = Inventory(files, progress=progress).scan()
-            projected = {entry['data']['id']: self.project_opportunity(entry['data'])
-                         for path, entry in inventory.items() if files.path_kind(path) == 'opportunity'}
+            inventory = Inventory(files, progress=progress).scan(should_yield=should_yield)
+            if inventory is None:
+                return {'deferred': True}
+            projected = {}
+            for path, entry in inventory.items():
+                if files.path_kind(path) == 'opportunity':
+                    if should_yield is not None and should_yield():
+                        return {'deferred': True}
+                    row = entry['data']
+                    projected[row['id']] = self.project_opportunity(row)
             files.opportunity_projection = lambda row: projected.get(row['id']) if row is not None else None
             protection = pending_protection() if pending_protection is not None else nullcontext(((), ()))
             with protection as pending:

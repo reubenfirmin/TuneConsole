@@ -8,6 +8,7 @@ import pytest
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.core.store import Store
+from yt_playlist.core.activity import Activity
 from yt_playlist.controllers.playback_observations import player_snapshot
 from yt_playlist.library.generated_composition import commands
 from yt_playlist.web.first_sounds import FirstSounds, _saved_position
@@ -30,7 +31,7 @@ def setup_stream(store, monkeypatch):
                            title=f'Song {i}', artist='Artist', duration=200))
     result = commands(store, 1).create('First sounds', tracks, client=client, account_id=identity)
     ctx = SimpleNamespace(store=store, client_provider=lambda: {identity: client}, now_fn=lambda: 10,
-                          bridge=SimpleNamespace(), work=SimpleNamespace(accepting=True))
+                          bridge=SimpleNamespace(), work=Activity())
     stream = FirstSounds(ctx)
     stream.begin(result)
     playing = {'playlist_ytm_id': result['new_ytm'], 'video_id': 'v0', 'paused': False}
@@ -131,7 +132,7 @@ def test_external_playlist_edit_settles_across_heartbeats_without_overwriting_it
     writes = list(client.added)
     clock = [100.0]
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
-    ctx.work.start_thread = lambda action, **options: action()
+    ctx.work.start_worker = lambda action, **options: action()
 
     stream.prepare()
     assert not stream.state['stopped']
@@ -183,14 +184,14 @@ def test_native_counterpart_continues_only_its_confirmed_saved_slot(file_backed_
     snapshot = player_snapshot(frame)
     requests = []
 
-    async def request_control(payload):
+    def request_control(payload):
         requests.append(payload)
         return 200, json.dumps({'ok': True, 'player': {
             'video_id': 'changed' if case == 'stale-slot' else actual,
             'playlist_ytm_id': playlist, 'paused': False, 'position': 12}, 'playback_synced': False})
 
     ctx.bridge = SimpleNamespace(connected=True, now_playing=snapshot,
-        now_playing_seen_at=time.monotonic(), request_control=request_control)
+        now_playing_seen_at=time.monotonic(), request_control_sync=request_control)
     stream.playback = RadioPlayback(ctx.bridge)
     store.tracks.upsert_track('v3', 'Song 3', 'Artist', duration_s=200, available=True)
     stream.maintain()
@@ -198,19 +199,19 @@ def test_native_counterpart_continues_only_its_confirmed_saved_slot(file_backed_
     assert [row['videoId'] for row in client.get_playlist(playlist)['tracks']] == expected
     assert [track['video_id'] for track in stream.state['tracks']] == expected
     assert requests[-1]['videoIds'] == expected
-    assert ctx.bridge.now_playing == snapshot  # Actual upload and position stay intact.
+    assert ctx.bridge.now_playing == snapshot  # Actual video and position stay intact.
     assert store.settings.get_setting('radio_current_session') is None
 
 
 @pytest.mark.parametrize(('item', 'expected'), [
     ({'video_id': 'planned', 'index': 2}, 2),
-    ({'video_id': 'planned'}, -1),  # Repeated uploads need a proven occurrence.
+    ({'video_id': 'planned'}, -1),  # Repeated videos need a proven occurrence.
     ({'video_id': 'planned', 'index': 1}, -1),
     ({'video_id': 'planned', 'index': True}, -1),
     ({'video_id': 'planned', 'index': 3}, -1),
-    ({'video_id': 'native'}, 1),  # Older endpoints can identify a unique saved upload.
+    ({'video_id': 'native'}, 1),  # Older endpoints can identify a unique saved video.
 ])
-def test_saved_slot_precedes_an_actual_upload_elsewhere_in_the_playlist(item, expected):
+def test_saved_slot_precedes_an_actual_video_elsewhere_in_the_playlist(item, expected):
     tracks = [{'video_id': video} for video in ['planned', 'native', 'planned']]
     player = {'video_id': 'native', 'playlist_ytm_id': 'PL'}
     playing = {**player, 'queue_item': {**item, 'playlist': 'PL'}}

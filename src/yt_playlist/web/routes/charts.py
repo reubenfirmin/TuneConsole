@@ -1,11 +1,10 @@
 """Analytics resources: decode inputs, call complete queries, render supplied facts."""
-from zoneinfo import ZoneInfoNotFoundError
-
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from yt_playlist.library.analytics_composition import queries
 from yt_playlist.web import analytics_views as views
+from yt_playlist.web.commands import journal_endpoint
 from yt_playlist.web.analytics_views import more_albums as _more_albums
 from yt_playlist.rec.ticker import periods as _ticker_periods
 
@@ -21,6 +20,7 @@ def build(ctx) -> APIRouter:
     listening_enabled = listening_charts_enabled()
 
     @router.post('/charts/listening-impressions')
+    @journal_endpoint
     async def listening_impressions(request: Request):
         if not listening_enabled:
             return Response(status_code=404)
@@ -54,17 +54,6 @@ def build(ctx) -> APIRouter:
         return Response(encoded, media_type='application/json',
                         headers={'Cache-Control': 'private, max-age=31536000, immutable'})
 
-    @router.post('/charts/listening-timezone')
-    async def listening_timezone(request: Request):
-        if not listening_enabled:
-            raise HTTPException(404)
-        try:
-            body = await request.json()
-            name = commands.timezone(body.get('timezone') if isinstance(body, dict) else None)
-        except (ValueError, ZoneInfoNotFoundError):
-            raise HTTPException(422, 'Choose a valid IANA timezone.')
-        return JSONResponse({'timezone': name}, status_code=202)
-
     @router.get('/charts')
     def charts_page(request: Request):
         requested = request.query_params.get('view')
@@ -88,8 +77,15 @@ def build(ctx) -> APIRouter:
 
     @router.get('/artist')
     def artist_page(request: Request):
-        facts = commands.artist((request.query_params.get('name') or '').strip(),
-            (request.query_params.get('browse') or '').strip() or None, request.query_params.get('artist_id'))
+        artist_id = request.query_params.get('artist_id')
+        name = (request.query_params.get('name') or '').strip()
+        if (artist_id or '').startswith('local-'):
+            artist = request.app.state.local_music.catalog['artists'].get(artist_id)
+            if artist is None:
+                raise HTTPException(404, 'Artist not found')
+            name, artist_id = artist['artist'], None
+        facts = commands.artist(name,
+            (request.query_params.get('browse') or '').strip() or None, artist_id)
         if facts is None:
             raise HTTPException(status_code=404, detail='no artist specified')
         return templates.TemplateResponse(request, 'artist.html', views.artist(facts))

@@ -10,7 +10,7 @@
       ],
       "buildsystem": "simple",
       "build-commands": [
-        "pip3 install --no-index --no-deps --no-build-isolation --ignore-installed --find-links=file://${PWD} --prefix=${FLATPAK_DEST} annotated-doc==0.0.4 annotated-types==0.7.0 anyio==4.14.0 certifi==2026.6.17 charset-normalizer==3.4.7 click==8.4.1 dbus-next==0.2.3 fastapi==0.137.2 h11==0.16.0 httptools==0.8.0 idna==3.18 jinja2==3.1.6 markupsafe==3.0.3 numpy==2.4.6 pillow==12.3.0 pydantic==2.13.4 pydantic-core==2.46.4 python-dotenv==1.2.2 python-multipart==0.0.32 pyyaml==6.0.3 rapidfuzz==3.14.5 requests==2.34.2 scipy==1.18.1 starlette==1.3.1 threadpoolctl==3.7.0 typing-extensions==4.15.0 typing-inspection==0.4.2 urllib3==2.7.0 uvicorn==0.49.0 uvloop==0.22.1 watchfiles==1.2.0 websockets==16.0 ytmusicapi==1.12.3"
+        "pip3 install --no-index --no-deps --no-build-isolation --ignore-installed --find-links=file://${PWD} --prefix=${FLATPAK_DEST} annotated-doc==0.0.4 annotated-types==0.7.0 anyio==4.14.0 attrs==26.1.0 certifi==2026.6.17 cffi==2.1.1 charset-normalizer==3.4.7 click==8.4.1 cryptography==50.0.2 dbus-next==0.2.3 fastapi==0.137.2 h11==0.16.0 httpcore==1.0.9 httpcore2==2.16.2 httptools==0.8.0 httpx==0.28.1 httpx2==2.16.2 idna==3.18 jinja2==3.1.6 jsonschema==4.26.0 jsonschema-specifications==2025.9.1 markupsafe==3.0.3 mcp==2.3.0 mcp-types==2.3.0 numpy==2.4.6 opentelemetry-api==1.45.2 pillow==12.3.0 pycparser==3.12 pydantic==2.13.4 pydantic-core==2.46.4 pyjwt==2.15.1 python-dotenv==1.2.2 python-multipart==0.0.32 pyyaml==6.0.3 rapidfuzz==3.14.5 referencing==0.37.0 requests==2.34.2 rpds-py==2026.9.1 scipy==1.18.1 sse-starlette==3.7.1 starlette==1.3.1 threadpoolctl==3.7.0 truststore==0.10.5 typing-extensions==4.15.0 typing-inspection==0.4.2 urllib3==2.7.0 uvicorn==0.49.0 uvloop==0.22.1 watchfiles==1.2.0 websockets==16.0 ytmusicapi==1.12.4"
       ],
       "sources": [
         {
@@ -33,9 +33,21 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/64/b4/17d4b0b2a2dc85a6df63d1157e028ed19f90d4cd97c36717afef2bc2f395/attrs-26.1.0-py3-none-any.whl",
+          "sha256": "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309",
+          "dest-filename": "attrs-26.1.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/ef/2f/c5464532e965badff2f4c4c1a3a83f5697f0d7c407ed0cda44aaa99bb451/certifi-2026.6.17-py3-none-any.whl",
           "sha256": "2227dcbaafe0d2f59279d1762ddddc37783ed4354594f194ffc31d20f41fc3db",
           "dest-filename": "certifi-2026.6.17-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/95/95/86342356ff5953b3fb06f7ef7c5bee212d45e770abc7218d451b9148313c/cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "sha256": "a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2",
+          "dest-filename": "cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
         },
         {
           "type": "file",
@@ -48,6 +60,12 @@
           "url": "https://files.pythonhosted.org/packages/c7/0d/67e5b4109ea4a837e80daa87c2c696711955e40449a97e8926672534def2/click-8.4.1-py3-none-any.whl",
           "sha256": "482be17c6991b8c19c5429a1e995d9b0efdbb63172824c41f99965dc0ade8ec2",
           "dest-filename": "click-8.4.1-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/1a/f1/b474e930c4d910328780e3940da76f5aa5cbc48ce1fc14e44d239d9ea9db/cryptography-50.0.2-cp311-abi3-manylinux_2_28_x86_64.whl",
+          "sha256": "4061c0079120205fb760c58acab6443e217307dcf05e3702cf970e0689972856",
+          "dest-filename": "cryptography-50.0.2-cp311-abi3-manylinux_2_28_x86_64.whl"
         },
         {
           "type": "file",
@@ -69,9 +87,33 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl",
+          "sha256": "2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55",
+          "dest-filename": "httpcore-1.0.9-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/2a/e8/009c347feac27f8960605aa98d55ed263b5870dd4fd80b82fd1d00d5716c/httpcore2-2.16.2-py3-none-any.whl",
+          "sha256": "16051ae2a42f776007543f32de9349a317b23d2cbb4e1456b4bac0e88b87419a",
+          "dest-filename": "httpcore2-2.16.2-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/2e/1b/46f1cecf06b9bbde8e4b8c88034ac7908989e5ff7a3a388ef38392949c1f/httptools-0.8.0-cp313-cp313-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl",
           "sha256": "eb3028cca2fc0a6d720e52ef61d8ebb62fcbfeb1de56874546d858d3f25a26b7",
           "dest-filename": "httptools-0.8.0-cp313-cp313-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl",
+          "sha256": "d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad",
+          "dest-filename": "httpx-0.28.1-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/77/de/8c4306a3d6aa2495111986addf33a9e561eff4c47552e4c4b9251160d0ad/httpx2-2.16.2-py3-none-any.whl",
+          "sha256": "f05c13aade4c45dbf1c9060647a1058f0acad62398fad96e741269edb33d46f5",
+          "dest-filename": "httpx2-2.16.2-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -87,9 +129,33 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/69/90/f63fb5873511e014207a475e2bb4e8b2e570d655b00ac19a9a0ca0a385ee/jsonschema-4.26.0-py3-none-any.whl",
+          "sha256": "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce",
+          "dest-filename": "jsonschema-4.26.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl",
+          "sha256": "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe",
+          "dest-filename": "jsonschema_specifications-2025.9.1-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/a9/21/9b05698b46f218fc0e118e1f8168395c65c8a2c750ae2bab54fc4bd4e0e8/markupsafe-3.0.3-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
           "sha256": "ccfcd093f13f0f0b7fdd0f198b90053bf7b2f02a3927a30e63f3ccc9df56b676",
           "dest-filename": "markupsafe-3.0.3-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl",
+          "sha256": "dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377",
+          "dest-filename": "mcp-2.3.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl",
+          "sha256": "968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d",
+          "dest-filename": "mcp_types-2.3.0-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -99,9 +165,21 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/a9/2d/610db864d7513158cebb8f36cc88e67e73bd6c7aa1905ef18d89e1281c81/opentelemetry_api-1.45.2-py3-none-any.whl",
+          "sha256": "2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34",
+          "dest-filename": "opentelemetry_api-1.45.2-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/f7/62/de5bdd77d935331f4f802edc11e4d82950f642caad6cb2f949837b8560e2/pillow-12.3.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
           "sha256": "0847a763afefb695bc912d7c131e7e0632d4edc1d8698f58ddabec8e46b8b6d3",
           "dest-filename": "pillow-12.3.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl",
+          "sha256": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e",
+          "dest-filename": "pycparser-3.12-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -114,6 +192,12 @@
           "url": "https://files.pythonhosted.org/packages/07/f8/41db9de19d7987d6b04715a02b3b40aea467000275d9d758ffaa31af7d50/pydantic_core-2.46.4-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
           "sha256": "9551187363ffc0de2a00b2e47c25aeaeb1020b69b668762966df15fc5659dd5a",
           "dest-filename": "pydantic_core-2.46.4-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/50/ca/44de4e75f8aadc457f0634be3b542815078ded46dca30efb960edeecad6e/pyjwt-2.15.1-py3-none-any.whl",
+          "sha256": "42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193",
+          "dest-filename": "pyjwt-2.15.1-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -141,15 +225,33 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl",
+          "sha256": "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231",
+          "dest-filename": "referencing-0.37.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl",
           "sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0",
           "dest-filename": "requests-2.34.2-py3-none-any.whl"
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/a0/36/76fab39973ee11e7f9f357c55138197bb01c86f6502cb76487e3b4f42db0/rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+          "sha256": "7868b85224291c6cb6759f9b5adb9745f486d226f62b16a614dd5a2a5ab2b35b",
+          "dest-filename": "rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/41/48/6450ed9243315322bbc19ac57b9b70d66a20bf1d38d124c96bc4bf6af9ea/scipy-1.18.1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
           "sha256": "fdaf5ea890a6183d0565f51a61799d67081bd5b1cf03c5f4b3fd3732108625c9",
           "dest-filename": "scipy-1.18.1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/78/4d/6b0380b7dbb965b84c3368c0bfd85aa6ba1b9b825e9b8f42b8643efbab11/sse_starlette-3.7.1-py3-none-any.whl",
+          "sha256": "c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f",
+          "dest-filename": "sse_starlette-3.7.1-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -162,6 +264,12 @@
           "url": "https://files.pythonhosted.org/packages/43/3f/f88a53f60a472b46f4023f56d204dd7de33d34c5d2acbfa0d70a674e639e/threadpoolctl-3.7.0-py3-none-any.whl",
           "sha256": "cd8b60b5641b45c67bbf73c64c843235fc2d8a480c87389f52f5dbee893b86be",
           "dest-filename": "threadpoolctl-3.7.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl",
+          "sha256": "9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c",
+          "dest-filename": "truststore-0.10.5-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -207,9 +315,9 @@
         },
         {
           "type": "file",
-          "url": "https://files.pythonhosted.org/packages/29/ad/6d471ea9d81e1f59a4d01badda21e7f3f508b94ed171c677b6547b292f73/ytmusicapi-1.12.3-py3-none-any.whl",
-          "sha256": "f65db840907a43ca23b29bd563951a1e390fbe2089d7aa4ddbe2043824b2acd9",
-          "dest-filename": "ytmusicapi-1.12.3-py3-none-any.whl"
+          "url": "https://files.pythonhosted.org/packages/ac/36/dcd31faf354db266171a869ddc0026d568c801312f5fea790ebfb2e9bf68/ytmusicapi-1.12.4-py3-none-any.whl",
+          "sha256": "6f2dd849f76850c8053cd40ecd7ae26e1195c0874463784a5203158a1ac453b0",
+          "dest-filename": "ytmusicapi-1.12.4-py3-none-any.whl"
         }
       ]
     },
@@ -220,7 +328,7 @@
       ],
       "buildsystem": "simple",
       "build-commands": [
-        "pip3 install --no-index --no-deps --no-build-isolation --ignore-installed --find-links=file://${PWD} --prefix=${FLATPAK_DEST} annotated-doc==0.0.4 annotated-types==0.7.0 anyio==4.14.0 certifi==2026.6.17 charset-normalizer==3.4.7 click==8.4.1 dbus-next==0.2.3 fastapi==0.137.2 h11==0.16.0 httptools==0.8.0 idna==3.18 jinja2==3.1.6 markupsafe==3.0.3 numpy==2.4.6 pillow==12.3.0 pydantic==2.13.4 pydantic-core==2.46.4 python-dotenv==1.2.2 python-multipart==0.0.32 pyyaml==6.0.3 rapidfuzz==3.14.5 requests==2.34.2 scipy==1.18.1 starlette==1.3.1 threadpoolctl==3.7.0 typing-extensions==4.15.0 typing-inspection==0.4.2 urllib3==2.7.0 uvicorn==0.49.0 uvloop==0.22.1 watchfiles==1.2.0 websockets==16.0 ytmusicapi==1.12.3"
+        "pip3 install --no-index --no-deps --no-build-isolation --ignore-installed --find-links=file://${PWD} --prefix=${FLATPAK_DEST} annotated-doc==0.0.4 annotated-types==0.7.0 anyio==4.14.0 attrs==26.1.0 certifi==2026.6.17 cffi==2.1.1 charset-normalizer==3.4.7 click==8.4.1 cryptography==50.0.2 dbus-next==0.2.3 fastapi==0.137.2 h11==0.16.0 httpcore==1.0.9 httpcore2==2.16.2 httptools==0.8.0 httpx==0.28.1 httpx2==2.16.2 idna==3.18 jinja2==3.1.6 jsonschema==4.26.0 jsonschema-specifications==2025.9.1 markupsafe==3.0.3 mcp==2.3.0 mcp-types==2.3.0 numpy==2.4.6 opentelemetry-api==1.45.2 pillow==12.3.0 pycparser==3.12 pydantic==2.13.4 pydantic-core==2.46.4 pyjwt==2.15.1 python-dotenv==1.2.2 python-multipart==0.0.32 pyyaml==6.0.3 rapidfuzz==3.14.5 referencing==0.37.0 requests==2.34.2 rpds-py==2026.9.1 scipy==1.18.1 sse-starlette==3.7.1 starlette==1.3.1 threadpoolctl==3.7.0 truststore==0.10.5 typing-extensions==4.15.0 typing-inspection==0.4.2 urllib3==2.7.0 uvicorn==0.49.0 uvloop==0.22.1 watchfiles==1.2.0 websockets==16.0 ytmusicapi==1.12.4"
       ],
       "sources": [
         {
@@ -243,9 +351,21 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/64/b4/17d4b0b2a2dc85a6df63d1157e028ed19f90d4cd97c36717afef2bc2f395/attrs-26.1.0-py3-none-any.whl",
+          "sha256": "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309",
+          "dest-filename": "attrs-26.1.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/ef/2f/c5464532e965badff2f4c4c1a3a83f5697f0d7c407ed0cda44aaa99bb451/certifi-2026.6.17-py3-none-any.whl",
           "sha256": "2227dcbaafe0d2f59279d1762ddddc37783ed4354594f194ffc31d20f41fc3db",
           "dest-filename": "certifi-2026.6.17-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/37/6f/3b5ce4c3b2192d250f04908f2bfd91ef34552ec8f7716a5d4abdb8d67bb2/cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+          "sha256": "f16c709686a78c727bbbf059f92b0bf41c6fc60deec706d2dc19f529175a6125",
+          "dest-filename": "cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl"
         },
         {
           "type": "file",
@@ -258,6 +378,12 @@
           "url": "https://files.pythonhosted.org/packages/c7/0d/67e5b4109ea4a837e80daa87c2c696711955e40449a97e8926672534def2/click-8.4.1-py3-none-any.whl",
           "sha256": "482be17c6991b8c19c5429a1e995d9b0efdbb63172824c41f99965dc0ade8ec2",
           "dest-filename": "click-8.4.1-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/38/6b/61a3f8d8c5e1e49a6cddccafc4015cc1c0021360ab0acb4080e7a423644a/cryptography-50.0.2-cp311-abi3-manylinux_2_28_aarch64.whl",
+          "sha256": "f9f6143a8c75945eb960d9eb98905a441394abfa24afaae239d514ffb2586480",
+          "dest-filename": "cryptography-50.0.2-cp311-abi3-manylinux_2_28_aarch64.whl"
         },
         {
           "type": "file",
@@ -279,9 +405,33 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl",
+          "sha256": "2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55",
+          "dest-filename": "httpcore-1.0.9-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/2a/e8/009c347feac27f8960605aa98d55ed263b5870dd4fd80b82fd1d00d5716c/httpcore2-2.16.2-py3-none-any.whl",
+          "sha256": "16051ae2a42f776007543f32de9349a317b23d2cbb4e1456b4bac0e88b87419a",
+          "dest-filename": "httpcore2-2.16.2-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/77/00/258bfc0837221f81d9725c45f9b948a6a6b2994a147a4fb66e85100c668f/httptools-0.8.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
           "sha256": "88bdd940f2b5d487b4d032c6afa5489a7dc4694410d43de3c38c4fb3af0dc45d",
           "dest-filename": "httptools-0.8.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl",
+          "sha256": "d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad",
+          "dest-filename": "httpx-0.28.1-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/77/de/8c4306a3d6aa2495111986addf33a9e561eff4c47552e4c4b9251160d0ad/httpx2-2.16.2-py3-none-any.whl",
+          "sha256": "f05c13aade4c45dbf1c9060647a1058f0acad62398fad96e741269edb33d46f5",
+          "dest-filename": "httpx2-2.16.2-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -297,9 +447,33 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/69/90/f63fb5873511e014207a475e2bb4e8b2e570d655b00ac19a9a0ca0a385ee/jsonschema-4.26.0-py3-none-any.whl",
+          "sha256": "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce",
+          "dest-filename": "jsonschema-4.26.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl",
+          "sha256": "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe",
+          "dest-filename": "jsonschema_specifications-2025.9.1-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/00/07/575a68c754943058c78f30db02ee03a64b3c638586fba6a6dd56830b30a3/markupsafe-3.0.3-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
           "sha256": "133a43e73a802c5562be9bbcd03d090aa5a1fe899db609c29e8c8d815c5f6de6",
           "dest-filename": "markupsafe-3.0.3-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl",
+          "sha256": "dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377",
+          "dest-filename": "mcp-2.3.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl",
+          "sha256": "968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d",
+          "dest-filename": "mcp_types-2.3.0-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -309,9 +483,21 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/a9/2d/610db864d7513158cebb8f36cc88e67e73bd6c7aa1905ef18d89e1281c81/opentelemetry_api-1.45.2-py3-none-any.whl",
+          "sha256": "2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34",
+          "dest-filename": "opentelemetry_api-1.45.2-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/1f/01/e18aff37cb0b4aac47ac90f016d347a49aca667ef97f190b06ac2aabc928/pillow-12.3.0-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
           "sha256": "f7401aebd7f581d7f83a439d87d474999317ee099218e5ad25d125290990ba65",
           "dest-filename": "pillow-12.3.0-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl",
+          "sha256": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e",
+          "dest-filename": "pycparser-3.12-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -324,6 +510,12 @@
           "url": "https://files.pythonhosted.org/packages/03/d5/fd02da45b659668b05923b17ba3a0100a0a3d5541e3bd8fcc4ecb711309e/pydantic_core-2.46.4-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
           "sha256": "f027324c56cd5406ca49c124b0db10e56c69064fec039acc571c29020cc87c76",
           "dest-filename": "pydantic_core-2.46.4-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/50/ca/44de4e75f8aadc457f0634be3b542815078ded46dca30efb960edeecad6e/pyjwt-2.15.1-py3-none-any.whl",
+          "sha256": "42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193",
+          "dest-filename": "pyjwt-2.15.1-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -351,15 +543,33 @@
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl",
+          "sha256": "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231",
+          "dest-filename": "referencing-0.37.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl",
           "sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0",
           "dest-filename": "requests-2.34.2-py3-none-any.whl"
         },
         {
           "type": "file",
+          "url": "https://files.pythonhosted.org/packages/bd/b7/497e85768bf4e0d8ddbaa096a4cac31d1509251dee2728a8490aa367e0b5/rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+          "sha256": "457866b85daf5034296666168b84a69e0b2e89dc4f1af102b46f6448a60b9063",
+          "dest-filename": "rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"
+        },
+        {
+          "type": "file",
           "url": "https://files.pythonhosted.org/packages/e6/5f/4634e9d35c68496e4e34cb6946eafab044458e6cedab42b40b6588e475b6/scipy-1.18.1-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
           "sha256": "d416b16cccfd70fbf62400e84d0bb2f4e6af519a45557f1692c749b37f14b315",
           "dest-filename": "scipy-1.18.1-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/78/4d/6b0380b7dbb965b84c3368c0bfd85aa6ba1b9b825e9b8f42b8643efbab11/sse_starlette-3.7.1-py3-none-any.whl",
+          "sha256": "c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f",
+          "dest-filename": "sse_starlette-3.7.1-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -372,6 +582,12 @@
           "url": "https://files.pythonhosted.org/packages/43/3f/f88a53f60a472b46f4023f56d204dd7de33d34c5d2acbfa0d70a674e639e/threadpoolctl-3.7.0-py3-none-any.whl",
           "sha256": "cd8b60b5641b45c67bbf73c64c843235fc2d8a480c87389f52f5dbee893b86be",
           "dest-filename": "threadpoolctl-3.7.0-py3-none-any.whl"
+        },
+        {
+          "type": "file",
+          "url": "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl",
+          "sha256": "9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c",
+          "dest-filename": "truststore-0.10.5-py3-none-any.whl"
         },
         {
           "type": "file",
@@ -417,9 +633,9 @@
         },
         {
           "type": "file",
-          "url": "https://files.pythonhosted.org/packages/29/ad/6d471ea9d81e1f59a4d01badda21e7f3f508b94ed171c677b6547b292f73/ytmusicapi-1.12.3-py3-none-any.whl",
-          "sha256": "f65db840907a43ca23b29bd563951a1e390fbe2089d7aa4ddbe2043824b2acd9",
-          "dest-filename": "ytmusicapi-1.12.3-py3-none-any.whl"
+          "url": "https://files.pythonhosted.org/packages/ac/36/dcd31faf354db266171a869ddc0026d568c801312f5fea790ebfb2e9bf68/ytmusicapi-1.12.4-py3-none-any.whl",
+          "sha256": "6f2dd849f76850c8053cd40ecd7ae26e1195c0874463784a5203158a1ac453b0",
+          "dest-filename": "ytmusicapi-1.12.4-py3-none-any.whl"
         }
       ]
     }

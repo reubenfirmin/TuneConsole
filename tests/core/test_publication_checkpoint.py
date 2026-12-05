@@ -7,7 +7,6 @@ import pytest
 
 from yt_playlist.core import db_checkpoint, db_snapshot
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.rec import bundle_storage
 
 
 def publish_setting(store, key, value):
@@ -124,16 +123,12 @@ def test_projection_outputs_and_settings_are_committed_before_checkpoint(databas
             observed.append(pool.submit(read).result(2))
 
     monkeypatch.setattr(db_snapshot, 'checkpoint_wal', checkpoint)
-    policies = [('projection-policy', '{}', 2.)] if projection == 'bundles' else []
-    if policies:
-        database.rec_ledger.record_prepared_policies(policies)
     with database.read_snapshot() as snapshot:
         if projection == 'trends':
             build = None
         else:
-            prepared = bundle_storage.prepare(snapshot.store.conn, {'all': {}}, [],
-                external_key=expected, policy_version='projection-policy', input_revision=0,
-                created_at=2., pending_policies=policies)
+            prepared = snapshot.store.recommendations.prepare_bundle({'all': {}}, [],
+                external_key=expected, input_revision=0, created_at=2.)
             snapshot.release_reader()
             build = database.recommendations.claim(prepared)
             database.recommendations.stage(prepared, build)

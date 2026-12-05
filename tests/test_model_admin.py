@@ -1,5 +1,6 @@
 """Architecture documentation is complete, connected and safe to serve read-only."""
 import json
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -20,7 +21,7 @@ def test_inventory_has_definitions_sources_and_closed_connections():
     assert set(inventory['feature_areas']) == {node['app_area'] for node in nodes.values() if node['area'] == 'feature'}
     assert len(nodes) == len(inventory['nodes'])
     assert period_titles == {'now': 'NOW', 'session': 'TODAY', 'recent': 'RECENT',
-                             'durable': 'PERMANENT', 'structural': 'Outside the stack'}
+                             'durable': 'PERMANENT', 'structural': 'Not tied to listening time'}
     for node in nodes.values():
         assert node['summary'].strip(), node['id']
         if node['area'] == 'feature':
@@ -40,13 +41,25 @@ def test_inventory_has_definitions_sources_and_closed_connections():
         assert any(link['id'] == edge['target'] for link in nodes[edge['source']]['outgoing'])
 
 
+def test_serving_dependencies_are_acyclic_and_vibe_choices_feed_later_learning():
+    inventory = graph()
+    dependencies = {node['id']: set() for node in inventory['nodes']}
+    edges = {(edge['source'], edge['target']): edge for edge in inventory['edges']}
+    assert edges['mixtapes', 'recurring-now']['feedback']
+    assert not edges['recurring-now', 'now']['feedback']
+    for edge in inventory['edges']:
+        if not edge['feedback']:
+            dependencies[edge['target']].add(edge['source'])
+    assert set(TopologicalSorter(dependencies).static_order()) == set(dependencies)
+
+
 def test_taste_horizons_show_direct_evidence_and_consumers():
     inventory = graph()
     horizons = ('now', 'session', 'recent', 'durable')
     assert tuple(period['id'] for period in inventory['periods'][:4]) == horizons
     nodes = {node['id']: node for node in inventory['nodes']}
     for name in ('prepared-mix-listening', 'mix-tape-preparation', 'mixtapes'):
-        assert nodes[name]['layers'] == ('now', 'session')
+        assert nodes[name]['layers'] == ('now', 'session', 'recent')
     edges = {(edge['source'], edge['target']) for edge in inventory['edges']}
     for layer in horizons:
         assert ('listening-evidence', layer) in edges
@@ -61,9 +74,9 @@ def test_taste_horizons_show_direct_evidence_and_consumers():
     assert ('listening-evidence', 'mix-tape-preparation') in edges
     assert {target for source, target in edges if source == 'session'} == {'now', 'taste-page'}
     assert {target for source, target in edges if source == 'recent'} == {
-        'now', 'stories', 'prepared-artist-selections', 'taste-page'}
+        'now', 'stories', 'prepared-artist-selections', 'prepared-mix-listening', 'taste-page'}
     assert {target for source, target in edges if source == 'durable'} == {
-        'now', 'taste-page', 'mix-tape-preparation', 'fresh-ranker'}
+        'now', 'taste-page', 'mix-tape-preparation', 'fresh-ranker', 'completion'}
     assert {'album-ranker', 'on-air-ranker', 'personalized-track-scoring',
             'prepared-artist-selections', 'taste-page',
             'group-choice'} <= {target for source, target in edges if source == 'now'}
@@ -121,7 +134,14 @@ def test_inventory_covers_audio_external_and_non_recommendation_models(monkeypat
         assert (head, 'joint-vibe') not in edges
     assert ('acousticbrainz-vibes', 'musical-profile') in edges
     assert ('acousticbrainz-vibes', 'vibe-intensity') not in edges
+    assert ('acousticbrainz-vibes', 'taste-page') in edges
+    assert ('joint-vibe', 'taste-page') in edges
     assert all(('ab-' + key, 'metadata') not in edges for key, _ in ACOUSTIC_HEADS)
+    for key in ('genre_dortmund', 'genre_rosamerica', 'genre_tzanetakis', 'genre_electronic'):
+        assert ('acousticbrainz-match', 'ab-' + key) in edges
+        assert ('ab-' + key, 'ab-genres') in edges
+    assert ('ab-genres', 'metadata') in edges
+    assert ('metadata', 'acousticbrainz-match') not in edges
     assert ('metadata', 'musical-profile') in edges
     for target in ('content', 'artist-content'):
         assert ('musical-profile', target) in edges
@@ -130,7 +150,12 @@ def test_inventory_covers_audio_external_and_non_recommendation_models(monkeypat
         assert {source for source, target in edges if target == 'vibe-' + key} == {'musicnn'}
         assert 'Artifact provenance' in nodes['vibe-' + key]['maintenance']
         assert ('vibe-' + key, 'musical-profile') in edges
+        assert ('vibe-' + key, 'recording-likeness') in edges
+        assert ('vibe-' + key, 'sparse-neighbors') in edges
+        assert 'Retrieve bounded nearby measured Vibe fit buckets' in edges[
+            'vibe-' + key, 'sparse-neighbors']['detail']
         assert ('vibe-' + key, 'acousticbrainz-vibes') in edges
+        assert 'higher scoring range' in edges['vibe-' + key, 'taste-page']['detail']
     for vibe, module in RUNTIME_SPECIALISTS:
         supported = []
         for mode in ('active', 'shadow', 'off'):
@@ -164,7 +189,7 @@ def test_track_cooccurrence_serving_consumers_share_one_selector():
     assert {target for source, target in edges if source == selector} == {
         'contexts', 'cold-projection', 'now', 'session', 'recent', 'track-neighbor-ranker',
         'cluster-expansion', 'cluster-connections', 'personalized-track-scoring', 'album-ranker', 'prepared-mix-listening',
-        'artist-discovery-ranker',
+        'artist-discovery-ranker', 'guest-taste-snapshot',
     }
 
 
@@ -174,9 +199,10 @@ def test_seeded_exploration_map_traces_ranks_before_their_consumers():
     edges = {(edge['source'], edge['target']): edge for edge in inventory['edges']}
     assert 'journeys' not in nodes
     assert {source for source, target in edges if target == 'similar-songs'} == {'track-neighbor-ranker'}
+    assert {target for source, target in edges if source == 'track-neighbor-ranker'} == {'similar-songs'}
     assert {source for source, target in edges if target == 'clusters'} == {
         'cluster-expansion', 'cluster-connections', 'taxonomy', 'playlist-sequencing',
-        'metadata', 'discovered-track-pool'}
+        'metadata', 'discovered-track-pool', 'version-groups'}
     for target in ('track-neighbor-ranker', 'cluster-expansion', 'cluster-connections'):
         assert ('track-cooccurrence', target) in edges
     assert ('metadata', 'track-neighbor-ranker') in edges
@@ -213,6 +239,8 @@ def test_recommendation_consumers_trace_preparation_and_serving_boundaries():
         assert {source for source, target in edges if target == consumer} == sources
 
     assert not edges['mix-tape-preparation', 'mixtapes'].get('condition')
+    assert {target for source, target in edges if source == 'version-groups'} == {
+        'mix-tape-preparation', 'on-air-ranker', 'road-trip-ranker', 'road-trip-allocation', 'clusters', 'completion'}
     assert 'published-menus' not in nodes
     assert edges['provider-radio', 'discovery-intake']['condition'] == 'radio_discovery_enabled (default off)'
     for consumer in ('prepared-track-selections', 'tv-video-preparation'):
@@ -246,8 +274,9 @@ def test_recommendation_consumers_trace_preparation_and_serving_boundaries():
     assert ('musical-profile', 'vibe-intensity') in edges
     assert ('vibe-intensity', 'musical-profile') not in edges
     intensity = edges['vibe-intensity', 'on-air-ranker']['detail']
-    assert 'current supported intensity scores' in intensity
-    assert 'tuned automatic continuation' in intensity
+    assert 'high Relax or confidently low Energize/Release' in intensity
+    assert 'separate raw-intensity veto' in intensity
+    assert 'initial choices, Apply, fill, continuation, exploration and fallbacks' in intensity
     assert 'search bands' in edges['vibe-intensity', 'prepared-radio-pools']['detail']
     assert {target for source, target in edges if source == 'personalized-track-scoring'} == {
         'ranked-library-pools', 'fresh-ranker', 'road-trip-ranker'}
@@ -278,6 +307,10 @@ def test_resource_renders_inventory_and_navigation_without_preparation(store, mo
         response = client.get('/model-admin')
     assert response.status_code == 200
     assert 'href="/model-admin"' in response.text
+    assert 'aria-label="Audit sections"' in response.text
+    assert 'href="/schema-admin"' in response.text
+    assert 'href="/network"' in response.text
+    assert 'href="/actions"' in response.text
     assert 'model-admin.js' in response.text
     encoded = response.text.split('<script type="application/json" id="mm-data">', 1)[1].split('</script>', 1)[0]
     inventory = json.loads(encoded)
@@ -295,4 +328,11 @@ def test_release_hides_model_map_and_omits_its_route(store, monkeypatch):
         assert home.status_code == 200
         assert 'href="/model-admin"' not in home.text
         assert 'href="/taste"' in home.text
+        assert '>Audit</a>' in home.text
+        network = client.get('/network').text
+        tabs = network.split('aria-label="Audit sections"', 1)[1].split('</nav>', 1)[0]
+        assert 'href="/model-admin"' not in tabs
+        assert 'href="/schema-admin"' not in tabs
+        assert 'href="/network"' in tabs
+        assert 'href="/actions"' in tabs
         assert client.get('/model-admin').status_code == 404

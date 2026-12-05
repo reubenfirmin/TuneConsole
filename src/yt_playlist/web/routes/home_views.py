@@ -36,8 +36,7 @@ def prepare_attempt(request):
 def after_response(ctx, label, operation, args):
     try:
         if not ctx.store.activity_paused and not getattr(ctx.store, '_evidence_maintenance', 0):
-            with ctx.store.priority.background(check_stopping):
-                ctx.work.wrap('Home: ' + label, operation, *args)()
+            ctx.work.worker('home_followup', operation, *args)()
     except WorkClosing:
         return
     except Exception:
@@ -53,10 +52,6 @@ class HomeViews:
         self.commands, self.recommendations = board(self.store, self.writer, jobs=PoolJobs(ctx),
             worker=ctx.rec_worker, logger=ctx.logger)
 
-    def schedule(self):
-        if self.ctx.rec_worker:
-            self.ctx.rec_worker.trigger_home_refresh()
-
     def prepared(self, now, request=None):
         if request is not None and hasattr(request.state, 'prepared_home'):
             return request.state.prepared_home
@@ -69,7 +64,6 @@ class HomeViews:
         return {'path': request.url.path, 'attempt': prepare_attempt(request),
                 'record': card_record_gate(request.url.path,
                     activity_paused=getattr(self.writer, 'activity_paused', False),
-                    read_only=getattr(self.writer, '_read_only', False),
                     mixes_ready=lambda: growth_state(self.ctx, request)['ready_formats']['mixes'])}
 
     def card_context(self, request, now, *, changed=False, **options):
@@ -77,16 +71,16 @@ class HomeViews:
                                             **self._options(request), **options))
 
     def tuning_active(self):
-        return self.commands.tuning()
+        return self.commands.tuning(self.ctx.now_fn())
 
     def tuning_response(self, response, now, *, remaining=None, active=None):
         response.headers['X-Mix-Tuning-Remaining'] = str(self.commands.remaining(now) if remaining is None else remaining)
-        response.headers['X-Mix-Tuning-Active'] = str(self.commands.tuning() if active is None else active).lower()
+        response.headers['X-Mix-Tuning-Active'] = str(self.commands.tuning(now) if active is None else active).lower()
         return response
 
     def feed_context(self, request, now):
         return card_view(self.commands.feed(self.prepared(now, request), now,
-            vibes_ready=growth_state(self.ctx, request)['vibes_ready'], **self._options(request)))
+            **self._options(request)))
 
     def discovery_context(self, now, request=None):
         return self.commands.discovery_query(lambda: self.prepared(now, request), now)
@@ -122,8 +116,7 @@ class HomeViews:
                 {'protos': [], 'swap_oob': swap_oob, 'status_oob': True})
 
     def tuning_fragment(self, request, now):
-        context = self.commands.controls(self.prepared(now), now,
-            vibes_ready=growth_state(self.ctx, request)['vibes_ready'])
+        context = self.commands.controls(self.prepared(now), now)
         cards = self.cards_safe(request, now, swap_oob=True)
         controls = self.templates.TemplateResponse(request, '_partials/taste_fingerprint.html', context)
         return self.tuning_response(Response(controls.body + cards.body, media_type='text/html'), now)
@@ -131,7 +124,7 @@ class HomeViews:
     def tuning_dialog(self, request, now):
         with self.store.read_view() as reader:
             views = HomeViews(self.ctx, store=reader)
-            context = views.commands.controls(views.prepared(now), now, vibes_ready=None)
+            context = views.commands.controls(views.prepared(now), now)
             return self.templates.TemplateResponse(request, '_partials/taste_fingerprint.html',
                 {**context, 'dialog_only': True})
 

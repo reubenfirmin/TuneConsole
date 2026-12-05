@@ -100,7 +100,7 @@ def test_real_group_repair_preserves_regions_identity_and_recent_listening(
     assert len(publish_regions(store, items)) == len(items)
     recent = taste_viz.overview(store, 2000.)['recent']
     assert recent['styles_current'] and recent['n'] == 4
-    assert len(recent['shifts']) == 3
+    assert [row['label'] for row in recent['shifts']] == ['Techno']
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
@@ -124,13 +124,14 @@ def test_startup_keeps_taste_requests_available_until_worker_repair_finishes(nat
         store.rec_refresh.acknowledge(store.rec_refresh.revision())
         return {'tracks': len(items)}
 
-    def completed_candidates(target, now):
+    def completed_candidates(target, now, *, checkpoint):
         assert target is store and now == 2000.
+        assert callable(checkpoint)
         assert store.modes.list_modes() == []
         calls.append('candidates')
         return {'built_at': now}
 
-    original = rec_worker.RecWorker._do_mode_refresh
+    original = rec_worker.RecWorker._refresh_bundles
 
     def refresh(worker):
         try:
@@ -144,15 +145,14 @@ def test_startup_keeps_taste_requests_available_until_worker_repair_finishes(nat
     monkeypatch.setattr(model_selection, 'maintain', lambda *args, **kwargs: None)
     monkeypatch.setattr(recommendation_retirement, 'drain', lambda *args: True)
     monkeypatch.setattr(training, 'build_vectors_from_baskets', forbidden)
-    monkeypatch.setattr(rec_worker.RecWorker, 'start_ticker', lambda self: None)
-    monkeypatch.setattr(rec_worker.RecWorker, 'trigger_home_refresh', lambda self, **kwargs: None)
+    monkeypatch.setattr(rec_worker.RecWorker, 'start_ticker',
+                        lambda self: self._schedule(full=True))
     monkeypatch.setattr(rec_worker.RecWorker, '_prepare_groups', lambda self: None)
-    monkeypatch.setattr(rec_worker.RecWorker, '_do_mode_refresh', refresh)
+    monkeypatch.setattr(rec_worker.RecWorker, '_refresh_bundles', refresh)
     # Native current SQL is already installed. Schema admission/maintenance is
     # below this lifecycle owner and has independent upgrade/failure tests.
     app = create_app(store, forbidden, now_fn=lambda: 2000., background_work=True)
     worker = app.state.ctx.rec_worker
-    worker.debounce_s = 0
     with TestClient(app, base_url='http://127.0.0.1') as client:
         try:
             assert started.wait(3)

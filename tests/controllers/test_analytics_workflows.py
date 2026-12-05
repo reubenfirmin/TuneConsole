@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 import json
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
-from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 
@@ -72,7 +71,8 @@ def test_story_controller_shares_supplied_taxonomy_during_grouping_and_serving(t
         proposals=None, ledger=None, leans=None, taxonomy=taxonomy)
     assert owner.connected([artist, genre]) == [[genre, artist]]
     card = {**genre, 'title': 'Intelligent dance music', 'extract': 'A genre.', 'thumbnail': 'image',
-            'color': 'tint', 'seed': 'Example', 'genre': 'idm', 'depth': 2, 'lead_allowed': True}
+            'color': 'tint', 'seed': 'Example', 'genre': 'idm', 'depth': 2, 'lead_allowed': True,
+            'songs': [{'key': 'song', 'title': 'Song'}]}
     owner.rec_proposals = NS(get_proposals=lambda _: {
         'schema': story_rules.SCHEMA, 'cards': [card], 'built_at': NOW})
     cards, pending = owner.load(NOW)
@@ -87,7 +87,7 @@ def inputs(**changes):
 
 def queries(**changes):
     ports = dict(reader=Mock(), listening=Mock(), artists=Mock(), collection=Mock(), provider=Mock(),
-        settings=Mock(), capture=Mock(return_value=None), now=lambda: NOW, refresh_analytics=Mock())
+        capture=Mock(return_value=None), now=lambda: NOW)
     ports.update(changes)
     return AnalyticsQueries(**ports)
 
@@ -123,35 +123,27 @@ def test_missing_artist_never_contacts_provider_or_opens_report_reader():
 def test_rankings_capture_bounded_windows_then_present_without_queries():
     chart = Mock()
     chart.history_bounds.return_value = (NOW - 40 * 86400, NOW)
-    chart.corpus_distribution.return_value = {'A': 2}
-    chart.listen_distribution.return_value = {'A': 1}
+    chart.corpus_distribution.side_effect = lambda dim: {
+        'album': {'@album:1': 2}, 'playlist': {'@playlist:1': 2}}.get(dim, {'A': 2})
+    chart.listen_distribution.side_effect = lambda dim, **_: {
+        'album': {'@album:1': 1}}.get(dim, {'A': 1})
     chart.ticker_thumbnails.return_value = {}
     chart.album_browse_ids.return_value = {}
     chart.album_labels.return_value = {}
     chart.playlist_labels.return_value = {}
     chart.artist_labels.return_value = {}
     chart.top_tracks.return_value = []
+    chart.playlist_session_starts.return_value = []
     owner = queries(reader=lambda: nullcontext(NS(charts=chart, playlists=NS(get_playlists=lambda: []))))
     facts = owner.rankings(7)
-    assert chart.listen_distribution.call_count == 20
+    assert chart.listen_distribution.call_count == 16
+    chart.playlist_session_starts.assert_called_once_with()
     chart.top_tracks.assert_called_once_with(100, since=NOW - 7 * 86400)
     chart.reset_mock()
     result = analytics_views.rankings(facts)
     assert result['tickers']['genre']['close_days'] == 7
     assert result['tickers']['genre']['span_days'] == 28
     assert not chart.mock_calls
-
-
-def test_timezone_validation_precedes_write_and_refresh():
-    owner = queries()
-    for value in (None, '', 'Invalid/Timezone', 'x' * 101):
-        with pytest.raises((ValueError, ZoneInfoNotFoundError)):
-            owner.timezone(value)
-    owner.settings.set_setting.assert_not_called()
-    owner.refresh_analytics.assert_not_called()
-    assert owner.timezone('America/Costa_Rica') == 'America/Costa_Rica'
-    owner.settings.set_setting.assert_called_once_with('listening_timezone', 'America/Costa_Rica')
-    owner.refresh_analytics.assert_called_once_with()
 
 
 def test_exposure_uses_current_edition_and_only_visible_story_families():
@@ -200,6 +192,7 @@ def test_listening_publication_is_guarded_and_uses_complete_prepared_outputs(cur
     analytics.impressions.return_value = {}
     prepared, published = Mock(), Mock()
     source = NS(analytics=analytics, playlists=NS(radio_playlist_ids=lambda: []),
+        player_events=NS(skips=lambda since, until: []),
         settings=NS(get_setting=lambda _: 'UTC'), revision='source-generation',
         publish=lambda action: (action(), True)[1] if current else False)
     owner = ListeningPreparation(snapshot=lambda: nullcontext(source), prepare=prepared, publish=published)
@@ -238,7 +231,8 @@ def test_story_provider_work_follows_cached_publication_and_snapshot_release():
     order, rows = [], {}
     charts = NS(corpus_distribution=lambda _: {}, top_artists=lambda **_: [],
         story_activity=lambda _: {'artist': {'A': {}}, 'genre': {}, 'recordings': {}},
-        listen_distribution=lambda *a, **kw: {}, artist_thumbnail=lambda _: None)
+        listen_distribution=lambda *a, **kw: {}, artist_thumbnail=lambda _: None,
+        story_tracks=lambda **_: [{'key': 'a', 'title': 'Song', 'artist': 'A'}])
     wiki = NS(get=rows.get, is_fresh=lambda *_: False, should_refresh=lambda key, row, now: row is None,
         put=lambda key, kind, display, payload, now: rows.update({key: {'found': 1, **payload}}))
     @contextmanager

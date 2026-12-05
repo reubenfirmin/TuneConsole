@@ -15,6 +15,7 @@ import urllib.request
 import zipfile
 
 from release_policy import classify
+from macos.notarize import verify_receipts
 from macos.verify_appcast import verify
 
 RECOVERY_ASSET = "channel-recovery.json"
@@ -85,6 +86,7 @@ def validate(directory, tag, image, *, require_repository=True):
         verify(root / f"appcast-macos-{arch}.xml", root / dmg_name, tag, arch)
     if checksums["TuneConsole-macos.dmg"] != checksums["TuneConsole-macos-arm64.dmg"]:
         raise ValueError("Default macOS download must match the validated ARM64 archive")
+    verify_receipts(root, checksums)
     digests = []
     for arch in ("amd64", "arm64"):
         candidate = json.loads((root / f"container-{arch}.json").read_text())

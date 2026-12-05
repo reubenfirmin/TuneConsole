@@ -1,5 +1,5 @@
 {# Standalone full-screen takeover (deliberately NOT extending base.html: no nav chrome, and no
-   transformed ancestor to break the reel's fixed positioning). Loads only tokens + story styles. #}
+   transformed ancestor to break the reel's fixed positioning). Uses the shared stylesheet. #}
 {% from "_partials/_aura.html" import aura %}
 <!doctype html>
 <html lang="en">
@@ -9,10 +9,7 @@
   <title>Your {{ story.month_name }} · TuneConsole</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ asset_v }}">
   <!-- Token layer first, then shared components and feature modules in cascade order. -->
-  <link rel="stylesheet" href="/static/tokens.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/app.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/components.css?v={{ asset_v }}">
-  <link rel="stylesheet" href="/static/story.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/app-styles.css?v={{ asset_v }}">
   <!-- CSS token -> canvas bridge; must load before any script that paints. -->
   <script src="/static/theme.js?v={{ asset_v }}"></script>
   <script defer src="/static/vendor/alpine.min.js"></script>
@@ -164,7 +161,7 @@ function reel(n) {
       const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
       const ctx = cv.getContext('2d'); ctx.textAlign = 'center';
       const F = (w, s) => `${w} ${s}px "Hanken Grotesk", system-ui, sans-serif`;
-      // Every colour below is resolved from tokens.css via theme.js; the canvas holds no palette.
+      // Colours resolve from the stylesheet's tokens via theme.js; the canvas holds no palette.
       const T = window.themeColor;
       // alpha() re-opens a resolved rgb()/rgba() string to apply an alpha, replacing the old
       // `hex + 'aa'` string concatenation (which only worked while hues were literal hexes).

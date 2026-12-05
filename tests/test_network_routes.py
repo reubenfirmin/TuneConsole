@@ -22,6 +22,7 @@ def test_network_page_renders_allowlist(store, tmp_path, monkeypatch):
                     "Cover Art", "Update Checks"):
         assert f'>{purpose}</h3>' in r.text
     assert "GET https://api.github.com/repos/reubenfirmin/TuneConsole/releases/latest" in r.text
+    assert "GET https://itunes.apple.com/search?…" in r.text
     assert '<span class="tag teal mono">github.com</span>' not in r.text
     assert "request bodies, and methods are blocked" in r.text
     assert 'Album Descriptions</h3>' in r.text

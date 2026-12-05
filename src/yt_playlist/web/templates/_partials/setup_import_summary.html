@@ -1,0 +1,50 @@
+<table class="setup-import-table" aria-label="Previous imports">
+  <colgroup><col class="setup-import-col-source"><col class="setup-import-col-history">
+    <col class="setup-import-col-artists"><col class="setup-import-col-date"><col class="setup-import-col-transfer"></colgroup>
+  <thead><tr>
+    <th scope="col">Source</th>
+    <th scope="col">Listening history</th>
+    <th scope="col">Artists from history</th>
+    <th scope="col">Last import</th>
+    <th scope="col">Transfer</th>
+  </tr></thead>
+  <tbody>
+    <tr>
+      <th scope="row">Spotify playlists and albums</th>
+      <td class="setup-import-empty">&mdash;</td>
+      <td class="setup-import-empty">&mdash;</td>
+      <td>{% if import_dates['spotify-library'] %}<time>{{ import_dates['spotify-library'] }}</time>{% else %}<span class="setup-import-empty">&mdash;</span>{% endif %}</td>
+      <td>
+        {% if spotify_library_job and spotify_library_job.status == 'done' %}
+        <a href="/import/spotify-library/report">View latest Spotify import report</a>
+        {% elif spotify_library_job and spotify_library_job.status in ('queued', 'running', 'preview', 'error') %}
+        <button type="button" class="btn-ghost btn-sm" @click="importSource = 'spotify-library'">
+          {{ 'View transfer status' if spotify_library_job.status in ('queued', 'running') else ('Review matches' if spotify_library_job.status == 'preview' else 'Retry transfer') }}
+        </button>
+        {% elif not import_dates['spotify-library'] %}No completed transfer
+        {% else %}<span class="setup-import-empty">&mdash;</span>{% endif %}
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">Spotify listening history</th>
+      <td>
+        {% if spotify_history.events %}{{ '{:,}'.format(spotify_history.events) }}
+        {% elif spotify_history.days %}{{ '{:,}'.format(spotify_history.days) }} {{ 'track-day' if spotify_history.days == 1 else 'track-days' }}
+        {% elif spotify_history.listens %}{{ '{:,}'.format(spotify_history.listens) }} {{ 'listen' if spotify_history.listens == 1 else 'listens' }} from export
+        {% elif spotify_history.artists or spotify_history.unresolved_days %}Imported history
+        {% elif import_dates.spotify %}No matched history
+        {% else %}<span class="setup-import-empty">&mdash;</span>{% endif %}
+      </td>
+      <td>{% if spotify_history.artists or spotify_history.listens %}{{ '{:,}'.format(spotify_history.artists) }}{% else %}<span class="setup-import-empty">&mdash;</span>{% endif %}</td>
+      <td>{% if import_dates.spotify %}<time>{{ import_dates.spotify }}</time>{% else %}<span class="setup-import-empty">&mdash;</span>{% endif %}</td>
+      <td class="setup-import-empty">&mdash;</td>
+    </tr>
+    <tr>
+      <th scope="row">YouTube listening history</th>
+      <td>{% if takeout_history.events %}{{ '{:,}'.format(takeout_history.events) }}{% elif import_dates.takeout %}No matched history{% else %}<span class="setup-import-empty">&mdash;</span>{% endif %}</td>
+      <td>{% if takeout_history.get('artists') is not none %}{{ '{:,}'.format(takeout_history.artists) }}{% else %}<span class="setup-import-empty">&mdash;</span>{% endif %}</td>
+      <td>{% if import_dates.takeout %}<time>{{ import_dates.takeout }}</time>{% else %}<span class="setup-import-empty">&mdash;</span>{% endif %}</td>
+      <td class="setup-import-empty">&mdash;</td>
+    </tr>
+  </tbody>
+</table>

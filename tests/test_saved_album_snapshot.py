@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from yt_playlist.core.config import AccountConfig
 from yt_playlist.core.identities import build_client
 from yt_playlist.library import sync
 from yt_playlist.controllers import library_synchronization as acquisition
@@ -93,8 +94,7 @@ def test_sync_snapshot_cannot_undo_a_later_successful_membership_write(mirror,op
     assert {'OLD','OTHER'}<=collection.saved_album_ids()
     assert outcomes[str(mirror.first)]['status']=='skipped'
     assert summary['status']=='partial'
-    assert not mirror.store.conn.execute('SELECT 1 FROM accounts WHERE id=? AND saved_album_synced_at IS NOT NULL',
-                                         (mirror.first,)).fetchone()
+    assert collection.repository.saved_album_synced_at(mirror.first) is None
 
 
 def test_stale_snapshot_does_not_count_toward_legacy_reconciliation(mirror):
@@ -112,12 +112,12 @@ def test_stale_snapshot_does_not_count_toward_legacy_reconciliation(mirror):
 
 
 def test_only_active_accounts_must_refresh_successfully_to_reconcile_saved_albums(mirror):
-    with mirror.store.conn:
-        mirror.store.conn.execute('UPDATE accounts SET active=0 WHERE id=?', (mirror.second,))
+    main = AccountConfig('main', None, True, mirror.first)
+    brand = AccountConfig('brand', 'brand-id', False, mirror.second)
+    mirror.store.accounts.replace_accounts([main])
     sync._sync_saved_albums(mirror.store,{mirror.first:AlbumClient([])},None)
     assert mirror.store.collection.saved_album_ids() == set()
-    with mirror.store.conn:
-        mirror.store.conn.execute('UPDATE accounts SET active=1 WHERE id=?', (mirror.second,))
+    mirror.store.accounts.replace_accounts([main, brand])
     mirror.store.collection.replace_saved_albums([{'browse': 'OLD', 'title': 'Old'}])
     sync._sync_saved_albums(mirror.store,{
         mirror.first:AlbumClient([]),mirror.second:AlbumClient(TimeoutError('offline'))},None)
@@ -234,7 +234,9 @@ def test_partial_production_pagination_never_replaces_saved_membership(mirror, l
                             {mirror.first: client, mirror.second: AlbumClient([])}, events.append)
     assert len(bridge.calls) == 2
     assert mirror.store.collection.get_saved_albums() == mirror.before
-    assert mirror.store.conn.execute('SELECT id FROM accounts WHERE saved_album_synced_at IS NOT NULL').fetchone()[0] == mirror.second
+    repository = mirror.store.collection.repository
+    assert repository.saved_album_synced_at(mirror.first) is None
+    assert repository.saved_album_synced_at(mirror.second) is not None
 
 
 @pytest.mark.parametrize('response', [{}, {'contents': {}},

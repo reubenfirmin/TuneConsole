@@ -14,6 +14,7 @@ import pytest
     "unlike", "clear_dislike", "switch_to_like", "switch_to_dislike",
     "dislike_skip", "dislike_skip_already_set", "dislike_auto_advance", "dislike_no_next",
     "dislike_wrong_account", "next", "next_after_rating", "next_stale", "next_disabled", "next_wrong_account", "next_unknown_account",
+    "next_other_playlist", "next_repeated_slot", "next_saved_repair",
     "rating_target_only", "controller_data", "conflicting_controller", "missing_binding",
     "delayed_binding", "expired_before_probe", "expired_during_probe", "cancelled_probe", "superseded_probe",
     "unknown_expected_account",
@@ -37,13 +38,13 @@ const initialStatus={like_again:'LIKE',dislike_again:'DISLIKE',unlike:'LIKE',
  dislike_skip_already_set:'DISLIKE'}[scenario] || 'INDIFFERENT';
 let ratingStatus=initialStatus;
 const video={paused:false,muted:false,volume:1,addEventListener(){},removeEventListener(){}};
-const window={ytcfg:['unknown_account','unknown_expected_account','next_unknown_account'].includes(scenario)?null:{get:key=>key==='LOGGED_IN'?true:'brand'},addEventListener(t,fn){if(t==='message')handlers.push(fn);},
+const window={dispatchEvent(){if(scenario==='next_saved_repair'){playerId=barId='B';return false;}return true;},ytcfg:['unknown_account','unknown_expected_account','next_unknown_account'].includes(scenario)?null:{get:key=>key==='LOGGED_IN'?true:'brand'},addEventListener(t,fn){if(t==='message')handlers.push(fn);},
  removeEventListener(t,fn){if(t==='message')handlers.splice(handlers.indexOf(fn),1);},
  postMessage(msg){queue.push(msg);if(msg.__tcNow)snapshots.push(msg.__tcNow);}};
 const document={addEventListener(){},removeEventListener(){},querySelector(s){
  if(s==='video')return video;
  if(s==='#movie_player')return {getVideoData:()=>({video_id:playerId,title:'Song',
-   author:scenario==='rating_target_only'?'Uploader channel':'Artist'}),getPlaylistId:()=>''};
+   author:scenario==='rating_target_only'?'Video channel':'Artist'}),getPlaylistId:()=>''};
  if(s==='ytmusic-player-bar')return {
    data:['rating_target_only','controller_data'].includes(scenario)||missingBinding()?undefined:{videoId:barId},
    polymerController:scenario==='controller_data'?{data:{videoId:barId}}:
@@ -70,7 +71,7 @@ const document={addEventListener(){},removeEventListener(){},querySelector(s){
  return null;
 }};
 const context=vm.createContext({window,document,navigator:{mediaSession:{metadata:null}},URL,
- Date:class extends Date{static now(){return clock;}},Intl,
+ Date:class extends Date{static now(){return clock;}},Intl,CustomEvent:class {},
  location:{href:'https://music.youtube.com/'},console:{log(){},warn(){},debug(){}},
  chrome:{runtime:{onMessage:{addListener(fn){runtime=fn;runtimeCount++;},
   removeListener(fn){assert.equal(runtime,fn);runtime=null;runtimeCount--;}},sendMessage(msg){events.push(msg);}}},
@@ -107,6 +108,8 @@ const desiredStatus={like_again:'LIKE',dislike_again:'DISLIKE',unlike:'INDIFFERE
  (scenario.startsWith('dislike_')?'DISLIKE':['delayed_binding','unconfirmed_click'].includes(scenario)?'LIKE':undefined);
 const skip=scenario.startsWith('dislike_') && scenario!=='dislike_again';
 assert.equal(runtime({type:scenario.startsWith('next')?'next':'rate',action,videoId:'A',
+ ...(scenario==='next_other_playlist'?{playlist:'OTHER'}:{}),
+ ...(scenario==='next_repeated_slot'?{queueIndex:3}:{}),
  likeStatus:desiredStatus,skip,ratingAdvance:scenario==='next_after_rating',ratingId:'one',expiresAt:2000,
  brandId:['dislike_wrong_account','next_wrong_account'].includes(scenario)?'other':
    ['unknown_expected_account','next_unknown_account','next','next_after_rating'].includes(scenario)?'brand':undefined},{},r=>reply=r),true);
@@ -142,6 +145,7 @@ if(scenario==='delayed_binding'){
   process.exit(0);
 }
 const rejected=['advance','stale_bar','unknown','wrong_control','next_stale','next_disabled','next_wrong_account','next_unknown_account',
+ 'next_other_playlist','next_repeated_slot',
  'dislike_no_next','dislike_wrong_account','conflicting_controller','missing_binding',
  'expired_before_probe','expired_during_probe','cancelled_probe','superseded_probe','unknown_expected_account'].includes(scenario);
 const alreadySet=['like_again','dislike_again','dislike_skip_already_set'].includes(scenario);
@@ -157,11 +161,12 @@ if(scenario==='dislike_skip')assert.deepEqual(clicks,['#button-shape-dislike but
 else if(['dislike_skip_already_set','next','next_after_rating'].includes(scenario))assert.deepEqual(clicks,['next']);
 else if(scenario==='dislike_auto_advance' || scenario==='dislike_no_next')
  assert.deepEqual(clicks,['#button-shape-dislike button']);
+else if(scenario==='next_saved_repair')assert.equal(clicks.length,0);
 else assert.equal(clicks.length,rejected || alreadySet?0:1);
 if(scenario.startsWith('next')){
  assert.equal(ratingStatus,'INDIFFERENT');
  const requests=events.filter(m=>m.type==='pevent'&&m.kind==='next');
- assert.equal(requests.length,['next_stale','next_wrong_account','next_unknown_account'].includes(scenario)?0:1);
+ assert.equal(requests.length,['next_stale','next_wrong_account','next_unknown_account','next_other_playlist','next_repeated_slot'].includes(scenario)?0:1);
  if(requests.length){
   assert.equal(requests[0].videoId,'A');assert.equal(requests[0].brandKnown,true);
   assert.equal(requests[0].ratingAdvance,scenario==='next_after_rating');

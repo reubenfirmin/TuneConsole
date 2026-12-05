@@ -1,7 +1,7 @@
 """Cross-process file fences for admitted group captures, including crash recovery."""
 from contextlib import contextmanager
 
-from yt_playlist.core import policy_documents
+from yt_playlist.core.fao import _try_file_lock
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.evidence_ledger import _mkdir
 
@@ -28,7 +28,7 @@ class PendingLifetimes:
         _mkdir(self.directory)
         path = self.directory / (identity + '.lock')
         stream = path.open('x+b')
-        unlock = policy_documents._try_file_lock(stream, exclusive=True)
+        unlock = _try_file_lock(stream, exclusive=True)
         if unlock is None:
             stream.close()
             path.unlink(missing_ok=True)
@@ -47,7 +47,7 @@ class PendingLifetimes:
             yield None
             return
         with stream:
-            unlock = policy_documents._try_file_lock(stream, exclusive=True)
+            unlock = _try_file_lock(stream, exclusive=True)
             if unlock is None:
                 yield None
                 return

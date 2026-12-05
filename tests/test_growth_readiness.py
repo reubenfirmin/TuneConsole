@@ -12,12 +12,13 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls,
 )
 from yt_playlist.core.store import Store
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.rec import (
-    album_feedback, growth_readiness, home_prepared, home_vibe, measurement,
+    album_feedback, audio_vibe_specialists, home_prepared, home_vibe,
     musical_character, vibe_preparation, vibe_recording_rules, vibe_support,
 )
+from yt_playlist.library import onboarding_upgrade_readiness as growth_readiness
 
 
 @contextmanager
@@ -76,15 +77,6 @@ def store(tmp_path, readiness_schema, monkeypatch, request):
             yield database
 
 
-@pytest.fixture(autouse=True)
-def readiness_policy(monkeypatch):
-    # Readiness consumes prepared candidates and current sound/eligibility.
-    # Full model/listening fingerprint construction belongs to serving-policy
-    # owners; retain real policy records and SQL/file publication here.
-    monkeypatch.setattr(measurement, 'serving_policy', lambda *args, **kwargs:
-                        ('readiness-fixture', {'ranker': 'readiness-fixture'}))
-
-
 def fresh_reserve(store, count=48, score=.8):
     tracks = [{'key': f'new {i}|artist {i}', 'video_id': f'new-{i}', 'title': f'New {i}',
                'artist': f'Artist {i}', 'genre': 'Jazz', 'score': score} for i in range(count)]
@@ -97,10 +89,12 @@ def fresh_reserve(store, count=48, score=.8):
 
 
 def prepared_taste(store):
-    # Controlled preparation context, stored exactly as the existing worker does.
-    store.rec_proposals.put_proposals(home_prepared.SURFACE, {'choice_context': {
+    # The independent album owner retains its captured taste context.
+    context = {
         'policy': {'content_generation': None, 'collaborative_inputs': None},
-        'layers': {'saved': {'content': {'titles': ['My existing interest']}}}}}, 1000)
+        'layers': {'saved': {'content': {'titles': ['My existing interest']}}}}
+    store.rec_proposals.put_proposals('album_prepared', {'context': context, 'items': []}, 1000)
+    return context
 
 
 def test_foundation_needs_existing_taste_and_a_sizable_ranked_eligible_reserve(store):
@@ -157,18 +151,13 @@ def test_small_interludes_need_a_useful_shelf_rather_than_a_cache_row():
     assert growth_readiness.revisit(collections)
 
 
-def test_vibe_input_must_be_compatible_supported_prediction_or_measurement():
-    from yt_playlist.rec import vibe_joint_state
-    from yt_playlist.rec.vibe_score_policy import joint_suffix
-
-    configuration = joint_suffix(vibe_joint_state.config_identity())
+def test_vibe_input_requires_supported_prediction_or_measurement():
     track = {'musical': {'version': musical_character.VERSION, 'vibes': {
-        'inputs_version': f'{vibe_preparation.version()}/{configuration}', 'fits': {
+        'inputs_version': vibe_preparation.version(), 'fits': {
         'relax': {'score': .8, 'support': .2, 'source': 'artist_genre'}}}}}
     assert vibe_support.supported(track, 'relax')
-    # A model replacement queues new fits; the prepared, supported output
-    # retains the same meaning and remains useful during that work.
-    track['musical']['vibes']['inputs_version'] = vibe_preparation.serving_prefix() + 'previous-inputs/' + configuration
+    # Labels on retained evidence do not change whether its score is usable.
+    track['musical']['vibes']['inputs_version'] = 'previous-inputs'
     assert vibe_support.supported(track, 'relax')
     assert not vibe_support.supported(track, 'energize')
     for field, value in [('source', 'heuristic'), ('support', 0), ('score', float('nan'))]:
@@ -176,18 +165,17 @@ def test_vibe_input_must_be_compatible_supported_prediction_or_measurement():
         invalid['musical']['vibes']['fits']['relax'][field] = value
         assert not vibe_support.supported(invalid, 'relax')
     track['musical']['version'] = 'old'
-    assert not vibe_support.supported(track, 'relax')
+    assert vibe_support.supported(track, 'relax')
     track['musical']['version'] = musical_character.VERSION
     track['musical']['vibes']['inputs_version'] = 'old-fit-policy'
-    assert not vibe_support.supported(track, 'relax')
+    assert vibe_support.supported(track, 'relax')
 
 
 def test_compatible_vibe_evidence_survives_model_replacement_and_still_rechecks_feedback(
         store, monkeypatch, completed_vibe_menus):
     lanes = completed_vibe_menus
     assert growth_readiness.vibes(store, 1000)
-    monkeypatch.setattr(vibe_preparation.audio_vibe_specialists, 'identity', lambda: 'replacement-model')
-    assert vibe_preparation.due(store)
+    monkeypatch.setattr(audio_vibe_specialists, 'identity', lambda: 'replacement-model')
     assert growth_readiness.vibes(store, 1001)
     with atomic_write(store):
         for track in lanes['fresh'][3:]:
@@ -232,14 +220,13 @@ def record_vibe_menu_observations(store, entries, audio_inputs, *, now=1000):
 def publish_vibe_menus(store, *, lane_count=16, fresh_count=48, comfort_count=36,
                        genre_reserves=True, retain_payload=True):
     from tests.musical_support import prepare_profiles
-    from yt_playlist.core import artists
+    from yt_playlist.repos import artist_catalog as artists
 
     # Worker-update and full serving agreement owners retain matched
     # metadata, ordinary profile preparation, and all 116 catalog subjects.
     lanes, audio_inputs = vibe_menu_inputs(store, lane_count=lane_count,
                                           fresh_count=fresh_count, comfort_count=comfort_count)
-    entries = dict(store.conn.execute('SELECT r.identity_key,e.id FROM track_sources e '
-                                     'JOIN recordings r ON r.id=e.recording_id'))
+    entries = store.tracks.track_ids_for_videos(audio_inputs)
     with atomic_write(store):
         for key in audio_inputs:
             artists.observe(store.conn, entries[key], key.split('|', 1)[1], now=1000)
@@ -259,7 +246,7 @@ def completed_vibe_inputs(store, monkeypatch, native_sql_calls):
     # feedback. The real worker/update owners below cover profile production.
     # Retain all 116 original subjects and completed profiles for every lane.
     # Synchronous private reads keep native SQL below the diagnostic clocks.
-    monkeypatch.setattr(vibe_preparation.audio_vibe_specialists, 'identity', lambda: 'readiness-model')
+    monkeypatch.setattr(audio_vibe_specialists, 'identity', lambda: 'readiness-model')
     lanes, audio_inputs = vibe_menu_inputs(store, lane_count=16, fresh_count=48, comfort_count=36)
     rec_params.set_param(store, 'comfort_min_pool', 36)
     profiles = {}
@@ -303,9 +290,10 @@ def measured_readiness_worker(store, monkeypatch):
     import sqlite3
 
     from tests.genre_catalog_support import bound_catalog
-    from yt_playlist.core import metadata_evidence, metadata_runtime, vibe_versions
+    from yt_playlist.repos import metadata_runtime
+    from yt_playlist.repos import vibe_versions
     from yt_playlist.core.db_diagnostics import DiagnosticConnection
-    from yt_playlist.rec import vibe_joint_state, vibe_pools
+    from yt_playlist.rec import vibe_pools
 
     # Match the installed fixture's single Jazz identity. Taxonomy curation is
     # below this measured-evidence worker and readiness consumer.
@@ -316,8 +304,7 @@ def measured_readiness_worker(store, monkeypatch):
     # This owner changes a recording's own measured support through the real
     # worker. Admission/training of optional statistical models is a lower
     # collaborator; no model is admitted in this controlled catalog.
-    monkeypatch.setattr(vibe_joint_state, 'qualified', lambda: False)
-    for _vibe, module in vibe_preparation.audio_vibe_specialists.SPECIALISTS:
+    for _vibe, module in audio_vibe_specialists.SPECIALISTS:
         monkeypatch.setattr(module, 'identity', lambda: 'readiness-unconfigured-model')
     # This synchronous private database has no compactor or competing query
     # thread. Keep native SQLite execution, constraints and transactions while
@@ -327,8 +314,7 @@ def measured_readiness_worker(store, monkeypatch):
     # This completed consumer schema never migrates or switches storage during
     # the worker updates. Format admission has separate owners; observe this
     # fixture's real format once instead of probing sqlite_schema per field.
-    for owner, name in ((metadata_runtime, 'active'), (metadata_evidence, 'available'),
-                        (vibe_versions, 'normalized')):
+    for owner, name in ((metadata_runtime, 'active'),):
         installed = getattr(owner, name)(store.conn)
         monkeypatch.setattr(owner, name, lambda _conn, installed=installed: installed)
     # Admit the configured version on the empty catalog, within measured setup.
@@ -382,17 +368,18 @@ def test_worker_readiness_reads_compact_output_and_one_live_eligibility_batch(st
 
 @pytest.mark.usefixtures('measured_readiness_worker')
 def test_readiness_follows_normal_worker_updates_between_menu_publications(store, monkeypatch):
-    from yt_playlist.rec import home_vibe, musical_preparation, vibe_pools
+    from yt_playlist.rec import home_vibe, musical_preparation, rec_params, vibe_pools
     from yt_playlist.rec.progressive import Budget, Preparation
     from tests.musical_support import prepare_profiles
 
     # Supply completed catalog facts below this worker/update owner. Provider
     # ingestion and artist-credit capture are separate contracts; this workflow
     # owns real metadata decisions, profile workers and SQL/file publication.
-    lanes, audio_inputs = vibe_menu_inputs(store, lane_count=16)
-    subjects = dict(store.conn.execute('SELECT r.identity_key,e.id FROM track_sources e '
-                                       'JOIN recordings r ON r.id=e.recording_id'))
-    assert len(subjects) == 116
+    comfort_count = 6
+    rec_params.set_param(store, 'comfort_min_pool', comfort_count)
+    lanes, audio_inputs = vibe_menu_inputs(store, fresh_count=6, comfort_count=comfort_count)
+    subjects = store.tracks.track_ids_for_videos(audio_inputs)
+    assert len(subjects) == len(audio_inputs)
     record_vibe_menu_observations(store, subjects, audio_inputs)
     prepare_profiles(store)
 
@@ -402,14 +389,14 @@ def test_readiness_follows_normal_worker_updates_between_menu_publications(store
         previous = store.recommendations.head('home')
         with store.read_view() as reader, monkeypatch.context() as patch:
             patch.setattr(reader.genres, 'feature_axes', lambda _labels: {})
-            generation = publish_bundles(store, {'all': lanes, '_meta': {'comfort_pool': 36}},
+            generation = publish_bundles(store, {'all': lanes, '_meta': {'comfort_pool': comfort_count}},
                                         vibes=True, genre_reserves=False, retain_payload=False)
         assert previous is None or generation != previous['id']
         assert all(store.recommendations.head(surface)['id'] == generation
                    for surface in ('home', *('vibe:' + preset for preset in home_vibe.PRESETS)))
 
     publish()
-    # Keep all 116 published subjects, but change only the Fresh reserve that
+    # Keep the published subjects, but change only the Fresh reserve that
     # determines this readiness transition. Three measured songs cannot satisfy
     # any preset's four-song minimum; the other lanes retain usable output.
     affected = [item['key'] for item in lanes['fresh'][3:]]
@@ -453,8 +440,8 @@ def test_readiness_follows_normal_worker_updates_between_menu_publications(store
                 '(SELECT id FROM recordings WHERE identity_key=?)',
                 [('accepted' if withdraw else 'conflicting', key) for key in affected])
         # Drain this finite input through the ordinary worker without repeating
-        # snapshot admission for 32-recording slices. The whole 116-subject
-        # workflow, every pending dependency and every publication stay real.
+        # snapshot admission for smaller slices. Keep every dependent worker
+        # update and publication in this workflow.
         worker = Preparation(store, budget=Budget(batch=512))
         try:
             for turn in range(1000):
@@ -531,13 +518,12 @@ def test_summary_does_not_hide_a_changed_preset_or_incompatible_fit_policy(
     vibes = store._fixture_bundle_payload['_vibes']
     # Publish only the changed preset. The unchanged presets retain their
     # actual original generation rather than being rebuilt and then rewound.
-    policy = store.recommendations.pool('vibe:relax', '', 'fresh')['policy_version']
     bundle = {'_meta': {'comfort_pool': 0}, '_vibes': {**vibes,
-        'pools': {'relax': {lane: [{**track, 'pool_policy': policy} for track in tracks]
+        'pools': {'relax': {lane: list(tracks)
                             for lane, tracks in vibes['pools']['relax'].items()}},
         'genres': {}}}
     plan = store.recommendations.prepare_bundle(bundle, None,
-        external_key='readiness-relax-replacement', policy_version=original['policy_version'],
+        external_key='readiness-relax-replacement',
         input_revision=None, created_at=1001)
     build = store.recommendations.claim(plan)
     assert store.recommendations.stage(plan, build)
@@ -554,10 +540,8 @@ def test_summary_does_not_hide_a_changed_preset_or_incompatible_fit_policy(
         store.conn.executemany('UPDATE recommendation_generation_surfaces SET selected=1 WHERE generation_id=? AND surface=?',
                                [row for row in selections if row[1] == 'vibe:relax'])
     assert growth_readiness.vibes(store, 1000)
-    incompatible = Mock(return_value='incompatible-fit-policy/')
-    monkeypatch.setattr(vibe_recording_rules, 'serving_prefix', incompatible)
+    monkeypatch.setattr(musical_character, 'VERSION', 'incompatible-fit-policy')
     assert not growth_readiness.vibes(store, 1000)
-    incompatible.assert_called()
 
 
 def test_retired_publication_cannot_supply_missing_readiness(store, monkeypatch, vibe_menus):

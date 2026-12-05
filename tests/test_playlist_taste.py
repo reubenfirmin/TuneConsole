@@ -20,7 +20,8 @@ def test_playlist_taste_weights_by_play_and_scores(no_database):
 
 
 def test_playlist_taste_empty_without_vectors(no_database):
-    store = repository_store(rec_model={'get_rec_vectors': []})
+    store = repository_store(values={'memoized_read': lambda _key, read: read()},
+                             rec_model={'get_rec_vectors': []})
     pt = scoring.playlist_taste(store)
     store.rec_model.get_rec_vectors.assert_called_once_with()
     assert not pt

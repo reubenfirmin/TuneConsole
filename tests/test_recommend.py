@@ -135,6 +135,45 @@ def test_for_you_blends_real_signals_with_reasons(store):
     assert all(i.reason for i in items)   # every rec explains itself
 
 
+def test_local_only_recording_keeps_playback_source_in_home_and_completion(store, tmp_path):
+    from yt_playlist.library.local_music import file_revision
+
+    account = store.accounts.upsert_account('main', None, True)
+    anchor = store.tracks.upsert_track('anchor-video', 'Anchor', 'Artist', None, 180)
+    path = tmp_path / 'forgotten.mp3'
+    path.write_bytes(b'local audio fixture')
+    store.tracks.publish_local_music({'folders': {str(tmp_path): {'available': True}},
+        'files': {'file-without-prefix': {'root': str(tmp_path), 'file': path.name,
+            'revision': file_revision(path.stat()), 'title': 'Forgotten', 'artist': 'Artist',
+            'duration': 180, 'tagged': True}}}, 1)
+    local = store.conn.execute("SELECT s.id,s.recording_id,r.identity_key FROM track_sources s "
+        "JOIN recordings r ON r.id=s.recording_id WHERE s.local_id='file-without-prefix'").fetchone()
+    target = store.playlists.upsert_playlist(account, 'TARGET', 'Target', 1, 'target', 1)
+    shared = store.playlists.upsert_playlist(account, 'SHARED', 'Shared', 2, 'shared', 1)
+    store.playlists.set_playlist_tracks(target, [anchor])
+    store.playlists.set_playlist_tracks(shared, [anchor, local['id']])
+    store.tracks.set_track_genre(anchor, 'Rock')
+    store.tracks.set_track_genre(local['id'], 'Rock')
+    store.history.record_history_plays(account, 1000, ['anchor|artist'], source_timezone='UTC')
+    store.history.record_history_plays(account, 2000, ['anchor|artist'], source_timezone='UTC')
+
+    pools = (store.rec_candidates.more_like_rotation(), store.rec_candidates.deep_cuts(),
+             store.rec_candidates.complete_playlist(target))
+    for pool in pools:
+        candidate = next(row for row in pool if row['key'] == local['identity_key'])
+        assert (candidate['video_id'], candidate['local_id'], candidate['recording_id']) == (
+            None, 'file-without-prefix', local['recording_id'])
+        assert candidate['title'] == 'Forgotten'
+    item = next(item for item in surfaces.for_you(store, now=3000, limit=10)
+                if item.key == local['identity_key'])
+    assert (item.video_id, item.local_id, item.recording_id) == (
+        None, 'file-without-prefix', local['recording_id'])
+    completion = next(item for item in surfaces.complete_playlist(store, target, limit=10)
+                      if item.key == local['identity_key'])
+    assert (completion.video_id, completion.local_id, completion.recording_id) == (
+        None, 'file-without-prefix', local['recording_id'])
+
+
 def test_for_you_never_empty_without_history_depth(store):
     """The day-one failure that shipped empty: a normal library must still yield recs."""
     iid = store.accounts.upsert_account("main", None, True)

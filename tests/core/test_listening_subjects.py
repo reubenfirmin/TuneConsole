@@ -3,7 +3,8 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import listening, artists
+from yt_playlist.repos import listening_writes as listening
+from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.migrations import current
 
 
@@ -16,7 +17,7 @@ def test_fresh_owners_have_no_duplicate_keys_or_scalar_source(store):
     current.validate(store.conn)
 
 
-def test_exact_coarse_unknown_upload_sources_and_private_summary(store):
+def test_exact_coarse_unknown_video_sources_and_private_summary(store):
     account = store.accounts.upsert_account('Listener',None,False)
     entry = store.tracks.upsert_track('known','Known','Artist',None,10)
     rid,key = store.conn.execute('SELECT recording_id,identity_key FROM catalog_tracks WHERE id=?',(entry,)).fetchone()
@@ -86,11 +87,11 @@ def test_late_catalog_arrival_resolves_coarse_and_exact_without_rewriting_captur
 def test_raw_playlist_provenance_has_optional_verified_retained_membership(store):
     account = store.accounts.upsert_account('Listener',None,True)
     playlist = store.playlists.upsert_playlist(account,'PLknown','Known',0,'hash',1)
-    store.history.record_play_event(account,'raw','unknown-upload',1000)
-    store.history.record_play_event(account,'raw','unknown-upload',1010,playlist_ytm_id='RDAMPLPLknown')
+    store.history.record_play_event(account,'raw','unknown-video',1000)
+    store.history.record_play_event(account,'raw','unknown-video',1010,playlist_ytm_id='RDAMPLPLknown')
     row = store.conn.execute('SELECT membership_ref_id,playlist_ytm_id FROM play_events').fetchone()
     assert tuple(row)==(playlist,'RDAMPLPLknown')
-    store.history.record_play_event(account,'second','another-upload',4000,playlist_ytm_id='outside')
+    store.history.record_play_event(account,'second','another-video',4000,playlist_ytm_id='outside')
     assert store.conn.execute("SELECT membership_ref_id FROM play_events WHERE playlist_ytm_id='outside'").fetchone()[0] is None
     with pytest.raises(sqlite3.IntegrityError,match='membership'):
         store.conn.execute("UPDATE play_events SET membership_ref_id=? WHERE playlist_ytm_id='outside'",(playlist,))

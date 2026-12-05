@@ -22,7 +22,7 @@ class Client(FakeClient):
 
 
 @pytest.mark.parametrize('order',['main-last','main-first','main-missing'])
-@pytest.mark.parametrize('operation',['home','cluster','road-trip','album','discovery'])
+@pytest.mark.parametrize('operation',['home','cluster','road-trip','album','track-like'])
 def test_global_mutations_keep_the_configured_main_account(store,monkeypatch,order,operation):
     other = store.accounts.upsert_account('Other','brand',False)
     main = store.accounts.upsert_account('Main',None,True)
@@ -54,45 +54,61 @@ def test_global_mutations_keep_the_configured_main_account(store,monkeypatch,ord
         store.collection.add_saved_album(dict(browse='ALBUM',title='Album'),account_id=other)
         url,data = '/collection/save-album',dict(browse_id='ALBUM')
     else:
-        key = store.discovery.upsert_discovered_track('new|artist','new','New','Artist',None,None,None,None,'radio:seed',1)
-        url,data = '/discovery/add',dict(kind='track',id=key)
+        store.discovery.upsert_discovered_track('new|artist','new','New','Artist',None,None,None,None,'radio:seed',1)
+        url,data = '/track/like',dict(video_id='new',on='1')
     with TestClient(create_app(store,lambda:mapping,background_work=False,now_fn=lambda:1),
                     base_url='http://127.0.0.1') as http:
         response = http.post(url,data=data)
         assert response.status_code in {200,422,503}
         assert not remote_other.created and not remote_other.rated
-        if order=='main-missing':
-            assert not remote_main.created and not remote_main.rated
-            assert 'connect' in response.text.lower()
-        elif operation in {'home','cluster','road-trip'}:
-            assert remote_main.created
+        if operation in {'home','cluster','road-trip'}:
             created = [p for p in store.playlists.get_playlists() if p.provider_playlist_id!='LM']
-            assert created and all(p.account_id==main for p in created)
+            # Home retains the known mirror account while disconnected, so it
+            # can reconcile when that same account returns.
+            expected_account = main if operation == 'home' else None
+            assert created and all(p.account_id == expected_account for p in created)
+            for playlist in created:
+                assert [entry['identity_key'] for entry in store.playlists.device_playlist(playlist.id)['entries']] == [key]
+            assert response.status_code == 200
+            if order == 'main-missing':
+                assert not remote_main.created and not remote_main.rated
+                assert all(p.provider_playlist_id is None for p in created)
+        elif order=='main-missing':
+            assert not remote_main.created and not remote_main.rated
+            if operation == 'track-like':
+                assert response.status_code == 503 and response.text == ''
+                assert response.headers['HX-Reswap'] == 'none'
+                assert store.tracks.item_rating(main, 'new') is None
+                assert store.tracks.item_rating(other, 'new') is None
+            else:
+                assert response.status_code == 422
+                result = response.json()
+                assert result['outcome'] == 'rejected' and result['saved'] is True
+                assert [owner['account_id'] for owner in result['owners']] == [other]
+                assert not store.collection.get_saved_albums(account_id=main)
+                assert [album['browse'] for album in store.collection.get_saved_albums(account_id=other)] == ['ALBUM']
         elif operation=='album':
+            assert response.status_code == 200 and response.json()['outcome'] == 'confirmed'
             assert remote_main.rated==[('AUDIO','LIKE')]
-            owners = {r[0] for r in store.conn.execute('SELECT account_id FROM saved_album_memberships')}
-            assert owners=={other,main}
-            # With two owners, removing an album requires choosing the account.
-            # An ambiguous request must preserve both local and remote memberships.
-            assert http.post('/collection/unsave-album',data=data).status_code==422
-            assert remote_main.rated==[('AUDIO','LIKE')] and not remote_other.rated
-            assert {r[0] for r in store.conn.execute(
-                'SELECT account_id FROM saved_album_memberships')}==owners
-            assert http.post('/collection/unsave-album',data={**data,'identity_id':main}).status_code==200
+            owners = store.collection.saved_album_owners('ALBUM')
+            assert {owner['account_id'] for owner in owners['ALBUM']} == {other, main}
+            # The shared Unsave action removes every original owner in one request.
+            removed = http.post('/collection/unsave-album',data={**data,'identity_id':[main,other]})
+            assert removed.status_code == 200 and removed.json()['outcome'] == 'confirmed'
+            assert removed.json()['saved'] is False and removed.json()['owners'] == []
             assert remote_main.rated==[('AUDIO','LIKE'),('AUDIO','INDIFFERENT')]
-            assert not remote_other.rated
-            assert store.collection.get_saved_albums(account_id=other)
+            assert remote_other.rated==[('AUDIO','INDIFFERENT')]
+            assert not store.collection.get_saved_albums(account_id=other)
             assert not store.collection.get_saved_albums(account_id=main)
         else:
             assert remote_main.rated==[('new','LIKE')]
-            row = store.conn.execute("SELECT account_id FROM item_ratings WHERE video_id='new'").fetchone()
-            assert row[0]==main
+            assert store.tracks.item_rating(main, 'new')['status'] == 'LIKE'
+            assert store.tracks.item_rating(other, 'new') is None
 
 
 @pytest.mark.parametrize('order',['main-last','main-first','main-missing'])
 def test_radio_creation_uses_the_main_account(store,monkeypatch,order):
     from yt_playlist.web import radio_session
-    from yt_playlist.library import generated_acquisition
     other = store.accounts.upsert_account('Other','brand',False)
     main = store.accounts.upsert_account('Main',None,True)
     remotes = {other:object(),main:object()}
@@ -105,7 +121,8 @@ def test_radio_creation_uses_the_main_account(store,monkeypatch,order):
             return True
 
     ctx = SimpleNamespace(store=store,client_provider=lambda:clients,now_fn=lambda:1,
-                          bridge=ConnectedBridge())
+                          bridge=ConnectedBridge(), local_music=None,
+                          album_commands=lambda: SimpleNamespace(live=None))
     radio = radio_session.PlaylistRadio(ctx)
     monkeypatch.setattr(radio,'join',lambda *, cancelled=None:None)
     store.tracks.upsert_track('song', 'Song', 'Artist', None, 120)
@@ -118,19 +135,15 @@ def test_radio_creation_uses_the_main_account(store,monkeypatch,order):
 
     monkeypatch.setattr(radio_session, 'RadioCandidates', candidates)
     monkeypatch.setattr(radio.policy,'next_track',lambda session:song)
-    writes = []
-    def create(store, title, tracks, client, now, account_id, *, recipe=None, radio_readback=None):
-        writes.append((account_id, client))
-        raise RuntimeError('remote creation unavailable')
-    monkeypatch.setattr(generated_acquisition,'create_generated_playlist',create)
     try:
         result = radio.start()
-        assert not result['ok']
-        if order=='main-missing':
-            assert not writes
-            assert 'not connected' in result['reason']
-        else:
-            assert writes==[(main,remotes[main])]
-            assert 'remote creation unavailable' in result['reason']
+        assert result['ok']
+        created = store.playlists.get_playlist(result['playlist_id'])
+        assert created is not None
+        assert store.playlists.device_playlist(created.id)['entries']
     finally:
-        radio.work.stop_executor()
+        radio.work.close_admission()
+        radio.work.coordinator.call(radio.stop_workers, name='stop radio maintenance')
+        radio.work.coordinator.shutdown()
+        assert radio.work.wait(5)
+        assert radio.work.coordinator.join(5)

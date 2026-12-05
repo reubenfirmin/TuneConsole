@@ -1,12 +1,13 @@
 """Paid requests, results and usage in one SQLite transaction."""
 from contextlib import contextmanager
 
-from yt_playlist.core import albums, paid_description_access
+from yt_playlist.repos import paid_description_access
+from yt_playlist.repos import album_catalog as albums
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 
 
 REQUEST_COLUMNS = (
-    'id', 'album_id', 'request_key', 'policy_version', 'resolution_status', 'legacy_identity',
+    'id', 'album_id', 'request_key', 'prompt_key', 'resolution_status', 'legacy_identity',
     'status', 'claim_token', 'lease_until', 'attempt_count', 'credential_key', 'authorized_at',
     'retry_at', 'created_at', 'updated_at', 'outcome_json',
 )
@@ -52,14 +53,14 @@ class AlbumDescriptionsRepo(Repo):
         return row[0] if row else album_id
 
     @lookup_read
-    def request_for(self, album_id, policy_version, status_order):
+    def request_for(self, album_id, prompt_key, status_order):
         album_id = self.canonical_album(album_id)
         ordering = 'CASE status ' + ' '.join('WHEN ? THEN ?' for _ in status_order) + ' ELSE ? END'
         parameters = [value for index, status in enumerate(status_order) for value in (status, index)]
-        row = self.conn.execute('SELECT id FROM album_description_requests WHERE policy_version=? AND '
+        row = self.conn.execute('SELECT id FROM album_description_requests WHERE prompt_key=? AND '
             'album_id IN (SELECT ? UNION ALL SELECT id FROM albums WHERE canonical_album_id=?) '
             'ORDER BY ' + ordering + ',id LIMIT 1',
-            (policy_version, album_id, album_id, *parameters, len(status_order))).fetchone()
+            (prompt_key, album_id, album_id, *parameters, len(status_order))).fetchone()
         return row[0] if row else None
 
     @lookup_read
@@ -121,12 +122,12 @@ class AlbumDescriptionsRepo(Repo):
             (status, keep_token, now, request_id))
 
     @synchronized
-    def reserve(self, album_id, version, key, request_id, attempt, token, credential, lease_until, period, now,
+    def reserve(self, album_id, prompt_key, key, request_id, attempt, token, credential, lease_until, period, now,
                 *, initial_status, claimed_status):
         if request_id is None:
             request_id = self.conn.execute('INSERT INTO album_description_requests('
-                'album_id,request_key,policy_version,resolution_status,status,attempt_count,created_at,updated_at) '
-                "VALUES (?,?,?,'resolved',?,0,?,?)", (album_id, key, version, initial_status, now, now)).lastrowid
+                'album_id,request_key,prompt_key,resolution_status,status,attempt_count,created_at,updated_at) '
+                "VALUES (?,?,?,'resolved',?,0,?,?)", (album_id, key, prompt_key, initial_status, now, now)).lastrowid
         self.conn.execute('UPDATE album_description_requests SET status=?,claim_token=?,lease_until=?,'
             'attempt_count=?,credential_key=?,authorized_at=NULL,retry_at=0,updated_at=? WHERE id=?',
             (claimed_status, token, lease_until, attempt, credential, now, request_id))

@@ -6,14 +6,18 @@ from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded, cancellab
 
 class PendingCommands:
     def __init__(self, store, now, stage, tasks, *, retention, prepare, full_due,
-                 rebuild, modes, bundles, projection, poll_tv, groups):
+                 rebuild, bundles, projection, poll_tv, groups, execute=None):
         self.store, self.now, self.stage, self.tasks = store, now, stage, tasks
         self.retention, self.prepare, self.full_due = retention, prepare, full_due
-        self.rebuild, self.modes, self.bundles = rebuild, modes, bundles
+        self.rebuild, self.bundles = rebuild, bundles
         self.projection, self.poll_tv, self.groups = projection, poll_tv, groups
+        self.execute = execute
 
     def retirement_pending(self):
         return getattr(self.store, '_recommendation_retirement_pending', False)
+
+    def observations_pending(self):
+        return bool(self.store.choice_capture.opportunities())
 
     def cleanup(self, batch):
         from yt_playlist.rec import candidate_refresh, recommendation_retirement
@@ -21,26 +25,23 @@ class PendingCommands:
         pending = self.retirement_pending()
         if Job.RETENTION in batch:
             pending |= self.store.recommendations.retirement_pending()
-        if pending or (any(job in batch for job in (Job.FULL, Job.MODES, Job.BUNDLES))
+        if pending or (any(job in batch for job in (Job.FULL, Job.BUNDLES))
                        and candidate_refresh.check_due(self.store, self.now())):
             self.stage('recommendation cleanup', recommendation_retirement.drain, self.store, self.now())
 
     def cleanup_failed(self):
         self.store._recommendation_retirement_pending = True
 
-    def evidence(self):
+    def evidence(self, *, should_yield):
         from yt_playlist.rec import choice_evidence
-        return self.stage('listening evidence storage', choice_evidence.maintain_storage, self.store, self.now())
-
-    def playback(self):
-        from yt_playlist.core import playback_feedback
-        return playback_feedback.try_drain(self.store)
+        return self.stage('listening evidence storage', choice_evidence.maintain_storage,
+                          self.store, self.now(), should_yield=should_yield)
 
     def ratings(self):
         return self.tasks.ratings()
 
-    def content_changed(self):
-        self.store.rec_refresh.enqueue()
+    def taste(self):
+        return self.tasks.taste()
 
     def home(self):
         return self.tasks.home()
@@ -113,60 +114,30 @@ class GroupOutcome:
 
 
 class GroupCommands:
-    def __init__(self, store, now, stage, preparation, stopping, logger):
+    def __init__(self, store, now, stage, stopping, logger):
         self.store, self.now, self.stage = store, now, stage
-        self.preparation, self.stopping, self.logger = preparation, stopping, logger
-
-    def _report(self, phase, reason):
-        from yt_playlist.rec import group_preparation
-        try:
-            group_preparation.report(self.store, phase, self.now(), reason=reason)
-        except WorkClosing:
-            raise
-        except Exception:
-            self.logger.warning('Could not persist adaptive grouping %s progress; retry remains pending',
-                                phase, exc_info=True)
-            return False
-        return True
+        self.stopping, self.logger = stopping, logger
 
     def prepare(self):
-        from yt_playlist.rec import group_preparation, group_serving, group_viz
+        from yt_playlist.rec import group_graph, group_viz, live_group_worker
         try:
-            if self.store.settings.get_setting('rec_group_shadow') == '0':
-                self.store.maintenance_diagnostics.resolve_wait(group_serving.PHASE, 'disabled')
-                return GroupOutcome('ready')
-
-            def calculate():
-                with cancellable_work(self.stopping):
-                    self.preparation.step(self.now())
-                    if self.store.taste_groups.head_generation() is None:
-                        self.store.maintenance_diagnostics.record(
-                            'deferred', phase=group_serving.PHASE, reasons=('group-head',))
-                        return None
-                    group_viz.prepared(self.store)
-                    now = self.now()
-                    return group_serving.prepare(self.store, now) if group_serving.due(self.store, now) else {}
-
-            preview = self.stage('adaptive grouping shadow', calculate)
-            progress = group_preparation.status(self.store)
-            phase = progress.get('phase')
-            if preview is None:
-                if phase == 'ready':
-                    group_preparation.report(self.store, 'deferred', self.now(), reason='preview-pending')
-                return GroupOutcome('deferred')
-            preview_wait = phase == 'deferred' and progress.get('reason') in {'preview-pending', 'serving-work'}
-            if phase in {'failed', 'preparing'} or (preview_wait and not self.preparation.due(self.now())):
-                group_preparation.report(self.store, 'ready', self.now())
-            return GroupOutcome('ready', bool(preview and group_serving.enabled(self.store)))
-        except WorkClosing:
+            with cancellable_work(self.stopping):
+                if not group_viz.prepared(self.store):
+                    self.stage('seed current likeness groups', live_group_worker.seed,
+                               self.store, self.now())
+                if not group_viz.prepared(self.store):
+                    return GroupOutcome('deferred')
+                if group_graph.initial_due(self.store):
+                    self.stage('initial musical graph sweep', group_graph.prepare_initial,
+                               self.store, self.now())
+                elif group_graph.groom_due(self.store, self.now()):
+                    self.stage('groom current likeness groups', live_group_worker.groom_batch,
+                               self.store, self.now())
+            return GroupOutcome('ready')
+        except (WorkClosing, WorkBudgetExceeded):
             raise
-        except WorkBudgetExceeded:
-            self.store.maintenance_diagnostics.record('deferred', phase=group_serving.PHASE,
-                                                       reasons=('serving-work',))
-            return GroupOutcome('deferred' if self._report('deferred', 'serving-work') else 'failed')
         except Exception:
-            self.logger.warning('Adaptive grouping deferred; retaining previous shadow', exc_info=True)
-            self._report('failed', 'preparation-failed')
+            self.logger.warning('Current likeness grooming deferred', exc_info=True)
             return GroupOutcome('failed')
 
 
@@ -175,20 +146,11 @@ class MaintenanceCommands:
         self.store, self.now, self.preparation = store, now, preparation
 
     def groups_due(self, dirty, *, admitted=True):
-        from yt_playlist.rec import group_preparation, group_serving
-        if self.store.settings.get_setting('rec_group_shadow') == '0':
-            self.store.maintenance_diagnostics.resolve_wait(group_serving.PHASE, 'disabled')
-            return False
+        from yt_playlist.rec import group_graph, group_viz
         if not admitted:
             return False
-        due = (dirty or self.preparation.groups.due(self.now())
-               or group_preparation.status(self.store).get('phase') in {'failed', 'preparing', 'deferred'})
-        if not due and (generation := self.store.taste_groups.head_generation()):
-            preview = self.store.rec_proposals.get_proposals(group_serving.SURFACE)
-            due = (not preview or preview['generation'] != generation
-                   or preview.get('schema') != group_serving.SCHEMA
-                   or group_serving.due(self.store, self.now()))
-        return due
+        return (dirty or not group_viz.prepared(self.store) or group_graph.initial_due(self.store)
+                or group_graph.groom_due(self.store, self.now()))
 
     def full_due(self, dirty=False):
         return ((dirty or self.store.rec_refresh.has_pending_changes())
@@ -205,9 +167,16 @@ class MaintenanceCommands:
         return False
 
     def choices_due(self):
+        """Check retained choices on every scheduled pass, without gating publication."""
+        from yt_playlist.library import recurring_choice_composition
         from yt_playlist.rec import choice_evidence, daily_model_selection
-        return (choice_evidence.daily_due(self.store, self.now())
-                or daily_model_selection.due(self.store, self.now()))
+        from yt_playlist.rec import recurring_choices
+        now = self.now()
+        fit = recurring_choices.publication(self.store)
+        return (fit is None or now >= fit['document']['expires_at']
+                or fit['document']['watermark'] != self.store.rec_ledger.evidence().generation()
+                or recurring_choice_composition.listening_changed(self.store, fit['document'], now)
+                or choice_evidence.daily_due(self.store, now) or daily_model_selection.due(self.store, now))
 
     def tv_due(self, dirty):
         from yt_playlist.rec import tv
@@ -215,9 +184,10 @@ class MaintenanceCommands:
 
 
 class CollectionCommands:
-    def __init__(self, store, clients, now, execute, logger, discovery):
+    def __init__(self, store, clients, now, execute, logger, discovery, *, protected_playlists=tuple):
         self.store, self.clients, self.now, self.execute = store, clients, now, execute
         self.logger, self.discovery = logger, discovery
+        self.protected_playlists = protected_playlists
 
     def next_retry(self):
         from yt_playlist.library import playlist_gc_retry
@@ -228,21 +198,22 @@ class CollectionCommands:
         retry = self.next_retry()
         due = full or retry is not None and retry <= self.now()
         clients = (self.clients() or {}) if due else {}
-        if clients:
+        if due:
             options = {} if full else {'retry_only': True}
-            collected = self.execute('generated-playlist collection',
-                playlist_generated.gc_generated_playlists, self.store, clients, self.now(), **options)()
+            collected = self.execute('generated_cleanup',
+                playlist_generated.gc_generated_playlists, self.store, clients, self.now(), now_fn=self.now,
+                protected_playlists=self.protected_playlists, **options)()
             if collected:
                 self.logger.info('GC: collected %d unplayed generated playlist(s): %s',
                                  len(collected), ', '.join(item['title'] for item in collected))
 
     def recovery(self):
-        self.execute('collection recovery cleanup', self.store.retention.maintain_collection_recovery)()
+        self.execute('collection_recovery', self.store.retention.maintain_collection_recovery)()
 
     def recovery_pending(self):
         return self.store.retention.collection_recovery_pending()
 
     def discoveries(self):
-        result = self.execute('discovery collection', self.discovery, self.now())()
+        result = self.execute('discovery_cleanup', self.discovery, self.now())()
         if any(result.values()):
             self.logger.info('GC: discovery pool removed %s', result)

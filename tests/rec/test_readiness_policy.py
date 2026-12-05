@@ -32,7 +32,7 @@ def test_starter_album_prefers_a_saved_release_then_uses_detached_familiar_album
     reader = SimpleNamespace(collection=Mock(get_saved_albums=Mock(return_value=[single, album])),
         readiness=Mock(familiar_albums=Mock(return_value=[{'browse': 'bad', 'title': 'Unusable'}, album])))
     store = SimpleNamespace(read_view=lambda: nullcontext(reader))
-    assert onboarding_outputs.starter_album(store) == {**album, 'saved': True, 'upload': False}
+    assert onboarding_outputs.starter_album(store) == {**album, 'saved': True, 'owned_youtube_album': False}
     reader.readiness.familiar_albums.assert_not_called()
     reader.collection.get_saved_albums.return_value = []
-    assert onboarding_outputs.starter_album(store) == {**album, 'saved': False, 'upload': False}
+    assert onboarding_outputs.starter_album(store) == {**album, 'saved': False, 'owned_youtube_album': False}

@@ -1,4 +1,5 @@
 """Radio lifecycle and session data, independent of transport and persistence."""
+import logging
 import threading
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -10,6 +11,8 @@ from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_policy import CandidateView, FeedbackContext, FeedbackUpdate, PlaybackHistory
 from yt_playlist.web.radio_edits import RadioEdits
 from yt_playlist.web.radio_playlist_tail import TailView
+
+logger = logging.getLogger(__name__)
 
 
 class Phase(StrEnum):
@@ -65,6 +68,7 @@ class Session:
     selected: list = field(default_factory=list)
     playlist: str | None = None
     local_id: int | None = None
+    app_owned: bool = False
     tracks: list = field(default_factory=list)
     position: int = -1
     furthest: int = -1
@@ -84,6 +88,9 @@ class Session:
     browser_seen_at: float | None = None
     refresh_needed: bool = False
     directions: RadioDirections | None = None
+    directions_initial_requested: bool = False
+    directions_pending: bool = False
+    directions_worker_active: bool = False
     episode_id: str = field(default_factory=lambda: uuid4().hex)
     started_at: float = 0
     transition: int = 0
@@ -104,6 +111,7 @@ class Session:
     preparation_seen_at: float = 0
     playback_confirmed: bool = False
     playback_intent: int | None = None
+    seed_playback_id: str | None = None
     playback_recovery: PlaybackRecovery | None = None
     launch_sent: bool = False
     launch_id: str | None = None
@@ -114,7 +122,6 @@ class Session:
     preparation_requested: bool = False
     now_refreshing: bool = False
     now_requested_at: float | None = None
-    skip_requested: bool = False
 
     @property
     def pending(self):
@@ -130,7 +137,7 @@ class Session:
 
     def candidate_view(self):
         return CandidateView(self.candidates, self.directions, tuple(self.selected),
-                             frozenset(self.rejected), frozenset(self.metadata_rejected))
+                             frozenset(self.rejected), frozenset(self.metadata_rejected), self.local_id)
 
     def history_view(self):
         return PlaybackHistory(tuple(self.tracks), tuple(self.heard), self.position, self.furthest, self.transition)
@@ -165,7 +172,7 @@ class Session:
         self.selected = list(tracks)
 
     def accept_mutation(self, result, now):
-        """Apply transaction results and transfer choice credit to an accepted upload."""
+        """Apply transaction results and transfer choice credit to an accepted video."""
         for substitution in result.substitutions:
             requested, accepted = substitution.requested, substitution.accepted
             self.candidates.retain([accepted])
@@ -183,7 +190,7 @@ class Session:
         return TailView(tuple(self.tracks), self.position, self.furthest,
                         frozenset(self.directions.blocked) if self.directions else frozenset(),
                         self.candidates.by_video,
-                        tuple(tuple(state['ids']) for state in self.edits.recent_states), self.skip_requested,
+                        tuple(tuple(state['ids']) for state in self.edits.recent_states),
                         frozenset(t['video_id'] for t in self.heard))
 
     @property
@@ -219,8 +226,10 @@ class Session:
         if not self.halted and not self.stopped_by_user:
             self.move(self.running_phase())
 
-    def request_stop(self):
+    def request_stop(self, *, reason='requested'):
         if not self.stopped_by_user:
+            logger.info('Radio stopped: reason=%s episode=%s local_playlist=%s playlist=%s position=%d phase=%s',
+                        reason, self.episode_id, self.local_id, self.playlist, self.position, self.phase)
             self.move(Phase.STOPPING)
         self.stop.set()
         self.wake.set()

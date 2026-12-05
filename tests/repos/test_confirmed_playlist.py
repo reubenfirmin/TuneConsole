@@ -46,19 +46,19 @@ def _existing_prefix(store, pid, tracks):
     """Build the large precondition directly; the small case tests initial publication.
 
     Catalog insertion and multi-batch rollback have separate real owners below.
-    This case measures appending one confirmed upload to an existing sequence.
+    This case measures appending one confirmed YouTube video to an existing sequence.
     """
     rows = [(index + 1, identity_key(track['title'], track['artist']), track)
             for index, track in enumerate(tracks)]
     with store.conn:
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
             [(rid, key, track['title'], track['artist']) for rid, key, track in rows])
-        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,title,artist,album) '
-            'VALUES (?,?,?,?,?,?)', [(rid, rid, track['video_id'], track['title'], track['artist'], track['album'])
+        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,source_type,title,artist,album) '
+            "VALUES (?,?,?,'youtube',?,?,?)", [(rid, rid, track['video_id'], track['title'], track['artist'], track['album'])
                                     for rid, _, track in rows])
         store.conn.executemany("UPDATE track_sources SET library_origin='observed',library_added_at=2 WHERE id=? AND library_origin IS NULL",
             [(rid,) for rid, _, _ in rows])
-        store.conn.executemany('INSERT INTO playlist_items VALUES (?,?,?)',
+        store.conn.executemany('INSERT INTO playlist_items(playlist_id,track_source_id,position) VALUES (?,?,?)',
             [(pid, rid, index) for index, (rid, _, _) in enumerate(rows)])
         store.conn.execute('UPDATE playlists SET track_count=?,content_hash=?,last_seen=2 WHERE id=?',
             (len(tracks), content_hash([key for _, key, _ in rows]), pid))
@@ -159,8 +159,33 @@ def test_stale_prefix_and_metadata_changes_reconcile_fully(store):
     assert store.conn.execute("SELECT album FROM catalog_tracks WHERE video_id='v1'").fetchone()[0] == "Updated"
 
 
+@pytest.mark.parametrize('incremental', [False, True])
+def test_confirmed_publication_preserves_source_evidence_and_listener_corrections(store, incremental):
+    pid = _playlist(store)
+    tracks = [_track(0)]
+    store.playlists.publish_confirmed_tracks(pid, 'Radio', tracks, 2)
+    source = store.tracks.upsert_track('v1', 'Song 1', 'Artist 1, Guest', library=False)
+    store.metadata_choices.choose(source, 'album', 'Listener album')
+    tracks.append(_track(1, artist='Artist 1, Guest', album='Album', album_browse_id='MPRE-release',
+        credits=[{'name': 'Artist 1', 'id': 'UC-artist'}, {'name': 'Guest', 'id': 'UC-guest'}],
+        duration=187, available=1, video_type='MUSIC_VIDEO_TYPE_ATV'))
+    store.playlists.publish_confirmed_tracks(pid, 'Radio', tracks, 3,
+                                            expected_prefix=['v0'] if incremental else None)
+
+    assert _videos(store, pid) == ['v0', 'v1']
+    row = store.conn.execute('SELECT artist_browse_id,album_browse_id,video_type,duration_s,available,effective_album '
+                             'FROM track_sources WHERE id=?', (source,)).fetchone()
+    assert tuple(row) == ('UC-artist', 'MPRE-release', 'MUSIC_VIDEO_TYPE_ATV', 187, 1, 'Listener album')
+    assert [tuple(row) for row in store.conn.execute('''SELECT c.credit,p.provider_id FROM entry_artists c
+        JOIN artist_provider_ids p ON p.artist_id=c.artist_id AND p.provider='youtube'
+        WHERE c.entry_id=? ORDER BY c.position''', (source,))] == [('Artist 1', 'UC-artist'), ('Guest', 'UC-guest')]
+    unknown = store.conn.execute('SELECT video_type,available,artist_browse_id,album_browse_id FROM track_sources '
+                                 'WHERE video_id=?', ('v0',)).fetchone()
+    assert tuple(unknown) == (None, None, None, None)
+
+
 def test_membership_failure_cannot_publish_metadata_or_catalog(store):
-    """An observed upload cannot become library content through a rejected playlist."""
+    """An observed YouTube video cannot become library content through a rejected playlist."""
     pid = _playlist(store)
     store.playlists.publish_confirmed_tracks(pid, "Radio", [_track(0)], 2)
     before = store.playlists.get_playlist(pid)
@@ -192,14 +217,14 @@ def test_late_membership_batch_failure_rolls_back_prior_batches(store, monkeypat
     tracks = [_track(i) for i in range(131)]
     # Catalog observation is below this membership-batch boundary. The small
     # failure cases above retain real ingestion and its independent commits.
-    # Supply already observed uploads while keeping every membership write,
+    # Supply already observed YouTube videos while keeping every membership write,
     # rejection, rollback, hash and retry in the real repository.
     with store.conn:
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
             [(i + 1, identity_key(track['title'], track['artist']), track['title'], track['artist'])
              for i, track in enumerate(tracks[1:], 1)])
-        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,title,artist,album) '
-            'VALUES (?,?,?,?,?,?)', [(i + 1, i + 1, track['video_id'], track['title'], track['artist'], track['album'])
+        store.conn.executemany('INSERT INTO track_sources(id,recording_id,video_id,source_type,title,artist,album) '
+            "VALUES (?,?,?,'youtube',?,?,?)", [(i + 1, i + 1, track['video_id'], track['title'], track['artist'], track['album'])
                                     for i, track in enumerate(tracks[1:], 1)])
     entries = {track['video_id']: i + 1 for i, track in enumerate(tracks)}
     retained = {table: list(map(tuple, store.conn.execute(f'SELECT * FROM {table} ORDER BY 1')))
@@ -235,7 +260,7 @@ def test_late_membership_batch_failure_rolls_back_prior_batches(store, monkeypat
 
 
 @pytest.mark.parametrize("incremental", [False, True])
-def test_publication_hash_uses_final_keys_after_upload_alias_collision(store, incremental):
+def test_publication_hash_uses_final_keys_after_video_alias_collision(store, incremental):
     pid = _playlist(store)
     tracks = [_track(i, title="Same song", artist="Same artist") for i in range(2)]
     if incremental:
@@ -243,5 +268,5 @@ def test_publication_hash_uses_final_keys_after_upload_alias_collision(store, in
     store.playlists.publish_confirmed_tracks(
         pid, "Radio", tracks, 3, expected_prefix=["v0"] if incremental else None)
     keys = store.playlists.get_playlist_track_keys(pid)
-    assert len(keys) == 2  # Different uploads must retain their distinct recording identities.
+    assert len(keys) == 2  # Different videos must retain their distinct recording identities.
     assert store.playlists.get_playlist(pid).content_hash == content_hash(keys)

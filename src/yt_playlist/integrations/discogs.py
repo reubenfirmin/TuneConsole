@@ -104,6 +104,12 @@ class DiscogsIAO:
             return
         if str(data.get('id')) != path.split('/')[1]:
             raise ValueError('Discogs response has a different or missing identity')
+        if path.startswith('artists/'):
+            text(data, 'name', required=True)
+            urls = data.get('urls', [])
+            if not isinstance(urls, list) or any(not isinstance(url, str) for url in urls):
+                raise ValueError('Discogs artist has invalid URLs')
+            return
         text(data, 'title', required=True)
         text(data, 'notes')
         text(data, 'uri')
@@ -137,7 +143,7 @@ class DiscogsIAO:
         return error
 
     def get(self, path, params, tok=None, *, timeout=TIMEOUT_S):
-        if path != 'database/search' and not re.fullmatch(r'(?:masters|releases)/[1-9]\d*', path):
+        if path != 'database/search' and not re.fullmatch(r'(?:masters|releases|artists)/[1-9]\d*', path):
             raise ValueError('Unsupported Discogs resource')
         params = {key: value for key, value in params.items() if key != 'token'}
         search = path == 'database/search'

@@ -14,6 +14,7 @@ import unicodedata
 
 import httpx
 
+from tests.library_image.schema_coordinates import read_schema
 LOCAL = Path(__file__).resolve().parents[2] / 'audio_lab/local/provider-585'
 FIELDS = {'tempo': 'bpm', 'energy': 'energy', 'danceability': 'danceability',
           'instrumentalness': 'instrumental', 'acousticness': 'mood_acoustic'}
@@ -79,20 +80,11 @@ def select(rows):
 
 
 def freeze(conn, output):
-    from yt_playlist.core.catalog_query import ENRICHMENT_RECORDINGS_SQL
+    from yt_playlist.repos import research_metadata
 
     if (output / 'sample.json').exists():
         raise ValueError('Pinned sample already exists; use a new output directory')
-    energy = 'c.energy' if any(row[1] == 'energy' for row in conn.execute('PRAGMA table_info(catalog_tracks)')) else 'NULL'
-    rows = [dict(row) for row in conn.execute(f'''SELECT c.id AS entry_id,c.recording_id,c.identity_key AS key,
-        c.title,c.artist,c.album,c.mb_year,c.video_id,c.duration_s,c.genre,c.mb_recording_id,
-        c.bpm,{energy} AS energy,c.danceability,c.instrumental,c.mood_acoustic,
-        s.in_library AS library,s.in_discovery AS discovery,
-        EXISTS(SELECT 1 FROM metadata_conflicts m WHERE (m.recording_id=c.recording_id OR m.entry_id=c.id)
-            AND m.status='unresolved') AS has_conflict
-        FROM catalog_tracks c JOIN ({ENRICHMENT_RECORDINGS_SQL}) s ON s.recording_id=c.recording_id
-        WHERE c.available IS NOT 0 AND c.video_id IS NOT NULL
-        AND length(c.title)>=3 AND length(c.artist)>=3 ORDER BY c.id''')]
+    rows = research_metadata.provider_pilot_candidates(conn)
     # Collapse alternate playable items before sampling. Prefer duration-known items.
     unique = {}
     for row in sorted(rows, key=lambda r: (not bool(r['duration_s']), r['entry_id'])):
@@ -103,18 +95,15 @@ def freeze(conn, output):
         unique.setdefault(row['recording_id'], row)
     sample, counts = select(list(unique.values()))
     for row in sample:
-        row['identifiers'] = [dict(r) for r in conn.execute('''SELECT scheme,entity_type,value,source,status
-            FROM recording_identifiers WHERE recording_id=? ORDER BY id''', (row['recording_id'],))]
-        row['observations'] = [dict(r) for r in conn.execute('''SELECT o.id,o.field,o.number_value,o.unit,o.origin,
-            o.legacy_source,d.provider FROM metadata_observations o LEFT JOIN metadata_deliveries d ON d.id=o.delivery_id
-            WHERE o.recording_id=? AND o.field IN ('bpm','energy','danceability','instrumental','mood_acoustic')
-            ORDER BY o.id''', (row['recording_id'],))]
+        row['identifiers'] = research_metadata.provider_pilot_identifiers(conn, row['recording_id'])
+        row['observations'] = research_metadata.provider_pilot_observations(conn, row['recording_id'])
     save(output / 'sample.json', sample)
     plan = {'schema': 1, 'frozen_at': time.time(), 'sample_sha256': digest(output / 'sample.json'),
-            'tool_sha256': digest(Path(__file__)), 'eligible_recordings': len(unique),
+            'tool_sha256': digest(Path(__file__)), 'query_sha256': digest(Path(research_metadata.__file__)),
+            'eligible_recordings': len(unique),
             'stratum_population': counts, 'selected': dict(Counter(r['stratum'] for r in sample)),
             'max_requests': 36, 'sample_kind': 'stratified_feasibility_not_population_estimate',
-            'schema_version': conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0]}
+            'schema_version': read_schema(conn)['schema']}
     save(output / 'plan.json', plan)
     print(json.dumps(plan, indent=2))
 
@@ -218,14 +207,18 @@ def fetch(output):
 
 
 def connect(path):
+    from yt_playlist.repos.sqlite_lifecycle import begin_read, enable_query_only
+
     conn = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
     conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA query_only=ON')
-    conn.execute('BEGIN')
+    enable_query_only(conn)
+    begin_read(conn)
     return conn
 
 
 def main():
+    from yt_playlist.repos import research_metadata
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['inspect', 'freeze', 'fetch'])
     parser.add_argument('--db', type=Path, default=Path.home() / '.local/share/yt-playlist/state.db')
@@ -238,8 +231,8 @@ def main():
         if args.action == 'freeze':
             freeze(conn, args.output)
             return
-        tables = [row['name'] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        schema = {name: [row['name'] for row in conn.execute(f'PRAGMA table_info("{name}")')]
+        tables = research_metadata.schema_tables(conn)
+        schema = {name: research_metadata.table_columns(conn, name)
                   for name in tables if any(word in name for word in
                       ('catalog', 'recording', 'metadata', 'membership', 'observat', 'profile', 'identit', 'opportun', 'video'))}
         print(json.dumps({'schema': schema, 'getsongbpm_key_configured': bool(os.getenv('GETSONGBPM_API_KEY')),

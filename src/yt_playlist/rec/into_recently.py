@@ -79,8 +79,8 @@ def refresh_due(store, now):
     return stories(store).refresh_due(now)
 
 
-def load(store, now, epoch=0, schedule=lambda: None):
-    return stories(store).load(now, epoch, schedule)
+def load(store, now, epoch=0):
+    return stories(store).load(now, epoch)
 
 
 def refresh_summary(store, subj, now, fetch_fn):

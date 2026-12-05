@@ -1,7 +1,7 @@
 """Coherent Home input capture and bindings for the board command owner."""
 from yt_playlist.controllers.home_board import HomeBoard
 from yt_playlist.controllers.home_tuning import tuning_active
-from yt_playlist.rec import choice_evidence, home_cards, home_prepared, home_vibe, mix_tuning, ordering, rec_params, taste_analysis
+from yt_playlist.rec import choice_evidence, group_viz, home_cards, home_prepared, home_vibe, mix_tuning, ordering, rec_params, taste_analysis
 from yt_playlist.rec.eligibility import comfort_tracks, home_exclusions
 from yt_playlist.rec.home_cards import _epoch
 
@@ -9,10 +9,13 @@ from yt_playlist.rec.home_cards import _epoch
 def board(store, writer, *, jobs, worker, logger, defer=None):
     service = home_cards.HomeCards(writer, jobs, logger)
 
-    def active():
-        return tuning_active(store.rec_model.get_leans(), store.rec_model.hidden_facets(),
-            store.settings.get_setting(home_vibe.SETTING), rec_params.get_param(store, 'breadth_bias'),
-            store.rec_proposals.get_proposals('home_genre_request') or {}, _epoch(store, 'cards'))
+    def active(now):
+        expired = mix_tuning.expiry(store, now)
+        return tuning_active({} if expired['ordinary'] else store.rec_model.get_leans(),
+            set() if expired['ordinary'] else store.rec_model.hidden_facets(),
+            '' if expired['vibe'] else store.settings.get_setting(home_vibe.SETTING),
+            0 if expired['ordinary'] else rec_params.get_param(store, 'breadth_bias'),
+            mix_tuning.genre_request(store, now), _epoch(store, 'cards'))
 
     def images(selection, now):
         ids = [a['artist_id'] for a in selection.get('discovery_artists', []) if not a.get('thumbnail')]
@@ -41,7 +44,6 @@ def board(store, writer, *, jobs, worker, logger, defer=None):
         return blocked, comfort - rested
 
     def calculate(payload, now, *, record=False, verify_vibe=False, **options):
-        mix_tuning.expire(store, now)
         request = home_cards.CardsRequest(now, record=False, **options)
         result = select(payload, request)
         if verify_vibe and result.vibe and result.protos:
@@ -77,7 +79,7 @@ def board(store, writer, *, jobs, worker, logger, defer=None):
         audit=lambda protos, now, path: service.audit(protos, now, path, reader=store, defer=defer),
         tuning=active, remaining=lambda now: mix_tuning.remaining(store, now),
         fingerprint=lambda payload, now: home_prepared.fingerprint(store, payload, now),
-        modes=store.taste_groups.has_adaptive_head,
+        modes=lambda: group_viz.available(store),
         current_vibe=lambda now: home_vibe.current(store, now),
         discovery=lambda payload, now: home_prepared.discovery(store, payload, now),
         artist_images=images, busy=lambda: bool(worker and worker.discovery_busy),

@@ -18,7 +18,7 @@ def disable_periodic_library_sync():
     """Memo invalidation exercises SQL admission, without an HTTP lifecycle."""
 
 
-def test_tracked_view_reuses_only_unchanged_inputs_and_releases_admission(store):
+def test_read_views_read_current_inputs_and_release_admission(store):
     from yt_playlist.core.db_reads import MAX_READERS
     store.settings.set_setting('tracked-input', 'old')
     calls = []
@@ -27,18 +27,18 @@ def test_tracked_view_reuses_only_unchanged_inputs_and_releases_admission(store)
             calls.append(True)
             return [reader.settings.get_setting('tracked-input')]
         return reader.memoized_read('tracked-example', calculate)
-    with store.read_view(tracked=True) as reader:
+    with store.read_view() as reader:
         assert read(reader) == ['old']
     store.settings.set_setting('unrelated', 'changed')
-    with store.read_view(tracked=True) as reader:
+    with store.read_view() as reader:
         assert read(reader) == ['old']
-        assert len(calls) == 1
+        assert len(calls) == 2
     store.settings.set_setting('tracked-input', 'new')
     with pytest.raises(ValueError, match='stop'):
-        with store.read_view(tracked=True) as reader:
+        with store.read_view() as reader:
             assert read(reader) == ['new']
             raise ValueError('stop')
-    assert len(calls) == 2
+    assert len(calls) == 3
     for _ in range(MAX_READERS):
         assert store._analytics_readers.acquire(blocking=False)
     assert not store._analytics_readers.acquire(blocking=False)
@@ -59,15 +59,15 @@ def test_json_expansion_reuses_only_unchanged_input_values(store, function):
                 f"SELECT value FROM {function}(?) WHERE type='text'", (payload,))]
         return reader.memoized_read('json-values', calculate)
 
-    with store.read_view(tracked=True) as reader:
-        assert read(reader) == ['first']
+    with store.read_snapshot() as snapshot:
+        assert read(snapshot.store) == ['first']
     store.settings.set_setting('unrelated', 'changed')
-    with store.read_view(tracked=True) as reader:
-        assert read(reader) == ['first']
+    with store.read_snapshot() as snapshot:
+        assert read(snapshot.store) == ['first']
     assert len(calls) == 1
     store.settings.set_setting('json-input', '["second"]')
-    with store.read_view(tracked=True) as reader:
-        assert read(reader) == ['second']
+    with store.read_snapshot() as snapshot:
+        assert read(snapshot.store) == ['second']
     assert len(calls) == 2
 
 
@@ -79,7 +79,7 @@ def test_composed_read_reuses_detached_results_only_within_its_pinned_view(store
             calls.append(True)
             return {'items': [reader.settings.get_setting('input')]}
         return reader.memoized_read('example', prepare)
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         first = calculate(reader)
         first['items'].append('caller mutation')
         store.settings.set_setting('input', 'new')
@@ -114,29 +114,6 @@ def test_pinned_read_reuse_never_borrows_newer_snapshot_inputs(store):
             assert not older.publish(lambda: pytest.fail('Stale inputs were published'))
     with store.read_snapshot() as newest:
         assert read(newest.store) == {'value': 'new'}
-
-
-def test_preparation_cannot_evict_tracked_foreground_reads(store):
-    store.settings.set_setting('input', 'old')
-    calls = []
-    def calculate(reader):
-        def prepare():
-            calls.append(True)
-            return reader.settings.get_setting('input')
-        return reader.memoized_read('interactive-result', prepare)
-    with store.read_view(tracked=True) as reader:
-        assert calculate(reader) == 'old'
-    with store.read_snapshot() as snapshot:
-        for index in range(64):
-            snapshot.store.memoized_read(('preparation', index),
-                lambda: snapshot.store.settings.get_setting('input'))
-    with store.read_view(tracked=True) as reader:
-        assert calculate(reader) == 'old'
-    assert len(calls) == 1
-    store.settings.set_setting('input', 'new')
-    with store.read_view(tracked=True) as reader:
-        assert calculate(reader) == 'new'
-    assert len(calls) == 2
 
 
 def test_committed_preparation_shares_memo_and_sees_later_commits(file_backed_store):
@@ -199,6 +176,103 @@ def test_nested_captures_retain_overlapping_dependencies(store):
         reader = snapshot.store
         assert reader.memoized_read("outer", lambda: reader.memoized_read(
             "inner", lambda: reader.settings.get_setting("input"))) == "new"
+
+
+def test_version_policy_observes_listener_corrections_and_detaches_results(store, monkeypatch):
+    from yt_playlist.repos import recording_relationships
+    from yt_playlist.util.version_policy import VersionSelection
+
+    keys = []
+    for video in ('original', 'remix'):
+        source = store.tracks.upsert_track(video, video, 'Artist', available=True)
+        keys.append(store.tracks.catalog_subject(source)['identity_key'])
+    store.tracks.edit_recording_relationships('remix', 'link', kind='remix_of',
+                                             other_video='original', now=20)
+    calls = []
+    original = recording_relationships.policy
+
+    def counted(conn):
+        calls.append(True)
+        return original(conn)
+
+    monkeypatch.setattr(recording_relationships, 'policy', counted)
+
+    def read(destination=()):
+        with store.read_view(pinned=True) as reader:
+            return reader.tracks.version_policy(destination=destination)
+
+    first = read([keys[0]])
+    assert not VersionSelection(first).permits(keys[1])
+    first['confirmed_memberships'].clear()
+    first['destination_recordings'].append('caller mutation')
+    store.settings.set_setting('unrelated-home-input', 'changed')
+    second = read([keys[1]])
+    assert second['destination_recordings'] == [keys[1]]
+    assert not VersionSelection(second).permits(keys[0])
+    assert len(calls) == 2
+
+    group = next(row for row in store.tracks.recording_relationships('remix')['relationships']
+                 if row['kind'] == 'version_group')
+    store.tracks.edit_recording_relationships('remix', 'split', relationship=group['id'], now=21)
+    split = read([keys[0]])
+    assert VersionSelection(split).permits(keys[1])
+    assert split['membership_revision'] != second['membership_revision']
+    assert len(calls) == 3
+    batch = store.tracks.recording_relationships('remix')['undo_batches'][0]
+    store.tracks.edit_recording_relationships('remix', 'undo', batch=batch, now=22)
+    assert not VersionSelection(read([keys[0]])).permits(keys[1])
+    assert len(calls) == 4
+
+
+def test_home_group_reads_refresh_after_definition_edge_membership_and_library_changes(store, monkeypatch):
+    from tests.recommendation_support import seed_compact_group_history
+    from yt_playlist.rec import group_viz
+    from yt_playlist.repos import live_group_queries, recording_neighbor_edges, track_sources
+
+    assert not group_viz.available(store)
+    seed_compact_group_history(store)
+    with store.conn:
+        sources = [track_sources.create(store.conn, rid, f'video-{rid}', None, 'Song', 'Artist')
+                   for rid in (1, 2)]
+        track_sources.save_to_library(store.conn, sources, 1., origin='local_music')
+        recording_neighbor_edges.update_pairs(store.conn, put=[(1, 2, .4, .8, bytes(32), 1.)])
+    calls = []
+    for name in ('definitions', 'adjacency_map'):
+        original = getattr(live_group_queries, name)
+
+        def counted(conn, original=original, name=name):
+            calls.append(name)
+            return original(conn)
+
+        monkeypatch.setattr(live_group_queries, name, counted)
+
+    def read():
+        with store.read_view(pinned=True) as reader:
+            assert group_viz.available(reader)
+            return (group_viz.prepared(reader), reader.memoized_read('current-group-adjacency',
+                    lambda: live_group_queries.adjacency_map(reader.conn)))
+
+    head, adjacent = read()
+    first, second = [group['id'] for group in head['groups']]
+    assert adjacent == {first: [(second, pytest.approx(.4), pytest.approx(.8))],
+                        second: [(first, pytest.approx(.4), pytest.approx(.8))]}
+    assert read() == (head, adjacent)
+    assert calls == ['definitions', 'adjacency_map'] * 2
+    with store.conn:
+        store.conn.execute('UPDATE taste_groups SET current_definition=? WHERE id=?',
+                           ('{"name":"Renamed","rep_keys":["one"]}', first))
+    assert read()[0]['groups'][0]['name'] == 'Renamed'
+    with store.conn:
+        recording_neighbor_edges.update_pairs(store.conn, put=[(1, 2, .7, .9, bytes(32), 2.)])
+    assert read()[1][first] == [(second, pytest.approx(.7), pytest.approx(.9))]
+    with store.conn:
+        store.conn.execute('UPDATE group_members SET group_id=? WHERE recording_id=1', (second,))
+    head, adjacent = read()
+    assert [(group['id'], group['size']) for group in head['groups']] == [(second, 2)]
+    assert adjacent == {}
+    with store.conn:
+        track_sources.remove_from_library(store.conn, 'video-1')
+    assert [(group['id'], group['size']) for group in read()[0]['groups']] == [(second, 1)]
 
 
 def test_external_commit_during_reader_pinning_cannot_reuse_old_result(

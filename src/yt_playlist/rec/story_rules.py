@@ -154,11 +154,18 @@ def ranked_subjects(*, leans, activity, favorites, genre_base, axes, taxonomy=EM
 
     scored.sort(key=lambda item: (-item[0], item[2]))
     recordings = {_norm(name): songs for name, songs in activity.get('recordings', {}).items()}
+    credited = {}
+    for name, ids in activity.get('artist_ids', {}).items():
+        credited.setdefault(_norm(name), set()).update(ids)
     subjects = []
     for _, kind, facet, display in scored:
         subject = {'kind': kind, 'subject': facet, 'display': display}
         if kind == 'artist' and _norm(display) in recordings:
-            genres = {_genre_key(song['genre'], taxonomy=taxonomy) for song in recordings[_norm(display)]
+            name = _norm(display)
+            if name in credited:
+                ids = credited[name]
+                subject['artist_id'] = next(iter(ids)) if len(ids) == 1 else None
+            genres = {_genre_key(song['genre'], taxonomy=taxonomy) for song in recordings[name]
                       if song['genre'] and not is_remix(song['title'])}
             subject['recording_genres'] = sorted(genres - _UMBRELLA_GENRES - {'unknown', 'other', 'music'})
         subjects.append(subject)
@@ -288,18 +295,7 @@ def _connected_subjects(subjects, *, rows, activity, familiar=frozenset(), fresh
             return False
         return not (row and row.get('found')) or _genre_can_lead(genre, row, familiar, taxonomy=taxonomy)
 
-    def ready(group):
-        return any(rows[s['subject']] and rows[s['subject']].get('found')
-                   and rows[s['subject']].get('extract')
-                   and (s['kind'] == 'artist' or _genre_can_lead(s, rows[s['subject']], familiar, taxonomy=taxonomy))
-                   for s in group)
-
-    planned, count = [], 0
-    for group in sorted(filter(can_prepare, groups), key=lambda group: (not ready(group), rank(group))):
-        if count + len(group) <= MAX_CANDIDATES:
-            planned.append(group)
-            count += len(group)
-    return sorted(planned, key=rank)
+    return sorted(filter(can_prepare, groups), key=rank)
 
 
 def story_groups(cards, *, taxonomy=EMPTY_TAXONOMY):
@@ -347,7 +343,11 @@ def _fetch_plan(groups, rows):
             return 0
         return 1 if warm else 2
 
-    return [subject for group in sorted(groups, key=priority) for subject in group]
+    planned = []
+    for group in sorted(groups, key=priority):
+        if len(planned) + len(group) <= MAX_CANDIDATES:
+            planned.extend(group)
+    return planned
 
 
 def editorial_spreads(groups):
@@ -389,14 +389,16 @@ def load(payload, now, epoch=0, *, taxonomy=EMPTY_TAXONOMY):
     if not valid:
         return [], True, True
     cards = [card for card in payload['cards'] if _usable_article(card, taxonomy=taxonomy)]
-    pending = bool(payload.get("pending")) or len(cards) != len(payload['cards'])
-    refresh = pending or now - payload['built_at'] >= MAX_AGE_S
     groups = story_groups(cards, taxonomy=taxonomy)
-    if groups:
-        offset = epoch % len(groups)
-        groups = groups[offset:] + groups[:offset]
+    playable = [group for group in groups if any(card.get('songs') for card in group)]
+    pending = (bool(payload.get("pending")) or len(cards) != len(payload['cards'])
+               or len(playable) != len(groups))
+    refresh = pending or now - payload['built_at'] >= MAX_AGE_S
+    if playable:
+        offset = epoch % len(playable)
+        playable = playable[offset:] + playable[:offset]
     selected, count = [], 0
-    for group in groups:
+    for group in playable:
         if count + len(group) <= MAX_STORIES:
             selected.append(group)
             count += len(group)

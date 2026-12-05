@@ -1,11 +1,14 @@
 """Chart presentation and listening policy over detached repository results."""
-from yt_playlist.library.playlist_sessions import PLAYLIST_SESSIONS
 from yt_playlist.util.matching import recording_title
 
 
+_PLAYLIST_SESSION_GAP_SECONDS = 1800
+
+
 class Charts:
-    def __init__(self, repository):
+    def __init__(self, repository, *, presentation=lambda rows: rows):
         self.repository = repository
+        self.presentation = presentation
 
     def album_labels(self):
         return {key: title or 'Album' for key, title in self.repository.album_labels().items()}
@@ -17,7 +20,13 @@ class Charts:
         return {key: title or 'Playlist' for key, title in self.repository.playlist_labels().items()}
 
     def get_playlist_playback_stats(self):
-        return self.repository.get_playlist_playback_stats(policy=PLAYLIST_SESSIONS)
+        return self.repository.get_playlist_playback_stats(gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS)
+
+    def playlist_session_starts(self):
+        return self.repository.playlist_session_starts(gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS)
+
+    def recently_played_playlist_scopes(self, since, until, *, scope=None):
+        return self.repository.recently_played_playlist_scopes(since, until, scope=scope)
 
     def story_tracks(self, *, since, artist=None, genres=(), limit=3):
         if limit <= 0 or not (artist or genres):
@@ -47,6 +56,13 @@ class Charts:
         return self.repository.corpus_distribution(dimension)
 
     def listen_distribution(self, dimension, since=None, until=None):
+        if dimension == 'playlist':
+            counts = {}
+            for pid, at in self.playlist_session_starts():
+                if (since is None or at >= since) and (until is None or at < until):
+                    key = f'@playlist:{pid}'
+                    counts[key] = counts.get(key, 0) + 1
+            return counts
         return self.repository.listen_distribution(dimension, since, until)
 
     def get_playlist_listen_stats(self):
@@ -72,13 +88,19 @@ class Charts:
         return self.repository.genre_representative(genres)
 
     def playlist_tracks_detail(self, playlist_id):
-        return self.repository.playlist_tracks_detail(playlist_id)
+        return self.presentation(self.repository.playlist_tracks_detail(playlist_id))
 
     def video_tracks_detail(self, video_ids):
-        return self.repository.video_tracks_detail(video_ids)
+        return self.presentation(self.repository.video_tracks_detail(video_ids))
+
+    def track_play_counts(self, recording_ids, video_ids):
+        return self.repository.track_play_counts(recording_ids, video_ids)
+
+    def registered_album_tracks(self, local_ids):
+        return self.presentation(self.repository.registered_album_tracks(local_ids))
 
     def album_tracks_detail(self, album_browse_id):
-        return self.repository.album_tracks_detail(album_browse_id)
+        return self.presentation(self.repository.album_tracks_detail(album_browse_id))
 
     def artist_songs(self, artist, browse_id=None):
-        return self.repository.artist_songs(artist, browse_id)
+        return self.presentation(self.repository.artist_songs(artist, browse_id))

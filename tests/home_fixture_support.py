@@ -1,19 +1,21 @@
-"""Small published Home menus for tests of consumers, not preparation."""
+"""Live Home inputs and controlled selection output for consumer tests."""
 import logging
 from copy import deepcopy
 
 import pytest
 
-from tests.recommendation_support import seed_library_favorites, seed_publication_subjects
+from tests.recommendation_support import publish_bundles, seed_library_favorites, seed_publication_subjects
 from tests.store_fixture_support import initialize_consumer
 from yt_playlist.core.db_writes import atomic_write
+from yt_playlist.core.bundle_plan import ITEM_FIELDS
 from yt_playlist.core.store import Store
-from yt_playlist.rec import home_cache, home_cards, home_prepared
+from yt_playlist.rec import home_cards, home_prepared, taste_analysis
 
 
 def service(store):
     """Real card service without importing HTTP tests or the web lifecycle."""
-    return home_cards.HomeCards(store, home_prepared._NoJobs(), logging.getLogger(__name__))
+    return home_cards.HomeCards.live(store, home_prepared._NoJobs(), logging.getLogger(__name__),
+                                     taste_analysis.library_summary(store))
 
 
 @pytest.fixture
@@ -109,16 +111,16 @@ def returning_listener(store, *formats, now=1):
         else:
             episodes[format] = max(1, episodes.get(format, 0))
     store.rec_proposals.put_proposals('listening_choices', {'home_format': usage}, now)
-    store.settings.set_setting('onboard_setup_complete', '1')
+    store.onboarding_progress.record(now, used=tuple(
+        'listening' if format == 'mixes' else format for format in formats), setup_complete=True)
 
 
 def prepared_client(store, now=1000, *, background_work=True, backend_options=None):
-    """Create the ordinary HTTP app after restoring genuinely prepared Home."""
+    """Create the ordinary HTTP app with published selection inputs."""
     from fastapi.testclient import TestClient
     from tests.conftest import FakeClient
     from yt_playlist.web.app import create_app
 
-    assert home_prepared._valid(home_cache.read(store, home_prepared.SURFACE))
     identity = store.accounts.upsert_account('main', None, True)
     return TestClient(create_app(store, lambda: {identity: FakeClient()}, now_fn=lambda: now,
                                  background_work=background_work),
@@ -128,7 +130,7 @@ def prepared_client(store, now=1000, *, background_work=True, backend_options=No
 def publish_menu(store, now=1000, *, prefix='prepared', count=4, tracks_per_card=4,
                  surface='home_prepared', modeled=False, mode_ids=(), genre_options=(), genre='house',
                  labels=(), vibe=None):
-    """Publish real subjects through the cache writer without running ranking.
+    """Publish real candidate ranks without building or storing Home cards.
 
     Different prefixes own disjoint tracks. Preparation, readiness and ranking
     tests should continue to build their own real inputs.
@@ -159,7 +161,7 @@ def seed_menu_cards(store, now=1000, *, prefix='prepared', count=4, tracks_per_c
     """Seed real card subjects below consumers, without publishing an unused menu."""
     protos = []
     with atomic_write(store):
-        for index, lane in enumerate(('comfort', 'wheelhouse', 'explore', 'temporal')[:count]):
+        for index, lane in enumerate(('comfort', 'wheelhouse', 'explore', 'fresh')[:count]):
             tracks = []
             for offset in range(tracks_per_card):
                 number = index * tracks_per_card + offset
@@ -167,10 +169,11 @@ def seed_menu_cards(store, now=1000, *, prefix='prepared', count=4, tracks_per_c
                 key = f'{prefix} {number}|artist'
                 tracks.append({'key': key, 'title': title, 'artist': 'Artist', 'video_id': video,
                                'album': '', 'thumbnail': None, 'genre': genre})
-            seed_publication_subjects(store, tracks)
+            seed_publication_subjects(store, tracks,
+                discoveries=[track['key'] for track in tracks] if lane == 'fresh' else ())
             # Preserve the catalog's artist credits; metadata ingestion is not
             # part of a prepared-menu consumer fixture.
-            from yt_playlist.core import artists
+            from yt_playlist.repos import artist_catalog as artists
             for track in tracks:
                 recording = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?',
                                                (track['key'],)).fetchone()[0]
@@ -193,13 +196,25 @@ def seed_menu_cards(store, now=1000, *, prefix='prepared', count=4, tracks_per_c
 
 
 def publish_cards(store, result, now, *, surface='home_prepared'):
-    """Persist completed cards below consumers without running the whole worker."""
-    previous = home_cache.read(store, 'home_prepared') if surface == 'home_tuned' else None
-    home_prepared.remember(store, previous, result, now)
-    payload = home_cache.read(store, 'home_tuned')
-    assert home_prepared._valid(payload)
-    if surface != 'home_tuned':
-        home_cache.put(store, surface, payload, now)
-        home_cache.put(store, 'home_tuned', {}, now)
-        home_cache.put(store, 'home_choice', {}, now)
-    return payload
+    """Seed ranks; return detached expected cards for controlled HTTP consumers.
+
+    The returned value is test data only. Production must assemble from ranks
+    and current membership; no complete menu is written to the database.
+    """
+    lanes = {proto['lane']: [{key: value for key, value in track.items() if key in ITEM_FIELDS}
+                              for track in proto['tracks']] for proto in result.protos}
+    bundle = {'all': lanes, '_meta': {'full_pools': True}}
+    for proto in result.protos:
+        if proto.get('mode_id') is not None:
+            bundle.setdefault(str(proto['mode_id']), {})[proto['lane']] = lanes[proto['lane']]
+    fresh = store.rec_proposals.get_proposals('fresh_pool') or []
+    if isinstance(fresh, dict):
+        fresh = fresh.get('tracks', [])
+    fresh_by_key = {track['key']: track for track in fresh}
+    fresh_by_key.update((track['key'], track) for track in lanes.get('fresh', []))
+    publish_bundles(store, bundle, now, fresh=[{key: value for key, value in track.items() if key in ITEM_FIELDS}
+                                              for track in fresh_by_key.values()])
+    taste_analysis.prepare_library_summary(store, now)
+    return {'menus': [{'protos': deepcopy(result.protos)}], 'built_at': now,
+            'choice_context': result.choice_context, 'fingerprint': taste_analysis.library_summary(store),
+            'genre_options': list(result.genre_options)}

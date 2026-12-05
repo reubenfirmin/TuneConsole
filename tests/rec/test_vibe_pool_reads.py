@@ -12,7 +12,7 @@ import pytest
 from yt_playlist.core import bundle_plan, fao, json_cache
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
-from yt_playlist.rec import home_vibe, measurement, musical_character, musical_profiles, vibe_pools
+from yt_playlist.rec import home_vibe, musical_character, musical_profiles, vibe_pools
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
 from yt_playlist.core.proposal_codec import encode_proposals
 
@@ -175,8 +175,6 @@ def selected_vibe_inputs(store, monkeypatch, vibe_read_costs):
             for key, profile in profiles.items()], 1)
     monkeypatch.setattr(vibe_pools, 'POOL_LIMIT', 2)
     monkeypatch.setattr(bundle_plan, 'EXPLANATION_BYTES', 128)
-    monkeypatch.setattr(measurement, 'serving_policy',
-                        lambda *args, **kwargs: ('vibe-read-fixture', {'fixture': 'selected-vibe-read'}))
     with measured(vibe_read_costs, 'typed_publication'):
         publish_bundles(store, value, 1)
     assert store.conn.execute('SELECT count(*) FROM recommendation_chunks WHERE first_rank>0').fetchone()[0] > 0
@@ -210,8 +208,6 @@ def full_decode(store, *, page_size=128):
 
 
 def test_preparation_preserves_raw_genre_groups_and_refreshes_taxonomy(store):
-    from yt_playlist.rec import measurement
-
     with store.conn:
         store.conn.executemany(
             "INSERT INTO genre_catalog(key,name,family_key,source) VALUES (?,?,?,'custom')", [
@@ -235,8 +231,7 @@ def test_preparation_preserves_raw_genre_groups_and_refreshes_taxonomy(store):
 
     def prepare(now):
         with store.read_snapshot() as snapshot:
-            return vibe_pools.prepare(snapshot.store, deepcopy(original), now,
-                                      measurement.PoolPolicies(snapshot.store, now))
+            return vibe_pools.prepare(snapshot.store, deepcopy(original), now)
 
     def assert_groups(value, expected):
         prepared = value['_vibes']
@@ -258,7 +253,6 @@ def test_preparation_preserves_raw_genre_groups_and_refreshes_taxonomy(store):
                 for items in actual.values():
                     for item in items:
                         assert item['genre'] == labels[int(item['key'].rsplit('-', 1)[1])]
-                        assert item['pool_policy']
 
     first = prepare(10)
     first_expected = ['techno', 'techno', 'techno', 'other:shared fixture label',

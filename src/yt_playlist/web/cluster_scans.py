@@ -12,18 +12,24 @@ class ClusterScans:
         self.gate = asyncio.Semaphore(1)
 
     async def run(self, calculate, body, publish=None):
-        # Wait without occupying executor threads or allocating another matrix.
+        # Wait without admitting another calculation or allocating its matrix.
         await self.gate.acquire()
         cancelled = threading.Event()
-        task = asyncio.create_task(self.work.to_thread(
-            self._calculate, calculate, body, publish, cancelled))
+        try:
+            # A requested scan is background computation, not an urgent writer
+            # command. Publication alone may receive the coordinator's writer.
+            task = asyncio.wrap_future(self.work.start_worker(self._scan,
+                args=(calculate, body, publish, cancelled), worker='cluster_scan'))
+        except BaseException:
+            self.gate.release()
+            raise
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             cancelled.set()
             raise
         finally:
-            # A cancelled HTTP request can leave its thread unwinding. Keep the
+            # A cancelled HTTP request can leave its turn unwinding. Keep the
             # slot until that admitted work has actually released its reader.
             def finished(done):
                 self.gate.release()
@@ -31,7 +37,7 @@ class ClusterScans:
                     done.exception()  # observe cancellation/shutdown exceptions
             task.add_done_callback(finished)
 
-    def _calculate(self, calculate, body, publish, cancelled):
+    def _scan(self, calculate, body, publish, cancelled):
         limit_native_threads()
         with cancellable_work(cancelled.is_set):
             with self.snapshot() as snapshot:

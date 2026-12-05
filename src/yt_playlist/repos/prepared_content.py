@@ -2,10 +2,11 @@
 from contextlib import contextmanager, ExitStack
 
 from yt_playlist.core.db_revisions import column_group_reads, keyed_reads, setting_reads
-from yt_playlist.core import content_work, embeddings, prepared_inputs
-from yt_playlist.core.catalog_query import library_recordings_sql
+from yt_playlist.repos import embedding_file_references, prepared_inputs
+from yt_playlist.repos import content_work
+from yt_playlist.repos.catalog_query import library_recordings_sql
 from yt_playlist.core.content_preparation_state import CONTENT_REVISION, EVIDENCE_REVISION
-from yt_playlist.core.worker_settings import numbers, save
+from yt_playlist.repos.worker_settings import numbers, save
 from yt_playlist.repos.base import Repo, synchronized
 
 
@@ -24,6 +25,12 @@ class PreparedContentRepo(Repo):
         return bool(content_work.pending(self.conn, 1))
 
     @synchronized
+    def recording_owners(self, keys):
+        marks = ','.join('?' for _ in keys)
+        return dict(self.conn.execute('SELECT identity_key,id FROM recordings '
+            f'WHERE identity_key IN ({marks}) AND redirect_recording_id IS NULL', keys))
+
+    @synchronized
     def counters(self):
         return numbers(self.conn, CONTENT_REVISION, EVIDENCE_REVISION)
 
@@ -32,8 +39,8 @@ class PreparedContentRepo(Repo):
         return {'pending': content_work.count(self.conn),
                 'prepared': self.conn.execute('SELECT COUNT(*) FROM prepared_recording_inputs '
                     "WHERE recording_id IS NOT NULL OR reason='empty_retraction'").fetchone()[0],
-                'library_vectors': embeddings.count(self.conn, 'rec_content_vectors'),
-                'discovered_vectors': embeddings.count(self.conn, 'rec_discovered_content_vectors')}
+                'library_vectors': embedding_file_references.count(self.conn, 'rec_content_vectors'),
+                'discovered_vectors': embedding_file_references.count(self.conn, 'rec_discovered_content_vectors')}
 
     @synchronized
     def changed_since(self, revision):
@@ -57,11 +64,7 @@ class PreparedContentRepo(Repo):
             rqs = ','.join('?' for _ in recordings)
             entry_ids = [r[0] for r in self.conn.execute(
                 f'SELECT id FROM track_sources WHERE recording_id IN ({rqs})', recordings)]
-            from yt_playlist.core import metadata_runtime
-            choices = (('track_sources',) if metadata_runtime.active(self.conn) else
-                       ('metadata_observations',))
-            for table in choices:
-                guards.enter_context(keyed_reads(self._store, table, entry_ids))
+            guards.enter_context(keyed_reads(self._store, 'track_sources', entry_ids))
             guards.enter_context(keyed_reads(self._store, 'discovery_sources', recordings))
             guards.enter_context(keyed_reads(self._store, 'prepared_recording_inputs', (*recordings, *keys)))
             yield
@@ -161,8 +164,7 @@ class PreparedContentRepo(Repo):
     @synchronized
     def missing_previous_inputs(self):
         """Bootstrap a previously fitted catalog without shrinking its usable cohort."""
-        from yt_playlist.core import embedding_files
-        table = embedding_files.relation('recording')
+        table = embedding_file_references.relation('recording')
         return self.conn.execute(
             f'SELECT EXISTS(SELECT 1 FROM {table} v '
             'LEFT JOIN prepared_recording_inputs p ON p.recording_id=v.recording_id '
@@ -198,8 +200,7 @@ class PreparedContentRepo(Repo):
     def vector_storage_bytes(self):
         """Bound old serialized vectors and Python lookup overhead during publication prep."""
         with column_group_reads(self._store,'recordings','identity'):
-            from yt_playlist.core import embedding_files
-            table = embedding_files.relation('recording')
+            table = embedding_file_references.relation('recording')
             return self.conn.execute('SELECT COALESCE(SUM(e.dimensions*4+4*length(r.identity_key)+512),0) '
                 f'FROM {table} e JOIN recordings r ON r.id=e.recording_id '
                 "WHERE e.space IN ('content_library','content_discovery')").fetchone()[0]

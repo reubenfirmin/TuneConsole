@@ -3,8 +3,10 @@
 function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
   const playingTabs = new Set(), mediaMutedTabs = new Set(), pendingPlays = new Map();
   const pausedObservations = new Map();
+  const listeningOutput = new Map();
   let observation = 0;
   let playbackTabId = null, rescue = null, relay = Promise.resolve();
+  let requestedPlayback = null;
   const ratings = createNativeRatings({pickTab, sensors, send});
   const RESCUE_WAIT_MS = 2500, RESCUE_DWELL_MS = 600, RESCUE_RETRY_MS = 500, RESCUE_TIMEOUT_MS = 6000;
 
@@ -27,21 +29,30 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     rescue = null;
   }
 
-  function matchesRescue(episode, state) {
+  function matchesRescue(episode, state, documentUrl) {
     const playlist = value => (value || '').replace(/^RDAMPL/, '');
-    return (!episode.videoId || state.videoId === episode.videoId) &&
+    if (episode.playbackId && state.playbackId !== episode.playbackId) return false;
+    let videoMatches = !episode.videoId || state.videoId === episode.videoId;
+    // A request token alone can be reported while the old player is audible.
+    // Accept another video only when the token-bearing page and player agree.
+    if (!videoMatches && episode.playbackId && state.videoId && documentUrl) {
+      const page = new URL(documentUrl);
+      videoMatches = page.origin === origin && page.searchParams.get('tcPlayback') === episode.playbackId &&
+        page.searchParams.get('v') === state.videoId;
+    }
+    return videoMatches &&
       (!episode.playlist || playlist(state.playlist) === playlist(episode.playlist));
   }
 
-  function prepareRescue(tabId, url, launchId) {
+  function prepareRescue(tabId, url, launchId, allowForeground) {
     cancelRescue();
     playingTabs.delete(tabId);
     mediaMutedTabs.delete(tabId);
     pendingPlays.delete(tabId);
     const target = new URL(url);
     return rescue = {tabId, launchId, url: target.href, requestedAt: Date.now(), videoId: target.searchParams.get('v') || '',
-      playlist: target.searchParams.get('list') || '',
-      foregrounded: false};
+      playlist: target.searchParams.get('list') || '', playbackId: target.searchParams.get('tcPlayback'),
+      allowForeground, foregrounded: false};
   }
 
   function reportRecovery(episode, action) {
@@ -54,10 +65,38 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     if (rescue !== episode) return;
     episode.previousUrl = previousUrl;
     episode.timer = setTimeout(() => runRescue(episode), RESCUE_WAIT_MS);
+    // A document-bound request can safely resume its own player as soon as
+    // the receiver loads. Keep the foreground fallback on its existing delay.
+    if (episode.playbackId) attemptRescue(episode);
+  }
+
+  function confirmRescue(episode) {
+    if (rescue !== episode || episode.confirmed) return;
+    playingTabs.add(episode.tabId);
+    if (!episode.foregrounded) { cancelRescue(); return; }
+    // Native output and heartbeats settle the nudge even if its ensure-playing
+    // reply is delayed. Stream planning must never hold the YouTube tab open.
+    episode.confirmed = true;
+    clearTimeout(episode.retryTimer);
+    clearTimeout(episode.timer);
+    const remaining = Math.max(0, RESCUE_DWELL_MS - (Date.now() - episode.startedAt));
+    episode.timer = setTimeout(() => finishRescue(episode), remaining);
   }
 
   async function runRescue(episode) {
     if (rescue !== episode || episode.foregrounded) return;
+    if (episode.allowForeground) await foregroundRescue(episode);
+    else if (episode.confirming) await episode.confirming;
+    if (rescue !== episode || episode.confirmed) return;
+    episode.startedAt ??= Date.now();
+    episode.timer = setTimeout(() => {
+      warn("Playback nudge timed out", episode.tabId);
+      return finishRescue(episode);
+    }, RESCUE_TIMEOUT_MS);
+    attemptRescue(episode);
+  }
+
+  async function foregroundRescue(episode) {
     const {tabId} = episode;
     let returnTab = null;
     try {
@@ -65,6 +104,8 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
       if (current && current.id !== tabId) returnTab = current;
     } catch (e) {}
     if (rescue !== episode) return;
+    episode.returnTab = returnTab;
+    episode.startedAt = Date.now();
     try {
       if (episode.previousUrl && episode.previousUrl !== episode.url) {
         const tab = await chrome.tabs.get(tabId);
@@ -94,31 +135,22 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
       if (rescue === episode) cancelRescue();
       return;
     }
-    if (rescue !== episode) return;
-    episode.returnTab = returnTab;
-    episode.startedAt = Date.now();
-    episode.timer = setTimeout(() => {
-      warn("Playback nudge timed out", tabId);
-      return finishRescue(episode);
-    }, RESCUE_TIMEOUT_MS);
-    attemptRescue(episode);
   }
 
   async function attemptRescue(episode) {
     if (rescue !== episode || episode.finishing || episode.confirmed) return;
+    clearTimeout(episode.retryTimer);
     episode.retryTimer = setTimeout(() => attemptRescue(episode), RESCUE_RETRY_MS);
     if (episode.inFlight) return;
     episode.inFlight = true;
     try {
       const reply = await chrome.tabs.sendMessage(episode.tabId, {type: "ensure-playing",
-        url: episode.url, videoId: episode.videoId, playlist: episode.playlist});
-      if (rescue !== episode || episode.finishing || !reply?.playing || !matchesRescue(episode, reply)) return;
-      playingTabs.add(episode.tabId);
-      episode.confirmed = true;
-      clearTimeout(episode.retryTimer);
-      clearTimeout(episode.timer);
-      const remaining = Math.max(0, RESCUE_DWELL_MS - (Date.now() - episode.startedAt));
-      episode.timer = setTimeout(() => finishRescue(episode), remaining);
+        url: episode.url, videoId: episode.videoId, playlist: episode.playlist,
+        ...(episode.playbackId ? {playbackId: episode.playbackId} : {})});
+      if (rescue !== episode || episode.finishing || !reply?.playing) return;
+      const tab = await chrome.tabs.get(episode.tabId);
+      if (rescue !== episode || episode.finishing || !matchesRescue(episode, reply, tab?.url)) return;
+      confirmRescue(episode);
     } catch (e) {
       if (rescue === episode && !episode.finishing) await sensors.inject(episode.tabId);
     } finally { episode.inFlight = false; }
@@ -159,9 +191,17 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     }));
   }
 
-  async function navigate(url, launchId, radioRecovery) {
-    try { if (new URL(url).origin !== origin) return; }
+  async function navigate(url, launchId, radioRecovery, continuation = false, generated = false, playbackId = null,
+      playlistContext = null) {
+    let target;
+    try { target = new URL(url); if (target.origin !== origin) return; }
     catch (e) { return; }
+    if (playbackId) {
+      // A distinct document keeps the occurrence ID with its media events, even
+      // when the next command navigates the same tab to the exact same video.
+      target.searchParams.set('tcPlayback', playbackId);
+      url = target.href;
+    }
     const receivedAt = Date.now();
     return musicTabs.coordinate(async () => {
       const admittedAt = Date.now();
@@ -176,16 +216,27 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
         if (check?.result !== true) return;
       }
       const selectedAt = Date.now();
+      const context = playbackId && typeof playlistContext === 'string' ? playlistContext : null;
+      const requestedVideo = (generated || context) && target.searchParams.get('v');
+      const requestedTrack = (tabId, departingDocument = null) => requestedVideo ? {
+        tabId, videoId: requestedVideo, playbackId, generated, playlistContext: context,
+        playlist: target.searchParams.get('list') || '',
+        departingDocument, documentId: null, deadline: Date.now() + 30000,
+      } : null;
+      requestedPlayback = null;
+      const allowForeground = !continuation && !radioRecovery;
       const report = (method, dispatchedAt = null) => {
         if (typeof launchId !== 'string' || !launchId || launchId.length > 64) return;
         send({type: 'radio-launch-timing', launchId, method, receivedAt, admittedAt, selectedAt, dispatchedAt});
       };
       if (tab) {
-        const episode = prepareRescue(tab.id, url, launchId);
+        const episode = prepareRescue(tab.id, url, launchId, allowForeground);
         try {
           const fromPage = launchId && await musicTabs.navigateLoaded(tab, url);
           if (!fromPage) {
-            await musicTabs.suppressBeforeUnload(tab.id);
+            const documentId = await musicTabs.suppressBeforeUnload(tab.id);
+            if (continuation || radioRecovery) episode.departingDocument = documentId;
+            requestedPlayback = requestedTrack(tab.id, documentId);
             await chrome.tabs.update(tab.id, {url});
           }
           playbackTabId = tab.id;
@@ -193,6 +244,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
           report(fromPage ? 'loaded-tab' : 'tab-update', Date.now());
           await pauseOthers(tab.id);
         } catch (e) {
+          requestedPlayback = null;
           if (rescue === episode) cancelRescue();
           report('failed');
           warn("Navigate update failed", e);
@@ -202,7 +254,8 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
           const made = await chrome.tabs.create({url, active: false});
           if (made && made.id != null) {
             playbackTabId = made.id;
-            armRescue(prepareRescue(made.id, url, launchId));
+            requestedPlayback = requestedTrack(made.id);
+            armRescue(prepareRescue(made.id, url, launchId, allowForeground));
             report('new-tab', Date.now());
             await pauseOthers(made.id);
           }
@@ -211,10 +264,12 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     }).catch(e => warn("Navigate failed", e));
   }
 
-  async function next(videoId, brandId, ratingAdvance) {
+  async function next(videoId, brandId, ratingAdvance, playlist, queueIndex) {
     const message = {type: "next", videoId};
     if (brandId !== undefined) message.brandId = brandId;
     if (ratingAdvance === true) message.ratingAdvance = true;
+    if (playlist !== undefined) message.playlist = playlist;
+    if (queueIndex !== undefined) message.queueIndex = queueIndex;
     if (!videoId) return {ok: false, error: "Displayed song is missing"};
     const tab = await pickTab();
     if (!tab) return {ok: false, error: "No music player is available"};
@@ -244,7 +299,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     const confirmed = Number.isSafeInteger(frame.id) && frame.id > 0;
     const confirmedPlay = confirmed && frame.action === "play";
     // Resume the tab that published the displayed player, even if another tab gained focus.
-    const tab = frame.resumeOnly || confirmedPlay ?
+    const tab = frame.resumeOnly || confirmedPlay || frame.action === 'seek' ?
       (await musicTabs.list()).find(t => t.id === playbackTabId) : await pickTab();
     if (!tab) {
       if (frame.resumeOnly) send({type: "player-closed"});
@@ -255,7 +310,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
         (!frame.videoId || !rescue.videoId || frame.videoId === rescue.videoId)) cancelRescue();
     const guarded = confirmed || frame.resumeOnly || frame.action;
     if (guarded) {
-      const minimum = confirmedPlay ? TC_CONFIG.receiverRevision : confirmed ? 14 : 9;
+      const minimum = frame.action === 'seek' ? 25 : confirmedPlay ? TC_CONFIG.receiverRevision : confirmed ? 14 : 9;
       const probe = () => sensors.ping(tab.id, confirmedPlay, {nativeRating: false});
       const ready = ({reply}) => reply?.receiverRevision >= minimum &&
         (!confirmedPlay || reply.mainRevision >= TC_CONFIG.sensorRevision);
@@ -270,10 +325,11 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     const message = {type: guarded ? "player-control" : "playpause"};
     if (frame.action) message.action = frame.action;
     if (confirmed) Object.assign(message, {confirm: true, videoId: frame.videoId});
-    if (confirmedPlay) {
+    if (confirmedPlay || frame.action === 'seek') {
       if (frame.playlist) message.playlist = frame.playlist;
       if (Number.isSafeInteger(frame.queueIndex)) message.queueIndex = frame.queueIndex;
     }
+    if (frame.action === 'seek') message.position = frame.position;
     if (frame.resumeOnly) Object.assign(message, {resumeOnly: true, videoId: frame.videoId});
     const deliver = async () => await chrome.tabs.sendMessage(tab.id, message) ||
       {ok: false, error: "Playback was not confirmed. Check YouTube Music before trying again."};
@@ -324,28 +380,75 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     const tabId = sender?.tab?.id;
     if (tabId == null || !sender.url?.startsWith(origin + '/') || msg.paused || msg.muted || msg.volume === 0) return;
     const episode = rescue;
-    const matches = episode?.tabId === tabId && !episode.foregrounded && episode.videoId && episode.playlist &&
+    const matches = episode?.tabId === tabId && (episode.videoId || episode.playlist) &&
       Number.isSafeInteger(msg.playingAt) && msg.playingAt >= episode.requestedAt && msg.playingAt <= Date.now() &&
-      ['media-event', 'media-sample'].includes(msg.playingSource) && matchesRescue(episode, msg);
+      ['media-event', 'media-sample'].includes(msg.playingSource) && matchesRescue(episode, msg, sender.url);
     // The recovery timer must see native confirmation even if an earlier
     // observation is still waiting on the ordered relay's tab lookup.
     const verified = chrome.tabs.get(tabId).then(tab => {
       if (!tab || received <= (pausedObservations.get(tabId) || 0) || tab.mutedInfo?.muted) return false;
-      if (matches && rescue === episode && !episode.foregrounded) {
-        cancelRescue();
+      if (matches && rescue === episode) {
+        confirmRescue(episode);
         reportRecovery(episode, 'confirmed-native');
       }
       return true;
     }, error => { warn('Native playback confirmation failed', error); return false; });
     if (matches) episode.confirming = verified;
-    relay = relay.then(async () => { if (await verified) send(msg); });
+    relay = relay.then(async () => {
+      if (!(await verified)) return;
+      const owner = await pickTab();
+      const activePlayback = owner?.id === tabId && !owner.mutedInfo?.muted && !mediaMutedTabs.has(tabId) &&
+        received > (pausedObservations.get(tabId) || 0);
+      const timeZone = activePlayback ? Intl.DateTimeFormat().resolvedOptions().timeZone : undefined;
+      send({...msg, activePlayback, timeZone});
+    });
+  }
+
+  function requestContext(msg, sender) {
+    const request = requestedPlayback, documentId = sender?.documentId;
+    if ((!request?.playlistContext && (msg.type !== 'play' || msg.outputReady !== true)) ||
+        (msg.type !== 'pevent' && msg.videoVerified !== true) ||
+        (msg.type === 'pevent' && !['state', 'tick', 'bye', 'ended', 'track_exit', 'volume'].includes(msg.kind))) return null;
+    if (!request || request.tabId !== sender?.tab?.id || !documentId ||
+        documentId === request.departingDocument || request.playbackId !== (msg.playbackId ?? null) ||
+        msg.brandKnown !== true || msg.bindingConflict) return null;
+    const bound = request.documentId === documentId && request.brandId === (msg.brandId || '');
+    const pending = !request.documentId && Date.now() <= request.deadline;
+    const playlist = value => (value || '').replace(/^RDAMPL/, '');
+    if (!(bound || pending) || msg.videoId !== request.videoId ||
+        playlist(msg.playlist) !== playlist(request.playlist)) {
+      if (!pending || bound) requestedPlayback = null;
+      return null;
+    }
+    const audibleStart = !msg.paused && !msg.muted && !msg.tabMuted && msg.volume !== 0 &&
+      ((msg.type === 'play' && msg.videoVerified === true && msg.outputReady === true) ||
+       (msg.type === 'pevent' && (msg.kind === 'state' && msg.state === 'playing' ||
+                               msg.kind === 'tick' && msg.position > 0)));
+    if (!bound && !audibleStart) return null;
+    request.documentId = documentId;
+    request.brandId = msg.brandId || '';
+    return request;
   }
 
   async function relayMessage(msg, sender, received) {
     if (msg.type === 'pevent' && ['rate', 'playlist_edit', 'feedback', 'subscription', 'share_intent'].includes(msg.kind)
         && msg.brandKnown !== true) return;
     const srcTabId = sender && sender.tab && sender.tab.id;
-    const playbackState = msg.type !== 'pevent' || ['state', 'tick', 'bye'].includes(msg.kind);
+    if (msg.type === 'pevent' && msg.kind === 'listening') {
+      if (srcTabId == null || !sender.url?.startsWith(origin + '/') ||
+          msg.brandKnown !== true || !msg.listeningId) return;
+      const tab = await chrome.tabs.get(srcTabId).catch(() => null);
+      const owner = await pickTab();
+      const output = !!tab && owner?.id === srcTabId && !tab.mutedInfo?.muted;
+      const previous = listeningOutput.get(srcTabId);
+      listeningOutput.set(srcTabId, {id: msg.listeningId, output});
+      // An interval crossing a muted-tab/owner boundary is uncertain. Consume
+      // its counter without counting it as heard; the next complete interval
+      // resumes normally. This state is only a boundary, not the duration ledger.
+      send({...msg, audibleInterval: output && previous?.id === msg.listeningId && previous.output});
+      return;
+    }
+    const playbackState = msg.type !== 'pevent' || ['state', 'tick', 'bye', 'mixed-ended'].includes(msg.kind);
     const superseded = () => playbackState && received <= (pausedObservations.get(srcTabId) || 0);
     if (superseded()) return;
     if ((msg.type === "play" || msg.type === "now-heartbeat") && srcTabId != null) {
@@ -370,22 +473,27 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
       // still needs audio evidence clears the earlier candidate above.
       if (msg.type === "now-heartbeat" && !msg.paused && !msg.muted && !owner.mutedInfo?.muted && !msg.bindingConflict &&
           msg.brandKnown && (msg.metadataVerified !== false || msg.videoVerified === true) && pending &&
-          msg.videoId === pending.videoId && msg.brandId === pending.brandId) {
+          msg.videoId === pending.videoId && msg.brandId === pending.brandId && msg.playbackId === pending.playbackId) {
         msg = Object.assign({}, pending, msg, {type: "play"});
       }
-      // Navigation can report the old song, or an unpaused player whose clock is
-      // stalled. Keep the foreground rescue until the requested queue is audible.
+      // Only audible output of the requested song/queue settles the rescue,
+      // including after activation. Old navigation reports must not return focus.
       if (!msg.paused && !msg.muted && !owner.mutedInfo?.muted &&
-          rescue?.timer != null && rescue.tabId === srcTabId && !rescue.foregrounded &&
-          owner.audible && msg.metadataVerified !== false && matchesRescue(rescue, msg)) {
+          rescue?.timer != null && rescue.tabId === srcTabId &&
+          owner.audible && msg.metadataVerified !== false && matchesRescue(rescue, msg, sender.url || owner.url)) {
         const episode = rescue;
-        cancelRescue();
+        confirmRescue(episode);
         reportRecovery(episode, 'confirmed-heartbeat');
       }
       if (msg.type === "play" && (msg.muted || msg.tabMuted || msg.paused)) {
         msg = Object.assign({}, msg, {type: "now-heartbeat"});
       }
     }
+    if (msg.type === "pevent" && msg.kind === "mixed-ended" &&
+        (srcTabId == null || srcTabId !== playbackTabId)) return;
+    if (msg.type === "pevent" && msg.kind === "mixed-ended" &&
+        requestedPlayback?.tabId === srcTabId && requestedPlayback.documentId === sender?.documentId &&
+        requestedPlayback.videoId === msg.videoId && requestedPlayback.playbackId === (msg.playbackId ?? null)) requestedPlayback = null;
     if (msg.type === "pevent" && ["state", "tick", "bye"].includes(msg.kind)) {
       const owner = await pickTab();
       if (superseded()) return;
@@ -398,24 +506,37 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
           (owner.mutedInfo?.muted || mediaMutedTabs.has(srcTabId) ||
            msg.muted || msg.volume === 0 || msg.paused)) return;
     }
+    const context = requestContext(msg, sender);
+    // This is the app's selected playlist, independent of YouTube's queue. Keep
+    // the native playlist untouched for player controls and radio attribution.
+    msg = {...msg, playlistContext: context?.playlistContext || undefined};
     if (msg.type === "play") {
+      const generatedSelection = !!context?.generated && msg.videoVerified === true && msg.outputReady === true;
       const delivered = send({type: "play", title: msg.title, artist: msg.artist,
         metadataVerified: msg.metadataVerified !== false,
         videoVerified: msg.videoVerified === true,
+        outputReady: msg.outputReady === true, ended: msg.ended === true, playbackFailure: msg.playbackFailure,
         thumbnail: msg.thumbnail, likeStatus: msg.likeStatus, videoId: msg.videoId,
         playlist: msg.playlist || "", queueItem: msg.queueItem, albumBrowseId: msg.albumBrowseId || "",
         position: msg.position, duration: msg.duration,
+        durationVideoId: msg.durationVideoId, bindingConflict: !!msg.bindingConflict,
+        listeningId: msg.listeningId,
         brandId: msg.brandId || "", brandKnown: msg.brandKnown, paused: !!msg.paused, muted: !!msg.muted,
-        tabMuted: !!msg.tabMuted, timeZone: msg.timeZone});
+        tabMuted: !!msg.tabMuted, timeZone: msg.timeZone, generatedSelection, playbackId: msg.playbackId,
+        playlistContext: msg.playlistContext});
       if (delivered) pendingPlays.delete(srcTabId);
     } else if (msg.type === "now-heartbeat") {
       send({type: "now-heartbeat", title: msg.title, artist: msg.artist,
         metadataVerified: msg.metadataVerified !== false,
         videoVerified: msg.videoVerified === true,
+        outputReady: msg.outputReady === true, ended: msg.ended === true, playbackFailure: msg.playbackFailure,
+        resumeUnverified: msg.resumeUnverified === true,
         thumbnail: msg.thumbnail, likeStatus: msg.likeStatus, videoId: msg.videoId,
         playlist: msg.playlist || "", queueItem: msg.queueItem, albumBrowseId: msg.albumBrowseId || "", paused: !!msg.paused,
         position: msg.position, duration: msg.duration,
-        muted: !!msg.muted, tabMuted: !!msg.tabMuted});
+        durationVideoId: msg.durationVideoId, bindingConflict: !!msg.bindingConflict,
+        muted: !!msg.muted, tabMuted: !!msg.tabMuted, playbackId: msg.playbackId,
+        brandId: msg.brandId || "", brandKnown: msg.brandKnown === true});
     } else if (msg.type === "pevent") send(msg);
   }
 
@@ -430,6 +551,12 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     if (!msg || !["play", "now-heartbeat", "pevent"].includes(msg.type)) return;
     ratings.observe(msg, sender?.tab?.id);
     const received = ++observation;
+    if (msg.type === 'pevent' && msg.kind === 'bye' && rescue && sender?.documentId && sender.tab?.id === rescue.tabId &&
+        sender.documentId === rescue.departingDocument) {
+      // Closing the previous document during a handoff still records the track's exit.
+      rescue.departingDocument = null;
+      msg = {...msg, continuation: true};
+    }
     if (msg.type === 'pevent' && msg.kind === 'native-playing') nativeStart(msg, sender, received);
     else relay = relay.then(() => relayMessage(msg, sender, received));
     relay = relay.catch(error => warn("Playback relay failed", error));
@@ -441,6 +568,8 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     mediaMutedTabs.delete(tabId);
     pendingPlays.delete(tabId);
     pausedObservations.delete(tabId);
+    listeningOutput.delete(tabId);
+    if (requestedPlayback?.tabId === tabId) requestedPlayback = null;
     if (playbackTabId === tabId) {
       playbackTabId = null;
       relay = relay.then(() => send({type: "player-closed"}));

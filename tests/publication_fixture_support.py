@@ -6,7 +6,7 @@ import pytest
 
 from tests.store_fixture_support import _numbered_input, reuse_reporting_reader
 from yt_playlist.core import schema_inspection
-from yt_playlist.core.migrations import registry, runner
+from yt_playlist.core.migrations import regular, runner
 from yt_playlist.core.store import Store
 
 
@@ -30,14 +30,14 @@ def installed(request, tmp_path, monkeypatch):
     with _numbered_input(version, tmp_path, monkeypatch, snapshot_guards=True) as value:
         store, _ = value
         history = list(map(tuple, store.conn.execute(
-            'SELECT * FROM schema_migrations ORDER BY version')))
+            'SELECT * FROM schema_changes ORDER BY version')))
         assert [(row[0], row[1]) for row in history] == [
-            (entry.version, entry.name) for entry in registry.MIGRATIONS[:version]]
+            (entry.version, entry.name) for entry in regular.CHANGES]
         assert store._snapshot_revisions.conn is store.conn
         assert store.conn.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'wal'
         yield value
         assert list(map(tuple, store.conn.execute(
-            'SELECT * FROM schema_migrations ORDER BY version'))) == history
+            'SELECT * FROM schema_changes ORDER BY version'))) == history
         # Serving TEMP views intentionally shadow historical physical layouts.
         # Validate committed populated SQL through a separate physical reader.
         with closing(sqlite3.connect(store._db_path.as_uri() + '?mode=ro', uri=True)) as reader:

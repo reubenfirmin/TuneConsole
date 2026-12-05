@@ -98,14 +98,18 @@ def own_rows(songs, plays, hard, muted, by_artist, learned):
     for song in songs:
         if song["key"] in hard or song["artist"] in muted:
             continue
-        extra = learned.get(song["video_id"]) or {}
+        local = song.get('local_id')
+        extra = learned.get(local or song['video_id']) or {}
         fallback = by_artist.get(song["artist"]) or {}
         candidate = _candidate(song["video_id"], song["title"], song["artist"], song["album"], song["thumbnail"],
                                song["duration"], "mine", song["genre"] or extra.get("genre") or fallback.get("genre") or "",
                                song["year"] or extra.get("year") or fallback.get("year"), plays.get(song["key"], 0))
         candidate["engagement"] = candidate["plays"] + (LIKE_BONUS if song["liked"] else 0)
         candidate["key"] = song["key"]
+        candidate['recording_id'] = song.get('recording_id')
         candidate['artist_ids'] = song.get('artist_ids', [])
+        if local:
+            candidate['local_id'] = local
         out.append(candidate)
     out.sort(key=lambda candidate: candidate["engagement"])
     for index, candidate in enumerate(out):
@@ -133,7 +137,7 @@ def _facts(title, artist):
         # Domain facts retain their short incomplete-result window; vendor access,
         # shared raw responses and retry admission belong to Deezer's IAO.
         complete = all(facts.get(field) not in (None, "")
-                       for field in ("duration", "year", "genre", "popularity"))
+                       for field in ("duration", "year", "popularity"))
         return facts, complete
 
     return dict(_metadata_cached(_FACTS_CACHE, key, load))
@@ -367,7 +371,7 @@ def to_candidates(rows, store=None):
 def candidate_rows(rows, metadata, artist_genres):
     out = []
     for row, facts in zip(rows, metadata, strict=True):
-        genre = artist_genres.get(row['artist']) or row['genre'] or facts.get('genre') or ''
+        genre = artist_genres.get(row['artist']) or row['genre'] or ''
         candidate = _candidate(row["video_id"], row["title"], row["artist"], row["album"], row["thumbnail"],
                                row["duration"] or facts.get("duration"), "theirs", genre, facts.get("year"))
         candidate["input"] = row.get("input")

@@ -1,16 +1,22 @@
 """SQLite facts used to prepare the monthly recap."""
-from yt_playlist.core.album_queries import FETCH_STATE
-from yt_playlist.core.catalog_query import LIBRARY_TRACKS_SQL
+from yt_playlist.repos.album_queries import FETCH_STATE
+from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, synchronized
+
+
+_TASTE_FILTER = """COALESCE(is_generated,0)=0 AND NOT EXISTS (
+    SELECT 1 FROM quarantined_playlists q JOIN playlist_scopes s ON s.id=q.playlist_scope_id
+    WHERE q.name=? AND s.provider_playlist_id=pe.playlist_ytm_id
+    AND (s.account_id IS NULL OR s.account_id=pe.account_id))"""
 
 
 class RecapRepo(Repo):
     @synchronized
-    def plays(self, since, until, *, taste_filter, quarantine_group):
+    def plays(self, since, until, *, quarantine_group):
         return [dict(r) for r in self.conn.execute(
             "SELECT pe.id,account_id, identity_key, video_id, played_at, playlist_ytm_id,c.day "
             "FROM play_event_subjects pe JOIN play_event_calendar c ON c.event_id=pe.id "
-            f"WHERE c.day>=date(?,'unixepoch') AND c.day<date(?,'unixepoch') AND {taste_filter} "
+            f"WHERE c.day>=date(?,'unixepoch') AND c.day<date(?,'unixepoch') AND {_TASTE_FILTER} "
             "ORDER BY played_at, pe.id",
             (since, until, quarantine_group))]
 
@@ -27,11 +33,11 @@ class RecapRepo(Repo):
         return sources
 
     @synchronized
-    def first_plays(self, until, *, taste_filter, quarantine_group):
+    def first_plays(self, until, *, quarantine_group):
         return {r[0]: r[1] for r in self.conn.execute(
             "SELECT identity_key, MIN(CAST(strftime('%s',c.day) AS REAL)) FROM play_event_subjects pe "
             "JOIN play_event_calendar c ON c.event_id=pe.id "
-            f"WHERE c.day<date(?,'unixepoch') AND {taste_filter} "
+            f"WHERE c.day<date(?,'unixepoch') AND {_TASTE_FILTER} "
             "GROUP BY identity_key", (until, quarantine_group))}
 
     @synchronized

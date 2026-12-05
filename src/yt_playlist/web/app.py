@@ -12,9 +12,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from markupsafe import Markup, escape
+from jinja2 import DictLoader
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, Response
-from yt_playlist.web.fao_static import HOME_SHELL, HOME_SHELL_SCRIPTS, ManagedStaticFiles
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
+from yt_playlist.web.fao_static import HOME_SHELL_SCRIPTS, STATIC_BUNDLES, ManagedStaticFiles
+from yt_playlist.web.app_shutdown import drain_application
 from yt_playlist.core import fao
 from yt_playlist.core.db_reads import MAX_READERS
 from fastapi.templating import Jinja2Templates
@@ -23,24 +25,30 @@ from yt_playlist.web.icons import arrow_icon
 
 from yt_playlist.core.bridge import Bridge
 from yt_playlist.core import updatecheck
-from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded, cancellable_work
+from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
 from yt_playlist.core.storage_maintenance import RETIREMENT_MESSAGE, StorageMaintenance
 from yt_playlist.core.work_diagnostics import CpuDiagnostics
+from yt_playlist.library.local_music import LocalMusic
 from yt_playlist.library.update_composition import acquire_shutdown
 from yt_playlist.rec.journeys import JOURNEY_LABELS
+from yt_playlist.rec.taste_display import group_label
 from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.context import Ctx
 from yt_playlist.web.jobs import SyncJobs
 from yt_playlist.web.provider_links import provider_search_url
 from yt_playlist.util.navigation import LINK_CONFIG, album_url, artist_url, playlist_url, track_url
-from yt_playlist.web.request_priority import RequestPriorityMiddleware
+from yt_playlist.util.genre_catalog import family_label
+from yt_playlist.web.database_reads import DatabaseReadMiddleware
 from yt_playlist.web.routes import build_all
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGINS, build as build_bridge_route
 from yt_playlist.web.routes.home import preload_templates as preload_home_templates
-from yt_playlist.rec import account_growth, group_viz, home_vibe
+from yt_playlist.web.routes import local_music as local_music_routes
+from yt_playlist.web.routes import playlist_playback as playlist_playback_routes
+from yt_playlist.rec import home_vibe
+from yt_playlist.library import vibes_access_composition
 
 
-home_vibe.configure_access(lambda store, now: account_growth.vibe_access(store, now))
+home_vibe.configure_access(vibes_access_composition.allowed)
 
 
 _UI_STARTUP_GRACE_S = 120.0
@@ -148,68 +156,6 @@ def _linkify(text):
     return Markup("").join(out)
 
 
-# Periodic fallback for due library syncs. Startup and extension connections wake the daemon
-# immediately; an already-fresh library still keeps its usual daily refresh schedule.
-_SYNC_POLL_S = 30.0
-_SYNC_MAX_AGE_S = 86400.0    # 24 hours: full sync is expensive, so after the initial population we
-                            # only re-pull the library once a day. Plays stay current via the live feed.
-
-
-def _maybe_check_update(ctx):
-    """Refresh the cached latest-release version (interval-gated inside check_latest). Never raises,
-    so a failed check can't stop future update checks."""
-    try:
-        now = ctx.now_fn()
-        ctx.update_checks().tick(now)
-    except Exception:  # noqa: BLE001 - update check must never crash the daemon
-        ctx.logger.warning("update check tick failed", exc_info=True)
-
-
-def _background_update_loop(ctx, stop, *, poll_s=30.0):
-    """Keep release-server requests out of the extension's sync response path."""
-    while not stop.wait(poll_s):
-        try:
-            release = ctx.work.admit("update check")
-        except WorkClosing:
-            return
-        try:
-            with ctx.work.entered(release):
-                _maybe_check_update(ctx)
-        finally:
-            release()
-
-
-def _background_sync_loop(ctx, setup, bridge, *, poll_s=_SYNC_POLL_S, max_age_s=_SYNC_MAX_AGE_S,
-                          stop=None, wake=None):
-    """Refresh due resources and retry failures with persisted backoff.
-
-    A new extension connection retries failures promptly. The shared sync lock
-    keeps automatic work from overlapping a manual POST /sync.
-    """
-    stop = stop or threading.Event()
-    from yt_playlist.library.sync_composition import commands
-    sync = commands(ctx)
-    if wake is not None:
-        wake.set()                     # also handle an extension connected before worker startup
-    while True:
-        if wake is None:
-            if stop.wait(poll_s):
-                return
-        else:
-            wake.wait(poll_s)
-            wake.clear()
-            if stop.is_set():
-                return
-        try:
-            sync.tick(configured=setup is None or setup.configured,
-                connected=bridge is not None and bridge.connected,
-                connection=getattr(bridge, 'connection_id', None), max_age_s=max_age_s)
-        except WorkClosing:
-            return
-        except Exception:  # noqa: BLE001 - a sync failure must never crash the daemon
-            ctx.logger.warning("background library sync tick failed", exc_info=True)
-
-
 def create_app(store, client_provider, *, now_fn=time.time,
                allowed_hosts=("localhost", "127.0.0.1"), setup=None,
                bridge=None, updater=None, background_work=None) -> FastAPI:
@@ -224,41 +170,43 @@ def create_app(store, client_provider, *, now_fn=time.time,
     web_dir = Path(__file__).parent
     static_dir = web_dir / "static"
     templates = Jinja2Templates(directory=str(web_dir / "templates"))
+    # Templates and their Python producers share a backend lifetime. Snapshot
+    # source, including unused partials, so live edits cannot mix two versions.
+    loader = templates.env.loader
+    templates.env.loader = DictLoader({
+        name: loader.get_source(templates.env, name)[0]
+        for name in loader.list_templates()
+    })
+    templates.env.auto_reload = False
+    template_digest = hashlib.md5()
+    for name, source in sorted(templates.env.loader.mapping.items()):
+        template_digest.update(name.encode())
+        template_digest.update(source.encode())
     background_work = BACKGROUND_WORK if background_work is None else background_work
     stop = threading.Event()
     worker_lifecycle = threading.Lock()
 
-    def preload_group_tree():
-        try:
-            with cancellable_work(stop.is_set):
-                if graph := group_viz.prepared(store):
-                    group_viz.recording_groups(store, graph['generation'])
-        except WorkClosing:
-            return
-        except Exception:
-            ctx.logger.warning('Could not load the published musical group graph at startup', exc_info=True)
-
     def preload_home():
         preload_home_templates(templates.env)
         str(asset_version)
-        for path in HOME_SHELL:
+        for path in STATIC_BUNDLES:
             static_files.bundle(path)
 
     @asynccontextmanager
     async def lifespan(app):
         logging.getLogger(__name__).info(
             'Foreground read scheduling enabled: total_readers=%d background_max=%d '
-            'radio_planning=detached live_radio_reader=checkpoint-only radio_rejoin=checkpoint '
-            'radio_tuning=retained-intent-v2 radio_candidate_reads=bounded-planning-pages-v1',
+            'radio_planning=detached live_radio_reader=checkpoint-only radio_rejoin=checkpoint',
             MAX_READERS, MAX_READERS - 1)
         ctx.work.open()
         stop.clear()
-        ctx.work.start_executor()
+        ctx.work.coordinator.start()
+        store.choice_capture.wake()
         threads = []
         diagnostics = CpuDiagnostics(ctx.work)
         try:
-            await asyncio.to_thread(preload_group_tree)
             await asyncio.to_thread(preload_home)
+            app.state.local_music.schedule_identification()
             if background_work:
                 diagnostics.start()
                 def start_background():
@@ -268,46 +216,31 @@ def create_app(store, client_provider, *, now_fn=time.time,
                         if bridge.connected:
                             store.settings.set_setting('bridge_paired', '1')
                             ctx.clear_all_auth_expired()
-                        genre_lib.configure(store)
+                        if store.genres.catalog_needs_setup():
+                            genre_lib.configure(store)
                         ctx.radio.prepare()
                         ctx.rec_worker.start_ticker()
                         ctx.enrich_worker.start_ticker()
-                        ctx.rec_worker.trigger_mode_refresh()
-                    _background_sync_loop(ctx, setup, bridge, stop=stop, wake=ctx.sync_wake)
-                threads.append(threading.Thread(target=start_background, daemon=True))
-                threads.append(threading.Thread(target=_background_update_loop, args=(ctx, stop), daemon=True))
+                ctx.work.start_worker(start_background, name='background startup')
+            ctx.background_jobs.start(full=background_work)
             if idle_monitor is not None:
                 threads.append(threading.Thread(target=idle_monitor, args=(stop,), daemon=True))
             for thread in threads:
                 thread.start()
             yield
         finally:
-            ctx.work.close_admission()
-            await ctx.pending_restart.close()
-            diagnostics.stop()
-            with worker_lifecycle:
-                stop.set()
-                ctx.sync_wake.set()
-                ctx.rec_worker.shutdown()
-                ctx.enrich_worker.shutdown()
-            ctx.work.stop_executor()  # cancel queued applies; running mutations drain normally
-            drained = await asyncio.to_thread(ctx.work.wait, _DRAIN_TIMEOUT_S)
-            for thread in threads:
-                await asyncio.to_thread(thread.join, 1.0)
-            await asyncio.to_thread(ctx.rec_worker.join, 1.0)
-            await asyncio.to_thread(ctx.enrich_worker.join, 1.0)
-            if not drained or any(thread.is_alive() for thread in threads):
-                raise RuntimeError(f"Application shutdown timed out: {ctx.work.active}")
-            if ctx.updater is not None:
-                await ctx.updater.close()
+            try:
+                await drain_application(ctx, stop, worker_lifecycle, diagnostics, threads,
+                                        timeout=_DRAIN_TIMEOUT_S)
+            finally:
+                app.state.local_music.stop_identification_retry()
 
     app = FastAPI(lifespan=lifespan)
-    app.add_middleware(RequestPriorityMiddleware, priority=store.priority)
     static_files = ManagedStaticFiles(directory=str(static_dir))
     app.mount("/static", static_files, name="static")
     allowed = set(allowed_hosts)
-    # Cache-bust the front-end by a CONTENT hash across ALL top-level static JS/CSS so browsers always
-    # fetch the current build after an edit (otherwise a stale cached file silently diverges). Content
+    # Cache-bust the front-end by a CONTENT hash across templates and top-level JS/CSS so browsers always
+    # fetch the current build after an edit (otherwise stale client code can diverge). Content
     # (not mtime): Flatpak zeroes every packaged file's mtime for reproducible builds, so an mtime-based
     # version was constant ("0") across rebuilds and browsers kept running a stale app.js. Evaluated
     # Once per template response, memoized by file identity so a dev edit still
@@ -324,6 +257,7 @@ def create_app(store, client_provider, *, now_fn=time.time,
                             for p, stat in ((p, p.stat()) for p in files))
                 if key != self._key:
                     h = hashlib.md5()
+                    h.update(template_digest.digest())
                     for p in files:
                         h.update(fao.read(p).bytes)
                     self._val, self._key = h.hexdigest()[:12], key
@@ -333,14 +267,15 @@ def create_app(store, client_provider, *, now_fn=time.time,
     asset_version = _AssetVersion()
     templates.env.globals['home_shell_scripts'] = ' '.join(HOME_SHELL_SCRIPTS)
     templates.env.globals["asset_v"] = asset_version
+    templates.env.globals['recording_rating_status'] = store.tracks.recording_rating_status
     templates.context_processors.append(lambda request: {"asset_v": str(asset_version)})
-    from yt_playlist.web.theme import mix_launch_tokens
-    templates.env.globals["mix_launch_tokens"] = mix_launch_tokens
     from yt_playlist.core.features import listening_charts_enabled
     templates.env.globals['listening_charts_enabled'] = listening_charts_enabled()
     templates.env.globals["arrow_icon"] = arrow_icon
     templates.env.globals["journey_labels"] = JOURNEY_LABELS
     templates.env.filters["linkify"] = _linkify
+    templates.env.filters["family_label"] = family_label
+    templates.env.filters["group_label"] = group_label
     templates.env.globals["provider_search_url"] = provider_search_url
     templates.env.globals["track_url"] = track_url
     from yt_playlist.util.music_catalog import SEARCH_SECTIONS
@@ -360,10 +295,18 @@ def create_app(store, client_provider, *, now_fn=time.time,
         #      domain rebound to 127.0.0.1 still sends Host: evil.example).
         #   2. Origin/Referer, when the browser sends one, must be a local origin ->
         #      blocks a cross-site form POST from a malicious page.
-        if request.method not in _SAFE_METHODS:
+        if request.url.path.startswith('/api/music/'):
+            try:
+                music_host = urlsplit('http://' + request.headers.get('host', '')).hostname
+            except ValueError:
+                music_host = None
+            if music_host not in ('localhost', '127.0.0.1', '::1'):
+                return PlainTextResponse('invalid host', status_code=400)
+        elif request.method not in _SAFE_METHODS or request.url.path.startswith('/local-audio/'):
             host = (request.headers.get("host") or "").rsplit(":", 1)[0]
             if host and host not in allowed:
                 return PlainTextResponse("invalid host", status_code=400)
+        if request.method not in _SAFE_METHODS:
             origin = request.headers.get("origin") or request.headers.get("referer")
             extension_collection = (origin in EXTENSION_ORIGINS and request.url.path in (
                 '/audio-vibes/samples', '/audio-vibes/runs', '/audio-vibes/failures'))
@@ -371,7 +314,7 @@ def create_app(store, client_provider, *, now_fn=time.time,
                 return PlainTextResponse("cross-origin request blocked", status_code=403)
             ctx = getattr(app.state, "ctx", None)
             playback_request = request.url.path in (
-                '/play', '/album/play', '/home/generate', '/home/generate/reconcile', '/track/like', '/now-playing/next', '/now-playing/rate', '/now-playing/toggle', '/discovery/add',
+                '/play', '/album/play', '/home/generate', '/home/generate/reconcile', '/track/like', '/now-playing/next', '/now-playing/rate', '/now-playing/toggle',
                 '/radio/start', '/radio/stop', '/radio/select', '/radio/tune', '/radio/seen',
                 '/home/tv/takeover', '/heartbeat', '/goodbye') or (
                 request.url.path.startswith('/home/tv/playlist/') and request.url.path.endswith('/event'))
@@ -390,8 +333,7 @@ def create_app(store, client_provider, *, now_fn=time.time,
             except WorkClosing as error:
                 return PlainTextResponse(str(error), status_code=503)
         try:
-            with home_vibe.access_policy(lambda reader, now: account_growth.vibe_access(
-                    reader, now, lambda: app.state.ctx.radio.bootstrap(reader=reader))):
+            with home_vibe.access_policy(vibes_access_composition.allowed):
                 if release is not None:
                     with ctx.work.entered(release):
                         return await call_next(request)
@@ -425,6 +367,14 @@ def create_app(store, client_provider, *, now_fn=time.time,
 
     ctx = Ctx(store=store, client_provider=client_provider, now_fn=now_fn,
               templates=templates, jobs=SyncJobs(), setup=setup, bridge=bridge)
+    @app.middleware('http')
+    async def guest_page_scope(request, call_next):
+        if (ctx.guest_profile is not None and request.method == 'GET'
+                and not request.url.path.startswith(('/share', '/static', '/privacy'))
+                and 'text/html' in request.headers.get('accept', '')):
+            return RedirectResponse('/share', status_code=303)
+        return await call_next(request)
+    templates.env.globals['guest_active'] = lambda: ctx.guest_profile is not None
     ctx.radio = PlaylistRadio(ctx)
     from yt_playlist.web.first_sounds import FirstSounds
     ctx.first_sounds = FirstSounds(ctx)
@@ -438,7 +388,7 @@ def create_app(store, client_provider, *, now_fn=time.time,
         if not status['banner_message'] and not status['warning'] and (
                 ctx.rec_worker.preparing or ctx.enrich_worker.busy) and not any(
                     reader.rec_proposals.has_proposals(surface) for surface in
-                    ('home_prepared', 'home_tuned', 'album_prepared', 'adaptive_group_preview')):
+                    ('album_prepared', 'adaptive_group_preview')):
             status['banner_message'] = 'Preparing library data. Features will appear as they are ready.'
         return status
     @app.post('/early-adopter-notice/dismiss', status_code=204)
@@ -450,7 +400,8 @@ def create_app(store, client_provider, *, now_fn=time.time,
         status = maintenance_notice()
         return {**status, 'auth_labels': [] if status['active'] else list(ctx.auth_expired.values())}
 
-    app.include_router(build_bridge_route(ctx))
+    from yt_playlist.web.commands import include_commands
+    include_commands(app, build_bridge_route(ctx), ctx.work)
     from yt_playlist.rec.rec_worker import RecWorker
     ctx.rec_worker = RecWorker(ctx, enabled=background_work)
     from yt_playlist.enrich.enrich_worker import EnrichWorker
@@ -460,8 +411,6 @@ def create_app(store, client_provider, *, now_fn=time.time,
 
     def setup_pending(reader, defer=None):
         pending = onboarding.initial_setup_pending(reader, now_fn())
-        if defer is not None and not pending and reader.settings.get_setting(onboarding.SETUP_COMPLETE) != '1':
-            defer('record setup completion', onboarding._remember_completion, store, True)
         return pending or reader.settings.get_setting('last_sync_at') is None and bool(ctx.jobs.find_active_library())
 
     shell_checks = {
@@ -469,7 +418,6 @@ def create_app(store, client_provider, *, now_fn=time.time,
         'initial_setup_pending': setup_pending,
         'early_adopter_notice': lambda reader: reader.settings.get_setting('early_adopter_notice'),
         'player_tour_dismissed': lambda reader: reader.settings.get_setting('onboard_player_tour_dismissed') == '1',
-        'has_multiple_identities': lambda reader: len(reader.accounts.get_accounts()) > 1,
     }
     templates.env.globals.update({name: partial(check, store) for name, check in shell_checks.items()})
 
@@ -483,12 +431,33 @@ def create_app(store, client_provider, *, now_fn=time.time,
                 'initial_setup_pending': partial(setup_pending, reader, defer)}
 
     templates.context_processors.append(home_shell_context)
-    # Background library-sync daemon: runs the full sync (setup + periodic) with no manual card, so
-    # the initial post-setup sync fires as soon as the extension connects and the library then
-    # refreshes on its own. It gates on bridge.connected, so in tests (no live WS) it never fires.
+    # BackgroundJobs registers sync with the sole coordinator. Connection state
+    # controls whether its scheduled turn has useful work; it owns no daemon.
     app.state.ctx = ctx                                        # exposed for tests/introspection
+    from yt_playlist.core.accounts import catalog_client
+    from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+    app.state.local_music = LocalMusic(store, ctx.work, stop.is_set, now=ctx.now_fn,
+        youtube=lambda: YouTubeMusicAccess.for_client(catalog_client(ctx.clients())))
+    ctx.local_music = app.state.local_music
+    from yt_playlist.controllers.custom_commands import CustomCommands
+    from yt_playlist.core.command_log import CommandLog
+    from yt_playlist.core.paths import logs_dir
+    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.repos.commands import CommandsRepo
+    ctx.custom_commands = CustomCommands(store.settings, CommandLog(logs_dir() / 'command-executions.jsonl'),
+        lambda recording: music_api(ctx).metadata(recording), CommandsRepo(store).resolve,
+        already_liked=CommandsRepo(store).already_liked,
+        work=ctx.work, now=ctx.now_fn, lock=store._lock)
+    store.custom_commands = ctx.custom_commands
+    templates.env.globals['has_local_folders'] = app.state.local_music.has_folders
+    include_commands(app, local_music_routes.build(ctx, app.state.local_music), ctx.work)
+    include_commands(app, playlist_playback_routes.build(ctx), ctx.work)
     for router in build_all(ctx):
-        app.include_router(router)
+        include_commands(app, router, ctx.work)
 
     idle_monitor = _install_idle_shutdown(app, templates)
+    # Last registration is outermost: guards, routes and template helpers all
+    # inherit reader ownership. Keep SQL mutations inside coordinator commands;
+    # never exempt a route to borrow the writer or add an alternate connection.
+    app.add_middleware(DatabaseReadMiddleware, store=store)
     return app

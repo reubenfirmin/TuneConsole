@@ -1,6 +1,9 @@
 """Recording aliases and their stored references, without document I/O."""
-from yt_playlist.core import album_tracklists, legacy_mode_payloads, mood, recommendation_impressions
-from yt_playlist.core.catalog_keys import resolve_recording
+from yt_playlist.repos import album_tracklists
+from yt_playlist.repos import legacy_mode_payloads
+from yt_playlist.repos import mood
+from yt_playlist.repos import recommendation_impressions
+from yt_playlist.repos.catalog_keys import resolve_recording
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 
 
@@ -44,7 +47,7 @@ class RecordingKeysRepo(Repo):
             self.conn.executemany('UPDATE taste_groups SET mode_rep_keys=? WHERE legacy_mode_id=?', modes)
             if previous is None:
                 self.conn.execute('UPDATE recordings SET identity_key=? WHERE id=?', (new_key, recording))
-            from yt_playlist.core.association_work import complete
+            from yt_playlist.repos.association_work import complete
             complete(self.conn, association, 'keys')
 
     @lookup_read
@@ -78,6 +81,6 @@ class RecordingKeysRepo(Repo):
 
     @synchronized
     def invalidate_catalog(self):
-        from yt_playlist.core import recommendation_invalidation
+        from yt_playlist.repos import recommendation_invalidation
         with self.conn.atomic(join=True):
             recommendation_invalidation.catalog_changed(self.conn)

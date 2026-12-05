@@ -19,8 +19,9 @@ def shared_playlist(store):
     track = store.tracks.upsert_track('one', 'First song', 'Artist', None, 200)
     memberships = []
     for account in (owner, saved_by):
-        playlist = store.playlists.upsert_playlist(account, 'SHARED', 'Shared', 1, '', 1)
-        store.playlists.set_playlist_tracks(playlist, [track])
+        playlist = store.playlists.publish_playlist_snapshot(
+            account, 'SHARED', 'Shared', [track], 1, expected_revision=0,
+            remote_items=[{'video_id': 'one', 'handle': None}])
         memberships.append(playlist)
     clients = {account: FakeClient(tracks={'SHARED': [_track('one', 'First song', 'Artist')]})
                for account in (owner, saved_by)}
@@ -95,8 +96,9 @@ def test_distinct_cross_account_copy_can_be_deleted_and_undone(
     monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
     memberships, clients, ops, track = shared_playlist
     owner, saved_by = list(clients)
-    duplicate = store.playlists.upsert_playlist(saved_by, 'COPY', 'Copy', 1, '', 1)
-    store.playlists.set_playlist_tracks(duplicate, [track])
+    duplicate = store.playlists.publish_playlist_snapshot(
+        saved_by, 'COPY', 'Copy', [track], 1, expected_revision=0,
+        remote_items=[{'video_id': 'one', 'handle': None}])
     clients[saved_by]._tracks['COPY'] = [_track('one', 'First song', 'Artist')]
     if entry == 'delete':
         ops.delete_dupe(duplicate, memberships[0])
@@ -125,7 +127,7 @@ def test_distinct_cross_account_copy_can_be_deleted_and_undone(
 @pytest.mark.parametrize('refusal', ['forbidden', 'all_forbidden', 'uncertain', 'server_error'])
 def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion(
         store, tmp_path, monkeypatch, refusal):
-    from ytmusicapi.exceptions import YTMusicServerError
+    from urllib.error import HTTPError
 
     monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
     accounts = [store.accounts.upsert_account(name, None, index == 0)
@@ -144,9 +146,9 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
     def reject(remote):
         attempts.append((accounts[1], remote))
         if refusal in ('forbidden', 'all_forbidden'):
-            raise YTMusicServerError('Server returned HTTP 403: Forbidden.')
+            raise HTTPError('https://music.youtube.com/', 403, 'Forbidden', None, None)
         if refusal == 'server_error':
-            raise YTMusicServerError('Server returned HTTP 503: Unavailable.')
+            raise HTTPError('https://music.youtube.com/', 503, 'Unavailable', None, None)
         # The destructive operation may already have happened before timeout.
         clients[accounts[1]].deleted.append(remote)
         raise TimeoutError('Lost deletion receipt')
@@ -155,7 +157,7 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
     if refusal == 'all_forbidden':
         def refuse_owner(remote):
             attempts.append((accounts[2], remote))
-            raise YTMusicServerError('Server returned HTTP 403: Forbidden.')
+            raise HTTPError('https://music.youtube.com/', 403, 'Forbidden', None, None)
         monkeypatch.setattr(clients[accounts[2]], 'delete_playlist', refuse_owner)
     ops = PlaylistOps(store, lambda: clients, lambda: 2)
     deleted, errors = ops.keep_one(playlists[0])

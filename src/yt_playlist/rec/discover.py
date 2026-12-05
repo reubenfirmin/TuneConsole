@@ -79,7 +79,7 @@ def _scan_artist_albums(store, artist, info, owned_albums, saved, genre, now, pe
     filled by a uniform-random draw across the WHOLE catalog so old albums surface), then applies the
     delete/insert. Caps the artist at `per` albums in the pool."""
     from yt_playlist.library.discovery_composition import preparation
-    return preparation(store).scan(artist, info, owned_albums, saved, genre, now, per, rng, artist_id=artist_id)
+    return preparation(store).scan(artist, info, owned_albums, saved, now, per, rng, artist_id=artist_id)
 
 
 def enforce_album_bounds(store, keep_artists, per_artist, rng) -> int:
@@ -99,7 +99,8 @@ def cleanup_discovery_pool(store, rng=None) -> dict:
 
 
 def gc_discovery(ctx, now) -> dict:
-    """Daily sweep: expire unsaved suggestions, aging unshown tracks from when they were found.
+    """Daily sweep: expire unsaved suggestions from their initial presentation.
+    Never-presented tracks, albums and artists have no age-based expiry.
     A track in a live generated playlist (generated_track_keys) is held until that playlist is
     cleaned up or promoted. Best-effort; returns the per-pool delete counts {albums, artists, tracks}."""
     store = ctx.store

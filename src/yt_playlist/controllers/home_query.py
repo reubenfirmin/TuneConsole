@@ -12,12 +12,14 @@ class PanelLocked(Exception):
 class HomeQuery:
     def __init__(self, settings, accounts, model, board, *, artists_required, setup_completed,
                  update, recap, spotify, radio, radio_tracks, revisit, access, earned, visit,
-                 growth, albums, stories, preferred, tv_minutes, actions, sync, writable):
+                 growth, reminders, albums, stories, preferred, tv_minutes, actions, sync, writable, vibes_access):
         self.settings, self.accounts, self.model, self.board = settings, accounts, model, board
         self.artists_required, self.setup_completed = artists_required, setup_completed
         self.update, self.recap, self.spotify, self.radio, self.radio_tracks = update, recap, spotify, radio, radio_tracks
         self.revisit, self.access, self.earned, self.visit = revisit, access, earned, visit
         self.growth, self.albums, self.stories, self.preferred = growth, albums, stories, preferred
+        self.reminders = reminders
+        self.vibes_access = vibes_access
         self.tv_minutes, self.actions, self.sync, self.writable = tv_minutes, actions, sync, writable
 
     def page(self, now, *, requested=None, fragment=False, launch=None, flash=None, toast=None, attempt=0):
@@ -34,8 +36,6 @@ class HomeQuery:
 
         preferred = self.preferred()
         panel = requested or ('radio' if launch else preferred)
-        if requested is None and not launch and spotify and spotify.get('status') in ('done', 'error', 'preview'):
-            panel = 'notices'
         if not open_panel(panel):
             if fragment:
                 raise PanelLocked
@@ -51,15 +51,20 @@ class HomeQuery:
                                and not any(open_panel(area) for area in home_preferences.PANELS.values()))
         if spotify and (panel == 'notices' or getting_started):
             spotify = self.spotify()
-        growth = {'nodes': [], 'trails': [], 'ready_areas': {}, 'ready_formats': {}, 'vibes_ready': None}
-        if panel in ('unlocks', 'notices'):
-            growth = self.growth(now)
+        growth = self.growth(now)
+        # Access is accumulated progress, needed by controls mounted by the
+        # later fragment. It must be in the shell without selecting any music.
+        growth['vibes_access'] = self.vibes_access()
         radio = None
         content = {}
-        if not getting_started:
+        # Initial Home only resolves navigation and saved progress. The selected
+        # listening section uses the same cancellable fragment as every other
+        # tab; never put selection back into this shell or a readiness check.
+        deferred = not fragment and not getting_started and panel not in ('unlocks', 'notices')
+        if not getting_started and not deferred:
             self.visit(panel)
             if panel == 'directions':
-                content = self.board.feed(self.board.load(now), now, vibes_ready=None, lazy_tuning=True,
+                content = self.board.feed(self.board.load(now), now, lazy_tuning=True,
                                           record=self.writable(), path='/', attempt=attempt, complete_only=True)
                 content['muted_count'] = len(self.model.muted_artists())
             if panel == 'radio':
@@ -75,20 +80,21 @@ class HomeQuery:
                 content = self.revisit(now)
         synced = self.settings.get_setting('last_sync_at') is not None
         reminders = {}
-        nodes = {node['id']: node for node in growth['nodes']}
-        for identity, snooze, name in (
-                ('lastfm', onboarding.LASTFM_NUDGE_SNOOZE_S, 'lastfm_nudge'),
-                ('takeout', onboarding.TAKEOUT_NAG_SNOOZE_S, 'takeout_nag')):
+        dates = self.reminders(now) if panel == 'notices' else {
+            node['id']: node.get('recommendation_at') for node in growth['nodes']}
+        for identity, name in (('lastfm', 'lastfm_nudge'), ('takeout', 'takeout_nag')):
             reminders['show_' + name] = not getting_started and onboarding.integration_reminder_due(
-                recommendation_at=nodes.get(identity, {}).get('recommendation_at'),
-                dismissed_at=self.settings.get_setting(name + '_dismissed_at'), now=now, snooze=snooze)
+                recommendation_at=dates.get(identity),
+                dismissed_at=self.settings.get_setting(name + '_dismissed_at'), now=now)
         return {'growth': {**growth, 'open_areas': sorted(admitted)}, 'album_board': None, 'story_board': None,
-            'home_default_panel': panel, 'radio_bootstrap': radio,
-            'tv_max_minutes': self.tv_minutes() if panel == 'tv' else None,
+            'home_default_panel': panel, 'home_panel_deferred': deferred,
+            'home_radio_launch': launch, 'radio_bootstrap': radio,
+            'tv_max_minutes': self.tv_minutes() if panel == 'tv' and not deferred else None,
             'actions': self.actions(now) if panel == 'notices' else [],
             'sync': self.sync(now),
             'flash': flash, 'toast': toast,
             'show_intro': synced and self.settings.get_setting('intro_dismissed') != '1',
+            'show_extension_setup': not admitted.intersection(home_preferences.PANELS.values()),
             'show_welcome': getting_started and self.settings.get_setting('onboard_welcome_dismissed') != '1',
             **reminders,
             'backend_update': update, 'show_backend_update': update is not None,

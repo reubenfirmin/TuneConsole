@@ -1,7 +1,10 @@
 import numpy as np
 import pytest
 
-from yt_playlist.rec import embedding_vectors as embed, scoring, surfaces
+from yt_playlist.rec import embedding_vectors as embed, rec_params, scoring, surfaces
+from yt_playlist.controllers.taste_experiments import TasteExperiments
+from yt_playlist.library.surface_composition import queries
+from yt_playlist.library.taste_experiment_preview import compare
 from tests import model_support
 from tests.recommendation_support import seed_publication_subjects
 from tests.retained_rating_support import apply_model_ratings
@@ -20,14 +23,13 @@ def _model(store, album=None, thumbnail=None):
     iid = store.accounts.upsert_account("main", None, True)
     # Scoring consumes completed catalog facts; provider ingestion is below its
     # boundary. Keep all sixteen songs and the actual playlist/history fit.
-    seed_publication_subjects(store, [
+    inputs = [
         dict(key=f'{prefix}{i}|{artist.lower()}', video_id=f'{prefix}{i}',
-             title=f'{prefix.upper()}{i}', artist=artist, album=album, genre=genre)
+             title=f'{prefix.upper()}{i}', artist=artist, album=album, genre=genre, thumbnail=thumbnail)
         for prefix, artist, genre in (('a', 'Alpha', 'Techno'), ('b', 'Beta', 'Folk'))
-        for i in range(8)])
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET thumbnail=?', (thumbnail,))
-    entries = dict(store.conn.execute('SELECT video_id,id FROM track_sources'))
+        for i in range(8)]
+    seed_publication_subjects(store, inputs)
+    entries = store.tracks.track_ids_for_videos(track['video_id'] for track in inputs)
     a = [entries[f'a{i}'] for i in range(8)]
     b = [entries[f'b{i}'] for i in range(8)]
     store.playlists.set_playlist_tracks(store.playlists.upsert_playlist(iid, "PA", "Night drive", 8, "a", 1.0), a)
@@ -133,3 +135,68 @@ def test_taste_comparison_retains_suppressed_baseline_track_with_reason(store):
     assert retained["video_id"] == metadata["video_id"]
     assert retained["album"] == "Comparison album"
     assert retained["thumbnail"] == "/static/comparison-cover.jpg"
+
+
+@pytest.mark.parametrize('with_playlists', [True, False], ids=['playlists', 'listening-only'])
+def test_named_previews_only_vary_saved_parameters_and_trace_the_served_ranking(store, with_playlists):
+    _model(store)
+    if not with_playlists:
+        for playlist in store.playlists.get_playlists():
+            store.playlists.remove_playlist(playlist.id)
+        assert scoring.playlist_taste(store, now=100).titles == ['Your listening']
+    store.rec_model.set_weight('genre:techno', 2.0, now=100)
+    experiments = TasteExperiments(store.settings, store.rec_model)
+    current = experiments.current()
+    rec_params.set_param(store, 'axis_weight_cap', 1)
+    experiments.save('No preference boost')
+    rec_params.set_param(store, 'axis_weight_cap', 2)
+    experiments.save('Stronger preferences')
+    rec_params.set_param(store, 'axis_weight_cap', current['axis_weight_cap'])
+    selected, rows = compare(store, 100, ['current', *experiments.profiles()])
+    assert selected[0]['values'] == current
+    assert {profile['values']['axis_weight_cap'] for profile in selected} == {1, 1.4, 2}
+    assert experiments.current() == current
+    assert rows
+    observed = {row['track'].key: row['results'][0]['decision']['position']
+                for row in rows if row['results'][0]['decision']}
+    expected = surfaces.for_you(store, now=100, limit=24)
+    assert observed == {item.key: rank for rank, item in enumerate(expected, 1)}
+    for row in rows:
+        values = [result['trace'] for result in row['results']]
+        assert len({trace['combined'] for trace in values}) == 1
+        assert all(trace['final'] == pytest.approx(trace['rank_base'] * trace['axis_applied']) for trace in values)
+    assert any(row['results'][1]['trace']['final'] < row['results'][2]['trace']['final'] for row in rows)
+
+
+def test_named_previews_use_each_profiles_feedback_window_in_either_order(store):
+    _model(store)
+    day = 86400
+    now = 100 * day
+    key = 'a6|alpha'
+    store.rec_model.record_feedback('for_you', key, 'more', now=now - 20 * day)
+    experiments = TasteExperiments(store.settings, store.rec_model)
+    current = experiments.current()
+    rec_params.set_param(store, 'recent_horizon_days', 7)
+    experiments.save('Short horizon')
+    rec_params.set_param(store, 'recent_horizon_days', 60)
+    experiments.save('Long horizon')
+    rec_params.set_param(store, 'recent_horizon_days', current['recent_horizon_days'])
+    profile_ids = list(experiments.profiles())
+
+    results = []
+    for order in (profile_ids, list(reversed(profile_ids))):
+        selected, rows = compare(store, now, order)
+        track = next(row for row in rows if row['track'].key == key)
+        results.append({profile['name']: result['trace']['transient_delta']
+                        for profile, result in zip(selected, track['results'], strict=True)})
+    assert experiments.current() == current
+
+    independent = {}
+    for name, horizon in [('Short horizon', 7), ('Long horizon', 60)]:
+        rec_params.set_param(store, 'recent_horizon_days', horizon)
+        with store.read_view(pinned=True) as reader:
+            run = queries(reader).wheelhouse(now, include_traces=True, explain=True)
+        independent[name] = run['traces'][key]['transient_delta']
+    assert independent['Short horizon'] == 0
+    assert independent['Long horizon'] > 0
+    assert all({name: result[name] for name in independent} == pytest.approx(independent) for result in results)

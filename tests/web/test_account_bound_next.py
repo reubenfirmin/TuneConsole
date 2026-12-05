@@ -60,8 +60,7 @@ def test_skull_requires_this_workers_account_bound_next_capability(file_backed_s
             assert radio_calls == [], 'An unbound Radio fallback would bypass the account fence'
         expected = 2 if capability is True else 1
         assert playback_feedback.inbox(store).pending() == (expected if paused else 0)
-        assert store.conn.execute('SELECT count(*) FROM playback_feedback_receipts').fetchone()[0] == (
-            0 if paused else expected)
+        assert store.playback_feedback.repository.receipt_count() == (0 if paused else expected)
     if paused:
         assert playback_feedback.drain(store) == expected
         assert playback_feedback.drain(store) == 0

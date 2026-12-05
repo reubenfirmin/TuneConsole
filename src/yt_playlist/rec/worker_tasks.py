@@ -12,8 +12,13 @@ class ServingTasks:
             keys.update(ratings.reconcile_pending(self.ctx.store, identity.id, clients.get(identity.id)))
         return keys
 
+    def taste(self):
+        from yt_playlist.rec import permanent_taste
+        return self.stage("permanent listener evidence", permanent_taste.prepare,
+                          self.ctx.store, self.ctx.now_fn())
+
     def home(self):
-        from yt_playlist.rec import album_choices, choice_evidence, home_prepared, measurement, permanent_taste
+        from yt_playlist.rec import album_choices, choice_evidence, home_prepared, measurement
         from yt_playlist.library.home_album_composition import note_preparation
         now = self.ctx.now_fn()
         self.stage('recommendation policy storage', measurement.maintain_storage, self.ctx.store, now)
@@ -26,11 +31,12 @@ class ServingTasks:
         # Reporting has its own retryable publication. A failed report must not
         # prevent missing playable collections from being prepared first.
         self.stage("listening choices", choice_evidence.refresh_report, self.ctx.store, now)
-        taste_pending = self.stage("permanent listener evidence", permanent_taste.prepare, self.ctx.store, now)
+        from yt_playlist.library import onboarding_evidence
+        onboarding_evidence.metadata(self.ctx.store, now)
         notes_pending = note_preparation(self.ctx.store,
             now_playing=lambda: getattr(getattr(self.ctx, 'bridge', None), 'now_playing', None) or {},
             clients=self.ctx.client_provider, now=self.ctx.now_fn, stage=self.stage).prepare(albums, now)
-        return albums is None or notes_pending or taste_pending or discovery is None or revisit is False
+        return albums is None or notes_pending or discovery is None or revisit is False
 
     def artwork(self, artist_ids):
         from yt_playlist.rec import discover
@@ -52,14 +58,19 @@ class ServingTasks:
 
     def choices(self):
         from yt_playlist.rec import choice_evidence, daily_model_selection, model_selection
+        from yt_playlist.library import recurring_choice_composition
         now = self.ctx.now_fn()
+        self.stage('recurring NOW choices', recurring_choice_composition.prepare, self.ctx.store, now)
+        daily = choice_evidence.daily_due(self.ctx.store, now)
+        if not daily and not daily_model_selection.due(self.ctx.store, now):
+            return False
         self.stage('model selection storage', self.ctx.store.model_selection.maintain_selection, now)
-        if choice_evidence.daily_due(self.ctx.store, now):
+        if daily:
             self.stage("daily listening choices", choice_evidence.daily, self.ctx.store, now)
         self.stage("daily model forecasts", model_selection.update_followup, self.ctx.store,
                    now, now_fn=self.ctx.now_fn)
         return self.stage('daily model decision', daily_model_selection.maintain, self.ctx.store, now,
-                   checkpoint=self.checkpoint)
+                          checkpoint=self.checkpoint)
 
     def stories(self):
         from yt_playlist.rec import into_recently

@@ -27,18 +27,14 @@ def _seed_two_playlists(store, keys_a, keys_b):
     iid = store.accounts.upsert_account("main", None, True)
     pa = store.playlists.upsert_playlist(iid, "PLA", "A", len(keys_a), "ha", 100.0)
     pb = store.playlists.upsert_playlist(iid, "PLB", "B", len(keys_b), "hb", 100.0)
-    # Shared fixture songs refer to the same exact upload in both playlists.
+    # Shared fixture songs refer to the same exact video in both playlists.
     tids_a = [store.tracks.upsert_track('track:'+k, k, "x", None, None) for k in keys_a]
     store.playlists.set_playlist_tracks(pa, tids_a)
-    tids_b = []
-    for i, k in enumerate(keys_b):
-        # reuse existing track if key already inserted (shared tracks between playlists)
-        existing = store.conn.execute("SELECT id FROM catalog_tracks WHERE video_id=?", ('track:'+k,)).fetchone()
-        if existing:
-            tids_b.append(existing[0])
-        else:
-            tids_b.append(store.tracks.upsert_track('track:'+k, k, "x", None, None))
-    store.playlists.set_playlist_tracks(pb, tids_b)
+    entries = dict(zip(keys_a, tids_a, strict=True))
+    for key in keys_b:
+        if key not in entries:
+            entries[key] = store.tracks.upsert_track('track:' + key, key, "x", None, None)
+    store.playlists.set_playlist_tracks(pb, [entries[key] for key in keys_b])
 
 def test_jaccard():
     assert jaccard({"a", "b"}, {"a", "b"}) == 1.0

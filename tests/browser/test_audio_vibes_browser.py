@@ -10,8 +10,10 @@ from uuid import uuid4
 from playwright.sync_api import expect
 import pytest
 
+from tests.audio_model_support import save_measured_vibe
 from tests.test_audio_vibes import sample
 from yt_playlist.rec import home_vibe
+from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 EXT = Path(__file__).resolve().parents[2] / 'extension'
 
@@ -24,6 +26,17 @@ CARDS = 'tuneconsole.audio-vibes.cards.1'
 @pytest.fixture
 def vibes_enabled(monkeypatch):
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '1')
+
+
+@pytest.fixture
+def sampled_energize_range(store):
+    version = serving_prefix() + 'browser-reference'
+    for name, score in (('low', .1), ('high', .2)):
+        video = 'energize-reference-' + name
+        entry = store.tracks.upsert_track(video, name, 'Reference artist', library=True)
+        recording = store.tracks.catalog_subject(entry)['recording_id']
+        with store.conn as conn:
+            save_measured_vibe(conn, recording, 'energize', score, version)
 
 
 def playback_route(route, state):
@@ -226,7 +239,7 @@ def assert_quiet_audio_card(page):
 
 
 def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
-        vibes_enabled, live_app, page, store, monkeypatch, request):
+        vibes_enabled, live_app, page, store, monkeypatch, request, sampled_energize_range):
     from tests.audio_model_support import enable_models
 
     enable_models(monkeypatch)
@@ -249,9 +262,9 @@ def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
         if index < 3:
             expect(banner).to_be_visible()
             expect(visible_card(page).locator('[data-vibe-checks] [data-complete="true"]')).to_have_count(index)
-            expect(visible_card(page).locator('[data-vibe-prediction]')).to_have_text('Prediction so far: Cruise')
+            expect(visible_card(page).locator('[data-vibe-prediction]')).to_have_text('Prediction so far: Energize')
     card = visible_card(page)
-    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Cruise')
+    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Energize')
     expect(card.locator('[data-vibe-specialist]')).to_have_count(6)
     assert all(re.fullmatch(r'\d\.\d{2}', text)
                for text in card.locator('[data-vibe-specialist] output').all_text_contents())
@@ -276,7 +289,7 @@ def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
     card.get_by_role('button', name=DESCRIPTIONS['release'], exact=True).click()
     card.get_by_role('button', name=DESCRIPTIONS['energize'], exact=True).click()
     expect(card.locator('[data-vibe-feedback-status]')).to_have_text('Saved')
-    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Cruise')
+    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Energize')
     assert set(store.audio_vibes.feedback(run_id)['vibes']) == {'release', 'energize'}
     assert len(store.audio_vibes.feedback(run_id)['sample_ids']) == 3
     card.get_by_role('button', name='Audio details', exact=True).click()
@@ -287,6 +300,7 @@ def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
     expect(dialog.locator('[data-vibe-score="relax"]')).to_contain_text('Lowest excerpt score')
     expect(dialog.locator('[data-vibe-score="energize"]')).to_contain_text('first-to-last drop')
     prediction = store.audio_vibes.feedback(run_id)['prediction']
+    assert prediction['vibes'] == ['energize']
     for key, model in prediction['individual_models'].items():
         scores = dialog.locator(f'[data-vibe-score="{key}"] td').all_text_contents()
         assert [float(value) for value in scores] == pytest.approx(
@@ -331,7 +345,7 @@ def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
 
 
 def test_sampling_finalizes_the_prediction_when_the_last_eligible_check_is_missed(
-        vibes_enabled, live_app, page, monkeypatch, request):
+        vibes_enabled, live_app, page, monkeypatch, request, sampled_energize_range):
     from tests.audio_model_support import enable_models
 
     enable_models(monkeypatch)
@@ -346,11 +360,11 @@ def test_sampling_finalizes_the_prediction_when_the_last_eligible_check_is_misse
         page.evaluate('playbackStatus.refresh()')
         wait_samples(page, index)
     card = visible_card(page)
-    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction so far: Cruise')
+    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction so far: Energize')
     state['position'] = 190
     page.evaluate('playbackStatus.refresh()')
     expect(card.get_by_role('img', name='Two-thirds: skipped')).to_be_visible()
-    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Cruise')
+    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Energize')
     expect(card.locator('[data-vibe-checks] [data-complete="true"]')).to_have_count(2)
     expect(card.locator('[data-vibe-specialist]')).to_have_count(6)
     expect(card.locator('[data-vibe-choice][aria-pressed="true"]')).to_have_count(0)
@@ -358,7 +372,7 @@ def test_sampling_finalizes_the_prediction_when_the_last_eligible_check_is_misse
 
 
 def test_previous_song_prediction_waits_for_captured_check_delivery(
-        vibes_enabled, live_app, page, monkeypatch, request):
+        vibes_enabled, live_app, page, monkeypatch, request, sampled_energize_range):
     from tests.audio_model_support import enable_models
 
     enable_models(monkeypatch)
@@ -395,7 +409,7 @@ def test_previous_song_prediction_waits_for_captured_check_delivery(
 
     def check_pending():
         expect(card.locator('[data-vibe-track]')).to_have_text('Song for a vibe check')
-        expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction so far: Cruise')
+        expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction so far: Energize')
         expect(card.get_by_role('img', name='Two-thirds: pending')).to_be_visible()
         expect(card.locator('[data-vibe-specialist] output')).to_have_count(6)
         expect(choice).to_have_attribute('aria-pressed', 'true')
@@ -407,7 +421,7 @@ def test_previous_song_prediction_waits_for_captured_check_delivery(
     check_pending()
     blocked = False
     expect(card.get_by_role('img', name='Two-thirds: complete')).to_be_visible(timeout=25000)
-    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Cruise')
+    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Energize')
     expect(choice).to_have_attribute('aria-pressed', 'true')
     expect(card.locator('[data-vibe-specialist] output')).to_have_count(6)
     page.screenshot(path=output / 'prediction-after-delivery.png')
@@ -484,7 +498,7 @@ def test_popup_shows_independent_scores_and_isolates_a_disabled_specialist(
     page.goto(live_app)
     dismiss_welcome(page)
     card = visible_card(page)
-    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Cruise')
+    expect(card.locator('[data-vibe-prediction]')).to_have_text('Prediction: Not enough sampled songs to compare')
     for vibe, score in expected['suitability'].items():
         expect(card.locator(f'[data-vibe-specialist="{vibe}"] output')).to_have_text(f'{score:.2f}')
     expect(page.locator('[data-audio-vibe-banner]')).to_have_css('opacity', '1')

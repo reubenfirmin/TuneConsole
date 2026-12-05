@@ -29,8 +29,10 @@ class EvidenceProtection:
         protected.update(run['serving_vectors'] for run in runs if run.get('serving_vectors'))
         protected.update(note['evidence'] for note in (self.proposals.get_proposals('album_notes') or {}).values()
                          if note.get('evidence'))
-        for surface in ('album_prepared', 'home_prepared', 'home_tuned', 'home_choice'):
+        for surface in ('album_prepared',):
             payload = self.home(surface) or {}
+            if payload.get('album_pool'):
+                protected.add(payload['album_pool'])
             for field in ('context', 'choice_context', 'album_choice_context'):
                 context = payload.get(field) or {}
                 if context.get('artifact'):
@@ -49,11 +51,13 @@ class ChoiceStorage:
         self.phase, self.progress, self.retention_days = phase, progress, retention_days
         self.diagnostic_days, self.diagnostic_fraction = diagnostic_days, diagnostic_fraction
 
-    def run(self, now, *, required_bytes=0, protected_artifacts=()):
+    def run(self, now, *, required_bytes=0, protected_artifacts=(), should_yield=None):
         phase = self.evidence_files.maintenance_state()['phase']
         self.phase(phase)
         if phase == 'inventory':
             while self.inventory():
+                if should_yield is not None and should_yield():
+                    return {'deferred': True}
                 check_cancellable_work()
             self.evidence_files.update_maintenance(phase='checkpoint')
             phase = 'checkpoint'
@@ -63,6 +67,8 @@ class ChoiceStorage:
                 self.acknowledge(now)
                 if not self.more():
                     break
+                if should_yield is not None and should_yield():
+                    return {'deferred': True}
                 check_cancellable_work()
             self.evidence_files.update_maintenance(phase='retention')
         protected, opportunities = self.pending()
@@ -81,6 +87,7 @@ class ChoiceStorage:
             context_before=now - self.diagnostic_days * 86400,
             context_byte_budget=int(self.ledger.byte_budget * self.diagnostic_fraction),
             required_bytes=required_bytes, progress=progress, pending_protection=self.pending_protection,
+            should_yield=should_yield,
             retire_references=self.retired)
         if self.more() or self.protected():
             result['deferred'] = True

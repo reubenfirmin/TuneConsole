@@ -1,4 +1,5 @@
 from contextlib import closing
+from threading import Event
 
 from fastapi import Request
 from tests.enrichment_support import seed_enrichment
@@ -93,7 +94,113 @@ def test_recent_http_access_requires_three_usable_story_groups(store, monkeypatc
         json={'subjects': ['artist:Band']}).status_code == (204 if count == 3 else 409)
 
 
+@pytest.mark.parametrize('cached_playable', [True, False], ids=['cached', 'uncached'])
+def test_story_preparation_backfills_playable_groups_past_early_songless_articles(store, monkeypatch, cached_playable):
+    from tests.home_fixture_support import returning_listener
+
+    returning_listener(store, 'vibes')
+    subjects = []
+    first_playable = into_recently.MAX_CANDIDATES
+    for i in range(first_playable + into_recently.PREWARM_POOL):
+        name = f'Band {i}'
+        subject = {'kind': 'artist', 'subject': f'artist:{name}', 'display': name}
+        subjects.append(subject)
+        if i < first_playable or cached_playable:
+            store.wiki.put(subject['subject'], 'artist', name, {
+                'title': name, 'extract': f'A story about {name}.',
+                'thumbnail': 'http://portrait', 'url': f'http://wiki/Band_{i}'}, NOW)
+        if i >= first_playable:
+            store.tracks.upsert_track(f'band-{i}', f'Song {i}', name, '', 180)
+    monkeypatch.setattr(StoryPreparation, 'ranked', lambda *a: subjects)
+
+    fetched = []
+
+    def fetch(kind, display):
+        fetched.append(display)
+        return {'title': display, 'extract': f'A story about {display}.',
+                'thumbnail': 'http://portrait', 'url': f'http://wiki/{display}'}
+
+    for _ in range(into_recently.PREWARM_POOL):
+        previous = len(fetched)
+        pending = into_recently.prepare(store, NOW, fetch_fn=fetch)
+        assert len(fetched) - previous <= into_recently.MAX_SUMMARY_FETCHES
+        if not pending:
+            break
+    assert not pending
+    assert fetched == ([] if cached_playable else [s['display'] for s in subjects[first_playable:]])
+    prepared = store.rec_proposals.get_proposals(into_recently.SURFACE)['cards']
+    assert [c['subject'] for c in prepared] == [s['subject'] for s in subjects[first_playable:]]
+
+    response = _client(store).get('/home/into-recently')
+    assert response.status_code == 200
+    assert [g[0]['songs'][0]['title'] for g in response.context['groups']] == [
+        f'Song {i}' for i in range(first_playable, first_playable + into_recently.MAX_STORIES)]
+
+
+def test_article_fetch_plan_keeps_songless_companions_in_a_playable_group(store, monkeypatch):
+    from tests.conftest import seed_catalog_track
+
+    unavailable = store.tracks.upsert_track('old', 'Old song', 'Companion', '', 180, available=False)
+    seed_enrichment(store, unavailable, 'Dub Techno', None)
+    seed_catalog_track(store, 'current', 'Current song', 'Playable', video_id='current', genre='Dub Techno')
+    _heard(store, 'old', 'current')
+    subjects = [{'kind': kind, 'subject': f'{kind}:{name}', 'display': name}
+                for kind, name in [('genre', 'dub techno'), ('artist', 'Companion'), ('artist', 'Playable')]]
+    store.wiki.put('genre:dub techno', 'genre', 'dub techno', {
+        'title': 'Dub techno', 'extract': 'A musical scene.', 'url': 'http://wiki/Dub_techno'}, NOW)
+    monkeypatch.setattr(StoryPreparation, 'ranked', lambda *a: subjects)
+    fetched = []
+
+    def fetch(kind, display):
+        fetched.append(display)
+        return {'title': display, 'extract': f'About {display}.',
+                'thumbnail': 'http://portrait', 'url': f'http://wiki/{display}'}
+
+    assert not into_recently.prepare(store, NOW, fetch_fn=fetch)
+    assert fetched == ['Companion', 'Playable']
+    cards, pending = into_recently.load(store, NOW)
+    assert not pending
+    assert len(into_recently.story_groups(cards)) == 1
+    by_subject = {card['subject']: card for card in cards}
+    assert set(by_subject) == {subject['subject'] for subject in subjects}
+    assert by_subject['artist:Companion']['songs'] == []
+    assert by_subject['artist:Playable']['songs'][0]['video_id'] == 'current'
+
+
+def test_story_artist_songs_follow_recent_identity_when_the_display_name_is_ambiguous(store, monkeypatch):
+    from yt_playlist.rec import transient
+    from yt_playlist.repos import catalog_writes
+
+    store.tracks.upsert_track('heard-act', 'The act I heard', 'Band & Guest', '', 180,
+        credits=[{'name': 'Band', 'id': 'UC_heard'}, {'name': 'Guest', 'id': 'UC_guest'}])
+    store.tracks.upsert_track('other-act', 'A different act', 'Band', '', 180, artist_browse_id='UC_other')
+    with store.conn:
+        extra = catalog_writes.upsert(store.conn, 'catalog-only', 'Scored outside Library', 'Band',
+                                      artist_browse_id='UC_heard', library=False)
+        store.conn.execute(
+            "INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,inputs_version) "
+            "SELECT recording_id,'relax',.9,1,'heuristic','fixture' FROM track_sources WHERE id=?", (extra,))
+    assert store.artists.resolve('Band') is None
+    _heard(store, 'heard-act')
+    monkeypatch.setattr(transient, 'facet_leans', lambda *a: {'artist:Band': 1})
+    monkeypatch.setattr(type(store.charts), 'top_artists', lambda *a, **kw: [])
+    store.wiki.put('artist:Band', 'artist', 'Band', {
+        'title': 'Band', 'extract': 'A complete story.', 'thumbnail': 'http://portrait',
+        'url': 'http://wiki/Band', 'matched_genres': []}, NOW)
+
+    assert not into_recently.prepare(store, NOW)
+    card, = into_recently.load(store, NOW)[0]
+    assert [song['video_id'] for song in card['songs']] == ['heard-act']
+
+    _heard(store, 'other-act')
+    assert not into_recently.prepare(store, NOW)
+    assert into_recently.load(store, NOW) == ([], False)
+
+
 def test_card_renders_from_fetched_summary(store, monkeypatch):
+    from tests.conftest import seed_catalog_track
+
+    seed_catalog_track(store, 'shoegaze-song', 'A song', 'Band', video_id='shoegaze-song', genre='Shoegaze')
     monkeypatch.setattr(StoryPreparation, 'ranked',
                         lambda s, now, epoch=0: [{"kind": "genre", "subject": "genre:shoegaze",
                                                   "display": "shoegaze"}])
@@ -245,7 +352,8 @@ def test_worker_prepares_three_matching_song_cards_and_request_uses_only_the_cac
     response = _fragment_client(store).get('/test/story-fragment')
     assert [song['title'] for song in response.context['cards'][0]['songs']] == ['Song 0', 'Song 1', 'Song 2']
     assert response.text.count('class="into-song"') == 3
-    assert response.text.count('class="into-song-play"') == 3
+    assert response.text.count('data-thumbnail-kind="track"') == 3
+    assert response.text.count('class="pl-play"') == 3
     assert 'href="https://music.youtube.com/watch?v=video0"' in response.text
     assert f'href="/artist?artist_id={store.artists.resolve("Band & Guest")}"' in response.text
     assert 'Unrelated' not in response.text
@@ -330,7 +438,7 @@ def test_story_rotation_keeps_connected_spreads_whole_within_nine_story_limit(st
             cards.append({'kind': 'artist', 'subject': subject, 'display': f'Band {i}-{j}',
                           'group': f'artist:Band {i}-0', 'extract': 'A complete paragraph.',
                           'thumbnail': 'http://img', 'color': 'var(--accent)', 'seed': subject,
-                          'genre': None, 'depth': 2})
+                          'genre': None, 'depth': 2, 'songs': [{'video_id': subject}] if j == 0 else []})
     store.rec_proposals.put_proposals(into_recently.SURFACE, {
         'schema': into_recently.SCHEMA, 'built_at': NOW, 'pending': False, 'cards': cards}, NOW)
     for epoch in range(4):
@@ -339,6 +447,22 @@ def test_story_rotation_keeps_connected_spreads_whole_within_nine_story_limit(st
         groups = into_recently.story_groups(selected)
         assert len(groups) == 3 and all(len(group) == 3 for group in groups)
         assert selected[0]['subject'] == f'artist:Band {epoch}-0'
+
+
+def test_story_display_skips_songless_groups_and_retains_playable_groups_with_companions(store):
+    cards = []
+    for i in range(4):
+        for j in range(3):
+            subject = f'artist:Band {i}-{j}'
+            cards.append({'kind': 'artist', 'subject': subject, 'display': f'Band {i}-{j}',
+                          'group': f'artist:Band {i}-0', 'extract': 'A complete paragraph.',
+                          'thumbnail': 'http://img', 'color': 'var(--accent)', 'seed': subject,
+                          'genre': None, 'depth': 2, 'songs': [{'video_id': subject}] if i and j == 1 else []})
+    store.rec_proposals.put_proposals(into_recently.SURFACE, {
+        'schema': into_recently.SCHEMA, 'built_at': NOW, 'pending': False, 'cards': cards}, NOW)
+    selected, pending = into_recently.load(store, NOW)
+    assert [c['subject'] for c in selected] == [c['subject'] for c in cards[3:]]
+    assert pending and into_recently.refresh_due(store, NOW)
 
 
 def test_wrong_fresh_articles_are_replaced_before_building_a_related_spread(store, monkeypatch):
@@ -378,6 +502,9 @@ def test_wrong_fresh_articles_are_replaced_before_building_a_related_spread(stor
 
 
 def test_genre_list_articles_do_not_become_stories(store, monkeypatch):
+    from tests.conftest import seed_catalog_track
+
+    seed_catalog_track(store, 'dub', 'A song', 'Band', video_id='dub', genre='Dub Techno')
     subject = {"kind": "genre", "subject": "genre:dub techno", "display": "dub techno"}
     monkeypatch.setattr(StoryPreparation, 'ranked', lambda *a: [subject])
     monkeypatch.setattr(wikipedia, 'fetch_summary', lambda *a: {
@@ -389,6 +516,7 @@ def test_genre_list_articles_do_not_become_stories(store, monkeypatch):
 
 
 def test_specific_topic_redirecting_to_a_genre_primer_is_not_published(store, monkeypatch):
+    store.tracks.upsert_track('new-band', 'A song', 'New band', '', 180)
     subjects = [
         {'kind': 'genre', 'subject': 'genre:dub techno', 'display': 'dub techno'},
         {'kind': 'artist', 'subject': 'artist:New band', 'display': 'New band'},
@@ -412,9 +540,8 @@ def test_previous_story_selection_is_reprepared_before_serving(store):
                    'extract': 'A genre primer.', 'thumbnail': None, 'color': 'var(--accent)',
                    'seed': 'Someone', 'genre': 'techno', 'depth': 2}],
     }, NOW)
-    scheduled = []
-    assert into_recently.load(store, NOW, schedule=lambda: scheduled.append(True)) == ([], True)
-    assert scheduled == [True]
+    assert into_recently.load(store, NOW) == ([], True)
+    assert into_recently.refresh_due(store, NOW)
 
 
 def test_cached_indie_rock_and_redirected_primers_are_filtered_before_display(store):
@@ -424,17 +551,17 @@ def test_cached_indie_rock_and_redirected_primers_are_filtered_before_display(st
         cards.append({'kind': 'genre', 'subject': f'genre:{name}', 'display': name, 'title': title,
                       'extract': f'About {title}.', 'thumbnail': 'http://genre.jpg' if name == 'dub techno' else None,
                       'lead_allowed': name == 'dub techno', 'color': 'var(--accent)',
-                      'seed': None, 'genre': name, 'depth': 2})
+                      'seed': None, 'genre': name, 'depth': 2, 'songs': [{'video_id': f'genre-{name}'}]})
     store.rec_proposals.put_proposals(into_recently.SURFACE, {
         'schema': into_recently.SCHEMA, 'built_at': NOW, 'pending': False, 'cards': cards,
     }, NOW)
-    scheduled = []
-    result, pending = into_recently.load(store, NOW, schedule=lambda: scheduled.append(True))
+    result, pending = into_recently.load(store, NOW)
     assert [card['display'] for card in result] == ['dub techno']
-    assert pending and scheduled == [True]
+    assert pending and into_recently.refresh_due(store, NOW)
 
 
 def test_card_caches_and_does_not_refetch(store, monkeypatch):
+    store.tracks.upsert_track('khruangbin', 'A song', 'Khruangbin', '', 180)
     monkeypatch.setattr(StoryPreparation, 'ranked',
                         lambda s, now, epoch=0: [{"kind": "artist", "subject": "artist:khruangbin",
                                                   "display": "Khruangbin"}])
@@ -458,6 +585,7 @@ def test_prepared_stories_fill_the_collection_without_duplicate_articles(store, 
     for i, subject in enumerate(subjects):
         # Two related facets may resolve to the same article. It remains one story.
         page = 0 if i == 1 else i
+        store.tracks.upsert_track(f'band-{i}', f'Song {i}', subject['display'], '', 180)
         store.wiki.put(subject["subject"], subject["kind"], subject["display"],
                        {"extract": f"About band {i}.", "thumbnail": f"http://img/{i}",
                         "url": f"http://wiki/Band_{page}"}, 1e12)
@@ -475,6 +603,8 @@ def test_prepared_stories_fill_the_collection_without_duplicate_articles(store, 
 def test_worker_lookups_are_bounded_and_do_not_hide_later_cached_stories(store, monkeypatch):
     subjects = [{"kind": "artist", "subject": f"artist:Band {i}", "display": f"Band {i}"}
                 for i in range(10)]
+    for i, subject in enumerate(subjects):
+        store.tracks.upsert_track(f'band-{i}', 'A song', subject['display'], '', 180)
     store.wiki.put(subjects[-1]["subject"], "artist", "Band 9",
                    {"extract": "A cached band.", "thumbnail": "http://img/9", "url": "http://wiki/9"}, 1e12)
     monkeypatch.setattr(StoryPreparation, 'ranked', lambda *a, **kw: subjects)
@@ -501,6 +631,7 @@ def test_empty_when_no_subject(empty_story_store, monkeypatch):
 
 
 def test_empty_when_wikipedia_misses(store, monkeypatch):
+    store.tracks.upsert_track('nobody', 'A song', 'Nobody', '', 180)
     monkeypatch.setattr(StoryPreparation, 'ranked',
                         lambda s, now, epoch=0: [{"kind": "artist", "subject": "artist:nobody",
                                                   "display": "Nobody"}])
@@ -511,6 +642,9 @@ def test_empty_when_wikipedia_misses(store, monkeypatch):
 
 
 def test_falls_back_to_next_subject_when_first_fails(store, monkeypatch):
+    from tests.conftest import seed_catalog_track
+
+    seed_catalog_track(store, 'shoegaze-song', 'A song', 'Band', video_id='shoegaze-song', genre='Shoegaze')
     # The reported bug: a rotation landed on a subject with no Wikipedia page and the card blanked.
     # Now the route walks past the dead subject to the next one that resolves.
     monkeypatch.setattr(StoryPreparation, 'ranked',
@@ -531,7 +665,8 @@ def test_falls_back_to_next_subject_when_first_fails(store, monkeypatch):
 
 def test_artist_card_uses_local_thumbnail_color_and_cta(store, monkeypatch):
     from tests.conftest import seed_catalog_track
-    seed_catalog_track(store,'k|khruangbin','T','Khruangbin',track_id=1,thumbnail='http://local/k.jpg')
+    seed_catalog_track(store, 'k|khruangbin', 'T', 'Khruangbin', track_id=1, video_id='khruangbin',
+                       thumbnail='http://local/k.jpg')
     store.conn.commit()
     monkeypatch.setattr(StoryPreparation, 'ranked',
                         lambda s, now, epoch=0: [{"kind": "artist", "subject": "artist:Khruangbin",
@@ -559,6 +694,7 @@ def test_card_hidden_when_no_thumbnail_anywhere(store, monkeypatch):
 
 
 def test_refresh_failure_preserves_stale_card_and_retries(store, monkeypatch):
+    store.tracks.upsert_track('khruangbin', 'A song', 'Khruangbin', '', 180)
     subj = {"kind": "artist", "subject": "artist:Khruangbin", "display": "Khruangbin"}
     monkeypatch.setattr(StoryPreparation, 'ranked', lambda *a, **kw: [subj])
     store.wiki.put(subj["subject"], "artist", "Khruangbin",
@@ -585,10 +721,8 @@ def test_refresh_failure_preserves_stale_card_and_retries(store, monkeypatch):
     assert subj["subject"] not in store.wiki._retry_after
 
 
-def test_cold_fragment_only_schedules_work_and_prepared_reads_do_no_ranking(store, monkeypatch):
+def test_cold_fragment_and_prepared_reads_do_no_ranking_or_schedule_work(store, monkeypatch):
     client = _fragment_client(store)
-    scheduled = []
-    monkeypatch.setattr(client.app.state.ctx.rec_worker, "trigger_story_refresh", lambda: scheduled.append(True))
 
     def forbidden(*a, **kw):
         raise AssertionError("Story preparation must stay in the worker")
@@ -596,16 +730,18 @@ def test_cold_fragment_only_schedules_work_and_prepared_reads_do_no_ranking(stor
     monkeypatch.setattr(StoryPreparation, 'ranked', forbidden)
     monkeypatch.setattr(StoryPreparation, 'decorate', forbidden)
     monkeypatch.setattr(wikipedia, "fetch_summary", forbidden)
+    monkeypatch.setattr(client.app.state.ctx.rec_worker, '_schedule', forbidden)
     response = client.get('/test/story-fragment')
-    assert response.status_code == 200 and scheduled == [True]
+    assert response.status_code == 200
     assert 'aria-label="Preparing your stories"' in response.text
     card = {"kind": "artist", "subject": "artist:Band", "display": "Band", "extract": "A band.",
             "thumbnail": "http://img", "url": "http://wiki/Band", "color": "var(--accent)",
-            "seed": "Band", "genre": None, "depth": 2}
+            "seed": "Band", "genre": None, "depth": 2,
+            "songs": [{"video_id": "band-song", "title": "A song", "artist": "Band"}]}
     store.rec_proposals.put_proposals(into_recently.SURFACE,
         {"schema": into_recently.SCHEMA, "built_at": NOW, "cards": [card], "pending": False}, NOW)
     response = client.get('/test/story-fragment')
-    assert "A band." in response.text and scheduled == [True]
+    assert "A band." in response.text
     assert 'aria-label="Read about Band on Wikipedia"' in response.text
 
 
@@ -618,6 +754,9 @@ def test_worker_drains_small_story_batches_without_rebuilding_home_or_models(sto
 
     subjects = [{"kind": "artist", "subject": f"artist:Band {i}", "display": f"Band {i}"}
                 for i in range(9)]
+    for i, subject in enumerate(subjects):
+        store.tracks.upsert_track(f'band-{i}', f'Song {i}', subject['display'], '', 180)
+    store.tracks.upsert_track('new-band', 'A new song', 'New band', '', 180)
     monkeypatch.setattr(StoryPreparation, 'ranked', lambda *a: subjects)
     calls = []
     now, monotonic = NOW, 100
@@ -633,45 +772,58 @@ def test_worker_drains_small_story_batches_without_rebuilding_home_or_models(sto
     monkeypatch.setattr(wikipedia, "fetch_summary", fetch)
     monkeypatch.setattr(rec_worker, 'time', SimpleNamespace(monotonic=lambda: monotonic))
     worker = rec_worker.RecWorker(SimpleNamespace(store=store, work=Activity(), logger=logging.getLogger(__name__),
-                                                 now_fn=lambda: now), debounce_s=0)
+                                                 now_fn=lambda: now))
     launches = []
     monkeypatch.setattr(worker, "_start_loop", lambda: launches.append(True))
+
+    def drain():
+        while True:
+            before = len(calls)
+            again = worker.work.coordinator.call(worker._advance)
+            assert len(calls) - before <= into_recently.MAX_SUMMARY_FETCHES
+            if again is None:
+                break
 
     def forbidden(*a, **kw):
         raise AssertionError("Article work must not rebuild recommendation collections")
 
-    monkeypatch.setattr(home_prepared, "prepare", forbidden)
+    monkeypatch.setattr(home_prepared, "prepare_discovery", forbidden)
+    monkeypatch.setattr(home_prepared, "prepare_revisit", forbidden)
     monkeypatch.setattr(worker, "_do_rebuild", forbidden)
-    worker._poll_stories()
+    assert worker.tasks.stories_due()
     for _ in range(10):
-        worker.trigger_story_refresh()
+        worker._schedule(full=False, stories=True)
     assert launches == [True] and worker.jobs.has(Job.STORIES)
     try:
-        worker._run_pending()
+        drain()
         cards, pending = into_recently.load(store, NOW)
         assert len(cards) == 9 and not pending
         assert calls == [subject["display"] for subject in subjects]
         assert not worker.busy
         previous = store.rec_proposals.get_proposals(into_recently.SURFACE)
 
-        interval = rec_worker.STORY_CHECK_INTERVAL_S
+        interval = worker.groom_interval_s
         monotonic += interval
         now += interval
-        worker._poll_stories()
-        assert not worker.jobs
+        assert not worker.tasks.stories_due() and not worker.jobs
 
         subjects.insert(0, {'kind': 'artist', 'subject': 'artist:New band', 'display': 'New band'})
         monotonic += into_recently.MAX_AGE_S
         now += into_recently.MAX_AGE_S
-        worker._poll_stories()
+        assert worker.tasks.stories_due()
+        worker._schedule(full=False, stories=True)
         assert launches == [True, True] and worker.jobs.has(Job.STORIES)
         assert store.rec_proposals.get_proposals(into_recently.SURFACE) == previous
-        worker._run_pending()
+        drain()
         cards, pending = into_recently.load(store, now)
         assert len(cards) == 9 and cards[0]['display'] == 'New band' and not pending
         assert calls[-1] == 'New band'
     finally:
         worker.shutdown()
+        worker.work.close_admission()
+        worker.work.coordinator.shutdown()
+        assert worker.work.coordinator.join(5)
+        worker.join(5)
 
 
 def test_readable_genre_clusters_survive_misses_and_keep_developed_article_near_the_top(store, monkeypatch):
@@ -803,6 +955,98 @@ def test_only_visible_known_stories_count_and_fragment_polls_do_not_count_again(
     assert store.rec_ledger.story_views() == {'artist:Band': {'views': 1, 'last_shown': NOW}}
 
 
+@pytest.mark.parametrize('cache_failure', [False, True], ids=['delayed-cache', 'failed-cache'])
+def test_new_stories_render_before_cache_save_finishes(
+        file_backed_store, monkeypatch, caplog, cache_failure):
+    from tests.home_fixture_support import returning_listener
+    from yt_playlist.core.worker_coordinator import BACKGROUND, require_compute_phase
+
+    store = file_backed_store
+    returning_listener(store, 'vibes')
+    subjects = [{'kind': 'artist', 'subject': 'artist:' + name, 'display': name}
+                for name in ['Band', 'Second artist', 'Third artist']]
+    for index, subject in enumerate(subjects):
+        store.tracks.upsert_track(f'story{index}', f'Song {index}', subject['display'],
+                                  thumbnail='http://cover')
+    monkeypatch.setattr(StoryPreparation, 'ranked', lambda *_: subjects)
+    entered, release = Event(), Event()
+    put = store.wiki.put
+
+    def save(*args, **kwargs):
+        assert store.conn.execute('PRAGMA query_only').fetchone()[0] == 0
+        entered.set()
+        assert release.wait(10)
+        if cache_failure:
+            raise OSError('Controlled unavailable article cache')
+        return put(*args, **kwargs)
+
+    def fetch(kind, display):
+        require_compute_phase()
+        assert store.conn.execute('PRAGMA query_only').fetchone()[0] == 1
+        return {'title': display, 'extract': f'The newly fetched story about {display}.',
+                'thumbnail': 'http://portrait', 'url': f'http://wiki/{display}'}
+
+    monkeypatch.setattr(store.wiki, 'put', save)
+    app = create_app(store, dict, now_fn=lambda: NOW, background_work=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        work = app.state.ctx.work
+        preparation = work.start_worker(lambda: into_recently.prepare(store, NOW, fetch_fn=fetch))
+        try:
+            assert not preparation.result(5)
+            assert entered.wait(5)
+            response = client.get('/home/into-recently')
+            assert response.status_code == 200
+            assert len(response.context['groups']) == 3
+            with store.read_view() as reader:
+                for index, subject in enumerate(subjects):
+                    assert f'The newly fetched story about {subject["display"]}.' in response.text
+                    assert f'Song {index}' in response.text
+                    assert reader.wiki.get(subject['subject']) is None
+            assert not release.is_set()
+        finally:
+            release.set()
+        work.coordinator.submit(lambda: None, priority=BACKGROUND).result(5)
+        assert client.get('/home/into-recently').text == response.text
+        assert all(bool(store.wiki.get(s['subject'])) == (not cache_failure) for s in subjects)
+        assert any('Controlled unavailable article cache' in str(row.exc_info)
+                   for row in caplog.records) == cache_failure
+
+
+def test_visible_story_acknowledgement_returns_while_writer_is_busy(file_backed_store, monkeypatch):
+    from tests.home_fixture_support import returning_listener
+    from tests.test_rating_capture import eventually
+
+    store = file_backed_store
+    returning_listener(store, 'vibes')
+    _prepare_usable_stories(store, monkeypatch, 3)
+    app = create_app(store, dict, now_fn=lambda: NOW, background_work=False)
+    entered, release = Event(), Event()
+
+    def write():
+        entered.set()
+        assert release.wait(10)
+
+    with TestClient(app, base_url='http://localhost') as client:
+        writer = app.state.ctx.work.submit(write)
+        try:
+            assert entered.wait(5)
+            response = client.get('/home/into-recently')
+            assert response.status_code == 200 and 'A complete story.' in response.text
+            assert client.post('/home/into-recently/impressions',
+                json={'subjects': ['artist:Band']}).status_code == 204
+            assert not writer.done()
+            assert len(list(store.choice_capture.file.rows(kind='story'))) == 1
+            with store.read_view() as reader:
+                assert reader.rec_ledger.story_views() == {}
+            assert client.get('/home/into-recently').text == response.text
+        finally:
+            release.set()
+        writer.result(5)
+        eventually(lambda: store.rec_ledger.story_views()
+                   == {'artist:Band': {'views': 1, 'last_shown': NOW}})
+        eventually(lambda: not list(store.choice_capture.file.rows(kind='story')))
+
+
 def test_story_variety_waits_for_next_edition_and_survives_restart(
         tmp_path, monkeypatch, native_sql_calls):
     from tests.genre_catalog_support import bound_catalog
@@ -817,7 +1061,8 @@ def test_story_variety_waits_for_next_edition_and_survives_restart(
     with bounded_consumer_schema(()) as schema, _file_consumer_store(tmp_path, schema) as store:
         path = store._db_path
         with reuse_reporting_reader(store, monkeypatch):
-            for subject in subjects:
+            for i, subject in enumerate(subjects):
+                store.tracks.upsert_track(f'band-{i}', f'Song {i}', subject['display'], '', 180)
                 store.wiki.put(subject['subject'], 'artist', subject['display'], {
                     'title': subject['display'], 'extract': 'About the band.', 'thumbnail': 'http://portrait',
                     'url': 'http://wiki/' + subject['display']}, NOW)

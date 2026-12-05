@@ -1,6 +1,5 @@
 """SQL report manifests, serving metadata, and publication heads."""
 from yt_playlist.core import recommendation_reports as reports
-from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from . import recommendation_file_writes
 
@@ -13,23 +12,19 @@ class RecommendationReportsRepo(Repo):
 
     @snapshot_read
     def manifest(self, surface):
-        with keyed_reads(self._store, 'rec_proposals', (surface,)):
-            return reports.manifest(self.conn, surface)
+        return reports.manifest(self.conn, surface)
 
     @lookup_read
     def present(self, surface):
-        with keyed_reads(self._store, 'rec_proposals', (surface,)):
-            return reports.present(self.conn, surface)
+        return reports.present(self.conn, surface)
 
     @lookup_read
     def checkpoint(self, surface):
-        with keyed_reads(self._store, 'rec_proposals', (surface,)):
-            return reports.checkpoint(self.conn, surface)
+        return reports.checkpoint(self.conn, surface)
 
     @snapshot_read
     def usage(self):
-        with keyed_reads(self._store, 'rec_proposals', ('listening_choices',)):
-            return reports.choice_usage(self.conn)
+        return reports.choice_usage(self.conn)
 
     @synchronized
     def publish(self, prepared, durable, *, file_ids):

@@ -1,4 +1,4 @@
-function playlistsTab(rows, actionResult = null) {
+function playlistsTab(rows, actionResult = null, remember = true) {
   // Remember the particular row, since New playlists repeats rows from the library below.
   let lastPickedRow = null;
   const unresolved = actionResult?.status !== 'complete';
@@ -9,11 +9,13 @@ function playlistsTab(rows, actionResult = null) {
     rows, activityScale: 0,
     sel: Object.fromEntries(rows.filter(row => retained.has(row.id)).map(row => [row.id, true])),
     sortKey: 'title', sortDir: 1, split: false, busy: false,
-    groupModal: false, groupName: '', delModal: false, collapsed: { New: false, Generated: true },
+    promoteBusy: false, promoteStatus: '',
+    groupModal: false, groupName: '', collapsed: { New: false, Generated: true },
     init() {
       this.refreshActivityScale();
       // Alpine watches nested row changes too, including live listen-count updates.
       this.$watch('rows', () => this.refreshActivityScale());
+      if (!remember) return;
       // remember view preferences across reloads (the tab reloads after group/delete)
       try {
         this.split = localStorage.getItem('pl.split') === '1';
@@ -22,6 +24,17 @@ function playlistsTab(rows, actionResult = null) {
         const savedCollapsed = JSON.parse(localStorage.getItem('pl.collapsed') || '{}');
         this.collapsed = { New: false, Generated: true,
           ...(savedCollapsed && typeof savedCollapsed === 'object' ? savedCollapsed : {}) };
+      } catch (e) {}
+      try {
+        const pending = JSON.parse(sessionStorage.getItem('pl.promoteReview') || 'null');
+        sessionStorage.removeItem('pl.promoteReview');
+        if (Array.isArray(pending)) {
+          const remaining = this.rows.filter(row => row.is_generated && pending.includes(row.id));
+          if (remaining.length) {
+            remaining.forEach(row => { this.sel[row.id] = true; });
+            this.promoteStatus = 'Review the selected playlists before trying again.';
+          }
+        }
       } catch (e) {}
       // Both sections share the same expanded slot; older preferences may have both open.
       if (!this.collapsed.New && !this.collapsed.Generated && this.newRows().length) {
@@ -32,6 +45,7 @@ function playlistsTab(rows, actionResult = null) {
       this.$watch('sortDir', v => { try { localStorage.setItem('pl.sortDir', v); } catch (e) {} });
     },
     selected() { return this.rows.filter(r => this.sel[r.id]); },
+    selectedGenerated() { return this.selected().filter(r => r.is_generated); },
     saveRecoverySelection(event) {
       const state = event.detail?.state;
       if (!state) return;
@@ -122,10 +136,25 @@ function playlistsTab(rows, actionResult = null) {
         .sort((a, b) => (b.generated_created ?? b.created ?? 0) - (a.generated_created ?? a.created ?? 0)
           || b.id - a.id);
     },
-    promote(r) {
-      // graduate a Generated playlist into the library (out of the quarantine group), then reload
-      fetch('/playlist/' + r.id + '/promote', { method: 'POST', headers: { 'HX-Request': 'true' } })
-        .then(() => location.replace(location.href));
+    async promoteSelected() {
+      if (this.promoteBusy) return;
+      const ids = this.selectedGenerated().map(row => row.id);
+      if (!ids.length) return;
+      this.promoteBusy = true;
+      this.promoteStatus = '';
+      try {
+        for (const id of ids) {
+          const response = await fetch('/playlist/' + id + '/promote', {
+            method: 'POST', headers: { 'HX-Request': 'true' },
+          });
+          if (!response.ok) throw new Error('Promotion was not confirmed');
+        }
+      } catch (error) {
+        // A lost response may have followed a successful write. Reload current state;
+        // keep only playlists that still need promotion selected for review.
+        try { sessionStorage.setItem('pl.promoteReview', JSON.stringify(ids)); } catch (e) {}
+      }
+      location.replace(location.href);
     },
     sections() {
       // the main table holds everything EXCEPT Generated; split partitions by group (Ungrouped last)
@@ -191,8 +220,7 @@ function playlistsTab(rows, actionResult = null) {
       finally { this.copyIntoBusy = false; }
     },
     group() { htmx.ajax('POST', '/playlists/group', { values: { ids: this.selected().map(r => r.id).join(','), name: this.groupName } }); },
-    // Delete keeps the modal up with a spinner: one remote YouTube call per playlist, so a batch
-    // can take a while. `busy` blocks a second submit; success ends in a full page reload.
+    // The local queue is fast. The row disappears on refresh while YouTube runs in the background.
     remove() {
       if (this.busy) return;
       this.busy = true;

@@ -1,5 +1,6 @@
 """Radio routes, playlist launch validation and served assets."""
 import json
+import logging
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -12,6 +13,9 @@ from fastapi.testclient import TestClient
 
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.library import generated_acquisition
+from yt_playlist.library.worker_composition import collection_commands
+from yt_playlist.rec import choice_evidence, recurring_choice_fit, recurring_choices
+from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.routes import radio_session as radio_routes
 from tests.radio_session_support import (
     uncontended_poc as route_poc, completed_radio_schema, completed_radio_store,
@@ -39,15 +43,190 @@ def test_routes_use_independent_playlist_session(route_poc):
     app.include_router(radio_routes.build(c.ctx))
     with TestClient(app) as client:
         assert client.get("/radio/status").json()["active"] is False
-        assert client.post("/radio/start", json={
-            'video_id': offer['tracks'][0]['video_id'], 'menu_id': offer['menu_id']}).json()["ok"]
+        assert client.get('/radio/seeds').json()['menu_id'] == offer['menu_id']
+        started = client.post("/radio/start", json={
+            'video_id': offer['tracks'][0]['video_id'], 'menu_id': offer['menu_id']}).json()
+        assert started['ok'] and started['used_seed_menu'] == offer['menu_id']
         assert remote.ids == ["v1"]
         play(c, "v1")
         play(c, "v3")
         assert client.get("/radio/status").json()["ahead"] == 1
         assert client.post("/radio/stop").json()["active"] is False
+        assert c.bootstrap()['seeds'] == []
+        fresh = client.get('/radio/seeds').json()
+        assert fresh['tracks'] and fresh['menu_id'] != offer['menu_id']
+        assert client.get('/radio/seeds').json()['menu_id'] == fresh['menu_id']
+        rejected = c.start(offer['tracks'][0]['video_id'], menu_id=offer['menu_id'])
+        assert not rejected['ok'] and rejected['refresh_seeds']
+        assert len(remote.creations) == 1
     assert not c.ctx.radio.active
     assert remote.ids == ["v1", "v2", "v3", "v4"]
+
+
+@pytest.mark.parametrize('previous_release', [False, True])
+def test_radio_starter_choices_keep_separate_offers_across_restart(route_poc, monkeypatch, previous_release):
+    from yt_playlist.core.activity import Activity
+    from yt_playlist.core.playback_feedback import drain
+
+    controller, provider, frames, _, pool = route_poc
+    ctx, store = controller.ctx, controller.ctx.store
+    held_worker = controller.work.start_worker
+
+    def admit_saved_offer(target, **kwargs):
+        if kwargs.get('name') == 'radio-seed-save':
+            return Activity.start_worker(controller.work, target, **kwargs)
+        return held_worker(target, **kwargs)
+
+    monkeypatch.setattr(controller.work, 'start_worker', admit_saved_offer)
+    store.settings.set_setting('onboard_listening_format', 'radio')
+    now = ctx.now_fn()
+    monkeypatch.setattr(ctx, 'now_fn', lambda: now)
+
+    def starter_tracks(reader, at):
+        captured = recurring_choices.context(at, 'UTC', started_at=1230.)
+        recurring = recurring_choices.snapshot('radio_seed', captured, {
+            track['video_id']: {'cues': {track['video_id']: 1.}} for track in pool[:16]}, None)
+        return pool[:16], {}, recurring
+
+    monkeypatch.setattr('yt_playlist.rec.radio_startup.starter_tracks', starter_tracks)
+
+    def app_for(radio):
+        ctx.radio = radio
+        app = FastAPI()
+        app.include_router(radio_routes.build(ctx))
+        return app
+
+    def click(client, offer, position, launch_id):
+        nonlocal now
+        ids = [track['video_id'] for track in offer['tracks']]
+        now += 1
+        for video in ids:
+            assert choice_evidence.respond(store, offer['menu_id'], 'visible', now,
+                                            option_id=video, visible=[video])
+        now += 1
+        request = {'launch_id': launch_id, 'menu_id': offer['menu_id'], 'video_id': ids[position - 1]}
+        result = client.post('/radio/start', json=request).json()
+        assert result['ok'] and result['used_seed_menu'] == offer['menu_id'], result
+        assert provider.ids == [request['video_id']]
+        assert frames[-1]['url'].endswith(f"v={request['video_id']}&list=PLSESSION")
+        # This router-only fixture has no app lifespan to schedule its journal.
+        controller.work.command(drain, store, limit=128)
+        return request, ctx.radio.session.episode_id
+
+    with TestClient(app_for(controller)) as first:
+        original = first.get('/radio/seeds').json()
+        assert controller.work.wait(5), 'Saved offer did not drain before restart'
+    unused_restart = PlaylistRadio(ctx)
+    try:
+        with TestClient(app_for(unused_restart)) as first:
+            assert first.get('/radio/seeds').json()['menu_id'] == original['menu_id']
+            first_request, first_episode = click(first, original, 7, 'first-radio-restart-click')
+            if previous_release:
+                store.settings.delete_setting('radio_used_seed_menu')
+    finally:
+        unused_restart.suspend()
+
+    restarted = PlaylistRadio(ctx)
+    try:
+        with TestClient(app_for(restarted)) as second:
+            bootstrap = restarted.bootstrap()
+            assert bootstrap['seeds'] == []
+            assert bootstrap['state']['used_seed_menu'] == original['menu_id']
+            offer = second.get('/radio/seeds').json()
+            assert offer['menu_id'] != original['menu_id']
+            stale = second.post('/radio/start', json={**first_request, 'launch_id': 'stale-tab-click'})
+            assert stale.json() == {'ok': False, 'refresh_seeds': True}
+            assert len(provider.creations) == 1 and len(frames) == 1
+            second_request, second_episode = click(second, offer, 1, 'second-radio-restart-click')
+            assert second_episode != first_episode
+            intent = ctx.bridge.current_playback_intent()
+            assert second.post('/radio/start', json=second_request).json()['joined']
+            stale = second.post('/radio/start', json={**first_request, 'launch_id': 'other-stale-tab-click'})
+            assert stale.json() == {'ok': False, 'refresh_seeds': True}
+            assert ctx.bridge.current_playback_intent() == intent
+            assert len(provider.creations) == 2 and len(frames) == 2
+    finally:
+        restarted.suspend()
+
+    ledger = store.rec_ledger.evidence()
+    menu_ids = [original['menu_id'], offer['menu_id']]
+    events = [row for row in ledger.records('response') if row['opportunity_id'] in menu_ids]
+    choices = [row for row in events if row['kind'] == 'choice']
+    assert {(row['opportunity_id'], row['option_id'], row['details']['episode_id']) for row in choices} == {
+        (original['menu_id'], first_request['video_id'], first_episode),
+        (offer['menu_id'], second_request['video_id'], second_episode),
+    }
+    assert len(choices) == 2
+    offers = [ledger.get('opportunity', menu_id) for menu_id in menu_ids]
+    rows = recurring_choice_fit.observations(offers, events, now, attribution=3600,
+                                             since=1234.)['radio_seed']
+    assert [(row.episode, row.options[row.selected][0], len(row.options)) for row in rows] == [
+        (first_episode, 7, 16), (second_episode, 1, 16)]
+
+
+def test_cleanup_keeps_active_radio_before_first_listen_and_radio_continues(route_poc, monkeypatch, tmp_path):
+    from tests.test_generated_playlists import _seed_generated_at
+
+    controller, remote, *_ = route_poc
+    ctx = controller.ctx
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
+    ctx.logger = logging.getLogger(__name__)
+    ctx.store.settings.set_setting('onboard_listening_format', 'radio')
+    offer = controller.seeds()
+    seed = offer['tracks'][0]['video_id']
+    app = FastAPI()
+    app.include_router(radio_routes.build(ctx))
+
+    with TestClient(app) as client:
+        response = client.post('/radio/start', json={
+            'launch_id': 'cleanup-while-playing', 'menu_id': offer['menu_id'], 'video_id': seed,
+        })
+        assert response.json()['ok'], response.text
+        session = controller.session
+        assert controller.collection_protected_playlist() == session.playlist
+        for _ in range(3):
+            play(controller, seed, position=3)
+        assert session.playback_confirmed and session.local_id is not None
+        assert session.local_id not in ctx.store.charts.get_playlist_playback_stats()
+
+        idle_id, idle_playlist, _ = _seed_generated_at(
+            ctx.store, session.identity, ctx.now_fn() - 8 * 86400, n=2)
+        deleted = []
+        read_radio = remote.get_playlist
+
+        def get_playlist(playlist, limit=None):
+            if playlist in deleted:
+                return {'error': {'code': 404}}
+            if playlist == idle_playlist:
+                return {'tracks': [{'videoId': f'{playlist}{i}', 'setVideoId': f'set-{i}'}
+                                   for i in range(2)], 'trackCount': 2}
+            return read_radio(playlist, limit)
+
+        def delete(playlist):
+            deleted.append(playlist)
+            return {'status': 'STATUS_SUCCEEDED'}
+
+        monkeypatch.setattr(remote, 'get_playlist', get_playlist)
+        monkeypatch.setattr(remote, 'get_library_playlists',
+                            lambda limit=None: [{'playlistId': playlist} for playlist in
+                                                (session.playlist, idle_playlist) if playlist not in deleted],
+                            raising=False)
+        monkeypatch.setattr(remote, 'delete_playlist', delete, raising=False)
+        now = ctx.now_fn()
+        ctx.now_fn = lambda: now + 19
+        collection_commands(SimpleNamespace(ctx=ctx, work=controller.work)).generated(full=True)
+
+        assert deleted == [idle_playlist]
+        assert ctx.store.playlists.get_playlist(idle_id) is None
+        assert ctx.store.playlists.get_playlist(session.local_id) is not None
+        initial = list(remote.ids)
+        assert len(initial) >= 3
+        for song in initial[1:]:
+            play(controller, song, position=3)
+        assert remote.ids[:len(initial)] == initial
+        assert len(remote.ids) > len(initial)
+        status = client.get('/radio/status').json()
+        assert status['playlist_id'] == session.playlist and status['ahead'] > 0
 
 
 @pytest.mark.parametrize("restored", [False, True])
@@ -64,9 +243,9 @@ def test_status_polls_project_session_without_loading_seed_menu(monkeypatch, res
     from yt_playlist.web.radio_state import Phase, Session
     from yt_playlist.web.routes.bridge import build as build_bridge_route
 
-    tracks = [{"key": f"song{i}|artist", "video_id": f"v{i}",
+    tracks = [{"key": f"song{i}|artist", "recording_id": i, "video_id": f"v{i}",
                "title": f"Song {i}", "artist": "Artist"} for i in range(1, 4)]
-    session = Session(None, SimpleNamespace(tuning=radio_tuning.DEFAULTS, fingerprint="status"),
+    session = Session(None, SimpleNamespace(tuning=radio_tuning.DEFAULTS),
                       1, "Radio Session", phase=Phase.PLAYING, playlist="PLSESSION", local_id=1,
                       tracks=tracks, heard=tracks[:1], position=0, furthest=0, monitoring=True)
     encoded = encode(session)
@@ -75,12 +254,13 @@ def test_status_polls_project_session_without_loading_seed_menu(monkeypatch, res
         'header': {'id': session.episode_id, 'revision': 1,
             'account_id': 1, 'status': 'playing', 'recovery_filename': 'session.json',
             'recovery_digest': 'stored-digest', 'recovery_bytes': len(encoded.encode()), 'operation_json': None},
-        'queue': [{'position': i, 'video_id': track['video_id'],
+        'queue': [{'position': i, 'recording_id': track['recording_id'], 'video_id': track['video_id'],
                    'identity_key': track['key'], 'state': 'current'} for i, track in enumerate(tracks)]}
     checkpoints.launch_receipts.return_value = {}
     checkpoints.pending_seeded_launch.return_value = None
     files = SimpleNamespace(retained=nullcontext, read=Mock(side_effect=lambda *a, **kw: json.loads(encoded)))
     settings = Mock(spec_set=SettingsRepo)
+    settings.get_setting.return_value = None
     store = SimpleNamespace(settings=Settings(settings, files, files), tracks=None, activity_paused=False,
         playlists=Playlists(Mock(spec_set=PlaylistRepo), None, None, nullcontext),
         radio_checkpoints=RadioCheckpoints(checkpoints, None, files, nullcontext))
@@ -90,13 +270,15 @@ def test_status_polls_project_session_without_loading_seed_menu(monkeypatch, res
         now_playing_seen_at=time.monotonic())
     ctx = SimpleNamespace(store=store, bridge=bridge, now_fn=lambda: 1234.)
     c = ctx.radio = PlaylistRadio(ctx)
+    settings.get_setting.reset_mock()
     # Scheduling is checked separately; these polls must project an existing
     # live session or a committed checkpoint without preparing recommendations.
-    monkeypatch.setattr(c.work, "start_thread", Mock())
+    monkeypatch.setattr(c, '_start_monitor', Mock())
     if not restored:
         c.session = session
         c.offer = []
-    expected = {"active": True, "playlist_id": "PLSESSION", "title": "Radio Session", "history": tracks[:1]}
+    expected = {"active": True, "playlist_id": "PLSESSION", "title": "Radio Session",
+                "history": [{**tracks[0], "radio_position": 0}]}
 
     def no_seed_work(*args, **kwargs):
         pytest.fail("Session status performed seed-menu work")
@@ -275,11 +457,12 @@ def test_retry_of_playlist_radio_launch_after_reopen_reuses_saved_episode(route_
             retry = client.post('/radio/start', json=request).json()
         assert (len(remote.creations), len(frames)) == (1, 1)
         assert retry['ok'] and retry.get('joined') and not retry['active'], retry
+        assert retry['can_play_songs'] is True
         assert retry['resume_player']['radio_session_id'] == saved['episode_id']
         assert restored.persistence.load()['episode_id'] == saved['episode_id']
     finally:
         restored.suspend()
-        restored.work.stop_executor()
+        restored.work.coordinator.call(restored.stop_workers)
 
 
 def test_older_playlist_radio_retry_after_reopen_keeps_newer_checkpoint(route_poc, playlist_start):
@@ -384,6 +567,10 @@ def test_seeded_radio_retry_adopts_the_original_provider_playlist(route_poc, mon
         receipts = ctx.store.radio_checkpoints.launch_receipts()
         assert recovery['launch_id'] == request['launch_id']
         assert receipts[request['launch_id']] == recovery['episode_id']
+        local = [p for p in ctx.store.playlists.get_playlists()
+                 if p.playlist_scope_id == f"@playlist:import:radio:{recovery['episode_id']}"]
+        assert len(local) == 1 and local[0].provider_playlist_id is None
+        assert [row['video_id'] for row in ctx.store.charts.playlist_tracks_detail(local[0].id)] == video_ids
         detail = {'title': title, 'description': description, 'trackCount': 1,
                   'tracks': [{'videoId': video_id} for video_id in video_ids]}
         saved.update(PL_ORIGINAL=detail, PL_DECOY={**detail, 'description': 'Generated by TuneConsole'})
@@ -443,6 +630,8 @@ def test_seeded_radio_retry_adopts_the_original_provider_playlist(route_poc, mon
     assert len(frames) == 1 and frames[0]['url'].endswith('&list=PL_ORIGINAL')
     recovery = ctx.store.radio_checkpoints.pending_seeded_launch()
     assert recovery['playlist'] == 'PL_ORIGINAL' and recovery['dispatch_started']
+    assert len([p for p in ctx.store.playlists.get_playlists()
+                if p.playlist_scope_id == f"@playlist:import:radio:{recovery['episode_id']}"]) == 1
 
 
 @pytest.mark.parametrize('player', ['before_queue', 'missing', 'wrong_song', 'wrong_playlist', 'stale', 'stopped'])
@@ -532,25 +721,28 @@ def test_seeded_radio_restart_prefers_published_checkpoint_over_recovery(route_p
     assert len(remote.creations) == len(frames) == 1
 
 
-def test_radio_page_is_registered_and_assets_are_served(store):
-    from yt_playlist.web.app import create_app
+def test_radio_page_is_registered_and_assets_are_served(store, monkeypatch):
+    from yt_playlist.web import app as webapp
     from tests.onboarding_support import publish_personal_mix
 
+    # This checks the registered routes and their actual served assets.
+    # Unrelated Home templates can compile only if a request needs them.
+    monkeypatch.setattr(webapp, 'preload_home_templates', lambda env: None)
     store.settings.set_setting("last_sync_at", "1000")
     store.settings.set_setting("onboard_dismissed", "1")
     store.rec_proposals.put_proposals('listening_choices', {'home_format': {
         'episodes': {'radio': 1}}}, 1000)
     publish_personal_mix(store)
-    with TestClient(create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False),
-                    base_url="http://127.0.0.1") as client:
+    with TestClient(webapp.create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False),
+                    base_url="http://127.0.0.1", backend_options={'use_uvloop': True}) as client:
         response = client.get("/?panel=radio")
         assert response.status_code == 200
         assert 'data-dash="radio"' in response.text
         assert 'class="radio-home"' in response.text
         assert response.text.index('/static/radio-artwork.js?v=') < response.text.index('/static/radio.js?v=')
         assert '/static/radio.js?v=' in response.text
-        assert '/static/radio.css?v=' in response.text
+        assert '/static/app-styles.css?v=' in response.text
         assert client.get("/static/radio.js").status_code == 200
         assert client.get("/static/radio-artwork.js").status_code == 200
-        assert client.get("/static/radio.css").status_code == 200
+        assert client.get("/static/app-styles.css").status_code == 200
         assert not client.get("/radio/status").json()["active"]

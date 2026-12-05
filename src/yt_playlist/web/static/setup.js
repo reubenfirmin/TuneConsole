@@ -41,21 +41,49 @@ function enrichmentTab(providers) {
   };
 }
 
-// Shared Last.fm / DeepSeek key entry: visible input, Save key, saved state and Replace.
-function providerKey(configured, endpoint) {
+// Shared provider credential entry; the saved value is never returned to the page.
+function providerKey(configured, endpoint, credential = 'key') {
   return {
     saved: configured, editing: !configured, val: '', busy: false, err: '',
     save() {
       const key = (this.val || '').trim();
-      if (!key) { this.err = 'Enter a key.'; return; }
+      if (!key) { this.err = `Enter a ${credential}.`; return; }
       this.busy = true; this.err = '';
       htmx.ajax('POST', endpoint, { values: { key }, swap: 'none' })
         .then(() => {
           this.busy = false; this.saved = true; this.editing = false; this.val = '';
           this.$dispatch('provider-key-saved');
         })
-        .catch(() => { this.busy = false; this.err = 'Could not save that key.'; });
+        .catch(() => { this.busy = false; this.err = `Could not save that ${credential}.`; });
     },
   };
+}
+
+function localFilenameFormats(formats) {
+  return {
+    formats, newFormat: '',
+    add() {
+      const pattern = this.newFormat.trim();
+      if (!pattern || this.formats.some(format => format.pattern === pattern)) return;
+      this.formats.push({ pattern, enabled: true });
+      this.newFormat = '';
+    },
+    example(pattern) {
+      const fields = { artist: 'Trentemøller', title: pattern.includes('{version}') ? 'Moan' : 'Moan (Dub Remix)',
+        version: 'Dub Remix', track: '01', disc: '1' };
+      return pattern.replace(/\{(artist|title|version|track|disc)\}/g, (_, field) => fields[field]) + '.mp3';
+    },
+  };
+}
+
+function setupHistoryImportInProgress(source) {
+  const panel = document.getElementById('setup-import-panel');
+  if (document.hidden || !panel?.getClientRects().length) return false;
+  return Boolean(panel.querySelector(`#setup-history-${source} [data-history-import-active],
+    [data-history-file="${source}"].htmx-request`));
+}
+
+function setupLibraryImportVisible() {
+  return !document.hidden && Boolean(document.getElementById('spotify-library-import-block')?.getClientRects().length);
 }
 

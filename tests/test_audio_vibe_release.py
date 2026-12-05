@@ -4,10 +4,11 @@ import json
 
 import pytest
 
-from tests.audio_vibe_fixture_support import assert_only_playback_annotations, disable_periodic_library_sync, specialist_store
+from tests.audio_vibe_fixture_support import assert_only_playback_annotations, disable_periodic_library_sync, scored_fits, specialist_store
 from tests.rec.test_vibe_prediction import catalog_track as track, drain, fits
 from tests.test_audio_vibe_cruise import samples
-from yt_playlist.core import catalog, features
+from yt_playlist.core import features
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.rec import audio_vibe_cruise as cruise, audio_vibe_release as release
 from yt_playlist.rec import audio_vibe_focus as focus
 from experiments.audio_lab_tools.legacy import audio_vibe_model as shared
@@ -150,14 +151,14 @@ def test_missing_metadata_still_uses_release(store):
     assert fits(store, key)['release']['source'] == 'audio_measurement'
 
 
-def test_high_release_sets_intensity_and_adds_its_independent_match(store, tmp_path, monkeypatch):
+def test_high_release_sets_intensity_and_updates_its_independent_score(store, tmp_path, monkeypatch):
     _tid, key = track(store, 'observed_song')
     rows = samples()
     before = baseline(rows, monkeypatch)
     monkeypatch.setenv(release.ENVIRONMENT_KEY, str(controlled(tmp_path, .99)))
     after = predictor.predict(rows)
     assert after['suitability']['release'] == .99
-    assert set(after['vibes']) == {*before['vibes'], 'release'}
+    assert after['vibes'] == before['vibes'] == []
     for name in ('selection_method', 'score_margin'):
         assert after[name] == before[name]
     for now, row in enumerate(rows, 1):
@@ -199,14 +200,16 @@ def test_bounded_rollout_propagation_intensity_new_captures_and_rollback(special
     assert fits(store, own)['release']['score'] == pytest.approx(.9)
     assert fits(store, own)['release']['source'] == 'audio_measurement'
     assert fits(store, own)['release']['support'] == 1
-    assert fits(store, neighbour) == before[neighbour]
+    assert fits(store, neighbour)['release']['source'] == 'artist_genre'
+    assert fits(store, neighbour)['release']['score'] == pytest.approx(.9)
     for key in keys:
         after = fits(store, key)
-        assert {vibe: fit for vibe, fit in after.items() if vibe != 'release'} == before[key]
+        assert scored_fits(after, exclude=('release',)) == scored_fits(before[key])
         if key == own:
             assert active[key]['vibes']['intensity_fits']['release']['score'] == after['release']['score']
             assert musical_character.provenance({'musical': active[key]})['intensity_ensemble']['components']['release']['score'] == after['release']['score']
-        assert home_vibe.affinity({'key': key}, 'release', active) == (.9 if key == own else .5)
+        expected = .9 if key == own else .5 + (.9 - .5) / 3
+        assert home_vibe.affinity({'key': key}, 'release', active) == pytest.approx(expected)
     active_stamp = vibe_preparation.version()
     controlled(tmp_path, .3)
     assert vibe_preparation.version() != active_stamp
@@ -215,7 +218,8 @@ def test_bounded_rollout_propagation_intensity_new_captures_and_rollback(special
     for now, row in enumerate(samples(), 10):
         store.audio_vibes.save_sample(row, now)
     drain(store, batch=1).close()
-    assert fits(store, neighbour) == before[neighbour]
+    assert fits(store, neighbour)['release']['source'] == 'artist_genre'
+    assert fits(store, neighbour)['release']['score'] == pytest.approx(.3)
     history = {row[0] for row in store.conn.execute('SELECT id FROM measurements')}
     monkeypatch.setenv(release.MODE_KEY, 'off')
     drain(store, batch=1).close()
@@ -223,7 +227,7 @@ def test_bounded_rollout_propagation_intensity_new_captures_and_rollback(special
     restored = musical_character.load(store, keys)
     for key in keys:
         assert fits(store, key) == before[key]
-        assert home_vibe.affinity({'key': key}, 'release', restored) == .5
+        assert home_vibe.affinity({'key': key}, 'release', restored) is None
     store.conn.set_trace_callback(None)
     assert store.audio_vibes.feedback(rows[0]['run_id']) == feedback
     assert_only_playback_annotations(statements)

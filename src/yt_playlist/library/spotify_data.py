@@ -2,8 +2,8 @@
 
 Spotify's account-data export contains one or more ``Streaming_History_Audio_*.json`` files.
 TuneConsole reads either the downloaded zip or one extracted JSON file locally.  Podcast and
-audiobook rows are ignored; music rows are matched to the already-synced YouTube Music library by
-normalized title and artist, just like Google Takeout's title/artist fallback.
+audiobook rows are ignored. The shared metadata matcher identifies catalog recordings;
+original dated listens supply Library membership through the normal event path.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from yt_playlist.library.history_matching import import_identity
 
 
 class SpotifyDataFormatError(ValueError):
-    """The upload is not a recognizable Spotify streaming-history export."""
+    """The file is not a recognizable Spotify streaming-history export."""
 
 
 _ZIP_MAGIC = b"PK\x03\x04"
@@ -72,13 +72,15 @@ def _parse_json(raw) -> tuple[list[dict], int]:
                      'private': item.get('incognito_mode') is True,
                      'reason_start': _text(item.get('reason_start')),
                      'reason_end': _text(item.get('reason_end'))})
+        if album := _text(item.get('master_metadata_album_album_name')):
+            rows[-1]['album'] = album
     return rows, skipped
 
 
 def _load(raw):
     data = raw.encode() if isinstance(raw, str) else raw
     if not isinstance(data, (bytes, bytearray)):
-        raise SpotifyDataFormatError("unsupported upload")
+        raise SpotifyDataFormatError("unsupported file")
     if len(data) > _TOTAL_CAP:
         raise SpotifyDataFormatError("the streaming history is unreasonably large")
     if not data.startswith(_ZIP_MAGIC):
@@ -113,7 +115,7 @@ def prepare_streaming_history(raw):
 
     Spotify timestamps describe the end of a listen. Conflicting duplicate rows
     use the longest recorded duration, with deterministic metadata precedence.
-    Any private copy in the upload excludes the whole occurrence. Skip flags never create a
+    Any private copy in the file excludes the whole occurrence. Skip flags never create a
     dislike: a skipped listen still counts when at least 30 seconds were heard.
     """
     rows, invalid = _load(raw)
@@ -156,7 +158,7 @@ def resolve_import_identity(store):
 
 
 def import_spotify_data(store, raw, *, on_progress=None) -> dict:
-    """Parse, library-match, and idempotently backfill Spotify listening history."""
+    """Match catalog recordings and idempotently attach original Spotify listens."""
     return SpotifyHistory(accounts=store.accounts.get_accounts, parse=prepare_streaming_history,
-        library_keys=store.rec_query.library_keys, match_recording=store.tracks.match_recording,
+        matcher=store.tracks.recording_matcher,
         history=store.history).run(raw, on_progress=on_progress)

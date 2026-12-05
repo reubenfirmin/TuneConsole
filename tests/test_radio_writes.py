@@ -3,10 +3,10 @@ import threading
 
 import pytest
 from yt_playlist.web import radio_session
-from yt_playlist.core import radio_storage
+from yt_playlist.repos import radio_storage
 from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.radio_playlist_io import PlaylistChanged, PlaylistPending
-from tests.radio_session_support import poc, play
+from tests.radio_session_support import poc, play, run_monitor
 
 def test_lost_add_response_is_read_back_without_duplicate_append(poc):
     c, remote, *_ = poc
@@ -76,7 +76,7 @@ def test_unconfirmed_append_has_a_bounded_wait_then_skips_without_repeating_the_
 
 
 @pytest.mark.parametrize("lost_read", [False, True])
-def test_acknowledged_upload_substitution_is_confirmed_without_merging_recordings(poc, lost_read):
+def test_acknowledged_video_substitution_is_confirmed_without_merging_recordings(poc, lost_read):
     c, remote, _, _, pool = poc
     pool[3].update(_radio_rotation='new', _radio_rotation_slot='new')
     pool[30].update(_radio_rotation='familiar', _radio_rotation_slot='unplayed')
@@ -139,7 +139,7 @@ def test_add_receipt_handles_video_and_artist_substitution(poc, replacement, res
         remote.ids.append("v31")
         remote.fail_read = resume != "live"
         # The receipt can name the requested ID while readback exposes another
-        # upload and artist credit under the same playlist occurrence handle.
+        # video and artist credit under the same playlist occurrence handle.
         return {"status": "STATUS_SUCCEEDED", "playlistEditResults": [
             {"videoId": "v4", "setVideoId": "set-v31"}]}
 
@@ -395,7 +395,7 @@ def test_external_edits_pause_writes_and_preserve_confirmed_radio_view(poc, monk
             return self.is_set()
     monkeypatch.setattr(radio_session.time, "monotonic", lambda: tick[0])
     c.session.wake = ImmediateEvent()
-    c._monitor(c.session)
+    run_monitor(c, c.session, before_turn=c.session.wake.wait)
     assert c.status()["active"]
     assert c.session.halted
     assert "changed elsewhere" in c.status()["error"]

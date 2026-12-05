@@ -13,12 +13,12 @@ class GroupEvidence:
         self.files, self.output_guard = files, output_guard
         self._orphan_after = ''
 
-    def replace_prepared(self, surface, data, at, *, historical=False, resolved_contexts=None):
-        prepared = self.prepare_references(surface, data, at, historical=historical, resolved_contexts=resolved_contexts)
+    def replace_prepared(self, surface, data, at):
+        prepared = self.prepare_references(surface, data, at)
         if prepared is not None:
-            return self.repository.replace_prepared(*prepared, historical=historical)
+            return self.repository.replace_prepared(*prepared)
 
-    def prepare_references(self, surface, data, at, *, historical=False, resolved_contexts=None):
+    def prepare_references(self, surface, data, at):
         if surface not in PREPARED:
             return
         at = time.time() if at is None else at
@@ -28,31 +28,11 @@ class GroupEvidence:
         operations = []
         for field in FIELDS:
             identity = 'proposal:' + surface + ':' + field
-            if historical and self.repository.has_owner(kind, identity):
-                continue
             value = data.get(field) if field == 'context' else None
-            if surface == 'adaptive_group_preview' and field == 'context' and data.get('generation'):
-                value = {'group_generation': data['generation']}
-            owner, unknown, references = None, None, []
+            references = []
             if value:
-                try:
-                    if resolved_contexts is None:
-                        value = resolve(value, self.ledger())
-                    elif field in resolved_contexts:
-                        value = resolved_contexts[field]
-                    else:
-                        raise ValueError('Historical prepared context is no longer retained')
-                except ValueError:
-                    if not historical:
-                        raise
-                    raw = value.get('artifact', identity) if isinstance(value, dict) else identity
-                    unknown = (raw, 'missing_context', at)
-                else:
-                    generation, versions = group_evidence.references(value)
-                    references = recommendation_references.references(value)
-                    if generation is not None or versions:
-                        owner = group_evidence.prepare(kind, identity, value, at)
-            operations.append((identity, owner, unknown, references))
+                references = recommendation_references.references(resolve(value, self.ledger()))
+            operations.append((identity, references))
         return kind, surface, tuple(operations), generations
 
     def retain(self, kind, identity, value, at, *, strict, recommendations):
@@ -77,8 +57,8 @@ class GroupEvidence:
             self._orphan_after = identities[-1] if len(identities) == limit else ''
             return len(missing)
 
-    def output_collector(self, *, groups=False):
-        return self.files.collector(groups=groups)
+    def output_collector(self):
+        return self.files.collector()
 
     def collect_output_files(self, collector):
         with self.output_guard(), collector.candidates() as names:
@@ -87,23 +67,9 @@ class GroupEvidence:
             owned = self.repository.protected_output_files(names, collector.owners)
             return collector.remove_unowned(owned)
 
-    def has_owner(self, kind, identity):
-        return self.repository.has_owner(kind, identity)
-
     def identities(self, kind, after, limit):
         return self.repository.identities(kind, after, limit)
-
-    def next_prepared(self, after, max_bytes):
-        return self.repository.next_prepared(after, max_bytes)
-
-    def matches_prepared(self, surface, payload, at):
-        return self.repository.matches_prepared(surface, payload, at)
 
     def roots_complete(self):
         return self.repository.roots_complete()
 
-    def complete_roots(self):
-        return self.repository.complete_roots()
-
-    def retain_unknown(self, kind, identity, raw, reason, at):
-        return self.repository.retain_unknown(kind, identity, raw, reason, at)

@@ -1,0 +1,28 @@
+{% from '_partials/provider_icon.html' import provider_icon %}
+<div class="enrich-provider-legend" aria-label="Time ranges">
+  <span style="--provider-color:{{ all_color }}"><i aria-hidden="true"></i>All</span>
+  {% if comparison %}<span style="--provider-color:{{ current_color }}"><i aria-hidden="true"></i>Current run</span>{% endif %}
+</div>
+<div class="enrich-provider-scale" aria-hidden="true">
+  <div><span>0%</span><span>50%</span><span>100%</span></div>
+</div>
+{% for provider in providers %}
+<div class="enrich-provider-row" data-provider="{{ provider.provider }}" role="group" aria-label="{{ provider.label }}">
+  <strong class="enrich-provider-label"><span class="provider-icon provider-icon--{{ provider.provider }}">{{ provider_icon(provider.provider) }}</span>{{ provider.label }}</strong>
+  {% for heading, metrics in provider.metrics|groupby('label') %}
+  <div class="enrich-provider-pair">
+    <span class="enrich-provider-metric-name">{{ heading }}</span>
+    <div class="enrich-provider-series">
+      {% for metric in metrics %}
+      <div class="enrich-provider-metric" style="--provider-color:{{ current_color if metric.current else all_color }}" role="group" aria-label="{{ metric.label }} · {{ 'Current run' if metric.current else 'All' }}"
+           tabindex="0" aria-description="{{ metric.explanation }}" data-tip='{{ {"text": metric.explanation}|tojson }}'>
+        <span class="enrich-provider-bar" aria-hidden="true"><i style="width:{{ metric.pct or 0 }}%"></i></span>
+        <span class="enrich-provider-pct">{% if metric.count and metric.pct == 0 %}&lt;0.1%{% elif metric.pct is not none %}{{ '%g'|format(metric.pct) }}%{% else %}—{% endif %}</span>
+        <span class="enrich-provider-count">{{ '{:,}'.format(metric.count) }} / {{ '{:,}'.format(metric.total) }}</span>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+</div>
+{% endfor %}

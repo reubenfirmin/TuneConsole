@@ -85,14 +85,17 @@ def test_uncertain_later_batch_retains_earlier_confirmed_accounting():
     assert failure.value.uncertain == ("b",)
 
 
-@pytest.mark.parametrize("operation", ["copy", "move"])
-def test_uncertain_new_playlist_keeps_confirmed_membership_and_undo(store, monkeypatch, operation):
+def test_uncertain_cross_account_move_keeps_full_local_membership_and_undo(store, monkeypatch):
     from tests.conftest import FakeClient, _track
     from yt_playlist.library import executor
 
     source_identity = store.accounts.upsert_account("Source", None, True)
     target_identity = store.accounts.upsert_account("Target", None, False)
     tracks = [_track("v1", "One", "Artist"), _track("v2", "Two", "Artist")]
+    tracks[0].update({"artists": [{"name": "Artist", "id": "UC-artist"},
+                                   {"name": "Guest", "id": "UC-guest"}],
+                      "album": {"name": "Release", "id": "MPRE-release"},
+                      "video_type": "MUSIC_VIDEO_TYPE_ATV"})
     tids = [store.tracks.upsert_track(t["videoId"], t["title"], "Artist", None, 200)
             for t in tracks]
     source = store.playlists.upsert_playlist(source_identity, "SOURCE", "Original", 2, "", 1)
@@ -109,20 +112,24 @@ def test_uncertain_new_playlist_keeps_confirmed_membership_and_undo(store, monke
 
     monkeypatch.setattr(destination, "add_playlist_items", partial_commit)
     with pytest.raises(PlaylistAddUncertain) as failure:
-        if operation == "copy":
-            playlist_creation.copy_playlist(store, [source], "Copy", destination, 10)
-        else:
-            executor.copy_or_move_playlist(store, source, target_identity, source_client,
-                                          destination, 10, delete_source=True)
+        executor.copy_or_move_playlist(store, source, target_identity, source_client,
+                                      destination, 10, delete_source=True)
     assert calls == [["v1", "v2"]]
     assert failure.value.confirmed == ("v1",)
     assert failure.value.uncertain == ("v2",)
+    assert failure.value.snapshot["tracks"][0]["artists"][0]["id"] == "UC-artist"
     assert not source_client.deleted
     assert store.playlists.get_playlist(source) is not None
     created = next((p for p in store.playlists.get_playlists()
                     if p.provider_playlist_id == failure.value.playlist_id), None)
     assert created is not None, "The partially populated remote playlist must stay visible locally"
-    assert store.playlists.get_playlist_track_ids(created.id) == tids[:1]
+    assert store.playlists.get_playlist_track_ids(created.id) == tids
+    observed = store.conn.execute(
+        "SELECT artist_browse_id,album_browse_id,video_type FROM track_sources WHERE video_id=?",
+        ("v1",)).fetchone()
+    assert tuple(observed) == ("UC-artist", "MPRE-release", "MUSIC_VIDEO_TYPE_ATV")
+    assert [(credit['credit'], credit['browse_ids']) for credit in store.artists.track_credits(tids[0])] == [
+        ("Artist", ["UC-artist"]), ("Guest", ["UC-guest"])]
     assert store.actions.get_actions(), "The new remote playlist must retain an Undo/recovery action"
     import json
     action = store.actions.get_actions()[0]
@@ -178,7 +185,7 @@ def test_partial_merge_does_not_claim_a_concurrent_addition_for_undo(store, monk
     assert [t['videoId'] for t in client._tracks['KEEP']] == ['a', 'b', 'c']
 
 
-@pytest.mark.parametrize("operation", ["generated", "album", "copy_into", "add_tracks", "merge"])
+@pytest.mark.parametrize("operation", ["generated", "add_tracks", "merge"])
 def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, operation):
     import json
     from tests.conftest import FakeClient, _track
@@ -202,16 +209,18 @@ def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, o
         raise TimeoutError()
 
     monkeypatch.setattr(destination, "add_playlist_items", partial)
+    if operation == 'generated':
+        result = playlist_generated.create_generated_playlist(store, "Generated", [
+            {"video_id": t["videoId"], "title": t["title"], "artist": "Artist", "duration": 200}
+            for t in tracks], destination, 10, account_id=identity)
+        assert calls == [["v1", "v2"]]
+        assert store.playlists.get_playlist_track_ids(result['pid']) == tids
+        state = store.playlists.repository.mirror_state(result['pid'])
+        assert state['mirror_attempt'] is not None
+        assert store.playlists.is_quarantined_playlist(state['playlist_scope_id'])
+        return
     with pytest.raises(PlaylistAddUncertain) as failure:
-        if operation == "generated":
-            playlist_generated.create_generated_playlist(store, "Generated", [
-                {"video_id": t["videoId"], "title": t["title"], "artist": "Artist", "duration": 200}
-                for t in tracks], destination, 10, account_id=identity)
-        elif operation == "album":
-            playlist_creation.create_playlist_from_album(store, "ALBUM", "Album", destination, 10, identity)
-        elif operation == "copy_into":
-            playlist_creation.copy_into_playlist(store, [source], target, destination, 10)
-        elif operation == "merge":
+        if operation == "merge":
             executor.apply_result(store, {identity: destination}, [source, target], ["v1", "v2"], target, 10)
         else:
             executor.add_tracks_to_playlist(store, target, [
@@ -226,13 +235,38 @@ def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, o
     undo = json.loads(action.undo_json)
     addition = undo["restored"][0]["addition"] if operation == "merge" else undo["addition"]
     assert addition["uncertain"] == ["v2"]
-    if operation == "generated":
-        assert store.playlists.is_quarantined_playlist(retained.playlist_scope_id)
 
 
-@pytest.mark.parametrize("operation", ["copy", "generated"])
-def test_http_result_exposes_partial_destination_and_recovery(route_store, monkeypatch, operation):
-    import json
+@pytest.mark.parametrize('operation', ['album', 'copy_into'])
+def test_album_and_copy_into_save_full_local_order_without_provider_write(store, monkeypatch, operation):
+    from tests.conftest import FakeClient, _track
+
+    identity = store.accounts.upsert_account('Main', None, True)
+    tracks = [_track('v1', 'One', 'Artist'), _track('v2', 'Two', 'Artist')]
+    sources = [store.tracks.upsert_track(track['videoId'], track['title'], 'Artist', None, 200)
+               for track in tracks]
+    source = store.playlists.upsert_playlist(identity, 'SOURCE', 'Source', 2, '', 1)
+    store.playlists.set_playlist_tracks(source, sources)
+    target = store.playlists.upsert_playlist(identity, 'TARGET', 'Target', 0, '', 1)
+    client = FakeClient(albums={'ALBUM': {'title': 'Album', 'tracks': tracks,
+                                          'artists': [{'name': 'Artist'}]}})
+    def unexpected_write(*args, **kwargs):
+        raise AssertionError('Local playlist edits must not write to YouTube')
+    monkeypatch.setattr(client, 'create_playlist', unexpected_write)
+    monkeypatch.setattr(client, 'add_playlist_items', unexpected_write)
+
+    if operation == 'album':
+        result = playlist_creation.create_playlist_from_album(store, 'ALBUM', 'Album', client, 10, identity)
+        saved = result['db_pid']
+    else:
+        playlist_creation.copy_into_playlist(store, [source], target, client, 10)
+        saved = target
+    assert store.playlists.get_playlist_track_ids(saved) == sources
+    assert [item['primary_video_id'] for item in store.playlists.device_playlist(saved)['entries']] == [
+        'v1', 'v2']
+
+
+def test_ordinary_copy_does_not_write_to_youtube(route_store, monkeypatch):
     from fastapi.testclient import TestClient
     from tests.conftest import FakeClient, _track
     from yt_playlist.web.app import create_app
@@ -245,71 +279,101 @@ def test_http_result_exposes_partial_destination_and_recovery(route_store, monke
     source = store.playlists.upsert_playlist(identity, "SOURCE", "Source", 2, "", 1)
     store.playlists.set_playlist_tracks(source, tids)
     destination = FakeClient(catalog={t["videoId"]: t for t in tracks})
-    original_add = destination.add_playlist_items
+    def unexpected_write(*args, **kwargs):
+        raise AssertionError('Saving an ordinary playlist must not write to YouTube')
 
-    def partial(playlist_id, videos, **kwargs):
-        original_add(playlist_id, videos[:1])
-        raise TimeoutError()
-
-    monkeypatch.setattr(destination, "add_playlist_items", partial)
+    monkeypatch.setattr(destination, "create_playlist", unexpected_write)
+    monkeypatch.setattr(destination, "add_playlist_items", unexpected_write)
     app = create_app(store, lambda: {identity: destination}, now_fn=lambda: 10)
     client = TestClient(app, base_url="http://127.0.0.1")
-    if operation == "generated":
-        response = client.post("/home/generate", data={"name": "Generated", "tracks": json.dumps([
-            {"video_id": t["videoId"], "title": t["title"], "artist": "Artist", "duration": 200}
-            for t in tracks])})
-    else:
-        response = client.post("/playlists/copy", data={"ids": str(source), "name": "Copy"})
+    response = client.post("/playlists/copy", data={"ids": str(source), "name": "Copy"})
     assert response.status_code == 200
-    if operation == "generated":
-        assert "Partially saved" in response.text
-        assert 'Your selected songs' in response.text
-        assert 'Some songs are still unconfirmed.' in response.text
-        assert 'null, true, true, false,' in response.text
-        assert "window.location.assign" not in response.text
-        assert "1 addition(s) remain unconfirmed" in client.get("/actions").text
-        ytm = destination.created[0][0]
-        recovery = {'account_id': identity, 'playlist': ytm, 'confirmed': ['v1'],
-                    'rejected': [], 'uncertain': ['v2'], 'unattempted': []}
-        form = {'recovery': json.dumps(recovery),
-                'tracks': json.dumps([{'video_id': t['videoId']} for t in tracks])}
-        # A lagging complete read, an incomplete read and a disconnected
-        # provider must all retain uncertainty without replaying additions.
-        read = destination.get_playlist
-        assert client.post('/home/generate/reconcile', data=form).json() == recovery
-        monkeypatch.setattr(destination, 'get_playlist', lambda *a, **kw: {'tracks': [], 'continuation': 'next'})
-        assert client.post('/home/generate/reconcile', data=form).json() is None
-        monkeypatch.setattr(destination, 'get_playlist', lambda *a, **kw: (_ for _ in ()).throw(TimeoutError()))
-        assert client.post('/home/generate/reconcile', data=form).json() is None
-        monkeypatch.setattr(destination, 'get_playlist', read)
-        destination._tracks[ytm] = tracks
-        # This check also works while writes are paused, without local changes.
-        store.activity_paused = True
-        store.conn.execute('PRAGMA query_only=ON')
-        changes = store.conn.total_changes
-        try:
-            checked = client.post('/home/generate/reconcile', data=form).json()
-            assert checked['confirmed'] == ['v1', 'v2'] and not checked['uncertain']
-            assert store.conn.total_changes == changes
-        finally:
-            store.conn.execute('PRAGMA query_only=OFF')
-            store.activity_paused = False
-        # Rejections stay separate from absence/unknown; a later positive read
-        # can establish delivery even for an earlier rejected occurrence.
-        recovery.update(confirmed=[], rejected=['v1'], uncertain=['v2'])
-        form['recovery'] = json.dumps(recovery)
-        destination._tracks[ytm] = tracks[1:]
-        checked = client.post('/home/generate/reconcile', data=form).json()
-        assert checked['rejected'] == ['v1'] and checked['confirmed'] == ['v2']
-        assert not checked['uncertain']
-        assert len(destination.created) == len(destination.added) == 1
-        return
     result = response.json()
-    assert result["status"] == "partial"
-    assert result["copy"]["added"] == 1 and result["copy"]["uncertain"] == 1
-    assert result["copy"]["new_ytm"] == json.loads(store.actions.get_actions()[0].undo_json)["new_ytm"]
-    assert "1 addition(s) not confirmed" in result["message"]
-    assert "Action Log" in result["guidance"]
-    assert "Repeating Copy creates another playlist" in result["guidance"]
-    assert "were kept" in result["guidance"]
-    assert "1 addition(s) remain unconfirmed" in client.get("/actions").text
+    assert result['status'] == 'complete' and result['copy']['added'] == 2
+    saved, = (playlist for playlist in store.playlists.get_playlists()
+              if playlist.title == 'Copy')
+    assert saved.account_id == identity and saved.provider_playlist_id is None
+    assert store.playlists.get_playlist_track_ids(saved.id) == tids
+    assert store.playlists.get_playlist_track_ids(source) == tids
+    assert not destination.created and not destination.added
+    assert 'addition(s) remain unconfirmed' not in client.get('/actions').text
+
+
+def test_http_reconcile_returns_saved_receipt_without_replaying_an_uncertain_mirror(route_store, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    from tests.conftest import FakeClient, _track
+    from yt_playlist.web.app import create_app
+    from yt_playlist.controllers import generated_playlists
+
+    store = route_store
+    monkeypatch.setattr(generated_playlists, 'MIRROR_LAUNCH_WAIT_S', 0)
+    install_routes(monkeypatch, 'home_generation')
+    identity = store.accounts.upsert_account('Main', None, True)
+    tracks = [_track('v1', 'One', 'Artist'), _track('v2', 'Two', 'Artist')]
+    destination = FakeClient(catalog={track['videoId']: track for track in tracks})
+    original_add = destination.add_playlist_items
+    calls = []
+
+    def partial(playlist_id, videos, **kwargs):
+        calls.append(list(videos))
+        original_add(playlist_id, videos[:1], **kwargs)
+        raise TimeoutError('response lost after the first remote item')
+
+    monkeypatch.setattr(destination, 'add_playlist_items', partial)
+    app = create_app(store, lambda: {identity: destination}, now_fn=lambda: 10)
+    client = TestClient(app,
+                        base_url='http://127.0.0.1')
+    launch_id = 'lost-reply-1'
+    selection = [{'video_id': track['videoId'], 'title': track['title'],
+                  'artist': 'Artist', 'duration': 200} for track in tracks]
+    save = client.post('/home/generate', data={'name': 'Existing save', 'launch_id': launch_id,
+                       'tracks': json.dumps(selection), 'mix_card': '1'},
+                       headers={'HX-Request': 'true'})
+    assert save.status_code == 200
+    assert not save.json().get('rejected'), save.json()
+    assert calls == [['v1', 'v2']]
+    saved, = (playlist for playlist in store.playlists.get_playlists()
+              if playlist.title == 'Existing save')
+    assert [item['primary_video_id'] for item in store.playlists.device_playlist(saved.id)['entries']] == [
+        'v1', 'v2']
+    state = store.playlists.repository.mirror_state(saved.id)
+    assert state['mirror_attempt'] is not None
+    assert len(destination.created) == 1
+    remote_id = destination.created[0][0]
+    assert [track['videoId'] for track in destination._tracks[remote_id]] == ['v1']
+    receipt = app.state.ctx.jobs.latest('mix_save_receipt', launch_id)
+    assert receipt is not None and receipt.done
+    expected = receipt.result
+    assert expected['playlist_url'].endswith(f'/playlist/{saved.id}')
+    assert expected['playback_url'] is None
+    assert client.post('/home/generate/reconcile', data={'launch_id': 'unknown'}).json() is None
+
+    original_get = destination.get_playlist
+    readbacks = []
+
+    def observed_readback(*args, **kwargs):
+        readbacks.append(args)
+        return original_get(*args, **kwargs)
+
+    def unexpected_provider_write(*args, **kwargs):
+        raise AssertionError('Receipt lookup must not replay the uncertain remote write')
+
+    monkeypatch.setattr(destination, 'get_playlist', observed_readback)
+    monkeypatch.setattr(destination, 'add_playlist_items', unexpected_provider_write)
+    monkeypatch.setattr(destination, 'create_playlist', unexpected_provider_write)
+    store.activity_paused = True
+    store.conn.execute('PRAGMA query_only=ON')
+    changes = store.conn.total_changes
+    try:
+        assert client.post('/home/generate/reconcile', data={'launch_id': launch_id}).json() == {
+            key: value for key, value in expected.items() if key != '_pid'}
+        assert store.conn.total_changes == changes
+    finally:
+        store.conn.execute('PRAGMA query_only=OFF')
+        store.activity_paused = False
+    assert calls == [['v1', 'v2']]
+    assert readbacks
+    assert len(destination.created) == 1
+    assert [track['videoId'] for track in destination._tracks[remote_id]] == ['v1']
+    assert store.playlists.repository.mirror_state(saved.id)['mirror_attempt'] == state['mirror_attempt']

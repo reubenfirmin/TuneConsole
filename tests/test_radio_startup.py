@@ -1,4 +1,5 @@
 """Radio startup with old playback reports and partially accepted YouTube writes."""
+import json
 import time
 
 import pytest
@@ -38,6 +39,18 @@ def owned_playback(owned_poc, monkeypatch):
         yield controller, remote, frames, bridge
 
 
+def test_clustered_saved_seed_grid_is_rebuilt_after_upgrade(poc):
+    controller, *_ = poc
+    store = controller.ctx.store
+    tracks = [{'key': f'tycho-{i}', 'video_id': f'tycho-{i}', 'artist': 'Tycho'} for i in range(4)] + [
+        {'key': f'artist-{i}', 'video_id': f'artist-{i}', 'artist': f'Artist {i}'} for i in range(12)]
+    store.settings.set_setting('radio_seed_offer', json.dumps({'menu_id': 'old-grid', 'tracks': tracks}))
+    assert controller._seed_offer(store) == (None, ())
+    store.settings.set_setting('radio_seed_offer', json.dumps({
+        'menu_id': 'new-grid', 'tracks': tracks, 'artist_diversity': 1}))
+    assert controller._seed_offer(store) == ('new-grid', tracks)
+
+
 def test_newer_direct_play_survives_older_radio_creation(owned_playback, monkeypatch):
     controller, remote, frames, bridge = owned_playback
     create = generated_acquisition.create_generated_playlist
@@ -73,6 +86,7 @@ def test_newer_direct_play_survives_radio_readiness_retry(owned_playback, monkey
 def test_radio_route_reserves_playback_before_its_worker_starts(owned_playback, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from yt_playlist.controllers.radio_commands import RadioCommands
     from yt_playlist.web.routes import radio_session
 
     controller, remote, frames, bridge = owned_playback
@@ -93,7 +107,8 @@ def test_radio_route_reserves_playback_before_its_worker_starts(owned_playback, 
 
     async def delayed(target, *args, **kwargs):
         dispatched.append(target)
-        bridge.send_control(direct, intent=bridge.begin_playback_intent())
+        if getattr(target, '__func__', None) is RadioCommands.start:
+            bridge.send_control(direct, intent=bridge.begin_playback_intent())
         return target(*args, **kwargs)
 
     monkeypatch.setattr(controller.work, 'to_thread', delayed)
@@ -104,8 +119,9 @@ def test_radio_route_reserves_playback_before_its_worker_starts(owned_playback, 
         response = client.post('/radio/start', json={'video_id': chosen, 'menu_id': offer['menu_id']})
         assert response.status_code == 200, response.text
         assert response.json()['ok'], response.text
-    assert len(dispatched) == len(starts) == 1
-    assert controller.session.local_id is None
+    assert len(starts) == 1
+    assert len([fn for fn in dispatched if getattr(fn, '__func__', None) is RadioCommands.start]) == 1
+    assert controller.session.local_id is not None
     assert remote.ids == [chosen] and frames == [direct]
 
 
@@ -233,7 +249,7 @@ def test_settling_never_accepts_incomplete_or_unowned_initial_contents(poc, monk
 
 @pytest.mark.parametrize('proof', ['receipt', 'saved_identity'])
 @pytest.mark.parametrize('replace_seed', [False, True])
-def test_launch_adopts_proven_playback_upload_and_skips_an_omitted_song(poc, monkeypatch, proof, replace_seed):
+def test_launch_adopts_proven_playback_video_and_skips_an_omitted_song(poc, monkeypatch, proof, replace_seed):
     c, remote, frames, _, pool = poc
     for track in pool:
         track.update(_radio_rotation='unplayed', _radio_rotation_slot='unplayed')
@@ -271,12 +287,12 @@ def test_launch_adopts_proven_playback_upload_and_skips_an_omitted_song(poc, mon
     assert len(frames) == 1 and f'watch?v={ids[0]}&list=' in frames[0]['url']
     assert not remote.adds and not remote.removes
     assert not s.initial_handles
-    preferred = c.ctx.store.tracks.preferred_playback_uploads([requested['video_id']])[requested['video_id']]
+    preferred = c.ctx.store.tracks.preferred_playback_sources([requested['video_id']])[requested['video_id']]
     assert preferred['video_id'] == 'v31'
     assert preferred['key'] == actual['key'] == requested['key']
     assert [t['video_id'] for t in c.ctx.store.charts.playlist_tracks_detail(s.local_id)] == ids
     assert [t['video_id'] for t in c.persistence.load()['tracks']] == ids
-    # A later launch reuses the proven upload instead of requesting the bad ID again.
+    # A later launch reuses the proven video instead of requesting the bad ID again.
     c.stop()
     assert c.start(requested['video_id'])['ok']
     assert 'v31' in remote.ids and requested['video_id'] not in remote.ids

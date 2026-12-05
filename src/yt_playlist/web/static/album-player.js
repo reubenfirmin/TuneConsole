@@ -9,34 +9,40 @@ function playPrivateAlbum(element, url, showArtwork = true) {
   // tcPlay announces the new selection synchronously. Register its own
   // artwork request after that event has cleared the previous one.
   const result = window.tcPlay(url);
-  if (!showArtwork) return;
+  if (!showArtwork) return result;
   const requestId = window.tcPlaybackRequestSequence;
   announceAlbumListening(element, 'album-listening-requested');
-  result.then(ok => {
+  return result.then(ok => {
     if (ok && requestId === window.tcPlaybackRequestSequence) {
       announceAlbumListening(element, 'album-play-started');
     }
   });
 }
 
+function startAlbum(element, browse, opportunityId) {
+  return window.playbackController.switchSource(() => {
+    announceAlbumListening(element, 'album-listening-requested');
+    return htmx.ajax('POST', '/album/play', {source: element, swap: 'none',
+      values: {browse_id: browse, opportunity_id: opportunityId}});
+  }).catch(window.tcPlaybackError);
+}
+
 function playAlbumLink(element) {
   const album = JSON.parse(element.dataset.albumListening);
-  window.tvPlaybackControls?.release();
   if (album.browse.startsWith('FEmusic_library_privately_owned_release_detail')) {
-    playPrivateAlbum(element, element.href);
-    return;
+    return playPrivateAlbum(element, element.href);
   }
-  announceAlbumListening(element, 'album-listening-requested');
-  htmx.ajax('POST', '/album/play', {source: element, swap: 'none',
-    values: {browse_id: album.browse}}).catch(() => {});
+  return startAlbum(element, album.browse);
 }
 
 function albumPlayback(browse, playlist = '', fallback = '') {
   return {
     active: false,
     playing: false,
-    init() { this.apply(window.playbackStatus?.snapshot); },
-    apply(status) {
+    busy: false,
+    init() { this.apply(); },
+    apply() {
+      const status = window.playbackController.nativeStatus();
       const song = status?.connected && (status.now_playing || status.resumable_player);
       let same = false;
       if (song?.video_id) {
@@ -49,27 +55,32 @@ function albumPlayback(browse, playlist = '', fallback = '') {
       this.active = same;
       this.playing = same && song.paused === false;
     },
-    play(button) {
+    async play(button) {
+      if (this.busy) return;
+      this.apply();
       const announce = name => announceAlbumListening(button, name);
       if (!this.playing && button.dataset.onboardingAlbum === browse) {
         button.dispatchEvent(new CustomEvent('onboarding-album-play', {bubbles: true}));
       }
-      if (this.active && window.playbackControls.command('toggle')) {
-        if (!this.playing) {
-          announce('album-listening-requested');
-          announce('album-play-started');
+      this.busy = true;
+      try {
+        if (this.active) {
+          const status = window.playbackController.nativeStatus();
+          const song = status.now_playing || status.resumable_player;
+          const resume = !this.playing;
+          const task = window.playbackController.command('toggle', song.video_id);
+          if (task) {
+            if (resume) announce('album-listening-requested');
+            if (await task && resume) announce('album-play-started');
+            return;
+          }
         }
-        return;
+        // Privately owned releases have no audioPlaylistId.
+        if (fallback) await playPrivateAlbum(button, fallback);
+        else await startAlbum(button, browse, button.dataset.opportunityId);
+      } finally {
+        this.busy = false;
       }
-      // Privately owned uploads have no audioPlaylistId. Preserve their existing
-      // browser handoff instead of submitting an album queue that cannot exist.
-      if (fallback) {
-        playPrivateAlbum(button, fallback, !this.playing);
-        return;
-      }
-      if (!this.playing) announce('album-listening-requested');
-      window.tvPlaybackControls?.release();
-      htmx.trigger(button, 'album-start');
     },
   };
 }

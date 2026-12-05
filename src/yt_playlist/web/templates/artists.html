@@ -1,7 +1,8 @@
-{% extends "base.html" %}{% from "_macros.html" import library_icon, sort_indicator %}{% block title %}Artists · TuneConsole{% endblock %}{% block page_class %}page-artists{% endblock %}{% block body %}
+{% extends "base.html" %}{% from "_macros.html" import library_icon, sort_indicator %}
+{% from '_partials/thumbnails.html' import artist_thumbnail %}
+{% block title %}Artists · TuneConsole{% endblock %}{% block page_class %}page-artists{% endblock %}{% block body %}
 <div class="page-head library-page-head">
   <div class="library-page-title">{{ library_icon('artists') }}<h1>Artists</h1></div>
-  <p>Every artist represented across your playlists and saved albums, with their songs, albums, and listening activity.</p>
 </div>
 
 <div class="card library-index-card">
@@ -18,7 +19,7 @@
     {% for a in artists %}
       <tr class="srow" data-artist="{{ a.artist|lower }}" data-songs="{{ a.songs }}"
           data-albums="{{ a.n_albums }}" data-pls="{{ a.n_pls }}" data-plays="{{ a.plays }}">
-        <td>{% if a.thumbnail %}<img class="artist-avatar art-artist" src="{{ a.thumbnail }}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</td>
+        <td>{{ artist_thumbnail(a.thumbnail, a.artist) }}</td>
         <td><a class="ptitle alink" href="{{ artist_url(a.artist_id) }}">{{ a.artist }}</a></td>
         <td class="num mono">{{ a.songs }}</td>
         <td class="num mono">{{ a.n_albums }}</td>
@@ -26,7 +27,7 @@
         <td class="num mono">{{ a.plays or '' }}</td>
       </tr>
     {% else %}
-      <tr><td colspan="6" class="empty">No artists yet. Sync first.</td></tr>
+      <tr><td colspan="6" class="empty">No artists in your library yet.</td></tr>
     {% endfor %}
     </tbody>
   </table>

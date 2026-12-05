@@ -261,8 +261,10 @@ window.createModelMapLayout = function(data) {
     // lane beside the row's exit for links that continue down to Stories.
     if (node.id === 'revisit') return -Infinity;
     if (node.id === 'vibe-feedback') return featureLeft + 88;
-    // Leave a lane beside the album cards for connections from the taste row.
-    if (node.id === 'taste-page') return featureLeft + 510;
+    // Leave room for the approach from Permanent past the discovery and album cards.
+    if (node.id === 'completion') return featureLeft + 340;
+    // Keep an approach to Taste open past the intervening Home and album cards.
+    if (node.id === 'taste-page') return featureLeft + 610;
     return featureLeft + (node.id === 'stories' ? 64 : 0);
   }
   const rightEdge = node => node ? node.x + node.width / 2 : -Infinity;

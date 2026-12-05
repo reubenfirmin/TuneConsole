@@ -5,8 +5,9 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import action_backup_files, collection_recovery, fao, playlist_scopes
-from yt_playlist.core import workflow_settings
+from yt_playlist.core import action_backup_files, collection_recovery, fao
+from yt_playlist.repos import playlist_scopes
+from yt_playlist.repos import workflow_settings
 from yt_playlist.core.store import Store
 
 
@@ -113,7 +114,7 @@ def test_reviewed_draft_is_frozen_before_merge_and_stale_review_cannot_write(sto
     assert store.conn.execute('SELECT count(*) FROM action_targets WHERE claim_token IS NOT NULL').fetchone()[0]==0
 
 
-def test_export_retains_backup_bytes_after_original_file_is_removed(store,tmp_path,monkeypatch):
+def test_retained_backup_bytes_survive_original_file_removal(store,tmp_path,monkeypatch):
     from pathlib import Path
     from tests.test_undo_recovery import RecoveryClient, _deleted
     from yt_playlist.core import action_backup_files, fao
@@ -125,12 +126,7 @@ def test_export_retains_backup_bytes_after_original_file_is_removed(store,tmp_pa
     original, retained = reference['filename'], reference['retained_filename']
     assert action_backup_files.record_id(retained) is not None
     assert fao.read(original).bytes == fao.read(retained).bytes
-    store.conn.execute('BEGIN')
-    manifest = action_backup_files.export(store.conn,tmp_path/'export')
-    store.conn.rollback()
     Path(original).unlink()
-    Path(retained).unlink()
-    action_backup_files.restore(store.conn,manifest)
     assert store.actions.repository.backups(action)[0]['retained_filename'] == retained
     undo_action(store,action,{account:client},3)
     assert store.actions.get_action(action).status=='undone'
@@ -157,7 +153,7 @@ def test_unknown_copy_deletion_reconciles_without_replaying_write(store,tmp_path
 
 
 def test_spotify_receipt_revision_and_destination_fence_stale_workers(store):
-    from yt_playlist.core import workflow_settings
+    from yt_playlist.repos import workflow_settings
     account = store.accounts.upsert_account('Owner',None,True)
     original = {'creation_phase':'prepared','marker':'marker','complete':False}
     store.settings.save_spotify_transfer(account,'fingerprint',original)
@@ -191,14 +187,19 @@ def test_tv_append_intent_preserves_order_and_completion_across_reload(store):
 
 
 def test_radio_pending_and_replacement_have_typed_receipts_and_revision_fence(store):
-    from yt_playlist.core import radio_storage
+    from yt_playlist.repos import radio_storage
     account = store.accounts.upsert_account('Owner',None,True)
     state = {'version':2,'episode_id':'episode','identity':account,'phase':'appending','playlist':'RADIO',
              'tracks':[{'video_id':'one'}],'pending':{'video_id':'two'},'pending_sent':True,
              'pending_started_at':3,'pending_result':{'status':'STATUS_SUCCEEDED','videoId':'two','setVideoId':'handle'},'position':0}
     with store.conn:
         token = radio_storage.save(store.conn,state,expected=None,now=3)
-    assert radio_storage.load(store.conn)==(state,token)
+    assert radio_storage.load_published(store.conn)==(state,token)
+    projected, loaded_token = radio_storage.load(store.conn)
+    assert loaded_token == token
+    assert projected['tracks'][0]['recording_id'] > 0
+    assert projected['pending']['recording_id'] > 0
+    assert projected['pending_result'] == state['pending_result']
     replacement = {'allowed':[[],['one','one']],'confirmed':['one','one'],'waiting':['one','two'],
         'waiting_at':4,'receipt':None,'adding':{'video_id':'two'},'proposed':[{'video_id':'two','title':'Two'}],
         'play_prefix':[],'slot':0,'choice_id':'choice','excluded':['three']}
@@ -206,7 +207,11 @@ def test_radio_pending_and_replacement_have_typed_receipts_and_revision_fence(st
              'pending_started_at':None,'replacement':replacement}
     with store.conn:
         current_token = radio_storage.save(store.conn,newer,expected=token,now=4)
-    assert radio_storage.load(store.conn)==(newer,current_token)
+    assert radio_storage.load_published(store.conn)==(newer,current_token)
+    projected, loaded_token = radio_storage.load(store.conn)
+    assert loaded_token == current_token
+    assert projected['tracks'][0]['recording_id'] > 0
+    assert projected['replacement'] == replacement
     with pytest.raises(ValueError,match='changed'),store.conn:
         radio_storage.save(store.conn,state,expected=token,now=5)
     with pytest.raises(sqlite3.IntegrityError,match='revision'),store.conn:
@@ -222,62 +227,3 @@ def test_terminal_action_and_frozen_review_are_guarded_in_sql(store):
         store.conn.execute("UPDATE actions SET kind='delete_playlist' WHERE id=?",(action,))
 
 
-def test_cloned_recovery_relocates_backup_references_without_original_directory(
-        tmp_path, monkeypatch, _pristine_current_schema):
-    from pathlib import Path
-    from tests.library_image.capture import rebase
-    from tests.library_image.file_references import action_backup_references
-    from tests.test_undo_recovery import RecoveryClient, _deleted
-    from tests.store_fixture_support import initialize_consumer
-    from yt_playlist.core import action_backup_files, fao
-    from yt_playlist.core.store import Store
-    from yt_playlist.library.playlist_undo import undo_action
-    monkeypatch.setenv('YT_PLAYLIST_HOME',str(tmp_path/'home'))
-    original = Store(tmp_path/'original.db')
-    restored = None
-    try:
-        initialize_consumer(original, _pristine_current_schema)
-        client = RecoveryClient({'SOURCE':['one','one','two']})
-        account,action = _deleted(original,client)
-        prior = original.actions.claim_undo(action,3)
-        from yt_playlist.library.playlist_undo import _steps
-        undo = json.loads(prior.undo_json)
-        undo['recovery'] = {'version':2,'steps':_steps(undo,action)}
-        original.actions.save_undo_progress(action,undo,3,claim_token=prior.execution_token)
-        original.conn.execute('BEGIN')
-        with closing(sqlite3.connect(tmp_path/'restored.db')) as copied, copied:
-            original.conn.backup(copied)
-        collection_manifest = collection_recovery.export(original.conn,tmp_path/'collections')
-        backup_manifest = action_backup_files.export(original.conn,tmp_path/'backups')
-        original.conn.rollback()
-        retained_ids = {row['position']: action_backup_files.record_id(row['retained_filename'])
-                        for row in action_backup_files.inventory(original.conn)}
-        retained_ages = {row['position']: fao.read(row['retained_filename']).info.ctime_ns
-                         for row in action_backup_files.inventory(original.conn)}
-        assert all(retained_ids.values())
-        for row in action_backup_files.inventory(original.conn):
-            Path(row['filename']).unlink(missing_ok=True)
-            Path(row['retained_filename']).unlink(missing_ok=True)
-        restored = Store(tmp_path/'restored.db')
-        original_refs = action_backup_files.inventory(original.conn)
-        captured = rebase(restored.conn, tmp_path/'original.db', tmp_path/'restored.db')
-        assert {Path(item['retained_filename']) for item in original_refs} <= captured
-        assert {path for _, _, path in action_backup_references(restored.conn)} == {
-            action_backup_files.record_path(collection_recovery.directory(restored.conn), identity)
-            for identity in retained_ids.values()}
-        assert [item['filename'] for item in action_backup_files.inventory(restored.conn)] == [
-            item['filename'] for item in original_refs]
-        collection_recovery.restore(restored.conn,collection_manifest)
-        action_backup_files.restore(restored.conn,backup_manifest)
-        for row in action_backup_files.inventory(restored.conn):
-            assert action_backup_files.record_id(row['retained_filename']) == retained_ids[row['position']]
-            assert fao.read(row['retained_filename']).info.ctime_ns == retained_ages[row['position']]
-            assert Path(row['retained_filename']).is_relative_to(collection_recovery.directory(restored.conn))
-        restored._bind_repositories()
-        undo_action(restored,action,{account:client},4)
-        assert restored.actions.get_action(action).status=='undone'
-        assert [row['videoId'] for row in client._tracks['PL_NEW_0']]==['one','one','two']
-    finally:
-        original.conn.close()
-        if restored:
-            restored.conn.close()

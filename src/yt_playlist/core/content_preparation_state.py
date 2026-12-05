@@ -3,7 +3,7 @@ import json
 from math import isfinite
 
 from .content_checkpoint_contract import CONFIG, FIELDS, KEYS, MODES, PHASES
-from .worker_settings import read, save
+from yt_playlist.repos.worker_settings import read, save
 
 
 CHECKPOINTS = {key: f'content_preparation_{phase}' for key, phase in KEYS.items()}

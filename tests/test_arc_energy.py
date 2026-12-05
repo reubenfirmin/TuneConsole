@@ -2,7 +2,7 @@
 import pytest
 from tests.musical_support import publish_intensities
 from yt_playlist.rec import arc_energy, home_cards, journeys, musical_character, recipes
-from yt_playlist.rec.vibe_score_policy import serving_prefix
+from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 
 def profile(value):

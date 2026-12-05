@@ -17,7 +17,7 @@ def test_homonymous_album_and_playlist_links_open_their_own_artist(live_app, sto
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.goto(live_app + '/album?browse=B_matador')
-    song = {'video_id': 'upload/a+b', 'title': "A & B's ~ (!*) café", 'artist_browse_id': 'UC_matador'}
+    song = {'video_id': 'video/a+b', 'title': "A & B's ~ (!*) café", 'artist_browse_id': 'UC_matador'}
     assert page.evaluate('song => trackUrl(song)', song) == track_url(song)
     artist = page.locator('.album-artist')
     expect(artist).to_have_attribute('href', f'/artist?artist_id={matador}')

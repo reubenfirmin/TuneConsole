@@ -1,22 +1,23 @@
-"""Finite FAO adoption inventory; schema, references and policy stay in each owner.
+"""Finite FAO adoption inventory; schema and references stay in each owner.
 
 This is a code inventory, not a persisted file or artifact registry.
 """
 from contextlib import contextmanager, ExitStack
 
-from . import file_paths, policy_documents, profile_files, vibe_provenance, embedding_files, policy_history_read, vibe_models
+from . import file_paths, profile_files, vibe_provenance, embedding_files, vibe_models, onboarding_progress
+from .file_collection import retained_reader
 
 
 def owners():
-    return {'vibe-provenance': vibe_provenance, 'vibe-models': vibe_models, 'profiles': profile_files, 'embeddings': embedding_files,
-            'policy-history': policy_history_read}
+    return {'vibe-provenance': vibe_provenance, 'vibe-models': vibe_models,
+            'profiles': profile_files, 'embeddings': embedding_files, 'onboarding': onboarding_progress}
 
 
 @contextmanager
 def readers(path, memory_key):
     with ExitStack() as stack:
         for domain in owners():
-            stack.enter_context(policy_documents.retained_reader(file_paths.root_for_database(path, memory_key, domain)))
+            stack.enter_context(retained_reader(file_paths.root_for_database(path, memory_key, domain)))
         yield
 
 

@@ -11,7 +11,8 @@ import datetime as dt
 import pytest
 
 from yt_playlist.rec import trend_rollups as tr
-from yt_playlist.rec import trend_payload, trend_statistics as stats
+from yt_playlist.library import trend_composition
+from yt_playlist.rec import trend_statistics as stats
 
 DAY = 86400
 
@@ -25,7 +26,7 @@ def store(store):
 
 def _ev(store, key, when, playlist=None):
     ts = when.timestamp() if isinstance(when, dt.datetime) else float(when)
-    from yt_playlist.core import listening
+    from yt_playlist.repos import listening_writes as listening
     with store.conn:
         event_id = listening.append_event(store.conn,1,key,ts,video_id='v'+key,playlist_ytm_id=playlist,
             is_generated=int(bool(playlist) and store.playlists.is_quarantined_playlist(playlist)))
@@ -33,7 +34,7 @@ def _ev(store, key, when, playlist=None):
 
 
 def _generated(store, pid, ytm, title="Radio"):
-    from yt_playlist.core.playlist_scopes import ensure
+    from yt_playlist.repos.playlist_scopes import ensure
     store.conn.execute("INSERT INTO playlists(id,account_id,title,playlist_scope_id) VALUES (?,1,?,?)",
                        (pid, title,ensure(store.conn,ytm,1)))
     store.playlists.set_playlist_group(ytm,'Generated',account_id=1)
@@ -88,7 +89,7 @@ def test_month_review_song_of_the_month_counts_real_plays(store):
     for d in (3, 12):
         _ev(store, "a", dt.datetime(2026, 6, d, 12, tzinfo=dt.UTC))
     now = dt.datetime(2026, 7, 9, tzinfo=dt.UTC).timestamp()
-    review = trend_payload.month_review(_months(store), store, now, tr.day_counts_source(store),
+    review = trend_composition.review(store, _months(store), now, tr.day_counts_source(store),
                              store.trends.track_meta())
     assert review["month"] == "2026-06"
     assert review["top_track"]["plays"] == 2      # not 14
@@ -103,7 +104,7 @@ def test_month_review_top_artists_exclude_generated_playlist_plays(store):
     _ev(store, "a", dt.datetime(2026, 6, 3, 12, tzinfo=dt.UTC), playlist="PL_gen")
     _ev(store, "b", dt.datetime(2026, 6, 4, 12, tzinfo=dt.UTC))
     now = dt.datetime(2026, 7, 9, tzinfo=dt.UTC).timestamp()
-    review = trend_payload.month_review(_months(store), store, now, tr.day_counts_source(store),
+    review = trend_composition.review(store, _months(store), now, tr.day_counts_source(store),
                              store.trends.track_meta())
     artists = [a["artist"] for a in review["top_artists"]]
     assert artists == ["Orbital"]                # Underworld was only ever played from a generated list
@@ -116,7 +117,7 @@ def test_month_review_falls_back_to_history_without_a_ledger(store):
     store.history.record_history_plays(1, dt.datetime(2026, 6, 3, 12, tzinfo=dt.UTC).timestamp(),
                                        ["a"], source_timezone="UTC")
     now = dt.datetime(2026, 7, 9, tzinfo=dt.UTC).timestamp()
-    review = trend_payload.month_review(_months(store), store, now, tr.day_counts_source(store),
+    review = trend_composition.review(store, _months(store), now, tr.day_counts_source(store),
                              store.trends.track_meta())
     assert review["month"] == "2026-06"
     assert review["top_track"]["plays"] == 1
@@ -128,7 +129,7 @@ def test_month_review_falls_back_to_history_without_a_ledger(store):
 # reports them "discovering" their own collection.
 
 def _owned(store, pid, tid, key, artist, ytm="PL_own", generated=False):
-    from yt_playlist.core.playlist_scopes import ensure
+    from yt_playlist.repos.playlist_scopes import ensure
     store.conn.execute("INSERT OR IGNORE INTO playlists(id,account_id,title,playlist_scope_id) "
                        "VALUES (?,1,'p',?)", (pid, ensure(store.conn,ytm,1)))
     if generated:

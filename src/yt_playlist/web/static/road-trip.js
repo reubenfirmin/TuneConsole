@@ -226,9 +226,10 @@ function roadTripForm(initial, context) {
       return this.artists.filter(name => key(this.artistGenres[name]) === key(genre))
         .map(name => this.artistLabel(name));
     },
+    genreName(genre) { return this.genreOpts.find(o => o.name === genre)?.label || genre; },
     genreLabel(genre) {
       const artists = this.genreArtists(genre);
-      return genre + (artists.length ? ' like ' + artists.join(', ') : '');
+      return this.genreName(genre) + (artists.length ? ' like ' + artists.join(', ') : '');
     },
     loadGenres() {
       if (window.__genreOpts) { this.genreOpts = window.__genreOpts; return; }
@@ -239,7 +240,7 @@ function roadTripForm(initial, context) {
     genreSuggest(query) {
       const q = query.trim().toLowerCase();
       if (!q) return [];
-      const matches = this.genreOpts.filter(o => o.name.toLowerCase().includes(q));
+      const matches = this.genreOpts.filter(o => (o.name + ' ' + (o.label || '')).toLowerCase().includes(q));
       // Keep an exact genre reachable even when many subgenres contain its name.
       const exact = matches.find(o => o.name.toLowerCase() === q);
       return (exact ? [exact, ...matches.filter(o => o !== exact)] : matches).slice(0, 8);

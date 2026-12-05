@@ -16,6 +16,10 @@ class VibeModels:
         self.repository, self.files, self.provenance = repository, files, provenance
         self.file_repository = file_repository if file_repository is not None else repository
 
+    @property
+    def accuracy(self):
+        return self.files.accuracy
+
     def stage(self, value):
         generation, raw = self.files.describe(value)
         identity = self.file_repository.reserve_file(generation, len(raw))

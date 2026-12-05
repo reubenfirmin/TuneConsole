@@ -19,11 +19,12 @@
         <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true"><path d="M7 3.5v17l14-8.5Z"/></svg>
       </a>
       {% else %}
-      <button type="button" class="playlist-play btn-primary" x-data='playlistPlayback({{ pl.provider_playlist_id|tojson }})'
-              @bridge-status.window="apply($event.detail)" @click="play()" :disabled="busy" :aria-busy="busy"
-              :title="playing ? 'Pause on YouTube Music' : 'Play on YouTube Music'"
-              :aria-label="playing ? 'Pause on YouTube Music' : 'Play on YouTube Music'"
-              title="Play on YouTube Music" aria-label="Play on YouTube Music">
+      <button type="button" class="playlist-play btn-primary" x-data='playlistPlayback({{ playback_plan.provider_id|default(none)|tojson }}, {{ pl.id|tojson }}, {{ playback_plan.first_video_id|default(tracks[0].video_id if tracks else none)|tojson }})'
+              @bridge-status.window="apply()" @playback-state.window="apply()"
+              @click="play()" :disabled="busy" :aria-busy="busy"
+              :title="playing ? 'Pause' : 'Play'"
+              :aria-label="playing ? 'Pause' : 'Play'"
+              title="Play" aria-label="Play">
         <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true">
           <path :d="playing ? 'M6 4h4v16H6zm8 0h4v16h-4z' : 'M7 3.5v17l14-8.5Z'" d="M7 3.5v17l14-8.5Z"/>
         </svg>
@@ -41,11 +42,17 @@
       {% endif %}
       <p class="pl-stats">
         <span class="stat"><strong id="playlist-track-count">{{ tracks|length }}</strong>&nbsp;track{{ '' if tracks|length == 1 else 's' }}</span>
-        <span class="stat"><strong>{{ total_plays }}</strong>&nbsp;total plays</span>
+        <span class="stat"><strong id="playlist-total-plays">{{ total_plays }}</strong>&nbsp;total plays</span>
       </p>
     </div>
   </div>
   <div class="head-tools" aria-label="Playlist tools"{% if pl.id is none %} inert{% endif %}>
+        {% if pl.can_undo %}
+        <form method="post" action="/playlist/{{ pl.id }}/edit">
+          <input type="hidden" name="revision" value="{{ edit_revision or '' }}">
+          <button class="btn-ghost btn-sm" name="action" value="undo">Undo last edit</button>
+        </form>
+        {% endif %}
         <a class="head-icon" href="/playlist/{{ pl.id }}/share.txt" download="{{ pl.title }}.txt"
            title="Share: download one song URL per line as a .txt" aria-label="Share playlist">
           <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor"
@@ -79,9 +86,11 @@
   <span class="enrich-status" x-text="status"></span>
 </div>
 
-<div x-data="rowSort({{ pl.id|tojson }})"
+<div x-data='rowSort({{ pl.id|tojson }}, {{ (edit_revision or '')|tojson }})'
      @app-page-leaving.window="saveRecovery($event.detail?.state)"
-     @app-page-changed.window="restoreRecovery($event.detail?.state)"{% if pl.id is not none %} x-init="$nextTick(() => initSortable())"{% endif %}>
+     @app-page-changed.window="restoreRecovery($event.detail?.state)"
+     @playlist-source-choice-needed.window="chooseSource('', $event.detail.title, $event.detail.occurrence)"
+     {% if pl.id is not none %}x-init='$nextTick(() => { initSortable(); const choice = {{ source_prompt|tojson }}; if (choice) chooseSource("", choice.title, choice.occurrence); })'{% endif %}>
 {% if position_pending %}
 <div class="notice" role="status">
   Tracks added. Their placement after the original song on YouTube is still pending.
@@ -93,10 +102,18 @@
   <span x-show="placementStatus" x-text="placementStatus"></span>
 </div>
 {% endif %}
-<div class="card library-table-card playlist-track-card">
+<div class="card library-table-card playlist-track-card" :class="{'is-selecting': selecting}">
+  {% if tracks %}<div class="playlist-selection-actions">
+    <button type="button" class="btn-ghost btn-sm" x-show="!selecting" @click="beginSelection()">Select tracks</button>
+    <template x-if="selecting"><div class="playlist-selection-active">
+      <span role="status" x-text="selectedCount + ' selected'"></span>
+      <button type="button" class="btn-primary btn-sm" :disabled="!selectedCount" @click="runSelectedCommands()">Run command</button>
+      <button type="button" class="btn-ghost btn-sm" @click="cancelSelection()">Cancel selection</button>
+    </div></template>
+  </div>{% endif %}
   <table class="track-table{{ ' is-lm' if pl.provider_playlist_id == 'LM' }}">
     <thead><tr>
-      <th class="num col-thumb">#</th>
+      <th class="num col-thumb" :aria-label="selecting ? 'Select tracks' : null"><span x-show="!selecting">#</span></th>
       <th class="col-thumb col-artwork"></th>
       <th class="liked-col col-like"></th>
       <th class="sorth" tabindex="0" role="button" @click="sortBy('title')" @keydown.enter.space.prevent="sortBy('title')">Song{{ sort_indicator('title') }}</th>
@@ -117,14 +134,14 @@
   </table>
 </div>
 
+
   <!-- remove-track confirm modal -->
   <template x-teleport="body">
     <div class="modal-backdrop" x-show="rmOpen" x-cloak x-transition.opacity
          @click="rmOpen = false" @keydown.escape.window="rmOpen = false">
       <div class="modal" @click.stop x-transition.scale.origin.center>
         <h3>Remove track?</h3>
-        <p>Remove <strong x-text="rmTitle"></strong> from this playlist? This changes the playlist on
-           YouTube. You can re-add it later from search.</p>
+        <p>Remove <strong x-text="rmTitle"></strong> from this playlist? You can re-add it later from search.</p>
         <p class="muted" role="status" x-show="rmErr" x-text="rmErr"></p>
         <div class="modal-actions">
           <button type="button" class="btn-ghost" @click="rmOpen = false" :disabled="rmBusy">Cancel</button>
@@ -147,16 +164,56 @@
         <p class="muted" role="status" x-show="altStatus" x-text="altStatus"></p>
         {# Successful reads replace these server-rendered results; failures retain selections. #}
         <div id="alt-results"></div>
+        <div id="alternate-version-confirmation"></div>
         <div class="modal-actions">
           <button type="button" class="btn-ghost" @click="closeAlternates()">Cancel</button>
-          <button type="button" class="btn-ghost" @click="findAlternates(altVid, altTitle)"
-                  :disabled="altLoading || altAdding || !altVid">Search again</button>
           {# include the checked results and add them; the server reloads the page with the new tracks #}
           <button type="button" hx-post="/playlist/{{ pl.id }}/add-tracks" hx-include="#alt-results"
+                  hx-vals='{"confirmation_target":"alternates"}'
                   hx-swap="none" hx-disabled-elt="this"
                   @htmx:before-request.camel="altAdding = true; altStatus = ''"
                   @htmx:after-request.camel="alternateAdded($event)"
                   :disabled="altLoading || altAdding || !altHasResults">Add to playlist</button>
+        </div>
+      </div>
+    </div>
+  </template>
+  <!-- A source choice belongs to this saved occurrence, not to its recording. -->
+  <template x-teleport="body">
+    <div class="modal-backdrop" x-show="sourceOpen" x-cloak x-transition.opacity
+         @click="closeSource()" @keydown.escape.window="closeSource()">
+      <div class="modal playlist-source-modal" role="dialog" aria-modal="true" aria-label="Choose audio source" @click.stop x-transition.scale.origin.center>
+        <h3>Audio for <span x-text="sourceTitle"></span></h3>
+        <p class="muted">Choose how this recording plays. Automatic uses an available copy. A saved choice stays in place until you change it.</p>
+        <p class="muted" x-show="sourceLoading">Checking available copies…</p>
+        <div class="playlist-source-list" x-show="!sourceLoading">
+          <label><input type="radio" name="playlist-source-choice" value="automatic" x-model="sourceSelected">
+            <span class="playlist-source-copy" x-show="sourceHasAvailable"><strong>Automatic</strong><small>Use any available copy of this recording.</small></span>
+            <span x-show="!sourceHasAvailable" x-text="sourceHadChoice ? 'Automatic · clear saved choice' : 'Automatic · play when a copy is available'"></span>
+          </label>
+          <label x-show="sourceHasLocal || sourceSelected === 'local'"><input type="radio" name="playlist-source-choice" value="local" x-model="sourceSelected" :disabled="!sourceHasLocal">
+            <span class="playlist-source-copy"><strong>Local music only</strong><small>Use any available local file. No YouTube fallback.</small></span>
+          </label>
+          <label x-show="sourceHasYouTube || sourceSelected === 'youtube'"><input type="radio" name="playlist-source-choice" value="youtube" x-model="sourceSelected" :disabled="!sourceHasYouTube">
+            <span class="playlist-source-copy"><strong>YouTube only</strong><small>Use any available YouTube source. No local fallback.</small></span>
+          </label>
+          <details class="playlist-source-exact" x-show="sourceChoices.length" :open="sourceSelected.startsWith('pin:')">
+            <summary>Pin one specific copy</summary>
+            <p>Keep using this exact file or YouTube source. If it becomes unavailable, choose another copy before playing.</p>
+            <template x-for="copy in sourceChoices" :key="copy.source_id">
+              <label><input type="radio" name="playlist-source-choice" :value="'pin:' + copy.source_id" x-model="sourceSelected" :disabled="!copy.available">
+                <span x-text="copy.label"></span><small x-show="!copy.available">Currently unavailable</small>
+              </label>
+            </template>
+          </details>
+        </div>
+        <p class="muted" x-show="!sourceLoading && sourceMissing && sourceHasAvailable">The chosen audio is unavailable. Select an available copy, or use Automatic to allow another exact copy.</p>
+        <p class="muted" x-show="!sourceLoading && !sourceHasAvailable">No audio copy of this recording is available right now. Automatic can clear the saved choice, but playback will remain unavailable until a copy returns.</p>
+        <p class="muted" role="status" x-show="sourceStatus" x-text="sourceStatus"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn-ghost" @click="closeSource()" :disabled="sourceBusy">Cancel</button>
+          <button type="button" class="btn-primary" @click="saveSource()" :disabled="sourceBusy || !sourceCanSave"
+                  x-text="sourceBusy ? 'Saving…' : (!sourceHasAvailable && sourceSelected === 'automatic' && sourceHadChoice ? 'Clear saved choice' : 'Use this source')"></button>
         </div>
       </div>
     </div>

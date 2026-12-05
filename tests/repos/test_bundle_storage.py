@@ -1,8 +1,6 @@
 """Established bundle semantics survive typed publication without copied catalog rows."""
-from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
-import sqlite3
 
 import pytest
 
@@ -11,23 +9,17 @@ from tests.repos.test_typed_recommendation_publication import publish, collect
 from tests.store_fixture_support import (
     _file_consumer_store, native_sql_calls, reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core.activity import WorkClosing
-from yt_playlist.core import bundle_plan, policy_config, recommendation_chunks, recommendation_plan
+from yt_playlist.core import bundle_plan, recommendation_plan
+from yt_playlist.repos import recommendation_chunks
 from yt_playlist.core import recommendation_outputs as outputs, recommendation_pools as pools
-from yt_playlist.core import metadata
+from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.core.recommendation_content import FILE_KIND
-from yt_playlist.core.recommendation_files import RecommendationFiles
 from yt_playlist.rec import home_vibe, musical_character, vibe_pools
-from yt_playlist.rec import bundle_storage
 from yt_playlist.repos import recommendation_publication as publication
-from yt_playlist.controllers import recommendation_import
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing', 'native_sql_calls')
-
-REVALIDATED = 'SELECT count(*) FROM recommendation_surface_pools WHERE revalidated_policy_version IS NOT NULL'
-
 
 @pytest.fixture(autouse=True)
 def disable_periodic_library_sync():
@@ -40,11 +32,10 @@ def recommendations(tmp_path, _pristine_current_schema, monkeypatch, native_sql_
     with _file_consumer_store(tmp_path, _pristine_current_schema) as store:
         with reuse_reporting_reader(store, monkeypatch):
             seed_compact_group_history(store)
-        assert store.taste_groups.head_generation() == 'second'
-        assert store.taste_groups.head(members=True)['groups'][1]['members'] == {'one': (.9, .8)}
+        assert {group['group_id'] for group in store.taste_groups.head()['groups']} == {
+            'first-leaf', 'second-leaf'}
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
         assert store.conn.execute('SELECT count(*) FROM recommendation_generation_surfaces WHERE selected=1').fetchone()[0] == 0
-        assert store.conn.execute(REVALIDATED).fetchone()[0] == 0
         assert store._snapshot_revisions.conn is store.conn
         yield store
 
@@ -56,9 +47,8 @@ def recommendation_reads(recommendations, monkeypatch):
 
 
 def bundle(store):
-    policy = store.conn.execute('SELECT policy_version FROM group_generations WHERE id=1').fetchone()[0]
-    items = [dict(key=key, title='obsolete title', artist='obsolete artist', video_id='obsolete-upload',
-                  genre='obsolete genre', year=1900, score=score, pool_policy=policy, reason='explanation ' + key,
+    items = [dict(key=key, title='obsolete title', artist='obsolete artist', video_id='obsolete-video',
+                  genre='obsolete genre', year=1900, score=score, reason='explanation ' + key,
                   musical={'digest': key + '-input', 'measurements': ['old', 'copied', 'history']})
              for key, score in [('one', .9), ('two', .7)]]
     return {'all': {'wheelhouse': deepcopy(items), 'fresh': deepcopy(items)},
@@ -76,25 +66,9 @@ def bundle(store):
 
 
 def prepare(store, value, fresh=None, key='converted', *, policy=None, reuse_existing=False):
-    policy = policy or store.conn.execute('SELECT policy_version FROM group_generations WHERE id=1').fetchone()[0]
-    return bundle_storage.prepare(store.conn, value, fresh, external_key=key, policy_version=policy,
-                                  group_generation_id=1, input_revision=None, created_at=10,
-                                  reuse_existing=reuse_existing)
-
-
-@pytest.mark.parametrize('budget', ['bytes', 'variants'])
-def test_pending_policy_preflight_is_bounded_without_sql_or_files(recommendations, monkeypatch, budget):
-    store = recommendations
-    raw = '{"algorithm":"privately-calculated"}'
-    monkeypatch.setattr(policy_config, 'MAX_BATCH_BYTES' if budget == 'bytes' else 'MAX_BATCH_VARIANTS',
-                        len(raw.encode()) - 1 if budget == 'bytes' else 1)
-    pending = [('new-root', raw, 10), ('new-candidate', raw, 10)]
-    before = store.conn.total_changes
-    with pytest.raises(ValueError, match='publication budget'):
-        bundle_storage.prepare(store.conn, {}, [], external_key='pending-budget', policy_version='new-root',
-                               input_revision=0, created_at=10, pending_policies=pending)
-    assert store.conn.total_changes == before
-    assert not store.conn.execute("SELECT 1 FROM recommendation_policies WHERE version='new-root'").fetchone()
+    return store.recommendations.prepare_bundle(value, fresh, external_key=key,
+                                               input_revision=None, created_at=10,
+                                               reuse_existing=reuse_existing)
 
 
 def test_complete_ranked_slots_share_content_and_leave_catalog_fields_with_owners(recommendations):
@@ -131,7 +105,7 @@ def test_missing_exact_owner_preserves_raw_rank_score_and_original_output(recomm
     store = recommendations
     value = bundle(store)
     missing = {**value['all']['wheelhouse'][0], 'key': 'missing-old-key', 'score': .8,
-               'title': 'historical title', 'video_id': 'historical upload'}
+               'title': 'historical title', 'video_id': 'historical video'}
     value['all']['wheelhouse'].insert(1, missing)
     prepared = prepare(store, value)
     slot = next(slot for slot in prepared.slots if (slot.surface, slot.mode_key, slot.purpose) == ('home', 'all', 'wheelhouse'))
@@ -176,7 +150,6 @@ def test_sparse_explanations_use_actual_rank_ranges_and_read_only_covering_files
 @pytest.mark.parametrize('change', [
     lambda value: value['all']['wheelhouse'][0].update(score=float('nan')),
     lambda value: value['all']['wheelhouse'][0].update(pool_policy='missing-policy'),
-    lambda value: value['all']['wheelhouse'][0].pop('pool_policy'),
     lambda value: value['all']['wheelhouse'][0].update(queried_future_field=True),
     lambda value: value['_radio']['intensity']['clusters']['small'].update({'04': {'rock': ['one']}}),
     lambda value: value['_radio']['members']['small'].append('two'),
@@ -232,128 +205,28 @@ def test_display_ownership_is_checked_against_the_exact_selected_ranked_pool(rec
         publication.validate(replace(prepared, outputs=tuple(values)))
 
 
-def test_atomic_import_preserves_current_head_until_publication_and_reuses_complete_pools(recommendations):
+def test_staged_bundle_preserves_current_head_until_publication_and_reuses_complete_pools(recommendations):
     store = recommendations
     prepared = prepare(store, bundle(store))
     original = publish(store, replace(prepared, external_key='original-serving'))
 
-    def before_publish(generation):
-        assert generation != original.generation_id
-        assert store.recommendations.head('home')['id'] == original.generation_id
-        assert store.conn.execute('SELECT count(*) FROM collection_file_writes WHERE kind=? AND owner_id->>1=? '
-                                  "AND file_status='ready' AND chunk_generation_id=?",
-                                  (FILE_KIND, recommendation_chunks.OWNER, generation)).fetchone()[0] == len(prepared.outputs)
-
-    with store.conn:
-        store.conn.execute('BEGIN IMMEDIATE')
-        generation = recommendation_import.import_plan(store.conn, prepared, 11, before_publish=before_publish)
+    build = store.recommendations.claim(prepared)
+    assert build.generation_id != original.generation_id
+    assert store.recommendations.stage(prepared, build)
+    assert store.recommendations.head('home')['id'] == original.generation_id
+    assert store.conn.execute('SELECT count(*) FROM collection_file_writes WHERE kind=? AND owner_id->>1=? '
+                              "AND file_status='ready' AND chunk_generation_id=?",
+                              (FILE_KIND, recommendation_chunks.OWNER, build.generation_id)).fetchone()[0] == len(prepared.outputs)
+    store.recommendations.publish(build, 11)
     before = [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')]
-    with store.conn:
-        store.conn.execute('BEGIN IMMEDIATE')
-        second = recommendation_import.import_plan(store.conn, replace(prepared, external_key='next-import'), 12)
-    assert second != generation
-    assert store.recommendations.head('home')['id'] == second
+    second = publish(store, replace(prepared, external_key='next-bundle'))
+    assert second.generation_id != build.generation_id
+    assert store.recommendations.head('home')['id'] == second.generation_id
     assert before == [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')]
     assert store.recommendations.display('home', 'all', 'wheelhouse', [1]) == {
         1: {'owner': ['recording', 2], 'reason': 'explanation two'}}
     assert not store.conn.execute('SELECT 1 FROM recommendation_generations WHERE build_owner IS NOT NULL').fetchone()
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
-
-
-@pytest.mark.parametrize('published', [True, False])
-def test_revalidated_publication_reuses_published_or_staged_pools_with_original_policy(recommendation_reads, monkeypatch, published):
-    store = recommendation_reads
-    value = bundle(store)
-    prepared = prepare(store, value, reuse_existing=True)
-    first = store.recommendations.claim(prepared)
-    store.recommendations.stage(prepared, first)
-    if published:
-        store.recommendations.publish(first, 11)
-    generation = first.generation_id
-    before = [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')]
-    store.rec_ledger.record_serving_policy('new-input-policy', {'algorithm': 'new-captured-inputs'}, 12)
-    def stamp(value):
-        if isinstance(value, dict):
-            if 'pool_policy' in value:
-                value['pool_policy'] = 'new-input-policy'
-            for nested in value.values():
-                stamp(nested)
-        elif isinstance(value, list):
-            for nested in value:
-                stamp(nested)
-    value = bundle(store)
-    stamp(value)
-    # Another pool's changed profile input must not invalidate these exact
-    # local candidates. The complete new framing remains on the generation.
-    value['_meta']['musical_generation'] = 'unrelated-profile-input-changed'
-    next_plan = prepare(store, value, key='next-import', policy='new-input-policy', reuse_existing=True)
-    assert next_plan.policy_version == 'new-input-policy'
-    assert [slot.pool for slot in next_plan.slots] == [slot.pool for slot in prepared.slots]
-    assert value['all']['wheelhouse'][0]['pool_policy'] == 'new-input-policy'
-    unverified = replace(next_plan, external_key='unverified-input-family', outputs=(),
-                         slots=tuple(replace(slot, revalidated_policy=None) for slot in next_plan.slots))
-    rejected = store.recommendations.claim(unverified)
-    previous_head = store.recommendations.head('home')
-    with pytest.raises(sqlite3.IntegrityError, match='incompatible publication inputs'):
-        store.recommendations.stage(unverified, rejected)
-    assert store.recommendations.head('home') == previous_head
-    if published:
-        second = publish(store, next_plan).generation_id
-    else:
-        build = store.recommendations.claim(next_plan)
-        from yt_playlist.controllers.recommendation_publications import RecommendationPublications
-        original, calls = RecommendationPublications._stage_pool, []
-        def interrupted(*args, **kwargs):
-            calls.append(1)
-            if len(calls) == 2:
-                raise WorkClosing('controlled interruption after revalidation')
-            return original(*args, **kwargs)
-        with monkeypatch.context() as boundary:
-            boundary.setattr(RecommendationPublications, '_stage_pool', interrupted)
-            with pytest.raises(WorkClosing, match='after revalidation'):
-                store.recommendations.stage(next_plan, build)
-        assert store.recommendations.head('home') is None
-        assert store.conn.execute(REVALIDATED).fetchone()[0] == 1
-        resumed = store.recommendations.claim(next_plan, owner=build.owner)
-        store.recommendations.stage(next_plan, resumed)
-        store.recommendations.publish(resumed, 12)
-        second = resumed.generation_id
-    assert second != generation
-    assert store.recommendations.head('home')['id'] == second
-    assert store.recommendations.page('home', 'all', 'wheelhouse')[0]['pool_policy'] == 'new-input-policy'
-    assert store.recommendations.pool('home', 'all', 'wheelhouse')['source_policy_version'] == prepared.slots[0].pool.policy_version
-    assert before == [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')]
-    assert store.recommendations.framing('home')['musical_generation'] == 'unrelated-profile-input-changed'
-    assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
-    with pytest.raises(sqlite3.IntegrityError, match='immutable'), store.conn:
-        store.conn.execute('UPDATE recommendation_surface_pools SET revalidated_policy_version=NULL WHERE generation_id=?',
-                           (second,))
-    # Small cleanup turns retain all selected revalidated facts, then release
-    # their proofs and policies only after the actual generation roots retire.
-    monkeypatch.setattr(publication, 'CLEANUP_ROWS', 2)
-    with store.conn:
-        store.conn.execute('UPDATE recommendation_generations SET build_expires_at=0 WHERE build_owner IS NOT NULL')
-    collect(store)
-    assert not store.conn.execute('SELECT 1 FROM recommendation_generations WHERE build_owner IS NOT NULL').fetchone()
-    assert before == [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')]
-    # Intermediate current policies can retire with their selection, without
-    # waiting for the still-shared original pool and its policy to disappear.
-    store.rec_ledger.record_serving_policy('newest-input-policy', {'algorithm': 'latest-inputs'}, 13)
-    newest = replace(next_plan, external_key='latest-import', policy_version='newest-input-policy',
-                     slots=tuple(replace(slot, revalidated_policy='newest-input-policy') for slot in next_plan.slots))
-    second = publish(store, newest).generation_id
-    collect(store)
-    with store.conn:
-        assert store.rec_ledger.prune_policies(['new-input-policy'])['policies_deleted'] == 1
-        assert store.rec_ledger.prune_policies([prepared.policy_version, 'newest-input-policy'])['policies_deleted'] == 0
-    assert store.recommendations.page('home', 'all', 'wheelhouse')[0]['pool_policy'] == 'newest-input-policy'
-    assert before == [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')]
-    assert store.conn.execute(REVALIDATED).fetchone()[0] == len(next_plan.slots)
-    with store.conn:
-        store.conn.execute('UPDATE recommendation_generation_surfaces SET selected=0 WHERE generation_id=?', (second,))
-    collect(store)
-    assert store.conn.execute(REVALIDATED).fetchone()[0] == 0
-    assert not store.conn.execute('SELECT 1 FROM recommendation_pools').fetchone()
 
 
 @pytest.mark.parametrize('change', ['score', 'order', 'owner', 'musical', 'model', 'band', 'genre', 'unresolved'])
@@ -393,58 +266,12 @@ def test_reuse_checks_complete_numerical_facts_and_local_dependencies(recommenda
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
-def test_import_preflight_checks_every_canonical_owner_before_publishing_files(recommendations, monkeypatch):
-    store = recommendations
-    prepared = prepare(store, bundle(store))
-    slot = prepared.slots[0]
-    invalid = pools.prepare(slot.pool.pool_key, slot.pool.policy_version, slot.pool.input_fingerprint,
-                            slot.pool.purpose, [pools.Candidate(999)])
-    prepared = replace(prepared, slots=(replace(slot, pool=invalid),), outputs=())
-    calls = []
-    monkeypatch.setattr(RecommendationFiles, 'publish_reserved', lambda *args, **kwargs: calls.append(args))
-    before = store.conn.total_changes
-    with pytest.raises(ValueError, match='unresolved canonical'), store.conn:
-        store.conn.execute('BEGIN IMMEDIATE')
-        recommendation_import.import_plan(store.conn, prepared, 11)
-    assert store.conn.total_changes == before
-    assert calls == []
-    assert not store.conn.execute('SELECT 1 FROM recommendation_generations').fetchone()
-
-
-def test_late_import_failure_rolls_back_owners_and_heads_without_deleting_last_good(recommendations, monkeypatch):
-    store = recommendations
-    prepared = prepare(store, bundle(store))
-    first = publish(store, prepared)
-    output = prepared.outputs[0]
-    original_output = store.recommendations.output(output.surface, output.chunk_key)
-    assert original_output is not None
-    counts = {table: store.conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
-              for table in ('recommendation_generations', 'recommendation_candidates', 'recommendation_chunks',
-                            'collection_file_writes')}
-    original, calls = publication._output, 0
-    def interrupted(*args):
-        nonlocal calls
-        calls += 1
-        original(*args)
-        if calls == 2:
-            raise RuntimeError('controlled late owner failure')
-    monkeypatch.setattr(publication, '_output', interrupted)
-    with pytest.raises(RuntimeError, match='controlled late'), store.conn:
-        store.conn.execute('BEGIN IMMEDIATE')
-        recommendation_import.import_plan(store.conn, replace(prepared, external_key='interrupted-import'), 12)
-    assert store.recommendations.head('home')['id'] == first.generation_id
-    for table, count in counts.items():
-        assert store.conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == count
-    assert store.recommendations.output(output.surface, output.chunk_key) == original_output
-    assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
-
-
 def catalog(store):
     with store.conn:
         for recording, key in [(1, 'one'), (2, 'two')]:
-            entry = store.conn.execute('INSERT INTO track_sources(video_id,recording_id,title,artist,album,duration_s) '
-                'VALUES (?,?,?,?,?,?) RETURNING id', (key + '-current', recording, key + ' current title',
-                                                     'current artist', 'current album', 180)).fetchone()[0]
+            entry = store.conn.execute('INSERT INTO track_sources(video_id,recording_id,title,artist,album,duration_s,source_type) '
+                'VALUES (?,?,?,?,?,?,?) RETURNING id', (key + '-current', recording, key + ' current title',
+                                                     'current artist', 'current album', 180, 'youtube')).fetchone()[0]
             store.conn.execute("UPDATE track_sources SET library_origin='import',library_added_at=1 WHERE id=? AND library_origin IS NULL", (entry,))
             metadata.select(store.conn, entry, 'genre', 'current genre', 'fixture')
             metadata.select(store.conn, entry, 'mb_year', '2001', 'fixture')
@@ -471,7 +298,7 @@ def test_serving_hydrates_only_a_rank_page_from_current_canonical_metadata(recom
     assert store.recommendations.candidate_page('home', 'all', 'wheelhouse', limit=1)['tracks'][0]['title'] == 'corrected after publication'
 
 
-def test_unavailable_upload_does_not_reset_rank_cursor_or_hide_following_candidates(recommendations):
+def test_unavailable_video_does_not_reset_rank_cursor_or_hide_following_candidates(recommendations):
     store = recommendations
     catalog(store)
     publish(store, prepare(store, bundle(store)))

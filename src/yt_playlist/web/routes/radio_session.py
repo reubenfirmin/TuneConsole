@@ -6,12 +6,57 @@ import logging
 import time
 
 from fastapi import APIRouter, Body, HTTPException, Request
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.rec import access
 from yt_playlist.web.context import Ctx
 from yt_playlist.web.artist_links import radio_navigation
 
 logger = logging.getLogger(__name__)
+
+
+class PlaybackOccurrence(BaseModel):
+    episode_id: str = Field(min_length=1, max_length=64)
+    occurrence_id: int = Field(gt=0)
+
+
+class PlaybackContinuation(PlaybackOccurrence):
+    unplayed: bool = False
+    unplayed_reason: str | None = Field(default=None, max_length=200)
+
+
+class SeedPlayback(BaseModel):
+    recording_key: str | None = Field(default=None, min_length=1, max_length=200)
+    video_id: str | None = Field(default=None, min_length=1, max_length=200)
+    menu_id: str | None = Field(default=None, max_length=200)
+
+
+async def launch_radio(ctx, data):
+    """Run the ordinary On Air launch for UI and local-client requests."""
+    commands = Ctx.radio_commands(ctx)
+
+    async def admitted_start(ownership, intent, launch):
+        # A submitted launch remains owned while its work drains, including
+        # when the requesting client disconnects.
+        with ownership:
+            return await ctx.radio.work.to_thread(commands.start, data, intent, launch)
+
+    with ExitStack() as ownership:
+        intent, launch = ownership.enter_context(commands.admit_start(data))
+        # Admission and cancellation are live control state, independent of the
+        # writer queue. Reject an already cancelled launch here; queuing its
+        # rejection behind a newer Start would block the Cancel/Start protocol.
+        # All admitted launch work still belongs to the sole coordinator.
+        if launch.cancelled.is_set():
+            return {'ok': False, 'reason': 'Stopped during start.'}
+        if launch.trace and not launch.replay:
+            clicked = data['clicked_at_ms']
+            if 0 < clicked < 2**53:
+                logger.info('Radio launch timing: launch=%r stage=request clicked_at_ms=%d click_to_request_ms=%d',
+                            launch.launch_id, clicked, time.time_ns() // 1_000_000 - clicked)
+        task = asyncio.create_task(admitted_start(ownership.pop_all(), intent, launch))
+        return await asyncio.shield(task)
 
 
 def build(ctx):
@@ -31,11 +76,15 @@ def build(ctx):
 
         return await radio.work.to_thread(run)
 
-    async def admitted_start(ownership, command, data, intent, launch):
-        # Keep the launch registered while the worker drains even if the
-        # requester disconnects after submitting it.
-        with ownership:
-            return await present_command(command, data, intent, launch)
+    async def playback_command(command, *args, **kwargs):
+        # Transport reads/control must not wait for the preparation worker.
+        # Transitions and Stop submit only their persistence/repair work there.
+        def run():
+            from yt_playlist.core.db_context import RequestRead
+            with RequestRead(ctx.store).entered():
+                result = command(*args, **kwargs)
+                return present(result) if isinstance(result, dict) else result
+        return await run_in_threadpool(run)
 
     @router.get("/radio/status")
     def status():
@@ -43,8 +92,29 @@ def build(ctx):
         return present(radio.state())
 
     @router.get("/radio/seeds")
-    async def seeds():
-        return await radio.work.to_thread(radio.seeds)
+    def seeds():
+        requested_at = time.monotonic()
+
+        result = radio.seeds()
+        logger.info('Radio starter grid: elapsed=%.3fs tracks=%d',
+                    time.monotonic() - requested_at, len(result['tracks']))
+        return result
+
+    @router.post('/radio/continue')
+    async def continuation(data: PlaybackContinuation, request: Request):
+        logger.info('Radio continuation requested: episode=%s occurrence=%s unplayed=%s reason=%r client=%r',
+                    data.episode_id, data.occurrence_id, data.unplayed, data.unplayed_reason,
+                    request.headers.get('x-playback-client', 'unreported')[:200])
+        result = await playback_command(radio.recording_transition, data.episode_id, data.occurrence_id,
+                                       advance=True, unplayed=data.unplayed, unplayed_reason=data.unplayed_reason)
+        return result
+
+    @router.post('/radio/playing')
+    async def playing(data: PlaybackOccurrence, request: Request):
+        logger.info('Radio playing reported: episode=%s occurrence=%s client=%r',
+                    data.episode_id, data.occurrence_id,
+                    request.headers.get('x-playback-client', 'unreported')[:200])
+        return await playback_command(radio.recording_transition, data.episode_id, data.occurrence_id)
 
     @router.get("/radio/playlist")
     def playlist(request: Request):
@@ -56,6 +126,10 @@ def build(ctx):
 
     @router.post('/radio/resume')
     async def resume(data: dict = Body(...)):
+        if type(data.get('playlist_id')) is int and type(data.get('position')) is int:
+            if not isinstance(data.get('episode_id'), str):
+                return {'ok': False}
+            return await present_command(radio.recording_resume, data['playlist_id'], data['episode_id'], data['position'])
         fields = ('playlist_id', 'video_id', 'episode_id')
         if any(not isinstance(data.get(key), str) or not data[key] for key in fields):
             return {'ok': False}
@@ -71,35 +145,47 @@ def build(ctx):
             data = {}
         if not isinstance(data, dict):
             return {"ok": False, "reason": "Choose a library song to start radio."}
-        if any(data.get(key) is not None and not isinstance(data[key], str) for key in ("video_id", "local_date", "menu_id", "launch_id")):
+        if any(data.get(key) is not None and not isinstance(data[key], str)
+               for key in ("video_id", "recording_key", "local_date", "menu_id", "launch_id", "seed_playback_id")):
             return {"ok": False, "reason": "Invalid Radio Session request."}
         if data.get('launch_id') is not None and not 1 <= len(data['launch_id']) <= 64:
             return {"ok": False, "reason": "Invalid Radio Session request."}
+        if data.get('seed_playback_id') is not None and not 1 <= len(data['seed_playback_id']) <= 64:
+            return {"ok": False, "reason": "Invalid Radio Session request."}
         playlist_id = data.get("playlist_id")
-        if playlist_id is not None and (type(playlist_id) is not int or not 0 < playlist_id < 2**63 or data.get("video_id")):
+        if playlist_id is not None and (type(playlist_id) is not int or not 0 < playlist_id < 2**63
+                                        or data.get("video_id") or data.get('recording_key')):
             return {"ok": False, "reason": "Choose a playlist to start radio."}
         try:
-            commands = Ctx.radio_commands(ctx)
-            with ExitStack() as ownership:
-                intent, launch = ownership.enter_context(commands.admit_start(data))
-                if launch.trace and not launch.replay:
-                    clicked = data['clicked_at_ms']
-                    if 0 < clicked < 2**53:
-                        logger.info('Radio launch timing: launch=%r stage=request clicked_at_ms=%d click_to_request_ms=%d',
-                                    launch.launch_id, clicked, time.time_ns() // 1_000_000 - clicked)
-                task = asyncio.create_task(admitted_start(ownership.pop_all(), commands.start, data, intent, launch))
-                return await asyncio.shield(task)
+            state = await launch_radio(ctx, data)
+            # Rendering uses readers, never a turn on the writer coordinator.
+            return await run_in_threadpool(present, state)
         except access.AccessDenied as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
+            logger.warning('Radio start rejected', exc_info=True)
             return {"ok": False, "reason": str(exc)}
 
+    @router.post('/radio/seed')
+    async def seed(data: SeedPlayback):
+        # The browser plays this exact recording BEFORE calling /radio/start.
+        # Never move session saving, version scans or mirror work into here.
+        try:
+            return await playback_command(Ctx.radio_commands(ctx).seed, data.model_dump())
+        except access.AccessDenied as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError:
+            return {'ok': False, 'refresh_seeds': True}
+
     @router.post("/radio/stop")
-    def stop(data: dict | None = Body(None)):
+    async def stop(data: dict | None = Body(None)):
         launch_id = (data or {}).get('launch_id')
+        episode_id = (data or {}).get('episode_id')
         if launch_id is not None and (not isinstance(launch_id, str) or not 1 <= len(launch_id) <= 64):
             return {'ok': False}
-        return present(radio.stop(launch_id=launch_id))
+        if episode_id is not None and (not isinstance(episode_id, str) or not 1 <= len(episode_id) <= 64):
+            return {'ok': False}
+        return await playback_command(radio.stop, launch_id=launch_id, episode_id=episode_id)
 
     @router.post("/radio/select")
     async def select(request: Request):
@@ -108,10 +194,14 @@ def build(ctx):
             if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ("proposal_id", "menu_id")):
                 raise ValueError("Choose one of the current radio directions.")
             video_id = data.get('video_id')
+            recording_key = data.get('recording_key')
+            if recording_key is not None and (not isinstance(recording_key, str) or not recording_key.strip()):
+                raise ValueError('Choose a current song from the stream.')
             if 'video_id' in data and (not isinstance(video_id, str) or not video_id.strip()):
                 raise ValueError("Choose a current song from the stream.")
-            intent = Ctx.radio_commands(ctx).admit_select(video_id)
-            return await present_command(radio.select, data["proposal_id"], data["menu_id"], video_id, intent=intent)
+            serial, intent = Ctx.radio_commands(ctx).admit_select(recording_key or video_id)
+            return await present_command(radio.select, data["proposal_id"], data["menu_id"], video_id,
+                                         recording_key=recording_key, serial=serial, intent=intent)
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
 

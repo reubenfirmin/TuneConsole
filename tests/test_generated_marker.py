@@ -111,6 +111,7 @@ def test_creating_a_generated_playlist_writes_the_marker(store):
         [{"video_id": "v1", "title": "A", "artist": "X", "album": "", "thumbnail": None,
           "duration": 200}], client, 1000.0, iid)
 
-    assert client.created[0][2] == playlist_metadata.GENERATED_DESCRIPTION
+    assert playlist_metadata.GENERATED_DESCRIPTION in client.created[0][2]
+    assert 'TuneConsole mirror ' in client.created[0][2]
     assert playlist_metadata.is_generated_description(client.created[0][2])
     assert not playlist_metadata.is_generated_description(playlist_metadata.PROMOTED_DESCRIPTION)

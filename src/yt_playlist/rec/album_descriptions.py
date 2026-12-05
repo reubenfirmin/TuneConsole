@@ -50,8 +50,8 @@ def _cached(store, album):
         return album_id, saved
     if legacy and legacy.get('description'):
         return album_id, legacy
-    policy = owner.policy_version(deepseek.description_policy())
-    return album_id, (owner.cached(album_id, policy) if album_id is not None else None) or legacy
+    current = owner.cached(album_id, deepseek.description_configuration()) if album_id is not None else None
+    return album_id, current or legacy
 
 
 def read(store, album):
@@ -82,11 +82,11 @@ def get(store, album, now, *, now_fn=None):
             record.update(status='unknown', retry_at=finished_at + 7 * 86400)
         return record
 
-    record = _admit(store, album_id, project, now, now_fn=now_fn, policy=deepseek.description_policy())
+    record = _admit(store, album_id, project, now, now_fn=now_fn, configuration=deepseek.description_configuration())
     return _description(record), record
 
 
-def _admit(store, album_id, project, now, *, now_fn=None, policy):
+def _admit(store, album_id, project, now, *, now_fn=None, configuration):
     """Reserve and publish a single DeepSeek attempt, including failures and abstentions.
 
     Durable reservations serialize callers of the same database, including
@@ -94,11 +94,11 @@ def _admit(store, album_id, project, now, *, now_fn=None, policy):
     a POST may already have reached the vendor. It is never replayed here.
     """
     return admit(deepseek.description_access(store), store.album_descriptions,
-                 album_id, project, now, now_fn=now_fn, policy=policy,
+                 album_id, project, now, now_fn=now_fn, configuration=configuration,
                  attempt=deepseek.attempt, remember_failure=deepseek.remember_failure)
 
 
-def admit(access, requests, album_id, project, now, *, now_fn=None, policy,
+def admit(access, requests, album_id, project, now, *, now_fn=None, configuration,
           attempt=deepseek.attempt, remember_failure=deepseek.remember_failure):
     """Complete paid command over access, durable requests, projection and transport ports."""
     check_cancellable_work()
@@ -114,7 +114,7 @@ def admit(access, requests, album_id, project, now, *, now_fn=None, policy,
             return {'status': 'daily_limit', 'retry_at': (int(admitted_at // 86400) + 1) * 86400}
         return dict(wait)
     digest = credential_id(key)
-    claim = requests.claim(album_id, policy, digest, config['daily_limit'], admitted_at)
+    claim = requests.claim(album_id, configuration, digest, config['daily_limit'], admitted_at)
     if claim['status'] != 'reserved':
         return claim.get('record') or claim
     active, sent, lock = True, False, threading.Lock()

@@ -1,40 +1,11 @@
-{# Local SVG illustrations share a single stroke style and inherit each provider's accent. #}
 {% from '_partials/provider_key.html' import key_entry with context %}
-{% macro provider_icon(name) -%}
-<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2"
-     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-  {% if name == 'musicbrainz' %}
-    <path d="m16 3 11 6.5v13L16 29 5 22.5v-13Z" fill="currentColor" fill-opacity=".12"/>
-    <path d="m5 9.5 11 6.4 11-6.4M16 16v13M10.5 6.3l11 6.4v6.5"/>
-  {% elif name == 'acousticbrainz' %}
-    <path d="M4 13v6M10 8v16M16 3v26M22 8v16M28 13v6" stroke-width="3"/>
-  {% elif name == 'lastfm' %}
-    <path d="m12 20-1.3 1.4A5.8 5.8 0 0 1 2 17c0-4 2.5-7 6-7 3.1 0 4.4 1.7 6 6l1.1 3c1.3 3.7 3.2 5 7 5 4.2 0 7-2.1 7-5 0-2.7-1.6-4-4.7-4.8l-2.1-.5c-1.6-.4-2.3-1.2-2.3-2.4 0-1.6 1.3-2.6 3.3-2.6 1.8 0 3 .7 4 2" stroke-width="2.8"/>
-  {% elif name == 'discogs' %}
-    <circle cx="16" cy="16" r="12" fill="currentColor" fill-opacity=".12"/>
-    <circle cx="16" cy="16" r="4"/><circle cx="16" cy="16" r="1" fill="currentColor" stroke="none"/>
-    <path d="M8 14a8.2 8.2 0 0 1 6-6M18 24a8.2 8.2 0 0 0 6-6"/>
-  {% elif name == 'deezer' %}
-    <path d="M4 25h3m3 0h3m3 0h3m3 0h3M4 20h3m3 0h3m3 0h3m3 0h3M10 15h3m3 0h3m3 0h3M10 10h3m9 0h3M22 5h3"
-          stroke-width="3" stroke-linecap="square"/>
-  {% endif %}
-</svg>
-{%- endmacro %}
+{% from '_partials/provider_icon.html' import provider_icon %}
 
 {# Re-rendered standalone by /setup/enrichment after a save. #}
 <div id="enrich-panel"
      x-data='enrichmentTab({{ enrichment|tojson }})'
      x-init="$nextTick(() => initSortable())">
-  <div class="provider-intro">
-    <p>Choose your sources for richer music metadata. Drag to set their order.</p>
-    <span class="provider-autosave">
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"
-           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-        <path d="m4 10 4 4 8-8"/>
-      </svg>
-      Changes save automatically
-    </span>
-  </div>
+  <p class="provider-intro">Drag to set provider order.</p>
 
   <div class="provider-list" x-ref="list">
     {% for p in enrichment %}
@@ -69,9 +40,24 @@
         form, leave <strong>Callback URL</strong> blank and ignore the <strong>Shared secret</strong>.
         You only need the API key.
       {% endcall %}
+      {% elif p.key == 'discogs_token' %}
+      {% call key_entry('discogs', 'Discogs', discogs_configured, '/settings/discogs-token', 'https://www.discogs.com/settings/developers', short_label='token') %}
+        Save your personal API token from Discogs account Settings, under Developers. It stays on this device.
+      {% endcall %}
       {% endif %}
     </div>
     {% endfor %}
+  </div>
+  <div class="provider-card provider-card--fixed setup-destination" id="setup-acoustid" tabindex="-1" role="region"
+       aria-labelledby="setup-acoustid-title" @provider-key-saved="htmx.trigger('#local-music-setup', 'acoustid-configured')">
+    <span class="provider-icon provider-icon--acousticbrainz">{{ provider_icon('acoustid') }}</span>
+    <div class="provider-meta">
+      <div class="provider-heading"><strong id="setup-acoustid-title">AcoustID</strong></div>
+      <p class="provider-description">Find MusicBrainz recordings for local files using audio fingerprints.</p>
+    </div>
+    {% call key_entry('acoustid', 'AcoustID', acoustid_configured, '/settings/acoustid-key', 'https://acoustid.org/api-key') %}
+      Sign in to AcoustID and save the user API key from your account.
+    {% endcall %}
   </div>
   {% if deepseek is defined %}{% include '_partials/album_description_settings.html' %}{% endif %}
 </div>

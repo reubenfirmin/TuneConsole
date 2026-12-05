@@ -95,8 +95,9 @@ def test_fresh_waits_for_metadata_then_generates_a_playlist_without_a_model(stor
     assert all(r["last_enriched"] is None for r in pending)
 
     # Metadata makes an unscored fallback eligible even before a taste/artist model exists.
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET mb_year='2000'")
+    entries = store.tracks.track_ids_for_videos(track['video_id'] for track in tracks)
+    for entry in entries.values():
+        store.enrichment.apply_provider_fields(entry, 'musicbrainz', {'year': '2000'}, now=225)
     fresh_pool.prepare(store, 250)
     picked = fresh_pool.pick(store, 250)
     assert {t["key"] for t in picked} == set(keys)
@@ -216,7 +217,12 @@ def test_enrichment_updates_fresh_ranks_and_generated_playlist(store, monkeypatc
     def waterfall(s, batch, cfg, on_progress, should_stop=None, sink_for=None, **kwargs):
         for track in batch:
             sink = sink_for(track)
-            sink.apply_fields("musicbrainz", {"genre": a["genre"], "year": a["year"]})
+            fields = {"genre": a["genre"], "year": a["year"]}
+            run_id = kwargs.get('run_id') or 'fixture'
+            sink.capture_result(run_id, 'musicbrainz', fields, 500.0, genre_tags=(a['genre'],))
+            sink.apply_fields("musicbrainz", fields)
+            s.enrichment.refresh_genre(track['recording_id'], {'musicbrainz': a['genre']},
+                ('musicbrainz',), now=500.0, source_tag=a['genre'], source_run_id=run_id)
             if a["audio"]:
                 sink.apply_fields("acousticbrainz", a["audio"])
         return [track['job_id'] for track in batch]
@@ -232,11 +238,10 @@ def test_enrichment_updates_fresh_ranks_and_generated_playlist(store, monkeypatc
     assert set(saved) == set(inputs.changed)
     assert all(row['genre'] == a['genre'] and row['year'] == a['year'] for row in saved.values())
     if a['audio']:
-        audio = store.conn.execute('SELECT bpm,danceability FROM recordings WHERE '
-            'identity_key IN (' + ','.join('?' for _ in inputs.changed) + ')', inputs.changed).fetchall()
-        assert len(audio) == len(inputs.changed)
-        assert all(tuple(row) == tuple(a['audio'][field] for field in ('bpm', 'danceability'))
-                  for row in audio)
+        entries = store.tracks.track_ids_for_videos(row['video_id'] for row in saved.values())
+        assert len(entries) == len(inputs.changed)
+        expected_audio = a['audio']['bpm'], a['audio']['danceability']
+        assert all(store.tracks.get_track_audio(entry) == expected_audio for entry in entries.values())
     changed, reference = inputs.changed, inputs.reference
     # Enrichment only notifies the worker. The background pass reuses the library
     # encoder and original ranker before publishing the updated discovery pools.

@@ -28,7 +28,9 @@ def test_move_run_copy_returns_row_with_message(store):
     assert r.status_code == 200
     assert "Copied" in r.text and "Mix" in r.text       # row re-rendered, still present
     assert store.playlists.get_playlist(pid) is not None
-    assert target.created == [("PL_NEW_0", "Mix", "Copied by TuneConsole")]
+    assert len(target.created) == 1
+    assert target.created[0][:2] == ("PL_NEW_0", "Mix")
+    assert target.created[0][2].startswith("Copied by TuneConsole\nTuneConsole mirror ")
     assert target.added == [("PL_NEW_0", ["v1"])]
     assert source.deleted == []
     copy, = [p for p in store.playlists.get_playlists() if p.account_id == i2]
@@ -56,6 +58,34 @@ def test_move_run_same_identity_shows_inline_error(store):
     r = c.post("/move/run", data={"playlist": pid, "target_identity": i1})
     assert r.status_code == 200
     assert "same" in r.text.lower() and "move-row" in r.text   # error re-rendered in the row
+
+
+def test_move_without_exact_tracks_reports_inline_and_creates_no_empty_playlist(store, tmp_path):
+    from yt_playlist.library.local_music import file_revision
+
+    source_account, target_account, source = _two_identity_move(store)
+    path = tmp_path / 'only-local.mp3'
+    path.write_bytes(b'local audio fixture')
+    store.tracks.publish_local_music({'folders': {str(tmp_path): {'available': True}},
+        'files': {'only-local': {'root': str(tmp_path), 'file': path.name,
+                                 'revision': file_revision(path.stat()), 'title': 'Only local',
+                                 'artist': 'X', 'duration': 180, 'tagged': True}}}, 1)
+    local = store.conn.execute('SELECT id,recording_id FROM track_sources WHERE local_id=?',
+                               ('only-local',)).fetchone()
+    saved = store.playlists.device_playlist(source)
+    occurrence = saved['entries'][0]
+    store.playlists.edit_device_playlist(source, saved['content_hash'], 'remove',
+                                         occurrence=occurrence['id'])
+    saved = store.playlists.device_playlist(source)
+    store.playlists.edit_device_playlist(source, saved['content_hash'], 'append', added=[
+        (local['id'], local['recording_id'], None, 'local', None)])
+    destination = FakeClient()
+    with _client(store, lambda: {source_account: FakeClient(), target_account: destination}) as client:
+        response = client.post('/move/run', data={'playlist': source, 'target_identity': target_account})
+    assert response.status_code == 200
+    assert 'no exact YouTube tracks' in response.text
+    assert destination.created == []
+    assert store.playlists.get_playlist(source) is not None
 
 
 def test_move_run_gone_playlist_drops_row(store):

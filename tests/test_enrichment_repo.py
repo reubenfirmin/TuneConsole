@@ -1,48 +1,52 @@
 """EnrichmentRepo: log rows, conflict upsert/reopen rule, resolution overwrite, scoped queries."""
 import json
+from tests.metadata_provenance_support import provider_result
 
 
 def _track(store, title="Hyperballad", artist="Bjork", genre=None, year=None):
     tid = store.tracks.upsert_track("v_" + title, title, artist, None, 200)
     if genre or year:
         store.enrichment.apply_provider_fields(tid, 'musicbrainz', {'genre': genre, 'year': year})
+        provider_result(store, tid, 'musicbrainz', {'genre': genre, 'year': year})
+    if genre:
+        store.tracks.set_track_genre(tid, genre)
     return tid
 
 
 def test_log_enrichment_rows(store):
     tid = _track(store)
-    ingestion = list(map(tuple, store.conn.execute('SELECT id,provider,field,value FROM enrichment_log '
-                                                   'WHERE track_id=? ORDER BY id', (tid,))))
-    assert {('youtube', 'title', 'Hyperballad'), ('youtube', 'artist', 'Bjork')} <= {
-        row[1:] for row in ingestion}
+    recording = store.tracks.catalog_subject(tid)['recording_id']
+    ingestion = list(map(tuple, store.conn.execute('SELECT source,field,value FROM recording_metadata_history '
+                                                   'WHERE recording_id=? ORDER BY id', (recording,))))
+    assert {('youtube', 'title', 'Hyperballad'), ('youtube', 'artist', 'Bjork')} <= set(ingestion)
     other = _track(store, title='Other')
-    store.enrichment_state.log_enrichment(tid, "run1", "musicbrainz", "genre", "Electronic", now=1.0)
-    store.enrichment_state.log_enrichment(tid, "run1", "discogs", "genre", "Art Pop", now=1.0)
-    store.enrichment_state.log_enrichment(other, 'run1', 'lastfm', 'genre', 'Rock', now=1.0)
-    store.enrichment_state.log_enrichment(tid, 'another-run', 'lastfm', 'genre', 'Jazz', now=2.0)
-    rows = store.conn.execute("SELECT provider, field, value,created_at,input_video_id,field_scope FROM enrichment_log "
-                              "WHERE track_id=? AND run_id=? ORDER BY id", (tid, 'run1')).fetchall()
-    assert [(r["provider"], r["field"], r["value"]) for r in rows] == [
-        ("musicbrainz", "genre", "Electronic"), ("discogs", "genre", "Art Pop")]
-    assert all((r['created_at'], r['input_video_id'], r['field_scope']) ==
-               (1.0, 'v_Hyperballad', 'recording') for r in rows)
-    assert list(map(tuple, store.conn.execute('SELECT id,provider,field,value FROM enrichment_log '
-        'WHERE track_id=? AND provider=? ORDER BY id', (tid, 'youtube')))) == ingestion
+    provider_result(store, tid, 'musicbrainz', {'genre': 'Electronic'}, run_id='run1')
+    provider_result(store, tid, 'discogs', {'genre': 'Art Pop'}, run_id='run1')
+    provider_result(store, other, 'lastfm', {'genre': 'Rock'}, run_id='run1')
+    provider_result(store, tid, 'lastfm', {'genre': 'Jazz'}, run_id='another-run', now=2)
+    states = store.enrichment_state.enrichment_provider_state(recording)
+    assert {name: row['fields'] for name, row in states.items()} == {
+        'musicbrainz': {'genre': 'Electronic'}, 'discogs': {'genre': 'Art Pop'}, 'lastfm': {'genre': 'Jazz'}}
+    assert states['musicbrainz']['run_id'] == states['discogs']['run_id'] == 'run1'
+    assert states['lastfm']['run_id'] == 'another-run'
+    assert states['musicbrainz']['at'] == 1 and states['lastfm']['at'] == 2
+    assert list(map(tuple, store.conn.execute('SELECT source,field,value FROM recording_metadata_history '
+        "WHERE recording_id=? AND source='youtube' ORDER BY id", (recording,)))) == ingestion
 
 
 def test_genre_provenance_returns_latest_value_per_provider_and_current(store):
     tid = _track(store, genre="Art Pop")
-    store.enrichment_state.log_enrichment(tid, "run1", "lastfm", "genre", "Electronic", now=1.0)
-    store.enrichment_state.log_enrichment(tid, "run2", "lastfm", "genre", "Art Pop", now=2.0)
-    store.enrichment_state.log_enrichment(tid, "run2", "discogs", "genre", None, now=2.0)
+    provider_result(store, tid, 'lastfm', {'genre': 'Electronic'}, now=1, run_id='run1')
+    provider_result(store, tid, 'lastfm', {'genre': 'Art Pop'}, now=2, run_id='run2')
+    provider_result(store, tid, 'discogs', {'genre': None}, now=2, run_id='run2')
 
     result = store.enrichment_reports.genre_provenance(tid)
 
     assert result["current"] == "Art Pop"
-    assert result["candidates"] == [
-        {"provider": "musicbrainz", "value": "Art Pop"},
-        {"provider": "lastfm", "value": "Art Pop"},
+    assert sorted(result['candidates'], key=lambda row: row['provider']) == [
         {"provider": "discogs", "value": ""},
+        {"provider": "lastfm", "value": "Art Pop"},
+        {"provider": "musicbrainz", "value": "Art Pop"},
     ]
 
 
@@ -66,9 +70,13 @@ def test_upsert_conflict_then_resolve_overwrites_column(store):
     # canonical column overwritten...
     assert store.conn.execute("SELECT genre FROM catalog_tracks WHERE id=?", (tid,)).fetchone()["genre"] == "Art Pop"
     # ...and the conflict marked resolved
-    row = store.conn.execute("SELECT resolved, resolved_value FROM enrichment_conflict "
+    row = store.conn.execute("SELECT id,resolved FROM enrichment_conflict "
                              "WHERE track_id=? AND field=?", (tid, "genre")).fetchone()
-    assert row["resolved"] == 1 and row["resolved_value"] == "Art Pop"
+    assert row['resolved'] == 1
+    head = next(row for row in store.enrichment.repository.conflict_inputs(tid)['conflicts'] if row['field'] == 'genre')
+    document = store.enrichment.files.read('conflicts', (head['id'],), head['revision'],
+                                          reference=head['evidence']['file'])
+    assert document['resolution'][1] == 'Art Pop'
 
 
 def test_resolved_conflict_stays_resolved_on_same_rerun(store):
@@ -82,7 +90,7 @@ def test_resolved_conflict_stays_resolved_on_same_rerun(store):
                               (tid, "genre")).fetchone()["resolved"] == 1
 
 
-def test_resolved_conflict_reopens_on_new_value(store):
+def test_user_resolved_conflict_keeps_choice_and_retains_new_value(store):
     tid = _track(store)
     store.enrichment.upsert_conflict(tid, "genre", [{"provider": "musicbrainz", "value": "Electronic"},
                                          {"provider": "discogs", "value": "Art Pop"}])
@@ -90,7 +98,9 @@ def test_resolved_conflict_reopens_on_new_value(store):
     store.enrichment.upsert_conflict(tid, "genre", [{"provider": "musicbrainz", "value": "Electronic"},
                                          {"provider": "lastfm", "value": "Trip Hop"}])  # new option
     assert store.conn.execute("SELECT resolved FROM enrichment_conflict WHERE track_id=? AND field=?",
-                              (tid, "genre")).fetchone()["resolved"] == 0
+                              (tid, "genre")).fetchone()["resolved"] == 1
+    assert store.tracks.get_track_enrichment(tid)[0] == 'Art Pop'
+    assert {'provider': 'lastfm', 'value': 'Trip Hop'} in store.enrichment_reports.genre_provenance(tid)['candidates']
 
 
 def test_conflict_count_and_list_scoped_to_playlist(store):
@@ -116,14 +126,14 @@ def test_resolve_conflict_rejects_unknown_field(store):
 
 def test_conflict_current_value_keeps_historical_provider_evidence(store):
     tid = _track(store, genre="Electronic")
-    store.enrichment_state.log_enrichment(tid, "old-run", "lastfm", "genre", "Electronic")
+    provider_result(store, tid, 'lastfm', {'genre': 'Electronic'}, run_id='old-run')
     store.enrichment.upsert_conflict(tid, "genre", [{"provider": "lastfm", "value": "Rock"},
                                          {"provider": "discogs", "value": "Pop"}])
     conflict = store.enrichment_reports.enrichment_conflict_detail(tid, "genre")
     current, *alternatives = conflict["options"]
     assert current["value"] == "Electronic" and current["current"]
     assert current["providers"] == ["musicbrainz", "lastfm"]
-    assert current["source_note"] == ""
+    assert current["source_note"] == "Your choice"
     assert [o["value"] for o in alternatives] == ["Rock", "Pop"]
 
 

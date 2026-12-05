@@ -1,11 +1,13 @@
 """Coordinate collection workflows and compose album and artist views."""
 from yt_playlist.core import collection_views as views, collection_policy as policy
 from yt_playlist.core.metadata_contract import clock
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class Collection:
-    def __init__(self, repository, albums, aliases):
+    def __init__(self, repository, albums, aliases, *, first_sounds=None):
         self.repository, self.albums, self.aliases = repository, albums, aliases
+        self.first_sounds = first_sounds
 
     def taste_album_contexts(self, *, include_browse=()):
         return views.taste_album_contexts(self.repository.taste_album_inputs(), include_browse)
@@ -18,6 +20,7 @@ class Collection:
         titles = {policy.album_title(title) for title in titles}
         return [row for row in self.repository.album_title_rows() if policy.album_title(row['title']) in titles] if titles else []
 
+    @finalizer
     def claim_album_alias_check(self, first, second, now):
         first, second = sorted((first, second))
         return first != second and self.repository.claim_album_alias_check(first, second, now,
@@ -29,15 +32,16 @@ class Collection:
     def album_listening_summary(self, browse_ids):
         return self.repository.album_listening_summary(browse_ids)
 
-    def collection_albums(self):
-        return views.collection_albums(self.repository.collection_album_inputs())
+    def collection_albums(self, *, playable_only=False):
+        return views.collection_albums(self.repository.collection_album_inputs(playable_only=playable_only))
 
-    def collection_artists(self):
-        return views.collection_artists(self.repository.collection_artist_inputs())
+    def collection_artists(self, *, playable_only=False):
+        return views.collection_artists(self.repository.collection_artist_inputs(playable_only=playable_only))
 
     def artist_albums(self, artist, browse_id=None):
         return views.artist_albums(self.repository.artist_album_inputs(artist, browse_id))
 
+    @finalizer
     def cache_album_tracklist(self, browse_id, title, artist, thumbnail, keys, *, video_ids=None,
                               entries=None, credits=None, year=None, album_type=None):
         keys, entries = list(keys), list(entries) if entries is not None else None
@@ -52,7 +56,9 @@ class Collection:
             if entries is None and video_ids:
                 self.repository.store_album_share(album_id, browse_id, title, video_ids)
             self._collect_tracklists(browse_id)
+            self.repository.reconcile_local_albums(now)
 
+    @finalizer
     def cache_partial_album(self, browse_id, title, artist, thumbnail, entries, *, expected_count=None):
         entries = list(entries)
         album_id = self.albums.observe(browse_id, title=title, artist=artist, thumbnail=thumbnail, rank=1)
@@ -88,7 +94,10 @@ class Collection:
             self.repository.reset_saved_album_observations()
             for identity in ids:
                 self.repository.save_album_membership(identity, None)
+        if self.first_sounds is not None:
+            self.first_sounds(clock(None))
 
+    @finalizer
     def replace_saved_album_snapshots(self, snapshots, *, expected_revisions=None, now=None):
         at = clock(now)
         accepted = policy.accepted_snapshots(snapshots, self.repository.snapshot_inputs(snapshots), expected_revisions)
@@ -102,7 +111,9 @@ class Collection:
                 self.repository.store_snapshot_observation(identity, at)
             if accepted and self.repository.all_active_albums_synced():
                 self.repository.delete_album_memberships(None)
-            return set(accepted)
+        if self.first_sounds is not None:
+            self.first_sounds(at)
+        return set(accepted)
 
     def saved_album_ids(self, *, browse_ids=None):
         return self.repository.saved_album_ids(browse_ids=browse_ids)
@@ -110,6 +121,7 @@ class Collection:
     def album_id(self, browse_id):
         return self.repository.album_id(browse_id)
 
+    @finalizer
     def ensure_album_identity(self, browse_id):
         return self.repository.ensure_album_identity(browse_id)
 
@@ -122,9 +134,11 @@ class Collection:
     def album_alias_revision(self):
         return self.repository.album_alias_revision()
 
+    @finalizer
     def observe_album_representation(self, browse_id, album, *, now=None):
         return self.aliases.observe(browse_id, album, now=now)
 
+    @finalizer
     def add_saved_album(self, album, *, account_id=None):
         identity = self._observe_saved_album(album)
         with self.repository.membership_transaction():
@@ -132,6 +146,8 @@ class Collection:
             if account_id is None:
                 self.repository.reset_saved_album_observations()
             self.repository.save_album_membership(identity, account_id)
+        if self.first_sounds is not None:
+            self.first_sounds(clock(None))
 
     def _observe_saved_album(self, data):
         return self.albums.observe(data['browse'], title=data.get('title'), artist=data.get('artist'),
@@ -139,6 +155,9 @@ class Collection:
 
     def remove_saved_album(self, browse_id, *, account_id=None):
         return self.repository.remove_saved_album(browse_id, account_id=account_id)
+
+    def set_local_album_saved(self, browse_id, saved, *, now):
+        return self.repository.set_local_album_saved(browse_id, saved, now=now)
 
     def get_saved_albums(self, *, account_id=None):
         return self.repository.get_saved_albums(account_id=account_id)

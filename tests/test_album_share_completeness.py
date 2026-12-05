@@ -28,11 +28,19 @@ def _materialize(store):
     remember_album(store, "MPRE", _album())
 
 
+def _exported_videos(response):
+    prefix = "https://music.youtube.com/watch?v="
+    header, *urls = response.text.splitlines()
+    assert header == '# TuneConsole album: MPRE'
+    assert all(line.startswith(prefix) for line in urls)
+    return [line.removeprefix(prefix) for line in urls]
+
+
 def test_saved_metadata_and_incidental_tracks_require_a_full_live_read(store):
     store.tracks.upsert_track("v1", "First", "Artist", "Album", 200, album_browse_id="MPRE")
     response = _client(store, _album()).get("/album/MPRE/share.txt")
     assert response.status_code == 200
-    assert [line.rsplit("=", 1)[1] for line in response.text.splitlines()] == ["v2", "v1", "v2"]
+    assert _exported_videos(response) == ["v2", "v1", "v2"]
 
 
 def test_complete_cached_export_preserves_order_duplicates_and_supports_offline(store):
@@ -41,7 +49,7 @@ def test_complete_cached_export_preserves_order_duplicates_and_supports_offline(
     _materialize(store)
     response = _client(store).get("/album/MPRE/share.txt")
     assert response.status_code == 200
-    assert [line.rsplit("=", 1)[1] for line in response.text.splitlines()] == ["v2", "v1", "v2"]
+    assert _exported_videos(response) == ["v2", "v1", "v2"]
     assert "attachment" in response.headers["content-disposition"]
 
 
@@ -62,12 +70,12 @@ def test_failed_or_incomplete_live_read_never_downloads_a_partial_file(store, pr
     response = _client(store, None if problem == "offline" else album).get("/album/MPRE/share.txt")
     assert response.status_code == 503
     assert "content-disposition" not in response.headers
-    assert "try" in response.json()["detail"].lower()
+    assert response.content == b''
     assert store.collection.cached_album_share("MPRE") is None
 
 
 def test_materialization_boundary_remains_required_even_with_an_ordered_snapshot(store):
-    from yt_playlist.core import album_tracklists
+    from yt_playlist.repos import album_tracklists
 
     _materialize(store)
     assert store.collection.cached_album_share("MPRE") is not None
@@ -76,7 +84,7 @@ def test_materialization_boundary_remains_required_even_with_an_ordered_snapshot
     with store.conn:
         tracklist = album_tracklists.begin(store.conn, store.collection.album_id('MPRE'),
                                           'MPRE', expected_count=3)
-        entry = store.conn.execute("SELECT id FROM track_sources WHERE video_id='v2'").fetchone()[0]
+        entry = store.tracks.track_ids_for_videos(['v2'])['v2']
         album_tracklists.occurrence(store.conn, tracklist, entry_id=entry, position=0)
         album_tracklists.occurrence(store.conn, tracklist, raw_source_ref='unmaterialized-video',
                                    captured_title='First', captured_credit='Artist', position=1)
@@ -88,12 +96,12 @@ def test_materialization_boundary_remains_required_even_with_an_ordered_snapshot
 
 def test_complete_published_sources_remain_shareable_without_library_membership(store):
     _materialize(store)
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE library_origin IS NOT NULL')
+    for video in ('v1', 'v2'):
+        assert store.tracks.remove_song_library_membership(video)
     assert not store.collection.is_album_tracklist_complete('MPRE')
     response = _client(store).get('/album/MPRE/share.txt')
     assert response.status_code == 200
-    assert [line.rsplit('=', 1)[1] for line in response.text.splitlines()] == ['v2', 'v1', 'v2']
+    assert _exported_videos(response) == ['v2', 'v1', 'v2']
 
 
 def test_a_new_full_but_unshareable_tracklist_invalidates_the_previous_export(store):

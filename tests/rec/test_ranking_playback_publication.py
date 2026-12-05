@@ -13,7 +13,8 @@ from tests.derived_rating_support import seed_dislike
 from tests.genre_catalog_support import bound_catalog
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
-from yt_playlist.core import listening, recommendation_chunks
+from yt_playlist.repos import listening_writes as listening
+from yt_playlist.repos import recommendation_chunks
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.store import Store
 from yt_playlist.rec import (candidate_refresh, discover, home_prepared,
@@ -33,7 +34,6 @@ def ranker_library(tmp_path, playback_schema, record_property, monkeypatch):
     # Maintenance and the full policy/input fingerprint have independent
     # owners. Keep genuine policy identities, file staging and publication.
     monkeypatch.setattr(measurement, 'maintain_storage', lambda *args: True)
-    monkeypatch.setattr(measurement, 'serving_policy', completed_policy)
     monkeypatch.setattr(candidate_refresh, 'prepared_settings',
                         lambda reader, now: {'rec_candidate_preferences': 'captured-ranker-inputs'})
     store = Store(tmp_path / 'rankers.db')
@@ -99,16 +99,14 @@ def playback_library(store):
     store.rec_model.replace_rec_content_vectors([
         ('song 000|artist 0', np.array([1., 0.], dtype=np.float32).tobytes())])
     bundle, fresh = completed_rankings(store)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(measurement, 'serving_policy', completed_policy)
-        publish_bundles(store, bundle, now=2000, fresh=fresh)
+    publish_bundles(store, bundle, now=2000, fresh=fresh)
     assert store.recommendations.page('home', 'all', 'temporal')
     assert store.recommendations.page('home', 'all', 'wheelhouse')
     assert store.recommendations.page('fresh', 'all', 'fresh')
 
 
-def completed_rankings(reader, now=None, policies=None):
-    """Small lower-layer result; real catalog, policy and publication owners."""
+def completed_rankings(reader, now=None):
+    """Small lower-layer result; real catalog and publication owners."""
     keys = ['song 000|artist 0', 'song 010|artist 10']
     tracks = reader.rec_query.tracks_by_keys(keys)
     fresh = [{'key': 'new song 0|new artist 0', 'video_id': 'new0',
@@ -117,15 +115,7 @@ def completed_rankings(reader, now=None, policies=None):
     lanes = {'wheelhouse': [{'key': keys[0], **tracks[keys[0]]}],
              'temporal': [{'key': keys[1], **tracks[keys[1]], 'year': '1990'}],
              'fresh': fresh}
-    if policies is not None:
-        lanes = {lane: policies.stamp(items, lane) for lane, items in lanes.items()}
     return {'all': lanes, '_meta': {'full_pools': True}}, lanes['fresh']
-
-
-def completed_policy(reader, now, ranker='lane', *, mix_tape_listening=None):
-    # Fingerprinting every model and listening signal belongs to measurement's
-    # own tests. Keep real policy identities, files and publication here.
-    return 'fixture', {'ranker': ranker, 'source': 'playback-publication-fixture'}
 
 
 @pytest.fixture(scope='module')
@@ -142,7 +132,6 @@ def library(tmp_path, playback_schema, monkeypatch):
     # Policy retirement has its own real maintenance owners in
     # test_policy_storage; it is below this coordination check.
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', completed_rankings)
-    monkeypatch.setattr(measurement, 'serving_policy', completed_policy)
     monkeypatch.setattr(measurement, 'maintain_storage', lambda *args, **kwargs: True)
     # Captured preference fingerprints have independent coverage in
     # test_candidate_refresh. These checks own publication and its schema fence.
@@ -226,9 +215,9 @@ def test_bundle_publication_keeps_one_coherent_generation_during_playback(
     calculate = mode_inputs._calculate_bundles
     captured = []
 
-    def calculate_while_playing(reader, now, policies):
+    def calculate_while_playing(reader, now):
         before = evidence(reader)
-        result = calculate(reader, now, policies)
+        result = calculate(reader, now)
         playback_change(library, change)
         # Calculation retains the same pinned evidence, including after writes.
         assert evidence(reader) == before
@@ -318,8 +307,8 @@ def test_captured_rankings_finish_despite_input_changes_but_preserve_the_schema_
     calculate = mode_inputs._calculate_bundles
     old_heads = library.recommendations.heads()
 
-    def superseded(reader, now, policies):
-        result = calculate(reader, now, policies)
+    def superseded(reader, now):
+        result = calculate(reader, now)
         playback_change(library, 'live')
         if change == 'feedback':
             seed_dislike(library, 'song 000|artist 0', until=None, now=now)
@@ -405,8 +394,7 @@ def test_real_rankers_finish_from_pinned_inputs_while_playback_arrives(ranker_li
         try:
             with library.read_snapshot() as snapshot:
                 before = evidence(snapshot.store)
-                policies = measurement.PoolPolicies(snapshot.store, 2000)
-                result, fresh = mode_inputs._calculate_bundles(snapshot.store, 2000, policies)
+                result, fresh = mode_inputs._calculate_bundles(snapshot.store, 2000)
                 assert evidence(snapshot.store) == before
         finally:
             stopped.set()
@@ -415,37 +403,38 @@ def test_real_rankers_finish_from_pinned_inputs_while_playback_arrives(ranker_li
     record_property('thread_cpu_seconds', time.thread_time() - cpu)
     record_property('live_events', len(writes))
     assert result is not None and result['all']['wheelhouse']
-    assert result['all']['temporal'] and result['all']['fresh']
+    assert result['all']['explore'] and result['all']['fresh']
+    assert 'temporal' not in result['all']
     assert fresh == result['all']['fresh']
     version = membership[key]
-    assert result[version]['wheelhouse'] and result[version]['temporal']
+    assert version not in result
+    assert key in result['_radio']['members']['all']
     assert not library.recommendations.heads()
     assert not library.conn.in_transaction
     assert not library.conn.execute('PRAGMA foreign_key_check').fetchall()
     assert ranked and len(writes) == 2
-    assert [row[0] for row in library.conn.execute(
-        'SELECT played_at FROM play_events WHERE played_at>=150000 ORDER BY played_at')] == [150000, 236400]
+    assert [row['played_at'] for row in library.history.play_events_since(150000)] == [150000, 236400]
     # Typed publication while listening changes is owned above by
     # test_bundle_publication_keeps_one_coherent_generation_during_playback.
 
 
-def test_published_rankings_apply_later_explicit_suppression(ranker_library, monkeypatch):
+def test_published_rankings_retain_rows_after_later_explicit_suppression(ranker_library, monkeypatch):
     from yt_playlist.rec.eligibility import home_exclusions
 
     library = ranker_library
     account = library.accounts.get_accounts()[0].id
     played = library.tracks.identity_key_for_video('v1')
 
-    def captured_rankings(reader, now, policies):
+    def captured_rankings(reader, now):
         listening_before = evidence(reader)
         keys = [f'song {index:03}|artist {index}' for index in range(9)]
         tracks = reader.rec_query.tracks_by_keys(keys)
         fresh = reader.discovery.discovered_tracks_by_keys(['new song|new artist'])
-        lanes = {lane: policies.stamp([{'key': key, **tracks[key]} for key in keys], lane)
+        lanes = {lane: [{'key': key, **tracks[key]} for key in keys]
                  for lane in ('wheelhouse', 'temporal')}
         discovery = fresh['new song|new artist']
-        lanes['fresh'] = policies.stamp([{'key': 'new song|new artist', **{
-            name: discovery.get(name) for name in ('video_id', 'title', 'artist', 'album', 'genre', 'year')}}], 'fresh')
+        lanes['fresh'] = [{'key': 'new song|new artist', **{
+            name: discovery.get(name) for name in ('video_id', 'title', 'artist', 'album', 'genre', 'year')}}]
         for at in (150000, 236400):
             library.history.record_play_event(account, played, 'v1', at)
         assert evidence(reader) == listening_before
@@ -459,19 +448,14 @@ def test_published_rankings_apply_later_explicit_suppression(ranker_library, mon
     assert library.recommendations.head('home')['id'] == library.recommendations.head('fresh')['id']
     assert [row['key'] for row in library.recommendations.page('home', 'all', 'temporal')] == [
         row['key'] for row in result['all']['temporal']]
-    assert [row[0] for row in library.conn.execute(
-        'SELECT played_at FROM play_events WHERE played_at>=150000 ORDER BY played_at')] == [150000, 236400]
-    # A later explicit verdict still takes effect against the published pool.
-    with library.read_view() as reader:
-        before = mode_surfaces.assemble_cards(reader, 2001, 0)
-    assert before
-    excluded = before[0]['tracks'][0]['key']
+    assert [row['played_at'] for row in library.history.play_events_since(150000)] == [150000, 236400]
+    # A later explicit verdict is enforced at serving while the published
+    # pool remains intact. Current group-card suppression is tested separately.
+    excluded = result['all']['wheelhouse'][0]['key']
     seed_dislike(library, excluded, until=None, now=2001)
     with library.read_view() as reader:
         assert excluded in home_exclusions(reader, {excluded}, 2001)
-        after = mode_surfaces.assemble_cards(reader, 2001, 0)
-    assert after
-    assert excluded not in {item['key'] for card in after for item in card['tracks']}
+    assert excluded in {item['key'] for item in library.recommendations.page('home', 'all', 'wheelhouse')}
     assert library.recommendations.page('home', 'all', 'temporal')
     assert not library.conn.in_transaction
     assert not library.conn.execute('PRAGMA foreign_key_check').fetchall()

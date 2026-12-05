@@ -153,7 +153,7 @@ def test_genre_songs_keeps_the_search_term_as_the_genre():
 def test_a_genre_resolves_to_its_top_artists_then_their_youtube_tracks(monkeypatch):
     """A genre input goes through the music databases, not a YouTube text search: ask who plays the
     genre, then ask YouTube for those artists' biggest tracks. Searching YouTube for a genre STRING
-    returns mixes, karaoke and "top 100" uploads."""
+    returns mixes, karaoke and "top 100" YouTube videos."""
     monkeypatch.setattr(candidates, "genre_artists",
                         lambda store, genre, decade=None, limit=12: ["Weezer", "Pixies"])
     monkeypatch.setattr(candidates, "artist_songs",

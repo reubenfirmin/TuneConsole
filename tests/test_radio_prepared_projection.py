@@ -7,13 +7,14 @@ import json
 import pytest
 
 from tests.conftest import seed_catalog_track
-from tests.group_support import publish, recordings
+from tests.group_support import publish_current as publish, recordings
+from yt_playlist.repos import live_group_queries
 from tests.recommendation_support import publish_bundles
 from tests.test_radio_catalog import catalog_track, seed  # noqa: F401 - real prepared-mode fixture
 from yt_playlist.core import json_cache
 from yt_playlist.rec import (embedding_vectors, musical_character, musical_profiles, radio_candidate_inputs,
-                             radio_candidates, radio_tuning)
-from yt_playlist.rec.stored_radio import PreparedRadio
+                             radio_candidates, radio_tuning, group_roots)
+from yt_playlist.rec.stored_radio import PreparedRadio, initial_pool
 from yt_playlist.repos.recommendation_publications import RecommendationPublicationsRepo
 from yt_playlist.core.proposal_codec import encode_proposals
 
@@ -42,7 +43,7 @@ def _original_pool(bucket, mid, blocked, muted, comfort):
     pool, seen = [], set()
     for group in zip_longest(*rows):
         for item in group:
-            if not item or not item.get('video_id') or item['key'] in seen | blocked:
+            if not item or item['key'] in seen | blocked:
                 continue
             if (item.get('artist') or '').casefold() in muted:
                 continue
@@ -57,66 +58,40 @@ def _original_pool(bucket, mid, blocked, muted, comfort):
     return (reserve + [t for t in pool if t['key'] not in used])[:radio_candidates.CLUSTER_POOL_LIMIT]
 
 
-@pytest.mark.parametrize('format', ['plain', 'v1', 'v2'])
+@pytest.mark.parametrize('lanes', ['all', 'no-fresh', 'fresh-only'])
 @pytest.mark.parametrize('comfort', [0, .5, 1])
-def test_projected_lookahead_matches_original_order_quota_and_profiles(monkeypatch, format, comfort):
+def test_live_lookahead_matches_original_order_quota_and_profiles(lanes, comfort):
     bundles = _bundles()
+    if lanes == 'no-fresh':
+        bundles['1'].pop('fresh')
+    elif lanes == 'fresh-only':
+        bundles['1'] = {'fresh': bundles['1']['fresh']}
     original = deepcopy(bundles)
-    if format == 'plain':
-        encoded = json.dumps(bundles)
-    elif format == 'v1':
-        encoded = json.dumps({json_cache.MARKER: json_cache.LEGACY_FORMAT,
-                              'json': json_cache._pack(json.dumps(bundles))})
-    else:
-        encoded = encode_proposals('mode_bundles', bundles)
-        assert json.loads(encoded)[json_cache.MARKER] == json_cache.FORMAT
     blocked, muted = {'song-1', 'song-7', 'song-102'}, {'muted'}
     expected = {mid: _original_pool(bundles[mid], mid, blocked, muted, comfort) for mid in ('1', '2')}
-    restore, restored = json_cache._restore_profiles, []
-
-    def observed(value, profiles):
-        if isinstance(value, dict) and 'musical' in value:
-            restored.append(value['key'])
-        return restore(value, profiles)
-
-    monkeypatch.setattr(json_cache, '_restore_profiles', observed)
-    decoded = json_cache.decode(encoded, project=lambda value: radio_candidate_inputs.initial_projection(
-        value, {'1': {}, '2': {}}, 'space', 'basis', blocked, muted, comfort))
-    assert {mid: decoded[mid]['_radio_pool'] for mid in ('1', '2')} == expected
-    fresh = [track for track in original['all']['fresh'] if track['video_id']
-             and track['key'] not in blocked and track['artist'].casefold() not in muted]
-    assert decoded['all'] == {'fresh': fresh[:radio_candidates.CLUSTER_POOL_LIMIT]}
-    for key in ('_meta', '_ppr', '_radio'):
-        assert decoded[key] == original[key]
-    if format == 'v2':
-        assert len(restored) == sum(map(len, expected.values())) + len(decoded['all']['fresh'])
-    decoded['1']['_radio_pool'][0]['musical']['provenance'][1]['recording'] = 'changed'
-    assert decoded['2']['_radio_pool'] == expected['2']
+    actual = {mid: initial_pool(bundles[mid], mid, blocked, muted, comfort) for mid in ('1', '2')}
+    assert actual == expected
     assert bundles == original
-    # A projection never truncates or rewrites the stored complete collections.
-    assert json_cache.decode(encoded) == original
 
 
 @pytest.mark.parametrize('catalog', ['matching', 'stale', 'wrong-space', 'missing'])
-def test_empty_mode_keeps_indexed_refill_or_the_complete_cold_fallback(catalog):
-    bundles = _bundles()
-    bundles['1'] = {}
+def test_empty_published_ranks_keep_the_real_catalog_fallback(store, seed, catalog):
+    bundles = {'all': {}, '_radio': {'generation': store.rec_model.recording_state().generation,
+                                    'space': embedding_vectors.content_space_id(store),
+                                    'members': {}}}
     if catalog == 'stale':
         bundles['_radio']['generation'] = 'old'
     elif catalog == 'wrong-space':
         bundles['_radio']['space'] = 'old'
     elif catalog == 'missing':
         bundles.pop('_radio')
-    decoded = json_cache.decode(encode_proposals('mode_bundles', bundles),
-        project=lambda value: radio_candidate_inputs.initial_projection(
-            value, {'1': {}}, 'space', 'basis', set(), set(), .5))
-    assert decoded['1']['_radio_pool'] == []
-    if catalog == 'matching':
-        assert decoded['all'] == {'fresh': [track for track in bundles['all']['fresh'] if track['video_id']][
-            :radio_candidates.CLUSTER_POOL_LIMIT]}
-        assert decoded['_radio']['members'] == bundles['_radio']['members']
-    else:
-        assert decoded['all'] == bundles['all']
+    publish_bundles(store, bundles)
+    candidates = radio_candidates.RadioCandidates(store, 1000)
+    try:
+        assert [track['key'] for track in candidates.pools['local']] == [seed['key']]
+        assert candidates.next_track([candidates.by_key[seed['key']]]) is None
+    finally:
+        candidates.close()
 
 
 @pytest.mark.parametrize('comfort,spaces', [(0, 'match'), (.5, 'match'), (1, 'match'),
@@ -133,16 +108,14 @@ def test_typed_reserves_load_on_demand_in_original_order(store, monkeypatch, com
         track.pop('description')
         seed_catalog_track(store, track['key'], track['title'], track['artist'], video_id=track['video_id'],
                            genre=track['genre'])
-    head = publish(store, [replace(recording, key=key) for key, recording in zip(tracks, corpus)])
-    membership = store.taste_groups.leaf_members(head['generation'])
+    publish(store, [replace(recording, key=key) for key, recording in zip(tracks, corpus)])
+    membership = live_group_queries.member_keys(store.conn)
     modes = sorted(set(membership.values()))
     assert len(modes) == 2
     del bundles['1'], bundles['2']
-    for mode in modes:
-        bundles[mode] = {lane: [track for track in items if membership[track['key']] == mode]
-                         for lane, items in bundles['all'].items()}
+    del bundles['all']['temporal']
     bundles['_ppr'] = {mode: [key for key in tracks if membership[key] == mode] for mode in modes}
-    bundles['_radio']['members'] = {} if spaces == 'home-only' else bundles['_ppr']
+    bundles['_radio']['members'] = {} if spaces == 'home-only' else {'all': list(tracks)}
     profile = musical_character.compact(musical_profiles.resolve([], overrides={'intensity': .7}))
     for track in bundles['all']['wheelhouse']:
         track['musical'] = profile
@@ -165,26 +138,20 @@ def test_typed_reserves_load_on_demand_in_original_order(store, monkeypatch, com
     monkeypatch.setattr(RecommendationPublicationsRepo, 'candidate_rows', observed_pages)
     capture = PreparedRadio.capture_inputs
 
-    def unprojected(self, reader, modes, space, generation, blocked, muted, comfort, *, adaptive=False):
-        if spaces in ('retained', 'changed'):
-            space = published_space
-        result, _displays, _pools = capture(self, reader, modes, space, generation, blocked, muted, comfort)
+    def unprojected(self, reader, modes, blocked, muted, comfort):
+        result = capture(self, reader, modes, blocked, muted, comfort)
+        result.pop('_lazy_modes', None)
         for mode in modes:
             bucket = {}
-            for lane in ('wheelhouse', 'explore', 'comfort', 'temporal', 'fresh'):
-                rows, after = [], -1
-                while True:
-                    page = reader.recommendations.candidate_page('home', mode, lane,
-                        generation=self.generation, after=after, limit=128)
-                    rows.extend(page['tracks'])
-                    after = page['after']
-                    if page['exhausted']:
-                        break
-                bucket[lane] = rows
+            for lane in ('wheelhouse', 'explore', 'comfort', 'fresh'):
+                pool = reader.recommendations.pool('home', 'all', lane, generation=self.generation)
+                count = pool['eligible_count'] if pool else 0
+                bucket[lane] = (reader.recommendations.candidate_page('home', 'all', lane,
+                    generation=self.generation, after=-1, limit=count, group_key=mode)['tracks'] if count else [])
             result[mode] = bucket
         # The reference constructor receives complete hydrated lanes from the pinned
         # reader, rather than the bounded pools selected by the production capture.
-        return result, [], []
+        return result
 
     projected = radio_candidates.RadioCandidates(store, 1000, tuning)
     original = None
@@ -194,7 +161,7 @@ def test_typed_reserves_load_on_demand_in_original_order(store, monkeypatch, com
         projected._initial_track_group_pool(modes[0])
         assert batches and all(len(batch) <= 16 for batch in batches)
         assert len(batches) < sum(len(batch) for batch in batches), 'Initial lanes must share catalog hydration'
-        assert {selection[0] for batch in batches for selection in batch} == {modes[0]}
+        assert {selection[0] for batch in batches for selection in batch} == {'all'}
         assert not projected.pools[modes[1]]
         projected._initial_track_group_pool(modes[1])
         monkeypatch.setattr(PreparedRadio, 'capture_inputs', unprojected)
@@ -217,43 +184,65 @@ def test_typed_reserves_load_on_demand_in_original_order(store, monkeypatch, com
         projected.close()
         if original is not None:
             original.close()
+    # A contended close leaves a conservative SQL lease for the bounded reaper.
+    group_roots.reap_pending(store)
     assert store.recommendations.head('home') == head
 
 
 @pytest.mark.parametrize('value', [None, {}, []])
-def test_missing_prepared_values_still_reach_the_real_catalog_fallback(store, value):
+@pytest.mark.parametrize('initial_queue', [False, True])
+def test_missing_prepared_values_still_reach_the_real_catalog_fallback(store, value, initial_queue, monkeypatch):
+    from yt_playlist.controllers.radio_inputs import RadioInputs
+
     assert json_cache.decode(encode_proposals('mode_bundles', value)) == value
     seed, entry = catalog_track(store, 'seed')
     account = store.accounts.upsert_account('Main', None, True)
     playlist = store.playlists.upsert_playlist(account, 'LIBRARY', 'Library', 1, 'hash', 1)
     store.playlists.set_playlist_tracks(playlist, [entry])
     assert store.recommendations.head('home') is None
-    candidates = radio_candidates.RadioCandidates(store, 1000)
+    if initial_queue:
+        def full_taxonomy(*args):
+            pytest.fail('The initial fallback batch needs only its own genre labels')
+
+        monkeypatch.setattr(RadioInputs, 'taxonomy_facts', staticmethod(full_taxonomy))
+    candidates = radio_candidates.RadioCandidates(store, 1000, initial_queue=initial_queue)
     try:
         assert candidates.pools['local']
         assert seed['video_id'] in candidates.by_video
+        assert candidates.next_track([candidates.by_video[seed['video_id']]]) is None
     finally:
         candidates.close()
 
 
-def test_input_reuse_reprojects_current_exclusions_and_refreshes_on_publication():
-    bundles = _bundles()
-    encoded = encode_proposals('mode_bundles', bundles)
-    cache = json_cache.DecodeCache()
-
-    def inputs(blocked):
-        return cache.decode(encoded, project=lambda value: radio_candidate_inputs.initial_projection(
-            value, {'1': {}}, 'space', 'basis', blocked, set(), .5))
-
-    first = inputs(set())
-    key = first['1']['_radio_pool'][0]['key']
-    second = inputs({key})
-    assert key not in {track['key'] for track in second['1']['_radio_pool']}
-    first['1']['_radio_pool'][0]['musical']['provenance'][1]['recording'] = 'changed'
-    assert inputs(set())['1']['_radio_pool'][0]['musical']['provenance'][1]['recording'] != 'changed'
-    bundles['_meta']['musical_generation'] = 'replacement'
-    encoded = encode_proposals('mode_bundles', bundles)
-    assert inputs(set())['_meta']['musical_generation'] == 'replacement'
+def test_sql_input_reuse_honors_exclusions_and_keeps_publications_separate(store):
+    tracks = [catalog_track(store, video)[0] for video in ('first', 'second')]
+    samples = recordings([('Downtempo', 2, .2)])
+    publish(store, [replace(sample, key=track['key']) for sample, track in zip(samples, tracks)])
+    bundles = {'all': {'wheelhouse': tracks}, '_radio': {'members': {'all': [t['key'] for t in tracks]}}}
+    publish_bundles(store, bundles, 1000)
+    prepared = PreparedRadio(store, 1000)
+    replacement = None
+    try:
+        modes = radio_candidate_inputs.prepared_inputs(store, prepared=prepared)[3]
+        mode, = modes
+        first = prepared.initial_track_group_pool(mode, set(), set(), .5)
+        assert [track['key'] for track in first] == [track['key'] for track in tracks]
+        filtered = prepared.initial_track_group_pool(mode, {tracks[0]['key']}, set(), .5)
+        assert [track['key'] for track in filtered] == [tracks[1]['key']]
+        assert prepared.initial_track_group_pool(mode, set(), {tracks[0]['artist'].casefold()}, .5) == filtered
+        first[0]['title'] = 'changed in one consumer'
+        assert prepared.initial_track_group_pool(mode, set(), set(), .5)[0]['title'] == tracks[0]['title']
+        publish_bundles(store, {**bundles, 'all': {'wheelhouse': tracks[::-1]}}, 1001)
+        replacement = PreparedRadio(store, 1001)
+        assert replacement.generation != prepared.generation
+        assert [track['key'] for track in replacement.initial_track_group_pool(mode, set(), set(), .5)] == [
+            track['key'] for track in tracks[::-1]]
+        assert [track['key'] for track in prepared.initial_track_group_pool(mode, set(), set(), .5)] == [
+            track['key'] for track in tracks]
+    finally:
+        prepared.close()
+        if replacement is not None:
+            replacement.close()
 
 
 def test_owned_transaction_uses_the_already_locked_writer(store, seed, monkeypatch):

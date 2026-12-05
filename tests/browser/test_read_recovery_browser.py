@@ -49,7 +49,7 @@ def recovery_app(file_backed_store, monkeypatch):
     monkeypatch.setattr(gate, 'acquire', acquire_reader)
     monkeypatch.setattr(gate, 'release', release_reader)
 
-    def artists():
+    def artists(*, playable_only=True):
         state.attempts.append(time.monotonic())
         if state.remaining:
             state.remaining -= 1
@@ -63,7 +63,7 @@ def recovery_app(file_backed_store, monkeypatch):
                             'SELECT x+1 FROM n WHERE x<100000000) SELECT SUM(x) FROM n').fetchone()
             finally:
                 timed_read.reset(token)
-        return original()
+        return original(playable_only=playable_only)
 
     monkeypatch.setattr(store.collection, 'collection_artists', artists)
     # Recovery pages must keep the same heartbeat that prevents a packaged
@@ -135,7 +135,7 @@ def test_initial_document_recovers_from_repeated_sql_timeouts(page, recovery_app
     page.evaluate('window.retainedVibeCard=document.querySelector("[data-vibe-card]")')
     # Enter and leave the model map through intercepted links after recovery.
     page.locator('.topbar').get_by_role('button', name='Tools', exact=True).click()
-    page.locator('.topbar').get_by_role('link', name='Model map', exact=True).click()
+    page.locator('.topbar').get_by_role('link', name='Audit', exact=True).click()
     expect(page.locator('.page-model-admin')).to_be_visible()
     expect(page.locator('[data-audio-vibe-banner]')).to_be_hidden()
     page.locator('.topbar').get_by_role('link', name='Playlists', exact=True).click()

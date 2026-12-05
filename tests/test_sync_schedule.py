@@ -16,11 +16,18 @@ from yt_playlist.library import sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.library import ratings
 from yt_playlist.library.sync_outcomes import RETRY_BASE_S, sync_due
-from yt_playlist.core import playlist_scopes, sync_state
-from yt_playlist.core.album_snapshot import PlaylistSnapshot
+from yt_playlist.repos import sync_state
+from yt_playlist.repos import playlist_scopes
+from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot
 from yt_playlist.core.store import Store
 from yt_playlist.repos.sync import SyncRepo
-from yt_playlist.web.app import _background_sync_loop
+from yt_playlist.web.background_jobs import BackgroundJobs
+
+
+@pytest.fixture(autouse=True)
+def disable_periodic_library_sync():
+    # Scheduling and connection wakes are the behavior under test here.
+    pass
 
 
 @pytest.fixture(scope='module')
@@ -277,10 +284,12 @@ def test_deleted_playlist_history_does_not_reenter_active_sync(file_backed_store
     sync.sync_all(store, {iid: client}, 100)
     scope = playlist_scopes.resolve(store.conn, 'PL1', iid)
     store.playlist_recipes.set_recipe(scope, {'model': 'keep-curation'}, 100)
-    client._playlists = [row for row in client._playlists if row['playlistId'] != 'PL1']
+    client.deleted.append('PL1')
     client.partial.clear()
     deleted = sync.sync_all(store, {iid: client}, 200)
     assert set(deleted['accounts'][str(iid)]['resources']['playlists']['items']) == {'PL0'}
+    assert {p.provider_playlist_id for p in store.playlists.get_playlists()} == (
+        {'PL0'} if failed else {'PL0', 'PL1'})
     assert store.playlist_recipes.get_recipe(scope) == {'model': 'keep-curation'}
     assert sum(row['playlist_scope_id'] == scope for row in sync_state.cursors(store.conn)) == 1
     reopened = Store(store._db_path)
@@ -298,7 +307,7 @@ def test_deleted_playlist_history_does_not_reenter_active_sync(file_backed_store
         assert set(retained['accounts'][str(iid)]['resources']['playlists']['items']) == {'PL0'}
         assert not sync_due(reopened, 1200, 86400)
         client.library_failed = False
-        client._playlists.append({'playlistId': 'PL1', 'title': 'List 1'})
+        client.deleted.remove('PL1')
         restored = sync.sync_all(reopened, {iid: client}, 1400, automatic=True)
         assert set(restored['accounts'][str(iid)]['resources']['playlists']['items']) == {'PL0', 'PL1'}
         assert playlist_scopes.resolve(reopened.conn, 'PL1', iid) == scope
@@ -331,7 +340,7 @@ def test_only_verified_listing_can_retire_active_child_deadlines(file_backed_sto
         resources = sync_state.state(reopened)['accounts'][str(iid)]['resources']
         if listing == 'verified-empty':
             assert resources['playlists']['items'] == {}
-            assert reopened.playlists.get_playlists() == []
+            assert {p.provider_playlist_id for p in reopened.playlists.get_playlists()} == {'PL0'}
             assert resources['playlist_listing']['status'] == 'complete'
         else:
             assert resources['playlists']['items'] == before
@@ -350,7 +359,7 @@ def test_only_verified_listing_can_retire_active_child_deadlines(file_backed_sto
 
 
 @pytest.mark.parametrize('blocked', ['manual-sync', 'recommendation-retirement'])
-def test_reconnect_retry_survives_a_busy_manual_sync_lock(store, monkeypatch, blocked):
+def test_reconnect_retry_survives_queued_work_or_retirement(store, monkeypatch, blocked):
     import logging
     import threading
     from types import SimpleNamespace
@@ -363,30 +372,35 @@ def test_reconnect_retry_survives_a_busy_manual_sync_lock(store, monkeypatch, bl
     client.partial = {"PL1"}
     sync.sync_all(store, {iid: client}, 100)
     client.partial.clear()
-    lock = threading.Lock()
-    if blocked == 'manual-sync':
-        lock.acquire()
-    else:
-        store._recommendation_retirement_pending = True
-
-    class Ticks:
-        count = 0
-
-        def wait(self, timeout):
-            self.count += 1
-            if self.count == 2:
-                if blocked == 'manual-sync':
-                    lock.release()
-                else:
-                    store._recommendation_retirement_pending = False
-            return self.count > 2
-
-    monkeypatch.setattr("yt_playlist.web.app._maybe_check_update", lambda ctx: None)
-    ctx = SimpleNamespace(store=store, work=Activity(), jobs=SyncJobs(), sync_lock=lock,
+    entered, release = threading.Event(), threading.Event()
+    ctx = SimpleNamespace(store=store, work=Activity(), jobs=SyncJobs(), setup=None,
+        bridge=SimpleNamespace(connected=True, connection_id=7),
         client_provider=lambda: {iid: client}, now_fn=lambda: 101,
         rec_worker=None, enrich_worker=None, flag_auth_expired=None, clear_auth_expired=None,
         logger=logging.getLogger(__name__))
-    _background_sync_loop(ctx, None, SimpleNamespace(connected=True, connection_id=7), stop=Ticks())
+    background = BackgroundJobs(ctx)
+    try:
+        if blocked == 'manual-sync':
+            def hold_writer():
+                entered.set()
+                assert release.wait(5)
+            held = ctx.work.start_worker(hold_writer)
+            assert entered.wait(5)
+            retry = ctx.work.start_worker(background._sync)
+            assert not retry.done()
+            release.set()
+            held.result(5)
+            retry.result(5)
+        else:
+            store._recommendation_retirement_pending = True
+            background._sync()
+            assert not ctx.jobs.get(1)
+            store._recommendation_retirement_pending = False
+            background._sync()
+    finally:
+        release.set()
+        ctx.work.coordinator.shutdown()
+        assert ctx.work.coordinator.join(5)
     assert ctx.jobs.get(1).done
     assert not ctx.jobs.get(2)
     assert client.reads["PL1"] == 2
@@ -405,7 +419,7 @@ def test_first_sync_starts_without_waiting_for_periodic_poll(store, monkeypatch,
 
     iid = store.accounts.upsert_account("Main", None, True)
     client = CountedClient()
-    stop, wake, observed, finished = (threading.Event() for _ in range(4))
+    observed, finished = threading.Event(), threading.Event()
 
     class Connection:
         connection_id = 1
@@ -418,13 +432,13 @@ def test_first_sync_starts_without_waiting_for_periodic_poll(store, monkeypatch,
             return value
 
     bridge = Connection()
-    ctx = SimpleNamespace(store=store, work=Activity(), jobs=jobs.SyncJobs(), sync_lock=threading.Lock(),
+    ctx = SimpleNamespace(store=store, work=Activity(), jobs=jobs.SyncJobs(), setup=None, bridge=bridge,
         client_provider=lambda: {iid: client}, now_fn=lambda: 100,
         rec_worker=None, enrich_worker=None, flag_auth_expired=None, clear_auth_expired=None,
         logger=logging.getLogger(__name__))
     from yt_playlist.library.sync_composition import commands
     command = commands(ctx)
-    original = command.run
+    original = command._run
 
     def sync_and_signal(*args, **kwargs):
         try:
@@ -432,27 +446,25 @@ def test_first_sync_starts_without_waiting_for_periodic_poll(store, monkeypatch,
         finally:
             finished.set()
 
-    monkeypatch.setattr(command, 'run', sync_and_signal)
-    worker = threading.Thread(target=_background_sync_loop, args=(ctx, None, bridge),
-        kwargs={"stop": stop, "wake": wake, "poll_s": 60}, daemon=True)
-    worker.start()
+    monkeypatch.setattr(command, '_run', sync_and_signal)
+    background = BackgroundJobs(ctx)
+    background.register('library sync', background._sync, 60)
     try:
         assert observed.wait(5), "startup did not check the connection immediately"
         if not initially_connected:
             bridge.is_connected = True
-            wake.set()
+            background.wake('library sync')
         assert finished.wait(5), "the first import waited for the periodic poll"
         assert ctx.jobs.get(1).done and not ctx.jobs.get(1).error
         assert client.reads["listing"] == client.reads["PL0"] == 1
     finally:
-        stop.set()
-        wake.set()
-        worker.join(5)
-    assert not worker.is_alive()
+        ctx.work.coordinator.shutdown()
+        assert ctx.work.coordinator.join(5)
     assert ctx.work.wait(0)
 
 
 def test_slow_update_check_cannot_delay_an_extension_connection(store, monkeypatch):
+    from concurrent.futures import Future
     import logging
     import threading
     from types import SimpleNamespace
@@ -466,23 +478,25 @@ def test_slow_update_check_cannot_delay_an_extension_connection(store, monkeypat
     iid = store.accounts.upsert_account("Main", None, True)
     client = CountedClient()
     checking, finish_update, synced = (threading.Event() for _ in range(3))
-    original_updates = web_app._background_update_loop
-
-    def slow_update(ctx):
+    def slow_update(self):
         checking.set()
         assert finish_update.wait(15)
 
-    monkeypatch.setattr(web_app, "_maybe_check_update", slow_update)
-    monkeypatch.setattr(web_app, "_background_update_loop",
-                        lambda ctx, stop: original_updates(ctx, stop, poll_s=.01))
-    monkeypatch.setattr(web_app, "_background_sync_loop", _background_sync_loop)
-    # Keep actual startup, bridge dispatch and independent worker threads.
+    def start(self, *, full):
+        self.register('release check', self._update, 60)
+        self.register('library sync', self._sync, 60, delay=60)
+
+    monkeypatch.setattr(BackgroundJobs, '_update', slow_update)
+    monkeypatch.setattr(BackgroundJobs, 'start', start)
+    # Keep actual startup and socket dispatch. The network wait remains held;
+    # connecting the extension itself must not require the coordinator writer.
     # Genre matching and unrelated page registration are completed inputs.
     monkeypatch.setattr(genres, 'configure', Mock())
     monkeypatch.setattr(web_app, 'build_all', lambda ctx: [app_update.build(ctx)])
     app = web_app.create_app(store, lambda: {iid: client}, now_fn=lambda: 100, background_work=True)
     ctx = app.state.ctx
-    worker = SimpleNamespace(start_ticker=lambda: None, trigger_mode_refresh=lambda: None,
+    ctx.setup = None
+    worker = SimpleNamespace(start_ticker=lambda: None,
         trigger=synced.set, shutdown=lambda: None, join=lambda timeout: None)
     ctx.rec_worker = ctx.enrich_worker = worker
     monkeypatch.setattr(ctx.radio, "prepare", lambda: None)
@@ -491,9 +505,17 @@ def test_slow_update_check_cannot_delay_an_extension_connection(store, monkeypat
         with TestClient(app) as browser:
             try:
                 assert checking.wait(5)
-                with browser.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}):
-                    assert synced.wait(5), "a blocked release request held up initial sync"
+                with browser.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as socket:
+                    # A pending transport response is independent of the writer
+                    # turn, including pairing persistence queued on connection.
+                    reply = Future()
+                    with ctx.bridge._lock:
+                        ctx.bridge._pending[12345] = reply
+                    socket.send_json({'id': 12345, 'status': 200, 'body': 'ready'})
+                    assert reply.result(2) == (200, 'ready')
                     assert not finish_update.is_set()
+                    finish_update.set()
+                    assert synced.wait(5)
                     assert client.reads["listing"] == client.reads["PL0"] == 1
             finally:
                 finish_update.set()

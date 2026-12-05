@@ -53,13 +53,8 @@ def publication_inputs(store, monkeypatch, *, tracks_per_card=1, stable_options=
         group_keys = [[track['key'] for track in bundles[str(mid)]['wheelhouse']] for mid in range(len(genres))]
         membership = publish_keyed(store, [(genre, keys, mid / len(genres))
                                             for mid, (genre, keys) in enumerate(zip(genres, group_keys, strict=True))])
-        generation = store.taste_groups.head_generation()
-        definitions = {group['version']: group for group in store.taste_groups.definitions(generation)}
         for mid, keys in enumerate(group_keys):
-            version = membership[keys[0]]
-            styles[mid] = {'mode_id': None, 'group_id': definitions[version]['group_id'], 'group_version': version,
-                           'group_generation': generation}
-        context = {'group_generation': generation}
+            styles[mid] = {'mode_id': None, 'group_id': membership[keys[0]]}
     publications = type(store.recommendations)
     head = publications.head
     monkeypatch.setattr(publications, 'head',

@@ -8,7 +8,8 @@ import time
 
 import pytest
 
-from yt_playlist.core import sample_files, audio_annotations
+from yt_playlist.core import sample_files
+from yt_playlist.repos import audio_annotations
 from yt_playlist.core.store import Store
 
 

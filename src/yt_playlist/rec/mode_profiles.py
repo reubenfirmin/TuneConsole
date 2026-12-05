@@ -55,7 +55,7 @@ def _sound(keys, audio, model):
 def describe_modes(store):
     """Profiles keyed by mode id, including honest fallbacks for an older content space.
 
-    Current membership uses precisely the cosine assignment in mode_surfaces._nearest_mode.
+    These profile counts describe the saved active modes; live Home uses the current taste groups.
     Discovery's stored sizes/histograms use unnormalized k-means centers and can differ slightly;
     never combine those counts with the current buckets' era or audio statistics.
     """

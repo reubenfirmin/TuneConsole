@@ -50,7 +50,7 @@ def search_versions(client, title, artist, exclude=None, limit=14):
 
 
 def version_candidates(previous, results, *, kind, exclude, limit):
-    """Project one acquired search page; preserve upload order and duration backfill."""
+    """Project one acquired search page; preserve YouTube source order and duration backfill."""
     out = [dict(candidate) for candidate in previous]
     by_video = {candidate['videoId']: candidate for candidate in out}
     for result in results:

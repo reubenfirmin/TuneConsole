@@ -25,21 +25,21 @@ def impressions():
 
 
 def event(trace=None):
-    return ('request', 'home', 'lane', None, 'song', 1, .5, 'version', json.dumps(trace or {}), 100)
+    return ('request', 'home', 'lane', None, 'song', 1, .5, json.dumps(trace or {}), 100)
 
 
 def test_ids_commit_before_files_and_reporting_owners_commit_last(impressions):
-    trace = {'pool_policy': 'pool', 'candidate': {'artist': 'Captured', 'coverage': {'genre': True}}}
+    trace = {'candidate': {'artist': 'Captured', 'coverage': {'genre': True}}}
     row = event(trace)
     order = []
     impressions.repository.reserve_impression_ids.side_effect = lambda rows: order.append('ids') or [(7, 0)]
     impressions.files.publish_many.side_effect = lambda rows: order.append('files')
     impressions.repository.insert_reserved_impressions.side_effect = lambda *args, **kwargs: order.append('owners')
-    impressions.record([row], versions=['version', 'pool'])
+    impressions.record([row])
     assert order == ['ids', 'files', 'owners']
     impressions.files.publish_many.assert_called_once_with([(7, 100, trace)])
     prepared = impressions.repository.insert_reserved_impressions.call_args.args[0]
-    assert prepared[0][0] == 7 and json.loads(prepared[0][1][8]) == {'pool_policy': 'pool'}
+    assert prepared[0][0] == 7 and json.loads(prepared[0][1][7]) == {}
     assert prepared[0][2] == served_facts.extract(trace)
 
 
@@ -47,12 +47,12 @@ def test_file_failure_keeps_reporting_owners_unpublished(impressions):
     impressions.repository.reserve_impression_ids.return_value = [(7, 0)]
     impressions.files.publish_many.side_effect = OSError('full')
     with pytest.raises(OSError, match='full'):
-        impressions.record([event()], versions=['version'])
+        impressions.record([event()])
     impressions.repository.insert_reserved_impressions.assert_not_called()
 
 
 def test_empty_batch_does_no_work(impressions):
-    impressions.record([], versions=[])
+    impressions.record([])
     impressions.repository.reserve_impression_ids.assert_not_called()
     impressions.files.retained.assert_not_called()
 

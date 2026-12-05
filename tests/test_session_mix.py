@@ -14,7 +14,7 @@ def session_store(no_database):
     return repository_store(
         settings={'get_setting': None},
         rec_model={'content_generation': {'model': None, 'library': []}},
-        history={'play_events_since': [], 'listening_calendars': {None: 'UTC'}, 'live_play_activity': []},
+        history={'listening_window_plays': [], 'listening_calendars': {None: 'UTC'}, 'live_play_activity': []},
         player_events={'playback_activity': []},
         rec_eligibility={'generated_only_keys': set()},
         playlists={'radio_playlist_ids': []},
@@ -35,7 +35,7 @@ def _parameters(store, **values):
 
 
 def _recent_plays(store, keys, now):
-    store.history.play_events_since.return_value = [
+    store.history.listening_window_plays.return_value = [
         {'identity_key': key, 'played_at': now - i * 60}
         for i, key in enumerate(keys)
     ]
@@ -75,7 +75,7 @@ def test_decay_weighted_shares_hand_verified(session_store, monkeypatch):
     V = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
     _install_content_vectors(store, monkeypatch, keys, V)
     now = 150_000.0
-    store.history.play_events_since.return_value = [
+    store.history.listening_window_plays.return_value = [
         {'identity_key': 'a1', 'played_at': now},
         {'identity_key': 'b1', 'played_at': now - 12 * 3600.0},
     ]
@@ -97,8 +97,7 @@ def test_decay_weighted_shares_hand_verified(session_store, monkeypatch):
     assert modes is evidence.modes
     flat, count, active = layers.now_mode_mix(store, now, evidence=evidence)
     assert flat is None and count == 0 and active is evidence.modes
-    store.history.play_events_since.assert_called_once_with(
-        86400, exclude_list_ids=[], taste_only=True)
+    store.history.listening_window_plays.assert_called_once_with(86400, now)
 
 
 def test_below_min_events_returns_none(session_store, monkeypatch):
@@ -187,22 +186,6 @@ def test_no_content_vectors_returns_none(session_store, monkeypatch):
     shares, n, modes = layers.session_mode_mix(store, now)
     assert shares is None
     assert n == 0
-
-
-def test_session_mode_mix_passes_radio_exclusion_to_play_events_since(session_store, monkeypatch):
-    """#93v2 pin: session_mode_mix must resolve the radio playlist ids (layers._radio_list_ids) and
-    pass them as exclude_list_ids to store.history.play_events_since. Behavior is covered end-to-end by
-    test_now_layer.py's equivalent test for the NOW layer (same underlying mechanism); this pins the
-    parameter-passing contract for THIS call site specifically."""
-    store = session_store
-    _install_content_vectors(store, monkeypatch, ["a1"], np.array([[1.0, 0.0]], dtype=np.float32))
-    store.playlists.radio_playlist_ids.return_value = ['PLRADIO', 'PLRADIO_B']
-
-    layers.session_mode_mix(store, 1000.0)
-
-    store.history.play_events_since.assert_called_once_with(
-        0., exclude_list_ids=['PLRADIO', 'PLRADIO_B'], taste_only=True)
-    store.playlists.radio_playlist_ids.assert_called_once_with()
 
 
 def test_stale_mode_centroids_dim_mismatch_reads_as_quiet(session_store, monkeypatch):

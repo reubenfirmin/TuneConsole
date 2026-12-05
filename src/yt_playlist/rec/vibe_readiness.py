@@ -4,9 +4,8 @@ from types import MappingProxyType
 
 from yt_playlist.core import json_cache
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.rec import home_vibe, musical_character, rec_params, vibe_pools, vibe_recording_rules as vibe_preparation
+from yt_playlist.rec import home_vibe, musical_character, rec_params, vibe_pools
 from yt_playlist.rec.vibe_readiness_index import MAX_INDEX_BYTES, VERSION, compact, prepare, project
-from yt_playlist.rec.vibe_score_policy import score_patterns
 from yt_playlist.rec.vibe_support import supported
 
 
@@ -51,10 +50,9 @@ def load(store, include, avoid):
         if (value is not None and value.get('version') == VERSION
                 and value.get('policy') == home_vibe.VERSION
                 and value.get('profile_policy') == musical_character.VERSION
-                and value.get('inputs_policy') == vibe_preparation.serving_prefix()
                 and (not (include or avoid) or (value.get('genre_reserves')
                     and value.get('genre_request') in (None, (tuple(sorted(include)), tuple(sorted(avoid))))))):
-            tracks = store.memoized_read(('vibe-index-inputs', encoded, score_patterns()),
+            tracks = store.memoized_read(('vibe-index-inputs', encoded),
                                         lambda: _current_tracks(store, value))
             return value if tracks is None else MappingProxyType({**value, 'tracks': _freeze(tracks)})
         return None
@@ -70,8 +68,7 @@ def _current_tracks(store, value):
     state, profiles = store.musical_profiles.readiness_state(item['key'] for item in value['tracks'])
     if state == value.get('profile_state'):
         return None
-    patterns = score_patterns()
-    supports = {key: [preset for preset in home_vibe.PRESETS if supported({'musical': profile}, preset, patterns=patterns)]
+    supports = {key: [preset for preset in home_vibe.PRESETS if supported({'musical': profile}, preset)]
                 for key, profile in profiles.items()}
     tracks = []
     for item in value['tracks']:
@@ -82,7 +79,7 @@ def _current_tracks(store, value):
             rank = home_vibe.order_key(current, preset)
             # Taste belongs to this retained publication; live sound evidence
             # changes the fit, never the publication's taste-score tie break.
-            order[preset] = (rank[0], item['order'][preset][1], rank[2])
+            order[preset] = (*rank[:2], item['order'][preset][2])
         tracks.append({**item, 'order': order,
                        'supported': supports.get(item['key'], [])})
     return tracks
@@ -93,7 +90,7 @@ def ready(store, now, epoch, *, include_genres=(), avoid_genres=()):
         with store.read_view() as reader:
             return ready(reader, now, epoch, include_genres=include_genres, avoid_genres=avoid_genres)
     return store.memoized_read(('vibe-readiness', VERSION, home_vibe.VERSION,
-        musical_character.VERSION, score_patterns(), now, epoch,
+        musical_character.VERSION, now, epoch,
         tuple(include_genres), tuple(avoid_genres)),
         lambda: _ready(store, now, epoch, include_genres, avoid_genres))
 
@@ -127,7 +124,7 @@ def menus(store, now, epoch, include_genres=(), avoid_genres=()):
                                              for item in card['tracks']]} for card in cards])
                 for preset, cards in _menus(store, value, home_vibe.PRESETS, now, epoch, include_genres, avoid_genres)]
     return store.memoized_read(('vibe-selected-cards', VERSION, home_vibe.VERSION, _source(store),
-        musical_character.VERSION, score_patterns(), now, epoch,
+        musical_character.VERSION, now, epoch,
         tuple(include_genres), tuple(avoid_genres)),
         select)
 

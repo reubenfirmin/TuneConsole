@@ -1,19 +1,22 @@
 """Function-scoped Radio browser API fixture with strict request assertions."""
 import json
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.templating import Jinja2Templates
 from playwright.sync_api import expect
 
+from tests.home_fixture_support import returning_listener
+
 
 @pytest.fixture
 def radio_ui(home_pages_only, live_app, store, page):
     store.settings.set_setting("last_sync_at", "1")
-    store.settings.set_setting("onboard_dismissed", "1")
     # The Store fixture privately restores the genuine prepared mix before the
     # live app starts. All routing, remote state and browser context stay local.
     tracks = [{"key": f"night frequency {i + 1}|artist {i + 1}",
+               "recording_id": i + 1,
                "video_id": f"radio{i}", "title": f"Night frequency {i + 1}",
                "artist": f"Artist {i + 1}", "thumbnail": f"{live_app}/radio-art/{i}.svg",
                "artist_links": [{'name': f'Artist {i + 1}', 'href': f'/artist?artist_id={i + 1}'}]}
@@ -21,26 +24,50 @@ def radio_ui(home_pages_only, live_app, store, page):
     # This fixture offers an already prepared Radio menu. Match the observed
     # readiness used by native Home navigation, as well as the mocked API.
     with store.conn:
-        store.conn.execute('UPDATE recordings SET first_enriched_at=1')
+        store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",1,0]]'")
     store.settings.set_setting('radio_seed_offer', json.dumps({'tracks': tracks, 'menu_id': 'seeds'}))
     # This is a returning listener's unlocked launcher. Prepared output alone
     # does not establish that a fresh account has reached Radio on the journey.
-    store.rec_proposals.put_proposals('listening_choices', {'home_format': {
-        'episodes': {'radio': 1, 'mixes': 1}}}, 1)
+    returning_listener(store, 'radio', 'mixes')
     page.add_init_script('''localStorage.setItem('tc-growth-notices-v1', JSON.stringify({
       seen: ['listening', 'radio', 'vibes'], later: true,
     }))''')
-    api = SimpleNamespace(state={"active": False}, starts=[], playlists=[], stops=[],
-                          hold_playlist=False, errors=[], tracks=tracks)
-    api.ready = {"active": True, "starting": False, "can_play_songs": True, "playlist_id": "PLRADIO", "local_id": 1,
-                 "tracks": tracks[:3], "history_count": 1, "title": "Radio Session",
+    api = SimpleNamespace(state={"active": False}, starts=[], seeds=[], plays=[], playlists=[], stops=[],
+                          hold_seed=False, hold_playlist=False, playing=None, errors=[], tracks=tracks)
+
+    def entry(track):
+        return {'source': 'youtube', 'videoId': track['video_id'],
+                'recordingId': track['recording_id'], 'recordingKey': track['key'],
+                'title': track['title'], 'artist': track['artist'], 'thumbnail': track['thumbnail']}
+
+    api.entry = entry
+    api.ready = {"active": True, "starting": False, "can_play_songs": True, "app_owned": True,
+                 "episode_id": "test-radio-episode", "playlist_id": "PLRADIO", "local_id": 1,
+                 "tracks": tracks[:3], "history_count": 1, "position": 0, "title": "Radio Session",
+                 "entries": [{**entry(tracks[0]), 'playlistId': 1, 'occurrenceId': 1,
+                              'radio': {'episode_id': 'test-radio-episode'}}],
                  "directions": [{"slot": i, "id": f"direction{i}", "active": i == 0,
                                  "label": ["Stay here", "Deeper", "Brighter", "Further"][i],
                                  "tracks": tracks[i + 1:i + 4]} for i in range(4)]}
     templates = Jinja2Templates(directory='src/yt_playlist/web/templates')
     options = templates.get_template('_partials/radio_options.html').render()
     api.playlist = ('<div class="radio-track-scroll"><table class="track-table"><thead><tr><th>Song</th><th>' + options +
-                    '</th></tr></thead><tbody><tr data-vid="radio0"><td>Night frequency 1</td></tr></tbody></table></div>')
+                    '</th></tr></thead><tbody><tr data-vid="radio0" data-recording-key="' + tracks[0]['key'] +
+                    '"><td>Night frequency 1</td></tr></tbody></table></div>')
+
+    def observe(track):
+        # The ordinary player publishes the selected recording after observing
+        # its audio. Artwork consumes that event for both local and cloud audio.
+        entry = {'source': 'youtube', 'videoId': track['video_id'],
+                 'recordingId': track['recording_id'], 'recordingKey': track['key'],
+                 'title': track['title'], 'artist': track['artist'],
+                 'thumbnail': track['thumbnail'],
+                 'radio': {'episode_id': api.state['episode_id']}}
+        page.evaluate('''entry => window.dispatchEvent(new CustomEvent('playback-state', {
+            detail: {entry, paused: false, starting: false, index: 0, length: 1}
+        }))''', entry)
+
+    api.observe = observe
 
     def playlist(route):
         if api.hold_playlist:
@@ -53,6 +80,25 @@ def radio_ui(home_pages_only, live_app, store, page):
         api.state = {"active": False}
         route.fulfill(json={"ok": True, **api.state})
 
+    def seed(route):
+        api.seeds.append(route)
+        if not api.hold_seed:
+            track = next(track for track in tracks if track['key'] == route.request.post_data_json['recording_key'])
+            route.fulfill(json={'ok': True, 'entry': entry(track)})
+
+    def play(route):
+        request = route.request.post_data_json
+        api.plays.append(request)
+        token = f'fixture-playback-{len(api.plays)}'
+        api.playing = {'video_id': parse_qs(urlsplit(request['url']).query)['v'][0],
+                       'playback_id': token, 'paused': False, 'output_ready': True}
+        route.fulfill(json={'ok': True, 'playback_id': token})
+
+    def takeover(route):
+        if api.playing:
+            api.playing = {**api.playing, 'paused': True}
+        route.fulfill(json={'ok': True})
+
     def art(route):
         index = int(route.request.url.rsplit("/", 1)[1].split(".")[0])
         hue = index * 29
@@ -64,12 +110,22 @@ def radio_ui(home_pages_only, live_app, store, page):
     page.on("pageerror", lambda error: api.errors.append(str(error)))
     page.route("**/radio-art/*.svg", art)
     page.route("**/radio/seeds", lambda route: route.fulfill(json={"tracks": tracks, "menu_id": "seeds"}))
+    page.route("**/radio/seed", seed)
     page.route("**/radio/status", lambda route: route.fulfill(json=api.state))
     page.route("**/radio/start", lambda route: api.starts.append(route))
     page.route("**/radio/playlist", playlist)
     page.route("**/radio/stop", stop)
     page.route("**/radio/seen", lambda route: route.fulfill(json={"ok": True}))
-    page.route("**/bridge/status", lambda route: route.fulfill(json={"connected": True, "now_playing": None}))
+    page.route("**/radio/playing", lambda route: route.fulfill(json={"ok": True, **api.state}))
+    # UI tests retain the real shared controller and its source/confirmation
+    # ordering. Only the extension transport is controlled here; real local and
+    # installed-extension media are exercised in the playback browser tests.
+    page.route("**/play", play)
+    page.route("**/home/tv/takeover", takeover)
+    page.route("**/bridge/track-end", lambda route: route.fulfill(json={
+        "connected": True, "playing": api.playing, "seen_at": len(api.plays) + 1}))
+    page.route("**/bridge/status", lambda route: route.fulfill(json={
+        "connected": True, "now_playing": {**api.playing, 'snapshot_age': 0} if api.playing else None}))
     page.set_viewport_size({"width": 1440, "height": 1000})
     page.goto(f"{live_app}/#radio")
     expect(page.locator(".radio-seed")).to_have_count(16)

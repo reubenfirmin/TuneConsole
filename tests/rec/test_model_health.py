@@ -28,7 +28,7 @@ def test_cold_and_repeated_panel_requests_never_fit(store, monkeypatch):
 
 def worker_for(store, monkeypatch):
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
-        client_provider=lambda: {}, logger=logging.getLogger(__name__)), debounce_s=0)
+        client_provider=lambda: {}, logger=logging.getLogger(__name__)))
     monkeypatch.setattr(worker, '_start_loop', lambda: None)
     return worker
 
@@ -47,7 +47,7 @@ def test_health_requests_coalesce_and_refresh_only_after_input_changes(store, mo
         list(requests.map(lambda _: worker.trigger_health_refresh(), range(20)))
     assert worker.jobs.has(Job.MODEL_HEALTH)
     assert not worker.jobs.visible
-    worker._run_pending()
+    worker.work.command(lambda: list(worker._run_pending()))
     assert len(calls) == 1
     assert not model_health.view(store, 1000)['health_pending']
     worker.projections.retry_at.clear()
@@ -56,7 +56,7 @@ def test_health_requests_coalesce_and_refresh_only_after_input_changes(store, mo
     store.tracks.upsert_track('new', 'New song', 'Artist', None, 180)
     assert model_health.view(store, 1000)['health_pending']
     worker.trigger_health_refresh()
-    worker._run_pending()
+    worker.work.command(lambda: list(worker._run_pending()))
     assert len(calls) == 2
     assert not model_health.view(store, 1000)['health_pending']
 
@@ -89,7 +89,7 @@ def test_worker_failure_retries_with_backoff(store, monkeypatch):
     store.tracks.upsert_track('new', 'New song', 'Artist', None, 180)
     monkeypatch.setattr(model_health, 'prepare', lambda *a: None)
     worker.trigger_health_refresh()
-    worker._run_pending()
+    worker.work.command(lambda: list(worker._run_pending()))
     assert worker.projections.failures['model_health'] == 1
     assert worker.health_refresh_failed
     failed_view = model_health.view(store, 1000, failed=worker.health_refresh_failed)
@@ -152,7 +152,7 @@ def test_future_listening_excludes_date_only_plays_at_window_boundaries(store, m
     worker = worker_for(store, monkeypatch)
     worker.ctx.now_fn = lambda: now
     worker.trigger_health_refresh()
-    worker._run_pending()
+    worker.work.command(lambda: list(worker._run_pending()))
 
     window = windows[0]
     assert window['cutoff'] == cutoff + 1e-6

@@ -75,6 +75,7 @@ def test_late_confirmed_like_uses_the_original_verified_choice(library):
                     for at in (800, 950)]
     for offer, at, action in ((first, 810, 'played-choice'), (later, 960, 'later-choice')):
         choice_evidence.respond(store, offer, 'choice', at, option_id='song', action_id=action)
+    assert playback_feedback.drain(store) == 4
     playback(store, synchronous=True).started(main, 'PLplaying', 'known', first, 'song', 820,
         ids=('verified-start', 'verified-experience'), details={'choice_action_id': 'played-choice'})
     remote = FakeClient()
@@ -93,10 +94,11 @@ def test_late_confirmed_like_uses_the_original_verified_choice(library):
     response = client.post('/now-playing/rate', json={'action': 'like', 'videoId': 'known', 'likeStatus': 'LIKE'})
     assert response.json() == {'ok': True, 'error': ''}
     assert remote.rated == [('known', 'LIKE')]
+    app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
     assert store.tracks.item_rating(main, 'known') == {'status': 'LIKE', 'source': 'api', 'observed_at': 1000}
-    assert tuple(store.conn.execute(
-        "SELECT account_id,video_id,playlist_ytm_id,at FROM player_events WHERE kind='confirmed_rating'"
-    ).fetchone()) == (main, 'known', 'PLplaying', 1000)
+    event, = store.player_events.player_events_since(0, 'confirmed_rating')
+    assert (event['account_id'], event['video_id'], event['playlist_ytm_id'], event['at']) == (
+        main, 'known', 'PLplaying', 1000)
 
     ledger = store.rec_ledger.evidence()
     responses = choice_attribution.observed_responses(ledger.records('response'), 1001)
@@ -120,6 +122,8 @@ def test_native_like_keeps_its_requested_playback_through_confirmation_and_repla
                      for at in (820, 960)]
     for offer, start, choice in ((first, 820, 'first'), (second, 960, 'second')):
         choice_evidence.respond(store, offer, 'choice', start - 10, option_id='song', action_id=choice)
+        playback_feedback.drain(store)
+        assert playback_feedback.inbox(store).get(offer) is None
         choices.started(main, 'PLplaying', 'known', offer, 'song', start,
                         ids=(f'{choice}-start', f'{choice}-experience'), details={'choice_action_id': choice})
     target = {'videoId': 'known'}
@@ -142,19 +146,21 @@ def test_native_like_keeps_its_requested_playback_through_confirmation_and_repla
 
     # The web player's mirror of an already confirmed rating adds no save to a newer choice.
     assert player_events.handle_player_event(SimpleNamespace(store=store), {**frame, 'requestedAt': 1001000}, 1002)
-    assert [tuple(row) for row in store.conn.execute(
-        "SELECT account_id,video_id,playlist_ytm_id,at FROM player_events WHERE kind='confirmed_rating'"
-    )] == [(main, 'known', 'PLplaying', 1000)]
+    playback_feedback.drain(store)
+    event, = store.player_events.player_events_since(0, 'confirmed_rating')
+    assert (event['account_id'], event['video_id'], event['playlist_ytm_id'], event['at']) == (
+        main, 'known', 'PLplaying', 1000)
     saves = [row for row in store.rec_ledger.evidence().records('response') if row['kind'] == 'save']
     assert [(row['opportunity_id'], row['details']['choice_action_id'], row['at']) for row in saves] == [(first, 'first', 1000)]
 
 
 def test_playback_binding_handoff_clears_when_response_is_selected(library):
-    from yt_playlist.core import playback_bindings, worker_settings
+    from yt_playlist.repos import playback_bindings, worker_settings
     from yt_playlist.rec import choice_evidence
 
     store, main, _, _, _ = library
     offer = choice_evidence.issue(store, 'mixes', [{'id': 'song'}], 90, context={})
+    assert playback_feedback.drain(store) == 1
     store.rec_ledger.bind_choice_playback(main, 'PLplaying', 'known', offer, 'song', 100, 3600,
                                           response_id='pending-onset')
     pending = worker_settings.read(store.conn, playback_bindings.KEY)
@@ -168,7 +174,7 @@ def test_playback_binding_handoff_clears_when_response_is_selected(library):
     assert store.rec_ledger.choice_playback(main, 'PLplaying', 'known', 100, 0)['opportunity_id'] == offer
 
 
-def test_library_like_toggle_remains_available_with_a_held_writer(library):
+def test_library_like_toggle_remains_available_while_a_worker_reads(library):
     store, main, other, _, lm = library
     remote, wrong_account = FakeClient(), FakeClient()
     app = create_app(store, lambda: {main: remote, other: wrong_account}, now_fn=lambda: 1000,
@@ -176,14 +182,15 @@ def test_library_like_toggle_remains_available_with_a_held_writer(library):
     store._evidence_recovery_pending = True
     held, release = threading.Event(), threading.Event()
 
-    def hold_writer():
-        with store._lock, store.conn:
-            store.conn.execute('BEGIN IMMEDIATE')
-            held.set()
-            assert release.wait(15)
+    def read_worker():
+        assert store.conn is not store._connection
+        assert store.tracks.identity_key_for_video('known')
+        held.set()
+        while not release.wait(.025):
+            app.state.ctx.work.checkpoint()
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        writer = executor.submit(hold_writer)
+        worker = app.state.ctx.work.coordinator.submit(read_worker)
         try:
             assert held.wait(5)
             client = TestClient(app, base_url='http://127.0.0.1')
@@ -195,9 +202,9 @@ def test_library_like_toggle_remains_available_with_a_held_writer(library):
             assert not wrong_account.rated and playback_feedback.inbox(store).pending() == 2
         finally:
             release.set()
-        writer.result(timeout=5)
+        worker.result(timeout=5)
     store._evidence_recovery_pending = False
-    assert playback_feedback.drain(store) == 2
+    app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
     assert playback_feedback.drain(store) == 0
     assert store.tracks.item_rating(main, 'known')['status'] == 'INDIFFERENT'
     assert store.playlists.get_playlist_track_ids(lm) == []
@@ -205,7 +212,7 @@ def test_library_like_toggle_remains_available_with_a_held_writer(library):
 
 
 @pytest.mark.parametrize('account_changed_during_rating', [False, True])
-def test_skull_does_not_advance_another_accounts_matching_upload(library, monkeypatch,
+def test_skull_does_not_advance_another_accounts_matching_video(library, monkeypatch,
                                                                account_changed_during_rating):
     store, main, other, _, _ = library
     remote, wrong_account = FakeClient(), FakeClient()
@@ -242,7 +249,7 @@ def test_feedback_requires_its_queue_before_replay_or_acknowledgement(library):
     queue = playback_feedback.inbox(store)
     playback_feedback.capture(store, 'player', main, {
         'kind': 'next', 'videoId': 'known', 'position': 20, 'duration': 180}, 100)
-    path = queue.path
+    path = next(queue.file.records.glob('*.json'))
     original = path.read_bytes()
     path.write_bytes(b'corrupt')
     with pytest.raises(ValueError):
@@ -252,7 +259,7 @@ def test_feedback_requires_its_queue_before_replay_or_acknowledgement(library):
     path.write_bytes(original)
     assert queue.pending() == 1
     assert playback_feedback.drain(store) == 1
-    assert not queue.pending() and json.loads(fao.read(path).bytes)['captures'] == []
+    assert not queue.pending() and not path.exists()
 
 
 def test_inbox_reopen_preserves_replay_and_continuing_writes(tmp_path, _pristine_current_schema):
@@ -345,7 +352,9 @@ def test_rating_skull_and_next_acknowledge_while_writer_is_held_and_survive_rest
     assert wrong_account.rated == []
     assert [(frame['videoId'], frame.get('ratingAdvance', False))
             for frame in commands if frame['type'] == 'next'] == [('known', True), ('known', False)]
-    assert store.conn.execute('SELECT count(*) FROM item_ratings').fetchone()[0] == 0
+    for account in (main, other):
+        for video in ('known', 'unseen'):
+            assert store.tracks.item_rating(account, video) is None
     path = store._db_path
     store.conn.close()
     resumed = Store(path)
@@ -357,11 +366,12 @@ def test_rating_skull_and_next_acknowledge_while_writer_is_held_and_survive_rest
         assert resumed.tracks.item_rating(main, 'known')['status'] == 'INDIFFERENT'
         assert resumed.tracks.item_rating(main, 'unseen')['status'] == 'DISLIKE'
         assert resumed.playlists.get_playlist_track_ids(lm) == []
-        rows = list(resumed.conn.execute("SELECT account_id,video_id,position,duration,at FROM player_events WHERE kind='next'"))
-        assert list(map(tuple, rows)) == [(main, 'known', 15, 180, 1000)] * 2
         next_events = resumed.player_events.player_events_since(0, kind='next')
+        assert [(event['account_id'], event['video_id'], event['position'], event['duration'], event['at'])
+                for event in next_events] == [(main, 'known', 15, 180, 1000)] * 2
         assert [json.loads(event['payload']).get('rating_advance', False) for event in next_events] == [True, False]
-        assert resumed.conn.execute('SELECT count(*) FROM confirmed_rating_actions').fetchone()[0] == 5
+        with resumed.read_snapshot() as snapshot:
+            assert sum(map(len, snapshot.store.listening_analytics.rating_actions(float('inf')))) == 5
         # An older complete sync cannot resurrect the old rating, including an
         # omitted action outside fetched playlist contexts.
         ratings.record_observations(resumed, main, {'known': 'LIKE'}, source='sync', now=999)
@@ -468,6 +478,7 @@ def test_replay_keeps_capture_while_choice_publication_is_busy(library, kind):
             'browse': 'album', 'playlist': 'PL', 'videos': ['known'], 'at': 95})
         body = {'videoId': 'known', 'title': 'Song', 'artist': 'Artist', 'playlist': 'PL'}
         relation = 'play_events'
+    playback_feedback.drain(store)
     capture = playback_feedback.capture(store, kind, main, body, 275)
     following = playback_feedback.capture(store, 'player', main, {
         'kind': 'ended', 'videoId': 'known', 'playlist': 'unbound', 'position': 180, 'duration': 180}, 276)
@@ -483,7 +494,9 @@ def test_replay_keeps_capture_while_choice_publication_is_busy(library, kind):
         publisher = workers.submit(hold_publication)
         try:
             assert held.wait(5)
-            assert playback_feedback.drain(store) == 0
+            from yt_playlist.core.work_errors import WorkBudgetExceeded
+            with pytest.raises(WorkBudgetExceeded, match='awaits evidence publication'):
+                playback_feedback.drain(store)
             assert queue.pending() == 2 and queue.next()['capture_id'] == capture
             assert store.conn.execute(f'SELECT count(*) FROM {relation}').fetchone()[0] == 1
             assert store.conn.execute('SELECT capture_id FROM playback_feedback_receipts').fetchone()[0] == capture
@@ -552,25 +565,41 @@ def test_paused_live_play_exit_and_observed_rating_keep_original_account_and_clo
         assert not player_events.handle_player_event(ctx, {**msg, 'kind': 'next', 'brandKnown': False}, 142)
         queue = playback_feedback.inbox(store)
         assert queue.pending() == 3
-        rows = json.loads(fao.read(queue.path).bytes)['captures']
+        rows = [json.loads(fao.read(path).bytes) for path in sorted(queue.file.records.glob('*.json'))]
         assert [(row['kind'], row['account_id'], row['observed_at']) for row in rows] == [
             ('live', other, 100), ('player', other, 140), ('player', other, 141)]
         assert playback_feedback.drain(store) == 0
-        assert not store.conn.execute('SELECT 1 FROM play_events').fetchone()
-        assert not store.conn.execute('SELECT 1 FROM player_events').fetchone()
-        assert not store.conn.execute('SELECT 1 FROM playback_feedback_receipts').fetchone()
+        assert store.history.play_events_since(0) == []
+        assert store.player_events.player_events_since(0) == []
+        assert store.playback_feedback.repository.receipt_count() == 0
     assert playback_feedback.drain(store, limit=1) == 1
     assert playback_feedback.inbox(store).pending() == 2
     # Ordinary sync cannot leapfrog the retained feedback prefix.
     ratings.record_observations(store, other, {}, source='sync', now=139)
     assert not playback_feedback.inbox(store).pending()
-    play = store.conn.execute('SELECT account_id,video_id,played_at FROM play_events').fetchone()
-    assert tuple(play) == (other, 'known', 100)
-    rows = list(map(tuple, store.conn.execute('SELECT account_id,kind,at FROM player_events ORDER BY at,id')))
+    play, = store.history.play_events_since(0)
+    assert (play['account_id'], play['video_id'], play['played_at']) == (other, 'known', 100)
+    rows = [(row['account_id'], row['kind'], row['at']) for row in store.player_events.player_events_since(0)]
     assert rows == [(other, 'listen_start', 100), (other, 'track_exit', 140),
                     (other, 'rate', 141), (other, 'confirmed_rating', 141)]
     assert store.tracks.item_rating(other, 'unseen') == {'source': 'api', 'status': 'DISLIKE', 'observed_at': 141}
     assert store.tracks.item_rating(main, 'unseen') is None
+
+
+@pytest.mark.parametrize('status,expected', [('INDIFFERENT', 'INDIFFERENT'), ('', None)])
+def test_deferred_playback_freezes_neutral_or_missing_readout_at_original_start(library, monkeypatch, status, expected):
+    store, main, _, _, _ = library
+    monkeypatch.setattr('yt_playlist.core.features.listening_charts_enabled', lambda: True)
+    msg = {'videoId': 'known', 'title': 'Song', 'artist': 'Artist', 'brandKnown': True,
+           'brandId': '', 'likeStatus': status}
+    with paused_recording(store):
+        assert live_plays.handle_play_event(SimpleNamespace(store=store), msg, 100)
+        assert not store.player_events.player_events_since(0)
+    assert playback_feedback.drain(store) == 1
+    start, = store.player_events.player_events_since(0, 'listen_start')
+    assert (start['account_id'], start['at']) == (main, 100)
+    assert json.loads(start['payload'])['rating'] == expected
+    assert store.tracks.item_rating(main, 'known') is None
 
 
 def test_failed_remote_rating_is_visible_and_never_acknowledged_or_replayed(library):
@@ -604,10 +633,9 @@ def test_discovery_heart_and_later_unlike_survive_maintenance_and_restart(librar
         writer = executor.submit(hold_writer)
         try:
             assert entered.wait(5)
-            client = TestClient(app, base_url='http://127.0.0.1')
             started = time.monotonic()
-            response = client.post('/discovery/add', data={'kind': 'track', 'id': key})
-            assert response.status_code == 200 and not response.text
+            app.state.ctx.ops().set_rating('discovered', 'LIKE', acquisition={
+                'identity_key': key, 'title': 'Discovery song', 'artist': 'Artist', 'album': 'Album'})
             app.state.ctx.ops().set_rating('discovered', 'INDIFFERENT')
             assert time.monotonic() - started < 2
             assert playback_feedback.inbox(store).pending() == 2
@@ -624,10 +652,10 @@ def test_discovery_heart_and_later_unlike_survive_maintenance_and_restart(librar
         resumed.init_schema()
         assert playback_feedback.drain(resumed) == 2
         assert resumed.tracks.item_rating(main, 'discovered')['status'] == 'INDIFFERENT'
-        assert resumed.conn.execute("SELECT 1 FROM track_sources WHERE video_id='discovered' "
-                                   'AND library_origin IS NOT NULL').fetchone()
+        assert resumed.tracks.song_library_membership('discovered')['owned']
         assert not resumed.playlists.get_playlist_track_ids(lm)
-        assert resumed.conn.execute('SELECT count(*) FROM confirmed_rating_actions').fetchone()[0] == 2
+        with resumed.read_snapshot() as snapshot:
+            assert sum(map(len, snapshot.store.listening_analytics.rating_actions(float('inf')))) == 2
         assert not resumed.conn.execute('PRAGMA foreign_key_check').fetchone()
     finally:
         resumed.conn.close()

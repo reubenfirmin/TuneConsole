@@ -12,14 +12,13 @@ from math import isfinite, sqrt
 import numpy as np
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.core.artists import token
+from yt_playlist.repos.artist_catalog import token
 from yt_playlist.rec import (content_character, embedding_training as training,
                              embedding_vectors as vectors, rec_params, vector_math)
 from yt_playlist.util.music_catalog import artist as catalog_artist
 from yt_playlist.util.matching import normalize
 
 YOUTUBE_WEIGHT = .20
-PROJECTION_POLICY = 'ensemble-neighborhood-v1'
 PROJECTION_ANCHORS = 32
 PROJECTION_NEIGHBORS = 64
 

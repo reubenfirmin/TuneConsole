@@ -4,12 +4,13 @@ from yt_playlist.rec.growth_access import has_access
 
 
 class HomeNavigation:
-    def __init__(self, settings, proposals, ledger, *, retained, stories, epoch, respond, refresh,
-                 group_stories=into_recently.story_groups):
+    def __init__(self, settings, proposals, ledger, *, retained, stories, epoch, respond,
+                 capture, group_stories=into_recently.story_groups):
         self.settings, self.proposals, self.ledger = settings, proposals, ledger
         self.retained, self.stories, self.epoch = retained, stories, epoch
-        self.respond, self.refresh = respond, refresh
+        self.respond = respond
         self.group_stories = group_stories
+        self.capture = capture
 
     def choose(self, preference, panel, growth, *, panel_access=None):
         if preference is not None:
@@ -34,12 +35,10 @@ class HomeNavigation:
     def story_impressions(self, subjects, now):
         payload = self.proposals.get_proposals(into_recently.SURFACE) or {}
         known = {card['subject'] for card in payload.get('cards', [])}
-        self.ledger.record_story_views(known.intersection(subjects), now)
+        self.capture.record('story', {'subjects': sorted(known.intersection(subjects))}, now)
 
     def response(self, opportunity, option, kind, now):
         if kind not in {'visible', 'open', 'choice'}:
             return False
         self.respond(opportunity, kind, now, option_id=option, visible=[option] if kind == 'visible' else ())
-        if kind == 'choice':
-            self.refresh()
         return True

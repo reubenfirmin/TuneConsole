@@ -77,7 +77,7 @@ def test_transient_art_failure_recovers_after_restart_without_repeating_complete
     assert store.tracks.catalog_subject(tid)["thumbnail"] == "https://cover.example/real.jpg"
     assert provider.calls == [tid]
     assert store.enrichment_state.artwork_retry_status()["count"] == 0
-    assert store.conn.execute("SELECT artwork_status FROM track_sources WHERE artwork_status IS NOT NULL").fetchone()[0] == "found"
+    assert store.enrichment_state.repository.artwork_state(tid)['status'] == 'found'
     store.conn.close()
 
 
@@ -108,7 +108,7 @@ def test_confirmed_absence_has_no_retry_job(store, monkeypatch):
     install_archive(monkeypatch, [1000], missing)
     tid = store.tracks.upsert_track("v", "Song", "Artist", None, 200)
     assert worker(store, [1000], Provider()).drain_once() == 1
-    assert store.conn.execute("SELECT artwork_status FROM track_sources WHERE id=?", (tid,)).fetchone()[0] == "absent"
+    assert store.enrichment_state.repository.artwork_state(tid)['status'] == 'absent'
     assert store.enrichment_state.artwork_retry_status()["count"] == 0
 
 
@@ -119,8 +119,7 @@ def test_bad_request_is_not_recorded_as_confirmed_absence(store, monkeypatch):
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', None, 200)
     assert worker(store, [1000], Provider()).drain_once() == 1
     assert store.enrichment_state.artwork_retry_status() == {'count': 1, 'retry_at': 1060}
-    assert store.conn.execute('SELECT artwork_status FROM track_sources WHERE id=?',
-                              (tid,)).fetchone()[0] == 'retry'
+    assert store.enrichment_state.repository.artwork_state(tid)['status'] == 'retry'
 
 
 def test_retry_preserves_useful_cover_added_after_failure(store, monkeypatch):
@@ -177,14 +176,12 @@ def test_stale_cover_applied_by_waterfall_stays_pending_and_refreshes_after_rest
 
 
 def test_explicit_user_cover_completes_pending_refresh_even_if_underlying_source_is_archive(store, monkeypatch):
-    from yt_playlist.core import catalog
     from yt_playlist.enrich.artwork import retry_due
     tid = store.tracks.upsert_track('v', 'Song', 'Artist', None, 200)
     store.tracks.set_track_art(tid, 'https://cover.example/archive.jpg', source='coverart')
     store.enrichment_state.record_artwork_result(tid, ['release'],
         coverart.CoverResult('retry', retry_in=60), 1000)
-    with store._lock, store.conn:
-        catalog.choose_field(store.conn, tid, 'thumbnail', 'https://cover.example/chosen.jpg')
+    store.tracks.metadata_choices.choose(tid, 'thumbnail', 'https://cover.example/chosen.jpg')
     monkeypatch.setattr(coverart, 'front_cover', lambda *a: pytest.fail('User cover needs no archive refresh'))
     assert retry_due(store, lambda: 1060) == 1
     assert store.enrichment_state.artwork_retry_status()['count'] == 0

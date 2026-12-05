@@ -51,7 +51,8 @@
               <div class="rt-suggestions" x-show="artistSuggestions.length" x-cloak>
                 <template x-for="a in artistSuggestions" :key="a.key">
                   <button type="button" class="rt-suggestion rt-artist-suggestion" @click="addArtist(a)">
-                    <template x-if="a.thumbnail"><img :src="a.thumbnail" alt="" width="32" height="32"></template>
+                    {% from '_partials/thumbnails.html' import artist_thumbnail %}
+                    {{ artist_thumbnail('a.thumbnail', 'a.name', dynamic=true) }}
                     <span><span x-text="a.name"></span><small x-show="a.channel" x-text="a.channel"></small></span>
                   </button>
                 </template>
@@ -65,9 +66,9 @@
               <label>Add a genre<input type="text" x-model="genreQuery" placeholder="Search and choose…" autocomplete="off"
                 role="combobox" aria-label="Add a passenger genre" :aria-expanded="genreQuery && genreSuggest(genreQuery).length ? 'true' : 'false'"
                 @keydown.enter.prevent="genreSuggest(genreQuery)[0] && addGenre(genreSuggest(genreQuery)[0].name)"></label>
-              <div class="rt-suggestions rt-select-menu" x-show="genreQuery && genreSuggest(genreQuery).length" x-cloak><template x-for="o in genreSuggest(genreQuery)" :key="o.name"><button type="button" class="rt-suggestion" @click="addGenre(o.name)"><span x-text="o.name"></span><small x-text="o.kind === 'family' ? 'family' : 'genre'"></small></button></template></div>
+              <div class="rt-suggestions rt-select-menu" x-show="genreQuery && genreSuggest(genreQuery).length" x-cloak><template x-for="o in genreSuggest(genreQuery)" :key="o.name"><button type="button" class="rt-suggestion" @click="addGenre(o.name)"><span x-text="o.label || o.name"></span><small x-text="o.kind === 'family' ? 'family' : 'genre'"></small></button></template></div>
               <p class="rt-picker-hint">Pick as many as you need. Each one expands the passenger pool.</p>
-              <div class="rt-picked-links"><template x-for="g in genres" :key="g"><button type="button" class="rt-picked-link is-theirs genre-chip" @click="removeGenre(g)" :aria-label="'Remove ' + g"><span x-text="genreLabel(g)"></span><span aria-hidden="true">×</span></button></template></div>
+              <div class="rt-picked-links"><template x-for="g in genres" :key="g"><button type="button" class="rt-picked-link is-theirs genre-chip" @click="removeGenre(g)" :aria-label="'Remove ' + genreName(g)"><span x-text="genreLabel(g)"></span><span aria-hidden="true">×</span></button></template></div>
             </div>
           </div>
         </div>
@@ -84,16 +85,16 @@
             <label>Bring a genre forward<input type="text" x-model="ownGenreQuery" placeholder="Search and choose…" autocomplete="off"
               role="combobox" aria-label="Bring one of your genres forward"
               @keydown.enter.prevent="genreSuggest(ownGenreQuery)[0] && addOwnGenre(genreSuggest(ownGenreQuery)[0].name, {{ rid }})"></label>
-            <div class="rt-suggestions rt-select-menu" x-show="ownGenreQuery && genreSuggest(ownGenreQuery).length" x-cloak><template x-for="o in genreSuggest(ownGenreQuery)" :key="o.name"><button type="button" class="rt-suggestion" @click="addOwnGenre(o.name, {{ rid }})"><span x-text="o.name"></span><small x-text="o.kind === 'family' ? 'family' : 'genre'"></small></button></template></div>
+            <div class="rt-suggestions rt-select-menu" x-show="ownGenreQuery && genreSuggest(ownGenreQuery).length" x-cloak><template x-for="o in genreSuggest(ownGenreQuery)" :key="o.name"><button type="button" class="rt-suggestion" @click="addOwnGenre(o.name, {{ rid }})"><span x-text="o.label || o.name"></span><small x-text="o.kind === 'family' ? 'family' : 'genre'"></small></button></template></div>
             <p class="rt-picker-hint">Adds a genre balance control below.</p>
           </div></div>{% endif %}
           <div class="rt-picker-card"><div class="rt-genre-add rt-combobox is-dropup">
             <label>Leave a genre out<input type="text" x-model="blacklistQuery" placeholder="Search and choose…" autocomplete="off"
               role="combobox" aria-label="Leave a genre out"
               @keydown.enter.prevent="genreSuggest(blacklistQuery)[0] && addBlacklist(genreSuggest(blacklistQuery)[0].name)"></label>
-            <div class="rt-suggestions rt-select-menu" x-show="blacklistQuery && genreSuggest(blacklistQuery).length" x-cloak><template x-for="o in genreSuggest(blacklistQuery)" :key="o.name"><button type="button" class="rt-suggestion" @click="addBlacklist(o.name)"><span x-text="o.name"></span><small x-text="o.kind === 'family' ? 'family' : 'genre'"></small></button></template></div>
+            <div class="rt-suggestions rt-select-menu" x-show="blacklistQuery && genreSuggest(blacklistQuery).length" x-cloak><template x-for="o in genreSuggest(blacklistQuery)" :key="o.name"><button type="button" class="rt-suggestion" @click="addBlacklist(o.name)"><span x-text="o.label || o.name"></span><small x-text="o.kind === 'family' ? 'family' : 'genre'"></small></button></template></div>
             <p class="rt-picker-hint">Useful when one part of your library is wrong for this trip.</p>
-            <div class="rt-picked-links"><template x-for="g in blacklist" :key="g"><button type="button" class="rt-picked-link is-excluded genre-chip" @click="removeBlacklist(g)" :aria-label="'Remove ' + g"><span x-text="g"></span><span aria-hidden="true">×</span></button></template></div>
+            <div class="rt-picked-links"><template x-for="g in blacklist" :key="g"><button type="button" class="rt-picked-link is-excluded genre-chip" @click="removeBlacklist(g)" :aria-label="'Remove ' + genreName(g)"><span x-text="genreName(g)"></span><span aria-hidden="true">×</span></button></template></div>
           </div></div>
         </div>
         {% if draft %}

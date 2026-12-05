@@ -20,6 +20,7 @@ from hashlib import sha256
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
 from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.retry_bookkeeping import bounded_put, retry_deadline
 from yt_playlist.util import net
 
 API = 'https://ws.audioscrobbler.com/2.0/'
@@ -32,7 +33,8 @@ MISS_TTL = 3600
 PAGE_FAIL_LIMIT = 5
 PAGE_COOLDOWN_S = 900
 _LOG = logging.getLogger(__name__)
-_ENVELOPES = {'track.getinfo': 'track', 'artist.gettoptags': 'toptags',
+_ENVELOPES = {'track.getinfo': 'track', 'track.gettoptags': 'toptags',
+              'artist.gettoptags': 'toptags',
               'tag.gettopartists': 'topartists', 'artist.getsimilar': 'similarartists'}
 
 
@@ -91,7 +93,8 @@ class LastFmIAO:
         # Code 6 also means invalid parameters. Only a resource-not-found answer
         # to a complete supported query establishes absence.
         method = str(params.get('method', '')).lower()
-        required = {'track.getinfo': ('artist', 'track'), 'artist.gettoptags': ('artist',),
+        required = {'track.getinfo': ('artist', 'track'), 'track.gettoptags': ('artist', 'track'),
+                    'artist.gettoptags': ('artist',),
                     'artist.getsimilar': ('artist',), 'tag.gettopartists': ('tag',)}.get(method)
         return (str(data.get('error')) == '6' and required
                 and all(str(params.get(field) or '').strip() for field in required)
@@ -106,7 +109,7 @@ class LastFmIAO:
         content = data[_ENVELOPES[method]]
         if method == 'track.getinfo':
             return bool(content)
-        return bool(content.get('tag' if method == 'artist.gettoptags' else 'artist'))
+        return bool(content.get('tag' if method.endswith('.gettoptags') else 'artist'))
 
     @staticmethod
     def _validate(data, method):
@@ -138,7 +141,7 @@ class LastFmIAO:
                 raise ValueError('Last.fm album contains an invalid URL')
             names(content.get('toptags') or {}, 'tag')
         else:
-            names(content, 'tag' if method == 'artist.gettoptags' else 'artist')
+            names(content, 'tag' if method.endswith('.gettoptags') else 'artist')
 
     def get(self, params, *, timeout=TIMEOUT_S):
         check_cancellable_work()
@@ -281,7 +284,7 @@ class LastFmIAO:
         message = (str(exc) if isinstance(exc, _ApiError) else
                    f'Last.fm HTTP {exc.code}' if isinstance(exc, urllib.error.HTTPError) else
                    f'Last.fm {type(exc).__name__}')
-        retry_at = max(now + 30, net.retry_after(exc, now))
+        retry_at = retry_deadline(exc, now)
         shared = outage and scope == 'api'
         if outage:
             self._failures[scope] += 1
@@ -303,8 +306,5 @@ class LastFmIAO:
             self._availability[scope] = wait
         wait_key = ('credential', credential) if auth else key
         waits = self._waits[scope]
-        waits[wait_key] = (wait, outage)
-        waits.move_to_end(wait_key)
-        while len(waits) > CACHE_SIZE:
-            waits.popitem(last=False)
+        bounded_put(waits, wait_key, (wait, outage), CACHE_SIZE)
         return self._error(scope, wait, outage=outage)

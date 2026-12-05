@@ -1,21 +1,26 @@
 """The same song menu works across views; playlist writes and modal focus stay predictable."""
 import socket
 import threading
+from time import time
 from tests.enrichment_support import seed_enrichment
-from urllib.parse import parse_qs, urlparse
 
 import pytest
 import uvicorn
 from playwright.sync_api import expect
 
 from tests.conftest import _track
-from tests.test_song_actions import SONG, seed_song_actions
+from tests.test_song_actions import seed_song_actions
+from tests.test_playlist_mirroring import MirrorClient
 from tests.live_server import LiveServer
+from tests.metadata_provenance_support import provider_result
 from tests.browser.quiet_action_support import action_evidence, assert_quiet_action
 
 
 @pytest.fixture
-def song_app(store):
+def song_app(file_backed_store):
+    # Exercise production's independent SQLite readers. An in-memory request
+    # copies the database once and cannot observe a concurrent SQL projection.
+    store = file_backed_store
     data = seed_song_actions(store)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -36,7 +41,7 @@ def song_app(store):
 
 
 @pytest.mark.parametrize("control,width", [("menu", 1040), ("cover", 1440)])
-def test_playlist_play_starts_selected_track_in_playlist(song_app, page, control, width, tmp_path):
+def test_playlist_play_starts_selected_track_in_playlist(song_app, page, control, width):
     store, source = song_app["store"], song_app["source"]
     title = "Revenge Of The Wankers (Kora Remix) (feat. Scarlett De La Torre)"
     track = store.tracks.upsert_track("second", title, "Nirvana", "A long album name with useful identity", 270,
@@ -44,7 +49,7 @@ def test_playlist_play_starts_selected_track_in_playlist(song_app, page, control
     store.tracks.set_track_genre(track, "Turkish")
     store.playlists.set_playlist_tracks(source, store.playlists.get_playlist_track_ids(source) + [track])
     page.set_viewport_size({"width": width, "height": 1000})
-    page.route("**/play", lambda route: route.fulfill(json={"ok": True}))
+    page.route("**/api/music/play", lambda route: route.fulfill(json={"status": "playing"}))
     page.goto(f"{song_app['base']}/playlist/{source}")
     row = page.locator('tr.srow[data-vid="second"]')
     assert row.locator('td').nth(4).bounding_box()['width'] >= 80
@@ -54,19 +59,17 @@ def test_playlist_play_starts_selected_track_in_playlist(song_app, page, control
     expect(row).to_be_visible()
 
     def play():
-        with page.expect_request(lambda request: request.url.endswith("/play") and request.method == "POST") as request:
+        with page.expect_request(lambda request: request.url.endswith("/api/music/play") and request.method == "POST") as request:
             if control == "cover":
                 row.hover()
                 row.locator(".pl-play").click()
             else:
                 row.get_by_role("button", name=f"More actions for {title}").click()
-                page.get_by_role("menuitem", name="Play on YouTube Music").click()
-        url = urlparse(request.value.post_data_json["url"])
-        assert url.netloc == "music.youtube.com" and url.path == "/watch"
-        assert parse_qs(url.query) == {"v": ["second"], "list": ["SOURCE"]}
+                page.get_by_role("menuitem", name="Play", exact=True).click()
+        assert request.value.post_data_json == {'kind': 'playlist', 'id': source, 'start_index': 1}
 
     play()
-    page.screenshot(path=tmp_path / f"playlist-top-aligned-{control}.png", animations="disabled")
+    page.screenshot(path=f"/tmp/1871-playlist-{control}-{width}.png", animations="disabled")
     # Both manual updates and enrichment replace a complete row with this fragment.
     response = page.request.post(f"{song_app['base']}/playlist/{source}/track-year",
                                  form={"video_id": "second", "year": "2019"})
@@ -97,7 +100,7 @@ def test_playlist_play_starts_selected_track_in_playlist(song_app, page, control
 
 @pytest.mark.parametrize('surface', ['playlist'])
 @pytest.mark.parametrize('width', [1280])
-def test_metadata_dialog_edits_all_fields_and_restores_originals(song_app, page, surface, width, tmp_path):
+def test_metadata_dialog_edits_all_fields_and_restores_originals(song_app, page, surface, width):
     store = song_app['store']
     tid = store.tracks.upsert_track('owned-song', 'Owned Song', 'Artist & Friends', 'Album', 180,
                                    album_browse_id='MPRE_owned')
@@ -105,10 +108,11 @@ def test_metadata_dialog_edits_all_fields_and_restores_originals(song_app, page,
     store.collection.add_saved_album({'browse': 'MPRE_owned', 'title': 'Album', 'artist': 'Artist & Friends',
                                       'year': '2000', 'thumbnail': ''})
     seed_enrichment(store, tid, 'Electronic', '1995')
-    store.enrichment_state.log_enrichment(tid, 'run', 'discogs', 'genre', 'Art Pop', now=1)
+    provider_result(store, tid, 'musicbrainz', {'genre': 'Electronic'}, now=time())
+    provider_result(store, tid, 'discogs', {'genre': 'Art Pop'}, now=time())
     path = f"/playlist/{song_app['source']}" if surface == 'playlist' else '/album?browse=MPRE_owned'
     errors = []
-    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.on('pageerror', lambda error: errors.append(error.stack))
     page.set_viewport_size({'width': width, 'height': 850})
     page.goto(song_app['base'] + path)
     row = page.locator('tr.srow[data-vid="owned-song"]')
@@ -137,7 +141,7 @@ def test_metadata_dialog_edits_all_fields_and_restores_originals(song_app, page,
     for _ in range(12):
         page.keyboard.press('Tab')
         assert dialog.evaluate('el => el.contains(document.activeElement)')
-    page.screenshot(path=tmp_path / f'metadata-{surface}-{width}.png', animations='disabled')
+    page.screenshot(path=f'/tmp/1871-metadata-{surface}-{width}.png', animations='disabled')
     dialog.get_by_role('button', name='Save changes').click()
     expect(row.locator('.ptitle')).to_have_text('Fixed title')
     expect(row.locator('.alink').first).to_have_text('Fixed artist')
@@ -159,6 +163,29 @@ def test_metadata_dialog_edits_all_fields_and_restores_originals(song_app, page,
     assert not errors
 
 
+
+
+def test_metadata_player_updates_only_the_matching_recording_or_video(song_app, page):
+    page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
+    result = page.evaluate('''() => {
+        const player = playerStatus();
+        const edit = {recordingId: 10, title: 'Corrected', artist: 'Corrected artist'};
+        player.updateMetadata(edit);
+        const idle = player.nowPlaying === null;
+        player.nowPlaying = {recording_id: 20, title: 'Other song', artist: 'Other artist'};
+        player.updateMetadata(edit);
+        const other = player.nowPlaying.title;
+        player.nowPlaying = {recording_id: 10, video_id: 'youtube-video', title: 'Old', artist: 'Old artist'};
+        player.updateMetadata(edit);
+        const current = {...player.nowPlaying};
+        player.updateMetadata({videoId: 'youtube-video', title: 'Video edit', artist: 'Video artist'});
+        return {idle, other, current, youtubeVideo: player.nowPlaying.title,
+                invalidKey: Object.hasOwn(player.metadataOverrides, 'undefined')};
+    }''')
+    assert result == {'idle': True, 'other': 'Other song',
+                      'current': {'recording_id': 10, 'video_id': 'youtube-video',
+                                  'title': 'Corrected', 'artist': 'Corrected artist'},
+                      'youtubeVideo': 'Video edit', 'invalidKey': False}
 
 
 def test_metadata_save_failure_preserves_edits_for_retry(song_app, page, action_evidence):
@@ -308,18 +335,20 @@ def test_metadata_pending_save_cannot_retire_a_replacement_dialog(
     store.playlists.set_playlist_tracks(song_app['source'],
         store.playlists.get_playlist_track_ids(song_app['source']) + [tid])
     entered, release = threading.Event(), threading.Event()
-    update = store.tracks.update_metadata
+    recording = store.conn.execute('SELECT recording_id FROM track_sources WHERE video_id=?',
+                                   ('owned-song',)).fetchone()[0]
+    update = store.tracks.update_recording_metadata
     writes = []
 
-    def pending(video, values, **kwargs):
-        writes.append(video)
+    def pending(recording, values, **kwargs):
+        writes.append(recording)
         entered.set()
         assert release.wait(10)
         if not accepted:
             raise RuntimeError('internal-diagnostic-879: delayed write rejected')
-        return update(video, values, **kwargs)
+        return update(recording, values, **kwargs)
 
-    monkeypatch.setattr(store.tracks, 'update_metadata', pending)
+    monkeypatch.setattr(store.tracks, 'update_recording_metadata', pending)
     page.goto(f"{song_app['base']}/playlist/{song_app['source']}")
     row = page.locator('tr.srow[data-vid="owned-song"]')
     row.get_by_role('button', name='More actions for Owned Song').click()
@@ -351,7 +380,7 @@ def test_metadata_pending_save_cannot_retire_a_replacement_dialog(
         expect(dialog.get_by_label('Title', exact=True)).to_have_value('Other Song')
         expect(dialog.get_by_label('Genre', exact=True)).to_have_value('Other draft')
         expect(dialog.get_by_role('button', name='Save changes')).to_be_enabled()
-        assert writes == ['owned-song']
+        assert writes == [recording]
         assert_quiet_action(page)
         page.screenshot(path=action_evidence + '-metadata-replacement.png')
     finally:
@@ -465,19 +494,35 @@ def test_playlist_reply_stays_with_its_submission_after_back(
     assert receipt.ok and receipt.json()['added'] is True
     second.fulfill(response=receipt)
     expect(dialog.get_by_role('heading', name='Second action draft')).to_be_visible()
-    expect(dialog.get_by_role('link', name='Open playlist')).to_be_focused()
+    open_playlist = dialog.get_by_role('link', name='Open playlist', exact=True)
+    expect(open_playlist).to_be_focused()
+    expect(open_playlist.locator('svg')).to_have_count(0)
     assert page.evaluate('window.songUpdates') == updates + ['other-song']
     assert not held
-    created_names = [title for _, title, _ in song_app['main'].created]
     expected_names = ['First action mix'] if action == 'create' and outcome == 'confirmed' else []
-    assert created_names == expected_names + ['Second action draft']
-    assert song_app['other'].added == ([('DEST', ['owned-song'])] if action == 'add' and outcome == 'confirmed' else [])
+    expected_names += ['Second action draft']
+    created = [playlist for playlist in store.playlists.get_playlists() if playlist.title in expected_names]
+    assert sorted(playlist.title for playlist in created) == sorted(expected_names)
+    assert not song_app['main'].created and not song_app['other'].added
+    main, other = MirrorClient(), MirrorClient()
+    other.playlists['DEST'] = {'title': 'Evening mix', 'description': '', 'tracks': []}
+    clients = {song_app['main_id']: main, store.playlists.get_playlist(song_app['destination']).account_id: other}
+    for playlist in created:
+        assert store.playlists.reconcile_mirror(playlist.id, clients) == 'confirmed'
+        remote = store.playlists.get_playlist(playlist.id).provider_playlist_id
+        assert [track['videoId'] for track in main.playlists[remote]['tracks']] == [
+            'other-song' if playlist.title == 'Second action draft' else 'owned-song']
+    assert store.playlists.reconcile_mirror(song_app['destination'], clients) == 'confirmed'
+    assert [track['videoId'] for track in other.playlists['DEST']['tracks']] == (
+        ['other-song', 'owned-song'] if action == 'add' and outcome == 'confirmed' else ['other-song'])
+    assert main.creations == len(created) and other.creations == 0
 
 
 def test_metadata_lookup_preserves_draft_and_disposes_stream_on_navigation(
         song_app, page, monkeypatch, action_evidence):
     store = song_app['store']
     tid = store.playlists.get_playlist_track_ids(song_app['source'])[0]
+    store.tracks.set_track_genre(tid, 'Jazz')
     release = threading.Event()
     attempts = []
 
@@ -488,7 +533,8 @@ def test_metadata_lookup_preserves_draft_and_disposes_stream_on_navigation(
         progress({'type': 'info', 'warning': True, 'text': 'internal-diagnostic-879: provider warning'})
         assert release.wait(10)
         for provider in ('discogs', 'lastfm'):
-            current.enrichment_state.log_enrichment(tid, 'lookup', provider, 'genre', 'Ambient', now=2)
+            provider_result(current, tracks[0]['id'], provider, {'genre': 'Ambient'},
+                            now=time(), run_id='lookup')
         progress({'type': 'done'})
 
     monkeypatch.setattr('yt_playlist.providers.waterfall.run_waterfall', lookup)
@@ -505,6 +551,7 @@ def test_metadata_lookup_preserves_draft_and_disposes_stream_on_navigation(
     page.get_by_role('menuitem', name='Edit Metadata').click()
     dialog = page.get_by_role('dialog', name='Edit Metadata')
     expect(dialog.get_by_label('Title', exact=True)).to_have_value('Owned Song')
+    expect(dialog.get_by_label('Genre', exact=True)).to_have_value('Jazz')
     dialog.get_by_label('Genre', exact=True).fill('Dream Metal')
     lookup_button = dialog.get_by_role('button', name='Look up genres')
     try:
@@ -530,6 +577,6 @@ def test_metadata_lookup_preserves_draft_and_disposes_stream_on_navigation(
         expect(dialog).not_to_be_visible()
         assert page.evaluate('window.genreStreams.length === 3 && window.genreStreams.every(stream => stream.readyState === EventSource.CLOSED)')
         assert page.evaluate('window.originalPlayer === document.querySelector(".global-now-playing")')
-        assert not store.tracks.metadata_for_video('owned-song')['genre']
+        assert store.tracks.metadata_for_video('owned-song')['genre'] == 'Jazz'
     finally:
         release.set()

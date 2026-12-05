@@ -1,11 +1,16 @@
 """Exercise the shared overlay through real HTTP routes and an isolated catalog."""
+from pathlib import Path
+import json
 from urllib.parse import parse_qs
+from time import monotonic
+from unittest.mock import Mock
 
 import pytest
 import uvicorn
 from playwright.sync_api import expect
 
 from tests.browser_fixtures import _free_port
+from tests.browser.quiet_action_support import action_evidence  # noqa: F401
 from tests.live_server import LiveServer
 from tests.test_music_search import EntityCatalog, SongCatalog
 from yt_playlist.rec import artist_start
@@ -64,7 +69,7 @@ def test_sources_and_catalog_sections_finish_independently(music_app, store, pag
 
 
 @pytest.mark.parametrize('width', [1440, 1920])
-def test_overlay_adds_without_closing_and_restores_keyboard_focus(music_app, store, page, width):
+def test_overlay_adds_without_closing_and_restores_keyboard_focus(music_app, store, page, width, action_evidence):
     base, catalog = music_app
     store.tracks.upsert_track('local-song', 'A local favorite', 'Favorite artist', duration_s=180)
     errors = prepare_page(page, width)
@@ -90,15 +95,17 @@ def test_overlay_adds_without_closing_and_restores_keyboard_focus(music_app, sto
     dialog.get_by_role('tab', name='YouTube Music', exact=True).click()
     row = dialog.locator('[data-video-id="exact-song"]')
     expect(row).to_contain_text('Favorite album · 3:42')
-    play = row.get_by_role('link', name='Play A favorite song', exact=True)
+    play = row.get_by_role('button', name='Play A favorite song', exact=True)
     field.hover()
     expect(play).to_have_css('opacity', '0')
     row.locator('.pl-cover').hover()
     expect(play).to_have_css('opacity', '1')
-    page.route('**/play', lambda route: route.fulfill(json={'ok': True}))
-    with page.expect_request('**/play') as request:
+    page.route('**/search/songs/play', lambda route: route.fulfill(json={'status': 'playing'}))
+    with page.expect_request('**/search/songs/play') as request:
         play.click()
-    assert request.value.post_data_json == {'url': 'https://music.youtube.com/watch?v=exact-song'}
+    payload = request.value.post_data_json
+    assert payload['video_id'] == 'exact-song' and payload['query'] == 'favorite'
+    assert len(payload['action_id']) == 36
     expect(dialog).to_be_visible()
     assert not store.tracks.library_identity_key_for_video('exact-song')
     row.get_by_role('button', name='Add to library:', exact=False).click()
@@ -193,10 +200,34 @@ def test_song_bookmark_uses_the_query_that_found_it(music_app, page, outcome):
     assert not errors
 
 
-def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_app, store, page):
+@pytest.mark.parametrize('reload_saved_set', [False, True])
+def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_app, store, page, reload_saved_set):
     from tests.browser.welcome_support import dismiss_welcome
     base, catalog = music_app
     errors = prepare_page(page, 1440)
+    remote = {'confirmed': False, 'started': False}
+
+    def start_video(route):
+        remote['started'] = True
+        route.fulfill(json={'ok': True, 'playback_id': 'first-set-playback'})
+
+    def playing():
+        if remote['confirmed'] and remote['started']:
+            return {'video_id': 'exact-song', 'playback_id': 'first-set-playback',
+                    'paused': False, 'output_ready': True, 'snapshot_age': 0,
+                    'playlist_ytm_id': catalog.created[0][0]}
+
+    def video_state(route):
+        route.fulfill(json={'connected': True, 'seen_at': monotonic(),
+                            'playing': playing()})
+
+    # Only the external YouTube connection is controlled. Playlist selection,
+    # the music API, and its browser-player websocket all run normally.
+    page.route(f'{base}/play', start_video)
+    page.route('**/bridge/status', lambda route: route.fulfill(
+        json={'connected': True, 'now_playing': playing()}))
+    page.route('**/bridge/track-end', video_state)
+    page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     page.goto(base)
     dismiss_welcome(page)
     page.locator('#artist-start-search').click()
@@ -216,24 +247,58 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
     page.screenshot(path='/tmp/tuneconsole-1239-onboarding-songs.png', full_page=True)
     page.get_by_role('button', name='Find my first set', exact=True).click()
     expect(page.get_by_role('button', name='Play my first set', exact=True)).to_be_visible()
-    assert page.locator('#artist-first-listen .gen-row').get_attribute('data-vid') == 'exact-song'
-    page.get_by_role('button', name='Play my first set', exact=True).click()
+    selection = json.loads(page.locator('#artist-first-listen [data-tracks]').get_attribute('data-tracks'))
+    assert [track['video_id'] for track in selection] == ['exact-song']
+    with page.expect_request(f'{base}/api/music/play') as launch:
+        page.get_by_role('button', name='Play my first set', exact=True).click()
     expect(page.get_by_role('heading', name='Your music is on its way.')).to_be_visible()
+    playlist = int(page.locator('[data-generated-playlist]').get_attribute('data-generated-playlist'))
+    playback_request = launch.value
+    assert playback_request.post_data_json == {'kind': 'playlist', 'id': playlist, 'start_index': 0}
+    page.wait_for_function('window.playbackController.state()?.starting === true')
+    assert artist_start.required(store)
+    if reload_saved_set:
+        page.reload()
+        expect(page.get_by_role('heading', name='Your first set is waiting.')).to_be_visible()
+        with page.expect_request(f'{base}/api/music/play') as resume:
+            page.get_by_role('button', name='Play my first set', exact=True).click()
+        playback_request = resume.value
+        assert playback_request.post_data_json == {'kind': 'playlist', 'id': playlist, 'start_index': 0}
+        page.wait_for_function('window.playbackController.state()?.starting === true')
+        assert artist_start.required(store)
+    # The extension's verified generated-selection observation is stored in the
+    # common history stream, without inventing a remote playlist for an app set.
     store.history.record_play_event(1, store.tracks.library_identity_key_for_video('exact-song'),
-                                    'exact-song', 1001., playlist_ytm_id='PL_NEW_0')
-    playing = {'connected': True, 'now_playing': {'video_id': 'exact-song', 'title': 'A favorite song',
-               'artist': 'Favorite artist', 'paused': False, 'playlist_ytm_id': 'PL_NEW_0'}}
-    page.evaluate('(data) => window.dispatchEvent(new CustomEvent("bridge-status", {detail: data}))', playing)
+                                    'exact-song', 1001., context_choice=True)
+    for state in [
+        {'entry': {'playlistId': playlist}, 'paused': False, 'starting': True},
+        {'entry': {'playlistId': playlist}, 'paused': True},
+        {'entry': {'playlistId': playlist}, 'paused': False, 'failed': True},
+        {'entry': {'playlistId': playlist + 1}, 'paused': False},
+    ]:
+        page.evaluate('(state) => window.dispatchEvent(new CustomEvent("playback-state", {detail: state}))', state)
+        expect(page.locator('[data-onboarding-artists]')).to_have_count(1)
+    with page.expect_response(lambda response: response.request == playback_request) as confirmed:
+        remote['confirmed'] = True
+    assert confirmed.value.ok and confirmed.value.json()['status'] == 'playing'
+    page.evaluate('window.playbackStatus.refresh()')
     expect(page.locator('[data-onboarding-artists]')).to_have_count(0)
+    state = page.evaluate('window.playbackController.state()')
+    assert state['entry']['playlistId'] == playlist
+    assert state['entry']['videoId'] == 'exact-song'
+    assert state['paused'] is False and not state['starting'] and not state['failed']
     assert not artist_start.required(store)
     assert not catalog.rated
     assert not errors
 
 
 @pytest.mark.parametrize('source', ['library', 'catalog'])
-def test_playlist_control_uses_shared_dialog_and_preserves_search(music_app, store, page, source):
+def test_playlist_control_uses_shared_dialog_and_preserves_search(
+        music_app, store, page, source, monkeypatch, request, action_evidence):
     base, catalog = music_app
     playlist = store.playlists.upsert_playlist(1, 'DEST', 'Evening mix', 0, '', 999.)
+    wake = Mock(wraps=store.playlists.wake)
+    monkeypatch.setattr(store.playlists, 'wake', wake)
     if source == 'library':
         store.tracks.upsert_track('exact-song', 'A favorite song', 'Favorite artist')
     errors = prepare_page(page, 1440)
@@ -250,10 +315,24 @@ def test_playlist_control_uses_shared_dialog_and_preserves_search(music_app, sto
     dialog.get_by_role('radio').check()
     dialog.get_by_role('button', name='Add song', exact=True).click()
     expect(dialog).to_contain_text('Song added.')
+    saved = store.charts.playlist_tracks_detail(playlist)
+    recording = store.tracks.recording_for_source('exact-song')
+    assert [(row['recording_id'], row['video_id']) for row in saved] == [(recording, 'exact-song')]
+    # The fixture disables background threads. The normal add persists locally
+    # and wakes mirror work; run that queued reconciliation with the fake client.
+    assert catalog.added == []
+    wake.assert_called()
+    assert playlist in store.playlists.repository.mirror_batch()
+    assert store.playlists.reconcile_mirror(playlist, {1: catalog}) == 'confirmed'
     assert catalog.added == [('DEST', ['exact-song'])]
-    assert [row['video_id'] for row in store.charts.playlist_tracks_detail(playlist)] == ['exact-song']
+    assert [row['videoId'] for row in catalog.get_playlist('DEST')['tracks']] == ['exact-song']
+    assert store.playlists.playback_plan(playlist) == {
+        'kind': 'provider', 'provider_id': 'DEST', 'first_video_id': 'exact-song'}
+    assert store.charts.playlist_tracks_detail(playlist) == saved
     if source == 'catalog':
         assert store.charts.playlist_tracks_detail(playlist)[0]['album_browse'] == 'MPREfavorite'
+    output = Path(request.config.getoption('output'))
+    page.screenshot(path=output / f'search-{source}-playlist-saved.png', full_page=True)
     dialog.get_by_role('button', name='Done', exact=True).click()
     expect(search).to_be_visible()
     expect(field).to_have_value('favorite artist song')
@@ -264,6 +343,7 @@ def test_playlist_control_uses_shared_dialog_and_preserves_search(music_app, sto
         expect(bookmark).to_be_disabled()
     page.get_by_role('tab', name='My library', exact=True).click()
     expect(search.locator('[data-library-video="exact-song"]')).to_be_visible()
+    page.screenshot(path=output / f'search-{source}-library-after-playlist.png', full_page=True)
     assert not catalog.rated and not errors
 
 
@@ -375,6 +455,8 @@ def test_both_sources_share_entity_artwork_and_playback(music_app, store, page):
     errors = prepare_page(page, 1440)
     page.route('**/play', lambda route: route.fulfill(json={'ok': True}))
     page.route('**/album/play', lambda route: route.fulfill(status=204))
+    page.route('**/api/music/play', lambda route: route.fulfill(json={'status': 'playing'}))
+    page.route('**/search/songs/play', lambda route: route.fulfill(json={'status': 'playing'}))
     page.goto(base + '/playlists')
     page.locator('.omni-input').focus()
     page.keyboard.press('Meta+k')
@@ -403,19 +485,42 @@ def test_both_sources_share_entity_artwork_and_playback(music_app, store, page):
                 'href', '/artist?browse=UCfavorite')
             expect(artist_row.get_by_role('button', name='Add to library: Favorite artist', exact=True)).to_be_visible()
         assert panel.locator('a a').count() == 0
-        for url in urls:
-            play = panel.locator(f'a.pl-play[href="https://music.youtube.com/{url}"]')
-            cover = play.locator('..')
+        for index, url in enumerate(urls):
+            if index == 1:
+                artist = panel.locator('.entity-thumbnail.art-artist')
+                expect(artist.locator('.pl-play')).to_have_count(0)
+                expect(artist).to_have_css('border-radius', '50%')
+                continue
+            request_data = None
+            kind = {0: 'track', 2: 'album', 3: 'playlist'}[index]
+            cover = panel.locator(f'.entity-thumbnail.art-{kind}')
+            play = cover.locator('.pl-play')
+            if source == 'library':
+                identity = {0: store.tracks.recording_for_source('local-song'),
+                            2: store.collection.album_id('MPRElocal'), 3: playlist}[index]
+                request_data = {'kind': kind, 'id': identity}
             assert cover.evaluate('el => [el.clientWidth, el.clientHeight]') == [58, 58]
             field.hover()
             expect(play).to_have_css('opacity', '0')
             cover.hover()
             expect(play).to_have_css('opacity', '1')
             is_album = url.startswith('browse/MPRE')
-            with page.expect_request('**/album/play' if is_album else '**/play') as request:
+            endpoint = '**/api/music/play' if request_data else ('**/album/play' if is_album else
+                '**/search/songs/play' if kind == 'track' else f'{base}/play')
+            with page.expect_request(endpoint) as request:
                 play.click()
-            if is_album:
+            if request_data:
+                actual = request.value.post_data_json
+                if kind == 'track':
+                    assert actual.pop('origin') == 'search'
+                    assert len(actual.pop('action_id')) == 36
+                assert actual == request_data
+            elif is_album:
                 assert parse_qs(request.value.post_data)['browse_id'] == [url.removeprefix('browse/')]
+            elif kind == 'track':
+                actual = request.value.post_data_json
+                assert actual['video_id'] == 'exact-song' and actual['query'] == 'favorite'
+                assert len(actual['action_id']) == 36
             else:
                 assert request.value.post_data_json == {'url': 'https://music.youtube.com/' + url}
             expect(search).to_be_visible()
@@ -423,7 +528,7 @@ def test_both_sources_share_entity_artwork_and_playback(music_app, store, page):
         for width in (1920, 1440):
             page.set_viewport_size({'width': width, 'height': 1000})
             assert panel.locator('.pl-cover').evaluate_all(
-                'covers => covers.map(el => [el.clientWidth, el.clientHeight])') == [[58, 58]] * 4
+                'covers => covers.map(el => { const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; })') == [[58, 58]] * 4
             page.screenshot(path=f'/tmp/tuneconsole-1239-{source}-sections-{width}.png', full_page=True)
     assert len(search.locator('#music-library-results .omni-section').all()) == 4
     assert not catalog.writes and not catalog.rated

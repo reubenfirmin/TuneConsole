@@ -1,0 +1,114 @@
+{% import "_partials/taste_track.html" as tracks %}
+{% macro factors_table(factors, title) %}
+<table class="taste-experiment-table taste-experiment-parameters" aria-label="{{ title }}">
+  <thead><tr><th scope="col">Factor</th>{% for profile in selected %}<th scope="col">{{ profile.name }}</th>{% endfor %}</tr></thead>
+  <tbody>{% for factor in factors %}
+    <tr{% if factor.changed %} class="taste-experiment-factor-changed"{% endif %}>
+      <th scope="row">{{ factor.label }}</th>
+      {% for value in factor['values'] %}<td>{{ '%.8g'|format(value) if value is not none else 'Unavailable' }}</td>{% endfor %}
+    </tr>
+  {% endfor %}</tbody>
+</table>
+{% endmacro %}
+{% macro table(items, title) %}
+<div class="taste-experiment-scroll" tabindex="0" aria-label="{{ title }}">
+  <table class="taste-experiment-table" aria-label="{{ title }}">
+    <thead><tr><th scope="col">Song</th>{% for p in selected %}<th scope="col">{{ p.name }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for row in items %}
+      <tr>
+        <th scope="row">{{ tracks.song(row.track) }}</th>
+        {% for result in row.results %}
+        {% set d = result.decision %}
+        {% set trace = result.trace %}
+        <td{% if result.kind %} data-outcome="{{ result.kind }}"{% endif %}>
+          {% if result.kind and result.kind != 'same' %}<p class="taste-experiment-outcome">{{ result.outcome }}</p>{% endif %}
+          {% if d %}<strong class="taste-experiment-position">#{{ d.position }}</strong>
+          {% else %}<span class="section-note">{{ result.status }}</span>{% endif %}
+          {% if trace %}<span class="taste-experiment-score">Score {{ '%.4f'|format(trace.final) }}</span>{% endif %}
+          {% if result.effect %}<p class="taste-experiment-explanation">{{ result.effect }}
+            {% if result.rank_reason %}
+              {% set rank = result.rank_reason %}
+              {% if rank.neighbor %}
+                It {{ 'stayed' if rank.neighbor.held else 'placed' }} {{ rank.neighbor.order }} {{ rank.neighbor.title }}.
+              {% elif rank.same_lane_slot and d.selected == 0 %}
+                It remained the first eligible song in {{ lane_labels.get(d.lane, d.lane) }}.
+              {% elif rank.same_lane_slot %}
+                {{ lane_labels.get(d.lane, d.lane) }} still filled this spot.
+              {% endif %}
+            {% endif %}
+          </p>{% endif %}
+        </td>
+        {% endfor %}
+      </tr>
+      {% if row.factors %}
+      <tr class="taste-experiment-detail-row"><td colspan="{{ selected|length + 1 }}">
+        <details class="taste-experiment-factors">
+          <summary>Ranking details for {{ row.track.title }}</summary>
+          {% set changed_factors = row.factors|selectattr('changed')|list %}
+          {% set unchanged_factors = row.factors|rejectattr('changed')|list %}
+          {% if changed_factors %}{{ factors_table(changed_factors, 'Changed factors for ' ~ row.track.title) }}
+          {% else %}<p class="section-note">All score factors are unchanged.</p>{% endif %}
+          {% if unchanged_factors %}
+          <details class="taste-experiment-unchanged-factors">
+            <summary>Unchanged factors ({{ unchanged_factors|length }})</summary>
+            {{ factors_table(unchanged_factors, 'Unchanged factors for ' ~ row.track.title) }}
+          </details>
+          {% endif %}
+          <table class="taste-experiment-table taste-experiment-parameters" aria-label="Selection details for {{ row.track.title }}">
+            <thead><tr><th scope="col">Selection</th>{% for p in selected %}<th scope="col">{{ p.name }}</th>{% endfor %}</tr></thead>
+            <tbody><tr><th scope="row">Why it ranked here</th>
+              {% for result in row.results %}
+              {% set d = result.decision %}
+              <td>{% if result.explanation %}<p>{{ result.explanation }}</p>{% endif %}
+                {% for factor, settings in result.score_settings %}
+                <p>{{ settings|join(' and ') }} changed the {{ factor|lower }}.</p>
+                {% endfor %}
+                {% if d %}<p>
+                  {% if d.lane == 'neighbourhood' %}This song matches your playlists, listening history and preferences.
+                  {% elif d.lane == 'deep_cut' %}You play {{ row.track.artist }} often, but have played this song less.
+                  {% elif d.lane == 'rotation' %}It appears in playlists with songs you play often.
+                  {% endif %}
+                  {% if result.trace %}It had the highest score among the eligible songs left in {{ lane_labels.get(d.lane, d.lane) }}.
+                  {% else %}It was the next eligible song in {{ lane_labels.get(d.lane, d.lane) }}.{% endif %}
+                </p>
+                {% else %}<p>{{ result.status }}</p>{% endif %}
+                {% if result.rank_reason %}
+                  {% set rank = result.rank_reason %}
+                  {% set neighbor = rank.neighbor %}
+                  {% if neighbor %}<p>
+                    {{ 'It stayed' if neighbor.held else 'It placed' }} {{ neighbor.order }} {{ neighbor.title }} in {{ lane_labels.get(d.lane, d.lane) }}
+                    {%- if result.trace.final == neighbor.score %} (both scored {{ '%.4f'|format(result.trace.final) }}, so category order broke the tie).
+                    {%- else %}
+                      {% set precision = '%.4f' if '%.4f'|format(result.trace.final) != '%.4f'|format(neighbor.score) else '%.8g' %}
+                      ({{ precision|format(result.trace.final) }} vs {{ precision|format(neighbor.score) }}).
+                    {%- endif %}
+                  </p>{% endif %}
+                  <p>{% if rank.other_lane %}
+                    {% set other, priority = rank.other_lane %}
+                    {% if d.priority == priority %}
+                      {{ lane_labels.get(d.lane, d.lane) }} and {{ lane_labels.get(other, other) }} were equally due; their fixed category order gave {{ lane_labels.get(d.lane, d.lane) }} this turn.
+                    {% else %}
+                      {{ lane_labels.get(d.lane, d.lane) }} was due before {{ lane_labels.get(other, other) }}, based on their weights and how many songs each had already supplied.
+                    {% endif %}
+                  {% else %}{{ lane_labels.get(d.lane, d.lane) }} was the only category with an eligible song for this slot.{% endif %}</p>
+                {% endif %}
+                {% if d %}
+                <details class="taste-experiment-allocation">
+                  <summary>Category allocation figures</summary>
+                  <p>{{ lane_labels.get(d.lane, d.lane) }} had weight {{ '%g'|format(d.weight) }} and had supplied {{ d.selected }} {{ 'song' if d.selected == 1 else 'songs' }}.
+                    Its priority was {{ '%g'|format(d.weight) }} divided by {{ d.selected + 1 }} (earlier picks plus one), giving {{ '%.4g'|format(d.priority) }}.
+                    Each pick lowers a category's priority so other categories get turns.</p>
+                  {% if d.competing_lane %}<p>{{ lane_labels.get(d.competing_lane[0], d.competing_lane[0]) }} had priority {{ '%.4g'|format(d.competing_lane[1]) }} for this turn.</p>{% endif %}
+                </details>
+                {% endif %}
+              </td>
+              {% endfor %}
+            </tr></tbody>
+          </table>
+        </details>
+      </td></tr>
+      {% endif %}
+    {% endfor %}</tbody>
+  </table>
+</div>
+{% endmacro %}

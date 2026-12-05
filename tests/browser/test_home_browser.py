@@ -1,7 +1,7 @@
 import pytest
 from tests.test_mode_cards_route import prepare_home as prepare_current_home
 from tests.home_fixture_support import browser_store as store, returning_listener
-from tests.prepared_fixture_support import prepared_template, roots
+from tests.prepared_fixture_support import prepared_template
 from tests.visual_support import capture
 
 
@@ -21,7 +21,7 @@ def test_sync_loads_assets_before_opening_new_default_mix_tab(live_app, store, p
     returning_listener(store, 'albums')
     publish_personal_album(store, now=1, count=2)
     store.settings.set_setting('last_sync_at', '1')
-    monkeypatch.setattr(account_growth.growth_readiness, 'discover', lambda *_: True)
+    store.onboarding_progress.record(1, usable=('discover',))
     active_job, errors = [], []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.route('https://**', lambda route: route.abort())
@@ -36,8 +36,9 @@ def test_sync_loads_assets_before_opening_new_default_mix_tab(live_app, store, p
     page.goto(live_app + '/')
     expect(page.get_by_role('tab', name='Long play')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('heading', name='Your next record')).to_be_visible()
-    board_style = page.locator('head link[href*="/static/home-board.css"]')
-    expect(board_style).to_have_count(0)
+    stylesheet = page.locator('head link[rel="stylesheet"]')
+    expect(stylesheet).to_have_count(1)
+    assert stylesheet.get_attribute('href').startswith('/static/app-styles.css?v=')
     assert page.evaluate('typeof window.genHomeBusy') == 'undefined'
 
     publish_live_mix_inputs(store, now=2)
@@ -47,7 +48,7 @@ def test_sync_loads_assets_before_opening_new_default_mix_tab(live_app, store, p
 
     expect(page.get_by_role('tab', name='Mix tapes')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('region', name='Made for your library')).to_be_visible()
-    expect(board_style).to_have_count(1)
+    expect(stylesheet).to_have_count(1)
     assert page.evaluate('typeof window.genHomeBusy') == 'function'
     expect(page.locator('head link[href*="/static/home-discovery.css"]')).to_have_count(0)
     page.get_by_role('button', name='Tune these mixes', exact=True).click()
@@ -63,7 +64,7 @@ def genre_home_template(_pristine_current_schema):
     def seed(source):
         seed_genres(source)
         prepare_home(source, 1)
-        return source.rec_proposals.get_proposals('home_prepared')
+        return source.recommendations.heads()
 
     with prepared_template(_pristine_current_schema, seed) as template:
         yield template
@@ -74,47 +75,6 @@ def prepared_genre_app(request, store, genre_home_template, home_pages_only):
     # Restore before the live app creates its own account, playlist and jobs.
     genre_home_template.restore(store)
     return request.getfixturevalue('live_app')
-
-
-@pytest.fixture(scope='module')
-def mixtape_home_template(_pristine_current_schema):
-    from tests.home_prepared_support import seed
-
-    def build(source):
-        # Preserve this pair's full eight-track input; the genre consumers and
-        # the smaller session Home template exercise different baselines.
-        seed(source)
-        prepare_home(source, 1)
-        payload = source.rec_proposals.get_proposals('home_prepared')
-        assert payload and len(payload['menus'][0]['protos']) == 4
-        return payload
-
-    with prepared_template(_pristine_current_schema, build) as template:
-        yield template
-
-
-@pytest.fixture
-def prepared_mixtape_app(request, store, mixtape_home_template, home_pages_only):
-    mixtape_home_template.restore(store)
-    assert not store.accounts.get_accounts()
-    # The live app owns its account, playlist and jobs after the private restore.
-    return request.getfixturevalue('live_app')
-
-
-@pytest.fixture
-def home_sibling_store(tmp_path, _pristine_current_schema):
-    from tests.store_fixture_support import initialize_consumer
-    from yt_playlist.core.store import Store
-
-    # File owners use the database directory, so siblings need separate parents.
-    directory = tmp_path / 'sibling'
-    directory.mkdir()
-    sibling = Store(directory / 'home.db')
-    try:
-        initialize_consumer(sibling, _pristine_current_schema)
-        yield sibling
-    finally:
-        sibling.conn.close()
 
 
 
@@ -132,50 +92,15 @@ def expiring_pool_jobs(monkeypatch):
 @pytest.mark.parametrize("kind,lane", [("fresh_pool", "fresh")])
 def test_expired_pool_stops_polling_and_refreshes_mixes(
         expiring_pool_jobs, prepared_genre_app, store, page, kind, lane,
-        genre_home_template, home_sibling_store):
-    import sqlite3
+        genre_home_template):
     from playwright.sync_api import expect
 
     live_app = prepared_genre_app
-    if kind == 'fresh_pool':
-        template = genre_home_template
-        sibling = template.restore(home_sibling_store)
-        assert sibling == template.result == store.rec_proposals.get_proposals('home_prepared')
-        assert template.source.accounts.get_accounts() == []
-        assert len(store.accounts.get_accounts()) == 1
-        assert len({template.source._evidence_key, store._evidence_key, home_sibling_store._evidence_key}) == 3
-        for current in (template.source, store, home_sibling_store):
-            assert current.recommendations.heads() == template.source.recommendations.heads()
-            assert list(map(tuple, current.conn.execute('SELECT * FROM legacy_mode_payloads ORDER BY mode_id'))) == list(map(
-                tuple, template.source.conn.execute('SELECT * FROM legacy_mode_payloads ORDER BY mode_id')))
-            assert len(current.modes.list_modes(active_only=True)) == 6
-            assert current.conn.execute('PRAGMA foreign_key_check').fetchall() == []
-        assert set(template.bundles) == {'all', '_meta', '0', '1', '2', '3', '4', '5'}
-        for mode in map(str, range(6)):
-            assert all(len(items) == 20 for items in template.bundles[mode].values())
-        destinations = [roots(target.conn) for target in (store, home_sibling_store)]
-        copied = 0
-        for name, directory in template.files.items():
-            assert len({directory, *(owned[name] for owned in destinations)}) == 3
-            for source in directory.rglob('*'):
-                if source.is_file():
-                    paths = [source, *(owned[name] / source.relative_to(directory) for owned in destinations)]
-                    assert all(path.read_bytes() == source.read_bytes() for path in paths)
-                    assert len({(path.stat().st_dev, path.stat().st_ino) for path in paths}) == 3
-                    copied += 1
-        assert copied
-        assert template.source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
-        with pytest.raises(sqlite3.OperationalError, match='readonly'):
-            with template.source.conn:
-                template.source.conn.execute("INSERT INTO settings VALUES ('private','forbidden')")
-        sibling['menus'].clear()
-        home_sibling_store._fixture_bundle_payload['all']['wheelhouse'].clear()
-        home_sibling_store.settings.set_setting('private_home', 'sibling')
-        assert template.result['menus'] and store.rec_proposals.get_proposals('home_prepared')['menus']
-        assert len(store._fixture_bundle_payload['all']['wheelhouse']) == 120
-        assert len(template.bundles['all']['wheelhouse']) == 120
-        assert template.source.settings.get_setting('private_home') is None
-        assert store.settings.get_setting('private_home') is None
+    assert store.recommendations.heads() == genre_home_template.result
+    assert genre_home_template.result
+    for owner in (genre_home_template.source, store):
+        assert all(owner.rec_proposals.get_proposals(surface) is None
+                   for surface in ('home_prepared', 'home_tuned', 'home_choice'))
 
     job = expiring_pool_jobs.create(kind)
     job.parameters = {"include_genres": [], "avoid_genres": [], "lane": lane, "epoch": 0}
@@ -184,7 +109,6 @@ def test_expired_pool_stops_polling_and_refreshes_mixes(
     page.evaluate("""async path => {
         const board = document.createElement('div');
         board.id = 'home-mode-cards';
-        board.setAttribute('x-data', '{focus: null}');
         document.body.append(board);
         await htmx.ajax('GET', path, {target: '#home-mode-cards', swap: 'innerHTML'});
     }""", path)
@@ -204,6 +128,11 @@ def test_expired_pool_stops_polling_and_refreshes_mixes(
         card.get_by_role("button", name="Refresh mixes", exact=True).click()
     assert refreshed.value.status == 200
     expect(page.locator("#home-mode-cards > .gen-card")).to_have_count(4)
+    assert page.locator('#home-mode-cards [data-tracks]').evaluate_all(
+        'cards => cards.map(card => JSON.parse(card.dataset.tracks).length)') == [12] * 4
+    assert store.recommendations.heads() == genre_home_template.result
+    assert all(store.rec_proposals.get_proposals(surface) is None
+               for surface in ('home_prepared', 'home_tuned', 'home_choice'))
     # Wait longer than the old polling interval to check HTMX removed its timer.
     page.wait_for_timeout(2200)
     assert polls == []
@@ -364,7 +293,7 @@ def test_genre_controls_make_mixes_in_the_tabbed_configurator(prepared_genre_app
     assert after == during_swap
     cards = page.locator("#home-mode-cards [data-recipe]")
     expect(cards).to_have_count(4)
-    assert cards.evaluate_all("cards => cards.map(card => card.querySelectorAll('.gen-row[data-vid]').length)") == [12] * 4
+    assert cards.evaluate_all("cards => cards.map(card => JSON.parse(card.dataset.tracks).length)") == [12] * 4
     themes = cards.evaluate_all("cards => cards.flatMap(card => JSON.parse(card.dataset.recipe).facets.genres)")
     assert len(themes) == 4 and set(themes) == {"ambient", "classical", "rock-indie", "trance"}
     panel.locator(".fp-collapse").click()

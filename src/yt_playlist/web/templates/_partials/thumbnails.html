@@ -1,0 +1,76 @@
+{# Entity artwork lives here: tracks and albums are square, playlists rounded,
+   artists circular. Callers can supply an existing context-specific play control. #}
+{% from '_album_actions.html' import album_play_control %}
+
+{% macro play_icon() -%}
+<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path fill="currentColor" d="M7 3v18l15-9Z"/></svg>
+{%- endmacro %}
+
+{% macro _thumbnail(kind, image, css='', dynamic=false) -%}
+<span class="entity-thumbnail pl-cover art-{{ kind }} {{ css }}" data-thumbnail-kind="{{ kind }}">
+  <svg class="entity-thumbnail-placeholder" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+    {% if kind == 'artist' %}<circle cx="16" cy="11" r="5"/><path d="M6 28c0-7 4-11 10-11s10 4 10 11"/>
+    {% elif kind == 'playlist' %}<path d="M5 8h22M5 16h22M5 24h14"/>
+    {% elif kind == 'album' %}<rect x="4" y="4" width="24" height="24"/><circle cx="16" cy="16" r="8"/><circle cx="16" cy="16" r="2"/>
+    {% else %}<path d="M13 24V8l12-3v16M13 13l12-3"/><ellipse cx="9" cy="24" rx="4" ry="3"/><ellipse cx="21" cy="21" rx="4" ry="3"/>{% endif %}
+  </svg>
+  {% if dynamic %}
+  <template x-if="{{ image }}"><img class="pl-thumb" :src="{{ image }}" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$el.style.visibility = 'hidden'" @load="$el.style.visibility = ''"></template>
+  {% elif image %}
+  <img class="pl-thumb" src="{{ image }}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">
+  {% endif %}
+  {{ caller() if caller is defined else '' }}
+</span>
+{%- endmacro %}
+
+{% macro _play(title, request=none, url='', dynamic=false, album=none) -%}
+{% if request %}
+<button type="button" class="pl-play"{% if dynamic %} :data-playback-queue="JSON.stringify({{ request }})" :aria-label="'Play ' + ({{ title }})" :title="'Play ' + ({{ title }})"{% else %} data-playback-queue='{{ request|tojson }}' aria-label="Play {{ title }}" title="Play {{ title }}"{% endif %}{% if album %} data-album-listening='{{ album|tojson }}'{% endif %}>{{ play_icon() }}</button>
+{% elif url %}
+<a class="pl-play"{% if dynamic %} :href="{{ url }}" :aria-label="'Play ' + ({{ title }})" :title="'Play ' + ({{ title }})"{% else %} href="{{ url }}" aria-label="Play {{ title }}" title="Play {{ title }}"{% endif %} target="_blank" rel="noopener">{{ play_icon() }}</a>
+{% endif %}
+{%- endmacro %}
+
+{% macro track_thumbnail(image, title, recording_id=none, video_id='', request=none, url='', css='', dynamic=false, song='') -%}
+{% set control = caller() if caller is defined else none %}
+{% call _thumbnail('track', image, css, dynamic) %}
+  {% if control is not none %}{{ control }}
+  {% elif dynamic and song %}<button type="button" class="pl-play" :aria-label="'Play ' + ({{ title }})" :title="'Play ' + ({{ title }})" @click="tcPlaySong({{ song }}).catch(tcPlaybackError)">{{ play_icon() }}</button>
+  {% elif dynamic %}{{ _play(title, request=request, url=url, dynamic=true) }}
+  {% elif request or recording_id %}{{ _play(title, request=request or dict(kind='track', id=recording_id)) }}
+  {% elif url or video_id %}{{ _play(title, url=url or 'https://music.youtube.com/watch?v=' ~ (video_id|urlencode)) }}{% endif %}
+{% endcall %}
+{%- endmacro %}
+
+{% macro album_thumbnail(image, title, browse_id='', album_id=none, request=none, url='', css='', dynamic=false) -%}
+{% set control = caller() if caller is defined else none %}
+{% call _thumbnail('album', image, 'album-thumb ' ~ css, dynamic) %}
+  {% if control is not none %}{{ control }}
+  {% elif request or (album_id and not dynamic) %}{{ _play(title, request=request or dict(kind='album', id=album_id), dynamic=dynamic,
+      album=dict(browse=browse_id, title=title, thumbnail=image or '')) }}
+  {% elif dynamic %}
+    {% if browse_id %}<button type="button" class="pl-play" :aria-label="'Play ' + ({{ title }})" :title="'Play ' + ({{ title }})"
+      :data-album-listening="JSON.stringify({browse: {{ browse_id }}, title: {{ title }}, thumbnail: {{ image }} || ''})"
+      @click="startAlbum($el, {{ browse_id }})">{{ play_icon() }}</button>
+    {% else %}{{ _play(title, request, url, dynamic=true) }}{% endif %}
+  {% elif browse_id %}{{ album_play_control(browse_id, title, css='pl-play', thumbnail=image or '') }}
+  {% else %}{{ _play(title, request or (dict(kind='album', id=album_id) if album_id else none), url) }}{% endif %}
+{% endcall %}
+{%- endmacro %}
+
+{% macro playlist_thumbnail(image, title, playlist_id=none, request=none, url='', css='', dynamic=false) -%}
+{% set control = caller() if caller is defined else none %}
+{% call _thumbnail('playlist', image, css, dynamic) %}
+  {% if control is not none %}{{ control }}
+  {% else %}{{ _play(title, request or (dict(kind='playlist', id=playlist_id) if playlist_id else none), url, dynamic) }}{% endif %}
+{% endcall %}
+{%- endmacro %}
+
+{% macro artist_thumbnail(image, title='', css='', dynamic=false) -%}
+{{ _thumbnail('artist', image, 'artist-avatar ' ~ css, dynamic) }}
+{%- endmacro %}
+
+{# Imperative views clone this widget rather than inventing another artwork control. #}
+{% macro track_template() -%}
+<template id="track-thumbnail-template">{{ track_thumbnail('', '', url='#') }}</template>
+{%- endmacro %}

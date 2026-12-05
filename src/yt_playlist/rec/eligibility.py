@@ -8,8 +8,8 @@ def comfort_tracks(store, tracks, now):
     if not keys:
         return []
 
-    # Listening and likes can be reused across visits. Evaluate the moving
-    # rest cutoff on every response against the same committed inputs.
+    # Share listening and likes within this response. Evaluate the moving
+    # rest cutoff against its committed inputs.
     facts = store.memoized_read(('comfort-facts', keys), lambda: store.rec_candidates.comfort_facts(keys))
     policy = candidate_policy.comfort_criteria(now, rec_params.get_param(store, 'comfort_min_plays'),
         rec_params.get_param(store, 'comfort_recency_full_days'))

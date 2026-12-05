@@ -9,7 +9,52 @@ from tests.radio_session_support import completed_radio_schema, completed_radio_
 from tests.visual_support import capture
 
 
+@pytest.mark.parametrize('width', [1024, 1440, 2262])
+def test_stream_decay_redraws_when_only_playback_progress_changes(page, radio_ui, width):
+    api = radio_ui
+    page.set_viewport_size({'width': width, 'height': 1000})
+    api.state = {**api.ready, 'menu_id': 'unchanged-stream-menu', 'revision': 1,
+                 'directions': [{**branch, 'decay_remaining': remaining, 'decay_total': 5}
+                                for branch, remaining in zip(api.ready['directions'], (5, 5, 4, 3))]}
+    page.reload()
+    bars = page.locator('.radio-direction:not(.is-active) .radio-decay')
+    expect(bars).to_have_count(3)
 
+    def progress(remaining):
+        for index, count in enumerate(remaining):
+            expect(bars.nth(index)).to_have_attribute('aria-valuenow', str(count))
+            expect(bars.nth(index)).to_have_attribute('aria-valuemax', '5')
+        # Compare actual screen geometry after the animation settles. Checking
+        # a dash-offset number passed even when the painted line overshot its dot.
+        page.wait_for_function('''remaining => [...document.querySelectorAll(
+            '.radio-direction:not(.is-active) .radio-decay')].every((bar, index) => {
+              const svg = bar.querySelector('svg').getBoundingClientRect();
+              const ink = bar.querySelector('.radio-decay-ink').getBoundingClientRect();
+              const dot = bar.querySelector('.radio-decay-tip').getBoundingClientRect();
+              const tip = dot.x + dot.width / 2;
+              const expected = svg.x + svg.width * (2 + 296 * remaining[index] / 5) / 300;
+              return Math.abs(ink.right - tip) < .5 && Math.abs(tip - expected) < .5
+                  && Math.abs(ink.width - svg.width * 296 * remaining[index] / 1500) < .5;
+            })''', arg=remaining)
+
+    progress([5, 4, 3])
+
+    for changes in (1, 2):
+        api.state = {**api.state, 'history_count': changes + 1,
+                     'directions': [{**branch, 'decay_remaining': initial - changes
+                                     if not branch['active'] else 5}
+                                    for branch, initial in zip(api.state['directions'], (5, 5, 4, 3))]}
+        progress([total - changes for total in (5, 4, 3)])
+    page.screenshot(path=f'/tmp/tuneconsole-1872-three-songs-{width}.png')
+    # After seven ordinary changes the three alternatives rotate on separate
+    # one-, two- and three-change deadlines, without a new normalization per card.
+    api.state = {**api.state, 'history_count': 8,
+                 'directions': [{**branch, 'decay_remaining': remaining}
+                                for branch, remaining in zip(api.state['directions'], (5, 1, 3, 2))]}
+    progress([1, 3, 2])
+    page.screenshot(path=f'/tmp/tuneconsole-1872-song-eight-{width}.png')
+    expect(page.locator('.radio-direction.is-active .radio-decay')).to_have_attribute('aria-valuenow', '5')
+    assert not api.starts and not api.stops and not api.errors
 
 @pytest.mark.parametrize("width", [1440])
 @pytest.mark.parametrize("selection", ["stream"])
@@ -146,7 +191,8 @@ def test_tune_streams_modal_applies_all_axes_and_keeps_selected_stream_lit(page,
         page.wait_for_function('Alpine.$data(document.querySelector(".radio-home")).switchSending === false')
         assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).state.menu_id') == "after-selection"
         assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).state.tuning') == sent[-1]
-        expect(page.locator(".radio-direction.is-active")).to_have_attribute("data-slot", "1")
+        expect(page.locator('.radio-direction.is-active[data-slot="1"]')).to_be_visible()
+        expect(page.locator(".radio-direction.is-active")).to_have_count(1)
         assert selections == [{"proposal_id": "direction1", "menu_id": "after-tuning",
                                **({"video_id": "radio3"} if selection == "song" else {})}]
         if selection == "song":
@@ -171,20 +217,36 @@ def test_tune_streams_modal_applies_all_axes_and_keeps_selected_stream_lit(page,
         page.unroute("**/radio/select", select)
 
 
-def test_tune_streams_keeps_energy_when_earned_vibes_output_is_unavailable(page, radio_ui, store):
+@pytest.mark.parametrize('width', [1440, 1920])
+def test_tune_streams_keeps_energy_when_earned_vibes_output_is_unavailable(page, radio_ui, store, width):
     returning_listener(store, 'vibes')
     radio_ui.state = {**radio_ui.ready, 'tuning': {'comfort': .3, 'theme': .7, 'energy': .2}}
+    page.set_viewport_size({'width': width, 'height': 1080})
+    page.route('**/home/growth*', lambda route: route.fulfill(status=503))
+    checks = []
+    page.on('request', lambda request: checks.append(request.url)
+            if '/home/vibes-access' in request.url else None)
     page.reload()
     expect(page.locator('.radio-session')).to_be_visible()
-    with page.expect_response('**/home/growth') as growth_response:
-        page.get_by_role('button', name='Tune streams', exact=True).click()
-    growth = growth_response.value.json()
-    assert growth['vibes_ready'] is False
-    vibes = next(node for node in growth['nodes'] if node['id'] == 'vibes')
-    assert vibes['unlocked'] is True
+    page.get_by_role('button', name='Tune streams', exact=True).click()
     slider = page.get_by_role('slider', name='Chill to Full On')
     expect(slider).to_be_visible()
     expect(slider).to_have_value('20')
+    assert not checks and not radio_ui.starts and not radio_ui.stops
+    page.screenshot(path=f'/tmp/tuneconsole-dev-2004-radio-dialog-{width}.png')
+
+
+def test_unearned_radio_energy_stays_locked_without_blocking_other_axes(page, radio_ui):
+    radio_ui.state = radio_ui.ready
+    page.route('**/home/growth*', lambda route: route.fulfill(status=503))
+    page.reload()
+    with page.expect_response('**/home/vibes-access') as result:
+        page.get_by_role('button', name='Tune streams', exact=True).click()
+    assert result.value.json() == {'allowed': False}
+    expect(page.get_by_role('slider', name='Chill to Full On')).to_be_hidden()
+    expect(page.get_by_role('slider', name='Eclectic to Themed')).to_be_visible()
+    expect(page.get_by_role('slider', name='Discovery to Comfort')).to_be_visible()
+    assert not radio_ui.starts and not radio_ui.stops
 
 
 @pytest.mark.parametrize("partial", [False, True], ids=["full", "one-short-stream"])
@@ -258,4 +320,4 @@ def test_stream_feedback_after_backend_restart(page, radio_ui, uncontended_poc, 
         assert (provider.ids, provider.creations, provider.adds, provider.removes, frames) == previous
         assert not radio_ui.starts and not radio_ui.stops
     finally:
-        restarted.work.stop_executor()
+        restarted.work.coordinator.call(restarted.stop_workers)

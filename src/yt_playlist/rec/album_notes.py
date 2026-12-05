@@ -76,7 +76,7 @@ def _matching_credits(known, album, release):
     display = artist_key(', '.join(artist['name'] for artist in fetched))
     if not known:
         return artist_key(album['artist']) in {display, artist_key(fetched[0]['name'])}
-    if len(known) == 1 and not known[0]['browse_id'] and artist_key(known[0]['credit']) == display:
+    if len(known) == 1 and not known[0]['browse_ids'] and artist_key(known[0]['credit']) == display:
         # Legacy rows may contain one unresolved combined display credit. The
         # exact fetched release can supply structured credits without parsing it.
         return True
@@ -84,8 +84,8 @@ def _matching_credits(known, album, release):
         return False
     for expected, actual in zip(known, fetched):
         provider_id = actual.get('id') or actual.get('browseId')
-        if expected['browse_id'] and provider_id:
-            if expected['browse_id'] != provider_id:
+        if expected['browse_ids'] and provider_id:
+            if provider_id not in expected['browse_ids']:
                 return False
         elif artist_key(expected['credit']) != artist_key(actual['name']):
             return False

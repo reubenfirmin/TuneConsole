@@ -1,9 +1,12 @@
 """Revision and publication facts for explicitly supplied summary dependencies."""
-from yt_playlist.core import home_outputs, library_taste_summary, listening_outputs, recommendation_reports
+from yt_playlist.core import home_outputs, listening_outputs, recommendation_reports
+from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.repos import library_taste_summary
 from yt_playlist.repos.base import Repo, synchronized
 
 
 class SummaryInputsRepo(Repo):
+    @finalizer
     @synchronized
     def capture(self, dependencies, surfaces):
         revisions = self._store._snapshot_revisions.capture(dependencies)

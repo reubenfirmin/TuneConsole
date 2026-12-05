@@ -82,9 +82,8 @@ def test_dislike_still_beats_like_within_a_run(store):
 
 
 def _item_rating(store, iid):
-    return tuple(store.conn.execute(
-        "SELECT status,observed_at FROM item_ratings WHERE account_id=? AND video_id='v1'",
-        (iid,)).fetchone())
+    rating = store.tracks.item_rating(iid, 'v1')
+    return rating['status'], rating['observed_at']
 
 
 @pytest.mark.parametrize("status", ["LIKE", "DISLIKE"])

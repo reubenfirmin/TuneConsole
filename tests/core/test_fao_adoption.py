@@ -34,7 +34,9 @@ def test_inventory_finds_file_calls_inside_unrelated_calls_and_nested_receivers(
 
 
 def test_production_file_body_operations_have_an_explicit_boundary(tmp_path):
-    assert not [row for row in audit() if row['boundary'] is None]
+    missing = [row for row in audit() if row['boundary'] is None]
+    assert not missing, '\n'.join(
+        f"{row['path']}:{row['line']} {row['owner']}: {row['operation']}" for row in missing)
     source = tmp_path/'new_owner.py'
     source.write_text("from pathlib import Path\ndef read(path):\n    return Path(path).read_text()\n")
     assert boundary(inventory(tmp_path)[0]) is None

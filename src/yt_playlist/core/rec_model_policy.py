@@ -9,7 +9,6 @@ SESSION_WEIGHTS = 'taste_session_weights_v1'
 SESSION_IDLE_S = 30 * 60
 PERMANENT_SURFACE = 'listener_permanent_v2'
 PERMANENT_WORK = 'listener_permanent_work_v2'
-STARTUP_WEIGHT_POLICY = 'exclude-legacy-dislikes'
 CHOICE_SUPPORT_SURFACE = 'listener_choice_support_v2'
 
 

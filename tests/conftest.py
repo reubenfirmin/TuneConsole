@@ -60,7 +60,8 @@ def disable_periodic_library_sync(monkeypatch):
     """Tests drive sync/update checks explicitly, without periodic jobs leaking into later tests."""
     from yt_playlist.web import app as webapp
 
-    monkeypatch.setattr(webapp, "_background_sync_loop", lambda *args, **kwargs: None)
+    from yt_playlist.web.background_jobs import BackgroundJobs
+    monkeypatch.setattr(BackgroundJobs, '_sync', lambda *args, **kwargs: None)
     monkeypatch.setattr(webapp, "BACKGROUND_WORK", False)
 
 
@@ -205,20 +206,41 @@ def radio_genre_template(_pristine_current_schema):
     from tests.prepared_fixture_support import prepared_template
     from tests.test_radio_genres import seed_genre_pools
 
-    # Keep all nine musical leaves, 108 recordings, metadata and typed publications.
+    # Keep all nine current likeness groups, 108 recordings, metadata and typed publications.
     # Each consumer receives private SQL, retained files and detached rows.
     with prepared_template(_pristine_current_schema, seed_genre_pools) as template:
         yield template
 
 
 @pytest.fixture(scope="session")
-def measured_sounds_template(_pristine_current_schema):
+def measured_sounds_catalog_template(_pristine_current_schema):
     from tests.prepared_fixture_support import prepared_template
-    from tests.test_home_vibe import seed_sounds
+    from tests.store_fixture_support import use_native_sql_calls
+    from tests.test_home_vibe import seed_sounds_catalog
+
+    def seed(source):
+        with pytest.MonkeyPatch.context() as patch:
+            use_native_sql_calls(patch)
+            return seed_sounds_catalog(source)
+
+    with prepared_template(_pristine_current_schema, seed) as template:
+        yield template
+
+
+@pytest.fixture(scope="session")
+def measured_sounds_template(_pristine_current_schema, measured_sounds_catalog_template):
+    from tests.prepared_fixture_support import prepared_template
+    from tests.store_fixture_support import use_native_sql_calls
+    from tests.test_home_vibe import publish_sounds
 
     # Keep the complete default measured input. The distinct by-mode comparison
     # still builds its own audio pattern in the test that exercises it.
-    with prepared_template(_pristine_current_schema, seed_sounds) as template:
+    def seed(source):
+        with pytest.MonkeyPatch.context() as patch:
+            use_native_sql_calls(patch)
+            publish_sounds(source, measured_sounds_catalog_template.restore(source))
+
+    with prepared_template(_pristine_current_schema, seed) as template:
         yield template
 
 
@@ -277,6 +299,7 @@ def home_seed_templates(_pristine_current_schema):
     from tests.home_prepared_support import seed
     from tests.prepared_fixture_support import prepared_template
     from tests.recommendation_support import publish_bundles
+    from tests.store_fixture_support import use_native_sql_calls
 
     # Keep four- and eight-track consumers distinct, including the genuinely
     # unpublished cold-start input. No source has already prepared Home menus.
@@ -287,11 +310,14 @@ def home_seed_templates(_pristine_current_schema):
             key = (tracks_per_lane, publish)
             if key not in templates:
                 def build(source):
-                    if not publish:
-                        return seed(source, tracks_per_lane=tracks_per_lane, publish=False)
-                    bundles = inputs(tracks_per_lane, publish=False).restore(source)
-                    publish_bundles(source, bundles, vibes=True)
-                    return bundles
+                    with pytest.MonkeyPatch.context() as patch:
+                        use_native_sql_calls(patch)
+                        if not publish or tracks_per_lane == 4:
+                            return seed(source, tracks_per_lane=tracks_per_lane, publish=publish)
+                        unprepared = inputs(tracks_per_lane, publish=False)
+                        bundles = unprepared.restore(source)
+                        publish_bundles(source, bundles, vibes=True)
+                        return bundles
 
                 templates[key] = resources.enter_context(
                     prepared_template(_pristine_current_schema, build))
@@ -314,13 +340,15 @@ def home_seed_inputs(store, home_seed_templates):
 @pytest.fixture(scope="session")
 def home_prepared_template(_pristine_current_schema, home_seed_template):
     from tests.prepared_fixture_support import prepared_template
-    from yt_playlist.rec import home_prepared
+    from tests.home_fixture_support import service
+    from yt_playlist.rec import home_cards, taste_analysis
 
     def build(source):
         home_seed_template.restore(source)
-        result = home_prepared.prepare(source, 1000)
-        assert result is not None
-        return result
+        taste_analysis.prepare_library_summary(source, 1000)
+        result = service(source).cards(home_cards.CardsRequest(1000, record=False))
+        assert result.protos
+        return {'menus': [{'protos': result.protos}], 'built_at': 1000}
 
     with prepared_template(_pristine_current_schema, build) as template:
         yield template
@@ -341,7 +369,7 @@ def mode_cards_inputs_template(_pristine_current_schema):
 def mode_cards_home_template(_pristine_current_schema, mode_cards_inputs_template):
     from tests.prepared_fixture_support import prepared_template
     from tests.test_mode_cards_route import prepare_home
-    from yt_playlist.rec import home_prepared
+    from yt_playlist.rec import taste_analysis
 
     def build(source):
         mode_cards_inputs_template.restore(source)
@@ -349,7 +377,7 @@ def mode_cards_home_template(_pristine_current_schema, mode_cards_inputs_templat
         # an app or recording any route's offer on the shared source.
         source.accounts.upsert_account('main', None, True)
         prepare_home(source)
-        return source.rec_proposals.get_proposals(home_prepared.SURFACE)
+        return taste_analysis.library_summary(source)
 
     with prepared_template(_pristine_current_schema, build) as template:
         yield template
@@ -388,14 +416,14 @@ def fresh_home_template(_pristine_current_schema, fresh_genre_candidates_templat
     from tests.home_fixture_support import returning_listener
     from tests.prepared_fixture_support import prepared_template
     from tests.test_mode_cards_route import prepare_home
-    from yt_playlist.rec import home_prepared
+    from yt_playlist.rec import taste_analysis
 
     def build(source):
         fresh_genre_candidates_template.restore(source)
         returning_listener(source, 'mixes', now=1000)
         source.accounts.upsert_account('main', None, True)
         prepare_home(source)
-        return source.rec_proposals.get_proposals(home_prepared.SURFACE)
+        return taste_analysis.library_summary(source)
 
     with prepared_template(_pristine_current_schema, build) as template:
         yield template
@@ -404,7 +432,7 @@ def fresh_home_template(_pristine_current_schema, fresh_genre_candidates_templat
 @pytest.fixture(scope='session')
 def adaptive_library_template(_pristine_current_schema):
     from tests.prepared_fixture_support import prepared_template
-    from tests.test_group_home import library
+    from tests.group_support import library
 
     # Real group discovery, bundles and serving, with no prepared Home menus.
     # In particular, the history-retirement regression must accumulate its own.
@@ -425,7 +453,7 @@ def _pristine_installed_schema(_pristine_current_schema):
 @pytest.fixture(scope='session')
 def _admitted_installed_schema(tmp_path_factory, _pristine_installed_schema):
     """Admission is setup for publication consumers, owned separately in startup tests."""
-    from tests.prepared_fixture_support import prepared_template
+    from tests.prepared_fixture_support import assert_upgrade_phase, prepared_template
 
     root = tmp_path_factory.mktemp('admitted-installed-schemas')
     templates = {}
@@ -435,8 +463,7 @@ def _admitted_installed_schema(tmp_path_factory, _pristine_installed_schema):
                 admitted = resources.enter_context(prepared_template(
                     _pristine_installed_schema(version), lambda source: None,
                     database=root / f'{version}.db', run_migrations=True))
-                assert admitted.source.conn.execute(
-                    'SELECT max(version) FROM schema_migrations').fetchone()[0] == version
+                assert_upgrade_phase(admitted, version)
                 # PreparedTemplate owns the admitted source's revision tracker
                 # and installs its TEMP guards when restoring each consumer.
                 templates[version] = admitted
@@ -448,7 +475,7 @@ def _admitted_installed_schema(tmp_path_factory, _pristine_installed_schema):
 @pytest.fixture(scope='session')
 def _bounded_installed_schema(tmp_path_factory):
     """Build empty publication inputs below admission, with real TEMP guards."""
-    from tests.prepared_fixture_support import prepared_template
+    from tests.prepared_fixture_support import assert_upgrade_phase, prepared_template
     from tests.store_fixture_support import bounded_consumer_schema
     from yt_playlist.core.migrations.runner import RELEASE_VERSION
 
@@ -461,19 +488,9 @@ def _bounded_installed_schema(tmp_path_factory):
                 with bounded_consumer_schema((('rock', 'Rock'), ('jazz', 'Jazz'))) as schema:
                     templates[version] = resources.enter_context(prepared_template(
                         schema, lambda source: None, database=root / f'{version}.db'))
-                assert templates[version].source.conn.execute(
-                    'SELECT max(version) FROM schema_migrations').fetchone()[0] == version
+                assert_upgrade_phase(templates[version], version)
             return templates[version]
 
-        yield template
-
-
-@pytest.fixture(scope='session')
-def compact_group_template(tmp_path_factory, _pristine_current_schema):
-    from tests.repos.test_compact_group_publication import compacted_groups
-
-    root = tmp_path_factory.mktemp('compact-group-template')
-    with compacted_groups(_pristine_current_schema, root / 'source.db') as template:
         yield template
 
 
@@ -514,12 +531,15 @@ def unlocked_home_controls(monkeypatch):
     Growth readiness and journey tests deliberately do not use this fixture.
     """
     from yt_playlist.rec import account_growth
-    monkeypatch.setattr(account_growth, 'vibe_access', lambda *_args, **_kwargs: True)
+    from yt_playlist.library import vibes_access_composition
+    monkeypatch.setattr(account_growth, 'retained_access', lambda *_args: True)
+    monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *_args, **_kwargs: True)
 
     monkeypatch.setattr(account_growth, 'view', lambda *_args, **_kwargs: {
         'nodes': [], 'trails': [], 'achievements': [], 'health': {'total': 0, 'processed': 0},
         'vibes_ready': True, 'ready_areas': {'directions': True, 'discover': True, 'recent': True},
         'ready_formats': {'mixes': True, 'albums': False, 'radio': False},
+        'main_unlocks_complete_at': 1,
         'home_choice_available': False})
 
 
@@ -543,51 +563,48 @@ def only_provider(store, name):
 
 def seed_catalog_track(store, key, title, artist, *, video_id=None, track_id=None, **metadata):
     """Seed explicit catalog subjects for tests whose opaque keys/IDs are part of the fixture."""
-    from yt_playlist.core.track_sources import folded, save_to_library
+    from yt_playlist.core.db_writes import atomic_write
+    from yt_playlist.repos.track_sources import save_to_library
 
-    with store.conn:
+    # A live app can share this connection with startup/maintenance work. Keep
+    # the recording and source in one admitted write, as the real writer does.
+    with atomic_write(store):
         rid = store.conn.execute(
             'INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
             (track_id,key,title,artist)).lastrowid
         ref = None if video_id else 'fixture:'+key
-        if folded(store.conn):
-            store.conn.execute('INSERT INTO track_sources(id,recording_id,video_id,source_ref,title,artist,orig_title,orig_artist) '
-                               'VALUES (?,?,?,?,?,?,?,?)', (rid,rid,video_id,ref,title,artist,title,artist))
-            save_to_library(store.conn, (rid,), None, origin='fixture')
-        else:
-            if video_id:
-                store.conn.execute(
-                    'INSERT INTO youtube_items(video_id,recording_id,title,artist,orig_title,orig_artist) VALUES (?,?,?,?,?,?)',
-                    (video_id,rid,title,artist,title,artist))
-            store.conn.execute('INSERT INTO catalog_entries(id,recording_id,video_id,source_ref) VALUES (?,?,?,?)',
-                               (rid,rid,video_id,ref))
-            if not video_id:
-                store.conn.execute('INSERT INTO unresolved_items(entry_id,title,artist,orig_title,orig_artist) VALUES (?,?,?,?,?)',
-                                   (rid,title,artist,title,artist))
-            store.conn.execute("INSERT INTO library_memberships(entry_id,origin) VALUES (?,'fixture')", (rid,))
+        source_columns = 'id,recording_id,video_id,source_ref,title,artist,orig_title,orig_artist'
+        source_values = (rid,rid,video_id,ref,title,artist,title,artist)
+        if 'source_type' in {row[1] for row in store.conn.execute('PRAGMA table_info(track_sources)')}:
+            source_columns += ',source_type'
+            source_values += ('youtube' if video_id is not None else 'unresolved',)
+        store.conn.execute(f'INSERT INTO track_sources({source_columns}) '
+                           f'VALUES ({",".join("?" for _ in source_values)})', source_values)
+        save_to_library(store.conn, (rid,), None, origin='fixture')
         store.conn.execute("INSERT INTO recording_aliases VALUES (?,?,'fixture')", (key,rid))
         if metadata:
-            from yt_playlist.core import metadata as metadata_owner
+            from yt_playlist.repos import metadata_writes as metadata_owner
             # The metadata owner validates each field. Resolving the complete
             # catalog view's columns again for every seeded track is redundant.
             for field,value in metadata.items():
                 metadata_owner.select(store.conn,rid,field,value,'fixture')
-        from yt_playlist.core import artists
+        from yt_playlist.repos import artist_catalog as artists
         artists.observe(store.conn,rid,artist,browse_id=metadata.get('artist_browse_id'))
     return rid
 
 
 class FakeClient:
     def __init__(self, playlists=None, tracks=None, history=None, search_results=None, catalog=None,
-                 albums=None, song_durations=None, uploads=None, artists=None):
+                 albums=None, song_durations=None, owned_releases=None, artists=None):
         self._playlists = playlists or []          # [{"playlistId","title","count"}]
+        self._playlist_metadata = {row['playlistId']: dict(row) for row in self._playlists}
         self._tracks = tracks or {}                # {playlistId: [track dict, ...]}
         self._history = history or []              # [track dict, ...]
         self._search_results = search_results or []  # list returned by search()
         self._catalog = dict(catalog or {})        # {video_id: track_dict}
         self._song_durations = dict(song_durations or {})  # {video_id: seconds} for get_song
         self._albums = albums or {}                # {browseId: album dict (get_album shape)}
-        self._uploads = uploads or {}              # {browseId: album dict (upload shape)}
+        self._owned_releases = owned_releases or {}  # {browseId: privately owned release dict}
         self._artists = artists or {}              # {browseId: artist dict (get_artist shape)}
         for tlist in self._tracks.values():        # auto-seed: a client knows its own tracks
             for t in tlist:
@@ -596,22 +613,26 @@ class FakeClient:
         self.created = []; self.added = []; self.removed = []; self.deleted = []; self.edited = []
         self.rated = []                            # [(videoId, rating), ...] from rate_song
     def get_library_playlists(self, limit=25):
-        playlists = list(self._playlists)
+        playlists = [dict(row) for key, row in self._playlist_metadata.items() if key not in self.deleted]
         return playlists[:limit] if limit is not None else playlists
     def get_playlist(self, playlistId, limit=100):
         if playlistId in self.deleted:
             from ytmusicapi.exceptions import YTMusicServerError
             raise YTMusicServerError("Server returned HTTP 404: Not Found.")
         tracks = list(self._tracks.get(playlistId, []))
-        return {"tracks": tracks[:limit] if limit is not None else tracks}
+        metadata = self._playlist_metadata.get(playlistId, {})
+        return {"tracks": tracks[:limit] if limit is not None else tracks,
+                "trackCount": len(tracks), "title": metadata.get('title'),
+                "description": metadata.get('description')}
     def get_history(self): return list(self._history)
     def get_library_albums(self, limit=25): return []
     def get_library_songs(self, limit=25): return []
     def get_album(self, browseId): return self._albums.get(browseId, {})
-    def get_library_upload_album(self, browseId): return self._uploads.get(browseId, {})
+    def get_library_upload_album(self, browseId): return self._owned_releases.get(browseId, {})
     def get_artist(self, browseId): return self._artists.get(browseId, {})
     def create_playlist(self, title, description, *, video_ids=None):
         pid = f"PL_NEW_{len(self.created)}"; self.created.append((pid, title, description))
+        self._playlist_metadata[pid] = {'playlistId': pid, 'title': title, 'description': description}
         self._tracks[pid] = [self._catalog[vid] for vid in video_ids or () if vid in self._catalog]
         return pid
     def add_playlist_items(self, playlistId, videoIds, *, duplicates=False):
@@ -633,17 +654,26 @@ class FakeClient:
                                    if t.get("setVideoId") not in handles and t.get("videoId") not in gone]
     def delete_playlist(self, playlistId): self.deleted.append(playlistId)
     def rate_song(self, videoId, rating): self.rated.append((videoId, rating))
-    def search(self, query, filter="songs"): return list(self._search_results)
+    def search(self, query, filter="songs", *, ignore_spelling=False): return list(self._search_results)
     def get_song(self, videoId):
         secs = self._song_durations.get(videoId)
+        catalog = self._catalog.get(videoId) or {}
         if secs is None:
-            secs = (self._catalog.get(videoId) or {}).get("duration_seconds")
+            secs = catalog.get("duration_seconds")
         details = {"videoId": videoId}
+        if catalog.get('title'):
+            details['title'] = catalog['title']
+        artists = catalog.get('artists') or []
+        if artists:
+            details['author'] = ', '.join(artist['name'] for artist in artists if artist.get('name'))
         if secs is not None:
             details["lengthSeconds"] = str(secs)   # real ytmusicapi returns it as a string
-        return {"videoDetails": details}
+        return {"videoDetails": details, "playabilityStatus": {"status": "OK"}}
     def edit_playlist(self, playlistId, **kw):
         self.edited.append((playlistId, kw))
+        for field in ('title', 'description'):
+            if field in kw:
+                self._playlist_metadata.setdefault(playlistId, {'playlistId': playlistId})[field] = kw[field]
         move = kw.get("moveItem")
         if move:
             moved, successor = move if isinstance(move, tuple) else (move, None)

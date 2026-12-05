@@ -4,17 +4,28 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from tests.test_undo_order import OccurrenceClient, isolated_data_dir
+from tests.test_playlist_mirroring import MirrorClient
 from yt_playlist.library import executor, playlist_undo, playlist_creation
 from yt_playlist.library.undo_conflicts import playlist_state
+from yt_playlist.library.sync import refresh_playlist
 from yt_playlist.util.action_kinds import APPLY_MERGE, COPY_PLAYLIST
 
 
 def _merge_action(store, before, after, client, *, evidence=True):
     iid = store.accounts.upsert_account("Main", None, True)
-    store.playlists.upsert_playlist(iid, "KEEP", "Kept", len(after), "", 1)
+    original = OccurrenceClient(after)
+    refresh_playlist(store, iid, original, 'KEEP', 'Kept', 1)
+    client.serial = max(client.serial, len(after))
+    # Later edits retain the occurrence handles of surviving songs. A fixture
+    # that renumbers them on removal describes replacements, not removals.
+    for index, track in enumerate(client._tracks['KEEP']):
+        if track['videoId'] in after:
+            track['setVideoId'] = f"item-{after.index(track['videoId'])}"
+        else:
+            track['setVideoId'] = f'later-{index}'
     entry = {"ytm": "KEEP", "identity": iid, "prev": before}
     if evidence:
-        entry.update(post=after, post_state=playlist_state(client.get_playlist("KEEP", limit=None)))
+        entry.update(post=after, post_state=playlist_state(original.get_playlist("KEEP", limit=None)))
     aid = store.actions.record_action(APPLY_MERGE, "{}", "{}", "executed",
                                json.dumps({"restored": [entry]}), 1)
     return iid, aid
@@ -69,34 +80,134 @@ def test_edited_copy_destination_is_never_deleted(store, monkeypatch, tmp_path, 
     pid = store.playlists.upsert_playlist(iid, "SOURCE", "Source", 2, "", 1)
     tids = [store.tracks.upsert_track(v, v, "Artist", None, 200) for v in ("a", "b")]
     store.playlists.set_playlist_tracks(pid, tids)
-    client = FakeClient(tracks={"SOURCE": [_track(v, v, "Artist", set_video_id=v) for v in ("a", "b")]})
-    source_client = client
+    source_client = FakeClient(tracks={"SOURCE": [_track(v, v, "Artist", set_video_id=v) for v in ("a", "b")]})
     if move:
         iid = store.accounts.upsert_account("Target", None, False)
         client = FakeClient(catalog=source_client._catalog)
-    get = client.get_playlist
-    metadata = {"title": "Source" if move else "Copy", "description": "Copied by TuneConsole"}
-    monkeypatch.setattr(client, "get_playlist", lambda *a, **kw: {**get(*a, **kw), **metadata})
-    if move:
+        get = client.get_playlist
+        metadata = {}
+
+        def detail(remote, **kwargs):
+            result = get(remote, **kwargs)
+            # The capture must see the actual description, including the
+            # transfer marker committed before YouTube creation.
+            _, title, description = next(row for row in client.created if row[0] == remote)
+            return {**result, 'title': title, 'description': description, **metadata}
+
+        monkeypatch.setattr(client, 'get_playlist', detail)
         executor.copy_or_move_playlist(store, pid, iid, source_client, client, 1, delete_source=True)
+        aid = store.actions.get_actions()[0].id
+        created = json.loads(store.actions.get_action(aid).undo_json)['new_ytm']
+        tracks = client._tracks[created]
     else:
-        playlist_creation.copy_playlist(store, [pid], "Copy", client, 1)
-    aid = store.actions.get_actions()[0].id
-    created = json.loads(store.actions.get_action(aid).undo_json)["new_ytm"]
+        client = MirrorClient()
+        copied = playlist_creation.copy_playlist(store, [pid], 'Copy', client, 1)['db_pid']
+        aid = store.actions.get_actions()[0].id
+        assert client.creations == 0
+        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+        created = store.playlists.get_playlist(copied).provider_playlist_id
+        metadata = client.playlists[created]
+        tracks = metadata['tracks']
     if change == "add":
-        client._tracks[created].append(_track("later", "Later", "Artist"))
+        tracks.append(_track("later", "Later", "Artist"))
     elif change == "remove":
-        client._tracks[created].pop()
+        tracks.pop()
     elif change == "reorder":
-        client._tracks[created].reverse()
+        tracks.reverse()
     elif change == "replace":
-        client._tracks[created][0] = {**client._tracks[created][0], "setVideoId": "replaced"}
+        tracks[0] = {**tracks[0], "setVideoId": "replaced"}
     else:
         metadata["title" if change == "rename" else "description"] = "Edited later"
+    if not move and change in ('description', 'replace'):
+        # A later worker observation must not redefine the copy's original
+        # post-action snapshot and make independent edits safe to delete.
+        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+    writes = None if move else client.writes
     with pytest.raises(ValueError, match="created playlist has changed"):
         playlist_undo.undo_action(store, aid, {1: source_client, iid: client}, 2)
-    assert not client.deleted
+    if move:
+        assert not client.deleted
+    else:
+        assert created in client.playlists and client.writes == writes
+        assert store.playlists.get_playlist(copied) is not None
     assert store.actions.get_action(aid).status != "undone"
+
+
+@pytest.mark.parametrize('mirrored', [False, True])
+def test_local_copy_undo_removes_only_the_unchanged_copy(store, monkeypatch, tmp_path, mirrored):
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
+    iid = store.accounts.upsert_account('Main', None, True)
+    source = store.playlists.create_device_playlist('Source', [
+        (tid := store.tracks.upsert_track(v, v, 'Artist', available=True),
+         store.tracks.catalog_subject(tid)['recording_id'], None) for v in ('a', 'b', 'a')], account_id=iid)
+    client = MirrorClient()
+    copied = playlist_creation.copy_playlist(store, [source], 'Copy', client, 1)['db_pid']
+    action = store.actions.get_actions()[0]
+    assert len(store.playlists.device_playlist(copied)['entries']) == 3
+    if mirrored:
+        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+    playlist_undo.undo_action(store, action.id, {iid: client}, 2)
+    assert store.actions.get_action(action.id).status == 'undone'
+    assert store.playlists.get_playlist(copied) is None
+    assert len(store.playlists.device_playlist(source)['entries']) == 3
+    assert not client.playlists
+    assert client.creations == int(mirrored)
+
+
+@pytest.mark.parametrize('mirrored', [False, True])
+def test_local_copy_undo_preserves_later_local_edits(store, monkeypatch, tmp_path, mirrored):
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
+    iid = store.accounts.upsert_account('Main', None, True)
+    tid = store.tracks.upsert_track('a', 'Song', 'Artist', available=True)
+    source = store.playlists.create_device_playlist('Source', [
+        (tid, store.tracks.catalog_subject(tid)['recording_id'], None)], account_id=iid)
+    client = MirrorClient()
+    copied = playlist_creation.copy_playlist(store, [source], 'Copy', client, 1)['db_pid']
+    action = store.actions.get_actions()[0]
+    if mirrored:
+        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+    current = store.playlists.device_playlist(copied)
+    store.playlists.edit_device_playlist(copied, current['content_hash'], 'settings', title='Edited later')
+    writes = client.writes
+    with pytest.raises(ValueError, match='created playlist has changed'):
+        playlist_undo.undo_action(store, action.id, {iid: client}, 2)
+    assert store.playlists.get_playlist(copied).title == 'Edited later'
+    assert client.creations == int(mirrored) and client.writes == writes
+
+
+def test_unknown_copy_delete_is_not_replayed_or_recreated_by_mirroring(store, monkeypatch, tmp_path):
+    monkeypatch.setenv('YT_PLAYLIST_HOME', str(tmp_path))
+    iid = store.accounts.upsert_account('Main', None, True)
+    tid = store.tracks.upsert_track('a', 'Song', 'Artist', available=True)
+    source = store.playlists.create_device_playlist('Source', [
+        (tid, store.tracks.catalog_subject(tid)['recording_id'], None)], account_id=iid)
+    client = MirrorClient()
+    copied = playlist_creation.copy_playlist(store, [source], 'Copy', client, 1)['db_pid']
+    action = store.actions.get_actions()[0]
+    assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
+    remote = store.playlists.get_playlist(copied).provider_playlist_id
+    deletes = []
+
+    def lost_delete(identity):
+        deletes.append(identity)
+        raise TimeoutError('Deletion acknowledgement lost')
+
+    monkeypatch.setattr(client, 'delete_playlist', lost_delete)
+    with pytest.raises(ValueError, match='not confirmed deletion'):
+        playlist_undo.undo_action(store, action.id, {iid: client}, 2)
+    with pytest.raises(ValueError, match='no deletion was replayed'):
+        playlist_undo.undo_action(store, action.id, {iid: client}, 3)
+    assert deletes == [remote] and remote in client.playlists
+    # A later 404 belongs to the saved Undo; background mirroring must not
+    # unlink the old mirror and create a replacement before Undo reconciles it.
+    del client.playlists[remote]
+    with pytest.raises(ValueError, match='prior remote outcome is unknown'):
+        store.playlists.reconcile_mirror(copied, {iid: client})
+    assert client.creations == 1 and store.playlists.get_playlist(copied) is not None
+    playlist_undo.undo_action(store, action.id, {iid: client}, 4)
+    assert store.actions.get_action(action.id).status == 'undone'
+    assert store.playlists.get_playlist(copied) is None and deletes == [remote]
+    assert store.playlists.get_playlist(source) is not None
 
 
 @pytest.mark.parametrize("kind", [APPLY_MERGE, COPY_PLAYLIST])

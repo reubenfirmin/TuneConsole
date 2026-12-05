@@ -11,10 +11,16 @@ import sys
 import pytest
 
 from tests.genre_catalog_support import bound_catalog
-from yt_playlist.core import association_work, credit_retention, destination_schema, mode_retention, vibe_versions
+from yt_playlist.core import destination_schema
+from yt_playlist.core.store import Store
+from yt_playlist.repos import credit_retention
+from yt_playlist.repos import association_work
+from yt_playlist.repos import mode_retention
 from yt_playlist.core.metadata_contract import ACTIVE, EXPIRY
-from yt_playlist.core.migrations import Migration, current, registry, regular, schema_definition
-from yt_playlist.core.migrations import control_settings_storage, preparation_checkpoint_storage
+from yt_playlist.core.migrations import Migration, current, registry, regular, schema_definition, schema_bootstrap
+from yt_playlist.core.migrations import recording_relationship_storage, retire_playlist_export
+from yt_playlist.core import content_preparation_state as content
+from yt_playlist.repos import recording_selection
 
 
 @pytest.fixture(autouse=True)
@@ -34,8 +40,9 @@ def _forbid_historical_schema(patch):
 
 def _assert_fresh_settings(conn):
     settings = dict(conn.execute('SELECT key,value FROM settings'))
-    assert settings.pop(ACTIVE) == '0'
+    assert settings.pop(ACTIVE) == '1'
     assert settings.pop(association_work.SERIAL) == '0'
+    assert settings.pop(recording_relationship_storage.REVISION) == '0'
     assert json.loads(settings.pop(EXPIRY)) == {'gc_cursor': 0, 'gc_after': 0, 'gc_shard': 0}
     assert settings.pop(mode_retention.HIGH_WATER) == '0'
     assert json.loads(settings.pop(mode_retention.CHECKPOINT)) == {'enabled': 0, 'cursor': 0, 'next_scan_at': 0}
@@ -46,7 +53,12 @@ def _assert_fresh_settings(conn):
                 'choice_learning_id_high_water', 'content_pending_serial', 'prepared_home_id_high_water',
                 'prepared_listening_id_high_water', 'prepared_report_id_high_water'):
         assert settings.pop(key) == '0'
-    assert settings == current.SEED_SETTINGS | preparation_checkpoint_storage.SEEDS
+    assert settings == current.SEED_SETTINGS | {
+        content.CONTENT_REVISION: '0', content.EVIDENCE_REVISION: '0',
+        content.REFRESH_REVISION: '1', content.ACKNOWLEDGED: '0',
+        recording_selection.READY: '0', 'group_input_serial': '0',
+        'local_music': '{}',
+    }
 
 
 def _assert_fresh_schema(conn):
@@ -56,16 +68,19 @@ def _assert_fresh_schema(conn):
                               ).fetchone()) == (1, '*', 2, '')
     assert conn.execute("SELECT 1 FROM genre_catalog WHERE name='Techno'").fetchone()
     objects = dict(conn.execute('SELECT name,type FROM sqlite_schema'))
-    retired = control_settings_storage.RETIRED + preparation_checkpoint_storage.RETIRED
+    retired = ('album_menu_controls', 'metadata_runtime_state', 'taste_mode_retention',
+               'model_selection_heads', 'taste_mode_retired_payloads', 'content_full_checkpoint',
+               'group_preparation_state')
     assert not set(retired).intersection(objects)
     expected = schema_definition._schema_contract(destination_schema.statements())
     for name, kind in (('accounts', 'table'), ('listening_days', 'view'), ('playlists_scope_insert', 'trigger')):
         assert expected[name][0] == objects[name] == kind
     assert objects['ix_genre_catalog_name'] == 'index'
-    assert vibe_versions.normalized(conn)
+    assert 'model_version_id' in {row[1] for row in conn.execute('PRAGMA table_info(measurements)')}
     assert not conn.execute('PRAGMA foreign_key_check').fetchall()
-    assert list(map(tuple, conn.execute('SELECT version,name FROM schema_migrations ORDER BY version'))) == [
-        (m.version, m.name) for m in registry.MIGRATIONS]
+    assert 'schema_migrations' not in objects
+    assert list(map(tuple, conn.execute('SELECT version,name FROM schema_changes ORDER BY version'))) == [
+        (change.version, change.name) for change in regular.CHANGES]
 
     before = list(conn.iterdump())
     conn.execute("INSERT INTO accounts(id,label,is_master) VALUES (1,'Main',1)")
@@ -121,8 +136,46 @@ print(_cold_admission(home / 'current.db', sys.argv[3] == 'reopen'))
     assert receipts['fresh'] == receipts['reopen']
 
 
-def test_maintained_current_export_is_text_only_and_matches_checked_in_sources(monkeypatch):
+def test_compiled_schema_matches_the_published_baseline_and_checked_in_destination():
     exporter = runpy.run_path(Path(__file__).parents[2] / 'scripts/export-current-schema.py')
-    monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('Exporter opened a database'))
-    for path, expected in exporter['render'](schema_definition).items():
-        assert path.read_text(encoding='utf-8') == expected
+    compiled = exporter['compile_definition']()
+    checked = destination_schema.definition()
+    if compiled != checked:
+        differences = [(a, b) for a, b in zip(compiled['destination_statements'],
+                                               checked['destination_statements']) if a != b]
+        if differences:
+            actual, expected = differences[0]
+            at = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                      min(len(actual), len(expected)))
+            assert not differences, (at, actual[max(0, at-80):at+120],
+                                     expected[max(0, at-80):at+120])
+    assert compiled == checked
+    assert compiled['regular_history'][:destination_schema.RELEASE_CHANGE] == (
+        destination_schema.release_definition()['regular_history'])
+
+
+def test_fresh_action_collection_schema():
+    store = Store(':memory:')
+    with closing(store.conn) as conn:
+        store.init_schema()
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name IN ('action_backups','playlist_gc_attempts')").fetchone()
+        assert store.playlists.cleanup_attempts() == {}
+        assert not conn.execute('PRAGMA foreign_key_check').fetchone()
+
+
+def test_playlist_export_identity_setting_is_removed_on_upgrade(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'library.db')
+    with closing(store.conn) as conn:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            schema_bootstrap.install_release(conn, 1.)
+        with monkeypatch.context() as previous:
+            previous.setattr(regular, 'CHANGES', regular.CHANGES[:260])
+            store.init_schema()
+        store.settings.set_setting(retire_playlist_export.SETTING, '7')
+        store.settings.set_setting('unrelated-choice', 'keep')
+        store.init_schema()
+        assert store.settings.get_setting(retire_playlist_export.SETTING) is None
+        assert store.settings.get_setting('unrelated-choice') == 'keep'
+        assert conn.execute('SELECT name FROM schema_changes WHERE version=261').fetchone()[0] == (
+            retire_playlist_export.NAME)

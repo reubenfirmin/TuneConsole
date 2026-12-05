@@ -2,16 +2,24 @@
 (() => {
     const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const day = value => new Date(value + 'T00:00:00Z').getTime();
-    const dateLabel = value => new Date(day(value)).toLocaleDateString(undefined, {month:'short',day:'numeric',timeZone:'UTC'});
+    const dateLabel = (value, year=false) => new Date(day(value)).toLocaleDateString(undefined, {month:'short',day:'numeric',...(year ? {year:'numeric'} : {}),timeZone:'UTC'});
     const color = i => `var(--rose-${[2,5,8,3,6,9,0][i%7]})`;
     const tip = text => `tabindex="0" aria-label="${esc(text)}" data-tip="${esc(JSON.stringify({text}))}"`;
     const playURL = row => row.video_id ? 'https://music.youtube.com/watch?v='+encodeURIComponent(row.video_id) : '';
-    const miniPlayer = (row,x,y,context='') => {
-        const url=playURL(row);
-        if(!url) return '';
-        const label=`Play ${row.name} by ${row.artist}${context ? ` (${context})` : ''} on YouTube Music`;
+    const songThumbnail = (row,css,context='') => {
+        if (!playURL(row)) return '';
         const fallback='https://i.ytimg.com/vi/'+encodeURIComponent(row.video_id)+'/hqdefault.jpg';
-        return `<a class="le-song-play" href="${esc(url)}" target="_blank" rel="noopener" aria-label="${esc(label)}"><title>${esc(label)}</title><rect class="le-song-sleeve" x="${x}" y="${y}" width="56" height="56" rx="8"/><foreignObject x="${x}" y="${y}" width="56" height="56"><img xmlns="http://www.w3.org/1999/xhtml" src="${esc(row.thumbnail || fallback)}" data-fallback="${esc(fallback)}" alt="" referrerpolicy="no-referrer" onerror="if(this.src !== this.dataset.fallback) this.src=this.dataset.fallback; else this.remove()"></foreignObject><rect class="le-play-shade" x="${x}" y="${y}" width="56" height="56" rx="8"/><path class="le-play-icon" d="M${x+22} ${y+15}v26l20-13Z"/></a>`;
+        const node=window.trackThumbnail({...row, thumbnail:row.thumbnail || fallback}, css);
+        const image=node.querySelector('img');
+        image.dataset.fallback=fallback;
+        image.setAttribute('onerror','if(this.src !== this.dataset.fallback) this.src=this.dataset.fallback; else this.remove()');
+        node.querySelector('.pl-play').setAttribute('aria-label',
+            `Play ${row.name} by ${row.artist}${context ? ` (${context})` : ''} on YouTube Music`);
+        return node.outerHTML;
+    };
+    const miniPlayer = (row,x,y,context='') => {
+        if(!playURL(row)) return '';
+        return `<foreignObject class="le-song-sleeve" x="${x}" y="${y+28/3}" width="56" height="${112/3}"><div xmlns="http://www.w3.org/1999/xhtml">${songThumbnail(row,'le-song-play',context)}</div></foreignObject>`;
     };
     // Midpoint controls preserve each daily value without overshooting a band.
     const curve = points => points.map(([x,y],i) => {
@@ -70,19 +78,21 @@
             const days=Array.from({length},(_,i)=>new Date(start+i*86400000).toISOString().slice(0,10));
             if (story.visual === 'discovery') {
                 const observed=new Map(story.discovery_days.map(row=>[row.day,row]));
-                const series=[['new_tracks','plays','Tracks new to this history'],['new_artists','artist_plays','Artists new to this history']];
-                const x=i=>60+i/Math.max(1,length-1)*600;
-                return `<svg viewBox="0 0 720 400" role="group" aria-label="Daily rates of additions to recorded listening history. Tracks use all plays; artists use plays with a known artist. Gaps mean no qualifying plays.">${[0,25,50,75,100].map(n=>`<path class="le-orbit-guide" d="M60 ${310-n*2.5}H660"/><text class="le-svg-count" x="48" y="${315-n*2.5}" text-anchor="end">${n}%</text>`).join('')}${series.map(([field,denominator,label],s)=>{
-                    let path='', connected=false;
-                    const dots=days.map((d,i)=>{
-                        const row=observed.get(d);
-                        if(!row?.[denominator]) {connected=false; return '';}
-                        const rate=100*row[field]/row[denominator], y=310-rate*2.5;
-                        path+=`${connected ? 'L' : 'M'}${x(i)},${y}`; connected=true;
-                        return `<circle class="le-score-note" cx="${x(i)}" cy="${y}" r="5" ${tip(`${dateLabel(d)}: ${label}, ${row[field]} of ${row[denominator]} plays (${Math.round(rate)}%)`)}/>`;
+                const series=[['new_tracks','plays','Songs'],['new_artists','artist_plays','Artists']];
+                const peak=Math.max(1,...story.discovery_days.flatMap(row=>series.map(([field])=>row[field])));
+                const step=Math.max(1,Math.ceil(peak/4)), maximum=step*4;
+                const slot=600/days.length, bar=slot/3;
+                return `<svg viewBox="0 0 720 240" role="group" aria-label="Songs and artists first appearing in your recorded listening history, counted by day."><text class="le-svg-count" x="60" y="18">Count</text>${[0,1,2,3,4].map(i=>`<path class="le-orbit-guide" d="M60 ${190-i*40}H660"/><text class="le-svg-count" x="48" y="${195-i*40}" text-anchor="end">${i*step}</text>`).join('')}${days.map((d,i)=>{
+                    const row=observed.get(d);
+                    return series.map(([field,denominator,label],s)=>{
+                        const count=row?.[field] || 0, total=row?.[denominator] || 0;
+                        const rate=total ? Math.round(100*count/total) : null;
+                        const context=total ? `${total} plays${s ? ' with known artists' : ''} (${rate}%)` : 'no qualifying plays';
+                        const details=`${dateLabel(d)}: ${count} ${label.toLowerCase()} first recorded; ${context}${s ? `; ${row?.plays || 0} total plays` : ''}`;
+                        const x=60+i*slot+bar*(s+.5), height=count/maximum*160;
+                        return `<g class="le-count-day" style="--le-ink:${color(s)}" ${tip(details)}><rect class="le-count-target" x="${x}" y="30" width="${bar}" height="160"/><rect class="le-count-bar" x="${x}" y="${190-height}" width="${bar-1}" height="${height}"/></g>`;
                     }).join('');
-                    return `<g style="--le-ink:${color(s)}"><path class="le-thread-edge" d="${path}"/>${dots}</g>`;
-                }).join('')}<text class="le-svg-date" x="60" y="355">${esc(dateLabel(days[0]))}</text><text class="le-svg-date" x="660" y="355" text-anchor="end">${esc(dateLabel(days.at(-1)))}</text></svg><div class="le-format-key">${series.map(([, ,label],i)=>`<span style="--le-ink:${color(i)}"><i></i>${label}</span>`).join('')}</div>`;
+                }).join('')}${days.map((d,i)=>(i%3===0 && i<days.length-2) || i===days.length-1 ? `<text class="le-svg-date" x="${60+(i+.5)*slot}" y="225" text-anchor="middle">${esc(dateLabel(d))}</text>` : '').join('')}</svg><div class="le-format-key">${series.map(([field,,label],i)=>`<span style="--le-ink:${color(i)}"><i></i>${label} <b>${story.discovery_days.reduce((n,row)=>n+row[field],0)}</b></span>`).join('')}</div>`;
             }
             if (story.visual === 'rating_genres') {
                 const all=story.rating_genres || [];
@@ -112,14 +122,15 @@
                 }).join('')}</svg><div class="le-format-key">${bands.map(([key,label],i)=>`<span style="--le-ink:${i===2 ? 'var(--border-2)' : color(i)}"><i></i>${label} <b>${counts[key]}</b></span>`).join('')}</div>`;
             }
             if (story.visual === 'rating_actions') {
-                const kinds=[['hearts','Hearts'],['skulls','Skulls'],['clears','Clears']];
+                const kinds=[['hearts','Hearts'],['skulls','Skulls'],['clears','Unrates'],['skips','Skips']]
+                    .filter(([key])=>key in story.rating_counts);
                 const observed=new Map(story.rating_days.map(d=>[d.day,d]));
                 const peak=Math.max(1,...story.rating_days.flatMap(d=>kinds.map(([k])=>d[k])));
                 const step=Math.max(1,Math.ceil(peak/4)), maximum=step*4;
-                const slot=600/days.length;
-                return `<svg viewBox="0 0 720 360" role="group" aria-label="Confirmed rating changes made in TuneConsole by date. Reversals count as separate actions."><text class="le-svg-count" x="60" y="30">Actions</text>${[0,1,2,3,4].map(i=>`<path class="le-orbit-guide" d="M60 ${280-i*55}H660"/><text class="le-svg-count" x="48" y="${285-i*55}" text-anchor="end">${i*step}</text>`).join('')}${kinds.map(([kind,label],i)=>days.map((d,j)=>{
+                const slot=600/days.length, bar=slot/(kinds.length+1);
+                return `<svg viewBox="0 0 720 360" role="group" aria-label="Ratings and skips by date. Unrates count only when the song stays unrated afterward."><text class="le-svg-count" x="60" y="30">Actions</text>${[0,1,2,3,4].map(i=>`<path class="le-orbit-guide" d="M60 ${280-i*55}H660"/><text class="le-svg-count" x="48" y="${285-i*55}" text-anchor="end">${i*step}</text>`).join('')}${kinds.map(([kind,label],i)=>days.map((d,j)=>{
                     const n=observed.get(d)?.[kind] || 0;
-                    return n ? `<rect x="${60+j*slot+i*slot/4}" y="${280-n/maximum*220}" width="${slot/4-1}" height="${n/maximum*220}" fill="${color(i)}" ${tip(`${dateLabel(d)}: ${n} ${label.toLowerCase()}`)}/>` : '';
+                    return n ? `<rect x="${60+j*slot+i*bar}" y="${280-n/maximum*220}" width="${bar-1}" height="${n/maximum*220}" fill="${color(i)}" ${tip(`${dateLabel(d)}: ${n} ${label.toLowerCase()}`)}/>` : '';
                 }).join('')).join('')}${days.map((d,i)=>(i%3===0 && i<days.length-2) || i===days.length-1 ? `<text class="le-svg-date" x="${60+(i+.4)*slot}" y="320" text-anchor="middle">${esc(dateLabel(d))}</text>` : '').join('')}</svg><div class="le-format-key">${kinds.map(([key,label],i)=>`<span style="--le-ink:${color(i)}"><i></i>${label} <b>${story.rating_counts[key]}</b></span>`).join('')}</div>`;
             }
             if (story.visual === 'formats') {
@@ -164,13 +175,16 @@
                         const thickness=single ? 12+60*n/maximum : 4+12*n/maximum;
                         return `<g style="--le-ink:${color(single ? j : i)}" ${tip(`${r.name}, ${dateLabel(d)}: ${n} ${n===1 ? 'play' : 'plays'}`)}><path class="le-orbit-arc" stroke-width="${thickness}" d="${arc(radius,a,b)}"/>${single ? Array.from({length:9},(_,k)=>`<path class="le-orbit-rib" d="${arc(radius-thickness/2+(k+1)*thickness/10,a,b)}"/>`).join('') : ''}${[1,2,3].map(k=>`<path class="le-orbit-echo" d="${arc(radius+thickness/2+k*5,a,b)}"/>`).join('')}</g>`;
                     }).join('');
-                }).join('')}${players}<text class="le-orbit-number" x="360" y="370" text-anchor="middle">${esc(value)}</text><text class="le-orbit-label" x="360" y="410" text-anchor="middle">${esc(label)}</text><text class="le-svg-date" x="286" y="642" text-anchor="middle">${esc(dateLabel(days[0]))}</text><text class="le-svg-date" x="434" y="642" text-anchor="middle">${esc(dateLabel(days.at(-1)))}</text></svg>${single ? '' : `<div class="le-subject-key">${subjects.map((r,i)=>`<span style="--le-ink:${color(i)}"><i></i>${playURL(r) ? `<a class="le-mini-play" href="${esc(playURL(r))}" target="_blank" rel="noopener" aria-label="${esc(`Play ${r.name} on YouTube Music`)}">${r.thumbnail ? `<img src="${esc(r.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16l12-8Z"/></svg></a>` : ''}${esc(r.name)}</span>`).join('')}</div>`}`;
+                }).join('')}${players}<text class="le-orbit-number" x="360" y="370" text-anchor="middle">${esc(value)}</text><text class="le-orbit-label" x="360" y="410" text-anchor="middle">${esc(label)}</text><text class="le-svg-date" x="286" y="642" text-anchor="middle">${esc(dateLabel(days[0]))}</text><text class="le-svg-date" x="434" y="642" text-anchor="middle">${esc(dateLabel(days.at(-1)))}</text></svg>${single ? '' : `<div class="le-subject-key">${subjects.map((r,i)=>`<span style="--le-ink:${color(i)}"><i></i>${songThumbnail(r,'le-mini-play')}${esc(r.name)}</span>`).join('')}</div>`}`;
             }
             if (story.visual === 'decisions') {
                 const heart=story.decision ? story.decision==='heart' : !story.title.includes('line drawn');
                 const shape=heart ? 'M360 433C319 396 156 296 156 194C156 89 300 66 360 168C420 66 564 89 564 194C564 296 401 396 360 433Z' : 'M205 252C205 42 515 42 515 252V328L454 365V443H266V365L205 328ZM268 226V286H326V226ZM394 226V286H452V226ZM340 329H380L360 296Z';
                 const marks=Object.entries(rows[0]?.counts || {});
-                return `<svg viewBox="0 0 720 570" style="--le-ink:${heart ? 'var(--danger)' : 'var(--accent-2)'}" role="group" aria-label="${heart ? 'A heart' : 'A skull'}, with earlier plays marked along the bottom"><path class="le-choice-halo" d="${shape}" fill-rule="evenodd"/><g class="le-engraving">${Array.from({length:22},(_,i)=>`<path class="le-choice-shape" d="${shape}" fill-rule="evenodd" transform="translate(360 260) scale(${.24+i*.036}) translate(-360 -260)"/>`).join('')}</g>${rows[0] ? miniPlayer(rows[0],332,225) : ''}<path class="le-orbit-guide" d="M60 495H660"/>${marks.map(([d,n])=>`<circle class="le-score-note" cx="${60+((day(d)-start)/86400000+.5)/length*600}" cy="495" r="${4+Math.sqrt(n)*3}" ${tip(`${dateLabel(d)}: ${n} plays`)}/>`).join('')}<text class="le-svg-date" x="60" y="540">${esc(dateLabel(days[0]))}</text><text class="le-svg-date" x="660" y="540" text-anchor="end">${esc(dateLabel(days.at(-1)))}</text></svg>`;
+                const x=d=>60+((day(d)-start)/86400000+.5)/length*600;
+                const crossYear=story.since.slice(0,4)!==days.at(-1).slice(0,4);
+                const decision=heart && story.decision_day ? `<g data-decision-day="${esc(story.decision_day)}" ${tip(`${dateLabel(story.decision_day,true)}: Heart`)}><svg x="${x(story.decision_day)-12}" y="459" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="var(--le-ink)" d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></g>` : '';
+                return `<svg viewBox="0 0 720 570" style="--le-ink:${heart ? 'var(--danger)' : 'var(--accent-2)'}" role="group" aria-label="${heart ? 'A heart' : 'A skull'}, with plays and the dated rating marked along the bottom"><path class="le-choice-halo" d="${shape}" fill-rule="evenodd"/><g class="le-engraving">${Array.from({length:22},(_,i)=>`<path class="le-choice-shape" d="${shape}" fill-rule="evenodd" transform="translate(360 260) scale(${.24+i*.036}) translate(-360 -260)"/>`).join('')}</g>${rows[0] ? miniPlayer(rows[0],332,225) : ''}<path class="le-orbit-guide" d="M60 495H660"/>${marks.map(([d,n])=>`<circle class="le-score-note" data-listening-day="${esc(d)}" cx="${x(d)}" cy="495" r="${4+Math.sqrt(n)*3}" ${tip(`${dateLabel(d,true)}: ${n} ${n===1 ? 'play' : 'plays'}`)}/>`).join('')}${decision}<text class="le-svg-date" x="60" y="540">${esc(dateLabel(days[0],crossYear))}</text><text class="le-svg-date" x="660" y="540" text-anchor="end">${esc(dateLabel(days.at(-1),crossYear))}</text></svg>`;
             }
             const height=rows.length*110+30, maximum=Math.max(1,...rows.flatMap(r=>Object.values(r.counts)));
             return `<svg class="le-engraving" viewBox="0 0 720 ${height}" role="group" aria-label="Songs drawn as lines over time, with taller rises for more plays">${rows.map((r,i)=>{
@@ -178,7 +192,7 @@
                 const values=days.map(d=>r.counts[d] || 0);
                 const points=values.map((n,j)=>[x(j),baseline-n/maximum*36]);
                 const edge=curve(points), area=edge+`L${x(length-1)},${baseline}L${x(0)},${baseline}Z`;
-                return `<g class="le-song-thread" style="--le-ink:${color(i)}">${miniPlayer(r,60,baseline-56)}<text class="le-svg-name" x="134" y="${baseline-50}">${esc(r.name.length>38 ? r.name.slice(0,37)+'…' : r.name)}</text><path class="le-thread-fill" d="${area}"/>${Array.from({length:9},(_,j)=>`<path class="le-thread" d="${curve(points.map(([px,py])=>[px,baseline+(py-baseline)*(j+1)/10]))}"/>`).join('')}<path class="le-thread-edge" d="${edge}"/>${values.map((n,j)=>n ? `<circle class="le-score-note" cx="${x(j)}" cy="${baseline-n/maximum*36}" r="4" ${tip(`${r.name}, ${dateLabel(days[j])}: ${n} ${n===1 ? 'play' : 'plays'}`)}/>` : '').join('')}</g>`;
+                return `<g class="le-song-thread" style="--le-ink:${color(i)}">${miniPlayer(r,60,baseline-140/3)}<text class="le-svg-name" x="134" y="${baseline-50}">${esc(r.name.length>38 ? r.name.slice(0,37)+'…' : r.name)}</text><path class="le-thread-fill" d="${area}"/>${Array.from({length:9},(_,j)=>`<path class="le-thread" d="${curve(points.map(([px,py])=>[px,baseline+(py-baseline)*(j+1)/10]))}"/>`).join('')}<path class="le-thread-edge" d="${edge}"/>${values.map((n,j)=>n ? `<circle class="le-score-note" cx="${x(j)}" cy="${baseline-n/maximum*36}" r="4" ${tip(`${r.name}, ${dateLabel(days[j])}: ${n} ${n===1 ? 'play' : 'plays'}`)}/>` : '').join('')}</g>`;
             }).join('')}<text class="le-svg-date" x="134" y="${height-5}">${esc(dateLabel(days[0]))}</text><text class="le-svg-date" text-anchor="end" x="660" y="${height-5}">${esc(dateLabel(days.at(-1)))}</text></svg>`;
         }
     });

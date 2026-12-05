@@ -1,5 +1,6 @@
 """Mood feedback, accumulated themes and their graduation audit history."""
-from yt_playlist.core import mood, taste_axes
+from yt_playlist.repos import mood, taste_axes
+from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.repos.base import Repo, synchronized
 
 class RecSignalsRepo(Repo):
@@ -13,7 +14,8 @@ class RecSignalsRepo(Repo):
     def recent_mood_events(self, limit) -> list:
         """Recent mood events, newest-first: [(created_at, direction, [keys])]. Persistent, recency is
         the caller's concern (interaction-rank weighting), not a time window."""
-        return mood.recent(self.conn, limit)
+        with keyed_reads(self._store, 'player_events', (mood.PLAYER_EVENT,)):
+            return mood.recent(self.conn, limit)
 
     @synchronized
     def bump_theme(self, facet, contribution, now) -> float:
@@ -53,7 +55,7 @@ class RecSignalsRepo(Repo):
             taste_axes.record_graduation(self.conn, axis, source, score, factor, new_weight, now)
 
     @synchronized
-    def recent_graduations(self, limit=50, *, since=None, until=None) -> list:
+    def recent_graduations(self, limit=None, *, since=None, until=None) -> list:
         """The most recent graduation events, newest-first: rows of
         {id, axis, source, score, factor, new_weight, created_at}."""
         conditions, args = [], []
@@ -64,8 +66,12 @@ class RecSignalsRepo(Repo):
             conditions.append("created_at<=?")
             args.append(until)
         where = "WHERE " + " AND ".join(conditions) if conditions else ""
-        return self.conn.execute(f'SELECT id,axis,source,score,factor,new_weight,created_at FROM {taste_axes.GRADUATIONS}'
-            f' {where} ORDER BY created_at DESC,id DESC LIMIT ?', [*args, limit]).fetchall()
+        query = (f'SELECT id,axis,source,score,factor,new_weight,created_at FROM {taste_axes.GRADUATIONS}'
+                 f' {where} ORDER BY created_at DESC,id DESC')
+        if limit is not None:
+            query += ' LIMIT ?'
+            args.append(limit)
+        return self.conn.execute(query, args).fetchall()
 
     @synchronized
     def graduation_audit_rows(self) -> list:

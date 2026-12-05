@@ -1,4 +1,4 @@
-"""Cover art enrichment: your uploads (and any track YouTube has no art for) get a real cover from
+"""Cover art enrichment: your YouTube tracks (and any track YouTube has no art for) get a real cover from
 the providers instead of YouTube's generic grey disc.
 
 YouTube serves a placeholder image rather than 404ing when it has no art, so "has a thumbnail" is not
@@ -41,7 +41,7 @@ def _deezer_stub(monkeypatch, track_payload):
             return {"id": 99, "title": "Don't Give Up", "artist": {"name": "Chicane"}, **track_payload}
         return {}
 
-    monkeypatch.setattr(deezer, "_get_json", fake_get)
+    monkeypatch.setattr(deezer._iao, "get", fake_get)
     return calls
 
 
@@ -62,7 +62,7 @@ def test_deezer_art_survives_a_failing_album_lookup(monkeypatch):
                     "bpm": 130, "album": {"id": 7, "cover_xl": _DEEZER}}
         raise OSError("album lookup down")
 
-    monkeypatch.setattr(deezer, "_get_json", fake_get)
+    monkeypatch.setattr(deezer._iao, "get", fake_get)
     feat = deezer.lookup("Don't Give Up", "Chicane")
     assert feat["art"] == _DEEZER
     assert feat["label"] is None
@@ -74,7 +74,7 @@ def test_deezer_art_is_none_when_the_album_has_no_cover(monkeypatch):
 
 
 def test_deezer_art_is_none_on_no_match(monkeypatch):
-    monkeypatch.setattr(deezer, "_get_json", lambda url: {"data": []})
+    monkeypatch.setattr(deezer._iao, "get", lambda url: {"data": []})
     assert deezer.lookup("x", "y")["art"] is None
 
 
@@ -147,10 +147,9 @@ def test_release_ids_are_plumbing_and_never_logged_as_a_finding(store, monkeypat
     tid = _seed(store, _YT_TRACK_PH)
     mb = _FakeProvider("musicbrainz", {"genre": "Trance", "mb_release_ids": ["rel-1"]})
     _run(store, tid, [mb], monkeypatch, caa=None)
-    logged = [r[0] for r in store.conn.execute(
-        "SELECT field FROM enrichment_log WHERE track_id=?", (tid,))]
-    assert "genre" in logged
-    assert "mb_release_ids" not in logged
+    reports = store.enrichment_reports.repository
+    assert reports.provider_findings(tid, 'genre')
+    assert not reports.provider_findings(tid, 'mb_release_ids')
 
 
 def test_cover_art_archive_url_is_upgraded_to_https(monkeypatch):
@@ -162,7 +161,7 @@ def test_cover_art_archive_url_is_upgraded_to_https(monkeypatch):
 
 
 def _art_of(store, tid):
-    return store.conn.execute("SELECT thumbnail FROM catalog_tracks WHERE id=?", (tid,)).fetchone()["thumbnail"]
+    return store.tracks.catalog_subject(tid)['thumbnail']
 
 
 def test_set_track_art_fills_when_there_is_no_art(store):

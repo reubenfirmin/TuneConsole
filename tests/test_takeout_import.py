@@ -1,5 +1,8 @@
 """#61 end-to-end import: parse -> match (videoId exact, title/artist fallback) -> both stores."""
 import json
+import sqlite3
+
+import pytest
 
 from yt_playlist.library.takeout import import_takeout, seed_discovery_from_unmatched
 
@@ -15,6 +18,11 @@ def _store(s):
 
 def _raw(entries):
     return json.dumps(entries)
+
+
+def _seed(store, counts, now=1700000000.0, **kwargs):
+    import_id = import_takeout(store, '[]')['import_id']
+    return seed_discovery_from_unmatched(store, counts, now, import_id=import_id, **kwargs)
 
 
 def _e(title, artist, vid, iso):
@@ -35,7 +43,7 @@ def test_video_id_match_and_missing_video_title_fallback_and_unmatched(store):
     assert report["span_days"] >= 2
 
 
-def test_unknown_video_does_not_borrow_another_uploads_identity(store):
+def test_unknown_video_does_not_borrow_another_videos_identity(store):
     s = _store(store)
     report = import_takeout(s, _raw([
         _e("Pulse", "Klockworks", "OTHERVID", "2024-01-02T10:00:00Z")]))
@@ -51,7 +59,7 @@ def test_reimport_adds_nothing(store):
     assert report["plays_added"] == 0 and report["events_added"] == 0
 
 
-def test_disjoint_uploads_record_separate_unverified_extents_and_preserve_gap(store):
+def test_disjoint_videos_record_separate_unverified_extents_and_preserve_gap(store):
     from yt_playlist.core import repair
     s = _store(store)
     february = 1706745600.0
@@ -101,7 +109,7 @@ def test_no_identity_configured_returns_error_shape(store):
 def test_seed_discovery_from_unmatched_respects_min_plays(store):
     s = _store(store)
     unmatched = {"Prolific Nobody": 3, "One-Off Nobody": 2}
-    n = seed_discovery_from_unmatched(s, unmatched, now=1700000000.0)
+    n = _seed(s, unmatched, now=1700000000.0)
     assert n == 1
     pool = {a["artist"] for a in s.discovery.get_discovered_artists()}
     assert pool == {"Prolific Nobody"}
@@ -109,14 +117,14 @@ def test_seed_discovery_from_unmatched_respects_min_plays(store):
 
 def test_seed_discovery_from_unmatched_default_threshold_is_three(store):
     s = _store(store)
-    n = seed_discovery_from_unmatched(s, {"Exactly Three": 3}, now=1700000000.0)
+    n = _seed(s, {"Exactly Three": 3}, now=1700000000.0)
     assert n == 1
     assert {a["artist"] for a in s.discovery.get_discovered_artists()} == {"Exactly Three"}
 
 
 def test_seed_discovery_from_unmatched_honors_custom_min_plays(store):
     s = _store(store)
-    n = seed_discovery_from_unmatched(s, {"Two Plays": 2}, now=1700000000.0, min_plays=2)
+    n = _seed(s, {"Two Plays": 2}, now=1700000000.0, min_plays=2)
     assert n == 1
     assert {a["artist"] for a in s.discovery.get_discovered_artists()} == {"Two Plays"}
 
@@ -126,8 +134,51 @@ def test_seeding_never_clobbers_existing_pool_entries(store):
     # overwrite them with empty fields (upsert clobbers on conflict), so existing names are skipped.
     s = _store(store)
     s.discovery.upsert_discovered_artist("Bridge Artist", 9.5, ["anchor a"], ["Playlist A"], None, 1700000000.0)
-    n = seed_discovery_from_unmatched(s, {"Bridge Artist": 50, "New Nobody": 5}, now=1700000001.0)
+    n = _seed(s, {"Bridge Artist": 50, "New Nobody": 5}, now=1700000001.0)
     assert n == 1
     pool = {a["artist"]: a for a in s.discovery.get_discovered_artists()}
     assert set(pool) == {"Bridge Artist", "New Nobody"}
     assert pool["Bridge Artist"]["score"] == 9.5          # untouched, not replaced by play count
+    assert pool["Bridge Artist"]["because"] == ["anchor a"]
+    assert pool["Bridge Artist"]["fits"] == ["Playlist A"]
+    assert s.history.takeout_history_stats()['artists'] == 2
+
+
+def test_takeout_artist_attribution_survives_reimports_other_sources_and_expiry(store):
+    s = _store(store)
+    iid = s.accounts.get_accounts()[0].id
+    s.discovery.seed_spotify_artists(iid, {'Shared Artist': 4}, 1, import_key='spotify-file')
+    s.discovery.upsert_discovered_artist('Model Only', 9, [], [], None, 1, source='spotify_model')
+    assert s.history.spotify_history_stats()['artists'] == 1
+    import_id = import_takeout(s, '[]')['import_id']
+    for _ in range(2):
+        seed_discovery_from_unmatched(s, {'Shared Artist': 5}, 2, import_id=import_id)
+    assert _seed(s, {'Shared Artist': 5}, now=3) == 0
+    rows = s.conn.execute('''SELECT o.kind,o.takeout_import_id,i.account_id
+        FROM discovery_artist_sources s JOIN discovery_origins o ON o.id=s.origin_id
+        JOIN artists a ON a.id=s.artist_id LEFT JOIN takeout_imports i ON i.id=o.takeout_import_id
+        WHERE a.name='Shared Artist' ORDER BY o.id''').fetchall()
+    assert [r['kind'] for r in rows] == ['spotify_export', 'takeout_export', 'takeout_export']
+    assert all(r['account_id'] == iid for r in rows if r['kind'] == 'takeout_export')
+    assert s.history.takeout_history_stats()['artists'] == 1
+    assert s.history.spotify_history_stats()['artists'] == 1
+    artist_id = s.conn.execute("SELECT id FROM artists WHERE name='Shared Artist'").fetchone()[0]
+    s.discovery.repository.delete_pool_entries([], [artist_id], [])
+    assert s.history.takeout_history_stats()['artists'] == 1
+    assert s.history.spotify_history_stats()['artists'] == 1
+    assert not s.conn.execute('PRAGMA foreign_key_check').fetchall()
+
+
+def test_takeout_known_zero_is_distinct_from_missing_old_attribution(store):
+    s = _store(store)
+    import_takeout(s, '[]')
+    assert s.history.takeout_history_stats()['artists'] is None
+    assert _seed(s, {'One Play': 1}) == 0
+    assert s.history.takeout_history_stats()['artists'] == 0
+
+
+def test_takeout_artist_seeding_requires_a_real_import(store):
+    s = _store(store)
+    with pytest.raises(sqlite3.IntegrityError):
+        seed_discovery_from_unmatched(s, {'Not Imported': 3}, 1, import_id=99999)
+    assert s.discovery.get_discovered_artists() == []

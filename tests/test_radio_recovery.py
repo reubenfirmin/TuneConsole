@@ -44,7 +44,7 @@ const elements = {
   video: {paused: provider.paused, currentTime: 30, duration: 300},
 };
 const context = vm.createContext({
-  window: {}, URL, AbortController, Date, setTimeout() {}, clearTimeout() {},
+  window: {addEventListener() {}}, URL, AbortController, Date, setTimeout() {}, clearTimeout() {},
   createNativeRatings: () => ({}),
   location: {href: 'https://music.youtube.com/watch?v=' + provider.video + '&list=' + playlist},
   document: {querySelector: key => elements[key], querySelectorAll: () => [], addEventListener() {}},
@@ -91,13 +91,15 @@ def test_on_air_continues_from_the_confirmed_queue(poc, monkeypatch, outcome):
 
     def provider_call(**message):
         result = subprocess.run([node, '-e', _PROVIDER_OBSERVER, json.dumps({'provider': provider, **message})],
-                                capture_output=True, text=True, check=True, timeout=10)
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
     def navigate(frame, **options):
         sent = send(frame, **options)
         if sent:
             if frame.get('radioRecovery'):
+                assert frame.get('continuation') is True
                 if outcome == 'native_advanced':
                     provider.update(video='v2', ids=list(remote.ids), paused=False, ended=False)
                 dispatched = provider_call(navigation=frame)['navigated']
@@ -107,7 +109,7 @@ def test_on_air_continues_from_the_confirmed_queue(poc, monkeypatch, outcome):
                 assert dispatched == frame['url']
             (video,) = parse_qs(urlparse(frame['url']).query)['v']
             if outcome == 'unmapped_unplayable' and video == 'v30':
-                # Music can respond to a retry with another unplayable upload
+                # Music can respond to a retry with another unplayable video
                 # and still identify the same saved playlist.
                 provider.update(video='v31')
                 return sent
@@ -117,7 +119,7 @@ def test_on_air_continues_from_the_confirmed_queue(poc, monkeypatch, outcome):
                 provider.update(status=blocking_status, paused=True, ids=[])
         return sent
 
-    async def observe(frame):
+    def observe(frame):
         snapshot = provider_call(frame=frame)
         if snapshot['fetches']:
             fetches.append(provider['video'])
@@ -126,7 +128,7 @@ def test_on_air_continues_from_the_confirmed_queue(poc, monkeypatch, outcome):
         return 200, json.dumps(snapshot['report'])
 
     monkeypatch.setattr(bridge, 'send_control', navigate)
-    monkeypatch.setattr(bridge, 'request_control', observe)
+    monkeypatch.setattr(bridge, 'request_control_sync', observe)
     assert controller.start()['ok']
     session = controller.session
     clock = time.monotonic()
@@ -199,7 +201,7 @@ def test_on_air_continues_from_the_confirmed_queue(poc, monkeypatch, outcome):
     elif outcome in {'unmapped_ended', 'unmapped_paused'}:
         provider.update(video='v30', ids=[])
         tick(2)
-        assert len(frames) == 1, 'an unmapped upload that is playing can continue'
+        assert len(frames) == 1, 'an unmapped video that is playing can continue'
         ended = outcome == 'unmapped_ended'
         provider.update(paused=True, ended=ended)
         tick(2)
@@ -251,6 +253,7 @@ def test_checkpoint_only_cancel_survives_late_playback_and_process_reopen(poc, t
         assert controller.ctx.store.radio_checkpoints.load() == (initial, revision)
         response = client.post('/radio/stop', json={'launch_id': launch_id})
         assert response.status_code == 200 and response.json()['ok']
+        controller.work.command(lambda: None)  # The Stop checkpoint is an urgent queued write.
         stopped, stopped_revision = controller.ctx.store.radio_checkpoints.load()
         assert stopped['stopped'] and stopped['phase'] == 'stopped'
         assert {key: value for key, value in stopped.items() if key not in {'phase', 'stopped'}} == {
@@ -291,7 +294,7 @@ try:
         client_provider=lambda: {saved['identity']: object()}, now_fn=lambda: 1234.))
     def unexpected(*args, **kwargs):
         raise AssertionError('A cancelled checkpoint must not start monitoring or navigate')
-    radio.work.start_thread = bridge.send_control = unexpected
+    radio._start_monitor = bridge.send_control = unexpected
     assert not radio.cancelled_launches
     state = radio.join()
     assert not state['active'] and radio.session is None
@@ -301,7 +304,8 @@ try:
     print(json.dumps({'active': state['active'], 'stopped': saved['stopped']}))
 finally:
     if radio:
-        radio.work.stop_executor()
+        radio.work.coordinator.shutdown()
+        assert radio.work.coordinator.join(5)
     store.conn.close()
 ''', str(database), launch_id], capture_output=True, text=True, timeout=30)
     assert child.returncode == 0, child.stdout + child.stderr
@@ -343,6 +347,7 @@ def test_legacy_trial_session_restores_visible_plans_and_republishes_without_ass
     current = checkpoint.load()[0]
     assert 'comparison' not in current
     assert 'comparison' not in current['candidate_context']['choice_context']
+    assert 'fingerprint' not in current
 
 
 def test_refresh_request_is_not_acknowledgment_and_late_drift_is_repaired(poc):
@@ -430,29 +435,27 @@ def test_saved_session_is_usable_immediately_only_for_confirmed_playback(poc, pr
         assert after["active"]
 
 
-def test_observer_negotiates_legacy_command_only_for_allowlist_rejection(poc):
+def test_observer_retries_the_current_command_after_transport_failure(poc):
     c, *_ = poc
     c.start()
     bridge = c.ctx.bridge
-    observe = bridge.request_control
     commands = []
 
-    async def old_worker(frame):
+    def blocked(frame):
         commands.append(frame["type"])
-        if frame["type"] == "radio-session":
-            return 0, json.dumps({"error": "blocked by allowlist"})
-        return await observe(frame)
+        return 0, json.dumps({"error": "blocked by allowlist"})
 
-    bridge.request_control = old_worker
-    play(c, "v1")
-    assert commands == ["radio-session", "playlist-session-poc"]
+    bridge.request_control_sync = blocked
+    with pytest.raises(PlaylistPending):
+        c.listening.observe(c.session)
+    assert commands == ["radio-session"]
 
-    async def unavailable(frame):
+    def unavailable(frame):
         commands.append(frame["type"])
         return 503, json.dumps({"error": "disconnected"})
 
     commands.clear()
-    bridge.request_control = unavailable
+    bridge.request_control_sync = unavailable
     with pytest.raises(PlaylistPending):
         c.listening.observe(c.session)
     assert commands == ["radio-session"]

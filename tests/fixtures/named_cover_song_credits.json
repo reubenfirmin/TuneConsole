@@ -1,0 +1,73 @@
+{
+  "captured_at": "2026-12-04T16:52:08.401144+00:00",
+  "provider": "Public YouTube Music get_song and get_song_credits; exact video metadata, no cookies or audio",
+  "sources": [
+    {
+      "video_id": "pN0QzsTbgmg",
+      "details": {
+        "videoId": "pN0QzsTbgmg",
+        "title": "The Sky Was Pink (Holden Remix)",
+        "lengthSeconds": "571",
+        "channelId": "UCerofcW3r2o74HjKZLQKhRw",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Nathan Fake"]},
+        "written_by": {"localized_title": "Written by", "data": ["Nathan Fake"]},
+        "produced_by": {"localized_title": "Produced by", "data": ["Nathan Fake"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["Border Community"]}
+      }
+    },
+    {
+      "video_id": "-BsnwLc5xCw",
+      "details": {
+        "videoId": "-BsnwLc5xCw",
+        "title": "The Sky Was Pink",
+        "lengthSeconds": "339",
+        "channelId": "UCLMlCDenewIzIxM-8AkXAMg",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Vessels"]},
+        "written_by": {"localized_title": "Written by", "data": ["Nathan Fake"]},
+        "produced_by": {"localized_title": "Produced by", "data": ["Lee J. Malcolm"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["Cuckundoo Records"]}
+      }
+    },
+    {
+      "video_id": "qk3U9Pqy9R0",
+      "details": {
+        "videoId": "qk3U9Pqy9R0",
+        "title": "Zombie",
+        "lengthSeconds": "746",
+        "channelId": "UCoFUl09hePTptc4UOSISC9Q",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Fela Kuti"]},
+        "written_by": {"localized_title": "Written by", "data": ["Fela Kuti"]},
+        "produced_by": {"localized_title": "Produced by", "data": ["Fela Kuti"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["Knitting Factory Records"]}
+      }
+    },
+    {
+      "video_id": "N4YJWri8NPI",
+      "details": {
+        "videoId": "N4YJWri8NPI",
+        "title": "Zombie",
+        "lengthSeconds": "674",
+        "channelId": "UCmqGnpg4HKD9Pvc0sNYq6uQ",
+        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+      },
+      "credits": {
+        "other_sections": [],
+        "performed_by": {"localized_title": "Performed by", "data": ["Newen Afrobeat", "Seun Kuti"]},
+        "written_by": {"localized_title": "Written by", "data": ["Fela Kuti"]},
+        "music_metadata_provided_by": {"localized_title": "Music metadata provided by", "data": ["Lichens Family"]}
+      }
+    }
+  ]
+}

@@ -4,7 +4,7 @@ from tests.enrichment_support import seed_audio
 import numpy as np
 
 from yt_playlist.rec import embedding_vectors as embed, taste_viz
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 
 
 def _groups(store):
@@ -50,4 +50,6 @@ def test_descriptions_leave_feedback_and_the_choice_model_unchanged(store):
         {'text': 'More danceable', 'measured': 8, 'total': 10}]
     for row in enriched["rows"]:
         del row["profile"]
+    enriched.pop('patterns')
+    enriched.pop('selections')
     assert enriched == before == choice_evidence(store)

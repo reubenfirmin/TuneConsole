@@ -5,7 +5,7 @@ and model training/evaluation only. Recommendation ranking and artist/genre
 prediction must not read them as track overrides, preferences or propagation
 evidence. Audio measurements and trained-model outputs are separate inputs.
 """
-from yt_playlist.core import audio_annotations, sample_identity
+from yt_playlist.repos import audio_annotations, audio_vibe_inputs, sample_identity
 from yt_playlist.repos.base import Repo, synchronized
 
 
@@ -13,8 +13,7 @@ class AudioVibesRepo(Repo):
     @synchronized
     def base_metadata_inputs(self, video_id):
         """Exact catalog inputs for the model, independent of development labels."""
-        from yt_playlist.core.audio_vibe_metadata import read_facts
-        return read_facts(self.conn, video_id)
+        return audio_vibe_inputs.read_facts(self.conn, video_id)
 
     @synchronized
     def playback(self, run_id):
@@ -97,6 +96,11 @@ class AudioVibesRepo(Repo):
         rows = self.conn.execute('SELECT a.* FROM audio_annotations a WHERE a.run_key=? AND ' +
             audio_annotations.HEAD + ' ORDER BY a.kind,a.created_at,a.taxonomy_version', (run_id,))
         return [audio_annotations.decode(rows, row) for row in rows]
+
+    @synchronized
+    def annotation_counts(self, run_id):
+        return dict(self.conn.execute('SELECT kind,COUNT(*) FROM audio_annotations '
+                                     'WHERE run_key=? GROUP BY kind', (run_id,)))
 
     @synchronized
     def save_annotation(self, run_id, sample_ids, vibes, taxonomy_version, prediction, now):

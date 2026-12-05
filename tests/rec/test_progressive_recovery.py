@@ -17,7 +17,13 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.rec import content_model, embedding_vectors, progressive, taste_modes
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core import activity, content_preparation_state, content_work, schema_inspection, sqlite_database as store_core
+from yt_playlist.core import (
+    activity,
+    content_preparation_state,
+    schema_inspection,
+    sqlite_database as store_core,
+)
+from yt_playlist.repos import content_work
 from yt_playlist.core.store import Store
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.repos.prepared_content import PreparedContentRepo
@@ -36,7 +42,6 @@ def audit_library(tmp_path, _pristine_current_schema, monkeypatch, native_sql_ca
     bound_catalog(monkeypatch, entries=(('techno', 'Techno'), ('jazz', 'Jazz'), ('rock', 'Rock')))
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBES', '0')
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBE_MODEL', '')
-    monkeypatch.setattr(progressive.vibe_joint_preparation, 'qualified', lambda: False)
     with _file_consumer_store(tmp_path, _pristine_current_schema) as store:
         with reuse_reporting_reader(store, monkeypatch):
             yield store
@@ -65,7 +70,6 @@ def completed_vibe_input(monkeypatch):
     monkeypatch.setattr(progressive.vibe_preparation, 'due', lambda *args: False)
     monkeypatch.setattr(progressive.vibe_preparation, 'step', lambda *args, **kwargs: False)
     monkeypatch.setattr(progressive.vibe_preparation, 'recording_steps', recording_steps)
-    monkeypatch.setattr(progressive.vibe_joint_preparation, 'qualified', lambda: False)
 
 
 def test_preallocated_encoding_preserves_exact_vectors_and_empty_rows():
@@ -154,7 +158,6 @@ def test_periodic_audit_repairs_a_lost_queue_in_bounded_batches(
     monkeypatch.setenv('YT_PLAYLIST_AUDIO_VIBE_MODEL', '')
     monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
     monkeypatch.setattr(activity, 'time', SimpleNamespace(monotonic=lambda: 0.0))
-    monkeypatch.setattr(progressive.vibe_joint_preparation, 'qualified', lambda: False)
     record_property('work_budget_clock', 'controlled; production budget values unchanged')
     p = _repair_after_losing_a_queue_prefix(store)
     assert not store.conn.in_transaction
@@ -278,7 +281,7 @@ def test_repair_captures_only_its_owner_counters_after_unrelated_key_churn(store
     ('recording_embedding_files', False),
 ])
 def test_repair_fences_each_read_owner_and_ignores_independent_owners(store, monkeypatch, owner, invalidates):
-    from yt_playlist.core import prepared_inputs
+    from yt_playlist.repos import prepared_inputs
 
     catalog(store, 6)
     subjects = list(store.conn.execute('SELECT id,identity_key FROM recordings ORDER BY id'))
@@ -396,11 +399,11 @@ def test_worker_polls_for_lost_input_work_without_a_catalog_write(store, monkeyp
         store.conn.execute('DELETE FROM prepared_recording_inputs WHERE recording_id='
                            '(SELECT id FROM recordings WHERE identity_key=?)', (key,))
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 2000,
-                                      logger=logging.getLogger(__name__)), debounce_s=0)
+                                      logger=logging.getLogger(__name__)))
     scheduled = []
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: scheduled.append(kwargs))
-    worker._poll_refresh()
-    assert {'full': False, 'prepare': True} in scheduled
+    worker._groom()
+    assert len(scheduled) == 1 and scheduled[0]['prepare']
     assert worker.preparation.repair(2000)
     assert store.prepared_content.pending(1)[0][0] == key
 
@@ -479,6 +482,7 @@ def test_audit_repairs_missing_inputs_for_previously_published_vectors(audit_lib
     if pool == 'discovered':
         store.discovery.upsert_discovered_track('guest|guest', 'guest', 'Guest', 'Guest', '', None,
                                                'Techno', None, None, 1000)
+        store.tracks.set_track_genre(store.tracks.track_ids_for_videos(['guest'])['guest'], 'Techno')
     p = progressive.Preparation(store)
     drain(p)
     assert p.fit(1000)

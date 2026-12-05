@@ -14,7 +14,7 @@ from tests.home_fixture_support import (
 )
 from tests.core.test_predecessor_writes import consumer_installed as installed
 from tests.store_fixture_support import reuse_reporting_reader, without_query_timing
-from yt_playlist.core import catalog, genre_identity
+from yt_playlist.repos import catalog_writes as catalog, genre_identity
 from yt_playlist.rec import choice_evidence, home_cards, mix_tuning, onboarding, rec_params, surfaces, taste_analysis, taste_viz
 from yt_playlist.web.app import create_app
 
@@ -22,7 +22,7 @@ from yt_playlist.web.app import create_app
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-def _library(store):
+def _library(store, *, unequal_influences=False):
     account = store.accounts.upsert_account('Main', None, True)
     with store.conn:
         for family in ('pop', 'jazz', 'house'):
@@ -40,7 +40,14 @@ def _library(store):
     playlist = store.playlists.upsert_playlist(account, 'target', 'Target', 1, '', 100)
     store.playlists.set_playlist_tracks(playlist, [seed])
     other = store.playlists.upsert_playlist(account, 'other', 'Other', 2, '', 100)
-    store.playlists.set_playlist_tracks(other, [seed, candidate])
+    other_tracks = [seed, candidate]
+    if unequal_influences:
+        # Give Other more listening support so its genre comparison is displayed.
+        # An untagged, unmodeled song leaves the genre/vector assertions unchanged.
+        support = store.tracks.upsert_track('support', 'Support track', 'Band', None, 180)
+        other_tracks.append(support)
+        store.history.record_history_plays(account, 100, ['support track|band'], source_timezone='UTC')
+    store.playlists.set_playlist_tracks(other, other_tracks)
     store.history.record_history_plays(account, 100, ['anchor track|band'], source_timezone='UTC')
     store.rec_model.replace_rec_vectors([
         ('anchor track|band', np.array([1, 0], dtype=np.float32).tobytes()),
@@ -48,6 +55,8 @@ def _library(store):
     store.settings.set_setting('rec_dim', '2')
     store.discovery.upsert_discovered_track('cold track|band', 'cold', 'Cold track', 'Band', '',
         None, 'Owned Seed', '2000', None, 100, duration_s=180)
+    cold = store.tracks.upsert_track('cold', 'Cold track', 'Band', '', 180, library=False)
+    store.tracks.set_track_genre(cold, 'Owned Seed')
     return account, playlist
 
 
@@ -165,7 +174,7 @@ def test_live_home_tuning_calculates_privately_then_presents(
 @pytest.mark.parametrize('commit', [False, True], ids=['rollback', 'commit'])
 def test_taste_workflows_keep_one_view_without_blocking_writes(installed, monkeypatch, commit):
     store, _ = installed
-    _, playlist = _library(store)
+    _, playlist = _library(store, unequal_influences=True)
     for name, calculate in _calculations(store, playlist).items():
         with store.conn:
             store.conn.execute("UPDATE genre_catalog SET family_key='pop' WHERE key='owned-seed'")
@@ -220,7 +229,8 @@ def test_taste_workflows_keep_one_view_without_blocking_writes(installed, monkey
             work.result(5)
         assert result, name
         assert observed == [('jazz' if commit else 'pop', False)], name
-        expected = ({'jazz'} if name == 'facets' else {'pop', 'jazz'}) if commit else {'pop'}
+        # Recent sound only lists genres with tagged activity. Only the seed was played.
+        expected = ({'jazz'} if name in ('facets', 'centroids') else {'pop', 'jazz'}) if commit else {'pop'}
         assert _families(name, result) == expected, (name, result)
         assert family(store.conn, 'Owned Seed') == ('jazz' if commit else 'pop')
         if name == 'fingerprint':
@@ -231,7 +241,7 @@ def test_taste_workflows_keep_one_view_without_blocking_writes(installed, monkey
 @pytest.mark.parametrize('installed', [107], indirect=True)
 def test_taste_workflows_reuse_callers_uncommitted_view(installed):
     store, _ = installed
-    _, playlist = _library(store)
+    _, playlist = _library(store, unequal_influences=True)
     store.rec_model.set_weight('genre:jazz', 0, lo=0, now=100)
     with store._lock:
         store.conn.execute('BEGIN IMMEDIATE')

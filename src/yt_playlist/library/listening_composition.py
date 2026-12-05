@@ -1,19 +1,13 @@
 """Bind the listening-layer controller to one coherent recommendation reader."""
 from yt_playlist.controllers.listening_layers import ListeningLayers
+from yt_playlist.library.listening_evidence import eligible_plays
 from yt_playlist.library.listening_window import listening_window
-from yt_playlist.rec import embedding_vectors, layers, rec_params, taste_modes, transient
-
-
-def _plays(store, since):
-    quarantined = store.rec_eligibility.generated_only_keys()
-    return [row for row in store.history.play_events_since(
-        since, exclude_list_ids=transient.radio_list_ids(store), taste_only=True)
-        if row['identity_key'] not in quarantined]
+from yt_playlist.rec import embedding_vectors, layers, rec_params, taste_modes
 
 
 def layer_plays(store, now):
     return store.memoized_read(('listener-layer-plays', now),
-        lambda: _window_plays(store, now, lambda start: _plays(store, start)))
+        lambda: _window_plays(store, now, lambda start: eligible_plays(store, start, now)))
 
 
 def observed_layer_plays(store, now):
@@ -30,9 +24,7 @@ def _window_plays(store, now, events):
 
 
 def today_coverage(store, now):
-    window = listening_window(store, now)
-    start = min(start for start, _ in window.days.values())
-    observed = window.read(store.history.play_events_since(start))
+    observed = observed_layer_plays(store, now)
     return {'tracks': len(observed.today), 'eligible_tracks': len(layer_plays(store, now).today),
             'latest_day': store.history.latest_dated_listening()}
 

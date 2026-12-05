@@ -5,20 +5,24 @@ import json
 from yt_playlist.util import genre_catalog
 
 SETTING_KEY = 'enrichment_order'
-GENRE_POLICY_VERSION = 3  # Structured performing-artist evidence alongside scalar metadata.
-_GENRE_PROVIDERS = frozenset(('musicbrainz', 'lastfm', 'discogs', 'deezer'))
+GENRE_POLICY_VERSION = 6  # Recheck ranked recording tags and waterfall agreement.
+_GENRE_PROVIDERS = frozenset(('musicbrainz', 'acousticbrainz', 'lastfm', 'discogs', 'deezer', 'itunes', 'wikidata'))
 
 PROVIDERS = [
     {"name": "musicbrainz", "label": "MusicBrainz", "key": None, "requires": None,
      "blurb": "Genre & release year, by recording match."},
     {"name": "acousticbrainz", "label": "AcousticBrainz", "key": None, "requires": "musicbrainz",
      "blurb": "Tempo and native sound classifiers. Looks up the MusicBrainz recording ID."},
+    {"name": "wikidata", "label": "Wikidata", "key": None, "requires": "musicbrainz",
+     "blurb": "Genres from a matching recording, with a verified song match as a fallback. Uses MusicBrainz; no key needed."},
     {"name": "lastfm", "label": "Last.fm", "key": "lastfm_api_key", "requires": None,
-     "blurb": "Better genre labels than the free, public sources used by default. Register for a free API key to improve recommendations over time."},
-    {"name": "discogs", "label": "Discogs", "key": None, "requires": None,
-     "blurb": "Genre & year search needs DISCOGS_TOKEN or discogs_token in config.toml. Linked release facts work without a token."},
+     "blurb": "Genre tags and release years. Requires a Last.fm API key."},
+    {"name": "discogs", "label": "Discogs", "key": "discogs_token", "requires": None,
+     "blurb": "Genres from verified song or single matches, plus release years. Search needs a personal Discogs API token."},
     {"name": "deezer", "label": "Deezer", "key": None, "requires": None,
-     "blurb": "Genre & year from Deezer's catalog."},
+     "blurb": "Genres from matching singles, plus artwork, release year and tempo."},
+    {"name": "itunes", "label": "iTunes Search", "key": None, "requires": None,
+     "blurb": "Broad genre labels from matching songs in the US iTunes storefront."},
 ]
 _BY_NAME = {p['name']: p for p in PROVIDERS}
 
@@ -34,6 +38,18 @@ def configuration_fingerprints(config, facts, vocabulary, *, policy_version=GENR
         if p['name'] in _GENRE_PROVIDERS:
             inputs['genres'] = {'catalog': genre_catalog.REVISION, 'policy': policy_version,
                                 'enabled': vocabulary}
+            if p['name'] == 'discogs':
+                # Revisit saved year/credit-only answers when admitting genres
+                # from verified songs/singles, without repeating other providers.
+                inputs['genres']['scope'] = 'verified_song_single'
+            if p['name'] == 'deezer':
+                inputs['genres']['scope'] = 'verified_single_track'
+            if p['name'] == 'acousticbrainz':
+                inputs['genres']['scope'] = 'recording_classifier_winners'
+            if p['name'] == 'wikidata':
+                inputs['genres']['scope'] = 'recording_then_verified_whole_work'
+                inputs['genres']['version_evidence'] = 'attributes_title_and_recording_disambiguation'
+                inputs['genres']['mixed'] = 'core_song'
         fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         result[p['name']] = {'status': status, 'fingerprint': fingerprint}
     return result

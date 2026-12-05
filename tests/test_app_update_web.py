@@ -53,7 +53,7 @@ def update_app(monkeypatch):
     async def stop():
         stopped.append(True)
     monkeypatch.setattr(app_update, "_stop_server", stop)
-    ctx = SimpleNamespace(updater=FakeUpdater(), sync_lock=threading.Lock(),
+    ctx = SimpleNamespace(updater=FakeUpdater(),
                           spotify_import_lock=threading.Lock(), jobs=SyncJobs(),
                           work=Activity(), logger=logging.getLogger(__name__))
 
@@ -62,6 +62,8 @@ def update_app(monkeypatch):
         yield
         ctx.work.close_admission()
         await ctx.pending_restart.close()
+        ctx.work.coordinator.shutdown()
+        assert ctx.work.coordinator.join(5)
 
     app = FastAPI(lifespan=lifespan)
     ctx.update_commands = desktop(ctx, stop)
@@ -94,8 +96,7 @@ def test_restart_drains_without_any_more_client_requests(update_app, busy):
     client, ctx, stopped = update_app
     ctx.updater.phase = "ready"
     if busy == "sync":
-        ctx.sync_lock.acquire()
-        finish = ctx.sync_lock.release
+        finish = ctx.work.admit('library sync')
     elif busy == "import":
         ctx.spotify_import_lock.acquire()
         finish = ctx.spotify_import_lock.release
@@ -110,8 +111,6 @@ def test_restart_drains_without_any_more_client_requests(update_app, busy):
     assert response.json()["phase"] == "draining"
     assert not ctx.work.accepting
     assert not ctx.updater.calls and not stopped
-    if busy != "sync":
-        assert not ctx.sync_lock.locked()
     if busy != "import":
         assert not ctx.spotify_import_lock.locked()
     finish()
@@ -131,7 +130,7 @@ def test_restart_launches_before_graceful_shutdown_and_cannot_repeat(update_app)
     wait_for(lambda: stopped)
     assert ctx.updater.calls == [("127.0.0.1", 9123)]
     assert stopped == [True]
-    assert ctx.sync_lock.locked() and ctx.spotify_import_lock.locked()
+    assert not ctx.work.accepting and ctx.spotify_import_lock.locked()
     assert client.post("/app-update/restart").status_code == 202
     assert len(ctx.updater.calls) == 1 and len(stopped) == 1
 
@@ -146,7 +145,7 @@ def test_failed_launch_keeps_current_server_and_releases_work_locks(update_app):
     assert state["phase"] == "ready" and "Couldn't restart" in state["message"]
     assert ctx.work.accepting
     assert not stopped
-    assert not ctx.sync_lock.locked() and not ctx.spotify_import_lock.locked()
+    assert ctx.work.accepting and not ctx.spotify_import_lock.locked()
     ctx.updater.fail_restart = False
     assert client.post("/app-update/restart").status_code == 202
     wait_for(lambda: stopped)
@@ -169,7 +168,7 @@ def test_manual_relaunch_keeps_server_available_and_reopens_work(update_app):
     assert state["phase"] == "manual_restart"
     assert "open it again" in state["message"]
     assert not stopped
-    assert not ctx.sync_lock.locked() and not ctx.spotify_import_lock.locked()
+    assert ctx.work.accepting and not ctx.spotify_import_lock.locked()
     assert ctx.work.accepting
 
 
@@ -231,7 +230,7 @@ def test_cannot_cancel_or_duplicate_a_launch_in_flight(update_app):
         assert client.post("/app-update/restart/cancel").status_code == 409
         assert client.post("/app-update/restart").json()["phase"] == "launching"
         assert len(ctx.updater.calls) == 1
-        assert ctx.sync_lock.locked() and ctx.spotify_import_lock.locked()
+        assert not ctx.work.accepting and ctx.spotify_import_lock.locked()
     finally:
         finish.set()
     wait_for(lambda: stopped)
@@ -244,6 +243,7 @@ def test_real_application_allows_cancellation_while_other_mutations_are_blocked(
     app = create_app(store, lambda: {}, updater=updater, background_work=False)
     ctx = app.state.ctx
     with TestClient(app, base_url="http://127.0.0.1:9123") as client:
+        ctx.work.command(lambda: None)
         finish = ctx.work.admit("playlist save")
         try:
             assert client.post("/app-update/restart").status_code == 202
@@ -282,7 +282,7 @@ def test_failed_stop_recovers_admission_without_launching_a_second_replacement(u
     state = client.get("/app-update/status").json()
     assert state["phase"] == "manual_restart" and "Close TuneConsole" in state["message"]
     assert ctx.work.accepting
-    assert not ctx.sync_lock.locked() and not ctx.spotify_import_lock.locked()
+    assert ctx.work.accepting and not ctx.spotify_import_lock.locked()
     assert client.post("/app-update/restart").status_code == 409
     assert len(ctx.updater.calls) == 1
 
@@ -298,7 +298,7 @@ def test_unexpected_drain_failure_recovers_admission_and_all_work_locks(update_a
     assert client.post("/app-update/restart").status_code == 202
     wait_for(lambda: ctx.pending_restart.phase is None)
     assert ctx.work.accepting
-    assert not ctx.sync_lock.locked() and not ctx.spotify_import_lock.locked()
+    assert ctx.work.accepting and not ctx.spotify_import_lock.locked()
     assert not ctx.updater.calls and not stopped
 
 

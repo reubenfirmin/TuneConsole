@@ -10,18 +10,18 @@ class RecommendationImpressions:
     def __init__(self, repository, files, guard):
         self.repository, self.files, self.guard = repository, files, guard
 
-    def record(self, rows, *, versions):
+    def record(self, rows):
         if not rows:
             return
         with self.guard():
-            traces = [json.loads(row[8]) for row in rows]
+            traces = [json.loads(row[7]) for row in rows]
             facts = [served_facts.extract(trace) for trace in traces]
             with self.files.retained():
                 reserved = self.repository.reserve_impression_ids(rows)
-                self.files.publish_many([(identity, rows[index][9], traces[index]) for identity, index in reserved])
-                prepared = [(identity, (*rows[index][:8], served_facts.compact_provenance(rows[index][8]), rows[index][9]),
+                self.files.publish_many([(identity, rows[index][8], traces[index]) for identity, index in reserved])
+                prepared = [(identity, (*rows[index][:7], '{}', rows[index][8]),
                              facts[index]) for identity, index in reserved]
-                self.repository.insert_reserved_impressions(prepared, versions=versions)
+                self.repository.insert_reserved_impressions(prepared)
 
     def facts(self, impression_id):
         with self.files.retained():

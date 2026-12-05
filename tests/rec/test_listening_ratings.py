@@ -35,10 +35,11 @@ def test_confirmed_reversals_and_clears_remain_actions_and_collection_is_undated
     ratings.record_confirmed(store, iid, 'v0', 'INDIFFERENT', NOW-200)
     ratings.record_confirmed(store, iid, 'v0', 'LIKE', NOW-100)
     payload = listening_analytics.build(store, NOW)
-    # Three reversals of one song are retained facts, not a feature panel.
+    # All three transitions remain recorded; the intermediate unrate is not a
+    # lasting removal and must not inflate the chart.
     metrics = [dict(zip(payload['columns'], row)) for row in payload['rows']]
     assert {kind: sum(r[kind] for r in metrics) for kind in ('hearts', 'skulls', 'clears')} == {
-        'hearts': 1, 'skulls': 1, 'clears': 1}
+        'hearts': 1, 'skulls': 1, 'clears': 0}
     assert not any(s['family'] == 'rating_actions' for s in listening_insights.candidates(payload))
     collection = find(payload, 'rating_collection')
     assert collection['title'] == 'Your hearts span 2 genres.'
@@ -53,6 +54,72 @@ def test_low_genre_coverage_does_not_claim_preference_breadth():
     payload['retained'] = {'hearts': 100, 'skulls': 3, 'known_genre_hearts': 4, 'hearted_genres': 2,
                           'genres': [{'name': 'Jazz', 'hearts': 2, 'skulls': 0}]}
     assert not any(s['family'] == 'rating_collection' for s in listening_insights.candidates(payload))
+
+
+def test_unrates_exclude_later_ratings_but_preserve_the_last_removal_and_other_accounts(store, monkeypatch):
+    monkeypatch.setenv('YT_PLAYLIST_LISTENING_CHARTS', '1')
+    main = store.accounts.upsert_account('Main', None, True)
+    other = store.accounts.upsert_account('Other', 'other-brand', False)
+    for i in range(3):
+        seed_catalog_track(store, f'unrate-{i}', f'Song {i}', 'Artist', video_id=f'unratevid{i}')
+        ratings.record_confirmed(store, main, f'unratevid{i}', 'LIKE', NOW-500)
+        ratings.record_confirmed(store, main, f'unratevid{i}', 'INDIFFERENT', NOW-400)
+    ratings.record_confirmed(store, main, 'unratevid0', 'DISLIKE', NOW-300)
+    ratings.record_confirmed(store, main, 'unratevid1', 'LIKE', NOW-300)
+    ratings.record_confirmed(store, main, 'unratevid1', 'INDIFFERENT', NOW-200)
+    # Another account's rating does not reverse the main account's unrate.
+    ratings.record_confirmed(store, other, 'unratevid1', 'LIKE', NOW-100)
+    # A later remote observation also establishes that this song was re-rated.
+    ratings.record_observations(store, main, {'unratevid2': 'DISLIKE'}, source='sync', now=NOW-100)
+    payload = listening_analytics.build(store, NOW)
+    rows = [dict(zip(payload['columns'], row)) for row in payload['rows']]
+    assert sum(row['clears'] for row in rows) == 1
+    assert [row['track'] for row in rows if row['clears']] == ['unrate-1']
+    with store.read_snapshot() as snapshot:
+        history = [row for batch in snapshot.store.listening_analytics.rating_actions(NOW) for row in batch]
+    assert sum(row['status'] == 'INDIFFERENT' for row in history) == 4
+
+
+def test_choices_include_skips_once_per_playback_without_rating_advances_or_completions(store, monkeypatch):
+    monkeypatch.setenv('YT_PLAYLIST_LISTENING_CHARTS', '1')
+    main = store.accounts.upsert_account('Main', None, True)
+    for i in range(6):
+        video = f'skipvid{i}'
+        seed_catalog_track(store, f'skip-{i}', f'Skipped song {i}', 'Artist', video_id=video)
+        at = NOW - (i % 3) * 86400 - 1000
+        # One explicit Next followed by two observations of its exit is one skip.
+        for offset, kind in enumerate(('next', 'track_exit', 'bye')):
+            store.player_events.record_player_event(main, kind, video, 20+offset, 200, 'PL', None, at+offset)
+        # A later, distinct measured exit of the same song is a second skip.
+        store.player_events.record_player_event(main, 'track_exit', video, 20, 200, 'PL', None, at+100)
+        # A rating-caused advance and its exit are not a separate skip.
+        store.player_events.record_player_event(main, 'next', video, 20, 200, 'PL',
+                                                '{"rating_advance":true}', at+200)
+        store.player_events.record_player_event(main, 'track_exit', video, 21, 200, 'PL', None, at+201)
+        for offset, position in ((300, 1), (400, 200)):
+            store.player_events.record_player_event(main, 'track_exit', video, position, 200, 'PL', None, at+offset)
+    payload = listening_analytics.build(store, NOW)
+    story = find(payload, 'rating_actions')
+    assert story['rating_counts'] == {'hearts': 0, 'skulls': 0, 'clears': 0, 'skips': 12}
+    assert story['evidence'] == '0 ratings and 12 skips over the past two weeks.'
+    assert story['rating_track_count'] == 6
+    assert all(row['skips'] == 2 for row in story['rating_tracks'])
+    assert sum(row['skips'] for row in story['rating_days']) == 12
+
+
+def test_skip_and_remote_rerating_refresh_the_prepared_choices(store):
+    from yt_playlist.rec.summary_inputs import inputs
+
+    main = store.accounts.upsert_account('Main', None, True)
+    seed_catalog_track(store, 'refresh', 'Song', 'Artist', video_id='refreshvid')
+    ratings.record_confirmed(store, main, 'refreshvid', 'LIKE', NOW-300)
+    ratings.record_confirmed(store, main, 'refreshvid', 'INDIFFERENT', NOW-200)
+    before = inputs(store, 'analytics', NOW)
+    store.player_events.record_player_event(main, 'next', 'refreshvid', None, None, 'PL', None, NOW-100)
+    after_skip = inputs(store, 'analytics', NOW)
+    assert after_skip != before
+    ratings.record_observations(store, main, {'refreshvid': 'LIKE'}, source='sync', now=NOW-50)
+    assert inputs(store, 'analytics', NOW) != after_skip
 
 
 def exploring():
@@ -97,6 +164,9 @@ def test_unchanged_collection_keeps_identity_across_week_boundary():
 
 def mixed_evidence():
     payload = exploring()
+    # This installation began running Discovery pools on October 18, before
+    # the first Discovery listen below. Imported August history is separate.
+    payload['discovery_start'] = '2026-10-18'
     # An established history predates this window; a single old imported day
     # cannot establish discovery, and recent listening actually returns to it.
     for i in range(100):
@@ -157,6 +227,47 @@ def test_slow_earned_heart_requires_several_distinct_earlier_listening_days():
     stories = listening_insights.candidates(payload)
     assert len(stories) == 1 and stories[0]['family'] == 'slow_heart'
     assert '4 days' in stories[0]['evidence']
+    assert stories[0]['title'] == 'Glory. A slowly earned heart.'
+    assert stories[0]['decision_day'] == '2026-10-24'
+    assert stories[0]['timeline'][0]['counts'] == {
+        day: 1 for day in ('2026-10-19', '2026-10-20', '2026-10-21', '2026-10-22')}
+
+
+def test_slow_heart_chart_retains_all_supporting_days_and_the_actual_heart_date():
+    payload = data()
+    for day in ('2024-04-28', '2024-04-30', '2025-03-27'):
+        add(payload, 'flott flyt', 'Diskjokke', day)
+    # Several source rows on one day still establish just one listening day.
+    add(payload, 'flott flyt', 'Diskjokke', '2024-04-28', 2)
+    add(payload, 'flott flyt', 'Diskjokke', '2026-10-22', 0, hearts=1)
+    add(payload, 'flott flyt', 'Diskjokke', '2026-10-23', 5)
+    add(payload, 'flott flyt', 'Diskjokke', '2023-01-01', 0, sightings=1)
+    story = find(payload, 'slow_heart')
+    assert story['since'] == '2024-04-28'
+    assert story['until'] == '2026-10-23'
+    assert story['decision_day'] == '2026-10-22'
+    assert story['period_label'] == 'Apr 28, 2024 – Oct 22, 2026'
+    assert '3 days' in story['evidence']
+    assert story['timeline'][0]['counts'] == {
+        '2024-04-28': 3, '2024-04-30': 1, '2025-03-27': 1}
+
+
+def test_slow_heart_refreshes_an_existing_held_card_without_changing_its_identity():
+    payload, repo = data(), Repo()
+    for day in ('2024-04-28', '2024-04-30', '2025-03-27'):
+        add(payload, 'flott flyt', 'Diskjokke', day)
+    add(payload, 'flott flyt', 'Diskjokke', '2026-10-24', hearts=1)
+    first = listening_editions.prepare(payload, repo, NOW)
+    assert len(first['stories']) == 1
+    old = {**first['stories'][0], 'title': 'Flott Flyt. A slow-earned heart.',
+           'since': '2026-10-11', 'timeline': [{**first['stories'][0]['timeline'][0],
+                                            'counts': {'2026-10-24': 1}}]}
+    old.pop('decision_day')
+    repo.edition = {**first, 'version': listening_editions.VERSION-1, 'stories': [old]}
+    refreshed = listening_editions.prepare(payload, repo, NOW+60)
+    assert refreshed['id'] == first['id']
+    assert refreshed['version'] == listening_editions.VERSION
+    assert refreshed['stories'] == first['stories']
 
 
 def test_discovery_requires_history_and_real_plays_and_retains_daily_denominators():
@@ -165,8 +276,8 @@ def test_discovery_requires_history_and_real_plays_and_retains_daily_denominator
     assert sum(d['new_tracks'] for d in story['discovery_days']) == 10
     assert sum(d['plays'] for d in story['discovery_days']) == sum(
         r[payload['columns'].index('plays')] for r in payload['rows'] if r[0] >= '2026-10-11')
-    assert 'First appearances are based on your full recorded history' in story['evidence']
-    assert 'active days before this period' in story['evidence']
+    assert 'First appearances in your recorded listening history over the past 14 days' in story['evidence']
+    assert 'You may have heard them before' in story['evidence']
     assert 'Compared with' not in story['evidence']
     payload['rows'] = [r for r in payload['rows'] if r[0] >= '2026-10-11']
     assert not any(s['family'] == 'discovery' for s in listening_insights.candidates(payload))
@@ -189,12 +300,11 @@ def test_rating_story_song_details_reconcile_with_confirmed_actions_and_daily_to
     ratings.record_observations(store, iid, {'nativevid': 'LIKE'}, source='action', now=NOW-10)
     payload = listening_analytics.build(store, NOW+3)
     story = find(payload, 'rating_actions')
-    assert story['rating_counts'] == {'hearts': 8, 'skulls': 8, 'clears': 8}
-    assert '24 confirmed rating changes across 8 songs' in story['evidence']
-    assert 'Only changes made in TuneConsole are counted' in story['evidence']
+    assert story['rating_counts'] == {'hearts': 8, 'skulls': 8, 'clears': 0, 'skips': 0}
+    assert story['evidence'] == '16 ratings and 0 skips over the past two weeks.'
     assert story['rating_track_count'] == 8
     assert len(story['rating_tracks']) == 6
-    assert story['rating_other_counts'] == {'hearts': 2, 'skulls': 2, 'clears': 2}
+    assert story['rating_other_counts'] == {'hearts': 2, 'skulls': 2, 'clears': 0, 'skips': 0}
     for kind, total in story['rating_counts'].items():
         assert sum(row[kind] for row in story['rating_days']) == total
         assert sum(row[kind] for row in story['rating_tracks']) + story['rating_other_counts'][kind] == total

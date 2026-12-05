@@ -7,8 +7,10 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.artists import Artists
 from yt_playlist.controllers.history import History
+from yt_playlist.controllers.discovery import Discovery
 from yt_playlist.controllers.history_maintenance import HistoryMaintenance
 from yt_playlist.controllers.listening_calendar import ListeningCalendar
+from yt_playlist.core.collection_files import RecoveryFiles
 from yt_playlist.repos.history import HistoryRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -23,10 +25,14 @@ def history():
     repo.calendar_events.return_value = []
     repo.day_count.return_value = 0
     repo.matching_event.return_value = repo.latest_event.return_value = repo.spotify_receipt.return_value = None
+    repo.completed_play_between.return_value = False
+    repo.browser_listen_event.return_value = None
     repo.subject_facts.return_value = {'direct': None, 'exact': None, 'aliases': []}
     return History(repo, create_autospec(Artists, instance=True, spec_set=True),
         create_autospec(HistoryMaintenance, instance=True, spec_set=True), lambda: {'radio'}, nullcontext,
-        create_autospec(ListeningCalendar, instance=True, spec_set=True))
+        create_autospec(ListeningCalendar, instance=True, spec_set=True),
+        create_autospec(Discovery, instance=True, spec_set=True),
+        source_files=create_autospec(RecoveryFiles, instance=True, spec_set=True))
 
 
 def test_dated_captures_keep_source_precision_and_drop_unknown_labels(history):
@@ -121,7 +127,7 @@ def test_compatibility_imports_return_the_requested_measurement(history):
     (None, {'direct': None, 'exact': None,
             'aliases': [{'id': 8, 'identity_key': 'a'}, {'id': 9, 'identity_key': 'b'}]}, 'raw', None),
 ])
-def test_subject_resolution_preserves_exact_uploads_and_ambiguous_text(history, video, facts, subject, recording):
+def test_subject_resolution_preserves_exact_videos_and_ambiguous_text(history, video, facts, subject, recording):
     history.repository.subject_facts.return_value = facts
     history.record_play_event(3, 'raw', video, 100)
     assert history.repository.append_event.call_args.kwargs['subject'] == subject
@@ -132,6 +138,7 @@ def test_subject_resolution_preserves_exact_uploads_and_ambiguous_text(history, 
 @pytest.mark.parametrize('elapsed,new', [(1799, False), (1800, True), (-1, True)])
 def test_live_deduplication_expires_at_the_session_boundary(history, elapsed, new):
     history.repository.latest_event.return_value = {
-        'id': 8, 'identity_key': 'song', 'video_id': 'video', 'played_at': 100, 'live': True}
+        'id': 8, 'identity_key': 'song', 'video_id': 'video', 'played_at': 100, 'live': True,
+        'playlist_ytm_id': None, 'is_generated': 0}
     assert history.record_play_event(3, 'song', 'video', 100 + elapsed) is new
     assert history.repository.append_event.called is new

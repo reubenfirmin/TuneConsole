@@ -58,7 +58,7 @@ def removable_source(source):
 
 
 def play_subject(key, video, facts):
-    """Exact upload evidence wins; ambiguous text never identifies a recording."""
+    """Exact YouTube source evidence wins; ambiguous text never identifies a recording."""
     if video and video.strip():
         chosen = facts['exact']
         unresolved = '@unresolved-video:' + video if facts['direct'] else key

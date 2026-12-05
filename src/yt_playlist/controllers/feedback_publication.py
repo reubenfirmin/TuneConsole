@@ -1,6 +1,7 @@
 """Publish durable feedback intents and acknowledge only matching immutable evidence."""
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core.worker_coordinator import finalize
 
 
 class FeedbackPublication:
@@ -34,6 +35,6 @@ class FeedbackPublication:
                     raise ValueError('Published album feedback differs from its durable intent')
                 if row['kind'] == 'feedback' and stored['at'] != row['observed_at']:
                     raise ValueError('Published album feedback differs from its durable intent')
-                self.repository.acknowledge_response(row['action_id'])
+                finalize(self.repository.acknowledge_response, row['action_id'])
                 completed += 1
         return completed

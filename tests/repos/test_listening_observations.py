@@ -143,7 +143,7 @@ def test_generated_sync_shadow_is_account_scoped_and_independent_evidence_surviv
     assert s.recommendations.repository.candidate_play_counts(['song', 'absent']) == {'song': 2}
 
 
-def test_playlist_counts_and_taste_weights_ignore_confirmed_alternate_upload(listening_store):
+def test_playlist_counts_and_taste_weights_ignore_confirmed_alternate_video(listening_store):
     import numpy as np
     from yt_playlist.rec.scoring import _playlist_centroids
 
@@ -164,7 +164,7 @@ def test_playlist_counts_and_taste_weights_ignore_confirmed_alternate_upload(lis
     idx = {key:0,other:1}
     matrix = np.eye(2)
     before = _playlist_centroids(s,matrix,idx)
-    alternate = s.tracks.upsert_track('alternate','Alternate upload','Artist',None,200)
+    alternate = s.tracks.upsert_track('alternate','Alternate video','Artist',None,200)
     s.tracks.associate_youtube_item('alternate',s.tracks.catalog_subject(a)['recording_id'],
                                    source='review',evidence={'same_recording':True},now=1)
     s.playlists.set_playlist_tracks(first,[a,alternate])
@@ -241,7 +241,7 @@ def test_import_failure_keeps_calendar_setup_and_rolls_back_event_projection(lis
 
 
 @pytest.mark.parametrize('keep_sibling', [True, False])
-def test_upload_correction_keeps_unattributed_coarse_evidence_with_recording(listening_store,keep_sibling):
+def test_video_correction_keeps_unattributed_coarse_evidence_with_recording(listening_store,keep_sibling):
     s = listening_store
     a = s.tracks.upsert_track('a','First','Artist',None,200)
     b = s.tracks.upsert_track('b','Second','Artist',None,200)

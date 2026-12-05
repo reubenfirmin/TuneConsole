@@ -1,0 +1,31 @@
+{# Decorative placeholders only: never run a selector or publish a view here. #}
+<div class="home-panel-skeleton" data-home-skeleton aria-hidden="true">
+{% if area == 'directions' %}
+  <div class="gen-lanes">
+    {% for _ in range(4) %}
+    <div class="gen-card">
+      <div class="gen-poster">
+        {% for _ in range(4) %}<div class="gen-poster-cell"><div class="skeleton home-skeleton-art"></div></div>{% endfor %}
+      </div>
+      <div class="gen-head"><div class="skeleton home-skeleton-line"></div></div>
+    </div>
+    {% endfor %}
+  </div>
+{% elif area == 'album-choices' %}
+  <div class="album-editorial">
+    {% for _ in range(4) %}
+    <div class="album-choice album-choice--{{ loop.cycle('panorama', 'reverse', 'inset') }}">
+      <div class="album-sleeve"><div class="skeleton home-skeleton-art"></div></div>
+      <div class="album-story-copy"><div class="skeleton home-skeleton-line"></div><div class="skeleton home-skeleton-line"></div></div>
+    </div>
+    {% endfor %}
+  </div>
+{% else %}
+  {% for _ in range(3) %}
+  <div class="home-skeleton-row">
+    <div class="skeleton home-skeleton-art"></div>
+    <div><div class="skeleton home-skeleton-line"></div><div class="skeleton home-skeleton-line"></div></div>
+  </div>
+  {% endfor %}
+{% endif %}
+</div>

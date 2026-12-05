@@ -1,56 +1,31 @@
-{% macro library_bookmark(saved) -%}
-<svg viewBox="0 0 24 24" width="22" height="22" fill="{{ 'currentColor' if saved else 'none' }}" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14v19l-7-4-7 4z"/></svg>
-{%- endmacro %}
-{% macro album_unsave_action(browse_id, owner, icons=false, choose=false) %}
-  {% if owner.account_id is not none %}
-    <form hx-post="/collection/unsave-album" hx-swap="none" hx-disabled-elt="find button" class="inline">
-      <input type="hidden" name="browse_id" value="{{ browse_id }}">
-      <input type="hidden" name="identity_id" value="{{ owner.account_id }}">
-      <button type="submit" class="{{ 'head-icon album-library on' if icons else 'btn-ghost btn-sm' }}"
-              {% if not owner.active %}disabled{% endif %}
-              {% if icons %}aria-label="Remove album from {{ owner.label }}'s library" aria-pressed="true"{% endif %}
-              title="{% if owner.active %}Remove from {{ owner.label }}'s YouTube library{% else %}Reconnect {{ owner.label }} to remove this album{% endif %}">{% if icons %}{{ library_bookmark(true) }}{% elif choose %}Unsave from {{ owner.label }}{% else %}Unsave{% endif %}</button>
-    </form>
-  {% else %}
-    {% if icons %}<button type="button" class="head-icon album-library on" disabled aria-label="Album is in your library" title="In your library. Sync accounts to confirm ownership.">{{ library_bookmark(true) }}</button>{% else %}<span class="muted">Sync accounts to confirm ownership</span>{% endif %}
-  {% endif %}
-{% endmacro %}
-{% macro album_save_control(browse_id, saved, owners=[], icons=false, opportunity_id=none) %}
-{% if saved %}
-  {% if owners|length != 1 or owners[0].account_id is none %}
-  <div class="inline" x-data="{}">
-    <button type="button" class="{{ 'head-icon album-library on' if icons else 'btn-ghost btn-sm' }}"
-            @click="$refs.owners.showModal()" title="Remove album from library"
-            {% if icons %}aria-label="Remove album from library" aria-pressed="true"{% endif %}>{% if icons %}{{ library_bookmark(true) }}{% else %}Unsave{% endif %}</button>
-    <dialog class="modal shared-confirmation album-library-dialog" x-ref="owners" aria-label="Unsave album"
-            @htmx:after-request="$refs.owners.close()">
-      <h3>Unsave album</h3>
-      <p>Choose the account to remove this album from.</p>
-      <div class="album-owner-actions">
-        {% for owner in owners %}{{ album_unsave_action(browse_id, owner, choose=true) }}{% endfor %}
-      </div>
-      <div class="modal-actions"><button type="button" class="btn-ghost" @click="$refs.owners.close()">Cancel</button></div>
-    </dialog>
-  </div>
-  {% else %}
-    {{ album_unsave_action(browse_id, owners[0] if owners else {'account_id': none}, icons) }}
-  {% endif %}
-{% else %}
-  <form hx-post="/collection/save-album" hx-swap="none" hx-disabled-elt="find button" class="inline">
+{% macro album_save_control(browse_id, saved, owners=[], icons=false, opportunity_id=none, local=false, css=none, save_only=false) %}
+<div class="inline" data-album-library="{{ browse_id }}"
+     x-data='albumLibrary({{ browse_id|tojson }}, {{ saved|tojson }}, {{ owners|tojson }}, {{ local|tojson }}, {{ opportunity_id|tojson }})'
+     @album-library-state.window="apply($event.detail)">
+  {% if save_only %}<span class="track-album-status muted" x-show="saved && !busy && !pending"{% if not saved %} x-cloak{% endif %}>Saved to collection</span>{% endif %}
+  <form class="inline" @submit.prevent="click()"{% if save_only %} x-show="!saved || busy || pending"{% if saved %} x-cloak{% endif %}{% endif %}>
     <input type="hidden" name="browse_id" value="{{ browse_id }}">
     {% if opportunity_id %}<input type="hidden" name="opportunity_id" value="{{ opportunity_id }}">{% endif %}
-    <button type="submit" class="{{ 'head-icon album-library' if icons else 'btn-ghost btn-sm' }}" title="Save album to library"{% if icons %} aria-label="Save album to library" aria-pressed="false"{% endif %}>{% if icons %}{{ library_bookmark(false) }}{% else %}Save{% endif %}</button>
+    <button type="submit" class="{{ css or ('head-icon album-library' if icons else 'btn-ghost btn-sm') }}{% if icons and saved %} on{% endif %}"
+            :class="{{ '{on: saved}' if icons else '{}' }}" :disabled="disabled" :aria-busy="busy"
+            :title="title" title="{{ 'Remove album from library' if saved else 'Save album to library' }}"
+            {% if saved and not local and owners|length == 1 and owners[0].account_id is not none and not owners[0].active %}disabled{% endif %}
+            {% if icons %}aria-label="{% if not saved %}Save album to library{% elif local %}Remove album from saved albums{% elif owners|length == 1 and owners[0].account_id is not none %}Remove album from {{ owners[0].label }}'s library{% else %}Remove album from library{% endif %}" aria-pressed="{{ 'true' if saved else 'false' }}" :aria-label="ariaLabel" :aria-pressed="saved"{% endif %}>
+      {% if icons %}<svg viewBox="0 0 24 24" width="22" height="22" fill="{{ 'currentColor' if saved else 'none' }}" :fill="saved ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14v19l-7-4-7 4z"/></svg>
+      {% elif save_only %}<span x-text="pending && !busy ? label : (saved ? 'Saved to collection' : 'Save album to collection')">{{ 'Saved to collection' if saved else 'Save album to collection' }}</span>
+      {% else %}<span x-text="label">{{ 'Unsave' if saved else 'Save' }}</span>{% endif %}
+    </button>
   </form>
-{% endif %}
+</div>
 {% endmacro %}
 
 {% macro album_play_control(browse_id, title, opportunity_id=none, playlist='', css='album-play btn-primary', fallback='', onboarding=false, artist='', thumbnail='') %}
 <button type="button" class="{{ css }}" x-data='albumPlayback({{ browse_id|tojson }}, {{ playlist|tojson }}, {{ fallback|tojson }})'
         data-album-listening='{{ dict(browse=browse_id, title=title, playlist=playlist, artist=artist, thumbnail=thumbnail)|tojson }}'
         {% if onboarding %}data-onboarding-album="{{ browse_id }}"{% endif %}
-        @bridge-status.window="apply($event.detail)" @click="play($el)"
-        hx-post="/album/play" hx-trigger="album-start" hx-swap="none" hx-disabled-elt="this"
-        hx-vals='{{ {"browse_id": browse_id, "opportunity_id": opportunity_id}|tojson }}'
+        {% if opportunity_id %}data-opportunity-id="{{ opportunity_id }}"{% endif %}
+        @bridge-status.window="apply()" @playback-state.window="apply()" @click="play($el)"
+        :disabled="busy"
         aria-label="Play {{ title }}" title="Play {{ title }}"
         :aria-label='(playing ? "Pause " : "Play ") + {{ title|tojson }}'
         :title='(playing ? "Pause " : "Play ") + {{ title|tojson }}'>

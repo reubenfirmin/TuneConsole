@@ -10,10 +10,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import catalog, fao, metadata_native, metadata_runtime, metadata_runtime_files as files
+from yt_playlist.core import fao, metadata_runtime_files as files
+from yt_playlist.repos import metadata_runtime
+from yt_playlist.repos import metadata_native
+from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.activity import work_budget
 from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
-from yt_playlist.core.metadata_observations import MetadataObservation
+from yt_playlist.repos.metadata_observations import MetadataObservation
 from tests.core.test_metadata_runtime import runtime_store, entry
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.core.store import Store
@@ -114,11 +117,33 @@ def test_expiry_waiting_for_writer_keeps_metadata_publication_and_reads_availabl
                 assert read.result(timeout=4) == 200
         finally:
             publisher_holds_writer.set()
-        assert expiry.result(timeout=4) == 1
+        assert expiry.result(timeout=4) == 0
 
     attempts = state.enrichment_provider_state(recording)
     assert attempts['fresh']['fields']['bpm'] == 125
-    assert not attempts['expired']['fields']
+    assert attempts['expired']['fields']['bpm'] == 120
+
+
+def test_expiry_retires_only_superseded_native_files(runtime_store):
+    store = runtime_store
+    track, _recording = entry(store)
+    now = time.time()
+    state = store.enrichment_state
+    for revision, value in enumerate((.3, .6)):
+        state.record_metadata_observations(track, 'native', [MetadataObservation(
+            'mood_party', value, 'recording', 'identity', 'prediction', unit='classifier_probability')],
+            run_id=f'native-{revision}', now=now + revision)
+    key, current_revision = store.conn.execute('SELECT source_key,revision FROM rec_musical_sources').fetchone()
+    old = files.reference_path(store.conn, 'native', (key,), current_revision - 1)
+    current = files.reference_path(store.conn, 'native', (key,), current_revision)
+    assert old.is_file() and current.is_file()
+
+    assert state.expire_provider_alternatives(now + 2) == 1
+
+    assert not old.exists()
+    assert files.reference_path(store.conn, 'native', (key,), current_revision) == current
+    assert current.is_file()
+    assert state.expire_provider_alternatives(now + 3) == 0
 
 
 @pytest.mark.parametrize('kind', ['conflicts', 'native', 'choices', 'unlinked-native'])
@@ -177,13 +202,12 @@ def test_rolled_back_and_unlinked_metadata_collect_without_losing_committed_hist
     assert not orphan.exists()
     assert {path: fao.read(path).bytes for path in committed} == committed
     assert all(files.owns_file(store.conn, path) for path in committed)
-    # Normal maintenance legitimately replaces an expired conflict's contents.
-    # Its new current document must remain owned and readable.
+    # Collection must retain an unresolved offer even after a long quiet period.
     identity, revision = store.conn.execute('SELECT runtime_id,runtime_revision FROM metadata_conflicts '
                                             'WHERE runtime_id IS NOT NULL').fetchone()
     current = files.reference_path(store.conn, 'conflicts', (identity,), revision)
     assert files.owns_file(store.conn, current)
-    assert files.read(store.conn, 'conflicts', (identity,), revision) == {'candidates': []}
+    assert files.read(store.conn, 'conflicts', (identity,), revision)['candidates'][0]['value'] == 'Jazz'
 
 
 def test_stale_collector_keeps_replacement_and_incomplete_publication(runtime_store, monkeypatch):

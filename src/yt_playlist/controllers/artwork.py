@@ -1,5 +1,6 @@
 """One bounded artwork retry, independent of the metadata pass and transport."""
 from yt_playlist.util.thumbnails import needs_art
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 def resolve(sink, plan, lookup, result, now):
@@ -27,18 +28,29 @@ class Artwork:
             track = self.tracks.catalog_subject(job['entry_id'])
             if not track:
                 continue
-            # A retained archive image can be refreshed. A later user or other
-            # provider image completes the old request without replacing it.
-            if needs_art(track) or self.tracks.artwork_source(track['id']) == 'coverart':
-                outcome = self.lookup(job['release_ids'])
-                if outcome.url:
-                    self.tracks.set_track_art(track['id'], outcome.url, source='coverart')
-            else:
-                outcome = self.result('found', track.get('thumbnail'))
-            self.state.record_artwork_result(track['id'], job['release_ids'], outcome, self.now())
-            if outcome.status == 'retry':
-                on_progress({'type': 'info', 'warning': True,
-                             'text': f"Artwork retry for {track['title']} failed: {outcome.error}"})
-            else:
-                completed += 1
+            completed += self._retry(track, job, on_progress)
         return completed
+
+    def _retry(self, track, job, on_progress):
+        # A retained archive image can be refreshed. A later user or other
+        # provider image completes the old request without replacing it.
+        if needs_art(track) or self.tracks.artwork_source(track['id']) == 'coverart':
+            outcome = self.lookup(job['release_ids'])
+        else:
+            outcome = self.result('found', track.get('thumbnail'))
+        self._publish(track, job, outcome)
+        if outcome.status == 'retry':
+            on_progress({'type': 'info', 'warning': True,
+                         'text': f"Artwork retry for {track['title']} failed: {outcome.error}"})
+            return 0
+        return 1
+
+    @finalizer
+    def _publish(self, track, job, outcome):
+        # The provider answer belongs to the captured recording. Recheck that
+        # destination under the writer, including a user's intervening art choice.
+        with self.state.subject_guard(track['id'], track['recording_id']):
+            current = self.tracks.catalog_subject(track['id'])
+            if outcome.url and (needs_art(current) or self.tracks.artwork_source(track['id']) == 'coverart'):
+                self.tracks.set_track_art(track['id'], outcome.url, source='coverart')
+            self.state.record_artwork_result(track['id'], job['release_ids'], outcome, self.now())

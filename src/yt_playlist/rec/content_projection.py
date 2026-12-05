@@ -7,9 +7,6 @@ import numpy as np
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.rec import artist_model, content_character, content_model, embedding_vectors as vectors
 
-VERSION = 'cold-track-projection-1'
-
-
 class ContentProjection:
     """Fit a ridge map from recording content and related artists to library track vectors.
 
@@ -52,9 +49,9 @@ class ContentProjection:
             # Even overlays and unpublished arrays can reach the scorer. The exact
             # target vectors and lookup must match before reusing a fitted map.
             digest = sha256(np.ascontiguousarray(matrix)).digest()
-            cache_key = (VERSION, lam, include_artist, matrix.shape, matrix.dtype.str, digest, tuple(index.items()))
+            cache_key = (lam, include_artist, matrix.shape, matrix.dtype.str, digest, tuple(index.items()))
             return reader.memoized_read(cache_key,
-                lambda: cls._fit_library(reader, reference, lam, None, include_artist), owner=VERSION)
+                lambda: cls._fit_library(reader, reference, lam, None, include_artist), owner='content-projection')
 
     @classmethod
     def _fit_library(cls, reader, reference, lam, training_keys, include_artist):

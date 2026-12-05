@@ -2,6 +2,9 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from yt_playlist.repos import schema_catalog
+from yt_playlist.repos.sqlite_lifecycle import data_version
+
 _SESSION = ContextVar('schema_table_inspections', default=())
 _OBJECTS = ContextVar('schema_validation_objects', default=None)
 
@@ -18,7 +21,7 @@ def objects(conn, names=None):
         if names is None:
             return catalog.copy()
         return {name: catalog[name] for name in names if name in catalog}
-    return _objects(conn, names)
+    return _named_objects(schema_catalog.catalog_rows(conn, names))
 
 
 def catalog_rows(conn):
@@ -26,7 +29,7 @@ def catalog_rows(conn):
     snapshot = _OBJECTS.get()
     if snapshot is not None and snapshot[0] is conn:
         return snapshot[2]
-    return tuple(conn.execute('SELECT name,type,sql FROM main.sqlite_schema').fetchall())
+    return schema_catalog.catalog_rows(conn)
 
 
 @contextmanager
@@ -49,16 +52,6 @@ def reuse_objects(conn):
         _OBJECTS.reset(token)
 
 
-def _objects(conn, names=None):
-    if names is None:
-        return _named_objects(catalog_rows(conn))
-    parameters = tuple(dict.fromkeys(names))
-    if not parameters:
-        return {}
-    sql = 'SELECT name,type,sql FROM main.sqlite_schema WHERE name IN (' + ','.join('?' for _ in parameters) + ')'
-    return _named_objects(conn.execute(sql, parameters).fetchall())
-
-
 def _named_objects(rows):
     result = {}
     for name, kind, definition in rows:
@@ -75,7 +68,7 @@ class TableInspections:
     def refresh(self):
         # Own commits keep data_version; another connection's commit invalidates
         # every observation before validation in the next pinned transaction.
-        version = self.conn.execute('PRAGMA main.data_version').fetchone()[0]
+        version = data_version(self.conn)
         if version != self.version:
             self.tables.clear()
             self.version = version

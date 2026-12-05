@@ -52,7 +52,8 @@ def test_an_outdated_sample_receipt_plan_cannot_insert_over_a_committed_receipt(
 
 
 def test_metadata_repository_returns_references_without_reading_provider_files(store, monkeypatch):
-    from yt_playlist.core import metadata_delivery_files, metadata_runtime_files
+    from yt_playlist.core import metadata_runtime_files
+    from yt_playlist.core.migrations import legacy_metadata_delivery_files as metadata_delivery_files
     entry = store.tracks.upsert_track('video', 'Song', 'Artist', '', 240)
     store.enrichment_state.record_metadata_observations(entry, 'acousticbrainz', [MetadataObservation(
         'mood_aggressive', .8, 'recording', 'recording-mbid', 'prediction',

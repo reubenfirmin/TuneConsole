@@ -28,7 +28,7 @@ def test_discovery_read_does_not_block_ui_and_stops_on_shutdown(tmp_path, monkey
     store = consumer_store(tmp_path / "state.db")
     work = Activity()
     worker = RecWorker(SimpleNamespace(store=store, work=work,
-        logger=logging.getLogger(__name__), now_fn=lambda: 100), debounce_s=0)
+        logger=logging.getLogger(__name__), now_fn=lambda: 100))
     entered = threading.Event()
     original = store.read_snapshot
 
@@ -57,7 +57,7 @@ def test_discovery_read_does_not_block_ui_and_stops_on_shutdown(tmp_path, monkey
 
     with ThreadPoolExecutor(1) as ui:
         try:
-            worker.trigger()
+            worker._schedule(full=True)
             assert entered.wait(5)
             assert ui.submit(asyncio.run, interaction()).result(2) == "saved"
             assert worker.busy

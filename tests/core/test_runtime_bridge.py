@@ -1,5 +1,5 @@
 from yt_playlist.core.bridge import Bridge
-from yt_playlist.core.bridge_session import BridgeSession
+from yt_playlist.integrations.youtube_music_session import BridgeSession
 
 
 def test_provider_builds_bridge_clients(store, tmp_path):

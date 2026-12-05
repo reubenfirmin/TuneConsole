@@ -17,7 +17,6 @@ class TailView:
     blocked: frozenset[str]
     known: Mapping[str, dict]
     stale_states: tuple[tuple[str, ...], ...] = ()
-    skip_requested: bool = False
     heard: frozenset[str] = frozenset()
 
 
@@ -148,7 +147,7 @@ class RadioPlaylistTail:
         missing = next((t for t in target if t["video_id"] not in ids), None)
         duration = player.get("duration") or view.tracks[position].get("duration")
         progress = player.get("position")
-        if (not missing and not view.skip_requested and not self.play and self.play_prefix is None
+        if (not missing and not self.play and self.play_prefix is None
                 and (not duration or progress is None or duration - progress < 8)):
             return TailDecision()
         extra = next((t for t in remote[cleanup_start:] if t["videoId"] not in desired), None)

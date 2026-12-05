@@ -7,9 +7,11 @@ from pathlib import Path
 import tarfile
 
 from promote_release import classify, release_payload_names, validate
+from macos.notarize import ARCHITECTURES, receipt_name, verify_receipts
 
 
 REPOSITORY_ARCHIVES = {"flatpak-repo-x86_64.tar", "flatpak-repo-aarch64.tar", "flatpak-repository.tar"}
+NOTARIZATION_RECEIPTS = {receipt_name(arch) for arch in ARCHITECTURES}
 
 
 def digest(path):
@@ -24,6 +26,8 @@ def create(root, tag, revision, run_id, repository, *, tree=None, original_run=N
     root = Path(root)
     release, _, manifest = validate(root, tag, "ghcr.io/" + repository.lower(), require_repository=False)
     files = dict(manifest["sha256"])
+    for name in NOTARIZATION_RECEIPTS:
+        files[name] = digest(root / name)
     for arch in ("x86_64", "aarch64"):
         name = f"flatpak-repo-{arch}.tar"
         with tarfile.open(root / name) as archive:
@@ -57,6 +61,8 @@ def check_identity(provenance, tag, revision, run_id, repository, *, tree=None):
         raise ValueError("Candidate provenance is missing a supported architecture")
     if not isinstance(provenance.get("sha256"), dict):
         raise ValueError("Candidate provenance contains no payload hashes")
+    if not NOTARIZATION_RECEIPTS.issubset(provenance["sha256"]):
+        raise ValueError("Candidate provenance is missing macOS notarization receipts")
 
 
 def verify(root, tag, revision, run_id, repository, *, tree=None):
@@ -64,12 +70,13 @@ def verify(root, tag, revision, run_id, repository, *, tree=None):
     provenance = json.loads((root / "release-provenance.json").read_text())
     check_identity(provenance, tag, revision, run_id, repository, tree=tree)
     hashes = provenance["sha256"]
-    required = release_payload_names(provenance["version"]) | REPOSITORY_ARCHIVES
+    required = release_payload_names(provenance["version"]) | REPOSITORY_ARCHIVES | NOTARIZATION_RECEIPTS
     if missing := required.difference(hashes):
         raise ValueError(f"Candidate provenance is missing payload hashes: {', '.join(sorted(missing))}")
     for name, expected in hashes.items():
         if Path(name).name != name or not (root / name).is_file() or digest(root / name) != expected:
             raise ValueError(f"Candidate differs from the release build's recorded bytes: {name}")
+    verify_receipts(root, hashes)
     return provenance
 
 

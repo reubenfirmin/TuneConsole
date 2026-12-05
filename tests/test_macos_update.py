@@ -59,17 +59,17 @@ def test_browser_queues_one_native_update_and_allows_retry_after_cancel_or_failu
 def test_native_quit_waits_for_work_then_stops_server_and_blocks_new_work(busy, phase):
     updater = MacOSUpdater()
     updater.set_state(phase)
-    ctx = SimpleNamespace(updater=updater, work=Activity(), sync_lock=threading.Lock(),
+    ctx = SimpleNamespace(updater=updater, work=Activity(),
                           spotify_import_lock=threading.Lock(), jobs=SyncJobs())
     server = SimpleNamespace(config=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(ctx=ctx))),
                              should_exit=False)
     updater.attach(server)
     if busy == "job":
         job = ctx.jobs.create()
-    elif busy == "activity":
-        release = ctx.work.admit("playlist save")
+    elif busy in {'activity', 'sync'}:
+        release = ctx.work.admit('library sync' if busy == 'sync' else 'playlist save')
     elif busy is not None:
-        lock = ctx.sync_lock if busy == "sync" else ctx.spotify_import_lock
+        lock = ctx.spotify_import_lock
         lock.acquire()
     updater.request_quit()
     if busy is not None:
@@ -82,7 +82,7 @@ def test_native_quit_waits_for_work_then_stops_server_and_blocks_new_work(busy, 
         assert "Waiting" in updater.snapshot()["message"]
         if busy == "job":
             job.done = True
-        elif busy == "activity":
+        elif busy in {'activity', 'sync'}:
             release()
         else:
             lock.release()
@@ -90,7 +90,7 @@ def test_native_quit_waits_for_work_then_stops_server_and_blocks_new_work(busy, 
     assert server.should_exit
     assert updater.busy
     assert not ctx.work.accepting
-    assert ctx.sync_lock.locked() and ctx.spotify_import_lock.locked()
+    assert not ctx.work.accepting and ctx.spotify_import_lock.locked()
     assert updater.phase == "restarting"
     updater.set_state("available")  # an outstanding Sparkle callback must not undo shutdown
     updater.poll_quit()  # repeated Cocoa timer calls must not try to acquire the held locks again

@@ -28,7 +28,7 @@ def candidates(data):
     findings = []
 
     def add(family, subject, title, evidence, *, since=None, until=None,
-            keys=(), visual='score', strength=.6, departure=.5, anchor=None, filters=None,
+            keys=(), visual='score', strength=.6, departure=.5, anchor=None, overlay='artist',
             stat=None, stat_label=None, decision=None):
         since, until = since or shifted(today, -13), until or shifted(today, 1)
         selected = [r for r in rows if since <= r['day'] < until and (not keys or r['track'] in keys)]
@@ -67,11 +67,10 @@ def candidates(data):
                          'artist': relevant[0].get('artist') or 'Unknown artist',
                          'thumbnail': art, 'songs': songs,
                          'counts': dict(sorted((d, n) for d, n in counts.items() if n))}]
-        query = {'view': 'analytics', 'window': 'custom', 'start': since, 'end': until, **(filters or {})}
-        if subject.startswith('track:') and len(keys) == 1:
-            query['track'] = keys[0]
+        query = {'view': 'analytics', 'window': 'all', 'overlay': overlay}
         measures = (('seconds',) if visual == 'formats' else
-                    ('hearts', 'skulls', 'clears') if visual in ('decisions', 'rating_actions') else ('plays',))
+                    ('hearts', 'skulls', 'clears', 'skips') if visual == 'rating_actions' else
+                    ('hearts', 'skulls', 'clears') if visual == 'decisions' else ('plays',))
         activity = rows if visual == 'formats' else selected
         latest = max((r['day'] for r in activity if since <= r['day'] < until
                       and any(r[measure] for measure in measures)), default=shifted(until, -1))
@@ -100,7 +99,7 @@ def candidates(data):
                 byday[r['day']] += r['plays']
         prior_days = [d for d in byday if d < shifted(today, -13)]
         first = min(byday)
-        common = {'keys': keys, 'filters': {'artist': artist_id}}
+        common = {'keys': keys}
         if len(days) >= 3 and plays >= 6:
             if first >= shifted(today, -27) and first >= shifted(earliest, 7):
                 add('attachment', 'artist:' + artist_id, f'{name}, on repeat.',
@@ -135,7 +134,7 @@ def candidates(data):
                 f'Alongside the songs you know, you’ve tried {len(new_tracks)} more by {name} over {len(new_days)} days.',
                 strength=min(len(new_tracks)/5, len(new_days)/4),
                 departure=len(new_tracks)/len(keys),
-                keys=new_tracks, filters={'artist': artist_id, 'track': new_tracks})
+                keys=new_tracks)
 
     # A heart after repeated earlier listening can reveal a change in taste.
     # Ordinary heart/skull announcements never become editorial panels.
@@ -148,9 +147,17 @@ def candidates(data):
         if len(before) < 3:
             continue
         title = catalog.get(key, {}).get('title') or 'This song'
-        add('slow_heart', 'track:' + key, f'{title}. A slow-earned heart.',
+        # The claim uses all earlier listening, so its chart must retain the
+        # same history rather than the default two-week editorial window.
+        # A play and a confirmed heart are separate events, even on one day.
+        since = min(before)
+        add('slow_heart', 'track:' + key, f'{title}. A slowly earned heart.',
             f'You’d listened on {len(before)} days before you gave this one a heart.',
-            keys=[key], visual='decisions', decision='heart', anchor=last['day'])
+            since=since, until=shifted(last['day'], 1), keys=[key],
+            visual='decisions', decision='heart', anchor=last['day'])
+        findings[-1]['decision_day'] = last['day']
+        findings[-1]['period_label'] = (
+            f'{date.fromisoformat(since):%b %d, %Y} – {date.fromisoformat(last["day"]):%b %d, %Y}')
 
     recent = [r for r in rows if r['day'] >= shifted(today, -13)]
     plays = sum(r['plays'] for r in recent)
@@ -165,15 +172,13 @@ def candidates(data):
             visual='rating_share', strength=.75 if rated >= 10 else .4,
             stat=share, stat_label='of known starting ratings')
         findings[-1]['rating_counts'] = {'liked': liked, 'not_liked': rated-liked, 'unknown': plays-rated}
-    actions = {kind: sum(r[kind] for r in recent) for kind in ('hearts', 'skulls', 'clears')}
+    actions = {kind: sum(r[kind] for r in recent) for kind in ('hearts', 'skulls', 'clears', 'skips')}
     action_days = {r['day'] for r in recent if any(r[k] for k in actions)}
     action_tracks = {r['track'] for r in recent if any(r[k] for k in actions)}
     if sum(actions.values()) >= 10 and len(action_days) >= 3 and len(action_tracks) >= 5:
         add('rating_actions', 'ratings:changes', 'The choices you made.',
-            f'{sum(actions.values()):,} confirmed rating changes across {len(action_tracks):,} songs '
-            'in the past two weeks. Only changes made in TuneConsole are counted; '
-            'ratings synced from YouTube Music have no known action date. '
-            'Changing a song’s rating again counts as another action.',
+            f'{sum(actions[k] for k in ("hearts", "skulls", "clears")):,} ratings and '
+            f'{actions["skips"]:,} skips over the past two weeks.',
             visual='rating_actions', strength=.7)
         findings[-1]['rating_days'] = [{'day': d, **{kind: sum(r[kind] for r in recent if r['day'] == d)
             for kind in actions}} for d in sorted({r['day'] for r in recent if any(r[k] for k in actions)})]
@@ -220,7 +225,6 @@ def candidates(data):
     active_days = {r['day'] for r in recent if r['plays']}
     new_tracks = sum(r['new_tracks'] for r in recent)
     new_artists = sum(r['new_artists'] for r in recent)
-    artist_plays = sum(r['artist_plays'] for r in recent)
     window_start = shifted(today, -13)
     baseline = [r for r in rows if r['day'] < window_start and (r['plays'] or r['sightings'])]
     baseline_days = {r['day'] for r in baseline}
@@ -231,14 +235,11 @@ def candidates(data):
                    and sum(r['plays'] for r in returning) >= 20 and len({r['day'] for r in returning}) >= 3)
     if (established and plays >= 60 and len(active_days) >= 5
             and (new_tracks >= 10 or new_artists >= 5)):
-        add('discovery', 'discovery:recent', f'{new_tracks:,} additions to your listening history.',
-            f'{new_tracks:,} of {plays:,} plays ({round(new_tracks/plays*100)}%) introduced a track '
-            f'to your recorded history; {new_artists:,} introduced an artist among {artist_plays:,} '
-            'plays with a known artist. First appearances are based on your full recorded history, '
-            f'including {len(baseline_days):,} active days before this period. '
-            'Listening outside this record is unknown.',
+        add('discovery', 'discovery:recent', f'{new_tracks:,} songs. {new_artists:,} artists.',
+            'First appearances in your recorded listening history over the past 14 days. '
+            'You may have heard them before.',
             visual='discovery', strength=min(1, len(active_days)/10), departure=new_tracks/plays,
-            filters={'overlay': 'artist'})
+            overlay='artist')
         findings[-1]['discovery_days'] = [{'day': d, **{field: sum(r[field] for r in recent if r['day'] == d)
             for field in ('plays', 'new_tracks', 'new_artists', 'artist_plays')}} for d in sorted(active_days)]
 
@@ -303,7 +304,7 @@ def candidates(data):
                         add('genre_shift', 'genre:' + genre, f'More room for {genre}.',
                             f'{genre} went from {round(old_genre[genre]/old_count*100)}% to {round(new_genre[genre]/new_count*100)}% of your plays from one week to the next.',
                             keys=keys, since=older_start, until=week, anchor=week,
-                            departure=changes[genre], filters={'overlay': 'genre'})
+                            departure=changes[genre], overlay='genre')
 
     # Only mature cohorts have had time to return. The beginning of an import
     # is left censored; it cannot establish newness.
@@ -320,6 +321,5 @@ def candidates(data):
             f'You found these {len(regulars)} songs a few weeks ago and came back to each on at least two more days.',
             keys=regulars, visual='returns', stat=len(regulars), stat_label='songs played again',
             since=shifted(today, -28), strength=len(cohort)/15,
-            filters={'track': regulars},
             anchor=hashlib.sha256('|'.join(sorted(cohort)).encode()).hexdigest()[:16])
     return findings

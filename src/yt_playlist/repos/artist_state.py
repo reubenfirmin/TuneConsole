@@ -1,6 +1,6 @@
 """Persist reconciled artist evidence in the identity repository's transaction."""
-from yt_playlist.core.artist_reconciliation import move_lastfm_cache
-from yt_playlist.core.recommendation_invalidation import artist_reconciled
+from yt_playlist.repos.artist_reconciliation import move_lastfm_cache
+from yt_playlist.repos.recommendation_invalidation import artist_reconciled
 from yt_playlist.repos.base import Repo, snapshot_read, synchronized
 
 

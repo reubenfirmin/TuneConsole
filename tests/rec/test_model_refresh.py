@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from functools import wraps
 from html.parser import HTMLParser
+import json
 import logging
 import sqlite3
 import threading
@@ -17,19 +18,20 @@ import numpy as np
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.core.store import Store
 from yt_playlist.rec import (account_growth, artist_model, embedding_training as embed,
                              model_refresh, model_calculations, mode_inputs, mode_surfaces, rec_params, taste_modes)
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.web.app import create_app
-from tests.home_fixture_support import (home_routes_only, seed_menu_cards, returning_listener,
-                                        without_metadata_providers)
+from tests.home_fixture_support import (
+    home_control_routes, home_routes_only, returning_listener, seed_menu_cards, without_metadata_providers,
+)
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.prepared_fixture_support import prepared_template
 from tests.model_refresh_support import seed
 from tests.store_fixture_support import (
-    bounded_consumer_schema, file_consumer_store as store,
+    _file_consumer_store, bounded_consumer_schema, file_consumer_store as store,
     uncontended_file_consumer_store as rollback_store,
     native_sql_calls, reuse_reporting_reader, without_query_timing,
 )
@@ -160,8 +162,7 @@ def test_production_refresh_invalidates_content_without_a_coverage_gate(store, m
     elif change == 'membership':
         store.tracks.upsert_track('two', 'Two', 'Artist', None, None)
     elif change == 'empty-library':
-        with store.conn:
-            store.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE library_origin IS NOT NULL')
+        assert store.tracks.remove_song_library_membership('one')
     elif change == 'missing-model':
         store.rec_model.publish_model_state(recording=RecordingModelUpdate(encoder=None))
     elif change == 'genre-revision':
@@ -218,20 +219,21 @@ def test_enrichment_stamps_allow_full_model_and_pool_publication(store, monkeypa
 
     def stamp():
         with store.conn:
-            store.conn.execute('UPDATE recordings SET first_enriched_at=COALESCE(first_enriched_at,1),'
-                               'last_enriched_at=COALESCE(last_enriched_at,0)+1')
+            store.conn.execute("UPDATE recordings SET enrichment_run_history=json_insert(enrichment_run_history,'$[#]',"
+                               "json_array('fixture',COALESCE(enrichment_run_history->>'$[#-1][1]',0)+1,"
+                               "enrichment_run_history<>'[]'))")
 
     def fitting(captured, now, **kwargs):
         result = original_prepare(captured, now, **kwargs)
         stamp()
         return result
 
-    def ranking(reader, now, policies):
+    def ranking(reader, now):
         # Scoring is below this stamp/publication race. Keep every original
         # subject in a completed bucket while the real snapshot is open.
         keys = sorted(reader.rec_query.library_keys())
         tracks = reader.rec_query.tracks_by_keys(keys)
-        items = policies.stamp([dict(tracks[key], key=key) for key in keys], 'wheelhouse')
+        items = [dict(tracks[key], key=key) for key in keys]
         stamp()
         return {'all': {'wheelhouse': items}, '_meta': {'full_pools': True}}, []
 
@@ -388,13 +390,21 @@ def test_coalesced_notifications_survive_restart_and_do_not_acknowledge_later_ch
         store.conn.close()
 
 
+@pytest.fixture
+def concurrent_model_store(tmp_path, _pristine_current_schema):
+    # Retain real WAL readers and snapshot guards during the blocked fit.
+    with _file_consumer_store(tmp_path, _pristine_current_schema) as store:
+        yield store
+
+
 def test_background_fit_leaves_event_loop_and_last_good_home_available(
-        file_backed_store, monkeypatch, home_routes_only, without_metadata_providers):
-    store = file_backed_store
+        concurrent_model_store, monkeypatch, home_control_routes, without_metadata_providers):
+    store = concurrent_model_store
     # Live Home needs four ranked candidates per playable card.
     library_cards = seed_menu_cards(store, 2000, count=3, tracks_per_card=4)
     library_pools = {card['lane']: card['tracks'] for card in library_cards}
-    tids = [row[0] for row in store.conn.execute('SELECT id FROM track_sources ORDER BY id')]
+    videos = [track['video_id'] for card in library_cards for track in card['tracks']]
+    tids = sorted(store.tracks.track_ids_for_videos(videos).values())
     fresh = [{'key': f'fresh song {i}|fresh artist {i}', 'title': f'Fresh song {i}',
               'artist': f'Fresh artist {i}', 'video_id': f'fresh-{i}', 'genre': 'House'}
              for i in range(4)]
@@ -433,7 +443,7 @@ def test_background_fit_leaves_event_loop_and_last_good_home_available(
     app = create_app(store, lambda: {}, now_fn=lambda: 2000, background_work=False)
     ctx = SimpleNamespace(store=store, work=Activity(), now_fn=lambda: 2000,
                           logger=logging.getLogger(__name__))
-    worker = RecWorker(ctx, debounce_s=0)
+    worker = RecWorker(ctx)
     # Incremental content-basis preparation is independent of this complete-fit
     # concurrency contract (test_progressive). Keep it idle so the generation
     # observed here belongs to the full fitter being deliberately blocked.
@@ -464,8 +474,9 @@ def test_background_fit_leaves_event_loop_and_last_good_home_available(
                         if tag == 'section' and 'gen-card' in classes:
                             self.current = attrs['id']
                             self.cards[self.current] = []
-                        elif self.current and tag == 'li' and 'gen-row' in classes:
-                            self.cards[self.current].append((attrs['data-key'], attrs['data-vid']))
+                        elif self.current and 'data-tracks' in attrs:
+                            self.cards[self.current] = [(track['key'], track['video_id'])
+                                                        for track in json.loads(attrs['data-tracks'])]
                         elif self.current and tag == 'button' and attrs.get('hx-post') == '/home/generate':
                             self.launchable.add(self.current)
 
@@ -480,7 +491,7 @@ def test_background_fit_leaves_event_loop_and_last_good_home_available(
             before = playable_cards(await client.get('/home/cards'))
             assert {card: set(rows) for card, rows in before.items()} == expected_cards
             generation = store.rec_model.content_generation()
-            worker.trigger()
+            worker._schedule(full=True)
             assert await asyncio.to_thread(started.wait, 5)
             # One request made after the fitter is blocked proves this overlap.
             # Repeating the identical render adds no distinct state transition.
@@ -495,7 +506,6 @@ def test_background_fit_leaves_event_loop_and_last_good_home_available(
         release.set()
         worker.shutdown()
         worker.join(5)
-        store.conn.close()
 
 
 def test_cancelled_fit_never_publishes_partial_models(store, model_library, monkeypatch):

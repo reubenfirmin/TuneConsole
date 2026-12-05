@@ -24,7 +24,7 @@ def repository_sql(native_sql_calls):
 
 def seed(store):
     key = store.discovery.upsert_discovered_track(
-        'captured spelling', 'upload', 'Song', 'Artist', 'Album', 'art',
+        'captured spelling', 'video', 'Song', 'Artist', 'Album', 'art',
         'House', '2001', 'radio:seed', 10)
     seed_discovered_audio(store, key, bpm=123, danceability=.7)
     store.discovery.record_discovery_impressions('track', [key], 'visit', 20)
@@ -36,7 +36,7 @@ def test_membership_reads_canonical_keys_without_hydrating_track_fields(installe
     store, _ = installed
     key = seed(store)
     assert store.discovery.upsert_discovered_track(
-        'another captured spelling', 'upload', 'Song', 'Artist', 'Album', 'art',
+        'another captured spelling', 'video', 'Song', 'Artist', 'Album', 'art',
         'House', '2001', 'radio:other-seed', 30) == key
     store.tracks.upsert_track('owned', 'Owned', 'Other', None, None)
     with store.read_view() as reader:
@@ -62,8 +62,7 @@ def test_membership_reads_canonical_keys_without_hydrating_track_fields(installe
         assert not denied
 
 
-@pytest.mark.parametrize('tracked', [False, True])
-def test_full_reads_reuse_detached_rows_and_keep_pinned_state(store, monkeypatch, tracked):
+def test_full_reads_reuse_detached_rows_and_keep_pinned_state(store, monkeypatch):
     key = seed(store)
     decoded = []
     repo = type(store.discovery.repository)
@@ -74,7 +73,7 @@ def test_full_reads_reuse_detached_rows_and_keep_pinned_state(store, monkeypatch
         return original(row)
 
     monkeypatch.setattr(repo, '_dtrack_row', staticmethod(decode))
-    with store.read_view(tracked=tracked) as reader:
+    with store.read_view(pinned=True) as reader:
         expected = [original(row) for row in reader.conn.execute('SELECT * FROM discovered_tracks')]
         first = reader.discovery.get_discovered_tracks()
         assert first == expected
@@ -86,7 +85,7 @@ def test_full_reads_reuse_detached_rows_and_keep_pinned_state(store, monkeypatch
                                                None, None, 'radio:seed', 30)
         assert reader.discovery.get_discovered_tracks() == expected
         assert decoded == [key]
-    with store.read_view(tracked=tracked) as reader:
+    with store.read_view(pinned=True) as reader:
         rows = {row['identity_key']: row for row in reader.discovery.get_discovered_tracks()}
         assert len(rows) == 2
         assert rows[key]['audio']['bpm'] == 140
@@ -107,9 +106,9 @@ def test_shared_read_keeps_publication_dependencies_on_cache_hits(store):
 
 
 @pytest.mark.parametrize('change', ['metadata', 'audio', 'offer', 'source', 'membership'])
-def test_tracked_full_read_invalidates_each_changed_input(store, change):
+def test_new_read_observes_each_changed_input(store, change):
     key = seed(store)
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         before = reader.discovery.get_discovered_tracks()
     if change == 'metadata':
         seed_discovered_enrichment(store, key, 'Techno', '2020')
@@ -118,11 +117,11 @@ def test_tracked_full_read_invalidates_each_changed_input(store, change):
     elif change == 'offer':
         store.discovery.record_discovery_impressions('track', [key], 'new-visit', 30)
     elif change == 'source':
-        store.discovery.upsert_discovered_track(key, 'upload', 'Song', 'Artist', 'Album', 'art',
+        store.discovery.upsert_discovered_track(key, 'video', 'Song', 'Artist', 'Album', 'art',
                                                'House', '2001', 'radio:earlier', 1)
     else:
         store.discovery.prune_discovered_tracks({key})
-    with store.read_view(tracked=True) as reader:
+    with store.read_view(pinned=True) as reader:
         expected = [reader.discovery.repository._dtrack_row(row) for row in
                     reader.conn.execute('SELECT * FROM discovered_tracks')]
         assert expected != before

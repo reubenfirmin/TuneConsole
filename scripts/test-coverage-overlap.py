@@ -2,12 +2,13 @@
 """Summarize observed per-test line overlap without an all-pairs comparison."""
 import argparse
 from collections import defaultdict
-from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+
+from yt_playlist.repos.coverage_storage import copy_coverage_database
 
 
 # These tests execute application workflows in explicitly owned processes.
@@ -31,15 +32,7 @@ def load_coverage(path, *, scratch=None):
     # schema while reading; recovery must never change the original evidence.
     with TemporaryDirectory(prefix='tuneconsole-coverage-read-', dir=scratch) as directory:
         snapshot = Path(directory) / 'coverage.sqlite3'
-        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as source:
-            integrity = source.execute('PRAGMA integrity_check(10)').fetchall()
-            if integrity != [('ok',)]:
-                raise ValueError(f'SQLite integrity check failed: {integrity}')
-            if (len(source.execute('SELECT version FROM coverage_schema').fetchall()) != 1
-                    or source.execute('PRAGMA foreign_key_check').fetchall()):
-                raise ValueError('Invalid coverage schema or references')
-            with closing(sqlite3.connect(snapshot)) as target:
-                source.backup(target)
+        copy_coverage_database(path, snapshot)
         data = CoverageData(basename=str(snapshot))
         try:
             data.read()

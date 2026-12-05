@@ -1,18 +1,13 @@
-{% if influence.contexts %}
+{% if influence.show %}
+<section id="taste-playlist-influence" class="taste-profile-section" aria-labelledby="taste-playlist-influence-title">
+<h2 class="section section-flush" id="taste-playlist-influence-title">Taste influences</h2>
 <div class="playlist-influence"
      x-data='{ selected: null, hover: null, shares: {{ influence.segments|map(attribute="percent_label")|list|tojson }}, get active() { return this.hover ?? this.selected; } }'
      @keydown.escape="selected = null; hover = null">
-  <p class="section-note playlist-influence-intro">{% if influence.basis == 'listening' %}The model uses the sound of the tracks you’ve played as your starting taste match.{% else %}Each interest ranks music separately. These weights share recommendation slots across interests; they are not percentages of predicted enjoyment.{% endif %}</p>
-  {% if influence.basis == 'equal' %}
-  <p class="playlist-influence-notice">Equal shares for now. As listening history arrives, plays of tracks in these playlists set their influence.</p>
-  {% elif influence.basis == 'listening' %}
-  <p class="playlist-influence-notice">Your listening history supplies the taste match until a playlist can shape it.</p>
-  {% endif %}
-
   <div class="playlist-influence-layout">
     <figure class="playlist-blend">
       <div class="playlist-blend-chart">
-        <svg viewBox="-112 -112 224 224" role="img" aria-label="Interest allocation weights" class="playlist-blend-ring">
+        <svg viewBox="-112 -112 224 224" role="img" aria-label="Recommendation influence by source" class="playlist-blend-ring">
           <circle r="105" class="playlist-blend-guide"/>
           <circle r="82" class="playlist-blend-track"/>
           {% for c in influence.segments %}
@@ -28,19 +23,21 @@
         </svg>
         <div class="playlist-blend-center" aria-hidden="true">
           <strong x-text="active === null ? '100%' : shares[active]">100%</strong>
-          <span x-text="active === null ? 'slot weights' : 'of allocation'">slot weights</span>
+          <span x-text="active === null ? 'total influence' : 'of influence'">total influence</span>
         </div>
       </div>
       <figcaption class="playlist-blend-caption">
         <div x-show="active === null">
-          <h3>{% if influence.basis == 'listening' %}From your listening{% else %}{{ influence.active_total }} {{ 'interest shapes' if influence.active_total == 1 else 'interests shape' }} this match{% endif %}</h3>
-          <p>{% if influence.active_total > 1 %}<strong>{{ influence.top_share }}</strong> comes from your top {{ influence.top_count }}.{% else %}One interest supplies the allocation weight.{% endif %}</p>
-          <span class="playlist-blend-hint">Select a row to explore its share.</span>
+          <dl class="playlist-blend-stats">
+            <div><dt>Contributing sources</dt><dd>{{ influence.active_total }}</dd></div>
+            <div><dt>Equal share</dt><dd>{{ influence.average_share }}</dd></div>
+            <div><dt>Top {{ influence.top_count }} {{ 'influence' if influence.top_count == 1 else 'influences' }}</dt><dd>{{ influence.top_share }}</dd></div>
+          </dl>
         </div>
         {% for c in influence.segments %}
         <div x-show="active === {{ loop.index0 }}" x-cloak>
           <h3>{{ c.title }}</h3>
-          <p><strong>{{ c.percent_label }}</strong> of the interest allocation weight.</p>
+          <p><strong>{{ c.percent_label }}</strong> of influence.{% if c.comparison is defined %} {{ c.comparison|capitalize }}.{% endif %}</p>
           {% if c.source is defined and c.source.kind == 'album' %}<p>{{ 'Saved album' if c.source.saved else 'Listening returns' }} · {{ c.source.return_days }} listening days · {{ c.source.modeled_tracks }}/{{ c.source.known_tracks }} known tracks modeled.</p><a class="playlist-blend-link" href="{{ album_url(c.source.browse) }}">Open album</a>{% endif %}
           {% if c.source is defined and c.source.layer_weights is defined %}<p>{{ c.source.days }} choice days across {{ c.source.episodes }} episodes. Current {{ '%.2f'|format(c.source.layer_weights.now) }} · Session {{ '%.2f'|format(c.source.layer_weights.session) }} · Recent {{ '%.2f'|format(c.source.layer_weights.recent) }} · Saved {{ '%.2f'|format(c.source.layer_weights.saved) }} support.</p>{% endif %}
           {% if c.pid is not none %}<a class="playlist-blend-link" href="{{ playlist_url(c.pid) }}">Open playlist</a>{% endif %}
@@ -50,8 +47,8 @@
     </figure>
 
     <div class="playlist-influence-ranking">
-      <div class="playlist-influence-columns" aria-hidden="true"><span>Interest / sound</span><span>Support</span><span>Slot weight</span></div>
-      <ol class="playlist-influence-list" aria-label="Taste interests ranked by allocation weight">
+      <div class="playlist-influence-columns" aria-hidden="true"><span>Source</span><span>Support</span><span>Influence</span></div>
+      <ol class="playlist-influence-list" aria-label="Sources ranked by recommendation influence">
         {% for c in influence.segments %}
         {% set pc = 'var(--faint)' if c.is_other else 'var(--rose-' ~ loop.index0 ~ ')' %}
         <li style="--playlist-c:{{ pc }}">
@@ -61,23 +58,18 @@
             <span class="playlist-influence-identity">
               <span class="playlist-influence-swatch" aria-hidden="true"></span>
               <span><span class="playlist-influence-title">{{ c.title }}</span>
-                <span class="playlist-influence-genres">{% if c.is_other %}The rest of your contributing interests{% elif c.source is defined and c.source.kind == 'album' %}Album · {{ c.source.return_days }} listening days{% elif c.source is defined and c.source.kind in ['albums', 'mixes', 'radio'] %}{{ {'albums':'Album choices','mixes':'Mix tape choices','radio':'On air choices'}[c.source.kind] }} · {{ c.source.days }} choice days{% elif c.genres %}{{ c.genres|join(' · ') }}{% elif c.pid is none %}From your listening history{% else %}Genre not tagged{% endif %}</span></span>
+                {% if not c.is_other %}<span class="playlist-influence-genres">{% if c.source is defined and c.source.kind == 'album' %}Album{% elif c.source is defined and c.source.kind in ['albums', 'mixes', 'radio'] %}{{ {'albums':'Album choices','mixes':'Mix tape choices','radio':'On air choices'}[c.source.kind] }} · {{ c.source.days }} choice days{% elif c.genres %}{{ c.genres|map('family_label')|join(' · ') }}{% elif c.pid is none %}From your listening history{% else %}Genre not tagged{% endif %}</span>{% endif %}</span>
             </span>
-            <span class="playlist-influence-plays">{% if c.listens is not none %}{{ '{:,}'.format(c.listens) }}<span class="playlist-influence-mobile-label"> matched plays</span>{% elif c.source is defined and c.source.kind in ['albums', 'mixes', 'radio'] %}{{ c.source.episodes }} episodes{% elif c.source is defined and c.source.kind == 'album' %}{{ c.source.return_days }} days{% else %}History{% endif %}</span>
-            <span class="playlist-influence-share">{{ c.percent_label }}<span class="playlist-influence-mobile-label"> influence</span></span>
+            <span class="playlist-influence-plays">{% if c.is_other %}Varies{% elif c.listens is not none %}{{ '{:,}'.format(c.listens) }} <span class="playlist-influence-unit">matched plays</span>{% elif c.source is defined and c.source.kind in ['albums', 'mixes', 'radio'] %}{{ c.source.episodes }} <span class="playlist-influence-unit">episodes</span>{% elif c.source is defined and c.source.kind == 'album' %}{{ c.source.return_days }} <span class="playlist-influence-unit">listening days</span>{% else %}History{% endif %}</span>
+            <span class="playlist-influence-share">{{ c.percent_label }}{% if c.comparison is defined %}<span class="playlist-influence-comparison">{{ c.comparison }}</span>{% endif %}</span>
             <span class="playlist-influence-bar" aria-hidden="true"><i style="width:{{ '%.6f'|format(c.percent) }}%"></i></span>
           </button>
         </li>
         {% endfor %}
       </ol>
-      <div class="playlist-influence-scale" aria-hidden="true"><span>0%</span><span>50%</span><span>100% of allocation weight</span></div>
+      <div class="playlist-influence-scale" aria-hidden="true"><span>0%</span><span>50%</span><span>100% of influence</span></div>
     </div>
   </div>
-  <p class="section-note playlist-influence-footnote">{% if influence.playlist_total %}Matched plays describe curated playlist tracks, wherever you listened. A track in multiple playlists can count toward each. {% endif %}{% if influence.other %}The top {{ influence.contexts|length }} are shown individually; the remaining shares are grouped. {% endif %}{% if influence.unplayed_total %}{{ influence.unplayed_total }} {{ 'context has' if influence.unplayed_total == 1 else 'contexts have' }} no allocation weight yet. {% endif %}Passive generated playback supplies no independent track endorsement; deliberate choices are attributed separately. Broad catch-all playlists are excluded.</p>
 </div>
-{% else %}
-<div class="playlist-influence-empty">
-  <p class="section-note">Build the model to see the interests supported by your saved records, playlists and listening choices.</p>
-  <p>Missing or unmapped evidence is not zero preference.</p>
-</div>
+</section>
 {% endif %}

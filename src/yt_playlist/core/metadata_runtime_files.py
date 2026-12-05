@@ -15,12 +15,14 @@ import tempfile
 
 from .evidence_ledger import canonical
 from .activity import check_cancellable_work, WorkBudgetExceeded
-from . import fao, policy_documents, runtime_metadata_choices as choices
-from .metadata_contract import ALTERNATIVE_SECONDS, runtime_active
+from yt_playlist.core import fao
+from yt_playlist.core.file_collection import retained_reader
+from yt_playlist.repos import metadata_runtime_revisions
+from yt_playlist.repos.connection import database_filename
 from . import metadata_file_contract as contract
 
 MAX_BYTES = 8 * 1024 * 1024
-KINDS = frozenset(('alternatives', 'native', 'choices', 'conflicts'))
+KINDS = contract.KINDS
 
 
 def root_for_database(path, memory_key):
@@ -31,7 +33,7 @@ def root_for_database(path, memory_key):
 
 
 def directory(conn):
-    path = conn.execute('PRAGMA database_list').fetchone()[2]
+    path = database_filename(conn)
     return root_for_database(path, getattr(conn, '_policy_memory_key', id(conn)))
 
 
@@ -60,19 +62,8 @@ def relative(kind, owner, revision):
 def _prepared(conn, kind, owner, revision, data):
     if not conn.in_transaction:
         raise RuntimeError('Runtime metadata publication requires a writer transaction')
-    current = None
-    if runtime_active(conn):
-        if kind == 'choices':
-            current = conn.execute(f'SELECT revision FROM {choices.VIEW} WHERE id=?', owner).fetchone()
-        elif kind == 'conflicts':
-            current = conn.execute('SELECT runtime_revision FROM metadata_conflicts WHERE runtime_id=?', owner).fetchone()
-        elif kind == 'native':
-            current = conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', owner).fetchone()
-        elif kind == 'alternatives':
-            current = conn.execute('SELECT s.at FROM enrichment_provider_state s JOIN enrichment_provider_config p '
-                "ON p.provider=s.provider WHERE s.recording_id=? AND p.metadata_provider_id=? AND s.status<>'queued'", owner).fetchone()
-    return _prepared_at(directory(conn), kind, owner, revision, data,
-                        current_revision=current[0] if current is not None else None)
+    current = metadata_runtime_revisions.current_revision(conn, kind, owner)
+    return _prepared_at(directory(conn), kind, owner, revision, data, current_revision=current)
 
 
 def _prepared_at(root, kind, owner, revision, data, *, current_revision=None):
@@ -113,7 +104,7 @@ class RuntimeMetadataFiles:
         self._alternatives_gc = None
 
     def retained(self):
-        return policy_documents.retained_reader(self.root)
+        return retained_reader(self.root)
 
     describe = staticmethod(contract.describe)
 
@@ -151,8 +142,8 @@ class RuntimeMetadataFiles:
             self._alternatives_gc[1].close()
             self._alternatives_gc = None
 
-    def expire_alternatives(self, shard, now, *, budget=128):
-        """Charge directory entries and shard transitions against the same budget."""
+    def collect_orphan_alternatives(self, conn, shard, now, *, budget=128):
+        """Collect only abandoned publications, never a provider's current answer."""
         removed = 0
         for _ in range(budget):
             if self._alternatives_gc is None or self._alternatives_gc[0] != shard:
@@ -170,7 +161,9 @@ class RuntimeMetadataFiles:
                 at = float.fromhex(entry.name[:-5])
             except ValueError:
                 continue
-            if at <= now - ALTERNATIVE_SECONDS:
+            # A recent orphan can still belong to a writer whose SQL commit has
+            # not finished. The grace period does not expire committed evidence.
+            if at <= now - 7 * 86400 and not owns_file(conn, entry.path):
                 removed += fao.delete(entry.path, missing_ok=True)
         return removed, shard
 
@@ -279,27 +272,13 @@ def _verified_data(encoded, kind, owner, revision):
     return body['data']
 
 
-def references(conn, *, include_expired=False):
+def references(conn):
     """Current serving/model facts and retained manual decisions, under a snapshot."""
-    if runtime_active(conn):
-        yield from active_references(conn, include_expired=include_expired)
+    yield from active_references(conn)
 
 
-def active_references(conn, *, include_expired=False, choice_relation=choices.VIEW):
-    """List references for a snapshot whose metadata serving state is active."""
-    import time
-    cutoff = float('-inf') if include_expired else time.time()-ALTERNATIVE_SECONDS
-    for recording, code, at in conn.execute('SELECT s.recording_id,p.metadata_provider_id,s.at FROM enrichment_provider_state s '
-        'JOIN enrichment_provider_config p ON p.provider=s.provider AND p.metadata_provider_id IS NOT NULL '
-        "WHERE s.at>? AND s.status<>'queued'", (cutoff,)):
-        yield 'alternatives', (recording, code), float(at), False
-    for key, revision in conn.execute('SELECT source_key,revision FROM rec_musical_sources'):
-        yield 'native', (key,), revision, True
-    for identity, revision in conn.execute(f'SELECT id,revision FROM {choice_relation}'):
-        for number in range(1, revision + 1):
-            yield 'choices', (identity,), number, True
-    for identity, revision in conn.execute('SELECT runtime_id,runtime_revision FROM metadata_conflicts WHERE runtime_id IS NOT NULL'):
-        yield 'conflicts', (identity,), revision, True
+def active_references(conn, *, choice_relation=None):
+    return metadata_runtime_revisions.active_references(conn, choice_relation=choice_relation)
 
 
 def owns_file(conn, filename):
@@ -325,97 +304,7 @@ def owns_file(conn, filename):
         _verified_data(encoded, kind, owner, revision)
     except (ValueError, KeyError, TypeError):
         return True
-    if kind == 'native':
-        row = conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', owner).fetchone()
-        return row is not None and row[0] == revision
-    if kind == 'choices':
-        row = conn.execute(f'SELECT revision FROM {choices.VIEW} WHERE id=?', owner).fetchone()
-        return row is not None and 1 <= revision <= row[0]
-    if kind == 'conflicts':
-        row = conn.execute('SELECT runtime_revision FROM metadata_conflicts WHERE runtime_id=?', owner).fetchone()
-        return row is not None and row[0] == revision
-    row = conn.execute('SELECT s.at FROM enrichment_provider_state s JOIN enrichment_provider_config p '
-        "ON p.provider=s.provider WHERE s.recording_id=? AND p.metadata_provider_id=? AND s.status<>'queued'", owner).fetchone()
-    return row is not None and row[0] == revision
-
-
-def export(conn, root):
-    """Return a manifest outside SQL; deterministic paths survive a data-root move."""
-    import shutil
-    if not conn.in_transaction:
-        raise ValueError('Runtime metadata export requires a pinned database snapshot')
-    root = Path(root)
-    entries = []
-    for kind, owner, revision, required in references(conn):
-        check_cancellable_work()
-        value = read(conn, kind, owner, revision, missing=not required)
-        if value is None and not required:
-            continue
-        source = reference_path(conn, kind, owner, revision)
-        relative_path = source.relative_to(directory(conn))
-        target = root / relative_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fao.write(target, fao.read(source, max_bytes=MAX_BYTES))
-        entries.append({'kind': kind, 'owner': list(owner), 'revision': revision,
-                        'bytes': fao.read(target).info.logical_bytes, 'sha256': hashlib.sha256(fao.read(target).bytes).hexdigest()})
-    root.mkdir(parents=True, exist_ok=True)
-    manifest = root / 'manifest.json'
-    fao.write(manifest, canonical({'format': 1, 'entries': entries}))
-    return str(manifest)
-
-
-def _verify_backup(conn, manifest, *, staged=None, current=False):
-    """Validate membership and bytes, staging only for later publication."""
-    manifest = Path(manifest)
-    document = json.loads(fao.read(manifest).bytes)
-    if not isinstance(document, dict) or document.get('format') != 1 or not isinstance(document.get('entries'), list):
-        raise ValueError('Invalid runtime metadata backup')
-    expected = {(kind, tuple(owner), revision): required for kind, owner, revision, required in references(conn, include_expired=True)}
-    seen = set()
-    for entry in document['entries']:
-        check_cancellable_work()
-        key = entry['kind'], tuple(entry['owner']), entry['revision']
-        if key not in expected or key in seen:
-            raise ValueError('Runtime metadata backup differs from SQL ownership')
-        seen.add(key)
-        relative_path = reference_path(conn, *key).relative_to(directory(conn))
-        prepared = manifest.parent / relative_path
-        if staged is not None:
-            prepared = staged / relative_path
-            fao.write(prepared, fao.read(manifest.parent / relative_path, max_bytes=MAX_BYTES))
-        encoded = fao.read(prepared, max_bytes=MAX_BYTES).bytes
-        if len(encoded) != entry['bytes'] or hashlib.sha256(encoded).hexdigest() != entry['sha256']:
-            raise ValueError('Runtime metadata backup file failed verification')
-        _verified_data(encoded, *key)
-        from yt_playlist.repos import metadata_file_writes
-        reference = metadata_file_writes.reference(conn, *key)
-        if reference and (len(encoded) != reference[2] or hashlib.sha256(encoded).hexdigest() != reference[1]):
-            raise ValueError('Runtime metadata backup differs from its SQL receipt')
-        if current and encoded != fao.read(directory(conn) / relative_path, max_bytes=MAX_BYTES).bytes:
-            raise ValueError('Runtime metadata backup differs from current content')
-    if any(required and key not in seen for key, required in expected.items()):
-        raise ValueError('Runtime metadata backup is missing a required document')
-    return seen
-
-
-@contextmanager
-def verified_backup(conn, manifest):
-    """Pin private verified members before publishing any restored files."""
-    with tempfile.TemporaryDirectory(prefix='tuneconsole-metadata-restore-') as staging:
-        staged = Path(staging)
-        yield staged, _verify_backup(conn, manifest, staged=staged)
-
-
-def verify_backup(conn, manifest):
-    """Establish exact independent recovery custody without rewriting live files."""
-    return len(_verify_backup(conn, manifest, current=True))
-
-
-def restore(conn, manifest):
-    """Validate the complete backup before replacing any live owned files."""
-    with verified_backup(conn, manifest) as (staged, seen):
-        # Publish only the private, verified copies, so backup replacements
-        # after validation cannot introduce unchecked bytes into live history.
-        for key in seen:
-            relative_path = reference_path(conn, *key).relative_to(directory(conn))
-            fao.write(directory(conn) / relative_path, fao.read(staged / relative_path, max_bytes=MAX_BYTES))
+    current = metadata_runtime_revisions.current_revision(conn, kind, owner)
+    if current is None:
+        return False
+    return 1 <= revision <= current if kind == 'choices' else current == revision

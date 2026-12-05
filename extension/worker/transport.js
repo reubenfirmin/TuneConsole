@@ -22,7 +22,7 @@ function createBridgeTransport({url, dispatch, onOpen, onStatus, warn = () => {}
       }
       if (frame && frame.ping) return;
       const acknowledged = Number.isSafeInteger(frame.id) && frame.id > 0;
-      if (!acknowledged && ("id" in frame || !["navigate", "playpause", "refresh-view"].includes(frame.type))) {
+      if (!acknowledged && ("id" in frame || !["navigate", "next", "radio-session", "playpause", "refresh-view"].includes(frame.type))) {
         warn("Bridge request has no usable ID"); return;
       }
       let reply;

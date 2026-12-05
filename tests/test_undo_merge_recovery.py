@@ -9,7 +9,6 @@ from tests.conftest import _track
 from tests.test_undo_recovery import RecoveryClient, _journal
 from yt_playlist.core import fao
 from yt_playlist.library import executor, playlist_undo, playlist_backups
-from yt_playlist.library.action_claim import claim_action
 from yt_playlist.util.action_kinds import APPLY_MERGE
 
 
@@ -19,7 +18,11 @@ def merged(store, tmp_path, monkeypatch):
     client = RecoveryClient({"SOURCE": ["b"], "KEEP": ["a", "b"]})
     iid = store.accounts.upsert_account("Main", None, True)
     source = store.playlists.upsert_playlist(iid, "SOURCE", "Source", 1, "", 1)
-    store.playlists.upsert_playlist(iid, "KEEP", "Keeper", 2, "", 1)
+    a = store.tracks.upsert_track("a", "a", "Artist", None, 200)
+    # This saved keeper was imported before the forward merge appended b.
+    store.playlists.publish_playlist_snapshot(
+        iid, "KEEP", "KEEP", [a], 1, expected_revision=0,
+        remote_items=[{'video_id': 'a', 'handle': 'KEEP-0'}])
     backup = playlist_backups.backup_playlist(store, source, 2, client)
     client.delete_playlist("SOURCE")
     store.playlists.remove_playlist(source)
@@ -39,10 +42,9 @@ def test_merge_source_failures_preserve_keeper_and_resume_safely(store, merged, 
         steps = playlist_undo._steps(undo, aid)
         steps.sort(key=lambda step: step["kind"] != "keeper")
         undo["recovery"] = {"version": 1, "steps": steps}
-        with claim_action(store, aid):
-            action = store.actions.claim_undo(aid, 2)
-            store.actions.save_undo_progress(aid, undo, 2, failed=True,
-                                             claim_token=action.execution_token)
+        action = store.actions.claim_undo(aid, 2)
+        store.actions.save_undo_progress(aid, undo, 2, failed=True,
+                                         claim_token=action.execution_token)
     clients = {iid: client}
     backup = json.loads(store.actions.get_action(aid).undo_json)["backups"][0]
     with monkeypatch.context() as patch:

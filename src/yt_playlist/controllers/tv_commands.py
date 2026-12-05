@@ -161,6 +161,7 @@ class TVCommands:
         return {'ok': True}
 
     async def takeover(self):
+        self.player.begin_playback_intent()
         try:
             status, body = await self.player.request_control({'type': 'pause-for-tv'}, timeout=8)
             result = json.loads(body)

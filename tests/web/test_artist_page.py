@@ -84,7 +84,7 @@ def test_artist_page_includes_album_tracks_when_following_artist_index_link(stor
 
     assert response.status_code == 200
     assert "Tracks in your library" in response.text
-    assert "synced playlists and saved albums" in response.text
+    assert 'Library' in response.text
     assert {s["title"] for s in response.context["songs"]} == {"Playlist song", "Album song"}
     assert response.context["total_plays"] == 2
 
@@ -107,7 +107,7 @@ def test_artist_catalog_identity_resolves_ambiguous_name_without_merging_credits
     response = client.get("/artist", params={"browse": "UC_verified"})
     assert response.status_code == 200
     assert [s['title'] for s in response.context['songs']] == ['Library song']
-    assert response.context['songs'][0]['playlists'] == [{'title': 'Mix', 'ytm': 'PL1'}]
+    assert response.context['songs'][0]['playlists'] == [{'id': playlist, 'title': 'Mix', 'ytm': 'PL1'}]
     assert response.context['collection'][0]['n_pls'] == 1
     assert store.artists.resolve("Same") is None
 
@@ -115,8 +115,9 @@ def test_artist_catalog_identity_resolves_ambiguous_name_without_merging_credits
 def test_new_catalog_channel_does_not_hide_unambiguous_library_artist(store):
     iid = store.accounts.upsert_account("me", None, True)
     track = store.tracks.upsert_track("v", "Song", "Artist", "Album", 180, album_browse_id="B")
-    store.playlists.set_playlist_tracks(store.playlists.upsert_playlist(iid, "P", "Mix", 1, "h", 0), [track])
-    assert store.charts.artist_songs("Artist", "new-channel")[0]['playlists'] == [{'title': 'Mix', 'ytm': 'P'}]
+    playlist = store.playlists.upsert_playlist(iid, "P", "Mix", 1, "h", 0)
+    store.playlists.set_playlist_tracks(playlist, [track])
+    assert store.charts.artist_songs("Artist", "new-channel")[0]['playlists'] == [{'id': playlist, 'title': 'Mix', 'ytm': 'P'}]
     assert store.collection.artist_albums("Artist", "new-channel")[0]['n_pls'] == 1
 
 

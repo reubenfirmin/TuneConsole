@@ -1,5 +1,5 @@
-"""Time SQLite work separately from the serving lock, without logging SQL or values."""
-from contextlib import closing, contextmanager
+"""Time SQLite work separately from connection locks, without logging SQL or values."""
+from contextlib import contextmanager
 import hashlib
 from itertools import islice
 import json
@@ -13,9 +13,11 @@ from time import monotonic, thread_time
 
 from yt_playlist.core.work_diagnostics import current_phase
 from yt_playlist.core.db_handles import Connection as HandleConnection, Cursor as HandleCursor
+from yt_playlist.repos.sqlite_lifecycle import (begin_atomic_savepoint, begin_write, record_storage_details,
+    release_atomic_savepoint, rollback_atomic_savepoint)
 from yt_playlist.core.lock_diagnostics import (
     LockWaitDiagnostics, SLOW_LOCK_SECONDS, _operation, _outcome,
-    cooperative_lock_yield, database_lock_wait, database_operation,
+    database_lock_wait, database_operation,
 )
 
 logger = logging.getLogger("yt_playlist.database")
@@ -25,7 +27,8 @@ SLOW_SQL_SECONDS = .25
 def _site():
     frame = sys._getframe(1)
     try:
-        while frame and frame.f_globals.get('__name__') in {__name__, HandleConnection.__module__}:
+        wrappers = {__name__, HandleConnection.__module__, begin_write.__module__}
+        while frame and frame.f_globals.get('__name__') in wrappers:
             frame = frame.f_back
         return f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}" if frame else "unknown"
     finally:
@@ -64,15 +67,7 @@ def _storage_detail(conn, error, stage):
     paths = {'system_temp': '/tmp', 'cwd': os.getcwd(), 'python_temp': tempfile.gettempdir()}
     paths.update({key: os.environ[key] for key in ('TMPDIR', 'SQLITE_TMPDIR') if key in os.environ})
     try:
-        # Bypass the diagnostic cursors to avoid recursive error reporting.
-        # The connection mutex also protects against another serving thread.
-        with conn._sqlite_lock:
-            with closing(sqlite3.Connection.execute(conn, 'PRAGMA database_list')) as cursor:
-                detail['databases'] = [tuple(row) for row in cursor]
-            detail['limits'] = {}
-            for name in ('page_size', 'page_count', 'max_page_count', 'temp_store', 'journal_mode'):
-                with closing(sqlite3.Connection.execute(conn, 'PRAGMA main.' + name)) as cursor:
-                    detail['limits'][name] = cursor.fetchone()[0]
+        record_storage_details(conn, detail)
         for _, schema, path in detail['databases']:
             if path:
                 paths['database_' + schema] = str(Path(path).parent)
@@ -147,6 +142,8 @@ class DiagnosticCursor(HandleCursor):
         self._sql, self._elapsed, self._reported = sql, 0., False
 
     def _call(self, stage, target, *args):
+        from yt_playlist.core.worker_coordinator import require_connection_role
+        require_connection_role(self.connection)
         started = monotonic()
         error = None
         try:
@@ -218,7 +215,10 @@ class DiagnosticConnection(HandleConnection):
         borrowed = self.in_transaction
         if borrowed and not join:
             raise RuntimeError('An atomic unit requires an idle connection')
-        self.execute('SAVEPOINT tuneconsole_atomic_unit' if borrowed else 'BEGIN IMMEDIATE')
+        if borrowed:
+            begin_atomic_savepoint(self)
+        else:
+            begin_write(self)
         self._atomic_unit = True
         self._atomic_joined = borrowed
         self._atomic_failed = False
@@ -227,7 +227,7 @@ class DiagnosticConnection(HandleConnection):
             if self._atomic_failed:
                 raise RuntimeError('A repository rolled back the atomic unit')
             if borrowed:
-                self.execute('RELEASE SAVEPOINT tuneconsole_atomic_unit')
+                release_atomic_savepoint(self)
             else:
                 self._finish('COMMIT', super().commit)
         except BaseException:
@@ -235,8 +235,7 @@ class DiagnosticConnection(HandleConnection):
                 # SQLite can abort the whole transaction on an interrupted
                 # write, removing its savepoints along with the pending rows.
                 if self.in_transaction:
-                    self.execute('ROLLBACK TO SAVEPOINT tuneconsole_atomic_unit')
-                    self.execute('RELEASE SAVEPOINT tuneconsole_atomic_unit')
+                    rollback_atomic_savepoint(self)
             else:
                 self._finish('ROLLBACK', super().rollback)
             raise
@@ -259,6 +258,8 @@ class DiagnosticConnection(HandleConnection):
         return super().executescript(sql)
 
     def _finish(self, sql, target, *args):
+        from yt_playlist.core.worker_coordinator import require_connection_role
+        require_connection_role(self)
         started = monotonic()
         error = None
         try:

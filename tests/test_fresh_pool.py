@@ -1,6 +1,6 @@
 import re
 import logging
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from tests.enrichment_support import seed_discovered_enrichment
 import threading
 import time
@@ -14,7 +14,6 @@ from tests.home_fixture_support import (
     home_control_routes, home_routes_only, prepared_client as _prepared_client, returning_listener,
 )
 from tests.home_fixture_support import publish_cards, without_metadata_providers
-from tests.rec.test_home_prepared import one_menu_per_attempt
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects, seed_library_favorites, seed_publication_subjects
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, file_consumer_store as store, mock_snapshot_coordinator, native_sql_calls,
@@ -38,7 +37,7 @@ pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
 @pytest.fixture(autouse=True)
-def fresh_routes(monkeypatch, home_control_routes, one_menu_per_attempt,
+def fresh_routes(monkeypatch, home_control_routes,
                  without_metadata_providers, fresh_template_bytecode):
     from yt_playlist.rec import home_cards
     from yt_playlist.web import app as webapp
@@ -81,19 +80,15 @@ def test_fresh_card_waits_for_metadata_then_renders_discoveries(metadata_store):
     with _client(store) as client:
         waiting = client.get("/home/cards")
         assert waiting.status_code == 200
-        assert 'data-title="Unenriched ' not in waiting.text
+        assert '"title": "Unenriched ' not in waiting.text
         assert "Discover a fresh mix" in waiting.text
 
         for key in keys:
             seed_discovered_enrichment(store, key, "House", None)
         fresh_pool.prepare(store, 250)
-        from yt_playlist.rec import home_prepared
-        payload = home_prepared.prepare(store, 1001)
-        assert payload is not None
-        assert all(any(p['lane'] == 'fresh' for p in menu['protos']) for menu in payload['menus'])
         response = client.get("/home/cards")
     assert response.status_code == 200
-    assert 'data-title="Unenriched ' in response.text
+    assert '"title": "Unenriched ' in response.text
     assert 'hx-post="/home/generate"' in response.text
     assert "Discover a fresh mix" not in response.text
 
@@ -127,11 +122,13 @@ def test_populate_searches_each_selected_genre_and_keeps_only_new_matching_songs
         assert fresh_pool.populate(store, client, 1000, genres, on_progress=messages.append) == 3
     assert requested == ["drum & bass", "house", "pop"]
     rows = store.discovery.get_discovered_tracks()
-    assert {axes[0] for axes in store.genres.feature_axes(r['genre'] for r in rows).values()} == {'house', 'dnb', 'pop'}
+    assert len(rows) == 3
+    # The search family is provenance, not verified genre metadata for the song.
+    assert all(row['genre'] is None for row in rows)
     assert all(r["source_browse_id"].startswith("genre:") for r in rows)
     assert encoded == [store] and messages
     # A repeat does not erase metadata already enriched on a discovered song.
-    seed_discovered_enrichment(store, rows[0]["identity_key"], rows[0]["genre"], "2020")
+    seed_discovered_enrichment(store, rows[0]["identity_key"], "House", "2020")
     with monkeypatch.context() as patch:
         patch.setattr(type(store.discovery), 'get_discovered_tracks', unexpected_full_read)
         assert fresh_pool.populate(store, client, 1000, genres) == 0
@@ -160,6 +157,8 @@ def test_selected_fresh_mix_balances_all_three_genres_and_requires_missing_famil
               for genre in ("House", "Drum & Bass", "Pop") for i in range(20)]
     bundle = {"all": {"fresh": [surfaces._item_to_fresh_dict(t) for t in tracks]}}
     seed_bundle_subjects(store, bundle)
+    for track in tracks:
+        seed_discovered_enrichment(store, track.key, track.genre, None)
     publish_bundles(store, bundle, 1)
     chosen = fresh_pool.pick(store, 1000, ["house", "dnb", "pop"])
     assert Counter(genre_map.family(t["genre"]) for t in chosen) == {"house": 4, "dnb": 4, "pop": 4}
@@ -216,6 +215,9 @@ def fresh_template_bytecode(tmp_path_factory):
 @pytest.fixture
 def fresh_workflow_home(fresh_workflow_schema, fresh_template_bytecode,
                         without_metadata_providers, monkeypatch, tmp_path):
+    from yt_playlist.web import app as webapp
+
+    monkeypatch.setattr(webapp, 'preload_home_templates', lambda env: None)
     with _file_consumer_store(tmp_path, fresh_workflow_schema) as store, reuse_reporting_reader(store, monkeypatch):
         with _fresh_workflow_client(store, fresh_template_bytecode) as client:
             yield store, client
@@ -243,7 +245,7 @@ def _fresh_workflow_client(store, bytecode):
 
 
 def _fresh_workflow_menu(store):
-    from yt_playlist.rec import home_cards, home_prepared, taste_analysis
+    from yt_playlist.rec import home_cards, taste_analysis
 
     # Publish usable library pools with room for a Fresh discovery card.
     returning_listener(store, 'mixes', now=1000)
@@ -261,11 +263,13 @@ def _fresh_workflow_menu(store):
     publish_bundles(store, {'all': pools, '_meta': {'unmodeled': True, 'full_pools': True}}, now=1000)
     summary = taste_analysis.prepare_library_summary(store, 1000)
     assert {option['family'] for option in summary['genre_options']} == {'jazz', 'techno'}
-    with store.read_view() as reader:
-        service = home_cards.HomeCards(reader, home_prepared._NoJobs(), logging.getLogger(__name__),
-                                       genre_options=summary['genre_options'])
-        result = service.cards(home_cards.CardsRequest(1000, record=False))
-    assert {proto['lane'] for proto in result.protos} == {'wheelhouse', 'explore', 'comfort'}
+    # The Fresh request owns selection. Supply completed ordinary cards from
+    # the published pools so fixture setup does not run a separate selection.
+    protos = [home_cards._proto(store, lane, lane.title(), tracks, 1000) for lane, tracks in pools.items()]
+    for proto in protos:
+        proto['recipe'] = {'lane': proto['lane']}
+    result = home_cards.CardsResult(protos, [{'proto': proto, 'pool': None} for proto in protos],
+                                    None, None, summary['genre_options'], [], 0, None)
     publish_cards(store, result, 1000)
 
 
@@ -302,9 +306,11 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
                                         key=identity_key(f"New {i}", f"Artist {i}"),
                                         genre="Jazz" if i % 2 else "Techno")
                       for i in range(12))
+        subjects = [dict(key=track.key, video_id=track.video_id, title=track.title,
+                         artist=track.artist, genre=track.genre) for track in tracks]
+        seed_publication_subjects(store, subjects, discoveries=[track.key for track in tracks], now=1000)
         for track in tracks:
-            store.discovery.upsert_discovered_track(track.key, track.video_id, track.title, track.artist,
-                "", None, track.genre, None, None, 1000)
+            seed_discovered_enrichment(store, track.key, track.genre, None)
     finally:
         release.set()
     # This waits for the worker's real typed publication, not a page request.
@@ -315,14 +321,15 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
         if 'hx-trigger="every 2s"' not in ready.text:
             break
         time.sleep(.01)
-    assert 'data-title="New ' in ready.text
+    assert '"title": "New ' in ready.text
     assert 'hx-post="/home/generate"' in ready.text
     assert '"include": ["jazz", "techno"]' in ready.text
     assert '"model": "fresh"' in ready.text
     assert 'hx-trigger="every 2s"' not in ready.text
-    assert 'data-title="New ' in client.get("/home/cards").text
+    assert '"title": "New ' in client.get("/home/cards").text
     # Stored discoveries work with a new job registry too, without rebuilding cached modes.
-    assert 'data-title="New ' in _client(store).get("/home/cards").text
+    with closing(prepared_client(store)) as reopened:
+        assert '"title": "New ' in reopened.get("/home/cards").text
     assert rankings == [True]  # ready cards reuse the persisted ranking across renders/restarts
 
 
@@ -362,10 +369,10 @@ def test_fresh_workflow_job_starts_once_and_rejoins_until_publication(monkeypatc
     prepare.assert_called_once_with(ctx.store, 1000)
     assert job.result == {'generation': 17, 'requested_at': 1000}
     assert job.done is not deferred and job.error is None
-    ctx.rec_worker.trigger_home_refresh.assert_called_once_with(force=True)
+    ctx.rec_worker.trigger_home_refresh.assert_not_called()
     if deferred:
         assert job.outcome == 'waiting'
-        ctx.rec_worker.trigger_candidate_refresh.assert_called_once_with()
+        ctx.rec_worker.trigger_candidate_refresh.assert_not_called()
         assert start_fresh_pool(ctx, parameters) is job and len(calls) == 1
     else:
         ctx.rec_worker.trigger_candidate_refresh.assert_not_called()
@@ -388,7 +395,7 @@ def test_loading_and_choosing_genres_do_not_discover_or_rank_a_fresh_pool(fresh_
         assert response.status_code == 200
         assert 'class="fresh-pool-art"' in response.text
         assert 'aria-busy="false"' in response.text
-        assert 'data-title="Prepared ' in response.text
+        assert '"title": "Prepared ' in response.text
     assert calls == []
 
 
@@ -417,13 +424,15 @@ def test_genre_selection_leaves_other_requests_responsive(fresh_workflow_home, m
             release.set()
         response = making.result(timeout=5)
         assert response.status_code == 200
-        assert 'data-title="Prepared ' in response.text
+        assert '"title": "Prepared ' in response.text
 
 
 def test_prepared_fresh_tracks_honor_feedback_and_library_changes(store):
     tracks = [dict(key=identity_key(f"New {i}", f"Artist {i}"), title=f"New {i}", artist=f"Artist {i}",
                    video_id=f"v{i}", genre="House" if i < 12 else "Techno") for i in range(24)]
     seed_bundle_subjects(store, {}, fresh=tracks)
+    for track in tracks:
+        seed_discovered_enrichment(store, track['key'], track['genre'], None)
     publish_bundles(store, {}, 1, fresh=tracks)
     store.tracks.upsert_track("v0", "New 0", "Artist 0", None, None)
     store.rec_model.record_feedback("for_you", tracks[1]["key"], "dismiss", now=2)
@@ -507,10 +516,11 @@ def test_board_refresh_checks_completed_search_before_declaring_old_slot_empty(f
         tracks.append({'key': key, 'title': title, 'artist': artist, 'video_id': f'new{index}',
                        'genre': 'Jazz' if index % 2 else 'Techno'})
     seed_publication_subjects(store, tracks, discoveries=[track['key'] for track in tracks], now=1000)
+    for track in tracks:
+        seed_discovered_enrichment(store, track['key'], track['genre'], None)
 
-    def ranked(reader, now, policies):
-        fresh = policies.stamp(tracks, 'fresh')
-        return {'all': {'fresh': fresh}}, fresh
+    def ranked(reader, now):
+        return {'all': {'fresh': tracks}}, tracks
 
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', ranked)
     assert fresh_pool.prepare(store, 1000) is not None
@@ -518,10 +528,10 @@ def test_board_refresh_checks_completed_search_before_declaring_old_slot_empty(f
     # Refresh the board before the job's final poll. The published result is
     # already available to the live board, so it should render the new mix.
     refreshed = client.get('/home/cards')
-    assert 'data-title="Newly published ' in refreshed.text
+    assert '"title": "Newly published ' in refreshed.text
     assert 'Not enough matching songs yet' not in refreshed.text
     final = client.get(f'/home/fresh-pool/{job.id}')
-    assert final.text.count('class="gen-row"') == 12
+    assert final.text.count('"title": "Newly published ') == 12
     assert 'Save and play this mix' in final.text
     assert 'hx-trigger="every 2s"' not in final.text
-    assert 'data-title="Newly published ' in client.get('/home/cards').text
+    assert '"title": "Newly published ' in client.get('/home/cards').text

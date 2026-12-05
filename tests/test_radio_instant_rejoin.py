@@ -113,15 +113,48 @@ def test_failed_candidate_loading_preserves_saved_metadata_and_can_retry():
             raise RuntimeError('Preparation interrupted')
         return model
 
-    restored = RestoredCandidates(object(), lambda: 1, {'fingerprint': 'published'}, factory)
+    restored = RestoredCandidates(object(), lambda: 1, {}, factory)
     restored.retain([track])
     with pytest.raises(RuntimeError, match='Preparation interrupted'):
         _ = restored.modes
-    assert not restored.model_ready and restored.fingerprint == 'published'
+    assert not restored.model_ready
     assert restored.by_video == {'saved': track}
     assert restored.modes == {'current': {}} and restored.model_ready
     assert calls == ['load', 'load', [track]]
     assert calls[-1][0] is not track, 'Hydration must not mutate the published track metadata'
+
+
+def test_observed_recording_does_not_wait_for_cold_model_construction():
+    from yt_playlist.core.worker_coordinator import WorkerCoordinator
+
+    entered, release = threading.Event(), threading.Event()
+    retained = []
+    model = SimpleNamespace(retain=retained.extend)
+
+    def factory(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return model
+
+    restored = RestoredCandidates(object(), lambda: 1, {}, factory)
+    coordinator = WorkerCoordinator()
+    loading = coordinator.submit(restored.planning_model)
+    track = {'key': 'newly-observed', 'video_id': 'video'}
+    try:
+        assert entered.wait(2)
+        with ThreadPoolExecutor(max_workers=1) as requests:
+            try:
+                requests.submit(restored.retain, [track]).result(timeout=.5)
+                assert restored.by_video == {'video': track}
+                assert not restored.model_ready
+            finally:
+                release.set()
+        assert loading.result(timeout=2) is model
+        assert retained == [track] and retained[0] is not track
+    finally:
+        release.set()
+        coordinator.shutdown()
+        assert coordinator.join(2)
 
 
 @pytest.mark.parametrize('action', ['stop', 'select', 'seen', 'history'])
@@ -139,6 +172,7 @@ def test_saved_view_controls_work_before_background_reattachment(poc, monkeypatc
     branch = state['directions'][2]
     if action == 'stop':
         assert restored.stop()['ok']
+        restored.work.command(lambda: None)
         assert restored.persistence.load()['stopped']
     elif action == 'select':
         result = restored.select(branch['id'], state['menu_id'])

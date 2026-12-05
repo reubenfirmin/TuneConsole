@@ -72,7 +72,7 @@ def scope(field):
 def prepare(conn, field, value, *, unit=None):
     prepared = prepare_value(field, value, unit=unit)
     if field == 'genre' and prepared.kind == 'value':
-        from .genre_identity import resolve
+        from yt_playlist.repos.genre_identity import resolve
         genre, reason = resolve(conn, value)
         return Value(prepared.kind, text=value, genre_key=genre, resolution_reason=reason)
     return prepared

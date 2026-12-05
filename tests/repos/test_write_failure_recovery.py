@@ -12,7 +12,6 @@ import pytest
 
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.controllers.group_preparation import PROGRESS, report
 from yt_playlist.repos.base import Repo, synchronized
 
 
@@ -70,24 +69,6 @@ def test_actual_full_during_execute_releases_failed_unit(writes, kind):
         store.conn.execute(f'PRAGMA max_page_count={limit}')
     assert_recovered(store)
     assert_no_later_commit(store, write)
-
-
-def test_actual_full_keeps_native_group_progress_recovery(writes):
-    store, _account, write = writes
-    report(store.settings, 'ready', 5, reason='previous')
-    previous = store.settings.get_setting(PROGRESS)
-    limit = store.conn.execute('PRAGMA max_page_count').fetchone()[0]
-    pages = store.conn.execute('PRAGMA page_count').fetchone()[0]
-    store.conn.execute(f'PRAGMA max_page_count={pages}')
-    try:
-        with pytest.raises(sqlite3.OperationalError) as caught:
-            report(store.settings, 'deferred', 10, reason='x' * 1048576)
-        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_FULL
-    finally:
-        store.conn.execute(f'PRAGMA max_page_count={limit}')
-    assert_recovered(store)
-    assert_no_later_commit(store, write)
-    assert store.settings.get_setting(PROGRESS) == previous
 
 
 @pytest.mark.parametrize('kind', ['event', 'setting', 'delete'])

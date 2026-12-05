@@ -44,14 +44,20 @@ def catalog_inputs(request, monkeypatch):
 
 def install_catalog_inputs(database, monkeypatch):
     """Supply completed playable subjects beneath stream ordering and receipts."""
-    def ingest(video_id, title, artist, album=None, duration_s=None, *, thumbnail=None, library=True):
-        existing = database.conn.execute('SELECT id FROM track_sources WHERE video_id=?', (video_id,)).fetchone()
+    upsert = database.tracks.upsert_track
+
+    def ingest(video_id, title, artist, album=None, duration_s=None, *, thumbnail=None, library=True,
+               available=None, created_at=None, **_metadata):
+        if available is not None:
+            return upsert(video_id, title, artist, album, duration_s, available,
+                          thumbnail=thumbnail, library=library, created_at=created_at)
+        existing = database.tracks.track_ids_for_videos([video_id])
         if existing:
-            return existing[0]
+            return existing[video_id]
         key = identity_key(title, artist)
         item = dict(key=key, video_id=video_id, title=title, artist=artist, album=album, duration_s=duration_s)
         seed_publication_subjects(database, [item], unowned=() if library else (key,))
-        return database.conn.execute('SELECT id FROM track_sources WHERE video_id=?', (video_id,)).fetchone()[0]
+        return database.tracks.track_ids_for_videos([video_id])[video_id]
 
     # TV owns confirmed membership, ordering, receipts and replay safety. Keep
     # those SQL/files real; supply completed catalog subjects below the separate
@@ -72,8 +78,11 @@ def stream(store):
     client = FakeClient(catalog={t['video_id']: {'videoId': t['video_id'], 'title': t['title'],
                         'artists': [{'name': t['artist']}]} for t in items})
     recipe = {'lane': 'tv', 'media': 'video', 'tv_stream': 'live', 'max_minutes': 15, 'videos': items[:7]}
-    result = create_generated_playlist(store, 'TV', items[:7], client, 1, iid, recipe=recipe)
-    playlist = store.playlists.get_playlist(result['pid'])
+    pid = store.playlists.create_video_playlist('TV', items[:7], generated=True, account_id=iid, now=1)
+    playlist = store.playlists.get_playlist(pid)
+    store.playlist_recipes.set_recipe(playlist.playlist_scope_id, recipe, 1)
+    assert store.playlists.reconcile_mirror(pid, {iid: client}) == 'confirmed'
+    playlist = store.playlists.get_playlist(pid)
     return iid, client, playlist, recipe, items
 
 
@@ -110,7 +119,7 @@ def test_pending_append_is_confirmed_later_without_replaying_it(store, stream, m
     monkeypatch.setattr(client, 'add_playlist_items', uncertain)
     with pytest.raises(tv_stream.PendingTV):
         tv_stream.refill(store, client, iid, playlist, recipe, 'live', 'pending', items[7:11], 2)
-    assert len(store.charts.playlist_tracks_detail(playlist.id)) == 7
+    assert len(store.charts.playlist_tracks_detail(playlist.id)) == 11
     writes = len(client.added)
     lagging[0] = False
     recipe = store.playlist_recipes.get_recipe(playlist.playlist_scope_id)
@@ -124,18 +133,11 @@ def test_pending_append_is_confirmed_later_without_replaying_it(store, stream, m
     monkeypatch.setattr(client, 'get_playlist', read)
     original_create = client.create_playlist
     for failure in ('partial', 'create'):
-        calls = []
         selected = items[20:32]
         lagging[0] = True
 
         def partial(pid, videos, **kwargs):
-            calls.append(list(videos))
-            if len(videos) > 1 or videos == [selected[1]['video_id']]:
-                return {'status': 'STATUS_FAILED'}
-            result = add(pid, videos, **kwargs)
-            if videos == [selected[2]['video_id']]:
-                raise ConnectionError('second successful addition lost its receipt')
-            return result
+            return {'status': 'STATUS_FAILED'}
 
         def partial_read(pid, limit=None):
             result = read(pid, limit)
@@ -151,32 +153,126 @@ def test_pending_append_is_confirmed_later_without_replaying_it(store, stream, m
         with pytest.raises(tv_stream.PendingTV):
             tv_launch.start(store, {iid: client}, failure, selected, 10)
         retained = store.tv.launch(failure)
-        count = (len(client.created), len(client.added))
+        local = [playlist for playlist in store.playlists.get_playlists()
+                 if playlist.playlist_scope_id.endswith('tv:' + failure)]
+        assert len(local) == 1 and local[0].track_count == len(selected)
+        created = len(client.created)
         with pytest.raises(tv_stream.PendingTV):
             tv_launch.start(store, {iid: client}, failure, items[40:52], 11)
-        assert store.tv.launch(failure) == retained
-        assert (len(client.created), len(client.added)) == count
+        assert len(client.created) == created
+        assert store.playlists.get_playlist(local[0].id).track_count == len(selected)
         lagging[0] = False
-        if failure == 'partial':
-            assert retained['outcome'] == {
-                'confirmed': [selected[0]['video_id']], 'rejected': [selected[1]['video_id']],
-                'uncertain': [selected[2]['video_id']], 'unattempted': [t['video_id'] for t in selected[3:]]}
-            pid, token = tv_launch.start(store, {iid: client}, failure, [], 12)
-            assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [
-                selected[0]['video_id'], selected[2]['video_id']]
-            assert tv_launch.start(store, {iid: client}, failure, [], 13) == (pid, token)
-        else:
-            assert retained['provider_playlist_id'] is None
-            with pytest.raises(tv_stream.PendingTV):
-                tv_launch.start(store, {iid: client}, failure, [], 12)
-        assert (len(client.created), len(client.added)) == count
+        monkeypatch.setattr(client, 'add_playlist_items', add)
+        pid, token = tv_launch.start(store, {iid: client}, failure, [], 12)
+        assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [
+            t['video_id'] for t in selected]
+        assert tv_launch.start(store, {iid: client}, failure, [], 13) == (pid, token)
+        assert len(client.created) == created
+        assert [t['videoId'] for t in client._tracks[store.playlists.get_playlist(pid).provider_playlist_id]] == [
+            t['video_id'] for t in selected]
     # A separate explicit session keeps its own request, without rebinding the
     # unknown-create intent or repeating its provider call.
     monkeypatch.setattr(client, 'create_playlist', original_create)
     pid, _ = tv_launch.start(store, {iid: client}, 'intentional-new-session', items[40:52], 14)
     assert len(store.charts.playlist_tracks_detail(pid)) == 12
-    assert store.tv.launch('create')['provider_playlist_id'] is None
-    assert store.tv.launch('create')['state'] == 'pending'
+    assert store.tv.launch('create')['state'] == 'complete'
+
+
+@pytest.mark.parametrize('published_prefix', [False, True])
+def test_prior_provider_first_launch_keeps_destination_and_fills_local_queue(
+        store, stream, published_prefix):
+    from yt_playlist.library import tv_launch
+
+    account, client, _playlist, _recipe, items = stream
+    selected = items[20:32]
+    request = 'prior-tv-launch'
+    stream_id = 'a' * 32
+    assert store.tv.begin_launch(request, account, stream_id, 20, selected, 10)
+    title = store.tv.launch(request)['title']
+    remote = client.create_playlist(title, 'prior TV launch')
+    client.add_playlist_items(remote, [item['video_id'] for item in selected[:4]])
+    store.tv.save_launch(request, destination=(remote, title))
+    previous = None
+    if published_prefix:
+        entries = store.playlists._video_entries(selected[:4])
+        previous = store.playlists.publish_playlist_snapshot(
+            account, remote, title, [entry[0] for entry in entries], 10,
+            expected_revision=store.playlists.playlist_revision(account, remote),
+            remote_items=[{'video_id': item['video_id'], 'handle': None}
+                          for item in selected[:4]])
+
+    playlist_id, token = tv_launch.start(store, {account: client}, request, [], 11)
+
+    saved = store.playlists.get_playlist(playlist_id)
+    assert previous is None or playlist_id == previous
+    assert saved.provider_playlist_id == remote and token == stream_id
+    assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(playlist_id)['entries']] == [
+        item['video_id'] for item in selected]
+    assert [item['videoId'] for item in client._tracks[remote]] == [item['video_id'] for item in selected]
+    assert tv_launch.start(store, {account: client}, request, [], 12) == (playlist_id, token)
+    assert len(client.created) == 2  # The fixture's earlier TV playlist plus this destination.
+
+
+def test_prior_completed_launch_without_local_row_adopts_its_remote_playlist(store, stream):
+    from yt_playlist.library import tv_launch
+
+    account, client, _playlist, _recipe, items = stream
+    selected = items[20:32]
+    request = 'prior-completed-tv'
+    stream_id = 'b' * 32
+    assert store.tv.begin_launch(request, account, stream_id, 20, selected, 10)
+    title = store.tv.launch(request)['title']
+    remote = client.create_playlist(title, 'prior TV launch')
+    client.add_playlist_items(remote, [item['video_id'] for item in selected])
+    store.tv.save_launch(request, destination=(remote, title))
+    store.tv.complete_launch(request, [item['video_id'] for item in selected])
+
+    playlist_id, token = tv_launch.start(store, {account: client}, request, [], 11)
+
+    assert token == stream_id
+    assert store.playlists.get_playlist(playlist_id).provider_playlist_id == remote
+    assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(playlist_id)['entries']] == [
+        item['video_id'] for item in selected]
+    assert len(client.created) == 2
+
+
+@pytest.mark.parametrize('recover_remote', [False, True])
+def test_generated_tv_recovery_does_not_save_sources_as_spotify_imports(store, stream, recover_remote):
+    from yt_playlist.library import tv_launch
+    from yt_playlist.repos.recording_library import RECORDINGS_SQL
+
+    account, client, _playlist, _recipe, items = stream
+    selected = items[20:32]
+    # Merely observing a recommendation is not a deliberate Library save.
+    entries = store.playlists._video_entries(selected)
+    recordings = {entry[1] for entry in entries}
+
+    def library_recordings():
+        return {row['recording_id'] for row in store.conn.execute(RECORDINGS_SQL)}
+
+    assert not recordings & library_recordings()
+    request = 'review-tv-source-membership'
+    if recover_remote:
+        assert store.tv.begin_launch(request, account, 'c' * 32, 20, selected, 10)
+        title = store.tv.launch(request)['title']
+        remote = client.create_playlist(title, 'interrupted TV launch')
+        client.add_playlist_items(remote, [item['video_id'] for item in selected[:4]])
+        store.tv.save_launch(request, destination=(remote, title))
+
+    playlist_id, _token = tv_launch.start(store, {account: client}, request, selected, 11)
+
+    assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(playlist_id)['entries']] == [
+        item['video_id'] for item in selected]
+    sources = [dict(row) for row in store.conn.execute(
+        'SELECT video_id,library_origin FROM track_sources WHERE video_id IN (' +
+        ','.join('?' for _ in selected) + ')', [item['video_id'] for item in selected])]
+    assert all(source['library_origin'] != 'spotify_import' for source in sources), sources
+    if recover_remote:
+        # The existing remote snapshot reader owns the prefix's observed
+        # membership. Completing the generated queue must not save the rest.
+        assert recordings & library_recordings() == {entry[1] for entry in entries[:4]}
+    else:
+        assert not recordings & library_recordings()
 
 
 @pytest.mark.parametrize('rollover', ['saved', 'full'])
@@ -261,10 +357,8 @@ def test_refill_route_uses_playlist_account_and_confirmed_videos(store, stream, 
     excluded = [t['video_id'] for t in items[:7]]
     next_video = tv.queue(store, 2, exclude=excluded)[0]
     if mark_unavailable:
-        video_id = next_video['video_id']
-        store.tracks.upsert_track(video_id, next_video['title'], next_video['artist'], library=False)
-        with store.conn:
-            store.conn.execute('UPDATE track_sources SET available=0 WHERE video_id=?', (video_id,))
+        store.tracks.observe_track_entry(next_video['video_id'], next_video['title'], next_video['artist'],
+                                        available=False)
     app = create_app(store, lambda: {other: wrong, iid: client}, now_fn=lambda: 2)
     with TestClient(app, base_url='http://127.0.0.1') as web:
         data = {'request_id': 'next', 'stream': 'live', 'exclude': json.dumps(excluded)}

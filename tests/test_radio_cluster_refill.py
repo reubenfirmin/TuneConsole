@@ -5,7 +5,7 @@ import pytest
 from tests.derived_rating_support import remove_rating, seed_dislike
 
 from yt_playlist.rec import embedding_vectors, radio_tuning
-from yt_playlist.core.model_state import RecordingModelUpdate
+from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.rec.radio_candidates import CLUSTER_POOL_LIMIT, RadioCandidates
 from tests.test_radio_catalog import catalog_track, seed, seed_catalog
 from tests.musical_support import publish_intensities
@@ -14,6 +14,7 @@ from tests.recommendation_support import publish_bundles
 from tests.radio_candidate_support import intensity_inputs
 from tests.radio_timing_support import radio_costs
 from yt_playlist.core.db_writes import atomic_write
+from yt_playlist.repos import live_group_queries
 
 
 @pytest.fixture(autouse=True)
@@ -25,9 +26,21 @@ def indexed(store, seed, count=110, *, mixed=False, home=True):
     with atomic_write(store):
         tracks = [catalog_track(store, f'cluster-{i}', label='Indie Rock' if mixed and i % 2 else seed['genre'])[0]
                   for i in range(count)]
-    publish_bundles(store, {
-        '1': {'wheelhouse': [seed] if home else []}, '_radio': {'generation': None, 'space': '',
-        'members': {'1': [seed['key'], *[track['key'] for track in tracks]]}}})
+    keys = [seed['key'], *[track['key'] for track in tracks]]
+    # The seed fixture already published a live group. Admit the added Library
+    # recordings to that same stable identity, as a current membership change.
+    with atomic_write(store):
+        live_group_queries.ensure_scoped_rows(store.conn)
+        group_id = store.conn.execute('''SELECT m.group_id FROM group_members m
+            JOIN recordings r ON r.id=m.recording_id WHERE r.identity_key=?''',
+            (seed['key'],)).fetchone()[0]
+        store.conn.execute('''UPDATE group_members SET group_id=?
+            WHERE group_id IS NULL AND recording_id IN
+                (SELECT id FROM recordings WHERE identity_key IN (
+                    ''' + ','.join('?' for _ in tracks) + '))',
+            (group_id, *(track['key'] for track in tracks)))
+    publish_bundles(store, {'all': {'wheelhouse': [seed] if home else []},
+                            '_radio': {'generation': None, 'space': '', 'members': {'all': keys}}})
     return tracks
 
 
@@ -143,7 +156,7 @@ def test_themed_streams_pin_the_playing_genre_inside_mixed_clusters(refill_libra
     c = RadioCandidates(store, 1000, {**radio_tuning.DEFAULTS, 'theme': 1})
     directions = RadioDirections(c, seed)
     directions.update([seed], [], 0)
-    assert len(directions.public([])) == 4
+    assert len(directions.public([], transition=0)) == 4
     assert all(len(branch['tracks']) == 6 for branch in directions.slots)
     assert all(t['genre'] == seed['genre'] for branch in directions.slots for t in branch['tracks'])
     first = [dict(branch) for branch in directions.slots]

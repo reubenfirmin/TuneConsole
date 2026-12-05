@@ -40,7 +40,7 @@ music tabs without reloading playing or partially played media.
 Playback attribution uses the actual player's video/playlist IDs, never the address
 bar. Metadata and account verification are separate from presence. Stale/mismatched
 credits cannot create a recording or update its metadata/rating. Unknown accounts
-cannot record listening. Verified known uploads can supply exact play observations
+cannot record listening. Verified known YouTube videos can supply exact play observations
 under the compatible protocol's narrower metadata rules.
 
 One audible, unmuted music tab owns controls and observations. Playback launches and
@@ -64,6 +64,12 @@ rechecking song, account, expiry and cancellation before any click. A lost reply
 unconfirmed click ends recovery. Dislike-and-skip confirms the thumb before advancing
 and avoids a second skip after uncertain delivery. API rating success remains independent
 of native control reconciliation.
+
+Play and Next commands dispatch without waiting for a playback acknowledgement.
+The extension validates the current account and exact playlist occurrence before
+Next. Its independent playback observations update Now Playing and the saved
+queues. The extension also owns a native playlist boundary held during a stream
+edit; the app must never start a second Play because that observation is delayed.
 
 ## Audio collection
 
@@ -172,6 +178,10 @@ An unconfirmed change gets at most three refresh attempts eight seconds apart. A
 adoption, refresh visible rows once; routine polls do not repeatedly navigate. Explicit
 song Play dispatches after its saved occurrence is confirmed, before removing old
 upcoming songs. Checkpoints preserve cleanup history without replaying playback commands.
+When a confirmed stream change has not reached the loaded queue, the companion
+selects its saved successor through Music's normal watch endpoint at the current
+media's end. It retains the same player and playlist; local successors remain
+with the shared app player.
 
 In the YouTube Music page's DevTools console:
 
@@ -198,12 +208,12 @@ and request headers; routine activity stays quiet.
 
 | Boundary | Contract |
 | --- | --- |
-| MAIN to isolated | Same-window `__tcNow`/`__tcPlayer`, sensor protocol 4 and compatible revisions; separate `videoVerified`/`metadataVerified`. `__tcCuration` carries bounded observed requests. |
+| MAIN to isolated | Same-window `__tcNow`/`__tcPlayer`, sensor protocol 4 and compatible revisions; separate `videoVerified`/`metadataVerified`. A native playing frame marks `newQueueStart` only after a trusted playing event and same-song player clock reset. `__tcCuration` carries bounded observed requests. |
 | Isolated to MAIN | `__tcSensorProbe: {version, id}`; fresh sample echoes `__tcSensorProbeId`. Health/control checks use this handshake. |
 | Worker to isolated | `sensor-ping` reports receiver/MAIN revisions and bounded diagnostics; `main: false` checks fetch readiness. `fetch` returns status/body/timezone. |
 | Isolated to worker | `play`, `now-heartbeat` and `pevent`; resolve tab ownership before forwarding. |
 | Local bridge | `/bridge/ws`, authenticated extension origin. Requests `{id,url,method,body}` return `{id,status,body,timeZone?}`. `{ping:1}` is keepalive. |
-| Controls | `navigate`, acknowledged `rate`/`next`/`radio-session` (legacy `playlist-session-poc`), `playpause`, `pause`, `ensure-playing`, deferred `refresh-view` and `resync-now`. |
+| Controls | Dispatch-only `navigate`, `next`, and selected-stream `radio-session`; maintenance reads use acknowledged `radio-session`. Also acknowledged: `rate`, `playpause`, `pause`, `ensure-playing`; deferred: `refresh-view` and `resync-now`. |
 | Native reconciliation | `ratingId`/absolute `expiresAt`, `cancel-rating`, then one pending and one terminal `rating-reconciliation` frame. Revalidate player/account immediately before a click. |
 | Radio companion | `__tcRadioSession.update({playlist,videoIds,refresh})` reports native/page adoption and borrows the existing playback tab owner. |
 | Public site | Exact-origin `local-player-status` and `open-local-player` only. |

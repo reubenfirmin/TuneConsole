@@ -6,13 +6,39 @@ import subprocess
 import pytest
 
 
+_BROWSER_APIS = r'''
+// These single-document checks use the real controller with browser storage and
+// an exclusive Web Lock held until its callback settles.
+function browserApis() {
+  const saved = new Map(), locks = new Set();
+  window.localStorage = global.localStorage = {
+    get length() { return saved.size; },
+    key: index => [...saved.keys()][index] ?? null,
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, String(value)),
+    removeItem: key => saved.delete(key),
+  };
+  window.navigator = {locks: {async request(name, options, callback) {
+    await Promise.resolve();
+    if (locks.has(name)) return callback(null);
+    locks.add(name);
+    try { return await callback({name}); }
+    finally { locks.delete(name); }
+  }}};
+}
+// No second document participates in these checks. Avoid a Node channel keeping
+// the subprocess alive after the mounted player and its timers are destroyed.
+global.BroadcastChannel = class extends EventTarget { postMessage() {} };
+'''
+
+
 @pytest.mark.parametrize('pending_work', ['takeover', 'resume', 'select', 'retry', 'ready', 'api', 'start', 'open'])
 @pytest.mark.parametrize('rejected', [False, True])
 def test_audio_release_revokes_pending_tv_work_and_allows_explicit_resume(pending_work, rejected):
     node = shutil.which('node')
     if not node:
         pytest.skip('node is required for JS behavior checks')
-    script = r'''
+    script = _BROWSER_APIS + r'''
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -20,8 +46,10 @@ const [work, rejected] = process.argv.slice(1);
 const pending = [], calls = [];
 let mounted, scriptTag;
 const flush = () => new Promise(setImmediate);
-global.window = {dispatchEvent() {}};
+global.window = new EventTarget();
+browserApis();
 global.document = {
+  addEventListener() {},
   body: {classList: {toggle() {}}},
   createElement() { return {remove() {}}; },
   head: {append(script) { scriptTag = script; }},
@@ -38,14 +66,17 @@ const api = {Player: class {
   destroy() { calls.push(['destroy']); }
 }};
 if (work !== 'api') window.YT = api;
-global.fetch = url => url.endsWith('/refill') ? Promise.resolve({status: 202, json: async () => ({preparing: true})}) :
-  url.endsWith('/event') ? Promise.resolve({ok: true}) :
+global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({active: false})) :
+  url.endsWith('/refill') ? Promise.resolve(Response.json({preparing: true}, {status: 202})) :
+  url.endsWith('/event') ? Promise.resolve(Response.json({ok: true})) :
   new Promise(resolve => pending.push({url, resolve}));
 function respond(payload, ok = true) {
   assert.equal(pending.length, 1, 'one actual pending request');
-  pending.shift().resolve({ok, json: async () => payload});
+  pending.shift().resolve(Response.json(payload, {status: ok ? 200 : 503}));
 }
-vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/tv.js', 'utf8'));
+for (const file of ['playback-controller.js', 'tv.js']) {
+  vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
+}
 const model = tvHome();
 model.$refs = {player: {replaceChildren() {}}}; model.$nextTick = () => {};
 global.ResizeObserver = class { observe() {} disconnect() {} };
@@ -65,6 +96,7 @@ try {
       calls.length = 0;
       if (work === 'retry') mounted.options.events.onError({data: 5, target: mounted});
       else operation = work === 'resume' ? model.resume() : model.select(1);
+      await flush();
     }
   }
   window.tvPlaybackControls.release();
@@ -96,7 +128,7 @@ try {
       'release must preserve the mounted player and its callbacks');
     operation = model.resume();
   }
-  respond({ok: true}); await operation; await flush();
+  await flush(); respond({ok: true}); await operation; await flush();
   assert.equal(window.tvPlaybackControls.active(), true);
   assert.equal(model.playing, true, 'the retained state callback must still work');
   assert.equal(mounted.id, model.current.video_id, 'resuming a cancelled selection loads the selected video');
@@ -113,14 +145,14 @@ def test_delayed_player_events_cannot_reclaim_audio_but_native_play_after_pause_
     node = shutil.which('node')
     if not node:
         pytest.skip('node is required for JS behavior checks')
-    script = r'''
+    script = _BROWSER_APIS + r'''
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 const pending = [], calls = [];
 let mounted;
 const flush = () => new Promise(setImmediate);
-global.window = {dispatchEvent() {}, YT: {Player: class {
+global.window = Object.assign(new EventTarget(), {YT: {Player: class {
   constructor(mount, options) {
     this.options = options; mounted = this;
     queueMicrotask(() => options.events.onReady({target: this}));
@@ -128,13 +160,17 @@ global.window = {dispatchEvent() {}, YT: {Player: class {
   playVideo() { calls.push('play'); }
   pauseVideo() { calls.push('pause'); }
   destroy() {}
-}}};
-global.document = {body: {classList: {toggle() {}}}, createElement() { return {}; }};
+}}});
+browserApis();
+global.document = {addEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
 global.location = {origin: 'http://127.0.0.1'};
-global.fetch = url => url.endsWith('/refill') ? Promise.resolve({status: 202, json: async () => ({preparing: true})}) :
-  url.endsWith('/event') ? Promise.resolve({ok: true}) :
+global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({active: false})) :
+  url.endsWith('/refill') ? Promise.resolve(Response.json({preparing: true}, {status: 202})) :
+  url.endsWith('/event') ? Promise.resolve(Response.json({ok: true})) :
   new Promise(resolve => pending.push(resolve));
-vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/tv.js', 'utf8'));
+for (const file of ['playback-controller.js', 'tv.js']) {
+  vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
+}
 const model = tvHome();
 model.$refs = {player: {replaceChildren() {}}}; model.$nextTick = () => {};
 global.ResizeObserver = class { observe() {} disconnect() {} };
@@ -171,14 +207,14 @@ def test_already_paused_native_play_reacquires_without_an_extra_pause_acknowledg
     node = shutil.which('node')
     if not node:
         pytest.skip('node is required for JS behavior checks')
-    script = r'''
+    script = _BROWSER_APIS + r'''
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 const pending = [], calls = [];
 let mounted;
 const flush = () => new Promise(setImmediate);
-global.window = {dispatchEvent() {}, YT: {Player: class {
+global.window = Object.assign(new EventTarget(), {YT: {Player: class {
   constructor(mount, options) {
     this.options = options; this.state = 2; mounted = this;
     queueMicrotask(() => options.events.onReady({target: this}));
@@ -187,12 +223,16 @@ global.window = {dispatchEvent() {}, YT: {Player: class {
   pauseVideo() { calls.push('pause'); } // already paused: no new callback
   getPlayerState() { return this.state; }
   destroy() {}
-}}};
-global.document = {body: {classList: {toggle() {}}}, createElement() { return {}; }};
+}}});
+browserApis();
+global.document = {addEventListener() {}, body: {classList: {toggle() {}}}, createElement() { return {}; }};
 global.location = {origin: 'http://127.0.0.1'};
-global.fetch = url => url.endsWith('/event') ? Promise.resolve({ok: true}) :
+global.fetch = url => url === '/radio/status' ? Promise.resolve(Response.json({active: false})) :
+  url.endsWith('/event') ? Promise.resolve(Response.json({ok: true})) :
   new Promise(resolve => pending.push(resolve));
-vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/tv.js', 'utf8'));
+for (const file of ['playback-controller.js', 'tv.js']) {
+  vm.runInThisContext(fs.readFileSync('src/yt_playlist/web/static/' + file, 'utf8'));
+}
 const model = tvHome();
 model.$refs = {player: {replaceChildren() {}}}; model.$nextTick = () => {};
 global.ResizeObserver = class { observe() {} disconnect() {} };
@@ -220,13 +260,14 @@ def test_native_audio_reclaims_tv_only_after_the_confirmed_takeover():
     node = shutil.which('node')
     if not node:
         pytest.skip('node is required for JS behavior checks')
-    script = r'''
+    script = _BROWSER_APIS + r'''
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 let now = 90, respond, mounted;
 const calls = [], flush = () => new Promise(setImmediate);
 global.window = new EventTarget();
+browserApis();
 window.performance = {now: () => now};
 global.document = new EventTarget();
 Object.assign(document, {readyState: 'loading', getElementById: () => null,
@@ -251,6 +292,7 @@ window.YT = {Player: class {
 }};
 const root = 'src/yt_playlist/web/static/';
 vm.runInThisContext(fs.readFileSync(root + 'playback-status.js', 'utf8'));
+vm.runInThisContext(fs.readFileSync(root + 'playback-controller.js', 'utf8'));
 vm.runInThisContext(fs.readFileSync(root + 'tv.js', 'utf8'));
 const model = tvHome();
 model.$refs = {player: {replaceChildren() {}}}; model.$nextTick = () => {};

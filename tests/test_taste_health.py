@@ -36,7 +36,7 @@ def test_health_panel_separates_spotify_history_and_explains_effects(store):
     assert 'Spotify listening history' in response.text
     assert '1 timestamped plays across 1 library tracks' in response.text
     assert 'gradually update saved taste preferences' in response.text
-    assert 'Manage or remove Spotify history' in response.text
+    assert 'Import Spotify history' in response.text
 
 
 def test_health_panel_shows_graduation_counts(store):
@@ -46,7 +46,7 @@ def test_health_panel_shows_graduation_counts(store):
                              source=rec_params.get_param(store, "source_w_vibe"), source_label="vibe")
     r = _client(store).get("/taste/recall")
     assert r.status_code == 200
-    assert "Saved preference updates" in r.text and "Mood choices" in r.text
+    assert "Saved preference updates" in r.text and "More/less requests" in r.text
 
 
 def test_health_panel_explains_unknown_historical_play_provenance(store):
@@ -92,6 +92,6 @@ def test_health_checks_show_zero_scores_and_explain_samples(store, monkeypatch):
 def test_health_summary_does_not_treat_missing_variety_as_focused_taste(store):
     html = _client(store).get("/taste/model-status").text
     assert "No track similarity model has been built yet" in html
-    assert "Needs listening to genre-tagged tracks" in html
-    assert "not model quality" in html
+    assert "0 of 0 Library recordings have a genre tag" in html
+    assert "focused" not in html.lower()
     assert "/100" not in html

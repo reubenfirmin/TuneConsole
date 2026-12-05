@@ -6,17 +6,14 @@ recommendation-retirement and album-feedback-outbox integration owners.
 from contextlib import contextmanager
 import logging
 import sqlite3
-from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkBudgetExceeded
-from yt_playlist.library import group_lifetimes
-from yt_playlist.rec import choice_evidence, group_roots
+from yt_playlist.rec import choice_evidence
 from yt_playlist.rec.retention_maintenance import Retention
-from yt_playlist.repos import compact_group_publication, group_retention, recommendation_publication
 
 
 class NoDatabase:
@@ -48,9 +45,10 @@ def test_maintenance_dispatch_uses_repositories_and_keeps_independent_retries(no
 
     def execute(name, target, *args, **kwargs):
         dispatched.append(name)
-        if name in ('derived history retirement', 'unused recommendation policies'):
-            # These distinct policy services have their own repository-double
-            # owners below; execute all five maintenance callbacks here.
+        if name == 'Vibe prediction accuracy':
+            return SimpleNamespace(pending=False)
+        if name in ('derived history retirement', 'served evidence retention'):
+            # These services have their own repository-double owners below.
             return {'pending': False}
         return target(*args, **kwargs)
 
@@ -61,15 +59,16 @@ def test_maintenance_dispatch_uses_repositories_and_keeps_independent_retries(no
     runtime = retention.progress['runtime history retirement']
     assert files.failures == 1 and files.pending
     assert runtime.pending and not runtime.failures
-    assert len(dispatched) == 7
+    assert dispatched[0] == 'Vibe prediction accuracy'
+    assert len(dispatched) == 8
     for method in methods:
         getattr(store.retention, method).assert_called_once_with(123)
 
     clock[0] = 104
-    assert retention.run() == 105 and len(dispatched) == 7
+    assert retention.run() == 105 and len(dispatched) == 8
     clock[0] = 105
     assert retention.run() == 400
-    assert dispatched[7:] == ['managed file lifecycle', 'runtime history retirement']
+    assert dispatched[8:] == ['managed file lifecycle', 'runtime history retirement']
     assert files.result == 2 and not files.failures and not files.pending
     assert not runtime.pending and not runtime.failures
     assert files.retry_at == runtime.retry_at == 405
@@ -120,62 +119,7 @@ def test_gc_dispatch_uses_recovery_repository_and_resumes_daily_cadence(no_sqlit
     assert not worker.work.active
 
 
-def test_recommendation_retention_checkpoints_each_bounded_repository_turn(
-        no_sqlite, monkeypatch, tmp_path):
-    store = NoDatabase()
-    store._db_path = tmp_path / 'never-opened.sqlite'
-    store._lock = RLock()
-    store.recommendations = Mock(spec=['checkpoint_retirement', 'cleanup_generations', 'cleanup_pools'])
-    store.taste_groups = Mock(spec=['cleanup_builds', 'retire_history'])
-    store.taste_groups.cleanup_builds.return_value = False
-    store.taste_groups.retire_history.return_value = False
-    store.group_evidence = Mock(spec=[
-        'collect_unpublished_mixes', 'output_collector', 'collect_output_files'])
-    store.group_evidence.collect_output_files.return_value = SimpleNamespace(
-        files=0, byte_size=0, checked=1, blocked=False, pending=False)
-    events = []
-    clock = [0.0]
-    monkeypatch.setattr(group_lifetimes, 'time', SimpleNamespace(monotonic=Mock(side_effect=lambda: clock[0])))
-
-    def generation_turn(*, checkpoint):
-        assert checkpoint is False
-        events.append('generations')
-        clock[0] += 1
-        return SimpleNamespace(rows=3, generations=1, pools=0)
-
-    def pool_turn(*, checkpoint):
-        assert checkpoint is False
-        events.append('pools')
-        return None
-
-    store.recommendations.checkpoint_retirement.side_effect = lambda: events.append('checkpoint')
-    store.recommendations.cleanup_generations.side_effect = generation_turn
-    store.recommendations.cleanup_pools.side_effect = pool_turn
-    # OS lifetime-file reaping is a separate integration obligation.
-    def reap(value):
-        clock[0] += 1
-
-    reaper = Mock(side_effect=reap)
-    monkeypatch.setattr(group_lifetimes, 'reap_pending', reaper)
-    store.taste_groups.cleanup_builds.side_effect = [True, False]
-
-    result = group_roots.maintain_retention(store)
-
-    assert result['pending'] and result['recommendation_rows'] == 3
-    assert result['generations'] == 1 and result['pools'] == 0
-    assert events == ['generations', 'checkpoint', 'pools', 'checkpoint']
-    assert result['group_steps'] == 1
-    assert store.taste_groups.cleanup_builds.call_count == 1
-    assert store.recommendations.checkpoint_retirement.call_count == 2
-    assert not store._retention_lock.locked()
-    assert not store._db_path.exists()
-    reaper.assert_called_once_with(store)
-    assert group_lifetimes.time.monotonic.called
-
-
 def test_evidence_retention_enters_repository_protection_at_final_deletion(no_sqlite, monkeypatch):
-    from yt_playlist.rec import home_cache
-
     store = NoDatabase()
     store.choice_capture = Mock(spec=['artifacts', 'opportunities'])
     store.choice_capture.artifacts.return_value = {'inventory-artifact'}
@@ -190,11 +134,12 @@ def test_evidence_retention_enters_repository_protection_at_final_deletion(no_sq
     cache_reads = []
 
     def cached(owner, surface):
-        assert owner is reader and surface in home_cache.SURFACES
+        assert owner is reader and surface == 'album_prepared'
         cache_reads.append(surface)
-        return {'choice_context': {'artifact': surface + '-artifact'}}
+        return {'context': {'artifact': surface + '-artifact'}}
 
-    monkeypatch.setattr(home_cache, 'read', cached)
+    reader.rec_proposals.get_proposals.side_effect = lambda surface: (cached(reader, surface)
+        if surface == 'album_prepared' else {})
     reader.radio_checkpoints = Mock(load=Mock(return_value=({}, 0)))
     reading = []
 
@@ -228,8 +173,7 @@ def test_evidence_retention_enters_repository_protection_at_final_deletion(no_sq
 
     def maintain(cutoff, *, pending_protection, **options):
         assert not events and not reading
-        assert options['protected_artifacts'] == {'inventory-artifact'} | {
-            surface + '-artifact' for surface in home_cache.SURFACES}
+        assert options['protected_artifacts'] == {'inventory-artifact', 'album_prepared-artifact'}
         assert options['protected_opportunities'] == {'inventory-opportunity'}
         with pending_protection() as (artifacts, opportunities):
             assert artifacts == {'late-artifact'} and opportunities == {'late-opportunity'}
@@ -240,5 +184,5 @@ def test_evidence_retention_enters_repository_protection_at_final_deletion(no_sq
 
     assert choice_evidence._maintain_storage(store, 1_800_000_000) == {'retained': 1}
     assert events == ['protected', 'final pin check and deletion', 'released']
-    assert cache_reads == ['home_prepared', 'home_tuned', 'home_choice']
+    assert cache_reads == ['album_prepared']
     store.album_feedback.protection.assert_called_once_with(store.choice_capture)

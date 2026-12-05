@@ -1,6 +1,5 @@
 """Provider retry and refresh decisions use mocked persistence."""
 from contextlib import contextmanager, nullcontext
-from sqlite3 import IntegrityError
 from types import SimpleNamespace
 from unittest.mock import call, create_autospec
 
@@ -10,12 +9,10 @@ from tests.repository_mock_support import no_database
 from yt_playlist.controllers.enrichment_state import EnrichmentState, RECONCILE_BATCH
 from yt_playlist.controllers.enrichment import Enrichment
 from yt_playlist.controllers.metadata_choices import MetadataChoices
-from yt_playlist.controllers.metadata_deliveries import MetadataDeliveries
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.metadata_delivery_files import MetadataDeliveryFiles
 from yt_playlist.core.metadata_runtime_files import RuntimeMetadataFiles
-from yt_playlist.core.metadata_observations import MetadataObservation, SubjectChanged
-from yt_playlist.core.metadata_contract import Capture, ALTERNATIVE_SECONDS
+from yt_playlist.repos.metadata_observations import MetadataObservation, SubjectChanged
+from yt_playlist.core.metadata_contract import Capture
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core import native_metadata_policy as native
 from yt_playlist.repos.enrichment_state import EnrichmentStateRepo
@@ -42,12 +39,12 @@ def state():
     repo.reserve_file.return_value = 257
     repo.integration_cooldown.return_value = None
     repo.artwork_state.return_value = None
-    repo.configuration_inputs.return_value = {'runtime': False, 'last_attempt': 20, 'configuration': {}, 'frontiers': {}}
+    repo.configuration_inputs.return_value = {'runtime': True, 'configuration': {}, 'frontiers': {}}
     repo.provider_refresh_pending.return_value = False
     repo.missing_provider_coverage.return_value = []
+    repo.missing_provider_coverages.side_effect = lambda providers, **kwargs: {name: [] for name in providers}
     files = create_autospec(RuntimeMetadataFiles, instance=True, spec_set=True)
-    deliveries = create_autospec(MetadataDeliveryFiles, instance=True, spec_set=True)
-    files.retained.side_effect = deliveries.retained.side_effect = nullcontext
+    files.retained.side_effect = nullcontext
     @contextmanager
     def write_reserved(records):
         assert not writing, 'Publish files after committing their reservations'
@@ -55,17 +52,15 @@ def state():
         assert not writing, 'Release file leases after the head transaction'
 
     files.write_reserved.side_effect = write_reserved
-    for port in (files, deliveries):
-        def read(*args, _port=port, **kwargs):
-            assert not writing, 'Read detached file references before taking the SQL writer'
-            return _port.read.return_value
-        port.read.side_effect = read
+    def read(*args, **kwargs):
+        assert not writing, 'Read detached file references before taking the SQL writer'
+        return files.read.return_value
+    files.read.side_effect = read
     files.delete_reserved.return_value = 0
-    repo.retire_expired_alternative_files.return_value = []
     repo.retire_file_revisions.return_value = []
-    return EnrichmentState(repo, create_autospec(MetadataChoices, instance=True, spec_set=True), files, deliveries,
-                           create_autospec(MetadataDeliveries, instance=True, spec_set=True),
-                           create_autospec(Enrichment, instance=True, spec_set=True), lambda: ['a', 'b'])
+    state = EnrichmentState(repo, create_autospec(MetadataChoices, instance=True, spec_set=True), files,
+                            create_autospec(Enrichment, instance=True, spec_set=True), lambda: ['a', 'b'])
+    return state
 
 
 @pytest.mark.parametrize(('previous', 'retry_after', 'failures', 'deadline'), [
@@ -83,6 +78,7 @@ def test_integration_outage_backoff_is_bounded_and_preserves_later_deadlines(sta
 
 @pytest.mark.parametrize(('previous', 'status', 'retry_in', 'failures', 'deadline'), [
     (None, 'retry', 0, 1, 160), ({'failures': 1}, 'retry', 0, 2, 220),
+    ({'failures': None}, 'retry', 0, 1, 160),
     ({'failures': 10}, 'retry', 0, 11, 1000), (None, 'retry', 2000, 1, 2100),
     ({'failures': 10}, 'found', 0, 0, 0), ({'failures': 10}, 'no_match', 0, 0, 0),
 ])
@@ -131,13 +127,17 @@ def test_provider_state_reads_retained_files_after_sql_without_a_reporting_trans
 
 
 @pytest.mark.parametrize('provider_id', [None, 3])
-def test_expired_or_unidentified_provider_keeps_completion_without_reading_alternatives(state, monkeypatch, provider_id):
+def test_old_answer_remains_available_when_provider_is_identified(state, monkeypatch, provider_id):
     monkeypatch.setattr('yt_playlist.controllers.enrichment_state.clock', lambda now: 7 * 86400 + 1)
     state.repository.provider_state_inputs.return_value = {'runtime': True, 'subject': None,
         'rows': [{'provider_id': provider_id, 'state': {'recording_id': 8, 'provider': 'a', 'at': 0, 'status': 'found'}}]}
-    assert state.enrichment_provider_state(8)['a']['fields'] == {}
+    state.files.read.return_value = {'fields': {'genre': 'Jazz'}}
+    assert state.enrichment_provider_state(8)['a']['fields'] == ({'genre': 'Jazz'} if provider_id else {})
     assert state.enrichment_provider_state(8)['a']['status'] == 'found'
-    state.files.read.assert_not_called()
+    if provider_id is None:
+        state.files.read.assert_not_called()
+    else:
+        state.files.read.assert_called_with('alternatives', (8, 3), 0., missing=True)
 
 
 def test_attempt_video_filter_uses_the_captured_input_without_reading_it_twice(state, monkeypatch):
@@ -149,30 +149,6 @@ def test_attempt_video_filter_uses_the_captured_input_without_reading_it_twice(s
     state.files.read.assert_called_once()
 
 
-def test_relational_provider_state_follows_each_fields_delivery_and_reads_shared_bytes_once(state):
-    first, second = ('first', 'digest', 5_000_000, 100), ('second', 'digest', 1_000_000, 100)
-    rows = [{'field': 'bpm', 'delivery_id': 10, 'reference': first},
-            {'field': 'gain', 'delivery_id': 10, 'reference': first},
-            {'field': 'genre', 'delivery_id': 11, 'reference': second}]
-    state.repository.provider_state_inputs.return_value = {'runtime': False,
-        'rows': [{'state': {'provider': 'a', 'status': 'retry'}, 'fields': {'deliveries': rows}}]}
-    bodies = {first: {'bpm': 120, 'gain': 2}, second: {'genre': 'Jazz'}}
-    state.delivery_files.read.side_effect = lambda ref: {'format': 'enrichment-result-1', 'fields': bodies[ref]}
-    assert state.enrichment_provider_state(8)['a']['fields'] == {'bpm': 120, 'gain': 2, 'genre': 'Jazz'}
-    assert state.delivery_files.read.call_args_list == [call(first), call(second)]
-    state.repository.state_transaction.assert_not_called()
-
-
-@pytest.mark.parametrize('size', [None, 8 * 1024 * 1024 + 1])
-def test_provider_state_rejects_unbounded_delivery_sizes_before_file_reads(state, size):
-    state.repository.provider_state_inputs.return_value = {'runtime': False,
-        'rows': [{'state': {'provider': 'a'}, 'fields': {'deliveries': [
-            {'field': 'bpm', 'delivery_id': 10, 'reference': ('file', 'digest', size, 100)}]}}]}
-    with pytest.raises(WorkBudgetExceeded):
-        state.enrichment_provider_state(8)
-    state.delivery_files.read.assert_not_called()
-
-
 @pytest.fixture
 def attempt_state(state):
     state.repository.attempt_context.return_value = {
@@ -180,7 +156,7 @@ def attempt_state(state):
         'recording_id': 8, 'cycle': 10, 'previous': None, 'provider_id': 3, 'attempt': None}
     state.repository.capture_inputs.return_value = {**state.repository.attempt_context.return_value['subject'],
         'layout': 'runtime', 'attempts': False}
-    state.repository.completion_inputs.return_value = None
+    state.repository.completion_inputs.return_value = {'states': {'rows': []}}
     return state
 
 
@@ -200,7 +176,7 @@ def test_attempt_backoff_resets_by_cycle_caps_delay_and_honors_provider_deadline
     assert (result['failures'], result['retry_at'], result['status']) == (failures, deadline, 'retry')
     document = state.files.write_reserved.call_args.args[0][0]['data']
     assert document['error'] == 'offline'
-    assert document['expires_at'] == 100 + ALTERNATIVE_SECONDS
+    assert 'expires_at' not in document
     state.repository.completion_inputs.assert_not_called()
 
 
@@ -250,8 +226,8 @@ def test_attempt_changed_during_file_publication_keeps_the_newer_state(attempt_s
 
 
 @pytest.mark.parametrize(('prior_entry', 'cycle', 'expected'), [
-    (7, 10, {'genre': 'Jazz', 'year': '1999', 'bpm': 120}),
-    (99, 10, {'genre': 'Jazz', 'bpm': 120}), (7, 9, {'bpm': 120}),
+    (7, 10, {'year': '1999', 'bpm': 120}),
+    (99, 10, {'bpm': 120}), (7, 9, {'bpm': 120}),
 ])
 def test_attempt_retains_only_same_cycle_fields_with_proven_item_scope(attempt_state, prior_entry, cycle, expected):
     state = attempt_state
@@ -272,7 +248,10 @@ def test_genre_refresh_and_configuration_reads_follow_the_committed_attempt(atte
         events.append('commit attempt')
 
     state.repository.state_transaction.side_effect = transaction
-    state.repository.completion_inputs.return_value = {'answers': {'b': 'Jazz'}}
+    state.repository.completion_inputs.return_value = {'states': {'subject': None, 'rows': [
+        {'provider_id': 3, 'state': {'recording_id': 8, 'provider': 'b', 'at': 90,
+                                    'status': 'found'}, 'file': None}]}}
+    state.files.read.return_value = {'fields': {'genre': 'Jazz'}}
     state.provider_order = lambda: events.append('read configuration') or ['a', 'b']
     state.repository.store_attempt.side_effect = lambda *args, **kwargs: events.append('store attempt')
     state.enrichment.refresh_genre.side_effect = lambda *args, **kwargs: events.append('select genre')
@@ -284,7 +263,7 @@ def test_genre_refresh_and_configuration_reads_follow_the_committed_attempt(atte
 
 def test_genre_selection_failure_keeps_the_committed_attempt_and_pending_job(attempt_state):
     state = attempt_state
-    state.repository.completion_inputs.return_value = {'answers': {}}
+    state.repository.completion_inputs.return_value = {'states': {'rows': []}}
     state.enrichment.refresh_genre.side_effect = OSError('interrupted selection')
     with pytest.raises(OSError, match='interrupted selection'):
         state.record_enrichment_attempt('key', 'a', {}, now=100)
@@ -292,21 +271,8 @@ def test_genre_selection_failure_keeps_the_committed_attempt_and_pending_job(att
     state.repository.finish_provider_job.assert_not_called()
 
 
-@pytest.mark.parametrize('layout', ['legacy', 'evidence'])
-def test_unresolved_legacy_attempt_is_discarded_without_claiming_a_current_subject(state, layout):
-    state.repository.attempt_context.return_value = {'layout': layout, 'subject': None}
-    state.record_enrichment_attempt('missing', 'a', {}, now=100)
-    state.repository.store_attempt.assert_not_called()
-    state.repository.completion_inputs.assert_not_called()
-    state.repository.state_transaction.assert_not_called()
-    state.files.write_reserved.assert_not_called()
-    state.delivery_files.write_reserved.assert_not_called()
-
-
-@pytest.mark.parametrize('inputs', [{'layout': 'runtime', 'subject': None},
-                                  {'layout': 'evidence', 'subject': None, 'recording_id': 7}])
-def test_missing_current_subject_cannot_be_saved_as_legacy_evidence(state, inputs):
-    state.repository.attempt_context.return_value = inputs
+def test_missing_current_subject_cannot_be_saved_as_evidence(state):
+    state.repository.attempt_context.return_value = {'subject': None}
     with pytest.raises(ValueError, match='current catalog input'):
         state.record_enrichment_attempt('missing', 'a', {}, now=100)
     state.repository.store_attempt.assert_not_called()
@@ -320,40 +286,7 @@ def test_retry_report_composes_detached_rows_without_a_writer_or_provider_files(
         'retry_at': 20 if row else None, 'error': 'later' if row else ''}
     state.repository.state_transaction.assert_not_called()
     state.files.read.assert_not_called()
-    state.delivery_files.read.assert_not_called()
-
-
-def test_relational_result_capture_and_validation_finish_before_the_attempt_unit(attempt_state):
-    state, events = attempt_state, []
-    state.repository.attempt_context.return_value['layout'] = 'evidence'
-    state.repository.capture_inputs.return_value.update(layout='evidence', attempts=True)
-    state.choices.capture_result.side_effect = lambda *args, **kwargs: events.append('capture') or (15, {'genre': 16})
-    state.choices.result_evidence.side_effect = lambda *args, **kwargs: events.append('validate') or {'genre': 16}
-
-    @contextmanager
-    def transaction():
-        events.append('begin attempt')
-        yield
-
-    state.repository.state_transaction.side_effect = transaction
-    state.record_enrichment_attempt('key', 'a', {'genre': 'Jazz'}, now=100, run_id='run')
-    assert events == ['capture', 'validate', 'begin attempt']
-    assert state.repository.store_attempt.call_args.kwargs['observations'] == {'genre': 16}
-    state.choices.result_evidence.assert_called_once_with(7, 'a', 15, {'genre': 'Jazz'}, complete=True, run_id='run')
-
-
-@pytest.mark.parametrize(('old_status', 'rejected'), [('found', False), ('retry', True)])
-def test_relational_attempt_replay_cannot_replace_state_or_change_outcome(attempt_state, old_status, rejected):
-    state = attempt_state
-    state.repository.attempt_context.return_value.update(layout='evidence', attempt={'id': 10, 'status': old_status})
-    state.choices.result_evidence.return_value = {'genre': 16}
-    if rejected:
-        with pytest.raises(IntegrityError, match='cannot change its outcome'):
-            state.record_enrichment_attempt('key', 'a', {'genre': 'Jazz'}, delivery_id=15, now=100)
-    else:
-        state.record_enrichment_attempt('key', 'a', {'genre': 'Jazz'}, delivery_id=15, now=100)
-    state.repository.store_attempt.assert_not_called()
-    state.repository.completion_inputs.assert_not_called()
+    state.files.read.assert_not_called()
 
 
 @pytest.fixture
@@ -362,7 +295,7 @@ def expiry_state(state):
     state.repository.expiry_guard.side_effect = nullcontext
     state.repository.expiry_page.return_value = []
     state.files.collecting.side_effect = lambda: nullcontext(True)
-    state.files.expire_alternatives.return_value = 2, 7
+    state.repository.collect_orphan_alternatives.return_value = 2, 7
     state.files.prune_revisions.return_value = 1
     return state
 
@@ -378,7 +311,7 @@ def test_an_active_reader_defers_collection_without_taking_a_database_writer(exp
     state = expiry_state
     state.files.collecting.side_effect = lambda: nullcontext(False)
     assert state.expire_provider_alternatives(100) == 0
-    state.files.expire_alternatives.assert_not_called()
+    state.repository.collect_orphan_alternatives.assert_not_called()
     state.repository.state_transaction.assert_not_called()
 
 
@@ -398,40 +331,31 @@ def test_an_exhausted_recording_scan_restarts_after_one_hour(expiry_state):
     state.repository.store_expiry_cursor.assert_called_once_with(0, 3700)
 
 
-def test_expiry_updates_only_candidate_documents_and_keeps_current_native_revisions(expiry_state):
-    state, now = expiry_state, ALTERNATIVE_SECONDS + 100
+def test_collection_keeps_all_candidate_values_and_current_native_revisions(expiry_state):
+    state, now = expiry_state, 8 * 86400 + 100
     state.repository.expiry_page.return_value = [{'recording_id': 21,
         'conflicts': [{'id': 12, 'revision': 3, 'updated_at': now}],
         'sources': [{'source_key': 'native-key', 'revision': 5}]}]
-    expired = {'provider': 'old', 'value': 'Rock', 'at': 100}
-    current = {'provider': 'new', 'value': 'Jazz', 'at': 101}
-    state.files.read.return_value = {'candidates': [expired, current]}
-    events = []
-    state.files.write_reserved.side_effect = lambda records: events.append('file') or nullcontext()
-    state.repository.store_conflict_revision.side_effect = lambda *args, **kwargs: events.append('head')
     assert state.expire_provider_alternatives(now) == 4
-    record, = state.files.write_reserved.call_args.args[0]
-    assert (record['kind'], record['owner'], record['revision'], record['data']) == (
-        'conflicts', (12,), 4, {'candidates': [current]})
-    assert events == ['file', 'head']
-    state.repository.store_conflict_revision.assert_called_once_with(12, 4, expected_revision=3, file_record=record)
+    state.files.read.assert_not_called()
+    state.files.write_reserved.assert_not_called()
+    state.repository.store_conflict_revision.assert_not_called()
     assert state.files.prune_revisions.call_args_list == [
-        call('conflicts', (12,), (3, 4)), call('native', ('native-key',), (5,))]
+        call('conflicts', (12,), (3,)), call('native', ('native-key',), (5,))]
     state.repository.store_expiry_cursor.assert_called_once_with(21, 0)
     state.repository.store_attempt.assert_not_called()
     state.repository.finish_provider_job.assert_not_called()
 
 
-def test_failed_expiry_publication_preserves_the_previous_conflict_head(expiry_state):
+def test_failed_revision_collection_preserves_the_previous_conflict_head(expiry_state):
     state = expiry_state
     state.repository.expiry_page.return_value = [{'recording_id': 21, 'sources': [],
         'conflicts': [{'id': 12, 'revision': 3, 'updated_at': 0}]}]
-    state.files.read.return_value = {'candidates': [{'provider': 'old', 'value': 'Rock'}]}
-    state.files.write_reserved.side_effect = OSError('full')
+    state.files.prune_revisions.side_effect = OSError('full')
     with pytest.raises(OSError, match='full'):
-        state.expire_provider_alternatives(ALTERNATIVE_SECONDS)
+        state.expire_provider_alternatives(8 * 86400)
     state.repository.store_conflict_revision.assert_not_called()
-    state.files.prune_revisions.assert_not_called()
+    state.files.prune_revisions.assert_called_once_with('conflicts', (12,), (3,))
     state.repository.store_expiry_cursor.assert_not_called()
 
 
@@ -452,7 +376,6 @@ def test_native_result_checks_the_original_subject_before_publishing(native_stat
     with pytest.raises(SubjectChanged):
         state.record_metadata_observations(7, 'a', [native_observation()], run_id='run', now=10, expected_recording_id=9)
     state.files.publish.assert_not_called()
-    state.deliveries.record.assert_not_called()
     state.repository.state_transaction.assert_not_called()
 
 
@@ -461,7 +384,6 @@ def test_native_result_validates_the_entire_batch_before_any_delivery_or_source(
     with pytest.raises(ValueError, match='unit must be bounded text'):
         state.record_metadata_observations(7, 'a', [native_observation(), native_observation(unit=True)], run_id='run', now=10)
     state.files.publish.assert_not_called()
-    state.deliveries.record.assert_not_called()
     state.repository.state_transaction.assert_not_called()
 
 
@@ -471,7 +393,6 @@ def test_failed_native_file_publication_cannot_advance_the_source_or_freshness(n
     with pytest.raises(OSError, match='full'):
         state.record_metadata_observations(7, 'a', [native_observation()], run_id='run', now=10)
     state.repository.store_native_source.assert_not_called()
-    state.deliveries.record.assert_not_called()
 
 
 @pytest.mark.parametrize(('run', 'at', 'value', 'outcome'), [
@@ -497,35 +418,6 @@ def test_native_result_distinguishes_identical_new_deliveries_older_results_and_
         state.repository.store_native_source.assert_not_called()
 
 
-def test_native_delivery_is_committed_before_its_separate_source_unit(native_state):
-    state = native_state
-    state.repository.capture_inputs.return_value['layout'] = 'evidence'
-    state.repository.native_observation_inputs.return_value = {'existing': False, 'previous': None, 'source': False}
-    events = []
-
-    @contextmanager
-    def transaction():
-        events.append('begin source')
-        yield
-
-    state.repository.state_transaction.side_effect = transaction
-    state.deliveries.record.side_effect = lambda delivery: events.append('committed delivery') or 15
-    state.repository.store_native_observation.side_effect = RuntimeError('interrupted source')
-    with pytest.raises(RuntimeError, match='interrupted source'):
-        state.record_metadata_observations(7, 'a', [native_observation()], run_id='run', now=10)
-    assert events == ['committed delivery', 'begin source']
-    state.deliveries.record.assert_called_once()
-
-
-def test_native_delivery_replay_does_not_replace_a_newer_source_selection(native_state):
-    state = native_state
-    state.repository.capture_inputs.return_value['layout'] = 'evidence'
-    state.repository.native_observation_inputs.return_value = {'existing': True, 'previous': None, 'source': True}
-    state.record_metadata_observations(7, 'a', [native_observation()], run_id='old', now=10)
-    state.repository.store_native_observation.assert_not_called()
-    state.delivery_files.read.assert_not_called()
-
-
 @pytest.mark.parametrize(('after_id', 'limit'), [(-1, 1), (True, 1), (0, 0), (0, 513), (0, True)])
 def test_invalid_observation_page_never_reaches_sql_or_files(state, after_id, limit):
     with pytest.raises(ValueError):
@@ -535,13 +427,13 @@ def test_invalid_observation_page_never_reaches_sql_or_files(state, after_id, li
 
 
 def test_runtime_observation_pages_resume_inside_a_source_in_sorted_field_order(state):
-    state.repository.observation_inputs.return_value = {'layout': 'runtime', 'rows': [
-        {'cursor': 2, 'source_key': 'source', 'revision': 3, 'provider': 'a'}]}
+    state.repository.observation_inputs.return_value = {'rows': [
+        {'cursor': 2, 'source_key': '["a","recording","8"]', 'revision': 3, 'provider': 'a'}]}
     state.files.read.return_value = {'run_id': 'run', 'entry_id': 7, 'recording_id': 8, 'at': 10,
         'observations': {'mood_party': {'value': .2, 'provenance': {}},
                          'bpm': {'value': 120, 'provenance': {}}}}
-    page = state.metadata_observations('key', after_id=129, limit=1)
-    assert [(row['id'], row['field'], row['value']) for row in page] == [(130, 'mood_party', .2)]
+    page = state.metadata_observations('key', after_id=2 * (1 << 32) + 1, limit=1)
+    assert [(row['id'], row['field'], row['value']) for row in page] == [(2 * (1 << 32) + 2, 'mood_party', .2)]
     assert page[0]['delivery_id'] == 'run'
     state.repository.state_transaction.assert_not_called()
 
@@ -556,8 +448,9 @@ def test_runtime_observation_pages_resume_inside_a_source_in_sorted_field_order(
 def test_configuration_change_calculates_only_its_own_refresh_actions(state, previous, current, frontier, replace, clear, restart):
     state.repository.configuration_inputs.return_value.update(configuration={'a': previous} if previous else {}, frontiers={'a': frontier})
     state._configure_providers({'a': current})
-    state.repository.store_configuration_changes.assert_called_once_with([
-        dict(provider='a', current=current, replace=replace, clear=clear, restart=restart)], 20)
+    args = state.repository.store_configuration_changes.call_args.args
+    assert args[0] == [dict(provider='a', current=current, replace=replace, clear=clear, restart=restart)]
+    assert isinstance(args[1], int) and args[1] > 0
 
 
 def test_unchanged_configuration_does_not_acquire_a_writer(state):
@@ -568,26 +461,26 @@ def test_unchanged_configuration_does_not_acquire_a_writer(state):
     state.repository.store_configuration_changes.assert_not_called()
 
 
-@pytest.mark.parametrize('runtime', [False, True])
-def test_refresh_preserves_newer_retries_and_completed_results_and_keeps_dormant_jobs(state, runtime):
+def test_refresh_preserves_newer_retries_and_completed_results_and_keeps_dormant_jobs(state):
     current = {'fingerprint': 'new', 'status': 'available'}
-    frontier = {'cursor': 0, 'cutoff': 1000000 if runtime else 10, 'fingerprint': 'new', 'revision': 1}
+    frontier = {'cursor': 0, 'cutoff': 1000000, 'fingerprint': 'new', 'revision': 1}
     state.repository.provider_refresh_pending.return_value = True
     rows = [
         dict(id=1, first_enriched_at=1, at=1, status='found', last_attempt=10, completed_attempt=10),
         dict(id=2, first_enriched_at=1, at=2, status='retry', last_attempt=11, completed_attempt=10),
         dict(id=3, first_enriched_at=1, at=2, status='found', last_attempt=11, completed_attempt=11),
-        dict(id=4, first_enriched_at=None, at=None, status=None, last_attempt=0, completed_attempt=0)]
-    state.repository.refresh_inputs.return_value = dict(configuration=current, frontier=frontier, runtime=runtime, rows=rows)
+        dict(id=4, first_enriched_at=None, at=None, status=None, last_attempt=0, completed_attempt=0),
+        dict(id=5, first_enriched_at=None, at=1, status='found', last_attempt=10, completed_attempt=10)]
+    state.repository.refresh_inputs.return_value = dict(configuration=current, frontier=frontier, runtime=True, rows=rows)
     assert state._advance_provider_refresh('a', current)
-    state.repository.store_refresh_page.assert_called_once_with('a', frontier, [1], [1, 2], 4)
+    state.repository.store_refresh_page.assert_called_once_with('a', frontier, [1, 2, 5], 5)
     state.repository.refresh_inputs.assert_called_once_with('a', RECONCILE_BATCH)
 
 
 def test_configuration_replaced_during_refresh_does_not_publish_a_stale_page(state):
     state.repository.provider_refresh_pending.return_value = True
     state.repository.refresh_inputs.return_value = dict(configuration={'fingerprint': 'new', 'status': 'available'},
-        frontier={'fingerprint': 'new'}, runtime=False, rows=[])
+        frontier={'fingerprint': 'new'}, runtime=True, rows=[])
     assert not state._advance_provider_refresh('a', {'fingerprint': 'old', 'status': 'available'})
     state.repository.store_refresh_page.assert_not_called()
     state.repository.clear_provider_refresh.assert_not_called()
@@ -596,19 +489,20 @@ def test_configuration_replaced_during_refresh_does_not_publish_a_stale_page(sta
 def test_empty_refresh_page_finishes_its_frontier(state):
     current = {'fingerprint': 'new', 'status': 'available'}
     state.repository.provider_refresh_pending.return_value = True
-    state.repository.refresh_inputs.return_value = dict(configuration=current, frontier={'fingerprint': 'new'}, runtime=False, rows=[])
+    state.repository.refresh_inputs.return_value = dict(configuration=current, frontier={'fingerprint': 'new'}, runtime=True, rows=[])
     assert not state._advance_provider_refresh('a', current)
     state.repository.clear_provider_refresh.assert_called_once_with('a')
 
 
 def test_reconciliation_admits_bounded_coverage_batches_and_stops_on_configuration_change(state):
-    state.repository.missing_provider_coverage.side_effect = [
-        list(range(1, RECONCILE_BATCH + 1)), list(range(RECONCILE_BATCH + 1, 2 * RECONCILE_BATCH + 1))]
+    state.repository.missing_provider_coverages.side_effect = None
+    state.repository.missing_provider_coverages.return_value = {'a': list(range(1, RECONCILE_BATCH + 1))}
+    state.repository.missing_provider_coverage.return_value = list(range(RECONCILE_BATCH + 1, 2 * RECONCILE_BATCH + 1))
     state.repository.admit_provider_coverage.side_effect = [True, False]
     current = {'fingerprint': 'one', 'status': 'available'}
     state.reconcile_provider_configuration({'a': current, 'disabled': {'fingerprint': 'two', 'status': 'disabled'}})
     assert state.repository.admit_provider_coverage.call_args_list == [
         call('a', current, list(range(1, RECONCILE_BATCH + 1))),
         call('a', current, list(range(RECONCILE_BATCH + 1, 2 * RECONCILE_BATCH + 1)))]
-    assert state.repository.missing_provider_coverage.call_args_list == [
-        call('a', after_id=0, limit=RECONCILE_BATCH), call('a', after_id=RECONCILE_BATCH, limit=RECONCILE_BATCH)]
+    state.repository.missing_provider_coverages.assert_called_once_with({'a': current}, limit=RECONCILE_BATCH)
+    state.repository.missing_provider_coverage.assert_called_once_with('a', after_id=RECONCILE_BATCH, limit=RECONCILE_BATCH)

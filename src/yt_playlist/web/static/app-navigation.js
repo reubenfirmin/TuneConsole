@@ -4,7 +4,7 @@
  * https://developer.chrome.com/docs/web-platform/navigation-api
  */
 (() => {
-  let scripts = null, stylesheets = null, renderedUrl = location.href, pageBodyClasses = null;
+  let scripts = null, renderedUrl = location.href, pageBodyClasses = null;
   let activePage = null, recovery = null;
   const writes = new Set();
   document.addEventListener('htmx:beforeSend', event => {
@@ -35,44 +35,30 @@
   window.addEventListener('pagehide', cancelRecovery);
 
   function assetMaps() {
-    scripts ||= new Map([...document.scripts].filter(script => script.src)
-      .flatMap(script => [assetKey(script.src), ...bundledScripts(script)])
-      .map(key => [key, Promise.resolve()]));
-    stylesheets ||= new Map([...document.querySelectorAll('head link[rel="stylesheet"]')]
-      .map(style => [assetKey(style.href), Promise.resolve()]));
-  }
-
-  function loadStyle(source) {
-    const key = assetKey(source.href);
-    if (stylesheets.has(key)) return stylesheets.get(key);
-    const loaded = new Promise((resolve, reject) => {
-      const link = document.importNode(source, true);
-      const fail = () => { clearTimeout(timeout); link.remove(); reject(new Error('Stylesheet unavailable')); };
-      const timeout = setTimeout(fail, 10000);
-      link.onload = () => { clearTimeout(timeout); resolve(); }; link.onerror = fail;
-      document.head.append(link);
-    });
-    stylesheets.set(key, loaded);
-    loaded.catch(() => stylesheets.delete(key));
-    return loaded;
+    if (scripts) return;
+    scripts = new Map();
+    for (const script of [...document.scripts].filter(script => script.src)) {
+      const version = new URL(script.src).search;
+      for (const source of [script.src, ...bundledScripts(script).map(path => path + version)]) {
+        scripts.set(assetKey(source), {src: new URL(source, location.href).href, loaded: Promise.resolve()});
+      }
+    }
   }
 
   async function loadAssets(page, signal) {
     assetMaps();
-    const styles = [...page.querySelectorAll('head link[rel="stylesheet"]')];
-    await Promise.all(styles.map(loadStyle));
+    await loadStyles(page, signal);
     await loadScripts(page, signal, false);
     signal.throwIfAborted();
-    // Keep page-specific rules from leaking into the next page. TV's own style
-    // is pinned because its component remains mounted outside <main>.
-    const active = new Set(styles.map(style => assetKey(style.href)));
-    for (const style of document.querySelectorAll('head link[rel="stylesheet"]'))
-      style.disabled = !style.hasAttribute('data-persistent') && !active.has(assetKey(style.href));
   }
 
   function loadScript(source) {
-    const key = assetKey(source.src);
-    if (scripts.has(key)) return scripts.get(key);
+    const url = new URL(source.getAttribute('src'), location.href).href;
+    const key = assetKey(url);
+    const current = scripts.get(key);
+    // The document owns the player and framework for its lifetime. Home's
+    // page scripts can change with the incoming HTML without replacing either.
+    if (current && (!source.hasAttribute('data-page-script') || current.src === url)) return current.loaded;
     const loaded = new Promise((resolve, reject) => {
       const script = document.createElement('script');
       for (const attribute of source.attributes) script.setAttribute(attribute.name, attribute.value);
@@ -82,9 +68,39 @@
       script.onload = () => { clearTimeout(timeout); resolve(); }; script.onerror = fail;
       document.head.append(script);
     });
-    scripts.set(key, loaded);
-    loaded.catch(() => scripts.delete(key));
+    const record = {src: url, loaded};
+    scripts.set(key, record);
+    loaded.catch(() => { if (scripts.get(key) === record) scripts.delete(key); });
     return loaded;
+  }
+
+  async function loadStyles(page, signal) {
+    for (const source of page.querySelectorAll('head link[rel="stylesheet"][href]')) {
+      const url = new URL(source.getAttribute('href'), location.href).href;
+      const current = [...document.querySelectorAll('link[rel="stylesheet"][href]')]
+        .find(link => assetKey(link.href) === assetKey(url));
+      if (current?.href === url) continue;
+      signal.throwIfAborted();
+      await new Promise((resolve, reject) => {
+        const link = document.importNode(source, true);
+        const fail = () => {
+          clearTimeout(timeout);
+          signal.removeEventListener('abort', fail);
+          link.remove();
+          reject(new Error('Page stylesheet unavailable'));
+        };
+        const timeout = setTimeout(fail, 10000);
+        signal.addEventListener('abort', fail, {once: true});
+        link.onerror = fail;
+        link.onload = () => {
+          clearTimeout(timeout);
+          signal.removeEventListener('abort', fail);
+          current?.remove();
+          resolve();
+        };
+        document.head.append(link);
+      });
+    }
   }
 
   async function loadScripts(page, signal, modules) {
@@ -93,39 +109,30 @@
       signal.throwIfAborted();
       if (!source.dataset.includes) {
         await loadScript(source);
-      } else if (!scripts.has(assetKey(source.src))) {
-        // After navigation, install only the scripts the existing document lacks.
+      } else {
+        // Install missing shared scripts once; refresh only the bundle's
+        // explicitly replaceable page code when its version changes.
         const version = new URL(source.src, location.href).search;
+        const refreshable = (source.dataset.pageScripts || '').split(' ');
         for (const path of bundledScripts(source)) {
           signal.throwIfAborted();
           const script = document.createElement('script');
           script.src = path + version;
+          if (refreshable.includes(path.slice('/static/'.length, -'.js'.length)))
+            script.setAttribute('data-page-script', '');
           await loadScript(script);
         }
       }
     }
   }
 
-  window.loadHomeAssets = async (styles, sources, version, active) => {
+  window.loadHomeScripts = async (sources, version, active) => {
     assetMaps();
-    const url = (file, extension) => '/static/' + file + extension + '?v=' + encodeURIComponent(version);
-    const links = styles.map(file => {
-      const link = document.createElement('link');
-      link.rel = 'stylesheet';
-      link.href = url(file, '.css');
-      if (file === 'tv') link.dataset.persistent = '';
-      return link;
-    });
-    await Promise.all(links.map(loadStyle));
-    if (!active()) return;
-    const keys = new Set(links.map(link => assetKey(link.href)));
-    for (const link of document.querySelectorAll('head link[rel="stylesheet"]')) {
-      if (keys.has(assetKey(link.href))) link.disabled = false;
-    }
     for (const file of sources) {
       if (!active()) return;
       const script = document.createElement('script');
-      script.src = url(file, '.js');
+      script.src = '/static/' + file + '.js?v=' + encodeURIComponent(version);
+      script.setAttribute('data-page-script', '');
       await loadScript(script);
     }
   };
@@ -143,10 +150,20 @@
   };
 
   function updateNavigation(page) {
+    const nav = document.querySelector('.topbar nav');
+    const incomingNav = page.querySelector('.topbar nav');
+    if (nav && incomingNav) nav.dataset.guestActive = incomingNav.dataset.guestActive;
+    const incomingLinks = [...page.querySelectorAll('.topbar nav a[href]')];
     for (const link of document.querySelectorAll('.topbar nav a[href]')) {
-      const next = [...page.querySelectorAll('.topbar nav a[href]')]
-        .find(candidate => candidate.getAttribute('href') === link.getAttribute('href'));
+      // Guest music and its Tools entry share a URL, but not their visibility.
+      const next = incomingLinks.find(candidate =>
+        candidate.getAttribute('href') === link.getAttribute('href')
+        && candidate.classList.contains('guest-nav-link') === link.classList.contains('guest-nav-link'));
       link.classList.toggle('active', !!next?.classList.contains('active'));
+      if (next) link.hidden = next.hidden;
+      const current = next?.getAttribute('aria-current');
+      if (current) link.setAttribute('aria-current', current);
+      else link.removeAttribute('aria-current');
     }
     document.querySelector('.tools-btn')?.classList.toggle('active',
       !!page.querySelector('.tools-btn.active'));
@@ -184,6 +201,7 @@
       if (!response.headers.get('Content-Type')?.includes('text/html'))
         throw Object.assign(new Error('Unexpected page response'), {httpStatus: response.status});
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const nextAssets = page.querySelector('meta[name="app-asset-version"]')?.content;
       await loadAssets(page, event.signal);
       let next = page.querySelector('#app-page');
       if (!next) {
@@ -212,10 +230,17 @@
       // clears descendants before Alpine's removal observer can walk them;
       // teleported panels and page timers would otherwise survive the swap.
       Alpine.destroyTree(main);
+      const assetMeta = document.querySelector('meta[name="app-asset-version"]');
+      if (nextAssets && assetMeta) assetMeta.content = nextAssets;
       await new Promise(resolve => htmx.swap(main, next.outerHTML,
         {swapStyle: 'outerHTML', settleDelay: 0},
         {afterSettleCallback: () => Alpine.nextTick(resolve)}));
       swapped = true;
+      // A newly opened page starts at the top as soon as its content appears.
+      // CSS smooth scrolling must not animate it up from the previous page.
+      // Leave history restoration, fragment targets and quiet refreshes alone.
+      if (['push', 'replace'].includes(event.navigationType) && !event.info?.refresh && !destination.hash)
+        window.scrollTo({top: 0, left: 0, behavior: 'instant'});
       // A document opened in the library has not mounted Home's persistent
       // TV player yet. Install it on first entry; later visits retain its
       // iframe and browsing context outside the replaceable page subtree.

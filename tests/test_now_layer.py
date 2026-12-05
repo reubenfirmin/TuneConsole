@@ -15,7 +15,7 @@ def now_store(no_database):
     return repository_store(
         settings={'get_setting': None},
         rec_model={'content_generation': {'model': None, 'library': []}},
-        history={'play_events_since': [], 'listening_calendars': {None: 'UTC'}, 'live_play_activity': []},
+        history={'listening_window_plays': [], 'listening_calendars': {None: 'UTC'}, 'live_play_activity': []},
         player_events={'playback_activity': []},
         rec_eligibility={'generated_only_keys': set()},
         playlists={'radio_playlist_ids': []},
@@ -29,12 +29,12 @@ def now_store(no_database):
 
 
 def recent_plays(store, keys, now):
-    store.history.play_events_since.return_value = [
+    store.history.listening_window_plays.return_value = [
         {'identity_key': key, 'played_at': now - i * 60}
         for i, key in enumerate(keys)
     ]
     store.history.live_play_activity.side_effect = lambda start, end: [
-        {'at': row['played_at']} for row in store.history.play_events_since.return_value
+        {'at': row['played_at']} for row in store.history.listening_window_plays.return_value
         if start <= row['played_at'] <= end]
 
 
@@ -71,8 +71,7 @@ def test_recent_plays_near_one_mode_yield_near_certain_posterior(now_store, monk
     assert posterior is not None
     assert posterior[1] == pytest.approx(1.0, abs=1e-6)
     assert 2 not in posterior
-    store.history.play_events_since.assert_called_once_with(
-        86400, exclude_list_ids=[], taste_only=True)
+    store.history.listening_window_plays.assert_called_once_with(86400, now)
     assert set(store.rec_model.content_generation.call_args.kwargs['keys']) == set(keys)
     store.modes.list_modes.assert_called_once_with(active_only=True)
 
@@ -164,7 +163,7 @@ def test_no_content_vectors_returns_none(now_store, monkeypatch):
 
 
 def test_history_day_noon_bucket_does_not_count_toward_now_layer(store, monkeypatch):
-    """play_events_since reads play_events only; a history-day (noon-bucket) row landing inside the
+    """The listening window reads play_events only; a history-day (noon-bucket) row landing inside the
     window must not feed the NOW layer, even though it is within the same wall-clock hours."""
     _install_modes(store)
     keys = ["a1", "a2", "h1"]
@@ -182,11 +181,8 @@ def test_history_day_noon_bucket_does_not_count_toward_now_layer(store, monkeypa
     assert layers.now_mode_posterior(store, now) is None
 
 
-def test_radio_provenance_plays_are_excluded_from_now_layer_mood_evidence(store, monkeypatch):
-    """#93v2 loop fix: the radio's own machine-queued plays must not feed the NOW layer, or a radio
-    pick tilts the very posterior that steers the next radio pick. Seed radio-provenance plays for
-    mode 1 (would-be evidence for "X") and organic plays for mode 2 ("Y"); the posterior must read
-    as pure Y, never tilted toward X by the plays radio itself queued."""
+def test_radio_starts_alone_do_not_influence_now(store, monkeypatch):
+    """Generated starts need completion evidence before they can steer NOW."""
     _install_modes(store)
     keys = ["x1", "x2", "x3", "y1", "y2", "y3"]
     V = np.array([
@@ -196,7 +192,7 @@ def test_radio_provenance_plays_are_excluded_from_now_layer_mood_evidence(store,
     _install_content_vectors(store, monkeypatch, keys, V)
     iid = _identity(store)
     now = 100_000.0
-    from yt_playlist.core import radio_provenance
+    from yt_playlist.repos import radio_provenance
     with store.conn:
         radio_provenance.remember(store.conn, 'PLRADIO', iid)
     # Radio-queued plays (mode 1 / "X"): carry the radio playlist's own ytm id as provenance.
@@ -246,6 +242,38 @@ def test_playback_continuity_crosses_local_midnight_and_today_resets(store):
     readings = layers.layer_plays(store, midnight + 4100)
     assert readings.current == {'later': midnight + 4000}
     assert set(readings.today) == {'morning', 'imported', 'later'}
+
+
+def test_now_keeps_all_observed_plays_across_on_air_handoffs(store):
+    from yt_playlist.library.player_events import handle_player_event
+
+    account = _identity(store)
+    ctx = type('Context', (), {'store': store})()
+    playlist = 'PL_ON_AIR'
+    store.playlists.upsert_playlist(account, playlist, 'On Air', 11, 'radio', 10000.)
+    store.playlists.mark_generated_playlist(playlist)
+
+    for index in range(11):
+        at = 10000. + 210 * index
+        key, video = f'key-{index}', f'video-{index}'
+        store.history.record_play_event(account, key, video, at, playlist_ytm_id=playlist, source_timezone='UTC')
+        if index < 10:
+            assert handle_player_event(ctx, {'kind': 'bye', 'videoId': video, 'playlist': playlist,
+                'position': 200., 'duration': 200., 'continuation': True}, at + 200.)
+
+    now = at + 10.
+    observed = layers.observed_layer_plays(store, now)
+    assert len(observed.current) == len(observed.today) == 11
+    assert observed.current == observed.today
+    eligible = layers.layer_plays(store, now)
+    assert eligible.current == eligible.today
+    assert len(eligible.current) == 10
+    assert set(eligible.current_weights.values()) == {.5}
+
+    assert handle_player_event(ctx, {'kind': 'bye', 'videoId': video, 'playlist': playlist,
+        'position': 11., 'duration': 200.}, now + 1.)
+    assert layers.observed_layer_plays(store, now + 2.).current == {}
+    assert len(layers.observed_layer_plays(store, now + 2.).today) == 11
 
 
 def test_today_observes_short_day_at_daylight_saving_boundary():

@@ -11,7 +11,8 @@ function createRadioSession({pickTab}) {
       target: {tabId: tab.id}, world: "MAIN",
       func: frame => window.__tcRadioSession.update(frame),
       args: [{playlist: frame.playlist, videoIds: frame.videoIds, refresh: !!frame.refresh,
-        removedCurrent: frame.removedCurrent ?? null}],
+        removedCurrent: frame.removedCurrent ?? null, advanceFrom: frame.advanceFrom ?? null,
+        seedPlayback: frame.seedPlayback ?? null}],
     });
     return results[0]?.result || {ok: false, error: "The playlist observer returned no result."};
   }

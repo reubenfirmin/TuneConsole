@@ -35,16 +35,6 @@ def fingerprint(album):
     return hashlib.sha256(encoded.encode()).hexdigest(), [t['videoId'] for t in tracks]
 
 
-def primary_id(conn, browse_id):
-    row = conn.execute("SELECT preferred.provider_id FROM album_provider_ids p "
-        "JOIN album_provider_ids preferred ON preferred.album_id=p.album_id "
-        "AND preferred.provider=p.provider AND preferred.is_primary=1 "
-        "WHERE p.provider='youtube' AND p.provider_id=?",
-        (browse_id,)).fetchone()
-    return row[0] if row else browse_id
-
-
-
 def compatible(inputs, videos):
     """Require every retained representation to agree with the complete response."""
     for revision in inputs['revisions']:

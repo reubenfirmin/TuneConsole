@@ -7,6 +7,10 @@ function syncTopbarH() {
   }
 }
 window.addEventListener('DOMContentLoaded', syncTopbarH);
+window.addEventListener('DOMContentLoaded', () => {
+  const topbar = document.querySelector('.topbar');
+  if (topbar) new ResizeObserver(syncTopbarH).observe(topbar);
+});
 window.addEventListener('resize', syncTopbarH);
 window.addEventListener('app-page-changed', syncTopbarH);
 

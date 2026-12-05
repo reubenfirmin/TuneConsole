@@ -6,7 +6,7 @@ import pytest
 
 from tests.repos.test_album_aliases import OLD, ALIAS, release
 from yt_playlist.rec import album_choices, album_feedback, choice_evidence, scoring
-from yt_playlist.core import album_feedback_storage
+from yt_playlist.repos import album_feedback_storage
 
 
 @pytest.fixture(autouse=True)
@@ -15,9 +15,15 @@ def feedback_account(store):
 
 
 def feedback_history(store):
-    return {row['source_browse_id']:{'kind':row['response'],'at':row['created_at'],
-        'opportunity_id':row['opportunity_id'],'action_id':row['action_id']}
-        for row in store.conn.execute('SELECT * FROM album_feedback ORDER BY created_at,id')}
+    repository = store.album_feedback.repository
+    account, _ = repository.account(None)
+    history = {}
+    for browse in (OLD, ALIAS):
+        _, rows = repository.replacement_facts(browse, account)
+        for row in rows:
+            history[row['source_browse_id']] = {'kind': row['response'], 'at': row['created_at'],
+                'opportunity_id': row['opportunity_id'], 'action_id': row['action_id']}
+    return history
 
 
 @pytest.mark.parametrize('kind', ['reject', 'known', 'more'])

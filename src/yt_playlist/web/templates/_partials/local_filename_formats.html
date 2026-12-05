@@ -1,0 +1,43 @@
+<section id="local-filename-formats" class="local-filename-formats" aria-labelledby="filename-formats-title"
+         x-data='localFilenameFormats({{ local_filename_formats|tojson }})'>
+  <h3 id="filename-formats-title">Filename formats</h3>
+  <p class="section-note">Artist and title tags take precedence. These formats apply only when both tags are missing.</p>
+  <form method="post" action="/setup/local-music/filename-formats"
+        hx-post="/setup/local-music/filename-formats" hx-target="#local-filename-formats" hx-swap="outerHTML"
+        hx-sync="this:replace">
+    <fieldset>
+      <legend>Formats to recognize</legend>
+      <template x-for="format in formats" :key="format.pattern">
+        <label class="filename-format-choice">
+          <input type="hidden" name="pattern" :value="format.pattern">
+          <input type="checkbox" name="enabled" :value="format.pattern" x-model="format.enabled">
+          <span><code x-text="format.pattern"></code><small x-text="example(format.pattern)"></small></span>
+        </label>
+      </template>
+    </fieldset>
+    <label for="filename-new-format">Add a format</label>
+    <p class="section-note" id="filename-format-fields">Use <code>{artist}</code>, <code>{title}</code>, <code>{version}</code>, <code>{track}</code> and <code>{disc}</code>, separated by spaces or punctuation. Include <code>{title}</code>. Version can be a name such as Dub Remix, Mixed or Unmixed.</p>
+    <div class="btn-row">
+      <input id="filename-new-format" type="text" x-model="newFormat" maxlength="200" spellcheck="false"
+             aria-describedby="filename-format-fields" placeholder="{track}. {artist} - {title}"
+             @keydown.enter.prevent="add()">
+      <button class="btn btn-ghost" type="button" @click="add()">Add format</button>
+    </div>
+    <label for="filename-format-sample">Try a filename</label>
+    <input id="filename-format-sample" type="text" name="sample" maxlength="500" spellcheck="false"
+           value="{{ filename_sample|default('01 Trentemøller - Moan (Trentemøller Dub Remix).mp3') }}">
+    <div class="btn-row">
+      <button class="btn btn-ghost" type="submit" name="action" value="preview">Preview names</button>
+      <button class="btn btn-primary" type="submit" name="action" value="save">Save formats</button>
+    </div>
+  </form>
+  {% if filename_format_message %}<p class="section-note" role="status">{{ filename_format_message }}</p>{% endif %}
+  {% if filename_preview is defined and filename_preview is not none %}
+    {% if filename_preview %}
+    <p class="section-note">{{ 'Possible names' if filename_preview|length > 1 else 'Parsed names' }}. Recording matches are checked against the audio fingerprint; this preview does not identify a file.</p>
+    <table><thead><tr><th>Artist</th><th>Title</th><th>Version</th><th>Format</th></tr></thead>
+      <tbody>{% for item in filename_preview %}<tr><td>{{ item.artist or 'Not in filename' }}</td><td>{{ item.title }}</td><td>{{ item.version or 'Not in filename' }}</td><td><code>{{ item.pattern }}</code></td></tr>{% endfor %}</tbody>
+    </table>
+    {% else %}<p class="section-note">This filename does not match an enabled format.</p>{% endif %}
+  {% endif %}
+</section>

@@ -10,7 +10,8 @@ from tests.prepared_fixture_support import roots
 from tests.rec.test_vibe_prediction import capture, controlled_measurements, drain, fits, track
 from tests.store_fixture_support import native_sql_calls, without_query_timing
 from tests.test_audio_vibes import sample
-from yt_playlist.core import content_work, sample_files
+from yt_playlist.core import sample_files
+from yt_playlist.repos import content_work
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.migrations import migrate, registry
 from yt_playlist.core.migrations.runner import validate_version
@@ -43,6 +44,7 @@ def test_identical_retry_restores_measurement_after_missing_file_was_processed(s
     store.audio_vibes.save_sample(values[0], 500)
     drain(store)
     assert fits(store, original)['relax']['support'] == 1
+    assert store.vibe_predictions.joint_inputs('relax', 32)[0]['support'] == 1
     assert fits(store, target) == before
 
 

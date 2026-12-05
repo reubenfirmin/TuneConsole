@@ -34,7 +34,7 @@ def check(path, report_path):
     store = Store(path)
     try:
         store.init_schema()
-        history = list(map(tuple, store.conn.execute('SELECT * FROM schema_migrations ORDER BY version')))
+        history = list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version')))
         sources = {table: fingerprint(store.conn, table)
                    for table in ('play_events', 'listening_observations')}
         before = time.monotonic()
@@ -46,9 +46,9 @@ def check(path, report_path):
         report['first_play_tracks'] = len(store.trends.first_play_map('track'))
         report['first_play_artists'] = len(store.trends.first_play_map('artist'))
         assert report['first_play_tracks'] and report['first_play_artists']
-        assert list(map(tuple, store.conn.execute('SELECT * FROM schema_migrations ORDER BY version'))) == history
+        assert list(map(tuple, store.conn.execute('SELECT * FROM schema_changes ORDER BY version'))) == history
         assert {table: fingerprint(store.conn, table) for table in sources} == sources
-        report.update(status='passed', historical_version=history[-1][0], history_exact=True,
+        report.update(status='passed', regular_version=history[-1][0], history_exact=True,
                       evidence_exact=True, sources=sources)
     except BaseException as exc:
         report['error'] = repr(exc)

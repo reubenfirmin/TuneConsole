@@ -1,7 +1,7 @@
 """Editorial demand and guarded note publication."""
 from contextlib import contextmanager
 
-from yt_playlist.core import album_note_outputs, album_note_requests
+from yt_playlist.repos import album_note_outputs, album_note_requests
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 
 

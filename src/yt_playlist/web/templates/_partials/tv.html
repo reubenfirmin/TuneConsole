@@ -1,5 +1,6 @@
+{% from '_partials/thumbnails.html' import track_thumbnail, play_icon %}
 <div class="tv-home tv-session" x-data="tvHome({{ tv_max_minutes|tojson }})" x-show="visible" x-cloak
-     @tv-tuning-open.window="openParams()" @playback-requested.window="externalPlayback()">
+     @tv-tuning-open.window="openParams()">
   <template x-teleport="body">
     <div class="tv-backdrop" aria-hidden="true" x-show="visible && playing" x-cloak>
       <template x-for="(image, index) in backdrop" :key="image">
@@ -24,7 +25,9 @@
       <button type="button" class="tv-film" :class="{'is-current': index === selected}"
               :aria-current="index === selected ? 'true' : null" :aria-label="(index === selected ? 'Now playing: ' : index > selected ? 'Up next: ' : 'Play: ') + video.title"
               :disabled="starting || connecting || failed.includes(index)" @click="select(index)">
-        <img :src="video.thumbnail || null" x-show="video.thumbnail" alt="" referrerpolicy="no-referrer" @error="$el.style.visibility = 'hidden'">
+        {% call track_thumbnail('video.thumbnail', 'video.title', css='tv-film-art', dynamic=true) %}
+          <span class="pl-play" aria-hidden="true">{{ play_icon() }}</span>
+        {% endcall %}
       </button>
     </template>
   </nav>

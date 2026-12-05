@@ -1,4 +1,5 @@
 import json
+from contextlib import ExitStack
 
 import pytest
 
@@ -18,6 +19,24 @@ GENERATED_COPY = (
     'Its restrained rhythms leave room for the melodies to develop across each piece, '
     'while changes in texture give the record a coherent shape. The performances balance '
     'a warm, intimate sound with a clear sense of movement and contrast.')
+
+
+@pytest.fixture(autouse=True)
+def album_clients(monkeypatch):
+    """Own application shutdown before the route's database fixture closes."""
+    from tests import test_album_web
+    make_client = test_album_web._client
+    with ExitStack() as clients:
+        def create(store):
+            client, remote, identity = make_client(store)
+            clients.enter_context(client)
+            # These tests explicitly advance the journal before checking saved
+            # demand. Keep capture independent of worker scheduling races.
+            store.choice_capture.wake = lambda: None
+            client.app.state.ctx.work.command(lambda: None)
+            return client, remote, identity
+        monkeypatch.setattr(test_album_web, '_client', create)
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -233,7 +252,7 @@ def test_worker_caches_complete_tracklist_for_familiarity_without_filler_copy_or
     # Library completeness deliberately excludes fetched, unsaved catalog entries.
     assert not store.collection.is_album_tracklist_complete('MPREb_x')
     assert not store.collection.saved_album_ids()
-    assert store.conn.execute('SELECT COUNT(*) FROM catalog_tracks WHERE id IN (SELECT id FROM track_sources WHERE library_origin IS NOT NULL)').fetchone()[0] == 0
+    assert not any(store.tracks.song_library_membership(video)['owned'] for video in ('v1', 'v2'))
     assert calls == ['MPREb_x']
     evidence = store.rec_ledger.evidence().get('artifact', note['evidence'])
     assert any(row['provider'] == 'youtube_album' for row in evidence['sources'])
@@ -270,7 +289,7 @@ def test_worker_enriches_uncached_saved_releases_with_ordered_credits(store, mon
     assert not album_notes.prepare(store, 100, [album], client=client)
     assert store.collection.album_listening_summary([album['browse_id']])[album['browse_id']] == {
         'plays': 0, 'tracks': 1, 'complete': True}
-    assert [c['browse_id'] for c in store.artists.album_credits(album['browse_id'])] == [c['id'] for c in credits]
+    assert [c['browse_ids'] for c in store.artists.album_credits(album['browse_id'])] == [[c['id']] for c in credits]
 
 
 @pytest.mark.parametrize('changed', [
@@ -303,7 +322,28 @@ def test_unresolved_combined_credit_and_discovered_primary_can_gain_structured_c
     client = SimpleNamespace(get_album=lambda _: release)
     for browse, artist in [('legacy', 'First, Second'), ('discovery', 'First')]:
         assert album_notes._catalog_metadata(client, {'browse_id': browse, 'title': 'Joint', 'artist': artist}, store)
-        assert [c['browse_id'] for c in store.artists.album_credits(browse)] == ['UCfirst', 'UCsecond']
+        assert [c['browse_ids'] for c in store.artists.album_credits(browse)] == [['UCfirst'], ['UCsecond']]
+
+
+@pytest.mark.parametrize('provider_id,accepted', [
+    ('UC_fluke', True), ('UC_fluke_other', True), ('UC_unrelated', False),
+])
+def test_album_metadata_accepts_any_alias_of_the_credited_artist(store, provider_id, accepted):
+    from types import SimpleNamespace
+    album = {'browse_id': 'oto', 'title': 'Oto', 'artist': 'Fluke'}
+    store.collection.add_saved_album({'browse': 'oto', 'title': 'Oto', 'artist': 'Fluke',
+                                     'credits': [{'name': 'Fluke', 'id': 'UC_fluke'}]})
+    identity = store.artists.album_credits('oto')[0]['artist_id']
+    with store.artists.repository.transaction():
+        store.artists.repository.add_provider(identity, 'youtube', 'UC_fluke_other')
+    store.artists.ensure_artist('Fluke', provider='youtube', provider_id='UC_unrelated')
+    release = {'title': 'Oto', 'artists': [{'name': 'Fluke', 'id': provider_id}],
+               'trackCount': 1, 'tracks': [{'title': 'Bullet', 'videoId': 'bullet'}]}
+    result = album_notes._catalog_metadata(SimpleNamespace(get_album=lambda _: release), album, store)
+    assert bool(result) is accepted
+    assert store.collection.has_published_album_tracklist('oto') is accepted
+    assert len(store.artists.album_credits('oto')) == 1
+    assert store.artists.album_credits('oto')[0]['browse_ids'] == ['UC_fluke', 'UC_fluke_other']
 
 
 def test_upgraded_copy_preserves_existing_art_and_previous_prose_on_outage(store, monkeypatch):
@@ -404,8 +444,7 @@ def test_refreshed_menu_discards_old_queue_without_paying_for_hidden_records(sto
     assert not album_notes.prepare(store, 3, [ALBUM])
     assert successful_copy == [deepseek.album_fields(ALBUM)]
     assert not album_notes.read(store, old)['description']
-    assert store.conn.execute('SELECT count(*) FROM album_description_requests '
-                              'WHERE usage_id IS NOT NULL').fetchone()[0] == 1
+    assert store.album_descriptions.requests_today(3) == 1
     # The discarded record has no fresh negative cache to suppress it later.
     assert not album_notes.prepare(store, 4, [old])
     assert successful_copy == [deepseek.album_fields(ALBUM), deepseek.album_fields(old)]
@@ -422,6 +461,8 @@ def test_home_worker_serves_explicit_album_page_demand_outside_its_menu(route_st
     install_routes(monkeypatch, 'album')
     client, _, _ = _client(store)
     assert client.get('/album?browse=MPREb_x').status_code == 200
+    from yt_playlist.core import playback_feedback
+    client.app.state.ctx.work.command(playback_feedback.drain, store)
     assert store.rec_proposals.get_proposals('album_note_requests')['MPREb_x']['requested_until'] > 1
     old = {**ALBUM, 'browse_id': 'obsolete'}
     store.album_notes.request([old], 1)
@@ -432,11 +473,6 @@ def test_home_worker_serves_explicit_album_page_demand_outside_its_menu(route_st
     def stage(name, target, *args, **kwargs):
         if target is album_choices.prepare_cached:
             return {'items': [ALBUM]}
-        if target is home_prepared.prepare_mixes:
-            return {'menus': [{'protos': [
-                {'lane': lane, 'tracks': [{'key': lane}]}
-                for lane in ('comfort', 'wheelhouse', 'explore', 'fresh')]}],
-                'modes': [], 'play_exposure': []}
         if target is home_prepared.prepare_discovery:
             return {}
         if target is home_prepared.prepare_revisit:
@@ -464,5 +500,7 @@ def test_held_menu_poll_preserves_demand_after_preparation_changes(store):
                                           context={}, window=0)
     assert client.get('/home/album-notes', params={
         'browse': ALBUM['browse_id'], 'opportunity': opportunity}).status_code == 200
+    from yt_playlist.core import playback_feedback
+    client.app.state.ctx.work.command(playback_feedback.drain, store)
     store.album_notes.request([], 2, current_only=True)
     assert ALBUM['browse_id'] in store.rec_proposals.get_proposals('album_note_requests')

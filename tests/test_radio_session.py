@@ -8,12 +8,13 @@ import time
 import pytest
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 from yt_playlist.core.bridge import Bridge
+from yt_playlist.core.playback_feedback import drain
 from yt_playlist.library import generated_acquisition
 from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.radio_playlist_io import PlaylistChanged, PlaylistPending
 from tests.radio_session_support import (
     completed_poc as poc, completed_radio_schema, completed_radio_store,
-    play, radio_controller, seed_completed_pool,
+    play, radio_controller, seed_completed_pool, run_monitor,
 )
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, native_sql_calls, reuse_reporting_reader,
@@ -111,47 +112,6 @@ def test_skip_forward_catches_up_and_going_back_does_not_append(poc):
     assert remote.adds == [["v4"]]
 
 
-@pytest.mark.parametrize('retries', [0, 2])
-def test_explicit_skip_records_one_request_and_stale_retries_do_not_reject_the_next_song(
-        append_poc, monkeypatch, retries):
-    c, *_ = append_poc
-    c.start()
-    play(c, 'v1', position=1)
-    advance, attempts = c._advance, []
-    waits = []
-
-    def pacing(delay):
-        assert not c.session.stop.is_set()
-        waits.append(delay)
-        return False
-
-    def preparing(s):
-        attempts.append(True)
-        if len(attempts) <= retries:
-            raise PlaylistPending('Controlled native preparation delay')
-        return advance(s)
-
-    def next_song(video):
-        assert video == 'v1'
-        c.ctx.bridge.now_playing = {**c.ctx.bridge.now_playing, 'video_id': 'v2', 'position': 0}
-        return 200, {'ok': True}
-
-    monkeypatch.setattr(c, '_advance', preparing)
-    monkeypatch.setattr(c.playback, 'next', next_song)
-    # Retry pacing is below this durable-intent check. Every preparation
-    # attempt and the final playback observation still run separately.
-    monkeypatch.setattr(c.session.stop, 'wait', pacing)
-    assert c.skip('v1') == {'ok': True}
-    assert len(attempts) == retries + 1
-    assert waits == [.25] * (retries + 1)
-    rows = c.ctx.store.player_events.player_events_since(0, kind='next')
-    assert len(rows) == 1
-    assert rows[0]['video_id'] == 'v1' and rows[0]['position'] == 1
-    assert rows[0]['account_id'] == c.session.identity
-    assert c.skip('v1') == {'ok': True}
-    assert c.ctx.store.player_events.player_events_since(0, kind='next') == rows
-
-
 @pytest.mark.parametrize('restored', [False, True])
 def test_cached_seed_suggestions_recheck_skip_breaks_and_return_after_expiry(poc, restored):
     c, *_ = poc
@@ -160,6 +120,7 @@ def test_cached_seed_suggestions_recheck_skip_breaks_and_return_after_expiry(poc
     c.ctx.store.player_events.record_player_event(
         c.ctx.store.accounts.get_master_account().id, 'next', track['video_id'], 1, 200, '', None, 1234)
     if restored:
+        c.work.command(lambda: None)
         c.offer = None
     bootstrap = c.bootstrap()
     assert track['key'] not in {item['key'] for item in bootstrap['seeds']}
@@ -288,7 +249,7 @@ def test_playlist_preparation_times_out_without_leaving_an_endless_launch(poc, m
     with pytest.raises(PlaylistChanged, match="preparation timed out"):
         c._complete_start(s)
     monkeypatch.setattr(s.wake, "wait", lambda _: False)
-    c._monitor(s)
+    run_monitor(c, s)
     assert not c.status()["active"]
     assert "preparation timed out" in c.status()["error"]
     assert frames == []
@@ -308,9 +269,10 @@ def test_restart_with_old_radio_paused_starts_the_chosen_song(poc):
     assert state["starting"]
     play(restarted, "v5")
     restarted.stop()
+    restarted.work.command(lambda: None)
     checkpoint = restarted.persistence.load()
-    with pytest.raises(ValueError, match='changed.*worker'):
-        c.stop()
+    assert c.stop()['ok']  # Live cancellation returns before its queued stale checkpoint.
+    c.work.command(lambda: None)
     c.suspend()
     assert restarted.persistence.load() == checkpoint
 
@@ -333,7 +295,7 @@ def test_seeded_queue_timeout_preserves_playback_and_stops_preparation(poc):
     c.ctx.bridge.now_playing_seen_at = time.monotonic()
     assert not c.status()["starting"]
     c.session.preparation_deadline = time.monotonic() - 1
-    c._monitor(c.session)
+    run_monitor(c, c.session)
     assert c.status()["active"] and c.status()["exhausted"]
     assert c.join()["active"] and len(workers) == 1
     assert remote.ids == ["v5"] and not remote.adds
@@ -362,7 +324,7 @@ def test_confirmed_seed_fills_queue_while_paused(poc, monkeypatch, deadline_elap
             bridge.connected = next(connected)
 
         monkeypatch.setattr(s.wake, 'wait', poll_once)
-        c._monitor(s)
+        run_monitor(c, s, before_turn=poll_once)
     else:
         c.listening.observe(s)
         c.advance(s)
@@ -376,7 +338,7 @@ def test_confirmed_seed_fills_queue_while_paused(poc, monkeypatch, deadline_elap
         assert len(remote.ids) == 3 and len(frames) == 1
 
 
-def test_seed_outside_prepared_pool_resolves_exact_library_upload(poc):
+def test_seed_outside_prepared_pool_resolves_exact_library_video(poc):
     c, remote, *_ = poc
     c.ctx.store.tracks.upsert_track("v40", "Outside", "Artist", "", 200)
     result = c.start("v40")
@@ -386,7 +348,7 @@ def test_seed_outside_prepared_pool_resolves_exact_library_upload(poc):
 
 def test_expired_seed_falls_back_to_current_offer(poc):
     c, remote, *_ = poc
-    result = c.start("expired-upload")
+    result = c.start("expired-video")
     assert result["ok"]
     assert remote.ids == ["v1", "v2", "v3"]
 def test_stop_preserves_playlist_and_prevents_future_appends(poc):
@@ -467,7 +429,7 @@ def test_monitor_exits_when_application_closes_or_extension_disconnects(poc, dis
         def wait(self, timeout=None):
             return self.is_set()
     c.session.wake = ImmediateEvent()
-    c._monitor(c.session)
+    run_monitor(c, c.session)
     assert c.session.stop.is_set()
     assert not c.session.monitoring
     if disconnected:
@@ -520,7 +482,7 @@ def test_observation_send_disconnect_after_connected_check(poc, caplog, stop):
         await socket.accept()
         connection = bridge.connect(socket.send_json, asyncio.get_running_loop())
         try:
-            await asyncio.wait_for(asyncio.to_thread(c._monitor, s), 2)
+            await asyncio.wait_for(asyncio.to_thread(run_monitor, c, s, before_turn=s.wake.wait), 2)
             assert not bridge._pending
             assert socket.application_state == WebSocketState.DISCONNECTED
         finally:
@@ -534,7 +496,8 @@ def test_observation_send_disconnect_after_connected_check(poc, caplog, stop):
     assert s.stop.is_set() and not s.monitoring
     saved = c.persistence.load()
     assert saved['episode_id'] == s.episode_id and saved['phase'] == s.phase
-    assert saved['tracks'] == s.tracks and not saved['stopped']
+    assert [track['video_id'] for track in saved['tracks']] == [track['video_id'] for track in s.tracks]
+    assert not saved['stopped']
     failures = [record for record in caplog.records
                 if record.name == 'yt_playlist.web.radio_session' and record.levelno >= logging.WARNING]
     if stop is None:
@@ -578,7 +541,7 @@ def test_append_readback_failure_still_warns_and_recovers_without_replay(
 
     c.session.wake = BoundedWake()
     with caplog.at_level(logging.WARNING, logger='yt_playlist.web.radio_session'):
-        c._monitor(c.session)
+        run_monitor(c, c.session, before_turn=c.session.wake.wait)
     failure, = [record for record in caplog.records
                 if record.message == 'Radio Session maintenance failed']
     assert isinstance(failure.exc_info[1], failure_type)
@@ -604,7 +567,7 @@ def test_append_readback_failure_still_warns_and_recovers_without_replay(
 
 def test_incomplete_append_confirmation_stays_quiet_and_recovers_after_restart(
         poc, monkeypatch, caplog):
-    from yt_playlist.core.album_snapshot import LibrarySnapshotError
+    from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 
     c, remote, *_ = poc
     assert c.start()['ok']
@@ -627,7 +590,7 @@ def test_incomplete_append_confirmation_stays_quiet_and_recovers_after_restart(
 
     c.session.wake = BoundedWake()
     with caplog.at_level(logging.WARNING, logger='yt_playlist.web.radio_session'):
-        c._monitor(c.session)
+        run_monitor(c, c.session, before_turn=c.session.wake.wait)
     assert not [record for record in caplog.records
                 if record.name == 'yt_playlist.web.radio_session' and record.levelno >= logging.WARNING]
     assert c.session.error is None

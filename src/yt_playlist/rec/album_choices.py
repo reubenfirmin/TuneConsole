@@ -12,6 +12,8 @@ from collections import Counter
 import numpy as np
 
 from yt_playlist.rec import content_model, embedding_vectors, rec_params, scoring
+from yt_playlist.core import album_choice_capture
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.rec.album_feedback import state as feedback_state, set_feedback
 from yt_playlist.util.matching import normalize, recording_title
 from yt_playlist.util.years import decade
@@ -21,21 +23,21 @@ MAX_AGE_S = 1800
 _LOG = logging.getLogger(__name__)
 
 
-def load(store, now, schedule=lambda: None):
+def load(store, now):
     """Serve the last prepared album set without depending on Mix tapes readiness."""
     try:
         payload = store.rec_proposals.get_proposals(SURFACE)
-        if (not isinstance(payload, dict) or not isinstance(payload.get('items'), list)
+        if (not isinstance(payload, dict) or not isinstance(payload.get('album_pool'), str)
                 or not isinstance(payload.get('context'), dict)
                 or not isinstance(payload.get('built_at'), (int, float))
-                or not math.isfinite(payload['built_at'])
-                or any(not isinstance(item, dict) or not isinstance(item.get('browse_id'), str)
-                       for item in payload['items'])):
-            payload = None
+                or not math.isfinite(payload['built_at'])):
+            return None
+        captured = store.rec_ledger.evidence().get('artifact', payload['album_pool'])
+        if not isinstance(captured, list):
+            return None
+        payload = {**payload, 'items': album_choice_capture.items(captured)}
     except (ValueError, TypeError):
         payload = None
-    if payload is None or now - payload['built_at'] >= MAX_AGE_S:
-        schedule()
     return payload
 
 
@@ -47,7 +49,7 @@ def prepare_cached(store, now):
     """
     from yt_playlist.core.activity import WorkBudgetExceeded
     from yt_playlist.core.read_memo import preparation_memo
-    from yt_playlist.rec import choice_evidence, discover, mode_surfaces
+    from yt_playlist.rec import choice_evidence, discover
     try:
         with store.read_snapshot(memo=preparation_memo(store, SURFACE)) as snapshot:
             reader = snapshot.store
@@ -56,26 +58,40 @@ def prepare_cached(store, now):
                 leans = scoring.facet_preferences(reader, now).recent
                 discoveries = discover.pick_discovered_albums(reader, 60, now, facet_leans=leans)
                 items = prepare(reader, now, discoveries)
-                payload = {'built_at': now, 'items': items,
-                           'context': choice_evidence.freeze_context(reader,
-                               choice_evidence.model_context(reader, now, facet_leans=leans))}
+                payload = {'built_at': now,
+                           'items': album_choice_capture.pool(items),
+                           'context': choice_evidence.model_context(reader, now, facet_leans=leans)}
                 from yt_playlist.rec import recommendation_roots
                 payload['recommendation_generations'] = recommendation_roots.from_options(
                     [{'tracks': item.get('companion', [])} for item in items])
                 return payload
 
-            payload = reader.memoized_read(('album-choices', 6, int(now // MAX_AGE_S)), calculate)
+            prepared = reader.memoized_read(('album-choices', 8, int(now // MAX_AGE_S)), calculate)
+            payload = _retain_prepared(store, prepared)
             encoded = json.dumps(payload, separators=(',', ':'))
             with store.rec_proposals.prepare_home(encoded, payload['built_at'], surface=SURFACE) as publication:
                 if not snapshot.publish(lambda: store.rec_proposals.publish_home(
                         publication, input_revision=snapshot._changes),
-                        allow_stale_tables=mode_surfaces.RANKING_CHURN_TABLES):
+                        validate_inputs=False):
                     return None
-            return payload
+            from yt_playlist.library.onboarding_evidence import albums
+            result = {**payload, 'items': album_choice_capture.items(prepared['items'])}
+            finalize(albums, store, now, result)
+            return result
     except WorkBudgetExceeded:
         store.maintenance_diagnostics.record('deferred', reasons=('time_budget',), phase='rec: Albums')
         _LOG.debug('Album preparation deferred; keeping previous albums', exc_info=True)
         return None
+
+
+@finalizer
+def _retain_prepared(store, prepared):
+    """Retain the completed pool and its exact context through the worker writer."""
+    from yt_playlist.rec import choice_evidence
+    return {'built_at': prepared['built_at'],
+            'album_pool': store.rec_ledger.evidence().artifact(prepared['items']),
+            'context': choice_evidence.freeze_context(store, prepared['context']),
+            'recommendation_generations': prepared['recommendation_generations']}
 
 
 def _release_family(title, artist):

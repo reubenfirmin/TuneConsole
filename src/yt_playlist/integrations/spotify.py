@@ -1,6 +1,8 @@
-"""Public Spotify oEmbed access for optional import-report artwork."""
+"""Public Spotify descriptions and artwork; no audio or authenticated API."""
 import json
 import logging
+import math
+import re
 import threading
 import time
 import urllib.error
@@ -141,6 +143,42 @@ class SpotifyIAO:
         key = canonical_album_url(album_url)
         if key is None:
             return None
+        url = OEMBED_URL + '?' + urllib.parse.urlencode({'url': key})
+        return self._request(key, url, self._decode, 'application/json')
+
+    def track_metadata(self, uri):
+        prefix = 'spotify:track:'
+        identity = uri[len(prefix):] if isinstance(uri, str) and uri.startswith(prefix) else ''
+        if not identity or not identity.isascii() or not identity.isalnum():
+            return None
+        url = 'https://open.spotify.com/embed/track/' + identity
+        return self._request(url, url, self._track_description, 'text/html')
+
+    @staticmethod
+    def _track_description(response):
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError('Spotify description exceeds the byte limit')
+        match = re.search(rb'<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>', raw, re.S)
+        if not match:
+            raise ValueError('Spotify track description is missing')
+        entity = json.loads(match[1]).get('props', {}).get('pageProps', {}).get('state', {}).get('data', {}).get('entity')
+        if not isinstance(entity, dict):
+            raise ValueError('Spotify track description is invalid')
+        if entity.get('type') not in (None, 'track'):
+            return None
+        title = entity.get('name')
+        artists = entity.get('artists')
+        if not isinstance(title, str) or not isinstance(artists, list):
+            return None  # A withdrawn track can have no public description.
+        result = {'title': title, 'artists': [{'name': row['name']} for row in artists
+                  if isinstance(row, dict) and isinstance(row.get('name'), str)]}
+        duration = entity.get('duration')
+        if type(duration) in (int, float) and math.isfinite(duration) and duration > 0:
+            result['duration_s'] = duration / 1000
+        return result
+
+    def _request(self, key, url, decode, accept):
         check_cancellable_work()
         with self._lock:
             check_cancellable_work()
@@ -159,11 +197,11 @@ class SpotifyIAO:
                     wait, outage = availability, True
             if not wait.ready(self.now()):
                 return self._unavailable(key, cached, wait, outage=outage)
-            request = urllib.request.Request(OEMBED_URL + '?' + urllib.parse.urlencode({'url': key}),
-                headers={'User-Agent': USER_AGENT, 'Accept': 'application/json'}, method='GET')
+            request = urllib.request.Request(url,
+                headers={'User-Agent': USER_AGENT, 'Accept': accept}, method='GET')
             try:
                 with (self.open or urllib.request.urlopen)(request, timeout=TIMEOUT_S) as response:
-                    thumbnail = self._decode(response)
+                    thumbnail = decode(response)
             except (WorkClosing, WorkBudgetExceeded):
                 raise
             except Exception as exc:

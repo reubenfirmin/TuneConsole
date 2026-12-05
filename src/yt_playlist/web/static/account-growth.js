@@ -1,13 +1,16 @@
-/* Readiness is server-observed. This browser remembers only notice visibility. */
+/* Readiness and unlock retirement come from the app; notice visibility stays in this browser. */
+
 function accountGrowth(initial, initialPanel = '') {
   return {
     growth: initial, seen: [], later: false, selected: null, choosing: false,
     homeChoice: '', choiceError: '', savingChoice: false, refreshing: false,
     growthPanel: location.hash.slice(1) || initialPanel, twinkling: false, hovered: null, mapPanned: false,
     destinationPopup: null, destroyed: false, choiceVersion: 0,
-    hasActionNotices: false,
+    hasActionNotices: false, unlockRetired: false,
     get newNodes() {
-      const unseen = this.growth.nodes.filter(node => !this.seen.includes(node.id));
+      // Retired main unlocks must not reappear as old notices in a fresh browser.
+      const unseen = this.growth.nodes.filter(node =>
+        !this.seen.includes(node.id) && (!this.unlockRetired || node.optional));
       return [
         ...unseen.filter(node => node.recommendation_at != null)
           .sort((a, b) => a.recommendation_at - b.recommendation_at),
@@ -28,6 +31,11 @@ function accountGrowth(initial, initialPanel = '') {
     },
     get pathStates() { return this.growth.trails.some(trail => ['connected', 'explored', 'ready'].includes(trail.state)) ? ['open'] : []; },
     isNew(node) { return this.newNodes.some(item => item.id === node.id); },
+    updateUnlockAffordance() {
+      const main = this.growth.nodes.filter(node => !node.optional);
+      if (!main.length) return; // The first Home render may defer the growth snapshot.
+      this.unlockRetired = this.growth.unlock_retired === true && main.every(node => node.unlocked);
+    },
     saveVisibility() {
       try { localStorage.setItem('tc-growth-notices-v1', JSON.stringify({seen: this.seen, later: this.later})); } catch (_) {}
     },
@@ -97,14 +105,31 @@ function accountGrowth(initial, initialPanel = '') {
       this.$refs.homeDialog.close(); this.saveVisibility();
     },
     applyGrowth(state) {
+      state.vibes_access = this.growth.vibes_access || state.nodes.some(node => node.id === 'vibes' && node.unlocked);
       if (state.has_action_notices !== undefined) this.hasActionNotices = state.has_action_notices;
       if (state.vibes_ready === null && this.growth.vibes_ready != null) {
         state.vibes_ready = this.growth.vibes_ready;
       }
       this.growth = state;
+      if (state.complete === true) this.stopGrowthPolling();
+      this.updateUnlockAffordance();
+    },
+    async refreshVibesAccess() {
+      if (this.growth.complete === true || this.growth.vibes_access || this.checkingVibes || this.destroyed) return;
+      this.checkingVibes = true;
+      const requests = this.growthRequests ||= new AbortController();
+      try {
+        const response = await fetch('/home/vibes-access',
+          {signal: AbortSignal.any([requests.signal, AbortSignal.timeout(10000)])});
+        if (response.ok) {
+          const state = await response.json();
+          if (!this.destroyed && state.allowed === true) this.growth.vibes_access = true;
+        }
+      } catch (_) { /* Keep earned access during a temporary disconnect. */ }
+      finally { this.checkingVibes = false; }
     },
     async refresh(includeVibes = true) {
-      if (document.hidden || this.destroyed) return;
+      if (this.growth.complete === true || document.hidden || this.destroyed) return;
       if (this.refreshing) {
         if (includeVibes && this.navigationCheck) this.vibesRequested = true;
         return;
@@ -114,7 +139,7 @@ function accountGrowth(initial, initialPanel = '') {
       this.navigationCheck = !includeVibes;
       const requests = this.growthRequests ||= new AbortController();
       try {
-        const response = await fetch(includeVibes ? '/home/growth' : '/home/growth?navigation=true',
+        const response = await fetch('/home/growth',
           {signal: AbortSignal.any([requests.signal, AbortSignal.timeout(20000)])});
         if (response.ok) {
           const state = await response.json();
@@ -136,9 +161,11 @@ function accountGrowth(initial, initialPanel = '') {
         this.seen = Array.isArray(saved.seen) ? saved.seen.filter(value => typeof value === 'string') : [];
         this.later = saved.later === true;
       } catch (_) {}
+      this.updateUnlockAffordance();
       this.twinkling = this.newNodes.length > 0;
       this.twinkleTimer = setTimeout(() => { this.twinkling = false; }, 1800);
       // The second frame starts after the browser can paint the selected tab.
+      if (this.growth.complete === true) return;
       this.paint = requestAnimationFrame(() => {
         this.paint = requestAnimationFrame(() => {
           if (this.$el.querySelector('.home-dashboard')) this.refresh(this.growthPanel === 'unlocks');
@@ -147,6 +174,11 @@ function accountGrowth(initial, initialPanel = '') {
       this.timer = setInterval(() => {
         if (this.$el.querySelector('.home-dashboard')) this.refresh(this.growthPanel === 'unlocks');
       }, 15000);
+    },
+    stopGrowthPolling() {
+      cancelAnimationFrame(this.paint);
+      clearInterval(this.timer);
+      this.growthRequests?.abort();
     },
     destroy() {
       this.destroyed = true;

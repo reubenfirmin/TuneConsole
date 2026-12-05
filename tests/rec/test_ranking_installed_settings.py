@@ -6,9 +6,10 @@ import pytest
 from tests.core.test_predecessor_writes import installed
 from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import assert_upgrade_phase, historical_template
-from tests.rec.test_ranking_playback_publication import _seed_ranker_inputs, completed_policy
+from tests.rec.test_ranking_playback_publication import _seed_ranker_inputs
 from tests.store_fixture_support import reuse_reporting_reader
-from yt_playlist.core import genre_identity, radio_provenance
+from yt_playlist.repos import genre_identity
+from yt_playlist.repos import radio_provenance
 from yt_playlist.rec import album_feedback_state, candidate_refresh, measurement, mode_inputs, mode_surfaces, vibe_pools
 
 
@@ -81,12 +82,11 @@ def test_real_installed_rankings_publish_after_listening_index_invalidation(inst
     # Completed models are lower inputs. Actual ranking, concurrent listening,
     # settings deletion, file publication and selected cards remain real.
     monkeypatch.setattr(measurement, 'maintain_storage', lambda *args: True)
-    monkeypatch.setattr(measurement, 'serving_policy', completed_policy)
     monkeypatch.setattr(candidate_refresh, 'prepared_settings',
                         lambda reader, now: {'rec_candidate_preferences': 'installed-ranker-inputs'})
     # Optional six-preset production has independent worker/serving owners.
     # This case verifies installed Home/Fresh rankings across a listening write.
-    monkeypatch.setattr(vibe_pools, 'prepare', lambda reader, payload, now, policies: payload)
+    monkeypatch.setattr(vibe_pools, 'prepare', lambda reader, payload, now: payload)
     # Real older libraries retain these cached index markers. An empty fixture
     # misses the settings deletion performed by the public listening write.
     store.settings.set_setting('trend_first_play_source', 'canonical_listening')
@@ -94,8 +94,8 @@ def test_real_installed_rankings_publish_after_listening_index_invalidation(inst
     calculate = mode_inputs._calculate_bundles
     ranked = []
 
-    def during_playback(reader, now, policies):
-        result = calculate(reader, now, policies)
+    def during_playback(reader, now):
+        result = calculate(reader, now)
         account = store.accounts.get_accounts()[0].id
         assert store.history.record_play_event(
             account, store.tracks.identity_key_for_video('v0'), 'v0', 150000)

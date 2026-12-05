@@ -60,7 +60,8 @@ def test_attachment_needs_independent_days_and_survives_more_plays_with_same_ide
     after=next(s for s in listening_insights.candidates(payload) if s['subject']=='artist:Ada' and s['family']=='attachment')
     assert before['id']==after['id']
     assert before['evidence'] != after['evidence']
-    assert 'artist=Ada' in after['url'] and 'start=' in after['url'] and 'end=' in after['url']
+    assert 'artist=' not in after['url'] and 'window=all' in after['url']
+    assert 'start=' not in after['url'] and 'end=' not in after['url']
 
 
 def test_first_week_of_available_history_is_left_censored():
@@ -78,7 +79,7 @@ def test_return_requires_a_gap_and_multiple_recent_and_earlier_days():
     assert len(returns)==1 and '108 days' in returns[0]['evidence']
 
 
-def test_artist_return_combines_recordings_and_drills_into_the_whole_artist():
+def test_artist_return_combines_recordings_and_opens_listening_history():
     payload=data()
     for day in ('2026-07-01','2026-07-03'):
         add(payload,'old','Ada',day)
@@ -89,7 +90,8 @@ def test_artist_return_combines_recordings_and_drills_into_the_whole_artist():
     assert story['timeline'][0]['name']=='Ada'
     assert story['timeline'][0]['counts']=={'2026-10-20':3,'2026-10-22':2,'2026-10-23':2}
     assert len(story['timeline'])==1
-    assert 'artist=Ada' in story['url'] and 'track=' not in story['url']
+    assert 'artist=' not in story['url'] and 'track=' not in story['url']
+    assert 'view=analytics' in story['url']
     assert story['stat'] == 109
     assert story['stat_label'] == 'days between plays'
 
@@ -148,7 +150,7 @@ def test_exploring_several_new_songs_beats_a_sparse_return_and_replaces_its_held
     assert edition['stories'][0]['subject']=='artist:Exploring'
     assert '7 more' in edition['stories'][0]['evidence']
     assert {row['id'] for row in edition['stories'][0]['timeline']}=={'new-'+str(i) for i in range(7)}
-    assert edition['stories'][0]['url'].count('track=new-')==7
+    assert 'track=' not in edition['stories'][0]['url']
 
 
 def test_freshness_uses_actual_activity_not_the_end_of_the_drawing():

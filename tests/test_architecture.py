@@ -61,7 +61,11 @@ def _import_nodes(tree):
 
 
 def _imports(tree, module=None):
-    for node in _import_nodes(tree):
+    return _import_names(_import_nodes(tree), module)
+
+
+def _import_names(nodes, module=None):
+    for node in nodes:
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -86,13 +90,13 @@ def _reference_fields(kind):
     return tuple(field for field in kind._fields if field not in scalar)
 
 
-def _flat_repository_references(tree, methods):
+def _flat_repository_references(tree, methods, *, imports=None):
     # Known fixture/context names remain useful, but constructor assignments and
     # aliases must also work for reader/writer/repaired and fixture dictionaries.
     stores = {"store", "db", "store2", "ctx.store", "self.store", "self.ctx.store"}
     constructors = {"Store", "yt_playlist.core.store.Store"}
     forwarded_methods = methods - {"get"}
-    for node in _import_nodes(tree):
+    for node in _import_nodes(tree) if imports is None else imports:
         if isinstance(node, ast.ImportFrom) and node.module == "yt_playlist.core.store":
             constructors.update(a.asname or a.name for a in node.names if a.name == "Store")
 
@@ -111,43 +115,46 @@ def _flat_repository_references(tree, methods):
                 or (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant)
                     and node.slice.value == "store"))
 
+    terminal = {ast.Name, ast.Constant, ast.alias, ast.MatchSingleton, ast.Import, ast.ImportFrom, type(None)}
+
     def scope_references(scope, inherited):
         assignments, attributes, patches, nested = [], [], [], []
         pending = list(ast.iter_child_nodes(scope))
         while pending:
             node = pending.pop()
             kind = type(node)
-            if kind in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
+            if kind in terminal:
+                continue
+            if kind is ast.Attribute:
+                if node.attr in forwarded_methods:
+                    attributes.append(node)
+                pending.append(node.value)
+            elif kind in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef):
                 nested.append(node)
             else:
-                if kind in (ast.Assign, ast.AnnAssign):
+                if (kind in (ast.Assign, ast.AnnAssign)
+                        and isinstance(node.value, (ast.Name, ast.Attribute, ast.Call, ast.Subscript))):
                     assignments.append(node)
-                elif kind is ast.Attribute and node.attr in forwarded_methods:
-                    attributes.append(node)
                 elif (kind is ast.Call and isinstance(node.func, ast.Attribute)
-                      and node.func.attr == 'setattr'):
+                      and node.func.attr == 'setattr' and len(node.args) > 1
+                      and isinstance(node.args[1], ast.Constant) and node.args[1].value in methods):
                     patches.append(node)
-                # Names/constants cannot contain a constructor assignment,
-                # access or patch. Attribute contexts are also terminal; only
-                # its value can contain another relevant expression.
-                if kind is ast.Attribute:
-                    pending.append(node.value)
-                elif kind not in (ast.Name, ast.Constant, ast.alias, ast.MatchSingleton,
-                                  ast.Import, ast.ImportFrom, type(None)):
-                    for field in _reference_fields(kind):
-                        value = getattr(node, field)
-                        if type(value) is list:
-                            pending.extend(value)
-                        elif value is not None:
-                            pending.append(value)
+                for field in _reference_fields(kind):
+                    value = getattr(node, field)
+                    if type(value) is list:
+                        pending.extend(value)
+                    elif value is not None:
+                        pending.append(value)
+        if not attributes and not patches and not nested:
+            return nested, inherited
         # Resolve the alias graph once. Repeatedly rescanning all assignments
         # makes reversed chains quadratic, although every edge is immutable.
         aliases, edges = set(inherited), {}
         for node in assignments:
-            if node.value is None:
-                continue
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             targets = {reference(t) for t in targets if isinstance(t, (ast.Name, ast.Attribute))}
+            if not targets:
+                continue
             if is_store(node.value, aliases):
                 aliases.update(targets)
             source = reference(node.value)
@@ -163,14 +170,12 @@ def _flat_repository_references(tree, methods):
             if is_store(node.value, aliases):
                 yield node.lineno, ast.unparse(node)
         for node in patches:
-            if (len(node.args) > 1
-                    and isinstance(node.args[1], ast.Constant) and node.args[1].value in methods):
-                target = node.args[0]
-                if (isinstance(target, ast.Call) and isinstance(target.func, ast.Name)
-                        and target.func.id == "type" and len(target.args) == 1):
-                    target = target.args[0]
-                if is_store(target, aliases):
-                    yield node.lineno, "patch repository directly"
+            target = node.args[0]
+            if (isinstance(target, ast.Call) and isinstance(target.func, ast.Name)
+                    and target.func.id == "type" and len(target.args) == 1):
+                target = target.args[0]
+            if is_store(target, aliases):
+                yield node.lineno, "patch repository directly"
         return nested, aliases
 
     scopes = [(tree, stores)]
@@ -307,24 +312,40 @@ def _repository_methods():
     return methods
 
 
-def test_callers_name_repository_owners_and_retired_modules_stay_retired():
+def _repository_guard_cases():
+    for base in (SOURCE / 'yt_playlist', ROOT / 'tests'):
+        packages = {}
+        for path in sorted(base.rglob('*.py')):
+            parts = path.relative_to(base).parts
+            package = base / parts[0] if len(parts) > 1 else base
+            packages.setdefault(package, []).append(path)
+        for package, paths in packages.items():
+            if package == ROOT / 'tests':
+                yield pytest.param([path for path in paths if path.name.startswith('test_')],
+                                   id='tests/top-level-cases')
+                yield pytest.param([path for path in paths if not path.name.startswith('test_')],
+                                   id='tests/top-level-support')
+            else:
+                yield pytest.param(paths, id=package.relative_to(ROOT).as_posix())
+
+
+@pytest.mark.parametrize('paths', tuple(_repository_guard_cases()))
+def test_callers_name_repository_owners_and_retired_modules_stay_retired(paths):
     methods = _repository_methods()
     retired = {"yt_playlist.repos.rec", "yt_playlist.rec.rec_dao", "yt_playlist.rec.recommend"}
     violations = []
-    paths = sorted([*(SOURCE / 'yt_playlist').rglob('*.py'), *(ROOT / 'tests').rglob('*.py')])
     collecting = gc.isenabled()
     try:
-        # Trees are acyclic and discarded after each file. Scanning every file
-        # in one owner avoids per-batch pytest work and repeated GC scans of
-        # these short-lived syntax nodes. Restore the caller's GC policy below.
+        # Trees are acyclic and discarded after each file.
         gc.disable()
         for path in paths:
-            tree = ast.parse(path.read_text(), filename=str(path))
-            for dependency in _imports(tree):
+            tree = _source_tree(path)
+            imports = _import_nodes(tree)
+            for dependency in _import_names(imports):
                 if dependency in retired:
                     violations.append(f"{path.relative_to(ROOT)} imports {dependency}")
             violations.extend(f"{path.relative_to(ROOT)}:{line}: {reference}"
-                              for line, reference in _flat_repository_references(tree, methods))
+                              for line, reference in _flat_repository_references(tree, methods, imports=imports))
     finally:
         if collecting:
             gc.enable()

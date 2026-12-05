@@ -160,6 +160,7 @@ def test_complete_playlist_pulls_out_of_corpus(store):
     nbrs = [a for a, _ in artist_model.artist_neighbors(s, "A0", topn=10)]
     assert normalize("Gamma") in nbrs
     s.discovery.upsert_discovered_track("song x|gamma", "vg", "Song X", "Gamma", "", None, "Techno", None, "src", 1.0)
+    s.tracks.set_track_genre(s.tracks.track_ids_for_videos(['vg'])['vg'], 'Techno')
     cands = artist_model.artist_track_candidates(s, ["A0"], topn=10)
     assert normalize("Gamma") in {normalize(c["artist"]) for c in cands}
     assert any(c.get("out_of_corpus") for c in cands)

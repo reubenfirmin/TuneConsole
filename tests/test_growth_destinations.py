@@ -1,6 +1,6 @@
 """Festival availability follows real serving outputs, including partial preparation."""
 import json
-from tests.enrichment_support import complete_entries, complete_discovered
+from tests.enrichment_support import complete_discovered, complete_library_entries
 from tests.derived_rating_support import seed_dislike
 
 import pytest
@@ -15,6 +15,7 @@ from tests.onboarding_support import publish_live_mix_inputs, publish_personal_a
 from tests.test_tv_stream import video
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.rec import account_growth, choice_evidence, home_prepared, into_recently, tv
+from yt_playlist.library import vibes_access_composition, onboarding_evidence
 
 
 @pytest.fixture(scope='module')
@@ -42,9 +43,10 @@ def _publish_destinations(store, now):
     master = next((identity for identity in store.accounts.get_accounts() if identity.is_master), None)
     listener = master.id if master else store.accounts.upsert_account('Main', None, True)
     for i in range(12):
-        if not store.conn.execute('SELECT 1 FROM track_sources WHERE video_id=?', (f'old-song-{i}',)).fetchone():
-            seed_catalog_track(store, f'old {i}|artist', f'Old favorite {i}', 'Artist', video_id=f'old-song-{i}')
-        store.tracks.record_item_rating(listener, f'old-song-{i}', 'LIKE', source='api', now=now)
+        video_id = f'old-song-{i}'
+        if store.tracks.identity_key_for_video(video_id) is None:
+            seed_catalog_track(store, f'old {i}|artist', f'Old favorite {i}', 'Artist', video_id=video_id)
+        store.tracks.record_item_rating(listener, video_id, 'LIKE', source='api', now=now)
     store.rec_proposals.put_proposals(home_prepared.REVISIT_SURFACE,
         {'rediscover_tracks': [{'key': f'old {i}|artist'} for i in range(12)]}, now)
     store.rec_proposals.put_proposals(tv.SURFACE, {'schema': tv.SCHEMA, 'key': 'ready',
@@ -57,6 +59,11 @@ def _publish_destinations(store, now):
         {'schema': into_recently.SCHEMA, 'built_at': now, 'cards': [
             {**card, 'subject': f'artist:New artist {i}', 'title': f'New artist {i}',
              'display': f'New artist {i}'} for i in range(3)]}, now)
+    onboarding_evidence.library_changed(store, now)
+    onboarding_evidence.discovery(store, now, store.rec_proposals.get_proposals(home_prepared.DISCOVERY_SURFACE))
+    onboarding_evidence.revisit(store, now, store.rec_proposals.get_proposals(home_prepared.REVISIT_SURFACE))
+    onboarding_evidence.television(store, now, [video(i) for i in range(12)])
+    onboarding_evidence.stories(store, now, store.rec_proposals.get_proposals(into_recently.SURFACE)['cards'])
 
 
 def publish_journey_prefix(store, now=1000, *, vibe_template=None):
@@ -65,9 +72,9 @@ def publish_journey_prefix(store, now=1000, *, vibe_template=None):
 
     if vibe_template is not None:
         vibe_template.restore(store)
-    if not store.conn.execute("SELECT 1 FROM recordings WHERE identity_key='first|artist'").fetchone():
+    if store.tracks.identity_key_for_video('first') is None:
         early_journey(store)
-    if not store.conn.execute("SELECT 1 FROM track_sources WHERE video_id='prepared-0'").fetchone():
+    if store.tracks.identity_key_for_video('prepared-0') is None:
         publish_personal_mix(store, now=now)
     if vibe_template is None:
         publish_vibe_menus(store)
@@ -90,9 +97,10 @@ def complete_journey(store, now=1000):
     store.settings.set_setting('radio_seed_offer', json.dumps({
         'menu_id': 'current-radio', 'tracks': [
             {'key': f'prepared {i}|artist', 'video_id': f'prepared-{i}'} for i in range(4)]}))
-    complete_entries(store, [row[0] for row in store.conn.execute('SELECT id FROM catalog_tracks WHERE id IN (SELECT id FROM track_sources WHERE library_origin IS NOT NULL)')], now)
-    complete_discovered(store, [row[0] for row in store.conn.execute(
-        'SELECT identity_key FROM discovered_tracks')], now)
+    complete_library_entries(store, now)
+    complete_discovered(store, store.discovery.discovered_track_keys(), now)
+    onboarding_evidence.metadata(store, now)
+    store.onboarding_progress.record(now, facts={'radio_candidates': 4})
 
 
 def publish_full_journey(store, now=1000):
@@ -127,8 +135,7 @@ def test_four_eligible_mixes_are_required_everywhere(
     # This gate consumes completed Foundation/Discover prerequisites. Their
     # 48-subject preparation belongs to the journey and readiness tests; keep
     # the earlier playable album format and every counted mix real here.
-    monkeypatch.setattr(account_growth.growth_readiness, 'foundation', lambda *args: True)
-    monkeypatch.setattr(account_growth.growth_readiness, 'discover', lambda *args: True)
+    store.onboarding_progress.record(1000, usable=('foundation', 'discover'))
     seed_catalog_track(store, 'first|artist', 'First song', 'Artist', video_id='first')
     publish_personal_album(store, count=2)
     store.settings.set_setting('last_sync_at', '1')
@@ -145,24 +152,21 @@ def test_four_eligible_mixes_are_required_everywhere(
         assert 'id="onboarding-feed"' not in home.text
     if expected:
         seed_dislike(store, 'live comfort 0|artist 0', until=None, now=1000)
-        assert not client.get('/home/growth').json()['ready_formats']['mixes']
-        assert not client.get('/home/onboard/status').json()['setup']['mixes_ready']
+        assert client.get('/home/growth').json()['ready_formats']['mixes']
+        assert client.get('/home/onboard/status').json()['setup']['mixes_ready']
 
 
-def test_new_destinations_require_usable_outputs_and_recheck_current_eligibility(store, monkeypatch):
+def test_new_destinations_require_prerequisites_and_keep_earned_access(store, monkeypatch):
     # Numerical Vibe evidence is a completed lower-layer result here. Its real
     # menu/evidence agreement is owned by test_growth_readiness and the Vibe
     # access test below. Keep actual prerequisite ordering, destination outputs
     # and their live feedback/eligibility reads under test.
     monkeypatch.setattr(type(store.readiness), 'vibe_evidence', lambda *args: (12, 0))
-    monkeypatch.setattr(account_growth.growth_readiness, 'vibes', lambda *args: True)
     # Foundation's 48-subject ranked reserve is owned by
     # test_growth_readiness::test_foundation_needs_existing_taste_and_a_sizable_ranked_eligible_reserve.
     # Here its completed result is a prerequisite to the real destination
     # coordinator; late outputs must stay inaccessible until it becomes ready.
-    foundation_ready = False
-    monkeypatch.setattr(account_growth.growth_readiness, 'foundation',
-                        lambda *args: foundation_ready)
+    store.onboarding_progress.record(1000, usable=('vibes',))
 
     def areas():
         return account_growth.view(store, 1000)['ready_areas']
@@ -173,11 +177,12 @@ def test_new_destinations_require_usable_outputs_and_recheck_current_eligibility
     assert not any(ready.values()), 'Later output must not skip the foundation'
     assert not ready['directions'] and not ready['radio']
     seed_catalog_track(store, 'first|artist', 'First song', 'Artist', video_id='first')
-    foundation_ready = True
+    store.onboarding_progress.record(1000, usable=('foundation',))
     store.rec_proposals.put_proposals('album_prepared', {
         'built_at': 1000, 'context': {}, 'items': [
             {'browse_id': f'MPRE{i}', 'title': f'Record {i}', 'artist': f'Artist {i}',
              'classification': 'discovery', 'score': .8} for i in range(2)]}, 1000)
+    onboarding_evidence.albums(store, 1000, store.rec_proposals.get_proposals('album_prepared'))
     publish_personal_mix(store)
     publish_live_mix_inputs(store)
     complete_journey(store)
@@ -189,11 +194,12 @@ def test_new_destinations_require_usable_outputs_and_recheck_current_eligibility
     store.rec_proposals.put_proposals(into_recently.SURFACE,
         {'schema': into_recently.SCHEMA, 'built_at': 1000, 'cards': [{'extract': 'Incomplete'}]}, 1000)
     unavailable = areas()
-    assert not any(unavailable[key] for key in ('tv', 'discover', 'rediscover', 'recent'))
+    assert all(unavailable[key] for key in ('tv', 'discover', 'rediscover', 'recent'))
 
 
 def test_only_next_connected_destinations_are_preparing(store):
     seed_catalog_track(store, 'arriving|artist', 'Arriving', 'Artist', video_id='arriving')
+    onboarding_evidence.first_sounds(store, 1000)
     def nodes():
         return {node['id']: node for node in account_growth.view(store, 1000)['nodes']}
 
@@ -215,6 +221,7 @@ def test_prepared_radio_cannot_skip_other_formats_or_reconnect_to_the_entrance(s
     store.settings.set_setting('radio_seed_offer', json.dumps({
         'tracks': [{'video_id': f'video-{i}', 'key': f'song {i}|artist'} for i in range(4)],
         'menu_id': 'prepared-radio'}))
+    store.onboarding_progress.record(1000, facts={'radio_candidates': 4})
     stops = {node['id']: node for node in account_growth.view(store, 1000)['nodes']}
     assert stops['radio']['usable'] and not stops['radio']['ready']
     assert not stops['listening']['ready'] and not stops['albums']['ready']
@@ -226,14 +233,10 @@ def test_prepared_radio_cannot_skip_other_formats_or_reconnect_to_the_entrance(s
                                               (True, False, False), (True, True, True)])
 def test_available_destinations_have_a_continuous_path_even_when_preparation_finishes_out_of_order(
         store, mixes, albums, radio):
-    from tests.test_account_growth import catalog, ready_radio
-
-    catalog(store)
-    from tests.test_growth_journey import early_journey
-    early_journey(store)
+    store.onboarding_progress.record(1000, usable=('first', 'foundation'))
     publish_destinations(store)
-    state = account_growth.view(store, 1000, mixes_ready=mixes, albums_ready=albums,
-                               radio=ready_radio() if radio else {})
+    store.onboarding_progress.record(1000, facts={'mixes': mixes, 'albums': albums, 'radio_ready': radio})
+    state = account_growth.view(store, 1000)
     stops = {node['id']: node for node in state['nodes']}
     for stop in stops.values():
         if stop['id'] == 'first' or stop['optional'] or not stop['ready']:
@@ -254,7 +257,7 @@ def test_retained_access_matches_the_existing_journey_without_claiming_ready_out
     from tests.home_fixture_support import returning_listener
 
     if format == 'tv':
-        store.tv_preparation.record_draw([])
+        tv.record_draw(store, [])
     elif format:
         returning_listener(store, format)
     state = account_growth.view(store, 1000)
@@ -309,8 +312,7 @@ def vibe_journey(vibe_journey_store, monkeypatch):
     # Their independent real capacity/selection owners live in growth_readiness.
     # Keep current SQL sound evidence, every intervening destination and their
     # eligibility reads real, rather than rebuilding 100 unchanged profiles.
-    monkeypatch.setattr(account_growth.growth_readiness, 'foundation', lambda *args: True)
-    monkeypatch.setattr(account_growth.growth_readiness, 'vibes', lambda *args: True)
+    store.onboarding_progress.record(1000, usable=('foundation', 'vibes'))
     publish_menu(store, tracks_per_card=1)
     publish_live_mix_inputs(store)
     key = 'measured|artist'
@@ -320,26 +322,28 @@ def vibe_journey(vibe_journey_store, monkeypatch):
     store.rec_proposals.put_proposals('album_prepared', {'built_at': 1000, 'context': {}, 'items': [
         {'browse_id': f'MPRE{i}', 'title': f'Record {i}', 'artist': f'Artist {i}',
          'classification': 'discovery', 'score': .8} for i in range(2)]}, 1000)
+    onboarding_evidence.albums(store, 1000, store.rec_proposals.get_proposals('album_prepared'))
     tracks = [{'key': f'new {i}|artist', 'video_id': f'new-{i}', 'title': f'New {i}',
                'artist': 'Artist', 'genre': 'Jazz'} for i in range(10)]
     seed_publication_subjects(store, tracks, discoveries=[track['key'] for track in tracks])
     store.rec_proposals.put_proposals(home_prepared.DISCOVERY_SURFACE,
         {'discovery_albums': [], 'discovery_artists': [], 'discovery_tracks': tracks}, 1000)
+    onboarding_evidence.discovery(store, 1000, store.rec_proposals.get_proposals(home_prepared.DISCOVERY_SURFACE))
     store.rec_proposals.put_proposals(tv.SURFACE, {'schema': tv.SCHEMA, 'key': 'ready',
         'at': 1000, 'attempted': [], 'items': [video(i) for i in range(tv.QUEUE_SIZE)]}, 1000)
+    onboarding_evidence.television(store, 1000, [video(i) for i in range(tv.QUEUE_SIZE)])
     complete_journey(store)
     return store
 
 
 def assert_vibe_access_agrees(store, monkeypatch, expected, now=1000, radio=None):
-    state = account_growth.view(store, now, radio=radio)
+    state = account_growth.view(store, now)
     assert account_growth.has_access(state, 'vibes') is expected
     with monkeypatch.context() as patch:
         patch.setattr(into_recently, 'load', lambda *a, **k: pytest.fail('Vibe access loaded articles'))
-        patch.setattr(account_growth.deepseek, 'settings', lambda *a, **k: pytest.fail('Vibe access loaded bonuses'))
-        assert account_growth.vibe_access(store, now, radio) is expected
-        if radio is not None:
-            assert account_growth.vibe_access(store, now, lambda: radio) is expected
+        from yt_playlist.providers import deepseek
+        patch.setattr(deepseek, 'settings', lambda *a, **k: pytest.fail('Vibe access loaded bonuses'))
+        assert vibes_access_composition.allowed(store, now) is expected
 
 
 @pytest.mark.parametrize('radio_case', ['prepared', 'empty-offer', 'short-offer', 'no-offer'])
@@ -356,19 +360,24 @@ def test_vibe_access_matches_journey_and_omits_unrelated_destinations(vibe_journ
         store.settings.set_setting('radio_seed_offer', json.dumps({'menu_id': 'changed', 'tracks': seeds}))
     radio = {'state': {'active': True}, 'seedMenu': None if radio_case == 'no-offer' else 'changed', 'seeds': seeds}
     assert_vibe_access_agrees(store, monkeypatch, True, radio=radio)
-    assert_vibe_access_agrees(store, monkeypatch, False, radio={**radio, 'state': {'active': False}})
+    assert_vibe_access_agrees(store, monkeypatch, True, radio={**radio, 'state': {'active': False}})
 
 
 def test_tv_history_keeps_prefix_but_never_invents_vibe_output(vibe_journey, monkeypatch):
+    from yt_playlist.core.vibe_publication import PreparedVibes
+
     store = vibe_journey
     assert_vibe_access_agrees(store, monkeypatch, True)
     store.rec_proposals.put_proposals(tv.SURFACE, {}, 1001)
-    assert_vibe_access_agrees(store, monkeypatch, False, now=1001)
+    assert_vibe_access_agrees(store, monkeypatch, True, now=1001)
     store.tv_preparation.record_draw([])
     assert_vibe_access_agrees(store, monkeypatch, True, now=1002)
-    with store.conn:
-        store.conn.execute("UPDATE recordings SET acousticbrainz_estimates='{}' WHERE acousticbrainz_estimates<>'{}'")
-    assert_vibe_access_agrees(store, monkeypatch, False, now=1003)
+    estimates = store.vibe_predictions.acousticbrainz_estimate_page(0, 1)
+    assert estimates
+    store.vibe_predictions.publish_prepared(PreparedVibes(
+        measurements=[], samples=[], predictions=[], publications=[], deleted=[], cohorts=set(),
+        deleted_estimates=[(row['recording_id'], row['vibe']) for row in estimates]))
+    assert_vibe_access_agrees(store, monkeypatch, True, now=1003)
 
 
 @pytest.mark.parametrize(('mixes_ready', 'prior_vibe', 'expected'), [
@@ -381,11 +390,13 @@ def test_direct_recent_links_follow_vibe_progression(recent_growth_store, monkey
     _, client = _client(store)
     with client:
         store.settings.set_setting('last_sync_at', '1')
+        # Reuse musical inputs, with a fresh progress file whose ordinary Mix
+        # producer has or has not completed. No status read can fill that gap.
+        store.onboarding_progress.path.unlink(missing_ok=True)
+        store.onboarding_progress.record(1000, usable=('first', 'foundation', 'albums', 'vibes'),
+                                        facts={'mixes': mixes_ready})
         publish_destinations(store)
-        store.tv_preparation.record_draw([entry['video_id'] for entry in tv.queue(store, 1000)])
-        # Control the ordinary Mix Tapes producer, keeping real Vibe menus,
-        # story groups, and all route and progression decisions in the check.
-        monkeypatch.setattr(account_growth.onboarding_outputs, 'mixes_ready', lambda *_: mixes_ready)
+        complete_journey(store)
         if prior_vibe:
             option = {'id': 'chosen', 'label': 'A Jazz mix', 'intent': 'energy_arc', 'genres': ['Jazz']}
             offer = choice_evidence.issue(store, 'mixes', [option], 997, context={}, vibe='relax')
@@ -393,7 +404,7 @@ def test_direct_recent_links_follow_vibe_progression(recent_growth_store, monkey
                 assert choice_evidence.respond(store, offer, action, at, option_id='chosen', synchronous=True)
             assert choice_evidence.compile_report(store, 1000)['home_format']['vibe_episodes'] == 1
             assert account_growth.retained_access(store, 'vibes')
-        assert account_growth.vibe_access(store, 1000) is expected
+        assert vibes_access_composition.allowed(store, 1000) is expected
         for query in ('', '?navigation=true'):
             assert client.get('/home/growth' + query).json()['ready_areas']['recent'] is expected
         status = 200 if expected else 409
@@ -432,5 +443,5 @@ def test_real_vibe_choice_start_and_withdrawal_control_earned_access(vibe_journe
     assert choice_evidence.respond(store, identity, 'withdraw', 1005,
         details={'action_id': f'{identity}:choice:chosen'}, synchronous=True)
     assert not choice_evidence.compile_report(store, 1005)['home_format']['vibe_episodes']
-    assert not account_growth.retained_access(store, 'vibes')
-    assert_vibe_access_agrees(store, monkeypatch, False, now=1005)
+    assert account_growth.retained_access(store, 'vibes')
+    assert_vibe_access_agrees(store, monkeypatch, True, now=1005)

@@ -6,7 +6,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.identity_checks import IdentityCheck, IdentityChecks
-from yt_playlist.core.album_snapshot import LibrarySnapshotError
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 from yt_playlist.core.bridge import BridgeError
 
 pytestmark = pytest.mark.usefixtures('no_database')

@@ -22,7 +22,7 @@ SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "yt_playlist"
 # quarantine is the bug this test exists to catch.
 TASTE_SIGNAL_MODULES = [
     "rec/trend_rollups.py",
-    "rec/trend_payload.py",
+    "controllers/trend_preparation.py",
 ]
 
 # Reads of raw play data that bypass the quarantine unless the module also applies an exclusion.

@@ -1,7 +1,7 @@
 """Content preparation over catalog facts and discovery inputs."""
 import json
 
-from yt_playlist.core import prepared_inputs
+from yt_playlist.repos import prepared_inputs
 from yt_playlist.rec import prepared_content_inputs
 
 
@@ -32,6 +32,9 @@ class PreparedContent:
 
     def has_pending(self):
         return self.repository.has_pending()
+
+    def recording_owners(self, keys):
+        return self.repository.recording_owners(keys)
 
     def counters(self):
         return self.repository.counters()

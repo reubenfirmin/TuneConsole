@@ -9,7 +9,7 @@ from starlette.testclient import TestClient
 
 from tests.radio_session_support import (
     uncontended_poc as session_poc, completed_radio_schema, completed_radio_store,
-    poc, play,
+    poc, play, run_monitor,
 )
 from yt_playlist.core.bridge import Bridge
 from yt_playlist.web.radio_session import PlaylistRadio
@@ -73,7 +73,7 @@ def test_reconnect_restarts_one_suspended_monitor_but_never_restarts_explicit_st
     controller.seeds()
     s = controller.session
     controller.suspend()
-    controller._monitor(s)  # A suspended worker exits before its next observation.
+    run_monitor(controller, s)  # A suspended worker exits before its next observation.
     assert not s.monitoring
     controller.prepare()
     _run_preparation(workers[-1])
@@ -83,7 +83,7 @@ def test_reconnect_restarts_one_suspended_monitor_but_never_restarts_explicit_st
     assert len(workers) == queued
 
     controller.stop()
-    controller._monitor(s)
+    run_monitor(controller, s)
     before = (list(remote.adds), list(remote.removes), list(frames), len(workers))
     controller.prepare()
     assert (remote.adds, remote.removes, frames, len(workers)) == before
@@ -118,29 +118,62 @@ def test_preparation_does_not_wait_on_a_busy_session_lock(poc):
             caller.join(timeout=2)
 
 
-def test_seed_preparation_yields_to_an_active_foreground_request(poc, monkeypatch):
+def test_seed_preparation_is_independent_of_an_active_foreground_reader(poc, monkeypatch):
     from yt_playlist.core.activity import check_stopping
+    from yt_playlist.core.db_context import RequestRead
     controller, _, _, workers, _ = poc
     entered, continued = threading.Event(), threading.Event()
-    release = controller.ctx.store.priority.enter()
     def seeds():
         entered.set()
         check_stopping()
         continued.set()
     monkeypatch.setattr(controller, 'join', lambda: None)
     monkeypatch.setattr(controller, 'seeds', seeds)
+    with RequestRead(controller.ctx.store).entered():
+        controller.prepare()
+        task = threading.Thread(target=lambda: _run_preparation(workers[-1]))
+        task.start()
+        task.join(2)
+        assert entered.is_set() and continued.is_set()
+        assert not task.is_alive() and not controller.preparing
+
+
+def test_seed_request_takes_over_from_background_offer(poc, monkeypatch):
+    from yt_playlist.core.activity import WorkClosing, check_stopping
+    from yt_playlist.core.read_role import is_background_read
+    controller, _, _, workers, _ = poc
+    started = threading.Event()
+    interrupted = threading.Event()
+    starter_offer = controller.listening.starter_offer
+
+    def hold_background_offer():
+        if is_background_read():
+            started.set()
+            try:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    check_stopping()
+                    time.sleep(.005)
+            except WorkClosing:
+                interrupted.set()
+                raise
+            return [], None
+        assert not is_background_read()
+        return starter_offer()
+
+    monkeypatch.setattr(controller.listening, 'starter_offer', hold_background_offer)
+    monkeypatch.setattr(controller, 'join', lambda: None)
     controller.prepare()
     task = threading.Thread(target=lambda: _run_preparation(workers[-1]))
     task.start()
     try:
-        assert not continued.wait(.05)
-        release()
-        task.join(2)
-        assert entered.is_set() and continued.is_set()
-        assert not task.is_alive() and not controller.preparing
+        assert started.wait(2)
+        offer = controller.seeds()
+        assert interrupted.is_set() and offer['tracks'] and offer['menu_id']
+        assert controller.offer_id == offer['menu_id']
     finally:
-        release()
-        task.join(2)
+        task.join(4)
+    assert not task.is_alive()
 
 
 def _presence_app(bridge, prepare):

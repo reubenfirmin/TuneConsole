@@ -1,6 +1,7 @@
 """Taste analysis: summaries of the library's taste, covering breadth, era spread,
 the Home fingerprint, and per-playlist facets/diversity. A leaf below scoring (imports no scoring)."""
 import math
+import json
 
 from yt_playlist.rec import mix_tuning, rec_params, transient
 
@@ -39,18 +40,19 @@ def _fingerprint_inputs(store, now, prepared=None):
     """Acquisition: every store-derived input `_compute_fingerprint` needs. Call only on an
     already-resolved reader (after the read-view recursion in `taste_fingerprint`)."""
     bd = prepared["breadth"] if prepared is not None else taste_breadth(store)
+    expired = mix_tuning.expiry(store, now)['ordinary']
     return dict(
         bd=bd,
         w=store.rec_model.get_weights(now=now, revert_halflife_d=rec_params.get_param(store, "weight_revert_halflife_d")),
-        leans=store.rec_model.get_leans(),
-        hidden=store.rec_model.hidden_facets(),                                # bars the user removed (display-only)
+        leans={} if expired else store.rec_model.get_leans(),
+        hidden=set() if expired else store.rec_model.hidden_facets(),
         tleans=prepared["transient"] if prepared is not None else transient.facet_leans(store, now),
         fgain=rec_params.get_param(store, "facet_gain"),
         fmin=rec_params.get_param(store, "facet_mult_min"),
         fmax=rec_params.get_param(store, "facet_mult_max"),
         family_members=store.genres.family_members(bd['families']),
         era_shares=prepared["eras"] if prepared is not None else era_distribution(store),
-        bias=rec_params.get_param(store, "breadth_bias"),
+        bias=0 if expired else rec_params.get_param(store, "breadth_bias"),
         tuning_remaining=mix_tuning.remaining(store, now),
     )
 
@@ -160,7 +162,6 @@ def taste_fingerprint(store, now, *, prepared=None) -> dict:
     'rock-post', the family post-rock lives under) that ranks past the top few, not just a zero-play
     niche. A pinned axis not in the play distribution at all is appended with share=0.0.
     """
-    mix_tuning.expire(store, now)
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
             return taste_fingerprint(reader, now, prepared=prepared)
@@ -217,13 +218,61 @@ def track_mood_states(store, now) -> dict:
     return out
 
 
-def taste_breadth(store, *, genre_plays=None) -> dict:
-    """How narrow vs eclectic this library is, from the entropy of its genre-family mix.
+def liked_landscape(rows, *, family_labels):
+    """Show the same current likes through genre and likeness-group distributions.
 
-    breadth in [0,1]: ~0 = one-vibe (opera-only), ~1 = spread across many families. Computed over
-    a *play-weighted* genre distribution, so a low-play context doesn't inflate your apparent breadth
-    relative to genres the user actually plays. Spec §5.2.
+    A missing genre or group stays in the denominator, never in a named region.
     """
+    families, groups = {}, {}
+    total = 0
+    for family, group_id, definition, count in rows:
+        total += count
+        if family:
+            families[family] = families.get(family, 0) + count
+        if group_id is not None and definition:
+            group = groups.setdefault(group_id, {'name': json.loads(definition)['name'], 'count': 0})
+            group['count'] += count
+    known = sum(families.values())
+    mapped = sum(group['count'] for group in groups.values())
+    family_rows = sorted(({'name': family_labels.get(key, key.replace('-', ' ').title()),
+                           'count': count, 'share': 100 * count / known}
+                          for key, count in families.items()), key=lambda row: (-row['count'], row['name'])) if known else []
+    group_rows = sorted(({'id': group_id, 'name': group['name'], 'count': group['count'],
+                          'share': 100 * group['count'] / mapped}
+                         for group_id, group in groups.items()), key=lambda row: (-row['count'], row['name'])) if mapped else []
+    def displayed(rows, denominator, limit, label):
+        shown = rows[:limit]
+        remainder = rows[limit:]
+        if remainder:
+            count = sum(row['count'] for row in remainder)
+            shown = [*shown, {'name': f'{len(remainder)} other {label}', 'count': count,
+                              'share': 100 * count / denominator, 'other': True}]
+        return shown
+
+    return {'total': total, 'genre_known': known, 'group_mapped': mapped,
+            'families': displayed(family_rows, known, 8, 'families') if known else [],
+            'groups': group_rows, 'group_count': len(group_rows)}
+
+
+def liked_group_graph(landscape, definitions, crossings):
+    """Attach current likes to the shared Library group relationships.
+
+    Keep relationship scores at full precision.
+    The heatmap displays only definitions with likes; unused definitions do not
+    imply liked territory or supply indirect comparisons between liked groups.
+    """
+    counts = {row['id']: row['count'] for row in landscape['groups']}
+    nodes = [{'id': group_id, 'name': json.loads(definition)['name'], 'likes': counts.get(group_id, 0)}
+             for group_id, definition in definitions]
+    ids = {node['id'] for node in nodes}
+    edges = [[left, right, likeness, support]
+             for left, right, likeness, support in crossings
+             if left in ids and right in ids and support > 0]
+    return {'nodes': nodes, 'edges': edges}
+
+
+def taste_breadth(store, *, genre_plays=None) -> dict:
+    """Play-weighted genre family shares and their normalized evenness."""
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
             return taste_breadth(reader, genre_plays=genre_plays)

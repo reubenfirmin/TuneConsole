@@ -1,9 +1,10 @@
 <section id="recognized-genre-tags" class="genre-editor" aria-labelledby="genre-editor-heading"
          x-data="genreEditor()">
   <h2 id="genre-editor-heading">Recognized genre tags</h2>
-  <p>Choose which MusicBrainz, Last.fm and Discogs tags can be used as genres.
+  <p>Choose which recording-level provider tags can be used as genres.
      Defaults combine MusicBrainz genres with curated names and equivalent tags.
-     A tag must appear in the provider's metadata to match; adding it here does not assign it to songs.</p>
+     A tag must appear in a recording's provider metadata to match; adding it here does not assign it to songs.
+     Deezer and Discogs release tags do not classify recordings.</p>
   <p>Changes affect future metadata matching. Removing tags or resetting the list does not
      change genres already saved on songs. Accepting non-genre tags can reduce recommendation quality.</p>
   <div class="genre-add">

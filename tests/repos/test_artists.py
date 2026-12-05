@@ -1,7 +1,7 @@
 import pytest
 
 from tests.conftest import FakeClient
-from yt_playlist.core import artist_credits
+from yt_playlist.repos import artist_credit_storage as artist_credits
 from yt_playlist.core.migrations import Migration, MigrationError, migrate
 from yt_playlist.core.migrations.registry import MIGRATIONS
 from yt_playlist.core.store import Store
@@ -18,8 +18,8 @@ def test_playlist_and_album_import_keep_all_ordered_credits(store):
     refresh_playlist(store,identity,client,'P','Mix',1)
     entry = store.conn.execute("SELECT id FROM catalog_tracks WHERE video_id='v'").fetchone()[0]
     credits = store.artists.track_credits(entry)
-    assert [(c['credit'],c['browse_id'],c['position']) for c in credits] == [
-        ('First','UC1',0),('Second, with comma','UC2',1)]
+    assert [(c['credit'],c['browse_ids'],c['position']) for c in credits] == [
+        ('First',['UC1'],0),('Second, with comma',['UC2'],1)]
     remember_album(store,'album',{'title':'Album','artists':source['artists'],'tracks':[source]})
     assert store.artists.track_credits(entry) == credits
     assert store.conn.execute('SELECT artist FROM catalog_tracks').fetchone()[0] == 'First, Second, with comma'

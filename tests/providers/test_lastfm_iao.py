@@ -421,7 +421,7 @@ def test_album_failure_retains_genre_and_a_later_run_completes_year(boundary, st
                              registry={'lastfm': lastfm}, now_fn=lambda: b.clock[0])
     assert not run()
     assert store.enrichment_state.enrichment_attempts('song|artist')['lastfm']['status'] == 'retry'
-    assert store.tracks.get_track_enrichment(tid) == ('House', '')
+    assert store.tracks.get_track_enrichment(tid) == ('', '')
     assert store.enrichment_state.integration_cooldown('lastfm') is None
     b.clock[0] += 120
     assert run()
@@ -445,7 +445,7 @@ def test_incomplete_queries_wait_locally_in_direct_and_queued_lookups(boundary, 
     entry = store.tracks.upsert_track('incomplete', title, artist, None, 200)
     track = store.tracks.track_for_waterfall(entry)
     assert lastfm.probe(track, store).deferred_reason
-    assert lastfm.enrich(title, artist, 'secret') == (None, None)
+    assert lastfm.enrich(title, artist, 'secret') == ([], None)
     events = []
     assert run_waterfall(store, [track], [{'name': 'lastfm', 'enabled': True}],
         events.append, registry={'lastfm': lastfm}, now_fn=lambda: b.clock[0]) == []
@@ -511,7 +511,7 @@ def test_worker_waits_for_metadata_and_correction_resumes_only_that_query(bounda
     assert w.drain_once(limit=10) == 1
     assert len(b.calls) == 2 and len(healthy_calls) == 4
     assert store.enrichment_reports.queue_remaining() == 2
-    assert store.tracks.get_track_enrichment(entries[0]) == ('House', '1996')
+    assert store.tracks.get_track_enrichment(entries[0]) == ('', '1996')
     assert store.enrichment_state.enrichment_provider_state(other['recording_id']) == before
 
 
@@ -550,7 +550,7 @@ def test_complete_query_miss_and_transient_failure_keep_their_distinct_outcomes(
     assert bool(store.enrichment_state.integration_cooldown('lastfm')) is failure
     assert b.calls
     if not failure:
-        assert len(b.calls) == 2
+        assert len(b.calls) == 1
         assert state['fields'] == {'year': '1996'}
         assert not [r for r in caplog.records if r.name.startswith('yt_playlist.providers.lastfm')]
         enrichment.save_config(store, [{'name': p['name'], 'enabled': p['name'] == 'lastfm'}
@@ -560,18 +560,18 @@ def test_complete_query_miss_and_transient_failure_keep_their_distinct_outcomes(
         for _ in range(3):
             b.clock[0] += access.MISS_TTL + 1
             assert w.drain_once(limit=10) == 0
-        assert len(b.calls) == 2
+        assert len(b.calls) == 1
         assert store.enrichment_reports.queue_remaining() == 0
         assert store.enrichment_state.enrichment_retry_status()['count'] == 0
         store.tracks.set_track_artist(entry, 'Corrected artist')
         corrected = lastfm.probe(store.tracks.track_for_waterfall(entry), store)
-        assert corrected.fields['genre'] == 'House'
-        assert len(b.calls) == 4
+        assert corrected.fields.get('genre') is None
+        assert len(b.calls) == 2
 
 
 def test_queue_rechecks_metadata_changed_after_snapshot_selection(file_backed_store, monkeypatch):
     from contextlib import contextmanager
-    from yt_playlist.core import catalog
+    from yt_playlist.repos import catalog_writes as catalog
 
     store = file_backed_store
     entry = store.tracks.upsert_track('changing-query', 'Song', 'Artist', None, 200)

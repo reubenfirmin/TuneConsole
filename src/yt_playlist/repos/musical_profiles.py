@@ -1,19 +1,25 @@
 """Disposable musical profiles and durable, bounded source dependency work."""
 from contextlib import ExitStack
-from yt_playlist.core import runtime_metadata_choices
+from yt_playlist.repos import runtime_metadata_choices
 import json
 
-from yt_playlist.core import content_work, metadata_choice_selections, metadata_native, metadata_evidence
-from yt_playlist.core import metadata_runtime, musical_source_queue, profile_files
+from yt_playlist.repos import metadata_native
+from yt_playlist.repos import content_work
+from yt_playlist.repos import metadata_runtime
+from yt_playlist.repos import musical_source_queue
 from yt_playlist.core.db_revisions import column_group_reads, keyed_reads
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.audio_vibe_contract import score_version_filter
-from yt_playlist.core.metadata_contract import ACTIVE
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.core.metadata_file_contract import owner_key
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
-from yt_playlist.repos import profile_file_writes
+from yt_playlist.repos import profile_file_references, profile_file_writes
+from yt_playlist.repos.recording_library import RECORDINGS_SQL
 
 MAX_MASKED_SOURCE_LINKS = 4096
+_PREPARED_LIBRARY = f'''WITH library AS ({RECORDINGS_SQL}), subjects AS MATERIALIZED (
+    SELECT l.recording_id,l.identity_key FROM library l
+    JOIN prepared_recording_inputs p ON p.recording_id=l.recording_id WHERE p.library_present=1)
+'''
 
 
 class MusicalProfilesRepo(Repo):
@@ -49,18 +55,9 @@ class MusicalProfilesRepo(Repo):
         """Bound a source publication to its current immutable metadata references."""
         dependencies = {(table, 'key:' + key) for table in (
             'rec_musical_sources', 'rec_musical_links')}
-        # A format cutover changes which immutable source references are read.
-        dependencies.add(('settings', 'key:' + ACTIVE))
-        if metadata_runtime.active(self.conn):
-            reference = metadata_native.source_reference(self.conn, key)
-            dependencies.add(('collection_file_writes', 'key:' + owner_key('native', (key,))))
-            return dependencies, ('runtime', reference['revision'], reference.get('file'))
-        references = self.conn.execute(
-            'SELECT o.id,o.delivery_id ' + metadata_native.SELECTED_OBSERVATIONS +
-            'WHERE s.source_key=? ORDER BY o.field', (key,)).fetchall()
-        dependencies.update(('native_metadata_observations', 'key:' + str(row[0])) for row in references)
-        dependencies.update(('metadata_deliveries', 'key:' + str(row[1])) for row in references)
-        return dependencies, tuple(row[0] for row in references)
+        reference = metadata_native.source_reference(self.conn, key)
+        dependencies.add(('collection_file_writes', 'key:' + owner_key('native', (key,))))
+        return dependencies, ('runtime', reference['revision'], reference.get('file'))
 
     @synchronized
     def source_facts(self, key, limit=32, max_bytes=256 * 1024, *, observation_ids=None):
@@ -74,13 +71,8 @@ class MusicalProfilesRepo(Repo):
             if not source:
                 return None
             if observation_ids is not None:
-                if metadata_runtime.active(self.conn):
-                    reference = metadata_native.source_reference(self.conn, key, store=self._store)
-                    current = ('runtime', reference['revision'], reference.get('file'))
-                else:
-                    current = tuple(row[0] for row in self.conn.execute(
-                        'SELECT f.atom FROM rec_musical_sources s JOIN json_each(s.selected_observations) f '
-                        'WHERE s.source_key=? ORDER BY f.key', (key,)))
+                reference = metadata_native.source_reference(self.conn, key, store=self._store)
+                current = ('runtime', reference['revision'], reference.get('file'))
                 # References may change between dependency selection and reader
                 # pinning. Retry with their new scope rather than reading outside it.
                 if current != observation_ids:
@@ -91,6 +83,7 @@ class MusicalProfilesRepo(Repo):
             return ({'provider': source['provider'], 'scope': source['scope'], 'entity_id': source['entity_id'],
                      'reference': reference}, tuple(source[3:]), ids)
 
+    @finalizer
     @synchronized
     def publish_source(self, key, pending, ids, now, limit, *, reference):
         with self.conn.atomic():
@@ -141,8 +134,9 @@ class MusicalProfilesRepo(Repo):
                     continue
                 rid = recording[0]
                 with keyed_reads(self._store, 'rec_musical_links', [rid]):
-                    links = [r[0] for r in self.conn.execute('SELECT source_key FROM rec_musical_links '
-                        'WHERE recording_id=? ORDER BY source_key LIMIT ?',
+                    links = [r[0] for r in self.conn.execute('SELECT l.source_key FROM rec_musical_links l '
+                        'JOIN rec_musical_sources s ON s.source_key=l.source_key '
+                        "WHERE l.recording_id=? AND s.scope IN ('recording','artist','release') ORDER BY l.source_key LIMIT ?",
                         (rid, max_sources + 1 if source_scopes is None else max_link_scan + 1))]
                 if source_scopes is not None:
                     if len(links) > max_link_scan:
@@ -156,33 +150,64 @@ class MusicalProfilesRepo(Repo):
                                 + ','.join('?' for _ in batch) + ')', batch) if row[1] in source_scopes)
                     links = [link for link in links if link in allowed][:max_sources + 1]
                 with keyed_reads(self._store, 'rec_musical_sources', links[:max_sources]):
-                    by_key = {row[0]: row for row in profile_files.reference_rows(self.conn, 'source', links[:max_sources])}
+                    by_key = {row[0]: row for row in profile_file_references.reference_rows(
+                        self.conn, 'source', links[:max_sources])}
                     references = [by_key[link] for link in links[:max_sources] if link in by_key]
                 with keyed_reads(self._store, 'track_sources', [rid]):
                     entries = [r[0] for r in self.conn.execute('SELECT id FROM track_sources WHERE recording_id=?', (rid,))]
                 choices = {}
-                runtime = metadata_runtime.active(self.conn)
-                with ExitStack() as choice_guards:
-                    for table in (('track_sources',) if runtime else
-                                  ('track_sources', 'metadata_observations')):
-                        choice_guards.enter_context(keyed_reads(self._store, table, entries))
+                with keyed_reads(self._store, 'track_sources', entries):
                     for entry in entries:
-                        if runtime:
-                            for field, value in self.conn.execute(
-                                    'SELECT '+metadata_runtime.field_expression('c')+',json_quote('+
-                                    metadata_runtime.value_expression('c')+f') FROM {runtime_metadata_choices.VIEW} c '
-                                    'WHERE entry_id=? AND kind<>0 AND field<>3',
-                                    (entry,)):
-                                choices.setdefault(field, set()).add(value)
-                        else:
-                            for row in metadata_choice_selections.rows(self.conn, entry):
-                                if row['value_kind'] == 'withdrawn' or row['field'] == 'energy':
-                                    continue
-                                value = metadata_evidence.value_from_row(row).selected()
-                                choices.setdefault(row['field'], set()).add(json.dumps(value))
+                        for field, value in self.conn.execute(
+                                'SELECT '+metadata_runtime.field_expression('c')+',json_quote('+
+                                metadata_runtime.value_expression('c')+f') FROM {runtime_metadata_choices.VIEW} c '
+                                'WHERE entry_id=? AND kind<>0 AND field<>3',
+                                (entry,)):
+                            choices.setdefault(field, set()).add(value)
                 result[key] = (references, choices, len(links) > max_sources)
         return result
 
+    @synchronized
+    def library_recording_facts(self, *, max_sources=64):
+        """Read the grooming corpus's sources and corrections in bulk.
+
+        Admit links in source-key order before testing profile availability,
+        just like recording_facts: an unprepared source still occupies a slot.
+        Separate link and correction relations avoid multiplying their rows.
+        """
+        result, counts = {}, {}
+        rows = self.conn.execute(_PREPARED_LIBRARY + '''
+            SELECT r.identity_key,l.source_key,s.musical_profile_version,s.musical_profile_digest,
+                s.musical_profile_publication,s.musical_profile_size,s.musical_profile_file_id
+            FROM subjects r LEFT JOIN rec_musical_links l ON l.recording_id=r.recording_id
+                AND EXISTS(SELECT 1 FROM rec_musical_sources active WHERE active.source_key=l.source_key
+                           AND active.scope IN ('recording','artist','release'))
+            LEFT JOIN rec_musical_sources s ON s.source_key=l.source_key
+            ORDER BY r.identity_key,l.source_key''')
+        for key, source, version, digest, publication, size, file_id in rows:
+            references, choices, truncated = result.setdefault(key, ([], {}, False))
+            if source is None:
+                continue
+            count = counts[key] = counts.get(key, 0) + 1
+            if count > max_sources:
+                result[key] = references, choices, True
+            elif version is not None:
+                head = (publication, file_id) if file_id is not None else publication
+                references.append((source, '', version, digest, source, head, size))
+
+        rows = self.conn.execute(_PREPARED_LIBRARY + '''
+            SELECT r.identity_key,''' + metadata_runtime.field_expression('c') + ''',
+                CASE c.kind WHEN 4 THEN c.number_value WHEN 5 THEN g.name ELSE c.text_value END
+            FROM subjects r JOIN track_sources s ON s.recording_id=r.recording_id
+            JOIN ''' + runtime_metadata_choices.VIEW + ''' c ON c.entry_id=s.id
+            LEFT JOIN genre_catalog original ON original.key=c.genre_key
+            LEFT JOIN genre_catalog g ON g.key=COALESCE(original.redirect_key,c.genre_key)
+            WHERE c.kind<>0 AND c.field<>3''')
+        for key, field, value in rows:
+            result[key][1].setdefault(field, set()).add(json.dumps(value))
+        return result
+
+    @finalizer
     @synchronized
     def publish_recordings(self, rows, now, *, references=()):
         with self.conn.atomic():
@@ -221,8 +246,9 @@ class MusicalProfilesRepo(Repo):
 
     @synchronized
     def publication_owners(self, kind, keys):
-        return {key: profile_files._identity(self.conn, kind, key) for key in keys}
+        return {key: profile_file_references.identity(self.conn, kind, key) for key in keys}
 
+    @finalizer
     @synchronized
     def reserve_files(self, records):
         if not records:
@@ -232,7 +258,7 @@ class MusicalProfilesRepo(Repo):
 
     @synchronized
     def file_required(self, kind, reference):
-        if kind not in profile_files.KINDS:
+        if kind not in profile_file_references.KINDS:
             raise ValueError('Invalid profile kind')
         table = 'recordings' if kind == 'recording' else 'rec_musical_sources'
         clause = ('musical_profile_file_id=?' if type(reference) is int else
@@ -241,7 +267,7 @@ class MusicalProfilesRepo(Repo):
                                  (reference,)).fetchone() is not None
 
     @snapshot_read
-    def readiness_rows(self, keys, *, patterns):
+    def readiness_rows(self, keys):
         """Read the current ranking and support for the prepared candidates."""
         if not keys:
             return []
@@ -256,14 +282,13 @@ class MusicalProfilesRepo(Repo):
             return [tuple(row) for row in self.conn.execute(
                 'SELECT r.identity_key,r.musical_profile_version,r.musical_profile_digest,'
                 'v.vibe,v.score,v.support,v.source,v.inputs_version FROM recordings r '
-                f'LEFT JOIN (SELECT * FROM served_vibe_fits WHERE recording_id IN ({marks}) AND '
-                + score_version_filter() + ') v ON v.recording_id=r.id '
-                + f' WHERE r.identity_key IN ({qs}) ORDER BY r.identity_key,v.vibe', (*ids, *patterns, *keys)).fetchall()]
+                f'LEFT JOIN (SELECT * FROM served_vibe_fits WHERE recording_id IN ({marks})) v ON v.recording_id=r.id '
+                + f' WHERE r.identity_key IN ({qs}) ORDER BY r.identity_key,v.vibe', (*ids, *keys)).fetchall()]
 
     @snapshot_read
     def profile_references(self, keys):
         with keyed_reads(self._store, 'recordings', keys):
-            return profile_files.reference_rows(self.conn, 'recording', keys)
+            return profile_file_references.reference_rows(self.conn, 'recording', keys)
 
     @snapshot_read
     def provenance_references(self, key, digests, *, limit=16):
@@ -276,5 +301,6 @@ class MusicalProfilesRepo(Repo):
             'JOIN rec_musical_sources p ON p.source_key=l.source_key '
             f'WHERE r.identity_key=? AND p.musical_profile_digest IN ({qs}) ORDER BY p.source_key LIMIT ?',
             (key, *digests, limit + 1)).fetchall()
-        references = {row[0]: row for row in profile_files.reference_rows(self.conn, 'source', [row[0] for row in rows])}
+        references = {row[0]: row for row in profile_file_references.reference_rows(
+            self.conn, 'source', [row[0] for row in rows])}
         return [references[source_key] for source_key, in rows]

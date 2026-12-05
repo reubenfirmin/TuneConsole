@@ -1,7 +1,14 @@
-"""The FAO-managed playback queue and its cross-process writer fence."""
+"""FAO observation records. Publishing one event never rewrites the backlog.
+
+Frontend capture stores data, never executable callbacks or SQL. The single
+coordinator projects it later. Do not add a direct-write fast path when the
+writer happens to be idle: capture and attribution must behave the same during
+worker activity, shutdown and restart.
+"""
 from contextlib import contextmanager
 import json
 import math
+import re
 import time
 
 from yt_playlist.core import fao
@@ -9,7 +16,9 @@ from yt_playlist.core.file_paths import root_for_database
 
 
 MAX_CAPTURE_BYTES = 1024 * 1024
-KINDS = {'rating', 'player', 'live'}
+KINDS = {'rating', 'recording_rating', 'player', 'live', 'local_rating', 'local_listen', 'duration',
+         'choice_offer', 'choice_response', 'editorial', 'story', 'discovery',
+         'served', 'action', 'listen_start', 'album_notes', 'album_catalog'}
 STATUSES = {'LIKE', 'DISLIKE', 'INDIFFERENT'}
 
 
@@ -22,10 +31,14 @@ def empty():
 
 
 def read(path):
+    """Read-only inspection, including a pre-upgrade queue in a frozen library."""
     try:
         return decode(fao.read(path).bytes)
     except FileNotFoundError:
-        return empty()
+        root = path.parent / 'records'
+        rows = [json.loads(fao.read(record).bytes) for record in sorted(root.glob('*.json'))]
+        return {'format': 3, 'sequence': max((row['sequence'] for row in rows), default=0),
+                'captures': rows}
 
 
 def decode(data):
@@ -37,14 +50,13 @@ def decode(data):
     return queue
 
 
-def write(path, queue):
-    data = json.dumps(queue, allow_nan=False, separators=(',', ':')).encode()
-    fao.write(path, fao.Content(data, durable=True))
-
-
 def validate_capture(row):
-    if (not isinstance(row['capture_id'], str) or not row['capture_id'] or row['kind'] not in KINDS
-            or type(row['account_id']) is not int or type(row['observed_at']) not in (int, float)
+    if (not isinstance(row['capture_id'], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', row['capture_id'])
+            or type(row.get('sequence', 1)) is not int or row.get('sequence', 1) < 1
+            or row['kind'] not in KINDS
+            or (type(row['account_id']) is not int and
+                (row['account_id'] is not None or row['kind'] in {'rating', 'player', 'live'}))
+            or type(row['observed_at']) not in (int, float)
             or not math.isfinite(row['observed_at']) or row['rating_status'] not in STATUSES | {None}
             or not isinstance(row['body'], dict)):
         raise ValueError('Invalid playback capture')
@@ -71,6 +83,10 @@ def fence(path, *, read_only=False):
 class InboxFile:
     def __init__(self, path):
         self.path = path
+        self.records = path.parent / 'records'
+        self.sequence = path.parent / 'sequence'
+        self.version = path.parent / 'format'
+        self._upgrade()
 
     @contextmanager
     def admission(self):
@@ -78,8 +94,87 @@ class InboxFile:
         with fence(self.path.with_suffix('.lock')):
             yield
 
-    def read(self):
-        return read(self.path)
+    def _publish(self, row):
+        validate_capture(row)
+        target = self.records / f"{row['sequence']:020d}-{row['kind']}-{row['capture_id']}.json"
+        fao.write(target, fao.Content(json.dumps(row, allow_nan=False,
+            separators=(',', ':')).encode(), durable=True))
 
-    def write(self, queue):
-        write(self.path, queue)
+    def _upgrade(self):
+        if self.version.exists() and fao.read(self.version).bytes == b'3':
+            return
+        with self.admission():
+            queue = decode(fao.read(self.path).bytes) if self.path.exists() else empty()
+            sequences = [row['sequence'] for row in queue['captures']]
+            captures = [row['capture_id'] for row in queue['captures']]
+            if len(set(sequences)) != len(sequences) or len(set(captures)) != len(captures):
+                raise ValueError('Duplicate playback journal identity or sequence')
+            self.records.mkdir(parents=True, exist_ok=True)
+            for row in queue['captures']:
+                self._publish(row)
+            self._save_sequence(max(queue['sequence'], self._sequence(), max(sequences, default=0)))
+            saved = {row['capture_id']: row for row in self.rows()}
+            if any(saved.get(row['capture_id']) != row for row in queue['captures']):
+                raise ValueError('Playback journal upgrade did not preserve its observations')
+            # Only the old envelope reader lives here. New records and all
+            # lookups share body.data, so replay and retention cannot diverge.
+            for row in saved.values():
+                if 'data' in row['body']:
+                    row['body'] = {'data': row['body']['data']}
+                    self._publish(row)
+            if self.path.exists():
+                fao.delete(self.path)
+            fao.write(self.version, fao.Content(b'3', durable=True))
+
+    def upgrade_records(self, transform):
+        """Rewrite pending observations in place during an application upgrade.
+
+        Identities and ordering are unchanged. Each atomic publication is a
+        complete event, so interrupted migrations can repeat this conversion.
+        """
+        with self.admission():
+            for row in self.rows():
+                self._publish(transform(row))
+
+    def _sequence(self):
+        try:
+            return int(fao.read(self.sequence).bytes)
+        except FileNotFoundError:
+            return 0
+
+    def _save_sequence(self, value):
+        fao.write(self.sequence, fao.Content(str(value).encode(), durable=True))
+
+    def append(self, row):
+        with self.admission():
+            self.records.mkdir(parents=True, exist_ok=True)
+            row['sequence'] = self._sequence() + 1
+            self._save_sequence(row['sequence'])
+            self._publish(row)
+
+    def rows(self, *, kind=None):
+        pattern = '*.json' if kind is None else f'*-{kind}-*.json'
+        for path in sorted(self.records.glob(pattern)):
+            try:
+                row = json.loads(fao.read(path).bytes)
+            except (FileNotFoundError, fao.FileChanged):
+                continue  # A committed projection may be acknowledging it now.
+            validate_capture(row)
+            yield row
+
+    def acknowledge(self, capture):
+        with self.admission():
+            for path in self.records.glob(f'*-{capture}.json'):
+                # A foreground lookup can briefly hold a shared FAO reader.
+                # Delete declines that lease; silently treating it as an ack
+                # would deliver the rating and its native Skip again.
+                deadline = time.monotonic() + 5
+                while not fao.delete(path) and path.exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Playback feedback acknowledgement is busy')
+                    time.sleep(.01)
+
+    def mark_projected(self, row):
+        """Retain delivery work only after its local transaction committed."""
+        with self.admission():
+            self._publish({**row, 'projected': True})

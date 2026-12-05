@@ -1,4 +1,6 @@
 """Recommendation refresh admission over a durable notification and fit version."""
+from yt_playlist.core.worker_coordinator import finalizer
+
 VERSION = '3'
 
 
@@ -12,20 +14,25 @@ class RecommendationRefresh:
     def version(self):
         return self.repository.version()
 
+    @finalizer
     def complete_fit(self, revision):
         self.repository.complete_fit(VERSION, revision)
 
+    @finalizer
     def clear_fit(self):
         self.repository.save_version(None)
 
     def revision(self):
         return self.repository.revision()
 
+    @finalizer
     def enqueue(self):
         return self.repository.enqueue()
 
+    @finalizer
     def publish_notification(self):
         return self.repository.publish_notification()
 
+    @finalizer
     def acknowledge(self, revision):
         return self.repository.acknowledge(revision)

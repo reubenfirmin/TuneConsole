@@ -268,7 +268,6 @@ def cold_candidates(store, now, limit=None, *, mix_listening=None) -> list[ForYo
     Without metadata or a usable artist projection there is no ranking evidence, so the track waits
     for enrichment instead of being surfaced. A missing model never masquerades as a scored result.
     """
-    mix_tuning.expire(store, now)
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
             return cold_candidates(reader, now, limit=limit, mix_listening=mix_listening)
@@ -410,7 +409,8 @@ def explore_for_you(store, now, limit=24, *, mix_listening=None) -> list[ForYouI
     return queries(store, mix_listening=mix_listening).catalog(now, limit)
 
 
-def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None) -> list[ForYouItem]:
+def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None,
+                      on_version_short=None) -> list[ForYouItem]:
     """Genre-compatible tracks by the playlist's own or artist-model-related artists.
 
     Genre is a hard eligibility boundary, evaluated against each genre region present in the
@@ -420,8 +420,9 @@ def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None) -
     """
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
-            return complete_playlist(reader, playlist_id, limit=limit, now=now, youtube=youtube)
-    from yt_playlist.rec import artist_model
+            return complete_playlist(reader, playlist_id, limit=limit, now=now, youtube=youtube,
+                                     on_version_short=on_version_short)
+    from yt_playlist.rec import artist_model, recommendation_feedback
 
     members = store.playlists.get_playlist_track_keys(playlist_id)
     if not members:
@@ -452,18 +453,29 @@ def complete_playlist(store, playlist_id, limit=12, now=None, *, youtube=None) -
     for c in dao.tracks_by_artists(seed_artists):
         c["artist_score"] = 1.0
         candidates.append(c)
-
     genre_axes = store.genres.feature_axes(c.get('genre') for c in candidates)
+    version_policy = getattr(store.tracks, 'version_policy', None)
+    playlist = store.playlists.get_playlist(playlist_id) if now is not None else None
+    weights = recommendation_feedback.playlist_weights(store, playlist, now) if playlist else {}
+    multipliers = recommendation_feedback.playlist_candidate_weights(store, candidates, weights)
     return completion_values(candidates, members, seed_artists, artist_refs, families, subgenres,
-                             genre_axes, suppressed, muted, limit)
+                             genre_axes, suppressed, muted, limit,
+                             multipliers=multipliers,
+                             version_policy=version_policy() if version_policy else None,
+                             on_version_short=on_version_short)
 
 
 def completion_values(candidates, members, seed_artists, artist_refs, families, subgenres,
-                      genre_axes, suppressed, muted, limit):
+                      genre_axes, suppressed, muted, limit, *, multipliers=None, version_policy=None,
+                      on_version_short=None):
+    from collections import deque
+    from yt_playlist.util.version_policy import VersionSelection
+
     distinct = len(seed_artists) or 1
     per_artist_cap = max(2, round(limit / distinct))
     ranked = []
     seen = set()
+    multipliers = multipliers or {}
     for c in candidates:
         key, artist, genre = c.get("key"), c.get("artist") or "", c.get("genre") or ""
         family = genre_axes[genre][0] if genre else None
@@ -473,7 +485,7 @@ def completion_values(candidates, members, seed_artists, artist_refs, families, 
         seen.add(key)
         sub = genre_axes.get(genre, ('', None))[1]
         exact = int(bool(sub and sub in subgenres))
-        score = float(c["artist_score"])
+        score = float(c["artist_score"]) * multipliers.get(key, 1.)
         ranked.append((exact, score, key, artist, family, c,
                        bool(set(artist_refs.get(key,())) & seed_artists)))
 
@@ -484,12 +496,24 @@ def completion_values(candidates, members, seed_artists, artist_refs, families, 
     by_artist = {}
     for row in ranked:
         artist_key = tuple(sorted(artist_refs.get(row[2],())))
-        bucket = by_artist.setdefault(artist_key, [])
-        if len(bucket) < per_artist_cap:
-            bucket.append(row)
+        by_artist.setdefault(artist_key, deque()).append(row)
     dealt = []
-    for depth in range(per_artist_cap):
-        dealt.extend(bucket[depth] for bucket in by_artist.values() if depth < len(bucket))
+    excluded_versions = False
+    versions = VersionSelection(version_policy, existing=members)
+    for _ in range(per_artist_cap):
+        for bucket in by_artist.values():
+            while bucket:
+                row = bucket.popleft()
+                if versions.take(row[2]):
+                    dealt.append(row)
+                    break
+                excluded_versions = True
+            if len(dealt) == limit:
+                break
+        if len(dealt) == limit:
+            break
+    if excluded_versions and len(dealt) < limit and on_version_short:
+        on_version_short()
 
     out = []
     for _exact, _score, key, artist, family, c, same_artist in dealt[:limit]:
@@ -500,5 +524,6 @@ def completion_values(candidates, members, seed_artists, artist_refs, families, 
         out.append(ForYouItem(c.get("title") or "", artist, c.get("album") or "",
                               c.get("video_id"), c.get("thumbnail"), 0, reason, key,
                               lane="related_artist", genre=c.get("genre") or "", score=_score,
-                              trace={'artist_sources': c['artist_sources']} if c.get('artist_sources') else None))
+                              trace={'artist_sources': c['artist_sources']} if c.get('artist_sources') else None,
+                              local_id=c.get('local_id'), recording_id=c.get('recording_id')))
     return out

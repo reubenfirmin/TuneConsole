@@ -16,9 +16,8 @@ def queries(ctx):
     store = ctx.store
     return AnalyticsQueries(reader=lambda: chart_reader(store), listening=store.listening_analytics,
         artists=store.artists, collection=store.collection,
-        provider=lambda name, browse: fetch_artist_info(ctx, name, browse), settings=store.settings,
-        capture=lambda: getattr(store, 'choice_capture', None), now=ctx.now_fn,
-        refresh_analytics=lambda: ctx.rec_worker.trigger_analytics_refresh() if ctx.rec_worker else None)
+        provider=lambda name, browse: fetch_artist_info(ctx, name, browse),
+        capture=lambda: getattr(store, 'choice_capture', None), now=ctx.now_fn)
 
 
 def stories(ctx):

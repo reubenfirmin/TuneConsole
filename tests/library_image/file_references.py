@@ -3,23 +3,23 @@ from dataclasses import dataclass
 from pathlib import Path
 import time
 
-from yt_playlist.core import (choice_evidence_files, file_owners, legacy_journals, metadata_file_contract, metadata_runtime,
-                              metadata_runtime_files, paid_description_access, runtime_metadata_choices, served_facts)
+from yt_playlist.core import (
+    choice_evidence_files,
+    file_owners,
+    metadata_file_contract,
+    metadata_runtime_files,
+    served_facts,
+)
+from yt_playlist.repos import metadata_runtime
+from yt_playlist.repos import paid_description_access
+from yt_playlist.repos import runtime_metadata_choices
 from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
-from yt_playlist.core.migrations.control_settings_storage import predecessor_metadata_active
-from yt_playlist.core.policy_paths import record_path
 
 
 @dataclass(frozen=True)
 class Reference:
     path: Path
     required: bool = True
-
-
-@dataclass(frozen=True)
-class MapReference:
-    root: Path
-    publication: str | None
 
 
 @dataclass(frozen=True)
@@ -55,7 +55,9 @@ def description_access_receipts(conn, *, provider_row):
 
 
 def setting_file_references(conn):
-    from yt_playlist.core import collection_owners, model_state, policy_bodies, recommendation_outputs, spotify_records
+    from yt_playlist.core import collection_owners, recommendation_outputs
+    from yt_playlist.repos import spotify_records
+    from yt_playlist.repos import model_state
 
     if 'settings' not in tables(conn):
         return
@@ -65,22 +67,23 @@ def setting_file_references(conn):
         reference = recommendation_outputs.saved_reference(conn, owner)
         if reference is not None:
             yield key, '$.filename', Path(reference['filename'])
-    from yt_playlist.core.sync_state import ATTEMPT
+    from yt_playlist.repos.sync_state import ATTEMPT
     for key, filename in conn.execute("SELECT key,value->>'recovery_filename' FROM settings WHERE key IN (?,?,?)",
                                       (*collection_owners.TASTE_CONTROLS.values(), ATTEMPT)):
         if filename is not None:
             yield key, '$.recovery_filename', Path(filename)
-    for prefix in spotify_records.ARCHIVE_PREFIXES.values():
+    for prefix in spotify_records.FILE_PREFIXES:
         for key, _, filename, _, _ in spotify_records.references(conn, prefix):
             if filename is not None:
                 yield key, '$.recovery_filename', Path(filename)
     for key, filename in conn.execute("SELECT key,value->>'$[0]' FROM settings WHERE key GLOB ?",
-                                      (policy_bodies.PATTERN,)):
+                                      ('recommendation_policy_body:*',)):
         yield key, '$[0]', Path(filename)
 
 
 def publication_file_references(conn):
-    from yt_playlist.core import publication_files, recommendation_outputs
+    from yt_playlist.core import recommendation_outputs
+    from yt_playlist.repos import publication_files
 
     for table in publication_files.PREFIXES:
         if publication_files.installed_table(conn, table):
@@ -115,49 +118,12 @@ def _runtime_revisions(conn, source_tables):
         yield 'conflicts', (identity,), revision, True
 
 
-def installed_policy_history(conn):
-    from yt_playlist.core import policy_history_read as history
-
-    if history.available(conn):
-        return history.publication(conn), list(history.archive_ids(conn))
-    columns = {row[1] for row in conn.execute("PRAGMA table_info('recommendation_policy_history')")}
-    if 'archive_file_id' not in columns:
-        return None, []
-    if 'shared_archive_head' in columns:
-        head = conn.execute('SELECT shared_archive_head FROM recommendation_policy_history '
-                            'WHERE shared_archive_head IS NOT NULL LIMIT 1').fetchone()
-    else:
-        head = conn.execute('SELECT value FROM settings WHERE key=?', (history.ARCHIVE_HEAD,)).fetchone()
-    identities = [row[0] for row in conn.execute('SELECT archive_file_id FROM recommendation_policy_history '
-                                               'WHERE archive_file_id IS NOT NULL')]
-    return head[0] if head else None, identities
-
-
 def owners(conn):
     source_tables = tables(conn)
     shared_receipts = conn.execute("SELECT 1 FROM pragma_table_xinfo('collection_file_writes') "
                                    "WHERE name='file_address'").fetchone() is not None
-    publications = list(legacy_journals.publications(conn)) if 'settings' in source_tables else []
-    if publications:
-        yield 'legacy-journals', legacy_journals, (
-            MapReference(legacy_journals.directory(conn) / domain, publication)
-            for domain, publication in publications)
     for name, owner in file_owners.owners().items():
-        if name == 'policy-history':
-            root = owner.directory(conn)
-            if 'policy_history_archive' in source_tables:
-                row = conn.execute('SELECT publication FROM policy_history_archive WHERE id=1').fetchone()
-                selected = [MapReference(root, row[0].hex() if row else None)]
-                if 'policy_history_files' in source_tables:
-                    selected.extend(Reference(record_path(root, identity)) for identity, in conn.execute(
-                        'SELECT f.id FROM policy_history_files f JOIN recommendation_policy_history h '
-                        "ON f.version=h.version WHERE f.file_status='ready' AND h.state='archived'"))
-                yield name, owner, selected
-            elif owner.available(conn) or 'recommendation_policy_history' in source_tables:
-                head, identities = installed_policy_history(conn)
-                yield name, owner, [MapReference(root, head),
-                                    *(Reference(record_path(root, identity)) for identity in identities)]
-        elif owner.available(conn):
+        if owner.available(conn):
             yield name, owner, (Reference(Path(path)) for path in owner.references(conn))
     evidence_sql = None
     if 'evidence_file_references' in source_tables:
@@ -173,8 +139,7 @@ def owners(conn):
         yield 'served', served_facts, (Reference(root / served_facts.relative(row['id']))
                                       for row in served_facts.references(conn))
     if (('metadata_runtime_choices' in source_tables or runtime_metadata_choices.relation(conn) == runtime_metadata_choices.VIEW)
-            and (predecessor_metadata_active(conn) if 'metadata_runtime_state' in source_tables
-                 else metadata_runtime.active(conn))):
+            and metadata_runtime.active(conn)):
         revisions = _runtime_revisions(conn, source_tables)
         if 'metadata_file_references' in source_tables:
             root = metadata_runtime_files.directory(conn)
@@ -250,25 +215,29 @@ def inventory(conn):
 
 
 def reader_roots(conn):
-    from yt_playlist.core import (collection_recovery, group_documents, legacy_evidence, metadata_delivery_files,
-                  policy_documents, recommendation_chunks, recommendation_outputs, sample_files, file_paths)
+    from yt_playlist.core import (
+        collection_recovery,
+        recommendation_outputs,
+        sample_files,
+        file_paths,
+    )
+    from yt_playlist.core.migrations import legacy_metadata_delivery_files as metadata_delivery_files
+    from yt_playlist.repos import recommendation_chunks, recommendation_output_records
     source_tables = tables(conn)
     database = conn.execute('PRAGMA database_list').fetchone()[2]
     memory_key = getattr(conn, '_policy_memory_key', id(conn))
     yield from (file_paths.root_for_database(database, memory_key, domain) for domain in file_owners.owners())
-    if 'legacy_archive_heads' in source_tables:
-        yield legacy_journals.directory(conn)
     yield choice_evidence_files.directory(conn)
     if served_facts.available(conn):
         yield served_facts.directory(conn)
     if metadata_runtime.installed(conn) or runtime_metadata_choices.relation(conn) == runtime_metadata_choices.VIEW:
         yield metadata_runtime_files.directory(conn)
     for table, module in (('sample_attributes', sample_files), ('album_feedback', collection_recovery),
-            ('recommendation_policies', policy_documents), ('group_versions', group_documents),
             (recommendation_chunks.OWNER, recommendation_outputs), ('metadata_deliveries', metadata_delivery_files)):
         if table in source_tables:
             yield module.directory(conn)
-    if recommendation_outputs._has_relation(conn, recommendation_chunks.VIEW):
+    for table, domain in (('recommendation_policies', 'policies'), ('group_versions', 'groups')):
+        if table in source_tables:
+            yield file_paths.directory(conn, domain)
+    if recommendation_output_records.has_relation(conn, recommendation_chunks.VIEW):
         yield recommendation_outputs.directory(conn)
-    if source_tables.intersection(legacy_evidence.DOMAINS.values()):
-        yield legacy_evidence.directory(conn)

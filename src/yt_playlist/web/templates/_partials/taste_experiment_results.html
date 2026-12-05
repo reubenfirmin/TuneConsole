@@ -1,0 +1,55 @@
+{% import "_partials/taste_experiment_ranking.html" as ranking with context %}
+{% if message %}
+<p class="section-note" role="status">{{ message }}</p>
+{% else %}
+<div class="taste-experiment-comparison" style="--profile-count: {{ selected|length }}">
+<h3>Comparison results</h3>
+<p class="section-note">Starting points compared with {{ selected[0].name }}, using the same songs and listening history.</p>
+<div class="taste-experiment-summaries">
+  {% for summary in summaries %}
+  {% set profile = summary.profile %}
+  <section class="taste-experiment-result" aria-label="Result for {{ profile.name }}"{% if loop.first %} data-baseline{% endif %}>
+    <h4>{{ profile.name }}</h4>
+    <p class="taste-experiment-verdict">{{ summary.headline }}</p>
+    <p>{{ summary.detail }}</p>
+    {% if summary.capped %}<p class="taste-experiment-limit">{{ summary.capped }} {{ 'score was' if summary.capped == 1 else 'scores were' }} held at the preference limit.</p>{% endif %}
+    {% if profile.id != 'current' %}
+    <div class="taste-experiment-actions">
+      <button type="button" class="btn-ghost btn-sm" hx-post="/taste/experiment-profiles/{{ profile.id }}/apply"
+              hx-target="#taste-experiment-selection" hx-swap="outerHTML" hx-disabled-elt="this"
+              aria-label="Use {{ profile.name }} as current settings"
+              hx-confirm="Use {{ profile.name }} as your current ranking settings?">Use as current</button>
+      <button type="button" class="btn-ghost btn-sm" hx-delete="/taste/experiment-profiles/{{ profile.id }}?compare=1"
+              hx-target="#taste-experiment-selection" hx-swap="outerHTML" hx-disabled-elt="this"
+              aria-label="Remove {{ profile.name }}" hx-confirm="Remove {{ profile.name }}?">Remove</button>
+    </div>
+    {% endif %}
+  </section>
+  {% endfor %}
+</div>
+<h3>Parameter differences</h3>
+<div class="taste-experiment-scroll" tabindex="0" aria-label="Parameter differences">
+  <table class="taste-experiment-table taste-experiment-parameters" aria-label="Parameter differences">
+    <thead><tr><th scope="col">Setting</th>{% for p in selected %}<th scope="col">{{ p.name }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for spec in changed %}
+    <tr><th scope="row">{{ spec.label }}</th>{% for p in selected %}<td>{{ '%g'|format(p['values'][spec.name]) }}</td>{% endfor %}</tr>
+    {% else %}
+    <tr><td colspan="{{ selected|length + 1 }}">These starting points use the same settings.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if changed_rows %}
+<h3>Changed results <span class="section-note">{{ changed_rows|length }}</span></h3>
+{{ ranking.table(changed_rows, 'Song ranking by profile') }}
+{% endif %}
+{% if held_rows %}
+<details class="taste-experiment-held">
+  <summary>{{ held_rows|length }} {{ 'song kept its' if held_rows|length == 1 else 'songs kept their' }} rank and score in every profile</summary>
+  {{ ranking.table(held_rows, 'Unchanged song ranking by profile') }}
+</details>
+{% endif %}
+{% if not rows %}<p class="section-note">No songs are available to compare yet.</p>{% endif %}
+</div>
+{% endif %}

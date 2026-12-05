@@ -4,24 +4,16 @@ import logging
 from yt_playlist.controllers.spotify_transfer import SpotifyTransfer, TransferReports, TransferRejected
 from yt_playlist.core.accounts import client_for
 from yt_playlist.core.activity import activity_for
-from yt_playlist.core.transfer_previews import TransferPreviews
+from yt_playlist.core.import_selections import ImportSelections
 from yt_playlist.library import spotify_library
 
 
 def reports(ctx):
     if not hasattr(ctx, 'spotify_import_lock'):
         ctx.spotify_import_lock = threading.Lock()
-    def publish(job):
-        while not ctx.store.activity_paused:
-            if ctx.store._lock.acquire(timeout=.025):
-                try:
-                    if not ctx.store.activity_paused:
-                        owner.save(job)
-                finally:
-                    ctx.store._lock.release()
-                break
     owner = TransferReports(ctx.store.settings, ctx.spotify_import_lock,
-        now=lambda: ctx.now_fn(), publish_recovery=publish)
+        now=lambda: ctx.now_fn(),
+        completed_report=lambda job: spotify_library.current_report(ctx.store, job))
     return owner
 
 
@@ -41,16 +33,12 @@ def commands(ctx):
             if identity is None:
                 raise TransferRejected('unavailable', 'Connect the selected YouTube Music identity')
             return identity, client
-        ctx._spotify_transfer = SpotifyTransfer(reports(ctx), TransferPreviews(),
+        ctx._spotify_transfer = SpotifyTransfer(reports(ctx), ImportSelections(),
             store.accounts.get_accounts, activity_for(ctx), destination=destination,
             parse=spotify_library.load_spotify_library,
-            prepare=lambda selected, client, account_id: spotify_library.prepare_spotify_library(
-                selected, client, store=store, account_id=account_id),
-            transfer=lambda prepared, client, account_id, now: spotify_library.import_spotify_library(
-                store, None, client, account_id, now, prepared=prepared),
-            candidates=lambda client, item: spotify_library.find_album_candidates(client, item),
-            save_album=lambda client, item, browse_id, account_id: spotify_library.save_selected_album(
-                store, client, item, browse_id, account_id=account_id),
+            execute=lambda selected, client, account_id, now: spotify_library.import_selected(
+                store, selected, client, account_id, now),
+            reconcile_history=lambda: store.history.reconcile_spotify(store.tracks.recording_matcher),
             imported=lambda now: store.settings.set_setting('spotify_library_imported_at', str(now)),
             now=lambda: ctx.now_fn(), logger=getattr(ctx, 'logger', logging.getLogger(__name__)),
             report_schema=spotify_library.SPOTIFY_REPORT_SCHEMA)

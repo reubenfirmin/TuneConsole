@@ -68,7 +68,7 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     page.clock.install()
     page.goto(f'{live_app}/?prepare_attempt=10#directions')
     board = page.locator('#home-mode-cards')
-    ready_cards = board.locator('.gen-card:has(.gen-row)')
+    ready_cards = board.locator('.gen-card:has(.gen-card-body[data-tracks])')
     expect(board).to_have_attribute('hx-trigger', 'every 30s')
     expect(page.locator('#onboarding-feed')).to_have_count(0)
     expect(page.locator('.setup-banner')).to_be_hidden()
@@ -86,10 +86,14 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     page.clock.run_for(2000)
     expect(board).to_have_attribute('hx-trigger', 'every 30s')
     publish_live_mix_inputs(store, now=1, count=1)
-    with page.expect_response('**/home/cards?prepare_attempt=10'):
+    with page.expect_response('**/home/cards?prepare_attempt=10') as recovered:
         page.clock.fast_forward(30_000)
+    assert recovered.value.ok
+    assert 'class="gen-card-body"' in recovered.value.text()
     expect(ready_cards).to_have_count(1)
-    expect(board.locator('.gen-row')).to_have_count(4)
+    expect(board.locator('.gen-poster-cell')).to_have_count(4)
+    assert ready_cards.locator('[data-tracks]').evaluate(
+        'el => JSON.parse(el.dataset.tracks).length') == 4
     expect(page.get_by_role('tab', name='Mix tapes', exact=True)).to_be_visible()
     expect(page.locator('.mix-preparation-note')).to_be_hidden()
     # One usable playlist dismisses the preparation note while the incomplete
@@ -103,13 +107,15 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     with page.expect_response('**/home/cards?prepare_attempt=10'):
         page.clock.fast_forward(30_000)
     expect(ready_cards).to_have_count(4)
-    expect(board.locator('.gen-row')).to_have_count(16)
+    expect(board.locator('.gen-poster-cell')).to_have_count(16)
+    assert ready_cards.locator('[data-tracks]').evaluate_all(
+        'els => els.map(el => JSON.parse(el.dataset.tracks).length)') == [4, 4, 4, 4]
     expect(page.locator('#home-mode-cards[hx-get]')).to_have_count(0)
     expect(page.locator('#home-mode-cards[hx-trigger]')).to_have_count(0)
     expect(page.locator('#onboarding-feed')).to_have_count(0)
     expect(page.locator('.global-now-playing')).to_contain_text('Still playing')
     assert page.evaluate('startupDocument === document && startupPlayer === document.querySelector(".global-now-playing")')
-    with page.expect_response('**/home/growth?navigation=true') as growth:
+    with page.expect_response('**/home/growth') as growth:
         page.clock.fast_forward(15_000)
     assert growth.value.ok
     page.get_by_role('tab', name='Mix tapes', exact=True).click()
@@ -187,7 +193,11 @@ def test_first_album_is_playable_before_sync_and_cues_only_its_player(live_app, 
         'Here’s an album to listen to while we find more music for you.')
     expect(page.locator('.starter-mix')).to_have_count(0)
     expect(page.locator('.arrival-progress')).to_be_hidden()
-    play = card.get_by_role('button', name='Play The first record', exact=True)
+    play = card.locator('.starter-album-play')
+    expect(play).to_have_accessible_name('Play The first record')
+    artwork = card.locator('[data-thumbnail-kind="album"]')
+    artwork.hover()
+    expect(artwork.get_by_role('button', name='Play The first record', exact=True)).to_have_css('opacity', '1')
     card.evaluate('''el => Promise.all(el.getAnimations({subtree:true})
         .filter(a => a.effect.getComputedTiming().iterations !== Infinity).map(a => a.finished))''')
     for width, height in viewports:

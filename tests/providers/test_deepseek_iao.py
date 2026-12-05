@@ -15,6 +15,7 @@ from yt_playlist.core.store import Store
 from yt_playlist.integrations import deepseek as transport
 from yt_playlist.providers import deepseek
 from yt_playlist.rec import album_descriptions as copy
+from yt_playlist.rec import paid_description_policy
 from yt_playlist.util import net
 
 KEY = 'sk-SECRET-0123456789'
@@ -61,9 +62,13 @@ def other_album(store, title):
 
 
 def request_state(store, album=ALBUM):
-    row = store.conn.execute('SELECT * FROM album_description_requests WHERE album_id=?',
-                             (store.album_descriptions.album_id(album),)).fetchone()
-    return dict(row) if row else None
+    descriptions = store.album_descriptions
+    album_id = descriptions.album_id(album)
+    if album_id is None:
+        return None
+    prompt = paid_description_policy.prompt_key(deepseek.description_configuration())
+    request = descriptions.repository.request_for(album_id, prompt, paid_description_policy.REQUEST_ORDER)
+    return descriptions.repository.request(request) if request is not None else None
 
 
 def assert_credential_not_stored(store):
@@ -72,7 +77,7 @@ def assert_credential_not_stored(store):
     rows = store.conn.execute("SELECT description_access FROM enrichment_provider_config WHERE provider='deepseek'").fetchall()
     assert KEY not in json.dumps([tuple(row) for row in rows])
     record = store.album_descriptions.cached(store.album_descriptions.album_id(ALBUM),
-        store.album_descriptions.policy_version(deepseek.description_policy()))
+        deepseek.description_configuration())
     assert KEY not in json.dumps(record)
 
 
@@ -264,7 +269,7 @@ def test_lease_takeover_during_pacing_keeps_new_owner_and_authorizes_only_once(b
     def pace():
         b.clock[0] += 61
         replacement.update(second.album_descriptions.claim(second.album_descriptions.album_id(other),
-            deepseek.description_policy(), transport.credential_id(KEY), 20, b.clock[0]))
+            deepseek.description_configuration(), transport.credential_id(KEY), 20, b.clock[0]))
     b = boundary(pace_fn=pace)
     try:
         assert get(b, first)[1]['status'] == 'stale' and not b.calls
@@ -292,7 +297,7 @@ def test_authorization_renews_lease_for_transport_after_a_long_pacing_wait(bound
         usage = request_state(store)
         assert usage['status'] == 'sent' and usage['authorized_at'] == 1055 and usage['lease_until'] == 1115
         assert store.album_descriptions.claim(store.album_descriptions.album_id(other),
-            deepseek.description_policy(), transport.credential_id(KEY), 20, 1061)['status'] == 'busy'
+            deepseek.description_configuration(), transport.credential_id(KEY), 20, 1061)['status'] == 'busy'
         return response()
     b = boundary(fetch, pace_fn=pace)
     assert get(b, store)[0]['text'] == TEXT and len(b.calls) == 1
@@ -372,7 +377,7 @@ def test_an_admission_send_function_cannot_be_reused_after_publication(boundary,
         return {**result, 'status': 'ready', 'at': 1000}
 
     copy._admit(store, store.album_descriptions.album_id(ALBUM), project, 1000,
-               policy=deepseek.description_policy())
+               configuration=deepseek.description_configuration())
     with pytest.raises(RuntimeError, match='exactly one request'):
         send_functions[0]({})
     assert len(b.calls) == 1 and copy.settings(store, 1000)['requests_today'] == 1

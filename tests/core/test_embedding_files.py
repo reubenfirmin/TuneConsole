@@ -11,6 +11,7 @@ from yt_playlist.core import embeddings, embedding_files as owner, fao
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.store import Store
 from yt_playlist.core.rec_model_policy import VectorChanges
+from yt_playlist.repos import embedding_file_references
 
 
 @pytest.fixture(autouse=True)
@@ -157,7 +158,7 @@ def test_interrupted_publication_keeps_selected_vectors(store, monkeypatch, boun
     def interrupted_file(*args, **kwargs):
         raise OSError('interrupted')
 
-    publish = embeddings.publish_prepared
+    publish = embedding_file_references.install_publication
     def interrupted_sql(*args):
         publish(*args)
         raise OSError('interrupted')
@@ -166,7 +167,7 @@ def test_interrupted_publication_keeps_selected_vectors(store, monkeypatch, boun
         if boundary == 'file':
             patch.setattr(fao, 'write', interrupted_file)
         else:
-            patch.setattr(embeddings, 'publish_prepared', interrupted_sql)
+            patch.setattr(embedding_file_references, 'install_publication', interrupted_sql)
         with pytest.raises(OSError, match='interrupted'):
             store.embeddings.replace('rec_vectors', [(key, replacement)], {})
     assert not store.conn.in_transaction

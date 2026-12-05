@@ -5,7 +5,6 @@ import time
 
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
 from yt_playlist.core.group_admission import source
-from yt_playlist.rec import group_roots, measurement
 
 log = logging.getLogger(__name__)
 
@@ -24,17 +23,9 @@ def drain(store, now):
     if not store._recommendation_retirement_lock.acquire(blocking=False):
         raise WorkBudgetExceeded('Recommendation cleanup is already running')
     started = time.monotonic()
-    progress = dict(generations=0, pools=0, rows=0, policies=0, bodies=0)
+    progress = dict(generations=0, pools=0, rows=0)
     try:
-        # A dead reader can be the last owner hiding eligible work from the
-        # probe. Reap its lifetime proof before deciding the gate is clear.
-        while True:
-            check_cancellable_work()
-            group_roots.reap_pending(store)
-            if not getattr(store, '_group_pending_after', ''):
-                break
-        if not (store.recommendations.retirement_pending()
-                or store.rec_ledger.policy_retirement_pending(now)):
+        if not store.recommendations.retirement_pending():
             store._recommendation_retirement_pending = False
             return
         store._recommendation_retirement_pending = True
@@ -55,17 +46,7 @@ def drain(store, now):
                 log.info('Recommendation cleanup progress: %s', progress)
             if not generation and not pool:
                 break
-        while True:
-            check_cancellable_work()
-            result = measurement.maintain_storage(store, now, progress=True)
-            if not result['published']:
-                raise WorkBudgetExceeded('Recommendation policy cleanup needs another attempt')
-            progress['policies'] += result.get('policies_deleted', 0)
-            progress['bodies'] += result.get('bodies_deleted', 0)
-            if not result['pending']:
-                break
-        if (store.recommendations.retirement_pending()
-                or store.rec_ledger.policy_retirement_pending(now)):
+        if store.recommendations.retirement_pending():
             raise WorkBudgetExceeded('Recommendation cleanup has more eligible work')
         store._recommendation_retirement_pending = False
         log.info('Recommendation cleanup complete: elapsed=%.3fs %s', time.monotonic() - started, progress)

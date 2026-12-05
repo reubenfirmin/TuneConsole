@@ -83,7 +83,7 @@ def test_cancelled_image_lookup_does_not_record_a_miss(store):
 def test_worker_coalesces_images_and_limits_each_pass_to_three(store, monkeypatch):
     from yt_playlist.core.activity import Activity
     ctx = SimpleNamespace(store=store, work=Activity(), logger=logging.getLogger(__name__), now_fn=lambda: 10)
-    worker = RecWorker(ctx, debounce_s=0)
+    worker = RecWorker(ctx)
     launches, batches = [], []
     monkeypatch.setattr(worker, '_start_loop', lambda: launches.append(True))
     monkeypatch.setattr(discover, 'repair_artist_images', lambda ctx, ids, now: batches.append(ids))
@@ -91,7 +91,7 @@ def test_worker_coalesces_images_and_limits_each_pass_to_three(store, monkeypatc
         worker.trigger_artist_images(range(10))
     assert launches == [True]
     try:
-        worker._run_pending()
+        worker.work.command(lambda: list(worker._run_pending()))
         assert [len(b) for b in batches] == [3, 3, 3, 1]
         assert [i for batch in batches for i in batch] == list(range(10))
         assert not worker.busy

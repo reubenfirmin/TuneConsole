@@ -24,8 +24,7 @@ def test_demand_publication_participates_in_an_enclosing_transaction(store):
 def test_home_request_rejects_invalid_demand_lists_and_retired_proposal_storage(store):
     request = {'epoch': 1, 'include_genres': ['jazz']}
     store.rec_proposals.put_proposals('home_genre_request', request, 10)
-    with pytest.raises(sqlite3.IntegrityError), store.conn:
-        store.conn.execute("INSERT INTO rec_proposals VALUES ('home_genre_request','{}',1)")
+    assert not store.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='rec_proposals'").fetchone()
     for invalid in (
         {'epoch': 1, 'include_genres': {}},
         {'epoch': 1, 'avoid_genres': 42},

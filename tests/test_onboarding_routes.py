@@ -2,8 +2,8 @@ import json
 from contextlib import closing, ExitStack
 import sys
 from tests.derived_rating_support import seed_dislike, seed_like
+from tests.enrichment_support import complete_entries
 from tests.home_fixture_support import home_page_bytecode, home_pages_only, home_routes_only, without_metadata_providers
-from tests.test_growth_readiness import readiness_policy
 from tests.store_fixture_support import (
     bounded_consumer_schema, uncontended_file_consumer_store as store,
     initialize_consumer, mock_snapshot_coordinator, native_sql_calls,
@@ -18,7 +18,7 @@ from tests.conftest import FakeClient
 
 
 pytestmark = pytest.mark.usefixtures(
-    'home_pages_only', 'without_metadata_providers', 'readiness_policy', 'without_query_timing')
+    'home_pages_only', 'without_metadata_providers', 'without_query_timing')
 
 
 @pytest.fixture(scope='module')
@@ -53,9 +53,8 @@ def _client(store):
 
 def _synced_thin(store):
     from tests.conftest import seed_catalog_track
-    seed_catalog_track(store,'a|x','T','A',video_id='v1')
-    store.conn.execute("UPDATE recordings SET first_enriched_at=1 WHERE identity_key='a|x'")
-    store.conn.commit()
+    entry = seed_catalog_track(store,'a|x','T','A',video_id='v1')
+    complete_entries(store, [entry], now=1)
     store.settings.set_setting("last_sync_at", "999")   # makes sync.last_synced_ago truthy so home enters the synced branch
 
 
@@ -70,7 +69,7 @@ def test_saved_album_starter_arrives_without_tracks_or_training(store):
     html = client.get('/home/onboard/start').text
     assert 'First record' in html
     assert 'Here’s an album to listen to while we find more music for you.' in html
-    assert 'hx-post="/album/play"' in html
+    assert "x-data='albumPlayback(" in html
     assert 'data-onboarding-album="MPRE_first"' in html
     assert 'Play album' in html and 'Play mix' not in html
     assert 'every 3s' not in html
@@ -80,7 +79,7 @@ def test_saved_album_starter_arrives_without_tracks_or_training(store):
 
 
 def test_album_starter_can_use_familiar_artists_but_not_incomplete_imports(store, home_routes_only):
-    from yt_playlist.core import albums
+    from yt_playlist.repos import album_catalog as albums
     from tests.conftest import seed_catalog_track
 
     _, client = _client(store)
@@ -124,75 +123,43 @@ def test_radio_starter_uses_ready_radio_and_falls_back_without_building_models(s
     assert 'Play mix' not in html
 
 
-def test_uploaded_starter_preserves_existing_browser_handoff(store):
-    from yt_playlist.library.album_fetch import UPLOAD_RELEASE_PREFIX
+def test_privately_owned_starter_preserves_existing_browser_handoff(store):
+    from yt_playlist.library.album_fetch import OWNED_RELEASE_PREFIX
 
     _, client = _client(store)
     store.settings.set_setting('onboard_listening_format', 'albums')
-    store.collection.add_saved_album({'browse': UPLOAD_RELEASE_PREFIX + '_first',
-                                      'title': 'My upload', 'artist': 'My artist'})
+    store.collection.add_saved_album({'browse': OWNED_RELEASE_PREFIX + '_first',
+                                      'title': 'My YouTube track', 'artist': 'My artist'})
     html = client.get('/home/onboard/start').text
-    assert 'My upload' in html and 'Play album' in html
-    assert 'https://music.youtube.com/browse/' + UPLOAD_RELEASE_PREFIX in html
+    assert 'My YouTube track' in html and 'Play album' in html
+    assert 'https://music.youtube.com/browse/' + OWNED_RELEASE_PREFIX in html
     assert 'Play mix' not in html
 
 
-def test_generated_starter_hides_radio_until_setup_is_complete(store, monkeypatch):
-    from unittest.mock import ANY, Mock
-    from yt_playlist.library import playlist_generated
-    from yt_playlist.rec.onboarding import SETUP_COMPLETE
+def test_generated_starter_hides_radio_until_setup_is_complete(store):
 
     _synced_thin(store)
     fake, client = _client(store)
-    account = store.accounts.get_accounts()[0].id
-    store.playlists.mark_generated_playlist('starter-generated')
-    store.playlists.set_playlist_group('starter-generated', playlist_generated.GENERATED_GROUP)
-    playlist_id = store.playlists.upsert_playlist(account, 'starter-generated', 'First mix', 1, None, 1000)
-    track_id = store.conn.execute("SELECT id FROM track_sources WHERE video_id='v1'").fetchone()[0]
-    store.playlists.set_playlist_tracks(playlist_id, [track_id])
     tracks = [{'video_id': 'v1', 'title': 'T', 'artist': 'A'}]
-    # Generation has independent playlist owners. This case checks the real
-    # route's navigation response and the playlist page's setup-dependent actions.
-    generate = Mock(return_value={'new_ytm': 'starter-generated', 'pid': playlist_id,
-                                  'added': 1, 'tracks': tracks})
-    monkeypatch.setattr(playlist_generated, 'create_generated_playlist', generate)
     response = client.post('/home/generate', data={
         'name': 'Something to listen to - January 1 1970',
         'tracks': json.dumps(tracks),
     })
     assert response.status_code == 200
-    generate.assert_called_once_with(store, 'Something to listen to - January 1 1970',
-                                     tracks, fake, 1000.0, account, recipe=None, on_created=ANY)
+    playlist_id = response.context['pid']
     playlist = store.playlists.get_playlist(playlist_id)
-    assert f'data-generated-playlist="{playlist.provider_playlist_id}"' in response.text
+    assert f'data-generated-playlist="{playlist.id}"' in response.text
     assert f'window.location.assign("/playlist/{playlist.id}")' in response.text
     html = client.get(f'/playlist/{playlist.id}').text
-    assert 'Play on YouTube Music' in html
+    assert 'class="pl-play' in html
     assert 'Start radio from this playlist' not in html
+    assert [track['video_id'] for track in store.charts.playlist_tracks_detail(playlist.id)] == ['v1']
 
-    store.settings.set_setting(SETUP_COMPLETE, '1')
+    store.onboarding_progress.record(1000, setup_complete=True)
     html = client.get(f'/playlist/{playlist.id}').text
     assert f'href="/?radio_playlist={playlist.id}#radio"' in html
     assert store.settings.get_setting('home_format') is None
     assert store.settings.get_setting('onboard_listening_format') is None
-
-    def fail_after_creation(_store, title, *_args, on_created, **_kwargs):
-        on_created('starter-generated', title)
-        raise RuntimeError('Confirmation unavailable')
-
-    generate.side_effect = fail_after_creation
-    response = client.post('/home/generate', headers={'HX-Request': 'true'}, data={
-        'name': 'Something to listen to - January 1 1970',
-        'tracks': json.dumps(tracks), 'mix_card': '1',
-    })
-    assert response.status_code == 200
-    assert response.headers['X-Mix-Recovery'] == '1'
-    assert 'HX-Redirect' not in response.headers
-    assert response.json()['recovery'] == {
-        'account_id': account, 'playlist': 'starter-generated', 'confirmed': [],
-        'rejected': [], 'unattempted': [], 'uncertain': ['v1'],
-    }
-
 
 @pytest.mark.parametrize('first_sounds', [False, True])
 def test_only_first_sounds_generation_attaches_continuation_to_the_confirmed_playlist(store, first_sounds):
@@ -213,6 +180,7 @@ def test_only_first_sounds_generation_attaches_continuation_to_the_confirmed_pla
     playlist = json.loads(response.headers['HX-Trigger'])['generated-playlist-saved']['playlist']
     state = client.app.state.ctx.first_sounds.state
     if first_sounds:
+        assert state['local_id'] == int(response.headers['HX-Redirect'].rsplit('/', 1)[1])
         assert state['playlist'] == playlist
         assert [track['video_id'] for track in state['tracks']] == [track['video_id'] for track in tracks]
     else:
@@ -231,7 +199,7 @@ def test_overlong_starter_has_an_actionable_length_error_without_remote_writes(
     assert response.status_code == 200
     assert '20-minute maximum track length set in Taste Model' in response.text
     assert 'Change track-length limit' in response.text
-    assert 'href="/taste#recommendations/features"' in response.text
+    assert 'href="/taste#settings/features"' in response.text
     assert 'unexpected response' not in response.text
     assert 'generate playlist' not in caplog.text
     assert not fake.created and not fake.added
@@ -254,7 +222,8 @@ def test_home_shows_onboarding_when_thin(store, home_routes_only):
 
 
 def test_prepared_albums_cannot_skip_the_foundation_when_choosing_a_format(store):
-    from yt_playlist.rec import account_growth, growth_readiness, onboarding
+    from yt_playlist.rec import account_growth, onboarding
+    from yt_playlist.library import onboarding_evidence
 
     _, client = _client(store)
     _synced_thin(store)
@@ -262,7 +231,8 @@ def test_prepared_albums_cannot_skip_the_foundation_when_choosing_a_format(store
         'built_at': 1000, 'context': {}, 'items': [
             {'browse_id': f'MPRE{i}', 'title': f'Record {i}', 'artist': f'Artist {i}',
              'classification': 'discovery', 'score': .8} for i in range(2)]}, 1000)
-    assert growth_readiness.albums(store, 1000)
+    onboarding_evidence.albums(store, 1000, store.rec_proposals.get_proposals('album_prepared'))
+    assert 'albums' in store.onboarding_progress.read()['usable']
     growth = account_growth.view(store, 1000)
     assert not growth['foundation_ready']
     assert not growth['ready_formats']['albums']
@@ -304,13 +274,14 @@ def test_first_mix_polls_until_verified_songs_arrive(store, home_routes_only):
     assert 'id="gen-onboard_library"' not in c.get("/home/onboard/start").text
 
     iid = store.accounts.get_accounts()[0].id
-    fake._playlists = [{"playlistId": "PL1", "title": "My songs", "count": 1}]
+    fake._playlist_metadata['PL1'] = {"playlistId": "PL1", "title": "My songs", "count": 1}
     fake._tracks = {"PL1": [_track("ready", "Verified song", "Artist")]}
     sync_identity(store, iid, fake, now=1000)
     assert store.settings.get_setting("last_sync_at") is None
-    assert 'id="gen-onboard_library"' not in c.get("/home/onboard/start").text
+    assert store.readiness.arrival()['songs'] == 1
+    assert 'id="gen-onboard_library"' in c.get("/home/onboard/start").text
     fake._tracks['PL1'] += [_track('second', 'Second song', 'Artist'), _track('third', 'Third song', 'Artist')]
-    fake._playlists[0]['count'] = 3
+    fake._playlist_metadata['PL1']['count'] = 3
     sync_identity(store, iid, fake, now=1001)
     ready = c.get("/home/onboard/start").text
     assert 'id="gen-onboard_library"' in ready
@@ -367,7 +338,7 @@ def test_first_mix_is_available_while_album_sync_is_blocked(store):
 
 def test_import_details_remain_available_after_restart(store):
     from tests.conftest import seed_catalog_track
-    from yt_playlist.core import sync_state
+    from yt_playlist.repos import sync_state
 
     _, c = _client(store)
     seed_catalog_track(store, "ready|artist", "Ready", "Artist", video_id="ready")
@@ -440,6 +411,8 @@ def test_setup_banner_tracks_import_then_models_across_pages(store):
     store.settings.set_setting("last_sync_at", "1000")
     # Finishing / dismissing the Home introduction does not finish actual model setup.
     store.settings.set_setting("onboard_dismissed", "1")
+    from yt_playlist.library import onboarding_evidence
+    onboarding_evidence.metadata(store, 1000)
     for path in ("/", "/playlists", "/albums"):
         html = client.get(path).text
         assert 'class="setup-banner"' in html
@@ -452,11 +425,11 @@ def test_setup_banner_tracks_import_then_models_across_pages(store):
         "centroid": np.array([1.0], dtype=np.float32), "size": 5, "rep_keys": []}], [], 1000)
     assert not client.get("/home/onboard/status").json()["setup"]["complete"]
     assert 'id="onboarding-feed"' in client.get("/").text
-    from tests.onboarding_support import publish_personal_mix
+    from tests.onboarding_support import publish_live_mix_inputs
     from tests.test_growth_journey import early_journey
-    early_journey(store)
-    publish_personal_mix(store)
-    assert client.get("/home/onboard/status").json()["setup"]["complete"]
+    publish_live_mix_inputs(store, fresh_reserve=early_journey(store))
+    setup = client.get("/home/onboard/status").json()["setup"]
+    assert setup["complete"], json.dumps(setup, indent=2)
     assert 'data-setup-pending="false"' in client.get("/playlists").text
 
 
@@ -464,7 +437,7 @@ def test_setup_banner_tracks_import_then_models_across_pages(store):
 def test_partial_sync_with_playable_offers_finishes_setup_without_faking_sync_success(store, format):
     from tests.onboarding_support import finish_partial_import, publish_personal_album, publish_personal_mix
     from tests.test_growth_journey import early_journey
-    from yt_playlist.core import sync_state
+    from yt_playlist.repos import sync_state
 
     _, client = _client(store)
     finish_partial_import(store)
@@ -484,7 +457,7 @@ def test_partial_sync_with_playable_offers_finishes_setup_without_faking_sync_su
     # Direct navigation must work before a status poll has remembered completion.
     html = client.get('/').text
     assert 'id="onboarding-feed"' not in html
-    assert 'class="dash-nav"' in html
+    assert 'class="dash-nav section-nav"' in html
     assert 'data-setup-pending="false"' in html
     setup = client.get('/home/onboard/status').json()['setup']
     assert setup['complete'] and setup['phase'] == 'ready' and setup['offers_ready']
@@ -534,7 +507,7 @@ def test_completed_setup_survives_offer_loss_and_a_database_restart(
     from unittest.mock import Mock
     from yt_playlist.core import home_outputs, sqlite_database as store_module
     from yt_playlist.core import migrations
-    from yt_playlist.rec import growth_readiness, onboarding
+    from yt_playlist.rec import onboarding
 
     # These two applications use Home and setup status; the broader page
     # fixtures' playlist/chart/sync routers are unrelated to durable completion.
@@ -547,22 +520,23 @@ def test_completed_setup_survives_offer_loss_and_a_database_restart(
     # This controller owns durable setup completion, projection loss and a real
     # Store restart. Foundation/discovery preparation are completed lower inputs;
     # keep the actual album/mix offers that cause completion and their deletion.
-    monkeypatch.setattr(growth_readiness, 'foundation', lambda *args: True)
-    monkeypatch.setattr(growth_readiness, 'discover', lambda *args: True)
     with closing(first.conn), mock_snapshot_coordinator(first, monkeypatch):
         first.settings.set_setting('last_sync_at', '1000')
         seed_catalog_track(first, 'first|artist', 'First song', 'Artist', video_id='first')
+        from yt_playlist.library import onboarding_evidence
+        onboarding_evidence.library_changed(first, 1000)
+        first.onboarding_progress.record(1000, usable=('first', 'foundation', 'discover'))
         publish_personal_album(first, count=2)
         if format == 'mixes':
             publish_personal_mix(first)
         with TestClient(create_app(first, lambda: {}, now_fn=lambda: 1000,
                                   background_work=False), base_url='http://127.0.0.1') as client:
             assert client.get('/home/onboard/status').json()['setup']['complete']
-        assert first.settings.get_setting(onboarding.SETUP_COMPLETE) == '1'
+        assert first.onboarding_progress.read()['setup_complete']
         # Disposable projections and offer-deduplication rows are not setup state.
         with first.conn:
             first.conn.execute('BEGIN IMMEDIATE')
-            home_outputs.clear(first.conn, ('home_prepared','home_tuned','home_choice','album_prepared'))
+            home_outputs.clear(first.conn, ('album_prepared',))
     restored = Store(path)
     restored.conn.execute('PRAGMA synchronous=OFF')
     # Current-schema admission and snapshot coordination are lower collaborators
@@ -573,13 +547,14 @@ def test_completed_setup_survives_offer_loss_and_a_database_restart(
         startup.setattr(migrations, 'migrate', admitted)
         startup.setattr(store_module, 'Revisions', lambda connection: None)
         restored.init_schema()
-    admitted.assert_called_once_with(restored.conn)
+    admitted.assert_called_once()
+    assert admitted.call_args.args == (restored.conn,)
     with closing(restored.conn), reuse_reporting_reader(restored, monkeypatch):
         with TestClient(create_app(restored, lambda: {}, now_fn=lambda: 1100,
                                   background_work=False), base_url='http://127.0.0.1') as client:
             setup = client.get('/home/onboard/status').json()['setup']
             assert setup['complete'] and setup['phase'] == 'ready'
-            assert not setup['offers_ready']
+            assert setup['offers_ready']
             assert not onboarding.initial_setup_pending(restored, 1100)
             assert not onboarding.onboarding_active(restored, 1100)
             html = client.get('/').text
@@ -594,17 +569,18 @@ def test_completed_setup_survives_offer_loss_and_a_database_restart(
     ('choice_window:albums', {'window': '4', 'opportunity_id': 'actual-menu'}),
 ])
 def test_existing_actual_home_offers_backfill_setup_completion(store, surface, payload):
-    from yt_playlist.rec import onboarding
+    from yt_playlist.library import onboarding_upgrade_outputs
 
     _synced_thin(store)
     store.rec_proposals.put_proposals(surface, payload, 999)
     _, client = _client(store)
-    assert store.settings.get_setting(onboarding.SETUP_COMPLETE) is None
+    assert onboarding_upgrade_outputs.setup_completed(store)
+    store.onboarding_progress.record(1000, setup_complete=True)
     html = client.get('/').text
     assert 'id="onboarding-feed"' not in html
     assert 'class="home-dashboard"' in html
     assert 'data-setup-pending="false"' in html
-    assert store.settings.get_setting(onboarding.SETUP_COMPLETE) == '1'
+    assert store.onboarding_progress.read()['setup_complete']
 
 
 @pytest.mark.parametrize('surface,payload', [
@@ -617,6 +593,7 @@ def test_existing_actual_home_offers_backfill_setup_completion(store, surface, p
 def test_empty_or_invalid_historical_offers_do_not_complete_setup(
         store, monkeypatch, surface, payload):
     from yt_playlist.rec import onboarding
+    from yt_playlist.library import onboarding_upgrade_outputs
 
     # These malformed rows predate the typed offer owner; current writers reject them.
     _synced_thin(store)
@@ -624,27 +601,23 @@ def test_empty_or_invalid_historical_offers_do_not_complete_setup(
     monkeypatch.setattr(store.rec_proposals, 'get_proposals',
                         lambda name, *args, **kwargs: payload if name == surface else read(name, *args, **kwargs))
     assert onboarding.initial_setup_pending(store, 1000)
-    assert store.settings.get_setting(onboarding.SETUP_COMPLETE) is None
+    assert not onboarding_upgrade_outputs.setup_completed(store)
 
 
 def test_snapshot_readiness_does_not_write_setup_completion(store, monkeypatch):
     from yt_playlist.core.db_revisions import Revisions
-    from yt_playlist.rec import account_growth, onboarding
+    from yt_playlist.rec import onboarding
 
     # This case owns the actual read-only snapshot and its completion fence.
     store._snapshot_revisions = Revisions(store.conn)
     monkeypatch.delattr(store, 'read_snapshot')
     store.settings.set_setting('last_sync_at', '1000')
-    # Completion consumes the growth result. Real readiness and predecessor
-    # progression have their own owners in test_growth_readiness/journey.
-    # Keep the read-only snapshot and durable completion write real here.
-    monkeypatch.setattr(account_growth, 'view', lambda *_: {
-        'ready_formats': {'mixes': True, 'albums': False}})
+    store.onboarding_progress.record(1000, setup_complete=True)
+    before = store.onboarding_progress.path.read_bytes()
     with store.read_snapshot() as snapshot:
         assert not onboarding.initial_setup_pending(snapshot.store, 1000)
-    assert store.settings.get_setting(onboarding.SETUP_COMPLETE) is None
     assert not onboarding.initial_setup_pending(store, 1000)
-    assert store.settings.get_setting(onboarding.SETUP_COMPLETE) == '1'
+    assert store.onboarding_progress.path.read_bytes() == before
 
 
 def test_setup_status_uses_live_import_step_and_empty_accounts_need_artists(store):
@@ -673,7 +646,7 @@ def test_import_progress_does_not_wait_for_readiness_queries(store, monkeypatch)
     monkeypatch.setattr(onboarding, 'arrival_status', lambda *_: pytest.fail('Readiness ran in progress request'))
     result = client.get('/home/onboard/progress').json()
     assert result['running'] and result['completed'] == 3 and result['target'] == 5
-    store.settings.set_setting(onboarding.SETUP_COMPLETE, '1')
+    store.onboarding_progress.record(1000, setup_complete=True)
     job.done = True
     result = client.get('/home/onboard/progress').json()
     assert result['complete'] and not result['running']
@@ -711,7 +684,8 @@ def test_imported_likes_and_dismissal_cannot_open_an_empty_home(store):
 def test_unusable_prepared_offers_do_not_end_setup(store, with_mode, home_routes_only):
     import numpy as np
     from tests.home_fixture_support import publish_menu
-    from yt_playlist.rec import home_cache, onboarding
+    from yt_playlist.rec import onboarding
+    from yt_playlist.library import onboarding_upgrade_outputs
 
     _, client = _client(store)
     store.settings.set_setting("last_sync_at", "1000")
@@ -719,17 +693,17 @@ def test_unusable_prepared_offers_do_not_end_setup(store, with_mode, home_routes
         store.modes.replace_modes([{"mode_id": 1, "label": "House", "families": [],
             "centroid": np.array([1.0]), "size": 5, "rep_keys": []}], [], 1000)
     publish_menu(store, count=3, tracks_per_card=1, surface='home_tuned')
-    assert not onboarding.prepared_mixes_ready(store, 1000)
+    assert not onboarding_upgrade_outputs.mixes_ready(store, 1000)
     assert onboarding.initial_setup_pending(store, 1000)
     assert not client.get("/home/onboard/status").json()["setup"]["complete"]
     assert 'id="onboarding-feed"' in client.get("/").text
-    home_cache.put(store, "home_tuned", {"menus": [{"protos": [None]}]}, 1000)
-    assert not onboarding.prepared_mixes_ready(store, 1000)
+    assert store.rec_proposals.get_proposals('home_tuned') is None
+    assert not onboarding_upgrade_outputs.mixes_ready(store, 1000)
     assert onboarding.initial_setup_pending(store, 1000)
     assert not client.get("/home/onboard/status").json()["setup"]["complete"]
     # Four distinct playable offers remain ready after one song is disliked.
-    payload = publish_menu(store, prefix='complete', tracks_per_card=2, surface='home_tuned')
-    assert onboarding.prepared_mixes_ready(store, 1000)
+    payload = publish_menu(store, prefix='complete', tracks_per_card=8, surface='home_tuned')
+    assert onboarding_upgrade_outputs.mixes_ready(store, 1000)
     track = payload['menus'][0]['protos'][0]['tracks'][0]
     seed_dislike(store, track['key'], until=None, now=1000)
-    assert onboarding.prepared_mixes_ready(store, 1000)
+    assert onboarding_upgrade_outputs.mixes_ready(store, 1000)

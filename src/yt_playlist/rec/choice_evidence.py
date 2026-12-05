@@ -13,41 +13,41 @@ from copy import deepcopy
 
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core import mix_choices
+from yt_playlist.core import album_choice_capture as albums, mix_choice_policy as mix_choices
 from yt_playlist.controllers.choice_context import ChoiceContexts
 from yt_playlist.rec.choice_context import context_manifest as _context_manifest, learning_context
 from yt_playlist.library.choice_composition import resolve_context
-from yt_playlist.rec import group_roots, home_cache, recommendation_roots
+from yt_playlist.rec import group_roots, recommendation_roots
 
 logger = logging.getLogger(__name__)
 from yt_playlist.core.choice_capture_contract import FORMATS, ACTIONS, STORAGE_SECONDS
 
 
-def present(store, format, options, now, *, context, window, episode_id=None, vibe=None, reader=None, defer=None):
+def present(store, format, options, now, *, context, window, episode_id=None, vibe=None,
+            recurring=None):
     """Rerenders reuse one complete menu; edits or new model inputs create another opportunity."""
-    if getattr(store, 'activity_paused', False) or getattr(store, '_read_only', False):
+    # Publication is a journal append, including when navigation owns a reader.
+    # Query-only SQL is not a reason to drop the evidence of what was offered.
+    if getattr(store, 'activity_paused', False):
         return None
     options, context = deepcopy(list(options)), deepcopy(context)
     if format == 'mixes':
         options = [mix_choices.visible_option(option) for option in options]
         context = ChoiceContexts(store.rec_ledger.evidence()).mix(context)
+    if format == 'albums' and context.get('album_pool'):
+        options = albums.options(options, store.rec_ledger.evidence().get('artifact', context['album_pool']))
+        context['album_menu'] = albums.policy(context.get('album_menu', {}))
+    recurring = mix_choices.recurring(recurring) if format == 'mixes' else recurring
     menu = [format, window, options, context]
     if vibe is not None:
         menu.append(vibe)
+    if recurring is not None:
+        menu.append(recurring)
     identity = hashlib.sha256(canonical(menu)).hexdigest()[:32]
     if _submit_offer(store, format, options, now, context=context, episode_id=episode_id,
-                     opportunity_id=identity, reuse=True, vibe=vibe) is None:
+                     opportunity_id=identity, reuse=True, vibe=vibe, recurring=recurring,
+                     window=str(window)) is None:
         return None
-    surface = 'choice_window:' + format
-    save_window = store.rec_proposals.put_proposals
-    value = {'opportunity_id': identity, 'window': str(window)}
-    if defer is None:
-        reader = store if reader is None else reader
-        held = reader.rec_proposals.get_proposals(surface) or {}
-        if held.get('opportunity_id') != identity:
-            save_window(surface, value, now)
-    else:
-        defer('save listening choice window', save_window, surface, value, now)
     return identity
 
 
@@ -55,6 +55,13 @@ def opportunity(store, identity):
     """Exact serving metadata, including an offer awaiting its worker write."""
     from yt_playlist.library.choice_composition import responses
     return responses(store).opportunity(identity)
+
+
+def has_recorded_choice(store, opportunity_id, option_ids):
+    """Check the exact receipt keys used by choices without an explicit action ID."""
+    return bool(store.evidence_files.references([
+        ('response', f'{opportunity_id}:choice:{option_id}') for option_id in option_ids
+    ]))
 
 
 def close_window(store, format, now, *, opportunity_id):
@@ -126,14 +133,19 @@ def _model_context(store, now, *, facet_leans=None):
     Context centroids/weights are retained, not merely a hash whose input later disappears.
     This supports predictions on these recorded options, not fitting arbitrary new embeddings.
     """
-    from yt_playlist.rec import group_viz, rec_params, scoring, transient
+    from yt_playlist.rec import group_viz, mix_tuning, rec_params, scoring, transient
     encoder = store.rec_model.recording_encoder()
     has_content = bool(encoder)
     recording = store.rec_model.recording_state()
     head = group_viz.prepared(store)
-    (current, count, _), (session, session_count, _) = scoring.group_readings(store, head, now)
-    policy = {"params": {spec.name: rec_params.get_param(store, spec.name) for spec in rec_params.PARAMS},
-              "weights": store.rec_model.get_weights(now=now), "leans": store.rec_model.get_leans(),
+    (current, count, _), (session, session_count, _) = group_viz.group_readings(store, now, head)
+    expired = mix_tuning.expiry(store, now)['ordinary']
+    parameters = {spec.name: rec_params.get_param(store, spec.name) for spec in rec_params.PARAMS}
+    if expired:
+        parameters['breadth_bias'] = 0
+    policy = {"params": parameters,
+              "weights": store.rec_model.get_weights(now=now),
+              "leans": {} if expired else store.rec_model.get_leans(),
               "content_model": encoder,
               "content_generation": recording.generation,
               "collaborative_inputs": recording.fit_fingerprint,
@@ -154,7 +166,7 @@ def _model_context(store, now, *, facet_leans=None):
 
 
 def issue(store, format, options, now, *, context, episode_id=None, opportunity_id=None, reuse=False,
-          vibe=None):
+          vibe=None, recurring=None):
     """Freeze the complete actual menu and its pre-response state, with optional scored forecast."""
     if getattr(store, 'activity_paused', False):
         return None
@@ -162,11 +174,16 @@ def issue(store, format, options, now, *, context, episode_id=None, opportunity_
     if format == 'mixes':
         options = [mix_choices.visible_option(option) for option in options]
         context = ChoiceContexts(store.rec_ledger.evidence()).mix(context)
+        recurring = mix_choices.recurring(recurring)
+    if format == 'albums' and context.get('album_pool'):
+        options = albums.options(options, store.rec_ledger.evidence().get('artifact', context['album_pool']))
+        context['album_menu'] = albums.policy(context.get('album_menu', {}))
     return _submit_offer(store, format, options, now, context=context, episode_id=episode_id,
-                         opportunity_id=opportunity_id, reuse=reuse, vibe=vibe)
+                         opportunity_id=opportunity_id, reuse=reuse, vibe=vibe, recurring=recurring)
 
 
-def _submit_offer(store, format, options, now, *, context, episode_id, opportunity_id, reuse, vibe):
+def _submit_offer(store, format, options, now, *, context, episode_id, opportunity_id, reuse, vibe, recurring,
+                  window=None):
     if getattr(store, 'activity_paused', False):
         return None
     if format not in FORMATS or not math.isfinite(now):
@@ -187,32 +204,21 @@ def _submit_offer(store, format, options, now, *, context, episode_id, opportuni
     record = {"schema": 1, "id": identity, "format": format, "at": now, "observed_at": now,
               "episode_id": episode_id or identity,
               "options": options}
+    if recurring is not None:
+        record['recurring'] = deepcopy(recurring)
+    if format == 'albums' and context.get('album_pool'):
+        record['album_pool'] = context.pop('album_pool')
+        record['album_menu'] = context.pop('album_menu', {})
     if vibe is not None:
         # The visible tuning choice belongs to the small decision envelope.
         # It carries no playback recipe, recording membership or model history.
         record['vibe'] = vibe
     if format == 'mixes':
         record['context_at'] = context.get('at', now)
-    capture = getattr(store, 'choice_capture', None)
-    if capture is not None:
-        try:
-            close = group_roots.pending(store, {}, now)
-        except WorkBudgetExceeded:
-            return None
-        try:
-            accepted = capture.enqueue('listening:' + format, _issue, store, record, context,
-                reuse=reuse, opportunity=record, deduplicate=reuse, on_close=close, group_context=context,
-                artifacts=(context['artifact'],) if context.get('artifact') else ())
-        except BaseException:
-            if close is not None:
-                close()
-            raise
-        return identity if accepted else None
-    try:
-        with group_roots.admission(store, blocking=False):
-            return _issue(store, record, context, reuse=reuse)
-    except WorkBudgetExceeded:
-        return None
+    accepted = store.choice_capture.record('choice_offer',
+        {'record': record, 'context': context, 'reuse': reuse, 'window': window}, now,
+        deduplicate=reuse)
+    return identity if accepted else None
 
 
 def _issue(store, record, context, *, reuse=False):
@@ -286,18 +292,21 @@ def refresh_report(store, now):
     can bring that deadline forward. Raw replay remains available independently.
     """
     from yt_playlist.library.listening_window import choice_timezone
-    from yt_playlist.rec import choice_bandit, choice_statistics, group_learning, rec_params
+    from yt_playlist.rec import choice_bandit, choice_patterns, choice_statistics, group_learning, rec_params
+    from yt_playlist.repos import live_group_queries
     generation = store.rec_ledger.evidence().generation()
     inputs = hashlib.sha256(canonical({
         'bandit': choice_bandit.parameters(store),
         'modes': choice_bandit.generation(store.modes.list_modes(active_only=True)),
-        'groups': store.taste_groups.serial(),
+        'groups': live_group_queries.membership_digest(store.conn),
         'group_learning': group_learning.POLICY,
         'halflife': rec_params.get_param(store, 'choice_halflife_d'),
         'attribution': rec_params.get_param(store, 'choice_attribution_h'),
         'album_identity': [2, store.collection.album_alias_revision()],
         'listener_policy': [choice_statistics.INTEREST_POLICY, choice_timezone(store),
                             {str(account): zone for account, zone in store.history.listening_calendars().items()}],
+        'choice_patterns': choice_patterns.VERSION,
+        'intent_report': choice_statistics.INTENT_REPORT,
     })).hexdigest()
     checkpoint = store.rec_proposals.report_checkpoint('listening_choices') or {}
     if (checkpoint.get('generation') == generation and checkpoint.get('inputs') == inputs
@@ -342,7 +351,7 @@ def replay_facts(offers, events, captured, now, predictor=None):
     return calculate(offers, events, captured, now, predictor)
 
 
-def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=()):
+def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=(), should_yield=None):
     from yt_playlist.core.activity import WorkBudgetExceeded
     store = group_roots.source(store)
     # Pending work is scheduling intent, not an unsafe installed format. The
@@ -358,7 +367,7 @@ def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=()):
         # deadline inside a prefix rolls it back and repeats its reads next time.
         with group_roots.admission(store):
             result = _maintain_storage(store, now, required_bytes=required_bytes,
-                                      protected_artifacts=protected_artifacts)
+                                      protected_artifacts=protected_artifacts, should_yield=should_yield)
         store._evidence_recovery_failed = False
         if not result.get('deferred'):
             store.evidence_files.update_maintenance(pending=False, phase='inventory')
@@ -375,7 +384,7 @@ def maintain_storage(store, now, *, required_bytes=0, protected_artifacts=()):
             store._evidence_maintenance -= 1
 
 
-def _maintain_storage(store, now, *, required_bytes=0, protected_artifacts=()):
+def _maintain_storage(store, now, *, required_bytes=0, protected_artifacts=(), should_yield=None):
     """Release acknowledged diagnostic contexts; preserve serving and correction inputs.
 
     The short grace protects in-flight preparation between artifact publication
@@ -383,7 +392,7 @@ def _maintain_storage(store, now, *, required_bytes=0, protected_artifacts=()):
     """
     from yt_playlist.library.choice_composition import storage
     return storage(getattr(store, '_evidence_source', store)).run(now,
-        required_bytes=required_bytes, protected_artifacts=protected_artifacts)
+        required_bytes=required_bytes, protected_artifacts=protected_artifacts, should_yield=should_yield)
 
 
 def daily(store, now):

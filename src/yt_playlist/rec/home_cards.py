@@ -25,7 +25,7 @@ from yt_playlist.controllers.settings import Settings
 from yt_playlist.rec.mode_selection import PROTO_SIZE, ROTATION_POOL, CARD_LABELS as _CARD_LABELS
 from yt_playlist.util import genre_map
 from yt_playlist.util.matching import identity_key
-from yt_playlist.core.version_policy import VersionPolicy
+from yt_playlist.util.version_policy import VersionPolicy, VersionSelection, capture, freshness_key
 
 _ROW_LANES = ("wheelhouse", "explore", "comfort", "fresh")
 
@@ -173,12 +173,13 @@ def journey_values(items, journey, seed, decades, lastp, plays, axes, profiles, 
             if isinstance(item, dict) else item for item in ordered]
 
 
-def _group_cards(store, now, epoch, groups, include, avoid, batch=None):
+def _group_cards(store, now, epoch, groups, include, avoid, batch=None, *, version_policy=None):
     from yt_playlist.rec import group_home
     if not groups:
         return None
     return {'cards': group_home.assemble(store, now, epoch, groups, include=include, avoid=avoid,
-                                         mix_candidates=batch.candidates if batch is not None else None),
+                                         mix_candidates=batch.candidates if batch is not None else None,
+                                         version_policy=version_policy),
             'context': groups['context']}
 
 
@@ -212,7 +213,7 @@ def _completion_catalog(store, cards, *, known_metadata=False):
 
 def _complete_card(store, card, now, epoch, prepared, selection_data):
     vibe = home_vibe.current(store, now)
-    style = card.get('group_version') or card['mode_id']
+    style = card.get('group_id') or card['mode_id']
     rolled = recipes.roll_recipe(store, card['lane'], seed=f"{epoch}:{style}", now=now,
         ordering_only=True,
         leans={}, dists=({}, {}) if vibe else None if prepared is None else prepared['dists'])
@@ -234,10 +235,14 @@ def complete_card_values(card, proto, shadow, vibe, journey, dj):
         'recipe': {'model': 'vibe' if vibe else 'mode', 'lane': card['lane'],
                    'mode_id': card['mode_id'], 'ranker': card['ranker'], 'journey': journey, 'dj': dj,
                    'musical_version': musical_character.VERSION}}
-    if card.get('group_version'):
-        identity = {key: card[key] for key in ('group_id', 'group_version', 'group_generation')}
+    if card.get('group_id'):
+        identity = {'group_id': card['group_id']}
         proto.update(identity)
         proto['recipe'].update(identity, model='musical-group')
+        if allocation := card.get('allocation_evidence'):
+            proto['allocation_evidence'] = allocation
+    if card.get('version_notice'):
+        proto['version_notice'] = card['version_notice']
     return proto
 
 
@@ -267,7 +272,11 @@ def _rolled_theme(store, lane, pool, now, preparation=None, *, theme_avoid=None)
     return recipes.roll_recipe(store, lane, seed=f"{lane}:{_epoch(store, lane)}", now=now, dists=dists, leans={})
 
 
-def _carded(store, lane, label, pool, now, preparation=None, *, theme_avoid=None, vibe_selected=False):
+def _carded(store, lane, label, pool, now, preparation=None, *, theme_avoid=None, vibe_selected=False,
+            version_policy=None):
+    if version_policy is None and (query := getattr(getattr(store, 'tracks', None), 'version_policy', None)):
+        result = query()
+        version_policy = result if isinstance(result, dict) else None
     vibe = home_vibe.current(store, now)
     pool = list(pool)
     if vibe:
@@ -280,6 +289,9 @@ def _carded(store, lane, label, pool, now, preparation=None, *, theme_avoid=None
     focused = pool if vibe else recipes.theme_filter(store, pool, recipe.get("facets", {}))
     if not vibe_selected:
         focused = home_vibe.rank(store, now, focused)
+    versions = VersionSelection(version_policy)
+    before = len(focused)
+    focused = [item for item in focused if versions.take(ordering._field(item, 'key'))]
     items = (focused[:PROTO_SIZE] if vibe else
              surfaces.rotate_sample(focused[:PROTO_SIZE * 2], PROTO_SIZE, _epoch(store, lane)))
     catalog = _completion_catalog(store, [{'tracks': items}], known_metadata=True) if vibe_selected else None
@@ -287,6 +299,10 @@ def _carded(store, lane, label, pool, now, preparation=None, *, theme_avoid=None
                              {'journey_catalog': catalog})
     proto = _proto(store, lane, label, items, now, vibe=vibe, catalog=catalog)
     proto["recipe"] = recipe
+    if version_policy is not None:
+        recipe['version_policy'] = capture(version_policy)
+    if len(items) < min(PROTO_SIZE, before):
+        proto['version_notice'] = 'Additional versions were left out of this mix.'
     if vibe:
         proto["recipe"]["vibe"] = vibe
     return proto
@@ -336,7 +352,7 @@ class HomeCards:
                    selection_data={'library_distributions': distributions}, reuse_mix_candidates=True)
 
     def _load_mix_batch(self, now, prepared):
-        from yt_playlist.rec import fresh_pool, group_home, group_viz, stored_home
+        from yt_playlist.rec import fresh_pool, group_home, stored_groups, stored_home
         store = self.store
         groups = group_home.inputs(store, now, prepared)
         head = store.recommendations.head('home')
@@ -344,13 +360,24 @@ class HomeCards:
         slots = []
         if groups:
             generation = groups['recommendation_generation']
-            slots.extend(('home', generation, 'all', lane)
-                         for lane in group_home.library_lanes(store, groups['meta']))
-            groups['memberships'] = group_viz.recording_groups(store, groups['preview']['generation'])
+            slots.extend(stored_groups.source(generation, lane)
+                         for lane in group_home.library_lanes(store, groups['meta'], include_fallback=False))
         if home_generation is not None:
             slots.extend(stored_home.unmodeled_slots(home_generation))
         candidates = store.recommendations.mix_candidates(list(dict.fromkeys(slots)), fresh_pool.SLOTS)
         return MixBatch(groups, home_generation, candidates)
+
+    def _current_flat_batch(self, batch, now, prepared):
+        """Refresh moving membership while keeping the same ranked candidate read."""
+        from yt_playlist.rec import group_home, group_viz
+        with self.store.read_view(pinned=True) as reader:
+            head = group_viz.prepared(reader)
+            context = {**(prepared or {}), 'group_head': head,
+                       'vibe_rank': (prepared or {}).get('vibe_rank') or home_vibe.ranker(reader, now)}
+            groups = group_home.inputs(reader, now, context)
+        # Membership is read with the ranked candidates in Selection's pinned
+        # view, so a group move between Home requests never reuses old rows.
+        return MixBatch(groups, batch.home_generation, batch.candidates)
 
     def options(self):
         return self.genre_options if self.genre_options is not None else home_themes.genre_options(self.store)
@@ -375,10 +402,13 @@ class HomeCards:
 
     def cards(self, request: CardsRequest) -> CardsResult:
         store, now = self.store, request.now
+        versions = request.version_policy
+        if versions is None and (query := getattr(getattr(store, 'tracks', None), 'version_policy', None)):
+            result = query()
+            versions = result if isinstance(result, dict) else None
         from yt_playlist.rec import group_home, mode_surfaces
-        mix_tuning.expire(store, now)
         epoch = _epoch(store, "cards") if request.epoch is None else request.epoch
-        genres = store.rec_proposals.get_proposals("home_genre_request") or {}
+        genres = mix_tuning.genre_request(store, now)
         vibe = home_vibe.current(store, now)
         saved = request.use_genre_request and mix_tuning.genre_active(store, genres)
         active = saved
@@ -399,43 +429,59 @@ class HomeCards:
         batch = None
         if self.reuse_mix_candidates and not vibe:
             version = store.recommendations.catalog_read_version()
-            if self._mix_batch is None or self._mix_batch_version != version:
+            loaded = self._mix_batch is None or self._mix_batch_version != version
+            if loaded:
                 with (reads.capture() if reads is not None else nullcontext(())) as dependencies:
                     self._mix_batch = self._load_mix_batch(now, prepared)
                 self._mix_batch_version = version
                 self._mix_batch_dependencies = dependencies
             batch = self._mix_batch
             groups, group_dependencies = batch.groups, self._mix_batch_dependencies
+            if groups and not loaded and 'generation' not in groups['preview']:
+                with (reads.capture() if reads is not None else nullcontext(())) as current_dependencies:
+                    batch = self._current_flat_batch(batch, now, prepared)
+                groups = batch.groups
+                group_dependencies = (*group_dependencies, *current_dependencies)
         else:
             with (reads.capture() if reads is not None else nullcontext(())) as group_dependencies:
                 groups = group_home.inputs(store, now, prepared)
+        if groups:
+            groups = group_home.current_context(store, groups, now, steered=bool(vibe or include or avoid))
+        context = groups['context'] if groups else None
         meta = groups['meta'] if groups else mode_surfaces.bundle_metadata(store)
         if checkpoint is not None and groups:
             # The published inputs are stable across retries, but live allocation can expire
             # or move with listening. Reuse the weights already needed for selection.
             checkpoint = (*checkpoint, groups['uses_preview'], groups['recommendation_generation'],
-                          tuple(sorted(groups['allocation'].items())))
-        group_key = ('home-group-cards', checkpoint, epoch, tuple(sorted(include)), tuple(sorted(avoid)))
+                          tuple(sorted(groups['allocation'].items())),
+                          tuple((groups['context']['recurring_selection']['projection'] or {}).items()))
+        group_key = ('home-group-cards', checkpoint, epoch, tuple(sorted(include)), tuple(sorted(avoid)),
+                     freshness_key(versions))
 
         def select():
             if reads is not None:
                 reads.include(group_dependencies)
-            return _group_cards(store, now, epoch, groups, include, avoid, batch)
+            options = {'version_policy': versions} if versions else {}
+            return _group_cards(store, now, epoch, groups, include, avoid, batch, **options)
 
         with (reads.capture() if reads is not None else nullcontext(())) as selection_dependencies:
             groups = store.memoized_read(group_key, select) if checkpoint is not None else select()
             cards = groups['cards'] if groups else []
             if vibe and not cards:
                 from yt_playlist.rec import vibe_serving
-                cards = vibe_serving.assemble(store, now, vibe, epoch, include_genres=include, avoid_genres=avoid)
+                cards = vibe_serving.assemble(store, now, vibe, epoch, include_genres=include, avoid_genres=avoid,
+                                              version_policy=versions)
         if include:
             cards = [c for c in cards if c["lane"] != "fresh"]
-        card_builder = _carded
+        def card_builder(reader, lane, label, pool, now, preparation=None):
+            return _carded(reader, lane, label, pool, now, preparation, version_policy=versions)
+
         if avoid and not include and not cards and not vibe:
             used_themes = {"genres": set(), "eras": set()}
 
             def card_builder(reader, lane, label, pool, now, preparation=None):
-                proto = _carded(reader, lane, label, pool, now, preparation, theme_avoid=used_themes)
+                proto = _carded(reader, lane, label, pool, now, preparation, theme_avoid=used_themes,
+                                version_policy=versions)
                 if len(proto['tracks']) >= 4:
                     for facet, used in used_themes.items():
                         used.update(proto['recipe']['facets'].get(facet, ()))
@@ -449,8 +495,8 @@ class HomeCards:
                 completion = {'dists': (taste_breadth(store)['families'], dict(era_distribution(store)))}
             catalog, catalog_dependencies = None, ()
             for card in cards:
-                key = ('home-complete-card', checkpoint, epoch, card['lane'], card.get('group_version'),
-                       card.get('mode_id'), tuple(t['key'] for t in card['tracks']))
+                key = ('home-complete-card', checkpoint, epoch, card['lane'], card.get('group_id'),
+                       card.get('mode_id'), card.get('version_notice'), tuple(t['key'] for t in card['tracks']))
                 def complete():
                     nonlocal catalog, catalog_dependencies
                     if catalog is None:
@@ -517,13 +563,14 @@ class HomeCards:
             proto["recipe"] = {**(proto.get("recipe") or {}),
                                "musical_version": musical_character.VERSION,
                                "vibe_policy": home_vibe.VERSION, "vibe": vibe}
-            if request.version_policy is not None:
-                proto['recipe']['version_policy'] = deepcopy(request.version_policy)
+            if versions is not None:
+                proto['recipe']['version_policy'] = (deepcopy(request.version_policy)
+                                                     if request.version_policy is not None else capture(versions))
             proto["experiment_id"] = experiment_id(proto)
             proto["recipe"] = {**(proto.get("recipe") or {}), "experiment_id": proto["experiment_id"]}
         return CardsResult(protos, slots, notice, notice if not filters else None,
                            genre_options, sorted(genres.get('include_genres', [])) if saved else [], epoch, vibe,
-                           choice_context=groups['context'] if groups else None)
+                           choice_context=context)
 
     def record_modes(self, protos, epoch, now):
         legacy = [(p["lane"], p["mode_id"], p.get("ranker"))

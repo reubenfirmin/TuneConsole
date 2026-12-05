@@ -10,8 +10,8 @@ import json
 import math
 from pathlib import Path
 
-from . import publication_files, recommendation_outputs as files
-from .db_revisions import keyed_reads
+from . import recommendation_outputs as files
+from yt_playlist.repos import publication_files
 from .activity import check_cancellable_work
 
 SURFACES = ('listening_analytics', 'listening_edition')
@@ -152,11 +152,7 @@ def register(conn, publication, durable, *, keep_previous):
 
 def reference(conn, surface, key):
     keys = (CURRENT, PREVIOUS) if key else (CURRENT,)
-    with keyed_reads(conn, publication_files.RECEIPTS, keys):
-        return conn.execute('SELECT f.value->>3,f.value->>4,f.value->>5 '
-            f"FROM {publication_files.MANIFESTS} p,json_each(p.value,'$.files') f "
-            f"WHERE p.key IN ({','.join('?' for _ in keys)}) AND f.value->>1=? AND f.value->>2=? "
-            'ORDER BY p.key LIMIT 1', (*keys, surface, key)).fetchone()
+    return publication_files.listening_reference(conn, keys, surface, key)
 
 
 def _file(conn, surface):

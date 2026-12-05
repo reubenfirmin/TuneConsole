@@ -11,8 +11,8 @@ from tests.radio_session_support import poc, play, radio_controller, seed_comple
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, use_native_sql_calls,
 )
-from yt_playlist.core.album_snapshot import LibrarySnapshotError
-from yt_playlist.core.playlist_snapshot import _page_envelope
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
+from yt_playlist.integrations.youtube_music_playlists import _page_envelope
 from yt_playlist.library.playlist_snapshot import is_complete_playlist
 from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.radio_playlist_io import PlaylistPending

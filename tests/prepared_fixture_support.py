@@ -3,32 +3,34 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 import importlib
+from itertools import chain
 from pathlib import Path
+import pickle
 import shutil
 from tempfile import TemporaryDirectory
 
 import pytest
 from tests.audio_model_support import disable_models
 
-from yt_playlist.core import file_owners, file_paths, policy_bodies, policy_documents, publication_files, served_facts
+from yt_playlist.core import file_owners, file_paths, served_facts
+from yt_playlist.repos.sqlite_lifecycle import coordinate_updates
+from yt_playlist.repos import publication_files
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.core.store import Store
+from yt_playlist.repos.connection import ConnectionRepo
 from tests.store_fixture_support import PristineSchema, initialize_consumer, revision_definitions
 
 
-BODY_OWNERS = ('policy_documents', 'evidence_ledger', 'metadata_delivery_files',
-    'album_description_files', 'sample_files', 'metadata_runtime_files',
-    'group_documents', 'collection_recovery', 'recommendation_outputs', 'legacy_evidence')
+BODY_OWNERS = ('evidence_ledger', 'album_description_files', 'sample_files', 'metadata_runtime_files',
+    'collection_recovery', 'recommendation_outputs')
 
 
 def assert_upgrade_phase(template, version):
-    from yt_playlist.core.migrations import registry
+    from yt_playlist.core.migrations import runner
 
     conn = template.source.conn
     assert conn.execute('PRAGMA query_only').fetchone()[0] == 1
-    assert [tuple(row) for row in conn.execute(
-        'SELECT version,name FROM schema_migrations ORDER BY version')] == [
-        (item.version, item.name) for item in registry.MIGRATIONS[:version]]
+    assert runner.release_version(conn, runner._release_changes(conn)) == version
     revisions = getattr(template.source, '_snapshot_revisions', None)
     if revisions is not None:
         assert revisions.conn is conn
@@ -40,6 +42,7 @@ def roots(conn):
     result = {name: module.directory(conn) for name, module in file_owners.owners().items()}
     result['served_facts'] = served_facts.directory(conn)
     result['playback_inbox'] = file_paths.directory(conn, 'playback-feedback')
+    result['group_documents'] = file_paths.directory(conn, 'groups')
     for name in BODY_OWNERS:
         module = importlib.import_module('yt_playlist.core.' + name)
         if name == 'sample_files':
@@ -84,13 +87,19 @@ class PreparedTemplate:
     source: Store
     files: dict
     coordinates: tuple
-    bundles: dict
+    bundle_snapshot: bytes
     result: object
     preparation_manifest: object = None
     revision_guards: tuple = ()
     revision_tables: frozenset = frozenset()
     revision_views: frozenset = frozenset()
     external_files: tuple = ()
+
+    @property
+    def bundles(self):
+        # Only the local fixture builder produces this snapshot. Loading it
+        # keeps shared references within one bundle and detaches each consumer.
+        return pickle.loads(self.bundle_snapshot)
 
     @contextmanager
     def open(self, database):
@@ -149,9 +158,10 @@ class PreparedTemplate:
             statements.extend(sql.replace('CREATE ', 'CREATE TEMP ', 1)
                 for key, sql in desired.items() if existing.get(key) != sql)
             if statements:
+                Revisions.attach_workspace(target.conn)
                 target.conn.executescript('BEGIN;\n' + ';\n'.join(statements) + ';\nCOMMIT;')
             revisions = Revisions.__new__(Revisions)
-            revisions.conn = target.conn
+            ConnectionRepo.__init__(revisions, target.conn)
             revisions.schema_version = target.conn.execute('PRAGMA main.schema_version').fetchone()[0]
             revisions.tables = set(self.revision_tables)
             revisions.views = set(self.revision_views)
@@ -191,7 +201,7 @@ class PreparedTemplate:
                 path = Path(filename)
                 if path in external_relocations:
                     return str(external_relocations[path])
-                source = next((parent for parent in (path, *path.parents) if parent in relocations), None)
+                source = next((parent for parent in chain((path,), path.parents) if parent in relocations), None)
                 assert source is not None, 'Unmanaged prepared fixture coordinate: ' + filename
                 return str(relocations[source] / path.relative_to(source))
 
@@ -210,7 +220,7 @@ class PreparedTemplate:
             tables = {table.strip('"') for table, _, _ in self.coordinates}
             if manifests:
                 tables.update((publication_files.RECEIPTS,) if file_owned else manifests)
-            with policy_documents.coordinate_updates(target.conn, tables):
+            with coordinate_updates(target.conn, tables):
                 updates = {}
                 for table, column, filename in self.coordinates:
                     updates.setdefault((table, column), {})[filename] = relocated(filename)
@@ -218,23 +228,17 @@ class PreparedTemplate:
                     publication_files.relocate(target.conn, table, replacements)
                 if target.conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='settings'").fetchone():
                     policy_paths = target.conn.execute("SELECT key,value->>'$[0]' FROM main.settings WHERE key GLOB ?",
-                                                       (policy_bodies.PATTERN,)).fetchall()
+                                                       ('recommendation_policy_body:*',)).fetchall()
                     for key, filename in policy_paths:
                         target.conn.execute("UPDATE main.settings SET value=json_set(value,'$[0]',?) WHERE key=?",
                                             (relocated(filename), key))
                 for (table, column), mapping in updates.items():
-                    items = list(mapping.items())
-                    # Bound SQL parameters while avoiding a table scan for
-                    # every distinct file in large installed fixture owners.
-                    for offset in range(0, len(items), 128):
-                        batch = items[offset:offset + 128]
-                        cases = ' '.join('WHEN ? THEN ?' for _ in batch)
-                        marks = ','.join('?' for _ in batch)
-                        target.conn.execute(
-                            f'UPDATE {table} SET {column}=CASE {column} {cases} ELSE {column} END '
-                            f'WHERE {column} IN ({marks})',
-                            (*[value for pair in batch for value in pair],
-                             *[filename for filename, _ in batch]))
+                    values = ','.join('(?,?)' for _ in mapping)
+                    target.conn.execute(
+                        f'WITH replacement(old_path,new_path) AS (VALUES {values}) '
+                        f'UPDATE main.{table} AS owner SET {column}=replacement.new_path '
+                        f'FROM replacement WHERE owner.{column}=replacement.old_path',
+                        tuple(value for pair in mapping.items() for value in pair))
         if (self.revision_guards
                 and target._snapshot_revisions.schema_version != target.conn.execute(
                     'PRAGMA main.schema_version').fetchone()[0]
@@ -247,7 +251,7 @@ class PreparedTemplate:
             # already fenced older readers through _database_generation above.
             target._snapshot_revisions.schema_version = target.conn.execute(
                 'PRAGMA main.schema_version').fetchone()[0]
-        target._fixture_bundle_payload = deepcopy(self.bundles)
+        target._fixture_bundle_payload = self.bundles
         return deepcopy(self.result)
 
 
@@ -282,12 +286,12 @@ def capture_template(source, result, *, logical_coordinates=(), external_files=(
             "AND name LIKE 'snapshot_revision_%'") if table in physical}
     if (revisions is not None and revisions.schema_version ==
             source.conn.execute('PRAGMA main.schema_version').fetchone()[0]):
-        guards = tuple(row for row in revision_definitions(source.conn)
-                       if row[0] == 'table' or row[1] in attached)
+        guards = tuple(row for row in revision_definitions(source.conn) if row[1] in attached)
         tables, views = frozenset(revisions.tables), frozenset(revisions.views)
     source.conn.execute('PRAGMA query_only=ON')
     return PreparedTemplate(source, roots(source.conn), ordinary,
-        deepcopy(getattr(source, '_fixture_bundle_payload', {})), deepcopy(result), manifest,
+        pickle.dumps(getattr(source, '_fixture_bundle_payload', {}), protocol=pickle.HIGHEST_PROTOCOL),
+        deepcopy(result), manifest,
         guards, tables, views, tuple(external_files))
 
 

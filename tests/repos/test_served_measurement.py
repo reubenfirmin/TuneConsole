@@ -155,11 +155,10 @@ def test_individual_offers_record_final_order_and_trace(store):
     measurement.record_offers(store, 'radio', [{'items': protos[0]['tracks'], 'lane': 'explore',
         'mode_id': 7, 'ranker': 'ppr', 'provenance': {'ppr_policy': ppr_policy}}], 100)
     rows = store.conn.execute(
-        "SELECT id,lane,mode_id,identity_key,rank,model_version "
+        "SELECT id,lane,mode_id,identity_key,rank "
         "FROM rec_served_impressions ORDER BY rank").fetchall()
     assert [(r["identity_key"], r["rank"]) for r in rows] == [("a|x", 1), ("b|y", 2)]
     assert rows[0]["lane"] == "explore" and rows[0]["mode_id"] == 7
-    assert len(rows[0]["model_version"]) == 16
     for row in rows:
         detail = scorecard.served_recommendation(store, row["id"])
         assert detail["diagnostic_status"] == "available"
@@ -246,15 +245,13 @@ def test_cold_exit_attribution_survives_discovery_removal_and_report_boundaries(
     assert scorecard.recommendation_scorecard(store, 150, 160)[outcome] == 1
 
 
-def test_retention_prunes_responses_and_only_orphaned_old_policies(store):
+def test_retention_prunes_responses_and_preserves_recent_served_facts(store):
     seed_catalog_track(store, 'a|artist', 'A', 'Artist', video_id='a')
     seed_catalog_track(store, 'b|artist', 'B', 'Artist', video_id='b')
     measurement.record_recommendations(store, "similar", [{"key": "a|artist"}], 10)
     store.rec_ledger.record_recommendation_outcomes("old", "open", ["a|artist"], 20)
-    store.rec_ledger.record_serving_policy("orphan", {"old": True}, 1)
     measurement.record_recommendations(store, "similar", [{"key": "b|artist"}], 100)
     store.rec_ledger.record_served_impressions("prune", "home", [], 101, prune_before=50)
     assert store.conn.execute("SELECT COUNT(*) FROM rec_response_events").fetchone()[0] == 0
-    assert store.rec_ledger.policy_configuration('orphan') is None
     row = store.conn.execute("SELECT id FROM rec_served_impressions").fetchone()
-    assert scorecard.served_recommendation(store, row["id"])["configuration"] is not None
+    assert scorecard.served_recommendation(store, row["id"])["identity_key"] == 'b|artist'

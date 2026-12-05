@@ -1,3 +1,5 @@
+import html
+import json
 import re
 
 from fastapi.testclient import TestClient
@@ -31,6 +33,11 @@ def _client(store, iid):
                       base_url="http://127.0.0.1")
 
 
+def _offered_videos(markup):
+    return {track['video_id'] for value in re.findall(r"data-tracks='([^']*)'", markup)
+            for track in json.loads(html.unescape(value)) if track.get('video_id')}
+
+
 def test_refresh_card_advances_rotation_and_rerenders(store, monkeypatch):
     iid = store.accounts.upsert_account("main", None, True)
     tracks = publish_live_mix_inputs(store, tracks_per_lane=24)
@@ -47,12 +54,12 @@ def test_refresh_card_advances_rotation_and_rerenders(store, monkeypatch):
     other_views = {lane: store.rec_ledger.card_views(lane) for lane in ('comfort', 'explore', 'fresh')}
     opening = c.get('/home/cards')
     assert opening.status_code == 200
-    shown = set(re.findall(r'data-vid="([^"]+)"', opening.text)) & ranked
+    shown = _offered_videos(opening.text) & ranked
     assert len(shown) == 12
     r = c.post("/home/refresh-card/wheelhouse")
     assert r.status_code == 200
     assert re.findall(r'id="gen-([a-z]+)"', r.text) == ['wheelhouse']
-    replacement = set(re.findall(r'data-vid="([^"]+)"', r.text))
+    replacement = _offered_videos(r.text)
     assert len(replacement) == 12 and replacement <= ranked
     assert replacement != shown
     assert store.rec_ledger.card_views("wheelhouse") > before

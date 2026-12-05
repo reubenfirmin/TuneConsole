@@ -30,6 +30,9 @@ LABEL org.opencontainers.image.title="TuneConsole" \
 RUN groupadd --gid 10001 tuneconsole \
     && useradd --uid 10001 --gid tuneconsole --create-home tuneconsole \
     && install -d -o tuneconsole -g tuneconsole /data
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends 'ffmpeg=7:7.1.*' \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \

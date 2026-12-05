@@ -29,14 +29,15 @@ def test_only_qualifying_exits_count_and_latest_qualifying_exit_wins(events):
 
 def test_empty_key_selection_does_not_read_history(events):
     assert events.skip_blackouts(100, keys=[]) == {}
-    events.repository.recording_exits.assert_not_called()
+    events.repository.recording_skip_candidates.assert_not_called()
 
 
 def test_blackouts_request_complete_bounded_history_and_collapse_same_playback(events):
-    events.repository.recording_exits.return_value = [
+    events.repository.recording_skip_candidates.return_value = [
         {'key': 'a', 'account_id': 1, 'kind': 'next', 'position': 20, 'duration': 200, 'at': 100},
         {'key': 'a', 'account_id': 1, 'kind': 'bye', 'position': 21, 'duration': 200, 'at': 101},
     ]
     assert events.skip_blackouts(102, keys=['a', 'a']) == {'a': 100 + 86400}
-    events.repository.recording_exits.assert_called_once_with(
-        102 - SKIP_HISTORY_DAYS * 86400, 102, keys=['a'])
+    events.repository.recording_skip_candidates.assert_called_once_with(
+        102 - SKIP_HISTORY_DAYS * 86400, 102, minimum_position=3, maximum_position=120,
+        maximum_ratio=.30, keys=['a'])

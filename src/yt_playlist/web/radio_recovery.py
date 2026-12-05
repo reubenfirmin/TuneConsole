@@ -1,4 +1,4 @@
-"""Project observed uploads and an explicit restart target without editing the saved queue."""
+"""Project observed YouTube videos and an explicit restart target without editing the saved queue."""
 
 
 def observed_queue(tracks, heard):

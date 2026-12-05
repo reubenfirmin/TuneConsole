@@ -52,7 +52,16 @@ def test_uncertain_move_keeps_copy_and_rechecks_without_repeating_deletion(
         raise RuntimeError(diagnostic)
 
     monkeypatch.setattr(source, 'delete_playlist', uncertain_delete)
-    page.goto(app['base'] + '/move')
+    page.goto(app['base'] + '/cleanup')
+    heading = page.get_by_role('heading', level=1)
+    tabs = page.get_by_role('navigation', name='Playlist Organizer sections')
+    expect(heading).to_have_text('Playlist Organizer')
+    expect(tabs.get_by_role('link', name='Cleanup')).to_have_attribute('aria-current', 'page')
+    tabs.get_by_role('link', name='Move').click()
+    expect(heading).to_have_text('Playlist Organizer')
+    expect(tabs.get_by_role('link', name='Move')).to_have_attribute('aria-current', 'page')
+    expect(page.get_by_role('heading', name='Move playlists')).to_have_count(0)
+    page.screenshot(path=action_evidence + '-playlist-organizer.png')
     page.get_by_role('checkbox', name='Select Mix', exact=True).check()
     page.get_by_role('button', name='Move', exact=True).click()
     expect(page.get_by_text('Copy created. Source deletion needs review in Actions.', exact=True)).to_be_visible()
@@ -74,12 +83,12 @@ def test_uncertain_move_keeps_copy_and_rechecks_without_repeating_deletion(
     assert_quiet_action(page)
     assert json.loads(store.actions.get_action(action.id).undo_json)['deletions'] == [entry]
     page.goto(app['base'] + '/actions')
-    row = page.get_by_role('row').filter(has=page.get_by_role('cell', name=str(action.id), exact=True))
+    row = page.locator(f'tr[data-action-id="{action.id}"]')
     expect(row.get_by_role('button', name='Recheck deletion')).to_be_visible()
     expect(page.locator('body')).not_to_contain_text(diagnostic)
     page.screenshot(path=action_evidence + '-move-action-reload.png')
     row.get_by_role('button', name='Recheck deletion').click()
-    expect(row.locator('td').nth(3)).to_have_text('deletion failed')
+    expect(row.locator('.action-log-state')).to_have_text('Deletion failed')
     final = store.actions.get_action(action.id)
     assert final.status == 'delete_failed'
     assert store.playlists.get_playlist(original) is not None

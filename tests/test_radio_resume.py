@@ -1,4 +1,4 @@
-"""Radio can reclaim saved playback and follow native uploads without rewriting its queue."""
+"""Radio can reclaim saved playback and follow native YouTube videos without rewriting its queue."""
 import json
 
 import pytest
@@ -14,7 +14,7 @@ from yt_playlist.web.radio_recovery import observed_queue
 from yt_playlist.web.routes import radio_session
 
 
-def test_native_upload_is_heard_and_checkpointed_while_saved_queue_remains_owned(poc):
+def test_native_video_is_heard_and_checkpointed_while_saved_queue_remains_owned(poc):
     c, remote, frames, _, pool = poc
     c.start()
     play(c, 'v2')
@@ -64,7 +64,7 @@ def test_ambiguous_native_queue_does_not_reassign_a_saved_occurrence(poc, native
     assert c.session.tracks[0]['video_id'] == 'v1'
 
 
-def test_return_to_original_upload_updates_native_projection_without_losing_listens(poc):
+def test_return_to_original_video_updates_native_projection_without_losing_listens(poc):
     c, *_ = poc
     c.start()
     play(c, 'v2')
@@ -78,7 +78,7 @@ def test_return_to_original_upload_updates_native_projection_without_losing_list
     assert c.status()['resume_player']['video_id'] == 'v3'
 
 
-def test_upload_change_keeps_an_earlier_listen_at_its_original_position(poc):
+def test_video_change_keeps_an_earlier_listen_at_its_original_position(poc):
     c, *_ = poc
     c.start()
     play(c, 'v3')
@@ -90,26 +90,26 @@ def test_upload_change_keeps_an_earlier_listen_at_its_original_position(poc):
 
 
 @pytest.mark.parametrize('verified', [False, True])
-def test_unknown_upload_requires_verified_exact_metadata_and_keeps_its_own_identity(poc, verified):
+def test_unknown_video_requires_verified_exact_metadata_and_keeps_its_own_identity(poc, verified):
     c, remote, *_ = poc
     c.start()
     play(c, 'v2')
     c.ctx.bridge.auto_adopt = False
-    c.ctx.bridge.native_ids = ['v1', 'v2', 'unknown-upload']
+    c.ctx.bridge.native_ids = ['v1', 'v2', 'unknown-video']
     original = c.session.tracks[2]
-    play(c, 'unknown-upload', title=original['title'], artist=original['artist'], metadata_verified=verified)
+    play(c, 'unknown-video', title=original['title'], artist=original['artist'], metadata_verified=verified)
     if verified:
         heard = c.status()['history'][-1]
-        assert heard['video_id'] == 'unknown-upload'
+        assert heard['video_id'] == 'unknown-video'
         assert heard['key'] != original['key']
-        assert c.status()['resume_player']['video_id'] == 'unknown-upload'
+        assert c.status()['resume_player']['video_id'] == 'unknown-video'
         assert remote.ids[:3] == ['v1', 'v2', 'v3']
     else:
         assert c.session.observed_video == 'v2'
-        assert c.ctx.store.tracks.identity_key_for_video('unknown-upload') is None
+        assert c.ctx.store.tracks.identity_key_for_video('unknown-video') is None
 
 
-def test_direction_change_and_next_still_control_a_substituted_upload(poc, monkeypatch):
+def test_direction_change_and_next_still_control_a_substituted_video(poc, monkeypatch):
     c, remote, *_ = poc
     c.start()
     c.ctx.bridge.auto_adopt = False
@@ -129,7 +129,7 @@ def test_direction_change_and_next_still_control_a_substituted_upload(poc, monke
     assert not c.status()['updating']
 
     def next_song(video):
-        assert video == 'v30', 'native commands retain the exact actual upload'
+        assert video == 'v30', 'native commands retain the exact YouTube video'
         c.ctx.bridge.now_playing['video_id'] = successor
         return 200, {'ok': True}
 

@@ -5,9 +5,15 @@ import base64
 import hashlib
 import http.client
 import json
+from pathlib import Path
+import re
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import time
+from urllib.parse import urlencode
 import uuid
+import wave
 
 
 def main():
@@ -16,8 +22,19 @@ def main():
     parser.add_argument("--image", required=True)
     parser.add_argument("--version", help="expected installed package version")
     args = parser.parse_args()
+    with TemporaryDirectory(prefix="tuneconsole-music-") as directory:
+        music = Path(directory)
+        music.chmod(0o755)
+        verify(args, music)
+
+
+def verify(args, music):
     name = "tuneconsole-smoke-" + uuid.uuid4().hex[:12]
     volume = name + "-data"
+    fixture = music / "Fixture.wav"
+    with wave.open(str(fixture), "wb") as audio:
+        audio.setparams((1, 1, 8000, 0, "NONE", ""))
+        audio.writeframes(bytes([144, 136, 128, 120, 112, 120, 128, 136]) * 5000)
 
     def run(*command, check=True):
         result = subprocess.run([args.engine, *command], text=True, capture_output=True,
@@ -28,10 +45,10 @@ def main():
         # Container logs preserve the application's stdout/stderr streams separately.
         return (result.stdout + result.stderr if command[0] == "logs" else result.stdout).strip()
 
-    def request(port, path, *, method="GET", headers=None):
+    def request(port, path, *, method="GET", headers=None, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         try:
-            conn.request(method, path, headers=headers or {})
+            conn.request(method, path, body=body, headers=headers or {})
             response = conn.getresponse()
             # Do not read a WebSocket stream as an HTTP body.
             body = b"" if response.status == 101 else response.read()
@@ -41,7 +58,8 @@ def main():
 
     def start():
         run("run", "--detach", "--name", name,
-            "--publish", "127.0.0.1::8765", "--volume", f"{volume}:/data", args.image)
+            "--publish", "127.0.0.1::8765", "--volume", f"{volume}:/data",
+            "--volume", f"{music}:/music:ro,z", args.image)
         address = run("port", name, "8765/tcp")
         assert address.startswith("127.0.0.1:"), address
         port = int(address.rsplit(":", 1)[1])
@@ -67,9 +85,38 @@ def main():
     try:
         run("volume", "create", volume)
         port = start()
+        subprocess.run([sys.executable, str(Path(__file__).parents[1] / 'mcp_smoke.py'),
+                        args.engine, 'exec', '-i', name, 'yt-playlist-mcp',
+                        '--url', 'http://127.0.0.1:8765'], check=True, timeout=30)
         for path, content in (("/setup", b"TuneConsole"), ("/static/favicon.svg", b"<svg")):
             status, _, body = request(port, path)
             assert status == 200 and content in body, (path, status)
+
+        status, _, body = request(port, "/setup/local-music")
+        assert status == 200 and b"where your host music folder is mounted" in body
+        status, _, _ = request(port, "/setup/local-music", method="POST",
+                               headers={"Content-Type": "application/x-www-form-urlencoded"},
+                               body=urlencode({"folder": "/music"}))
+        assert status == 303, f"Folder registration returned HTTP {status}"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            status, _, body = request(port, "/library/local")
+            media = re.search(rb"/local-audio/local-[0-9a-f]{32}", body)
+            if status == 200 and media:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("Registered music did not become playable from recording review")
+        media_path = media[0].decode("ascii")
+        status, _, body = request(port, media_path, headers={"Range": "bytes=0-63"})
+        assert status == 206 and body == fixture.read_bytes()[:64], "Local audio range did not match the fixture"
+        run("exec", name, "python", "-c", """
+from pathlib import Path
+from yt_playlist.library.local_identification import fingerprint
+
+with Path('/music/Fixture.wav').open('rb') as audio:
+    assert fingerprint(audio, 'wav'), 'The packaged decoder could not produce a fingerprint'
+""")
 
         info = json.loads(run("exec", name, "python", "-c", """
 import importlib.metadata, json, os
@@ -91,8 +138,8 @@ print(json.dumps({'version': importlib.metadata.version('yt-playlist'),
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from yt_playlist.core import metadata_history
 from yt_playlist.core.store import Store
+from yt_playlist.repos import metadata_history
 
 with TemporaryDirectory(prefix='enrichment-smoke-') as directory:
     store = Store(Path(directory) / 'library.db')
@@ -142,6 +189,10 @@ store.settings.set_setting('container_smoke', 'persisted')
 """)
         stop()
         port = start()
+        status, _, body = request(port, media_path, headers={"Range": "bytes=40-63"})
+        assert status == 206 and body == fixture.read_bytes()[40:64], (
+            f"Registered audio range did not survive container replacement (HTTP {status})"
+        )
         run("exec", name, "python", "-c", """
 from yt_playlist.core import paths
 from yt_playlist.core.store import Store
@@ -153,7 +204,8 @@ assert paths.app_log_path().is_file()
 """)
         stop()
         print(f"{args.engine}: {args.image} passed startup, pairing, origin guards, "
-              "enrichment selection, binary metadata history, non-root storage, persistence, and graceful shutdown checks")
+              "enrichment selection, binary metadata history, non-root storage, persistence, graceful shutdown, "
+              "read-only music registration, ranged playback and fingerprinting checks")
     except BaseException:
         print(run("logs", name, check=False))
         raise

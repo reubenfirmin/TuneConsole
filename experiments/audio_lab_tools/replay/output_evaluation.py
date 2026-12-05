@@ -19,7 +19,9 @@ from threadpoolctl import threadpool_limits
 from .. import TOOLS, source_path
 from ..support.external_experiment import ROOT, digest, save, stamp
 from ..support.research_artifacts import legacy_protocol
-from . import replay_runtime
+from . import replay_runtime, repo_sources
+
+queries = repo_sources.replay
 
 WORK = ROOT / 'experiments/audio_lab/local/output-evaluation-587-20261030'
 ARMS = ('metadata', 'signal', 'combined')
@@ -49,7 +51,7 @@ def freeze(directory, database):
         raise ValueError('Freeze a complete runtime first')
     plan = {'created_at': stamp(), 'ticket': 587, 'arms': ARMS, 'seed': SEED, 'clock': NOW,
         **replay_runtime.runtime_identity(), 'runtime_files': replay_runtime.runtime_hashes(),
-        'script_sha256': digest(__file__), 'database': str(database),
+        'script_sha256': digest(__file__), 'query_sources': repo_sources.source_hashes(), 'database': str(database),
         'package_sha256': digest(TOOLS / '__init__.py'),
         'helpers': {name: digest(source_path(name)) for name in
                     ('external_propagation.py', 'external_experiment.py', 'replay_runtime.py',
@@ -62,20 +64,12 @@ def freeze(directory, database):
     started = time.monotonic()
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as reader:
         reader.row_factory = sqlite3.Row
-        reader.execute('PRAGMA query_only=ON')
-        reader.execute('BEGIN')
-        plan['source_schema'] = reader.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0]
+        queries.start_snapshot(reader)
+        plan['source_schema'] = queries.captured_schema_version(reader)
         # Immutable file bodies already have exact SQLite owners. Copy each
         # referenced physical file once; avoid reserializing/fsyncing 100k old
         # recommendation chunks through the disaster-recovery publisher.
-        columns, names = [], set()
-        for table, in reader.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-            for field in reader.execute('PRAGMA table_info("' + table + '")'):
-                column = field[1]
-                if 'filename' in column:
-                    columns.append([table, column])
-                    names.update(row[0] for row in reader.execute(
-                        f'SELECT DISTINCT "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL') if row[0])
+        columns, names = queries.file_references(reader)
         copied, absent = {}, []
         print(json.dumps({'stage': 'copying_referenced_files', 'files': len(names)}), flush=True)
         for index, name in enumerate(sorted(names)):
@@ -100,7 +94,7 @@ def freeze(directory, database):
                 raise TimeoutError('Read-only account export exceeded its separate 900 second copy budget')
         manifests = {'columns': columns, 'files': copied, 'missing': absent}
         sample_rows, missing = [], []
-        for row in reader.execute('SELECT * FROM sample_attributes ORDER BY id'):
+        for row in queries.samples_by_id(reader):
             try:
                 target = Path(copied[row['filename']]['path'])
                 sample = sample_files.read(target, expected={k: row[k]
@@ -126,7 +120,9 @@ def freeze(directory, database):
 
 def verify(directory, *, check_script=True):
     plan = json.loads((directory / 'plan.json').read_text())
+    query_sources = plan.get('query_sources')
     if (check_script and plan['script_sha256'] != digest(__file__)
+            or (query_sources is not None and query_sources != repo_sources.source_hashes())
             or plan['runtime_files'] != replay_runtime.runtime_hashes()
             or plan['database_sha256'] != digest(directory / 'source.db')
             or plan['samples_sha256'] != digest(directory / 'samples.json')
@@ -157,18 +153,13 @@ def verify(directory, *, check_script=True):
 
 def clone(directory, destination):
     shutil.copyfile(directory / 'source.db', destination)
-    with closing(sqlite3.connect(destination)) as conn:
-        files = json.loads((directory / 'files.json').read_text())
-        conn.execute('CREATE TEMP TABLE copied_paths(old TEXT PRIMARY KEY,new TEXT)')
-        conn.executemany('INSERT INTO copied_paths VALUES (?,?)', [(old, v['path']) for old, v in files['files'].items()])
-        for table, column in files['columns']:
-            conn.execute(f'UPDATE "{table}" SET "{column}"=(SELECT new FROM copied_paths WHERE old="{column}") '
-                         f'WHERE "{column}" IN (SELECT old FROM copied_paths)')
-        samples = json.loads((directory / 'samples.json').read_text())
-        with conn:
-            conn.executemany('UPDATE sample_attributes SET filename=? WHERE id=?',
-                [(r['filename'], r['id']) for r in samples['rows']] +
-                [(str(directory / 'missing-samples' / r['id']), r['id']) for r in samples['missing']])
+    files = json.loads((directory / 'files.json').read_text())
+    paths = {original: item['path'] for original, item in files['files'].items()}
+    samples = json.loads((directory / 'samples.json').read_text())
+    sample_paths = ([(row['filename'], row['id']) for row in samples['rows']] +
+                    [(str(directory / 'missing-samples' / row['id']), row['id']) for row in samples['missing']])
+    with closing(sqlite3.connect(destination)) as conn, conn:
+        queries.remap_file_references(conn, files['columns'], paths, sample_paths)
 
 
 def revise(source, directory, *, continuation=False, consumer_continuation=False):
@@ -177,7 +168,7 @@ def revise(source, directory, *, continuation=False, consumer_continuation=False
     directory.mkdir(parents=True, exist_ok=False)
     for name in ('source.db', 'files.json', 'samples.json'):
         shutil.copyfile(source / name, directory / name)
-    plan.update(created_at=stamp(), script_sha256=digest(__file__),
+    plan.update(created_at=stamp(), script_sha256=digest(__file__), query_sources=repo_sources.source_hashes(),
                 previous_plan={'path': str(source / 'plan.json'), 'sha256': digest(source / 'plan.json')})
     plan['helpers']['research_artifacts.py'] = digest(source_path('research_artifacts.py'))
     if continuation:
@@ -214,21 +205,18 @@ def inputs(store):
     from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
     from .external_propagation import current_inputs
     conn = store.conn
-    records = {row['id']: dict(row) for row in conn.execute('SELECT id,identity_key,title,artist FROM recordings')}
+    records = queries.recording_metadata(conn)
     base = {row['identity_key']: musical_character.compact(json.loads(row['payload']))
-            for row in conn.execute('SELECT identity_key,payload FROM rec_musical_profiles')}
+            for row in queries.musical_profiles(conn)}
     # Musical dimensions are prepared from metadata independently of vibe fits.
     # Remove all old vibe predictions, including their old model dependencies.
     for profile in base.values():
         if profile:
             profile.pop('vibes', None)
-    library = {'recording_vibes': [dict(r) for r in conn.execute('SELECT * FROM recording_vibes')],
-               'measurements': [dict(r) for r in conn.execute('SELECT m.* FROM measurements m JOIN '
-                   '(SELECT DISTINCT measurement_id id FROM recording_vibes WHERE measurement_id IS NOT NULL) v USING(id)')]}
+    library = queries.direct_vibe_input_rows(conn)
     metadata, provider = current_inputs(library, {'provider_measurement'})
     acoustic, partial, invalid, capture_ids = {}, [], [], {}
-    captured = [row[0] for row in conn.execute('SELECT DISTINCT r.identity_key FROM sample_attributes s '
-                                              'JOIN recordings r ON r.id=s.recording_id ORDER BY r.identity_key')]
+    captured = queries.sampled_recording_keys(conn)
     ids = {r['identity_key']: rid for rid, r in records.items()}
     for key in captured:
         item = store.vibe_predictions.inputs([key])[key]
@@ -339,8 +327,7 @@ def run(directory, arm, *, resume=None):
             store.settings.set_setting('rec_selection_paused', '1')
             mix_tuning.reset(store)
             cf_before = _vector_digest(store)
-            report['remaining_preparation'] = {name: store.conn.execute('SELECT COUNT(*) FROM ' + name).fetchone()[0]
-                for name in ('rec_content_pending', 'rec_musical_pending', 'rec_vibe_pending')}
+            report['remaining_preparation'] = queries.preparation_counts(store.conn)
             data = measure('input_inventory', lambda: inputs(store), seconds=180)
             report['inventory'] = {'recordings': len(data['records']), 'metadata_profiles': len(data['base']),
                 'provider_recordings': len(data['provider']), 'complete_audio_recordings': len(data['acoustic']),

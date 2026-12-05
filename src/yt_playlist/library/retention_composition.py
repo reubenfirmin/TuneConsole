@@ -1,17 +1,19 @@
 """Resolve maintenance roots at composition, separate from file-port work."""
+from pathlib import Path
+from tempfile import gettempdir
+
 from yt_playlist.controllers.managed_file_retention import ManagedFileRetention
-from yt_playlist.core import (file_paths, policy_documents, metadata_delivery_files,
-    album_description_files, sample_files, legacy_evidence, metadata_runtime_files)
-from yt_playlist.core.playback_inbox_upgrade import legacy_path, observation_root
+from yt_playlist.core import (file_paths,
+    album_description_files, sample_files, metadata_runtime_files)
 from yt_playlist.repos.managed_file_retention import ManagedFileRetentionRepo
 
 
 def collection_repository(conn):
     """Bind the historical explicit-connection cleanup entry point."""
     from yt_playlist.core.maintenance_context import MaintenanceDatabase
-    from yt_playlist.core.priority import ServingLock, RequestPriority
+    from yt_playlist.core.connection_lock import ConnectionLock
     from yt_playlist.repos.collection_retention import CollectionRetentionRepo
-    return CollectionRetentionRepo(MaintenanceDatabase(conn, ServingLock(RequestPriority()), None, lambda: False))
+    return CollectionRetentionRepo(MaintenanceDatabase(conn, ConnectionLock(), None, lambda: False))
 
 
 def collect_collections(conn):
@@ -32,25 +34,26 @@ def collect_collections(conn):
 
 def managed_retention(database, inbox, memory_key):
     path = database._db_path
-    predecessor = legacy_path(path) if path else None
+    # The retired delivery directory is collected after the SQL cutover. It
+    # must remain addressable until the collector has removed its old files.
+    old_deliveries = (Path(path).resolve().with_name(Path(path).name + '.metadata') if path else
+                      Path(gettempdir()) / 'tuneconsole-metadata' / str(memory_key))
     contracts = (
-        (policy_documents.root_for_database(path, memory_key), 'policies'),
-        (metadata_delivery_files.root_for_database(path, memory_key), 'metadata-deliveries'),
+        (file_paths.root_for_database(path, memory_key, 'policies'), 'policies'),
+        (file_paths.root_for_database(path, memory_key, 'policy-history'), 'policy-history'),
+        (old_deliveries, 'metadata-deliveries'),
         (album_description_files.root_for_database(path, memory_key), 'descriptions'),
         (sample_files.root_for_database(path, memory_key), 'samples'),
-        (legacy_evidence.root_for_database(path, memory_key), 'archives'),
+        (file_paths.root_for_database(path, memory_key, 'archives'), 'archives'),
         (metadata_runtime_files.root_for_database(path, memory_key), 'metadata-runtime'),
     )
-    if predecessor is not None:
-        contracts += ((observation_root(predecessor), 'legacy-playback'),)
     if path:
-        contracts += ((file_paths.root_for_database(path, memory_key, 'legacy-journals'), 'retired-archive-journals'),)
+        contracts += ((file_paths.root_for_database(path, memory_key, 'legacy-journals'), 'legacy-journals'),)
     # One preparation parent covers every installed domain, including stages
     # no longer written by runtime code. This resolution performs no SQL or I/O.
     pending_roots = (tuple(root for root, _ in contracts) + (inbox.path.parent,) + tuple(
         file_paths.root_for_database(path, memory_key, domain) for domain in (
             'vibe-provenance', 'vibe-models', 'profiles', 'embeddings',
-            'policy-history', 'evidence', 'groups', 'collections', 'recommendations', 'served', 'preparation'))
+            'evidence', 'groups', 'collections', 'recommendations', 'served', 'preparation'))
         if path else ())
-    return ManagedFileRetention(database, ManagedFileRetentionRepo(database), contracts, pending_roots,
-                                legacy_playback=predecessor)
+    return ManagedFileRetention(database, ManagedFileRetentionRepo(database), contracts, pending_roots)

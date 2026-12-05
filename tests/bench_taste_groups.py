@@ -12,7 +12,8 @@ import time
 import pytest
 
 from tests.group_benchmark_support import frozen_inputs, report_path
-from yt_playlist.core import content_work, prepared_inputs
+from yt_playlist.repos import prepared_inputs
+from yt_playlist.repos import content_work
 from yt_playlist.rec import group_discovery, group_preparation
 
 

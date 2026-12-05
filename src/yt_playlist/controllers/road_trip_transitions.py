@@ -1,15 +1,18 @@
 """Acquire coherent draft inputs before detached Road Trip state transitions."""
+from yt_playlist.util.version_policy import capture, freshness_key
 from yt_playlist.rec import road_trip_rules as policy
 from yt_playlist.rec.road_trip_artists import recipe_inputs
 from yt_playlist.rec.road_trip_candidates import own_rows
-from yt_playlist.rec.road_trip_ranking import TrackRanking
+from yt_playlist.rec.road_trip_ranking import TrackRanking, source_id
 
 
 class RoadTripFacts:
-    def __init__(self, query, model, genres, *, rank=None, excluded_videos=None):
+    def __init__(self, query, model, genres, *, rank=None, excluded_videos=None,
+                 version_policy=None, version_keys=None):
         self.query, self.model, self.genres = query, model, genres
         self.rank = rank
         self.excluded_videos = excluded_videos
+        self.version_policy, self.version_keys = version_policy, version_keys
 
     def excluded(self, state, now):
         if self.excluded_videos is None:
@@ -45,6 +48,13 @@ class RoadTripFacts:
         return self.rank(own, passengers, seeds.get("artists") or [], seeds.get("genres") or [], now,
                          artist_refs=seeds.get("artist_refs") or {})
 
+    def recording_keys(self, state):
+        # Crossed-out sources may no longer be playable or in either pool.
+        # Resolve their stored links too, so another copy cannot undo a ban.
+        sources = [source_id(row) for row in (
+            *(state.get('pool') or ()), *(state.get('picked') or ()))]
+        return self.version_keys([*sources, *(state.get('banned') or ())]) if self.version_keys else {}
+
 
 class RoadTripTransitions:
     def __init__(self, inputs):
@@ -53,7 +63,11 @@ class RoadTripTransitions:
     def capture(self, state, now, *, own_pool=None, families=False):
         with self.inputs() as facts:
             own = facts.own(state, now) if own_pool is None else own_pool
+            versions = facts.version_policy() if facts.version_policy else None
+            known = facts.recording_keys(state)
             return policy.DraftInputs(own, facts.axes(state, own), facts.families() if families else {},
+                                      version_policy=versions, version_keys=known,
+                                      version_snapshot=capture(versions) if versions else None,
                                       ranking=facts.ranking(state, own, now), excluded=facts.excluded(state, now))
 
     def repick(self, state, now, *, own_pool=None):
@@ -63,8 +77,7 @@ class RoadTripTransitions:
         return policy.reroll_values(state, index, self.capture(state, now))
 
     def start(self, recipe, now, seed, previous=None):
-        state = {'blacklist_genres': recipe.get('blacklist_genres') or [],
-                 'inputs': recipe_inputs(recipe)}
+        state = {'blacklist_genres': recipe.get('blacklist_genres') or [], 'inputs': recipe_inputs(recipe)}
         return policy.start_values(recipe, seed, self.capture(state, now), previous)
 
     def apply_recipe(self, state, recipe, now):
@@ -77,15 +90,26 @@ class RoadTripTransitions:
 
     def normalize(self, state, now):
         with self.inputs() as facts:
+            versions = facts.version_policy() if facts.version_policy else None
+            preview = state.get('version_policy')
+            stale = (versions and not state.get('saved_playlist_id') and not state.get('building')
+                     and state.get('picked') and freshness_key(preview) != freshness_key(versions)
+                     and (versions['membership_revision'] != '0' or preview))
             axes = facts.axes(state)
             own = None
             ranking = TrackRanking()
+            known = {}
             if policy.normalization_requires_pool(state, axes):
                 own = facts.own(state, now)
                 axes = facts.axes(state, own)
                 ranking = facts.ranking(state, own, now)
+                known = facts.recording_keys(state)
             excluded = facts.excluded(state, now)
-        return policy.normalized_values(state, policy.DraftInputs(own, axes, {}, ranking=ranking, excluded=excluded))
+        if stale:
+            policy.normalize_shape(state)
+            return self.repick(state, now, own_pool=own)
+        return policy.normalized_values(state, policy.DraftInputs(
+            own, axes, {}, ranking=ranking, excluded=excluded, version_keys=known))
 
     def tilt(self, state, party, axis, share, now):
         inputs = self.capture(state, now, families=party == 'theirs')

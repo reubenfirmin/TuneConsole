@@ -7,6 +7,7 @@ library at Discovery. A missing category lends its share to the available ones.
 """
 from collections import Counter
 import math
+from yt_playlist.rec.artist_variety import members
 
 KINDS = ('familiar', 'unplayed', 'new')
 WINDOW = 24
@@ -14,13 +15,35 @@ ARTIST_GAP = 6
 
 
 def artist_gap(track, history):
-    """Unknown artists do not collide; thin pools prefer the oldest repeat."""
-    artist = " ".join((track.get("artist") or "").casefold().split())
-    if artist:
+    """Space shared performers and identical complete displayed credits.
+
+    Provider identities can still be separate or missing for the same displayed
+    artist. That must not offer the listener consecutive songs by that artist.
+    This is a spacing constraint, not an identity merge: keep canonical IDs for
+    collaborators, never split display text, and leave unknown credits apart.
+    """
+    artists = members(track)
+    credit = ' '.join((track.get('artist') or '').casefold().split())
+    if artists:
         for gap, previous in enumerate(reversed(history[-ARTIST_GAP:]), 1):
-            if artist == " ".join((previous.get("artist") or "").casefold().split()):
+            previous_credit = ' '.join((previous.get('artist') or '').casefold().split())
+            if artists & members(previous) or credit and credit == previous_credit:
                 return gap
     return ARTIST_GAP + 1
+
+
+def spaced(tracks, history):
+    return [track for track in tracks if artist_gap(track, history) > ARTIST_GAP]
+
+
+def spaced_prefix(tracks, history):
+    """Keep the ordered suggestions up to the first track that needs reconsidering."""
+    sequence = list(history[-ARTIST_GAP:])
+    for i, track in enumerate(tracks):
+        if artist_gap(track, sequence) <= ARTIST_GAP:
+            return tracks[:i]
+        sequence.append(track)
+    return tracks
 
 
 def shares(comfort):
@@ -96,8 +119,18 @@ def reserve(tracks, limit, comfort):
     return result
 
 
-def repetition(track, now):
-    """Soft rest after starts/visible offers; favourites always remain eligible."""
+def _recency(track, now):
     played, shown = track.get('_radio_last_started'), track.get('_radio_last_offered')
-    return .6 * max(math.exp(-max(0, now - played) / (7 * 86400)) if played is not None else 0,
-                    math.exp(-max(0, now - shown) / 86400) if shown is not None else 0)
+    return max(math.exp(-max(0, now - played) / (7 * 86400)) if played is not None else 0,
+               math.exp(-max(0, now - shown) / 86400) if shown is not None else 0)
+
+
+def repetition(track, now):
+    """Soft score penalty after starts/visible offers; favourites remain eligible."""
+    return .6 * _recency(track, now)
+
+
+def rest_weight(track, now):
+    """Let elapsed rest restore drawing weight, independently of score units."""
+    # Keep even a just-issued song possible in a genuinely exhausted pool.
+    return max(1e-6, 1 - _recency(track, now))

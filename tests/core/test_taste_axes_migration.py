@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from tests.store_fixture_support import without_query_timing
-from yt_playlist.core import taste_axes
+from yt_playlist.repos import taste_axes
 from yt_playlist.rec import mix_tuning
 
 

@@ -1,6 +1,6 @@
 """A worker-prepared video pool, ranked by the same candidates as Mix tapes.
 
-Videos retain their taste connection separately from their playable upload. The
+Videos retain their taste connection separately from their playable source. The
 first resolver uses recordings; artist-connected long-form videos can share the
 same pool without pretending that a concert or set is a single recording.
 """
@@ -12,7 +12,7 @@ import re
 from yt_playlist.controllers.tv_preparation import TVPoolPreparation
 
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.recommendation_work import TV_POOL_LIMIT, TV_QUEUE_LIMIT
+from yt_playlist.repos.recommendation_work import TV_POOL_LIMIT, TV_QUEUE_LIMIT
 from yt_playlist.rec import fresh_pool, mix_tuning, tv_visual
 from yt_playlist.rec.eligibility import home_exclusions
 from yt_playlist.util.duration import parse_duration
@@ -98,14 +98,14 @@ def eligible(store, items, maximum, now):
     if not isinstance(items, list) or len(items) > MAX_POOL:
         return []
     items = valid_items(items)
-    uploads = store.tracks.video_identity_and_availability(t['video_id'] for t in items)
-    unavailable = {video for video, (_key, available) in uploads.items() if available == 0}
+    sources = store.tracks.video_identity_and_availability(t['video_id'] for t in items)
+    unavailable = {video for video, (_key, available) in sources.items() if available == 0}
     items = [t for t in items if t['video_id'] not in unavailable]
-    upload_keys = {t['video_id']: (uploads.get(t['video_id'], (None, None))[0]
+    source_keys = {t['video_id']: (sources.get(t['video_id'], (None, None))[0]
                                   or identity_key(t['title'], t['artist'])) for t in items}
     blocked = home_exclusions(store, [t['source_key'] for t in items], now)
-    blocked |= store.rec_model.suppressed_keys('for_you', now, keys=list(upload_keys.values()))
-    return eligible_items(items, maximum, upload_keys=upload_keys, blocked=blocked,
+    blocked |= store.rec_model.suppressed_keys('for_you', now, keys=list(source_keys.values()))
+    return eligible_items(items, maximum, source_keys=source_keys, blocked=blocked,
                           muted=store.rec_model.muted_artists(), static=tv_visual.static_ids(store))
 
 
@@ -118,11 +118,11 @@ def valid_items(items):
              and _VIDEO.fullmatch(t['video_id']) and type(t.get('duration')) is int]
 
 
-def eligible_items(items, maximum, *, upload_keys, blocked, muted, static):
+def eligible_items(items, maximum, *, source_keys, blocked, muted, static):
     """Video and source-recording constraints remain separate, supplied facts."""
     return [t for t in items if t['source_key'] not in blocked
             and t['video_id'] not in static
-            and upload_keys[t['video_id']] not in blocked
+            and source_keys[t['video_id']] not in blocked
             and t['artist'] not in muted and t['source_artist'] not in muted
             and t.get('group') in GROUPS and t['duration'] > 0
             and (maximum is None or t['duration'] <= maximum * 60)]
@@ -147,6 +147,8 @@ def draw_number(store):
 def record_draw(store, items):
     """Remember confirmed sessions, so a fresh draw favors other prepared videos."""
     store.tv_preparation.record_draw(item['video_id'] for item in items)
+    import time
+    store.onboarding_progress.record(time.time(), used=('tv',))
 
 
 def queue(store, now, *, exclude=(), recent=(), current=None, limit=QUEUE_SIZE):
@@ -200,11 +202,9 @@ def preparation_message(store, now):
     return None
 
 
-def status(store, now, *, trigger_refresh=None):
+def status(store, now):
     """No search, ranking, playlist creation or preview on a read."""
     ready = bool(queue(store, now))
-    if not ready and trigger_refresh:
-        trigger_refresh()
     result = {'ready': ready, 'max_minutes': max_minutes(store)}
     account = next((a for a in store.accounts.get_accounts() if a.is_master), None)
     if account and (pending := store.tv.pending_launch(account.id)):
@@ -216,7 +216,10 @@ def status(store, now, *, trigger_refresh=None):
 
 def prepare(store, client, now):
     """One small network slice. Publish progressively and keep the last good pool."""
-    return _preparation(store).step(client, now)
+    more = _preparation(store).step(client, now)
+    from yt_playlist.library.onboarding_evidence import television
+    television(store, now, eligible(store, (cached(store) or {}).get('items', []), max_minutes(store), now))
+    return more
 
 
 def _preparation(store):
@@ -369,7 +372,7 @@ def resolve(client, seeds, maximum):
         if not wanted or not title_words:
             continue
         # Search the requested editions separately. A broad music-video query
-        # often ranks an album upload above an actual performance. At most
+        # often ranks an album video above an actual performance. At most
         # twelve searches and six detailed lookups are admitted per slice.
         rows = {}
         for edition in SEARCHES:

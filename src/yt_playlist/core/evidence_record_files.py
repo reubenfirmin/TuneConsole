@@ -1,6 +1,7 @@
 """Listening evidence access using detached SQL receipts; no database calls."""
 import hashlib
-from . import fao, policy_documents
+from . import fao
+from .file_collection import retained_reader
 from .evidence_ledger import EvidenceLedger
 from .evidence_paths import record_id, record_key, record_path, MAX_BYTES
 
@@ -27,7 +28,7 @@ class EvidenceRecordFiles(EvidenceLedger):
         self._byte_budget = value
 
     def retained(self):
-        return policy_documents.retained_reader(self.directory)
+        return retained_reader(self.directory)
 
     def _path(self, kind, identity):
         reference = self.references.get(record_key(kind, identity))

@@ -1,7 +1,7 @@
 # Recommendations
 
 Ranking and model fitting run locally on CPU. Requests read prepared output;
-background workers fit models and publish complete generations. Failed or stale
+background workers fit models or update current group state. Failed or stale
 work preserves the last usable output.
 
 ## Owners
@@ -14,9 +14,9 @@ work preserves the last usable output.
 | Neighbors and graph expansion | `embed`; shared normalization/blending in `vector_math` |
 | Taste | `scoring`, `transient`, `layers`; [listening-choice contract](../../../LISTENING_CHOICES_DESIGN.md) |
 | Home cards | `home_cards.HomeCards`: lanes, pools, offers, impressions and audits |
-| Home mix cache | `home_cache`: paths, compression and file lifecycle before atomic SQL head publication; `repos.home_cache`: SQL metadata and references |
+| Home | `library.home_board_composition` assembles Mix Tape cards live from published ranks and current groups. `home_prepared` prepares only discovery and revisit collections; shared display publications use `controllers.home_outputs` and `repos.home_cache`. |
 | Group mixes | `group_home`, `group_serving`, `group_learning`, `group_viz`; [group contract](../../../ADAPTIVE_TASTE_GROUPS.md) |
-| Recaps | `trend_statistics`, `trend_payload`, `recap_metrics`, `recap_details`, `trend_rollups` |
+| Recaps | `trend_statistics`, `recap_metrics`, `recap_details`, `trend_rollups`; composition in `library/trend_composition` |
 | Response metrics | `scorecard`: detached ledger inputs, clustered intervals and experiment eligibility |
 | Model publication | `model_refresh` through persistence owners in one guarded transaction |
 
@@ -29,6 +29,24 @@ or write-time rereading. The service writes files before reserving the database
 writer, then switches publication heads and evidence references together. Its
 existing file-lifetime lease prevents orphan collection between those steps.
 Readers capture SQL descriptors before opening files outside the repository.
+
+## Musical likeness
+
+`group_similarity.likeness_pair` compares two admitted recordings and returns
+relative likeness, shared evidence support and contributing evidence kinds. A
+score of 1 means the same canonical recording key. Recognized genre is a modest
+prior; independent recording sound can strengthen or contradict it. Compatible
+measured Vibe fits share one audio channel with sound evidence from the same
+excerpt. Canonical artist, album and independent playlist relationships form one
+bounded context vote. An album shared by different artists is weaker evidence
+because it may be a compilation. Era only refines an existing comparison.
+Missing evidence keeps support low, even when the available score is high.
+
+`group_neighbors` uses this scored-pair interface for the current sparse graph;
+`live_group_worker` uses it for bounded grooming and supported membership changes.
+The initial discovery cut only seeds the flat groups. See the
+[group contract](../../../ADAPTIVE_TASTE_GROUPS.md) for the current workflow.
+The score is a relative engineering prior, not a probability of enjoyment.
 
 ## Radio
 
@@ -46,7 +64,7 @@ ports. Collaborators do not receive the whole controller.
 | `radio_preparation` | Candidate upgrades and detached samples; reject stopped/replaced sessions |
 | `radio_persistence` | Checkpoints, preserving concurrent Stop and newer choices |
 
-A lost remote reply is reconciled before another mutation. Only confirmed uploads
+A lost remote reply is reconciled before another mutation. Only confirmed YouTube videos
 enter applied state; incomplete reads cannot authorize replay. The coordinator
 selects the live session and navigates after persistence.
 
@@ -67,7 +85,7 @@ cards in one response. Its progress indicator clears when the request finishes.
 Replacement cards wait until the listener closes an open mix or its save settles.
 
 `vibe_preparation` selects a direct specialist measurement, then a fitted
-AcousticBrainz estimate, then a Bayesian estimate trained on sampled audio.
+AcousticBrainz estimate, then an artist evidence estimate from sampled audio.
 Missing scores stay unknown and rank at the midpoint. The bundled AcousticBrainz
 fit uses eight native classifier probabilities from a verified recording match.
 The worker checks once a day for changes to paired AcousticBrainz inputs and
@@ -75,18 +93,18 @@ compatible direct measurements from played recordings. It fits an adjustment to
 the bundled coefficients and updates the stored AcousticBrainz estimates when the
 coefficients change.
 
-The joint model lives in `vibe_joint_model` and `vibe_joint_calibrated`;
-`vibe_joint_state` admits the reviewed configuration, and the preparation
-controllers and `progressive` own bounded background work. Product code never
-imports experiments.
-Shared generation storage, uncertainty and compatibility are specified by the
-[FAO owner contract](../../../experiments/retained_copy/FAO-OWNERS.md#shared-vibe-model-candidate-819).
+`vibe_heuristic` uses the v2 audio experiment recipe. Each sampled recording
+contributes once per Vibe. Related scores are weighted by support, shared artist
+credits, specific subgenre and album, then shrunk toward a masked metadata
+adjusted catalog score. The worker reuses an immutable evidence index until
+measurement or metadata revisions change. Without a sampled artist match, a
+missing score stays unknown. This rule has no calibrated interval.
 
 Six independent specialists supply within-vibe suitability. Their scores are not
 comparable probabilities and never produce an overall six-way winner. Radio
 intensity keeps the stronger activation/force policy, using the Energize and
 Release specialists and retaining both components' support and provenance.
-Their Bayesian estimates can fill missing components. The AcousticBrainz mapping
+Their artist evidence estimates can fill missing components. The AcousticBrainz mapping
 supplies the six Vibes and does not supply radio intensity.
 Human popup labels are development targets, excluded
 from runtime preferences, inference and propagation.
@@ -94,17 +112,16 @@ from runtime preferences, inference and propagation.
 [Audio experiment history](../../../experiments/audio_lab/README.md)
 owns recipes, training inputs, adoption decisions and rejected
 alternatives. An unavailable specialist leaves its measurement absent; other
-specialists continue independently. Fitted AcousticBrainz and audio-trained
-Bayesian estimates remain available for missing Vibes. Model identity changes queue bounded
-rescoring without audio extraction. Retired shared-model artifacts and code
-live only in `experiments/audio_lab_tools/legacy/` for historical research.
+specialists continue independently. Fitted AcousticBrainz and artist evidence
+estimates remain available for missing Vibes. New measurements queue bounded
+rescoring without audio extraction.
 
 | Relation | Purpose |
 | --- | --- |
 | `sample_attributes` | Immutable sample-file references |
-| `measurements`, `measurement_samples` | Original scores, exact versions, sampled inputs, and a flag retaining originals used by a model |
-| `predictions`, `provenance_file_writes` | Predictions, model generations and verified files identifying conditioning credits and original contributors |
-| `recording_vibes` | Selected direct measurements and Bayesian predictions |
+| `measurements`, `measurement_samples` | Original scores, exact versions and sampled inputs |
+| `predictions`, `provenance_file_writes` | Predictions and verified files identifying original contributors |
+| `recording_vibes` | Selected direct measurements and artist evidence predictions |
 | `rec_musical_links.acousticbrainz_classifiers`, `acousticbrainz_vibe_estimates` | Verified classifier inputs and fitted estimates |
 | `served_vibe_fits` | Current Vibe scores for serving and ranking |
 
@@ -168,15 +185,15 @@ complete setup. Metadata coverage is a count, not a readiness percentage.
 | `rec_evidence` | Historical provenance and cutoff training baskets |
 | `rec_eligibility` | Generated-play quarantine, exclusions, feedback and length rules |
 | `rec_candidates` | Bounded ranked playable candidates |
-| `rec_ledger` | Offers, responses, deduplication, immutable policies and attribution |
-| `rec_proposals` | Last-good prepared outputs and staged bundles |
+| `rec_ledger` | Offers, responses, deduplication and attribution |
+| `rec_proposals` | Facade over typed prepared outputs and staged bundles |
 | `playlist_recipes` | Saved recipes and Clusters canvases |
 | `rec_signals` | Mood feedback, themes and graduation |
 | `artist_similarity` | Last.fm cache and canonical similarity edges |
 
 Fitting, ranking, serialization and file preparation finish outside the serving
 transaction. Bundle chunks stage in bounded commits before their heads change.
-One `ReadSnapshot.publish` transaction switches policies, bundles/settings or
+One `ReadSnapshot.publish` transaction switches bundles/settings or
 model/vector/mode generations and acknowledges the consumed revision. Persistence
 methods join that transaction; they never commit independently. A late failure
 rolls back the whole publication. Changed dependencies reject stale model fits.

@@ -2,13 +2,10 @@
 import sqlite3
 from contextlib import closing
 
-import pytest
-
 from yt_playlist.core.store import Store
 
 
-@pytest.mark.parametrize('tracked', [False, True])
-def test_report_reads_commits_between_queries_without_opening_a_transaction(file_backed_store, monkeypatch, tracked):
+def test_report_reads_commits_between_queries_without_opening_a_transaction(file_backed_store, monkeypatch):
     store, statements = file_backed_store, []
     store.settings.set_setting('report-input', 'before')
     configure = Store._configure_connection
@@ -18,7 +15,7 @@ def test_report_reads_commits_between_queries_without_opening_a_transaction(file
         reader.conn.set_trace_callback(statements.append)
 
     monkeypatch.setattr(Store, '_configure_connection', traced)
-    with store.read_view(tracked=tracked) as reader:
+    with store.read_view() as reader:
         assert not reader.conn.in_transaction
         assert reader.settings.get_setting('report-input') == 'before'
         assert reader.settings.get_settings_with_prefix('report-') == {'report-input': 'before'}

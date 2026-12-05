@@ -33,10 +33,7 @@ class WikiRepo(Repo):
 
     @synchronized
     def put(self, subject, kind, display, payload, now, *, found, limit) -> None:
-        card = dict(subject=subject, kind=kind, display=display, found=int(found), fetched_at=float(now))
-        card.update((name, payload.get(name)) for name in ('title', 'extract', 'thumbnail', 'url'))
-        if 'matched_genres' in payload:
-            card['matched_genres'] = payload['matched_genres']
+        card = wiki_cache.card(subject, kind, display, payload, now, found=found)
         # Serialize file updates across independent connections to the same library.
         with self.conn.atomic(join=True):
             cards = {**self._read(), subject: card}

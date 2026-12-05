@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from tests import model_support
-from tests.group_support import publish, recordings
+from tests.group_support import publish_current, recordings
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store, without_query_timing
 from yt_playlist.core.db_writes import atomic_write
@@ -42,10 +42,9 @@ def album(store, browse, title, genre, size, year='2020'):
     with atomic_write(store):
         store.collection.add_saved_album({"browse": browse, "title": title, "artist": title, "year": year})
         seed_publication_subjects(store, tracks)
+        entries = store.tracks.track_ids_for_videos([track['video_id'] for track in tracks])
         for track in tracks:
-            entry = store.conn.execute('SELECT id FROM track_sources WHERE video_id=?',
-                                       (track['video_id'],)).fetchone()[0]
-            store.tracks.albums.link(entry, browse, title=title, artist=title)
+            store.tracks.albums.link(entries[track['video_id']], browse, title=title, artist=title)
     return [track['key'] for track in tracks]
 
 
@@ -59,9 +58,11 @@ def test_saved_album_only_library_seeds_both_spaces_without_history(store):
         assert len(taste.titles) == 2
         assert taste.weights == pytest.approx([.5, .5])  # Length is not preference strength.
         assert all(source["kind"] == "album" and source["saved"] for source in taste.sources)
+        assert all(source["return_days"] == 0 for source in taste.sources)
     panel = taste_viz.playlist_influence_panel(store)
     assert panel["basis"] == "interests"
-    assert all(context["source"]["return_days"] == 0 for context in panel["contexts"])
+    assert panel["show"] is False  # Equal album weights have no relative difference to explain.
+    assert panel["contexts"] == []
 
 
 def test_album_day_counts_keep_lifetime_cross_account_deduplication(store):
@@ -70,7 +71,7 @@ def test_album_day_counts_keep_lifetime_cross_account_deduplication(store):
     first = store.accounts.upsert_account('first', None, True)
     second = store.accounts.upsert_account('second', None, False)
     unrelated = store.tracks.upsert_track('other', 'Unrelated', 'Elsewhere', None, 100)
-    other_key = store.conn.execute('SELECT identity_key FROM catalog_tracks WHERE id=?', (unrelated,)).fetchone()[0]
+    other_key = store.tracks.catalog_subject(unrelated)['identity_key']
     at = 1_000_000_000
     store.history.import_listening_events(first,
         [(keys[0], None, at), (keys[0], None, at + 86400)]
@@ -114,7 +115,7 @@ def test_context_allocation_does_not_prefer_the_average_of_separated_interests()
 def test_album_recommendations_use_interest_ranking_for_new_releases(store):
     album(store, "release-a", "Techno", "Techno", 2)
     album(store, "release-b", "Folk", "Folk", 2)
-    entry = store.conn.execute('SELECT id FROM track_sources WHERE video_id=?', ('release-a-0',)).fetchone()[0]
+    entry = store.tracks.track_ids_for_videos(['release-a-0'])['release-a-0']
     store.artists.observe(entry, 'Techno', source='fixture')
     model_support.build_content_model(store)
     discoveries = [{"browse_id": "new-techno", "title": "New", "artist": "New artist",
@@ -209,7 +210,7 @@ def test_album_reason_excludes_unheard_records_and_other_editions_of_itself():
 
 def test_album_returns_scale_from_one_favorite_to_several_to_the_whole_record_in_both_spaces(store, monkeypatch):
     from tests.recommendation_support import seed_publication_subjects
-    from yt_playlist.core import listening
+    from yt_playlist.repos import listening_writes as listening
 
     iid = store.accounts.upsert_account('main', None, True)
     cases = [('one', 12, 1), ('five', 12, 5), ('whole', 12, 12), ('short', 6, 6), ('long', 24, 24)]
@@ -226,8 +227,8 @@ def test_album_returns_scale_from_one_favorite_to_several_to_the_whole_record_in
         store.collection.cache_album_tracklist(browse, browse.title(), browse.title(), None, album_keys)
         keys.extend(album_keys)
         vectors.extend([[0., 1.] if browse == 'anchor' else [1., 0.]] * size)
-        subjects = {row['identity_key']: row['id'] for row in store.conn.execute(
-            'SELECT id,identity_key FROM recordings WHERE identity_key IN (' + ','.join('?' for _ in rows) + ')', album_keys)}
+        sources = store.tracks.track_ids_for_videos(album_keys)
+        subjects = {key: store.tracks.catalog_subject(entry)['recording_id'] for key, entry in sources.items()}
         observations.extend((key, key, subjects[key], day, day, 'takeout')
             for day in ('2023-11-14', '2023-11-15', '2023-11-16') for key in album_keys[:played])
     # Weighting consumes completed day projections and vectors. Provider
@@ -284,12 +285,13 @@ def test_unknown_album_coverage_keeps_saved_support_without_guessing_a_return_bo
     keys = album(store, 'record', 'Record', 'Techno', 6)
     if tracklist != 'missing':
         if tracklist == 'truncated':
-            from yt_playlist.core import album_tracklists
+            from yt_playlist.repos import album_tracklists
             with store.conn:
                 aid = store.collection.album_id('record')
                 tid = album_tracklists.begin(store.conn,aid,'record',expected_count=len(keys))
-                for position,key in enumerate(keys[:-1]):
-                    rid = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?',(key,)).fetchone()[0]
+                sources = store.tracks.track_ids_for_videos(f'record-{index}' for index in range(len(keys) - 1))
+                for position, entry in enumerate(sources.values()):
+                    rid = store.tracks.catalog_subject(entry)['recording_id']
                     album_tracklists.occurrence(store.conn,tid,recording_id=rid,position=position)
                 album_tracklists.finish(store.conn,tid,complete=False)
         else:
@@ -312,8 +314,9 @@ def test_album_returns_do_not_pool_different_songs_days_or_count_generated_and_d
     other = store.accounts.upsert_account('other', None, False)
     keys = album(store, 'record', 'Record', 'Techno', 6)
     # Repeating a recording within the tracklist cannot enlarge its coverage share.
-    entries = [{'entry_id': row[0]} for row in store.conn.execute(
-        'SELECT entry_id FROM album_tracks WHERE album_id=? ORDER BY id', (store.collection.album_id('record'),))]
+    tracks = store.charts.album_tracks_detail('record')
+    assert len(tracks) == len(keys)
+    entries = [{'entry_id': track['track_id']} for track in tracks]
     store.collection.cache_album_tracklist('record', 'Record', 'Record', None, [], entries=entries + entries[:1])
     start = 1_700_000_000
     store.history.import_listening_events(iid, [
@@ -447,7 +450,7 @@ def test_organic_current_and_session_layers_affect_album_picker_and_expire(store
     folk = album(store, 'b', 'Folk', 'Folk', 2)
     model_support.build_content_model(store)
     corpus = recordings([('Techno', 2, .9), ('Folk', 2, .1)])
-    publish(store, [replace(track, key=key) for track, key in zip(corpus, techno + folk)])
+    publish_current(store, [replace(track, key=key) for track, key in zip(corpus, techno + folk)])
     iid = store.accounts.upsert_account('main', None, True)
     rec_params.set_param(store, 'now_min_events', 2)
     rec_params.set_param(store, 'play_transient_w', 0)
@@ -469,14 +472,25 @@ def test_organic_current_and_session_layers_affect_album_picker_and_expire(store
 
 def test_prepared_discovered_albums_use_supported_current_group_fit(store, monkeypatch):
     now = 1_000_000
-    techno = album(store, 'techno', 'Techno', 'Techno', 2)
-    folk = album(store, 'folk', 'Folk', 'Folk', 2)
+    # The flat partition needs enough distinct tracks to form two supported
+    # musical regions before testing release fit against either one.
+    techno = album(store, 'techno', 'Techno', 'Techno', 12)
+    folk = album(store, 'folk', 'Folk', 'Folk', 12)
     model_support.build_content_model(store)
-    corpus = recordings([('Techno', 2, .9), ('Folk', 2, .1)])
-    publish(store, [replace(track, key=key) for track, key in zip(corpus, techno + folk, strict=True)])
+    corpus = recordings([('Techno', 12, .9), ('Folk', 12, .1)])
+    publish_current(store, [replace(track, key=key) for track, key in zip(corpus, techno + folk, strict=True)])
     for label in ('Folk', 'Techno', 'Jazz', None):
-        store.discovery.upsert_discovered_album(f'discovered-{label}', f'New artist {label}',
-            f'New release {label}', '2020', None, now, genre=label)
+        browse = f'discovered-{label}'
+        artist, title = f'New artist {label}', f'New release {label}'
+        store.discovery.upsert_discovered_album(browse, artist, title, '2020', None, now, genre=label)
+        if label:
+            # A discovery label is only a hint. Its actual tracklist supplies
+            # the confirmed genre used for the release's group fit.
+            entry = store.tracks.upsert_track(f'{browse}-track', f'{label} song', artist,
+                                              None, 100, library=False)
+            store.tracks.set_track_genre(entry, label)
+            key = store.tracks.catalog_subject(entry)['identity_key']
+            store.collection.cache_album_tracklist(browse, title, artist, None, [key])
     account = store.accounts.upsert_account('main', None, True)
     rec_params.set_param(store, 'now_min_events', 2)
     for i, key in enumerate(folk):

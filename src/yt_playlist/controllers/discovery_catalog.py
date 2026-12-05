@@ -19,11 +19,13 @@ def alias_pairs(artist, discography, candidates):
 
 class DiscoveryCatalog:
     def __init__(self, *, catalog, radio_client, collection, discovery, query, tracks, charts,
-                 settings, rebuild, now, logger):
+                 settings, rebuild, remember_album, now, logger):
         self.catalog, self.radio_client, self.collection = catalog, radio_client, collection
         self.discovery, self.query, self.tracks = discovery, query, tracks
         self.charts, self.settings, self.rebuild = charts, settings, rebuild
         self.now, self.logger = now, logger
+        self.remember_album = remember_album
+        self._album_cursor = ''
 
     def aliases(self, client, artist, albums):
         if not client.can_read_albums:
@@ -69,8 +71,10 @@ class DiscoveryCatalog:
         thumbnail = album.get('thumbnail') if album else row['thumbnail']
         album = album or {}
         return self.discovery.upsert_discovered_track(identity_key(row['title'], row['artist']),
-            row['video'], row['title'], row['artist'], album.get('title'), thumbnail, album.get('genre'),
-            album.get('year'), source, now, credits=row['credits'])
+            row['video'], row['title'], row['artist'], album.get('title'), thumbnail, None,
+            album.get('year'), source, now, credits=row['credits'],
+            source_row={**row, 'album': album.get('title') or row.get('album'),
+                        'album_browse_id': album.get('browse_id') or row.get('album_browse_id')})
 
     def populate(self, now, budget=4):
         client = self.catalog()
@@ -79,22 +83,37 @@ class DiscoveryCatalog:
         owned, have = self.query.library_keys(), self.discovery.discovered_source_tokens('album')
         albums = self.discovery.get_discovered_albums()
         fetched = self.discovery.fetched_albums(row['browse_id'] for row in albums)
-        todo = [row for row in albums if row['browse_id'] not in have | fetched][:budget]
+        # Old fetch checkpoints recorded Discovery intake without retaining the
+        # album response. Revisit those once to fill the ordinary tracklist cache.
+        pending = sorted((row for row in albums
+                          if row['browse_id'] not in have | fetched or not row['catalog_fetched']),
+                         key=lambda row: row['browse_id'])
+        # Retry failed albums on the next circuit, rather than letting the first
+        # unavailable releases consume every pass. The worker context retains
+        # this scheduling cursor; it is neither a successful-fetch marker nor data.
+        todo = ([row for row in pending if row['browse_id'] > self._album_cursor]
+                + [row for row in pending if row['browse_id'] <= self._album_cursor])[:budget]
         count = 0
         for album in todo:
             check_stopping()
+            self._album_cursor = album['browse_id']
             try:
-                has_tracks, rows = client.album_tracks(album['browse_id'], album_artist=album.get('artist'))
+                data, rows = client.album_tracks(album['browse_id'], album_artist=album.get('artist'))
             except WorkClosing:
                 raise
             except Exception:
                 continue
-            for row in rows:
-                if self.tracks.identity_key_for_video(row['video']) not in owned:
-                    self._put(row, album['browse_id'], now, album=album)
-                    count += 1
-            if has_tracks:
-                self.discovery.remember_album_fetch(album['browse_id'])
+            if not data:
+                continue
+            self.remember_album(album['browse_id'], data, album)
+            # Completing an old tracklist cache is not new Discovery intake.
+            # In particular, it must not repopulate suggestions that expired.
+            if album['browse_id'] not in have | fetched:
+                for row in rows:
+                    if self.tracks.identity_key_for_video(row['video']) not in owned:
+                        self._put(row, album['browse_id'], now, album=album)
+                        count += 1
+            self.discovery.remember_album_fetch(album['browse_id'])
         if count:
             self.rebuild()
         return count

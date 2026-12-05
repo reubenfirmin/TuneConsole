@@ -8,7 +8,7 @@ import zlib
 
 import pytest
 
-from tests.audio_vibe_fixture_support import assert_only_playback_annotations, disable_periodic_library_sync, specialist_store
+from tests.audio_vibe_fixture_support import assert_only_playback_annotations, disable_periodic_library_sync, scored_fits, specialist_store
 from tests.rec.test_vibe_prediction import drain, fits, track
 from tests.test_audio_vibe_embeddings import with_embedding
 from tests.test_audio_vibe_model import excerpts
@@ -242,12 +242,13 @@ def test_background_rollout_replaces_one_vote_updates_consumers_and_rolls_back(s
     drain(store, batch=1).close()
     after, neighbour_after = fits(store, own), fits(store, neighbour)
     assert after['cruise']['source'] == 'audio_measurement'
-    assert after['cruise']['score'] == pytest.approx(.9)
-    assert {vibe: fit for vibe, fit in after.items() if vibe != 'cruise'} == before
-    assert neighbour_after == neighbour_before
+    assert after['cruise']['score'] == pytest.approx(.775)
+    assert scored_fits(after, exclude=('cruise',)) == scored_fits(before)
+    assert neighbour_after['cruise']['source'] == 'artist_genre'
+    assert neighbour_after['cruise']['score'] == pytest.approx(.775)
     compact = musical_character.load(store, [own, neighbour])
     assert home_vibe.affinity({'key': own}, 'cruise', compact) == after['cruise']['score']
-    assert home_vibe.affinity({'key': neighbour}, 'cruise', compact) == .5
+    assert home_vibe.affinity({'key': neighbour}, 'cruise', compact) == pytest.approx(.5 + (.775 - .5) / 3)
     # The independent Cruise head cannot alter radio's Energize/Release intensity.
     assert musical_character.provenance({'musical': compact[own]})['intensity_ensemble'] is None
     # A replaced artifact invalidates prepared measurements without a new capture.
@@ -255,19 +256,19 @@ def test_background_rollout_replaces_one_vote_updates_consumers_and_rolls_back(s
     controlled(tmp_path, rows, valence=.2)
     assert vibe_preparation.version() != active_stamp
     drain(store, batch=1).close()
-    assert fits(store, own)['cruise']['score'] == pytest.approx(.6)
-    assert 'cruise' not in fits(store, neighbour)
+    assert fits(store, own)['cruise']['score'] == pytest.approx(.475)
+    assert fits(store, neighbour)['cruise']['score'] == pytest.approx(.475)
     # A new complete capture replaces the direct evidence for this recording.
     for now, row in enumerate(samples(), 10):
         store.audio_vibes.save_sample(row, now)
     drain(store, batch=1).close()
-    assert 'cruise' not in fits(store, neighbour)
+    assert fits(store, neighbour)['cruise']['source'] == 'artist_genre'
     monkeypatch.setenv(cruise.MODE_KEY, 'off')
     drain(store, batch=1).close()
     assert fits(store, own) == before
     assert fits(store, neighbour) == neighbour_before
     restored = musical_character.load(store, [own, neighbour])
-    assert all(home_vibe.affinity({'key': key}, 'cruise', restored) == .5 for key in (own, neighbour))
+    assert all(home_vibe.affinity({'key': key}, 'cruise', restored) is None for key in (own, neighbour))
     store.conn.set_trace_callback(None)
     assert store.audio_vibes.feedback(rows[0]['run_id']) == feedback
     assert_only_playback_annotations(statements)

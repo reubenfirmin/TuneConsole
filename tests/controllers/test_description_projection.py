@@ -55,6 +55,6 @@ def test_real_request_and_projector_run_inside_one_admitted_paid_command():
     def project(send):
         document, usage = description_response(send(deepseek.description_request(ALBUM)), deepseek.MODEL)
         return dict(deepseek.project_description(ALBUM, document, usage), at=100, status='ready')
-    result = admit(access, requests, 2, project, 100, policy=deepseek.description_policy(), attempt=attempt)
+    result = admit(access, requests, 2, project, 100, configuration=deepseek.description_configuration(), attempt=attempt)
     assert result['description'] == TEXT and len(posts) == 1
     requests.finish.assert_called_once_with(3, 'owner', result, 100)

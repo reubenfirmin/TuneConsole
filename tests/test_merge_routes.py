@@ -3,7 +3,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from tests.conftest import FakeClient, _track
-from tests.web_support import _client
+from tests.web_support import _client, complete_merge_update
 from tests.web_consumer_support import install_routes, route_schema, route_store
 
 
@@ -85,15 +85,15 @@ def test_merge_update_toggle_and_setall_persist(store):
     c = _client(store, lambda: {iid: FakeClient()})
     c.get(f"/merge?ids={a},{b}")                          # all included -> count 2 / 2
     upd = f"/merge/update?ids={a},{b}"
-    r = c.post(upd, data={"field": "toggle", "value": "v:v1"})
+    r = complete_merge_update(c, upd, data={"field": "toggle", "value": "v:v1"})
     assert r.status_code == 200 and "1 / 2" in r.text     # one excluded now
     log = c.get("/actions").text
     assert "merge_draft" not in log and "No actions yet." in log
     assert store.actions.get_draft(f"{a},{b}") is not None
     # the draft survives a "refresh" (re-GET), v1 still excluded
     assert "1 / 2" in c.get(f"/merge?ids={a},{b}").text
-    assert "0 / 2" in c.post(upd, data={"field": "setall", "value": "0"}).text   # none
-    assert "2 / 2" in c.post(upd, data={"field": "setall", "value": "1"}).text   # all back
+    assert "0 / 2" in complete_merge_update(c, upd, data={"field": "setall", "value": "0"}).text
+    assert "2 / 2" in complete_merge_update(c, upd, data={"field": "setall", "value": "1"}).text
 
 
 def test_merge_update_sort_mode_keep_pick(store):
@@ -106,11 +106,11 @@ def test_merge_update_sort_mode_keep_pick(store):
     c = _client(store, lambda: {iid: FakeClient()})
     c.get(f"/merge?ids={a},{b}")
     upd = f"/merge/update?ids={a},{b}"
-    alpha = c.post(upd, data={"field": "sort", "value": "alpha"}).text
+    alpha = complete_merge_update(c, upd, data={"field": "sort", "value": "alpha"}).text
     assert alpha.index("Alpha") < alpha.index("Beta")       # alpha sort orders by title
     # mode / keep / pick / an unknown field all dispatch and re-render without error
     for field, value in (("mode", "ducks"), ("keep", "all"), ("pick", "v:v1:1"), ("bogus", "x")):
-        assert c.post(upd, data={"field": field, "value": value}).status_code == 200
+        assert complete_merge_update(c, upd, data={"field": field, "value": value}).status_code == 200
     assert 'value="all" checked' in c.get(f"/merge?ids={a},{b}").text   # keep choice survived the refresh
 
 

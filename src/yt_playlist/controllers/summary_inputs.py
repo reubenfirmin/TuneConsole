@@ -1,7 +1,7 @@
 """Summary dependencies and configuration composed from database facts."""
-from yt_playlist.core.playlist_scope_state import MERGE_DISMISSALS
-from yt_playlist.core.rating_actions import KIND as CONFIRMED_RATING
-from yt_playlist.core.radio_provenance import UNRESOLVED
+from yt_playlist.repos.playlist_scope_state import MERGE_DISMISSALS
+from yt_playlist.repos.rating_actions import KIND as CONFIRMED_RATING
+from yt_playlist.repos.radio_provenance import UNRESOLVED
 from yt_playlist.rec.listening_policy import PLAYER_KINDS
 
 CATALOG = {'recordings', 'youtube_items', 'track_sources', 'library_memberships',
@@ -16,11 +16,12 @@ SOURCES = {
         'album_occurrence_sources', 'album_library_memberships', 'account_albums',
         'album_provider_ids'},
     'cleanup': CATALOG | PLAYLISTS | {'playlist_overlap_decisions'},
-    'analytics': CATALOG | PLAYLISTS | {'play_events', 'listening_observations', 'rec_feedback'},
+    'analytics': CATALOG | PLAYLISTS | {'play_events', 'listening_observations', 'rec_feedback', 'item_ratings',
+                                      'discovery_sources', 'discovery_origins'},
     'model_health': CATALOG | PLAYLISTS | {'recording_embedding_files',
         'play_events', 'play_event_calendar', 'play_event_sources', 'listening_observations'},
     'library_taste': CATALOG | {'play_events', 'play_event_calendar', 'play_event_sources', 'listening_observations',
-        'metadata_observations', 'genre_family', 'genre_catalog', 'genre_alias',
+        'genre_family', 'genre_catalog', 'genre_alias',
         'recommendation_generation_surfaces'},
 }
 SURFACES = {'trends': 'trend_rollups', 'cleanup': 'cleanup', 'analytics': 'listening_analytics',
@@ -36,7 +37,7 @@ for table in ('playlists', 'playlist_scopes'):
     DEPENDENCIES['trends'].add((table, 'group:recap'))
 DEPENDENCIES['trends'].add(('settings', 'key:takeout_imported_at'))
 DEPENDENCIES['cleanup'].add(('settings', 'key:' + MERGE_DISMISSALS))
-DEPENDENCIES['analytics'].update(('player_events', 'key:' + kind) for kind in (*PLAYER_KINDS, CONFIRMED_RATING))
+DEPENDENCIES['analytics'].update(('player_events', 'key:' + kind) for kind in (*PLAYER_KINDS, 'next', CONFIRMED_RATING))
 DEPENDENCIES['analytics'].add(('settings', 'key:' + UNRESOLVED))
 DEPENDENCIES['analytics'].add(('settings', 'key:listening_timezone'))
 DEPENDENCIES['model_health'].update(('settings', 'key:' + key) for key in (

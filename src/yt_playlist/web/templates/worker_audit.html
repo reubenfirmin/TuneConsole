@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sort_indicator %}
+{% block title %}Worker jobs · TuneConsole{% endblock %}
+{% block page_class %}page-workflow page-worker-audit{% endblock %}
+{% block body %}
+{% include "_audit_tabs.html" %}
+<div class="page-head">
+  <h1>Worker jobs</h1>
+  <p>Recurring work that keeps your library, recommendations, and local app current.</p>
+</div>
+<section class="wa-phases" aria-labelledby="wa-phase-heading">
+  <h2 class="section section-flush" id="wa-phase-heading">Past 60 minutes</h2>
+  <div class="wa-phase-chart">
+    <div class="wa-phase-row" aria-hidden="true"><span></span><span class="wa-phase-scale"><span>0 min</span><span>60 min</span></span><span></span></div>
+    {% for phase in phase_chart %}
+    <div class="wa-phase-row" data-phase="{{ phase.key }}" data-seconds="{{ phase.seconds }}">
+      <span class="wa-phase-label">{{ phase.label }}</span>
+      <span class="wa-phase-track" aria-hidden="true"><span class="wa-phase-fill wa-phase-{{ phase.key }}" style="width: {{ phase.percent }}%"></span></span>
+      <span class="wa-phase-duration">{{ phase.duration }}</span>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+<p class="section-note wa-note">Blank fields mean no run has been recorded. Hover over a purpose to read its full description.</p>
+{% for group_name, rows in groups %}
+<section class="wa-group" aria-labelledby="wa-group-{{ loop.index }}">
+  <h2 class="section section-flush" id="wa-group-{{ loop.index }}">{{ group_name }} <span class="muted">{{ rows|length }}</span></h2>
+  <div class="library-table-card table-scroll wa-table-scroll">
+    <table class="wa-table" aria-labelledby="wa-group-{{ loop.index }}" x-data="rowSort(null)">
+      <thead><tr>
+        {% for key, label, css in (('title', 'Job and purpose', 'wa-job-col'), ('schedule', 'When it runs', 'wa-schedule-col'),
+            ('last', 'Last ran', 'wa-last-col'), ('duration', 'Duration', 'num wa-duration-col'),
+            ('result', 'Result', 'wa-result-col'), ('runs', 'Runs in 24 hours', 'num wa-runs-col'),
+            ('runtime', 'Time in 24 hours', 'num wa-runtime-col'),
+            ('finalize', 'Read / finalize (1h)', 'num wa-phase-col'), ('maxfinalize', 'Max finalize (1h)', 'num wa-max-col')) %}
+        <th scope="col" class="sorth {{ css }}" tabindex="0" role="button" @click="sortBy('{{ key }}')"
+            @keydown.enter.prevent="sortBy('{{ key }}')" @keydown.space.prevent="sortBy('{{ key }}')">{{ label }}{{ sort_indicator(key) }}</th>
+        {% endfor %}
+      </tr></thead>
+      <tbody x-ref="body">
+        {% for job in rows %}
+        <tr class="srow" data-worker-job="{{ job.key }}" data-title="{{ job.title|lower }}"
+            data-schedule="{{ job.schedule|lower }}" data-last="{{ job.last_ran.timestamp if job.last_ran else '' }}"
+            data-duration="{{ job.duration_seconds if job.duration_seconds is not none else '' }}"
+            data-result="{{ job.result or '' }}" data-runs="{{ job.runs_24h if job.runs_24h is not none else '' }}"
+            data-runtime="{{ job.runtime_24h_seconds if job.runtime_24h_seconds is not none else '' }}"
+            data-finalize="{{ job.finalize_percent if job.finalize_percent is not none else '' }}"
+            data-maxfinalize="{{ job.max_finalize_seconds if job.max_finalize_seconds is not none else '' }}">
+          <th scope="row" class="wa-name">{{ job.title }}
+            <span class="wa-purpose" title="{{ job.purpose }}">{{ job.purpose_summary }}</span>
+          </th>
+          <td class="wa-schedule">{{ job.schedule }}</td>
+          <td class="wa-last">{% if job.last_ran %}<time datetime="{{ job.last_ran.iso }}">{{ job.last_ran.text }}</time>{% endif %}</td>
+          <td class="num">{{ job.duration or '' }}</td>
+          <td>{{ job.result or '' }}</td>
+          <td class="num">{{ job.runs_24h if job.runs_24h is not none else '' }}</td>
+          <td class="num">{{ job.runtime_24h or '' }}</td>
+          <td class="num wa-phase-values">{% if job.read_percent is not none %}<span>{{ '%.1f'|format(job.read_percent) }}%</span><span>{{ '%.1f'|format(job.finalize_percent) }}%</span>{% endif %}</td>
+          <td class="num">{{ job.max_finalize or '' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endfor %}
+{% endblock %}

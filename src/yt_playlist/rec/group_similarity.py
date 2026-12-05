@@ -6,6 +6,7 @@ classifiers share one bounded channel. No provider access or pool normalization.
 """
 from dataclasses import dataclass
 import hashlib
+import math
 
 import numpy as np
 
@@ -17,6 +18,7 @@ POLICY = 'musical-neighbors-2/' + musical_profiles.VERSION
 DIMENSIONS = musical_profiles.DIMENSIONS
 CHANNELS = musical_profiles.CHANNELS
 AUDIO_ONLY_SUPPORT = 3.
+MAX_LIKENESS_RELATIONS = 64
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,138 @@ class Recording:
                                      for channel in CHANNELS) >= AUDIO_ONLY_SUPPORT)
 
 
+@dataclass(frozen=True)
+class LikenessRecording:
+    """A recording and the independent relationship evidence available for it."""
+    sound: Recording
+    artist: int | str | None = None
+    albums: frozenset = frozenset()
+    playlists: frozenset = frozenset()
+    # Only direct audio measurements are admitted by likeness_recording.
+    measured_vibes: tuple = ()
+
+
+@dataclass(frozen=True)
+class LikenessScore:
+    score: float
+    support: float
+    evidence: tuple[str, ...]
+
+
+def likeness_recording(sound, *, artist=None, albums=(), playlists=(), vibe_fits=None):
+    """Build a scored-pair input without admitting inherited Vibe predictions."""
+    albums, playlists = frozenset(albums), frozenset(playlists)
+    if max(len(albums), len(playlists), len(vibe_fits or {})) > MAX_LIKENESS_RELATIONS:
+        raise ValueError('Likeness evidence exceeds bounded relationship inputs')
+    vibes = []
+    for name, fit in (vibe_fits or {}).items():
+        if not isinstance(fit, dict) or fit.get('source') != 'audio_measurement':
+            continue
+        score = musical_profiles.number(fit.get('score'))
+        support = musical_profiles.number(fit.get('support'))
+        if score is not None and support is not None and support > 0:
+            vibes.append((name, score, support))
+    return LikenessRecording(sound, artist, albums, playlists, tuple(sorted(vibes)))
+
+
+def _sound_likeness(left, right):
+    """One vote per correlated musical channel, with half-time tempo tolerance."""
+    weighted, total = 0., 0.
+    for channel in CHANNELS:
+        observations = []
+        for name in channel:
+            index = DIMENSIONS.index(name)
+            support = min(left.support[index], right.support[index])
+            if support <= 0:
+                continue
+            if name == 'tempo':
+                a, b = 30 + 270 * left.values[index], 30 + 270 * right.values[index]
+                ratio = abs(math.log2(a / b))
+                gap = min(ratio, abs(ratio - 1), abs(ratio - 2))
+            else:
+                gap = abs(left.values[index] - right.values[index])
+            observations.append((max(0., 1 - 2 * min(1., gap)), support))
+        if observations:
+            weight = max(support for _score, support in observations)
+            score = sum(score * support for score, support in observations) / sum(support for _score, support in observations)
+            weighted += score * weight
+            total += weight
+    return (weighted / total, total) if total else (0., 0.)
+
+
+def _vibe_likeness(left, right):
+    a, b = dict((name, (score, support)) for name, score, support in left), dict(
+        (name, (score, support)) for name, score, support in right)
+    shared = sorted(a.keys() & b.keys())
+    if not shared:
+        return 0., 0.
+    # Both recordings fitting a Vibe is positive evidence. Two equally low fits
+    # do not assert that they sound alike.
+    weights = [min(a[name][1], b[name][1]) for name in shared]
+    return (sum(min(a[name][0], b[name][0]) * weight for name, weight in zip(shared, weights))
+            / sum(weights), max(weights))
+
+
+def likeness_pair(left, right):
+    """Return relative likeness, support and the evidence that contributed.
+
+    The numeric weights are engineering priors for the sparse neighbor stage.
+    A weakly supported high score is a proposal, not a confirmed group move.
+    """
+    if left.sound.key == right.sound.key:
+        return LikenessScore(1., 1., ('same_recording',))
+    weighted, total, signals = 0., 0., []
+    if left.sound.genre and right.sound.genre:
+        style = (.6 if left.sound.genre == right.sound.genre else
+                 .45 if left.sound.family == right.sound.family else .2)
+        weighted += style * .25
+        total += .25
+        signals.append('recognized_style')
+    sound, sound_support = _sound_likeness(left.sound, right.sound)
+    vibe, vibe_support = _vibe_likeness(left.measured_vibes, right.measured_vibes)
+    if sound_support:
+        signals.append('independent_sound')
+    if vibe_support:
+        signals.append('measured_vibe')
+    if sound_support or vibe_support:
+        # Audio measurements and Vibe fits can stem from the same recording
+        # excerpt. Compare both, but charge at most one channel of support.
+        audio_score = ((sound * sound_support + vibe * vibe_support)
+                       / (sound_support + vibe_support))
+        audio_weight = min(1.2, max(sound_support / 2, vibe_support * .35))
+        weighted += audio_score * audio_weight
+        total += audio_weight
+    context = []
+    same_artist = left.artist is not None and left.artist == right.artist
+    if same_artist:
+        context.append((.68, .25, 'artist'))
+    if left.albums & right.albums:
+        # A release can be a many-artist compilation; album co-membership on
+        # its own is weaker than two recordings by the same canonical artist.
+        context.append((.82, .35, 'album') if same_artist else (.55, .18, 'album'))
+    if left.playlists & right.playlists:
+        context.append((.62, .20, 'playlist'))
+    if context:
+        score, weight, _name = max(context, key=lambda item: item[1])
+        weighted += score * weight
+        total += weight
+        signals.extend(name for _score, _weight, name in context)
+    if not total:
+        return LikenessScore(0., 0., ())
+    score = weighted / total
+    if left.sound.year and right.sound.year:
+        score -= .05 * min(1., abs(left.sound.year - right.sound.year) / 25)
+        signals.append('era')
+    return LikenessScore(max(0., min(.995, score)), min(1., total), tuple(signals))
+
+
+def likeness_pairs(recordings, row, others):
+    """Score an admitted candidate batch; neighbor retrieval owns its bound."""
+    if len(others) > 512:
+        raise ValueError('Likeness pair batch exceeds 512 candidates')
+    return [likeness_pair(recordings[row], recordings[other]) for other in others]
+
+
 def recording(key, features, profile=None, *, genre_axes=None):
     raw_genre = features.get('genre') or ''
     if genre_axes is not None:
@@ -46,7 +180,7 @@ def recording(key, features, profile=None, *, genre_axes=None):
         if genre_catalog.normalize(genre) not in genre_catalog.catalog()[1]:
             genre = ''
         family = genre_map.family(genre) if genre else ''
-    dimensions = (profile or {}).get('dimensions', {}) if (profile or {}).get('version') == musical_profiles.VERSION else {}
+    dimensions = (profile or {}).get('dimensions') or {}
     values, support = [], []
     for name in DIMENSIONS:
         dimension = dimensions.get(name, {})

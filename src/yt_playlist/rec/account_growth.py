@@ -1,18 +1,26 @@
-"""Account growth is a read-only projection of music, preparation and use.
-
-No milestone-completion records are written. Disposable notification visibility
-belongs to the browser; a successful listening choice comes from the existing
-choice evidence projection. Serving this view never starts provider or model work.
-"""
-import json
+"""Present saved onboarding evidence without querying music or building offers."""
 import math
 
-from yt_playlist.providers import deepseek, enrichment, lastfm
-from yt_playlist.rec import (artist_start, festival_layout, growth_access, growth_readiness,
-                             home_format_rules as home_preferences, home_prepared, home_vibe, into_recently,
-                             onboarding_outputs, tv)
-from yt_playlist.rec.vibe_score_policy import score_patterns
+from yt_playlist.rec import artist_start, festival_layout, growth_access, home_format_rules as home_preferences
 from yt_playlist.rec.growth_access import MAIN_PATH, has_access  # noqa: F401 (re-exported for existing callers)
+
+MAIN_UNLOCKS_GRACE_S = 3 * 86400
+
+
+def integration_recommendations(store, now):
+    """Read notice dates without assembling unrelated listening destinations."""
+    facts = store.onboarding_progress.read()['facts']
+    return _integration_dates(now, facts.get('first_live_at'), facts.get('lastfm_available', False),
+                              facts.get('takeout_imported', False))
+
+
+def _integration_dates(now, first, lastfm_available, takeout_imported):
+    dates = {}
+    for identity, days, complete in (('lastfm', 1, lastfm_available), ('takeout', 2, takeout_imported)):
+        due = first + days * 86400 if first is not None else None
+        dates[identity] = due if not complete and due is not None and now >= due else None
+    return dates
+
 
 # Revisit is an early optional detour: a pool-only account may have nothing to
 # revisit yet. Its absence must never block the listening formats.
@@ -33,14 +41,14 @@ def _node(identity, label, *, ready=False, used=False, bonus=False, optional=Fal
             'detail': detail, 'how_to': how_to, 'href': href, 'x': x, 'y': y}
 
 
-def _connect_paths(nodes, *, resume=()):
+def _connect_paths(nodes, *, resume=(), unlocked=()):
     """Project one fixed journey; preparation ahead of it never skips a stop."""
     stops = {node['id']: node for node in nodes}
     previous = True
     historical = max((MAIN_PATH.index(identity) for identity in resume if identity in MAIN_PATH), default=-1)
     for index, identity in enumerate(MAIN_PATH):
         stop = stops[identity]
-        stop['unlocked'] = index <= historical or bool(previous and stop['usable'])
+        stop['unlocked'] = identity in unlocked or index <= historical or bool(previous and stop['usable'])
         stop['ready'] = bool(stop['unlocked'] and stop['usable'])
         frontier = previous and not stop['unlocked']
         stop['upcoming'] = bool(frontier)
@@ -52,7 +60,7 @@ def _connect_paths(nodes, *, resume=()):
         stop = stops[identity]
         # Optional setup remains independently actionable; Revisit still needs
         # the main path to reach its early detour and its own usable output.
-        stop['unlocked'] = bool(stop['bonus'] or stops[PARENTS[identity]]['unlocked'])
+        stop['unlocked'] = bool(identity in unlocked or stop['bonus'] or stops[PARENTS[identity]]['unlocked'])
         stop['ready'] = bool(stop['unlocked'] and stop['usable'])
         if not stop['ready'] and not stop['bonus']:
             stop['state'] = 'untouched'
@@ -72,298 +80,52 @@ def _connect_paths(nodes, *, resume=()):
             stop['parent'] = PARENTS[stop['id']]
 
 
-def view(store, now, *, mixes_ready=None, albums_ready=None, radio=None, collections=None,
-         defer_vibes=False, navigation=False):
-    """Read consistent readiness, with an option for Home to defer live Vibe checks."""
-    with home_vibe.natural(), store.read_view() as reader:
-        def read():
-            return _view(reader, now, mixes_ready=mixes_ready, albums_ready=albums_ready,
-                         radio=radio, collections=collections, defer_vibes=defer_vibes, navigation=navigation)
-        # Home already owns these prepared outputs. Include their effective
-        # inputs in the ordinary revision-guarded cache instead of disabling
-        # reuse whenever the caller supplies them. Radio eligibility resolves
-        # current metadata by video ID and verifies its offered identity.
-        radio_input = (None if radio is None else (
-            bool(radio.get('state', {}).get('active')), bool(radio.get('seedMenu')),
-            tuple((track.get('key'), track.get('video_id')) for track in radio.get('seeds') or [])))
-        collection_input = (None if collections is None else (
-            growth_readiness.discover(collections), growth_readiness.revisit(collections)))
-        return reader.memoized_read(('growth-journey', 4, int(now // 60),
-            mixes_ready, albums_ready, radio_input, collection_input, defer_vibes, navigation), read)
-
-
-def radio_access(store, now, *, radio):
-    """Check the same journey through Radio without assembling later outputs.
-
-    Prior TV/Vibes use still participates in earned access. Their current
-    prepared menus cannot change readiness of an earlier stop on the path.
-    """
-    with home_vibe.natural(), store.read_view() as reader:
-        return has_access(_view(reader, now, radio=radio, for_radio_access=True), 'radio')
-
-
-def _retained_usage(reader):
-    """Acquire the destination-usage facts `growth_access.retained_access` decides over."""
-    usage = reader.rec_proposals.choice_usage()
-    episodes = usage.get('episodes') or {}
-    if usage.get('vibe_episodes'):
-        return {'vibes': True}
-    return {'listening': bool(episodes.get('mixes')), 'albums': bool(episodes.get('albums')),
-            'radio': bool(episodes.get('radio')), 'vibes': bool(usage.get('vibe_episodes')),
-            'tv': tv.draw_number(reader) > 0}
-
-
-def retained_usage(store):
-    with store.read_view() as reader:
-        return _retained_usage(reader)
+def view(store, now):
+    """Read only the bounded FAO progress file, then apply the existing presentation."""
+    saved = store.onboarding_progress.read()
+    facts = dict(total=0, processed=0, imported=False, mixes=False, albums=False, radio_ready=False,
+        usage={}, format_usage={}, has_starts=False, has_collection=False, has_artist_picks=False,
+        first_ready=False, foundation_ready=False, discover_ready=False, revisit_ready=False,
+        recent_ready=False, tv_ready=False, tv_used=False, takeout=0, takeout_started=False,
+        lastfm_config=None, lastfm_available=False, lastfm_done=0, lastfm_ready=False,
+        measured=0, predicted=0, vibes_ready=False, deep={'configured': False, 'enabled': False, 'status': None},
+        descriptions=0, descriptions_pending=0, home_choice=None, explicit_home=False,
+        achievements=achievements(0, 0, 0), achievements_done=False, first_live_at=None, takeout_imported=False)
+    facts.update({key: value for key, value in saved['facts'].items() if key in facts})
+    facts['usage'] = {**facts['usage'], **{format: True for format, stop in (
+        ('mixes', 'listening'), ('albums', 'albums'), ('radio', 'radio')) if stop in saved['used']}}
+    facts['format_usage'] = {**facts['format_usage'],
+        'vibe_episodes': bool(facts['format_usage'].get('vibe_episodes') or 'vibes' in saved['used'])}
+    facts['tv_used'] = bool(facts['tv_used'] or 'tv' in saved['used'])
+    for stop, field in (('first', 'first_ready'), ('foundation', 'foundation_ready'), ('albums', 'albums'),
+            ('discover', 'discover_ready'), ('listening', 'mixes'), ('radio', 'radio_ready'),
+            ('tv', 'tv_ready'), ('vibes', 'vibes_ready'), ('recent', 'recent_ready'), ('rediscover', 'revisit_ready')):
+        facts[field] = stop in saved['usable']
+    state = journey(now=now, **facts, unlocked=saved['unlocked'])
+    state['trails'] = festival_layout.trails(state['nodes'])
+    state['main_unlocks_complete_at'] = saved['complete_at']
+    state['complete'] = saved['complete_at'] is not None
+    state['unlock_retired'] = bool(saved['complete_at'] is not None
+                                  and now - saved['complete_at'] >= MAIN_UNLOCKS_GRACE_S)
+    return state
 
 
 def retained_access(store, area):
-    """Answer only access already established by deliberate prior listening.
-
-    Match the historical prefix in _connect_paths without evaluating current
-    menus. Missing history still needs the ordinary readiness projection.
-    Acquires usage facts here; growth_access.retained_access makes the actual
-    (store-free) decision over them.
-    """
-    if growth_access.RETAINED_DESTINATIONS.get(area) is None:
-        return False  # Avoid a usage read for an area that is never tracked by it.
-    return growth_access.retained_access(retained_usage(store), area)
+    destination = growth_access.RETAINED_DESTINATIONS.get(area, area)
+    return destination in store.onboarding_progress.read()['unlocked']
 
 
-def opening_access(reader, now, area, usage, load_radio):
-    """Check only the starting tab and its required predecessors."""
-    with home_vibe.natural():
-        destination = {**growth_access.RETAINED_DESTINATIONS, 'rediscover': 'listening'}[area]
-        resume = [identity for identity, used in usage.items() if used]
-        if not growth_access.retained_access(usage, 'directions' if area == 'rediscover' else area):
-            for identity in (*growth_access.required_prefix(resume, destination), destination):
-                if not _usable(reader, now, identity, load_radio):
-                    return False
-        if area == 'rediscover':
-            return growth_readiness.revisit(home_prepared.revisit(reader, now))
-        return True
-
-
-def _usable(reader, now, identity, load_radio):
-    if identity == 'first':
-        return bool(reader.readiness.playable_owned()
-                    or onboarding_outputs.starter_album(reader) or artist_start.first_set(reader, now))
-    if identity == 'foundation':
-        return growth_readiness.foundation(reader, now)
-    if identity == 'albums':
-        return growth_readiness.albums(reader, now)
-    if identity == 'discover':
-        return growth_readiness.discover(home_prepared.discovery(reader, None, now))
-    if identity == 'listening':
-        return onboarding_outputs.mixes_ready(reader, now)
-    if identity == 'radio':
-        radio = load_radio()
-        eligible = radio['state'].get('active') or radio.get('seedMenu') and len({
-            track['key'] for track in radio.get('seeds') or []}) >= growth_readiness.MIN_RADIO_SEEDS
-        if eligible:
-            total, processed = reader.readiness.coverage()
-            return bool(total and processed * 10 >= total * 9)
-        return False
-    if identity == 'tv':
-        return len(tv.queue(reader, now)) >= tv.QUEUE_SIZE
-    if identity == 'vibes':
-        return bool(onboarding_outputs.mixes_ready(reader, now)
-                    and reader.readiness.has_vibe_evidence(score_patterns())
-                    and growth_readiness.vibes(reader, now))
-    groups = into_recently.story_groups(into_recently.load(reader, now)[0])
-    return (len(groups) >= growth_readiness.MIN_STORY_GROUPS
-            and all(any(card.get('songs') for card in group) for group in groups))
-
-
-def vibe_access(store, now, radio=None, *, usage=None):
-    """Evaluate the journey prefix without articles, bonuses or later outputs.
-
-    Historical use retains exactly the prefix in _connect_paths. Otherwise each
-    required predecessor must still have its ordinary usable output. The Vibes
-    stop also keeps its independent natural-mix and current-evidence conditions.
-    Acquires facts here; growth_access.vibe_progression makes the actual
-    (store-free) decision over them.
-
-    Pass Radio state as a mapping, or supply a function to load it only if the
-    account still needs to clear On Air. Reuse prior-use facts if the caller
-    acquired them while opening the reader.
-    """
-    with home_vibe.natural(), store.read_view() as reader:
-        if callable(radio) or usage is not None:
-            return _vibe_access(reader, now, radio, usage=usage)
-        radio_input = (None if radio is None else (
-            bool(radio.get('state', {}).get('active')), bool(radio.get('seedMenu')),
-            tuple((track.get('key'), track.get('video_id')) for track in radio.get('seeds') or [])))
-        return reader.memoized_read(('vibe-access', 2, now, radio_input),
-                                    lambda: _vibe_access(reader, now, radio))
-
-
-def _vibe_access(reader, now, radio=None, *, usage=None):
-    usage = _retained_usage(reader) if usage is None else usage
-    if growth_access.retained_access(usage, 'vibes'):
-        return True
-    resume = [identity for identity, used in usage.items() if used]
-    mixes = onboarding_outputs.mixes_ready(reader, now)
-    if not mixes:
-        return False
-    evidence = reader.readiness.has_vibe_evidence(score_patterns())
-    eligible = bool(evidence and growth_readiness.vibes(reader, now))
-    if not eligible:
-        return False
-
-    def usable(identity):
-        if identity == 'first':
-            return bool(reader.readiness.playable_owned()
-                or onboarding_outputs.starter_album(reader) or artist_start.first_set(reader, now))
-        if identity == 'foundation':
-            return growth_readiness.foundation(reader, now)
-        if identity == 'albums':
-            return growth_readiness.albums(reader, now)
-        if identity == 'discover':
-            return growth_readiness.discover(home_prepared.discovery(reader, None, now))
-        if identity == 'listening':
-            return mixes
-        if identity == 'radio':
-            state = radio() if callable(radio) else radio
-            if state is None:
-                try:
-                    offer = json.loads(reader.settings.get_setting('radio_seed_offer') or '{}')
-                except (ValueError, TypeError):
-                    offer = {}
-                seeds, menu = offer.get('tracks') or offer.get('seeds') or [], offer.get('offer_id') or offer.get('menu_id')
-                active = False
-            else:
-                seeds, menu = state.get('seeds') or [], state.get('seedMenu')
-                active = state.get('state', {}).get('active')
-            from yt_playlist.rec.radio_startup import eligible_seeds
-            seeds = eligible_seeds(reader, seeds, now)
-            radio_usable = bool(active or menu and len({track['key'] for track in seeds}) >= growth_readiness.MIN_RADIO_SEEDS)
-            if radio_usable and not usage.get('radio'):
-                total, processed = reader.readiness.coverage()
-                radio_usable = bool(total and processed * 10 >= total * 9)
-            return radio_usable
-        if identity == 'tv':
-            return len(tv.queue(reader, now)) >= tv.QUEUE_SIZE
-        return False
-
-    readiness = {}
-    for identity in growth_access.required_prefix(resume):
-        readiness[identity] = usable(identity)
-        if not readiness[identity]:
-            break
-    return growth_access.vibe_progression(vibe_episodes=False,
-        resume=resume, mixes=mixes, vibes_eligible=eligible, usable=readiness)
-
-
-def _view(store, now, *, mixes_ready=None, albums_ready=None, radio=None, collections=None,
-          for_radio_access=False, defer_vibes=False, navigation=False):
-    with store.read_view() as reader:
-        # Read queue subjects directly. Expanding every catalog metadata field on
-        # this frequently polled surface makes large libraries needlessly slow.
-        total, processed = reader.memoized_read(('growth-coverage', 1), reader.readiness.coverage)
-        imported = reader.settings.get_setting('last_sync_at') is not None
-        mixes = onboarding_outputs.mixes_ready(reader, now) if mixes_ready is None else mixes_ready
-        albums = growth_readiness.albums(reader, now) if albums_ready is None else albums_ready
-        # A radio menu is an actual prepared offer, not a fitted model or a key.
-        if radio is None:
-            try:
-                radio = json.loads(reader.settings.get_setting('radio_seed_offer') or '{}')
-            except (ValueError, TypeError):
-                radio = {}
-            seeds = radio.get('tracks') or radio.get('seeds') or []
-            menu = radio.get('offer_id') or radio.get('menu_id')
-            active = False
-        else:
-            seeds, menu = radio.get('seeds') or [], radio.get('seedMenu')
-            active = radio.get('state', {}).get('active')
-        from yt_playlist.rec.radio_startup import eligible_seeds
-        seeds = eligible_seeds(reader, seeds, now)
-        radio_usable = bool(active or menu and len({track['key'] for track in seeds}) >= growth_readiness.MIN_RADIO_SEEDS)
-        format_usage = reader.rec_proposals.choice_usage()
-        usage = format_usage.get('episodes') or {}
-        radio_ready = bool(radio_usable and (usage.get('radio') or total and processed * 10 >= total * 9))
-        history = reader.readiness.journey_history()
-        has_starts = history['live_starts']
-        playable_owned = reader.readiness.playable_owned()
-        has_collection = bool(reader.readiness.playable_owned(exclude_generated=True)
-                              or reader.collection.get_saved_albums())
-        has_artist_picks = len(reader.discovery.starter_artists()) >= artist_start.MIN_ARTISTS
-        first_ready = bool(playable_owned
-                           or onboarding_outputs.starter_album(reader) or artist_start.first_set(reader, now))
-        # Read the same bounded, currently eligible outputs that each area serves.
-        # A cache row or a fitted model alone does not open a destination.
-        if collections is None:
-            collections = home_prepared.collections(reader, None, now)
-        foundation_ready = growth_readiness.foundation(reader, now)
-        discover_ready = growth_readiness.discover(collections)
-        revisit_ready = growth_readiness.revisit(collections)
-        stories = [] if for_radio_access else into_recently.load(reader, now)[0]
-        groups = into_recently.story_groups(stories)
-        recent_ready = (len(groups) >= growth_readiness.MIN_STORY_GROUPS
-                        and all(any(card.get('songs') for card in group) for group in groups))
-        tv_ready = not for_radio_access and len(tv.queue(reader, now)) >= tv.QUEUE_SIZE
-        tv_used = tv.draw_number(reader) > 0
-        takeout, takeout_started = history['takeout'], history['takeout_started']
-        takeout_imported = bool(takeout or reader.settings.get_setting('takeout_imported_at'))
-        lastfm_config = history['lastfm_config']
-        current_lastfm = enrichment.provider_configuration(reader, {'lastfm': lastfm})['lastfm']
-        lastfm_available = current_lastfm['status'] == 'available'
-        lastfm_done = history['lastfm_checked']
-        lastfm_ready = bool(lastfm_available and total and lastfm_done * 10 >= total * 9
-                            and lastfm_config and tuple(lastfm_config) == (
-                                current_lastfm['status'], current_lastfm['fingerprint'])
-                            and not reader.enrichment_state.provider_refresh_pending('lastfm'))
-        measured = predicted = vibes_ready = None
-        if navigation:
-            # Only a ready Into recently tab needs Vibe readiness for navigation.
-            if recent_ready and mixes and not format_usage.get('vibe_episodes'):
-                earlier = {'first': first_ready, 'foundation': foundation_ready, 'albums': albums,
-                           'discover': discover_ready, 'listening': mixes, 'radio': radio_ready, 'tv': tv_ready}
-                resume = {stop for format, stop in (('mixes', 'listening'), ('albums', 'albums'), ('radio', 'radio'))
-                          if usage.get(format)}
-                if tv_used:
-                    resume.add('tv')
-                if all(earlier[stop] for stop in growth_access.required_prefix(resume)):
-                    vibes_ready = bool(reader.readiness.has_vibe_evidence(score_patterns())
-                                       and growth_readiness.vibes(reader, now))
-        elif not defer_vibes:
-            patterns = score_patterns()
-            measured, predicted = reader.memoized_read(('growth-vibe-evidence', patterns),
-                                                      lambda: reader.readiness.vibe_evidence(patterns))
-            vibes_ready = bool(not for_radio_access and measured + predicted and mixes
-                               and growth_readiness.vibes(reader, now))
-        deep = deepseek.settings(reader, now)
-        descriptions, descriptions_pending = reader.album_descriptions.summary()
-        home_choice = reader.settings.get_setting('home_format')
-        explicit_home = home_choice in {*home_preferences.PANELS, 'both', 'auto'}
-        created = history['created_playlists']
-        likes = len(reader.rec_model.recent_liked_keys())
-        achievements = [
-            {'id': 'playlist', 'label': 'Make it yours', 'count': created, 'goal': 1,
-             'detail': 'Save your first playlist from a set you enjoy.'},
-            {'id': 'likes', 'label': 'A set of favorites', 'count': likes, 'goal': 12,
-             'detail': 'Like twelve songs as you listen.'},
-            {'id': 'audio', 'label': 'Hear the detail', 'count': measured, 'goal': 12,
-             'detail': 'Play music with TuneConsole open while we learn how twelve songs sound.'},
-        ]
-        for achievement in achievements:
-            count = achievement['count']
-            achievement['complete'] = count is not None and count >= achievement['goal']
-        achievements_done = all(item['complete'] for item in achievements)
-
-    return journey(total=total, processed=processed, imported=imported, mixes=mixes,
-        albums=albums, radio_ready=radio_ready, usage=usage, format_usage=format_usage,
-        has_starts=has_starts, has_collection=has_collection, has_artist_picks=has_artist_picks,
-        first_ready=first_ready, foundation_ready=foundation_ready, discover_ready=discover_ready,
-        revisit_ready=revisit_ready, recent_ready=recent_ready, tv_ready=tv_ready, tv_used=tv_used,
-        takeout=takeout, takeout_started=takeout_started, lastfm_config=lastfm_config,
-        lastfm_available=lastfm_available, lastfm_done=lastfm_done, lastfm_ready=lastfm_ready,
-        measured=measured, predicted=predicted, vibes_ready=vibes_ready, deep=deep,
-        descriptions=descriptions, descriptions_pending=descriptions_pending,
-        home_choice=home_choice, explicit_home=explicit_home, achievements=achievements,
-        achievements_done=achievements_done, now=now, first_live_at=history['first_live_at'],
-        takeout_imported=takeout_imported)
+def achievements(created, likes, measured):
+    items = [
+        {'id': 'playlist', 'label': 'Make it yours', 'count': created, 'goal': 1,
+         'detail': 'Save your first playlist from a set you enjoy.'},
+        {'id': 'likes', 'label': 'A set of favorites', 'count': likes, 'goal': 12,
+         'detail': 'Like twelve songs as you listen.'},
+        {'id': 'audio', 'label': 'Hear the detail', 'count': measured, 'goal': 12,
+         'detail': 'Play music with TuneConsole open while we learn how twelve songs sound.'}]
+    for item in items:
+        item['complete'] = item['count'] >= item['goal']
+    return items
 
 
 def journey(*, total, processed, imported, mixes, albums, radio_ready, usage, format_usage,
@@ -372,7 +134,7 @@ def journey(*, total, processed, imported, mixes, albums, radio_ready, usage, fo
             takeout_started, lastfm_config, lastfm_available, lastfm_done, lastfm_ready,
             measured, predicted, vibes_ready, deep, descriptions, descriptions_pending,
             home_choice, explicit_home, achievements, achievements_done, now, first_live_at,
-            takeout_imported):
+            takeout_imported, unlocked=()):
     """Detached progression and presentation over one captured readiness model."""
 
     # Explain the listener's inputs, rather than the worker's output thresholds.
@@ -442,14 +204,14 @@ def journey(*, total, processed, imported, mixes, albums, radio_ready, usage, fo
         _node('takeout', 'Your past listening', ready=bool(takeout), used=bool(takeout), bonus=True,
               started=takeout_started, detail=f'{takeout:,} past plays added' if takeout else 'Add your past YouTube Music listening from Google Takeout.',
               how_to='Download your YouTube Music listening history from Google Takeout. '
-                     'In Setup, choose Import and upload the file.',
+                     'In Setup, choose Import and open the file.',
               href='/setup?tab=import#setup-takeout', x=54, y=79),
         _node('lastfm', 'Richer music details', ready=lastfm_ready, used=lastfm_ready, bonus=True,
               started=lastfm_available, connected=lastfm_available,
               detail=(f'{lastfm_done:,} of {total:,} songs checked' if lastfm_available else
               'Find more accurate genres for your music with Last.fm.'),
               how_to=('Leave Last.fm turned on in Setup. ' if lastfm_available else
-                      'Register for a free Last.fm API key, paste it into Setup and turn Last.fm on. ')
+                      'Add your Last.fm API key in Setup and turn Last.fm on. ')
                      + 'Leave TuneConsole open while we find genres for your songs.',
               href='/setup?tab=enrichment#setup-lastfm', x=71, y=61),
         _node('deepseek', 'Stories behind the records', ready=bool(descriptions), used=bool(descriptions), bonus=True,
@@ -472,16 +234,15 @@ def journey(*, total, processed, imported, mixes, albums, radio_ready, usage, fo
     # playable starter remains the admission condition; deliberate later use
     # can still restore the preceding path.
     resume = {node['id'] for node in nodes if node['used'] and node['id'] in MAIN_PATH[1:]}
-    _connect_paths(nodes, resume=resume)
+    _connect_paths(nodes, resume=resume, unlocked=unlocked)
     order = list(MAIN_PATH)
     order.insert(order.index('radio'), 'rediscover')
     nodes.sort(key=lambda node: order.index(node['id']) if node['id'] in order else len(order))
     stops = {node['id']: node for node in nodes}
     # Recommend optional integrations after real listening has begun. Their
     # setup links stay open, and completion still requires actual results.
-    for identity, days, complete in (('lastfm', 1, lastfm_available), ('takeout', 2, takeout_imported)):
-        due = first_live_at + days * 86400 if first_live_at is not None else None
-        stops[identity]['recommendation_at'] = due if not complete and due is not None and now >= due else None
+    for identity, due in _integration_dates(now, first_live_at, lastfm_available, takeout_imported).items():
+        stops[identity]['recommendation_at'] = due
     mixes, albums, radio_ready = (stops[identity]['ready'] for identity in ('listening', 'albums', 'radio'))
     return {'nodes': nodes, 'trails': festival_layout.trails(nodes),
             'foundation_ready': foundation_ready, 'achievements': achievements,

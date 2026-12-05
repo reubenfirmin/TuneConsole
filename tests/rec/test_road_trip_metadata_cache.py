@@ -95,11 +95,11 @@ def test_metadata_caches_evict_least_recently_used(monkeypatch):
 
 
 @pytest.mark.parametrize('initial', [
-    {"duration": None, "year": None, "genre": None, "popularity": None},
-    {"duration": 180, "year": 1990, "genre": None, "popularity": 10},
+    {"duration": None, "year": None, "popularity": None},
+    {"duration": 180, "year": None, "popularity": 10},
 ])
 def test_deezer_missing_and_partial_facts_retry_after_failure_window(metadata, monkeypatch, initial):
-    recovered = {"duration": 180, "year": 1990, "genre": "Rock", "popularity": 10}
+    recovered = {"duration": 180, "year": 1990, "popularity": 10}
     answers = iter([initial, recovered])
     monkeypatch.setattr(candidates.deezer, "lookup", lambda *args: next(answers))
     assert candidates._facts("Song", "Artist") == initial
@@ -110,8 +110,8 @@ def test_deezer_missing_and_partial_facts_retry_after_failure_window(metadata, m
 
 
 def test_deezer_success_expires_and_zero_popularity_is_complete(metadata, monkeypatch):
-    original = {"duration": 180, "year": 1990, "genre": "Rock", "popularity": 0}
-    changed = dict(original, genre="Folk")
+    original = {"duration": 180, "year": 1990, "popularity": 0}
+    changed = dict(original, year=1991)
     answers = iter([original, changed])
     monkeypatch.setattr(candidates.deezer, "lookup", lambda *args: next(answers))
     result = candidates._facts("Song", "Artist")

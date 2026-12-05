@@ -1,5 +1,5 @@
 """Library sync rows, attempt admission and guarded publication."""
-from yt_playlist.core import sync_state
+from yt_playlist.repos import sync_state
 from yt_playlist.repos.base import Repo, snapshot_read, synchronized
 from yt_playlist.repos import collection_file_writes
 

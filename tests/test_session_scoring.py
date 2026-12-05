@@ -76,7 +76,7 @@ def test_none_session_tilt_is_a_no_op(monkeypatch, store):
     # Hand-computed via the pre-#88 formula: only the mood term and the (pre-existing) audio term.
     Vn = V / np.linalg.norm(V, axis=1, keepdims=True)
     w = rec_params.get_param(store, "audio_transient_w")
-    expected = base + scoring.MOOD_ALPHA * (Vn @ mood_tilt) + w * audio_boost
+    expected = base + rec_params.get_param(store, 'mood_alpha') * (Vn @ mood_tilt) + w * audio_boost
 
     assert np.allclose(out, expected)
 
@@ -100,11 +100,33 @@ def test_session_term_composes_with_mood_tilt(monkeypatch, store):
     session_alpha = rec_params.get_param(store, "session_alpha")
     Vn = V / np.linalg.norm(V, axis=1, keepdims=True)
     expected = (base
-                + scoring.MOOD_ALPHA * (Vn @ mood_tilt)
+                + rec_params.get_param(store, 'mood_alpha') * (Vn @ mood_tilt)
                 + session_alpha * (Vn @ session_tilt))
 
     assert np.allclose(out, expected)
     # Sanity: both terms actually moved candidate x's score (mood + session both have a
     # nonzero component along x's direction), proving this isn't a degenerate no-op composition.
-    assert abs(scoring.MOOD_ALPHA * (Vn[0] @ mood_tilt)) > 0
+    assert abs(rec_params.get_param(store, 'mood_alpha') * (Vn[0] @ mood_tilt)) > 0
     assert abs(session_alpha * (Vn[0] @ session_tilt)) > 0
+
+
+@pytest.mark.parametrize('influence', [0., .2, .8])
+@pytest.mark.parametrize('content_only', [False, True])
+def test_saved_recent_similarity_influence_only_scales_recent_track_component(monkeypatch, store,
+                                                                            influence, content_only):
+    store.settings.get_setting.side_effect = {
+        rec_params.SETTING_PREFIX + 'mood_alpha': str(influence),
+    }.get
+    monkeypatch.setattr(scoring.layers, 'track_tilts',
+                        lambda *args: (np.array([0., 1.]), np.array([-.5, 0.])))
+    monkeypatch.setattr(scoring.transient, 'centroid_tilt', lambda *args: np.array([.5, 0.]))
+    monkeypatch.setattr(scoring, '_audio_tilt_boost', lambda *args, **kwargs: np.array([.2, -.1]))
+
+    result = scoring.personalized_track_components(store, None, np.eye(2), {'x': 0, 'y': 1}, 0.,
+        content_only=content_only, content_listening=True)
+
+    np.testing.assert_allclose(result['transient'], [.5 * influence, 0.])
+    np.testing.assert_allclose(result['now'], [0., rec_params.get_param(store, 'now_gain')])
+    np.testing.assert_allclose(result['session'], [-.5 * rec_params.get_param(store, 'session_alpha'), 0.])
+    expected_audio = np.zeros(2) if content_only else np.array([.2, -.1]) * rec_params.get_param(store, 'audio_transient_w')
+    np.testing.assert_allclose(result['audio'], expected_audio)

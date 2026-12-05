@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import metadata
+from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.core.store import Store
 
 

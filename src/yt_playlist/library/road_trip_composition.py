@@ -5,6 +5,7 @@ from yt_playlist.controllers.road_trip_transitions import RoadTripFacts, RoadTri
 from yt_playlist.rec import embedding_vectors, road_trip_ranking, scoring
 from yt_playlist.rec.road_trip_artists import selected_artist
 from yt_playlist.rec.road_trip_axes import canonical_genre
+from yt_playlist.rec.road_trip_ranking import source_id
 from yt_playlist.util.matching import identity_key
 
 
@@ -31,7 +32,7 @@ def _driver_scores(reader, now, collaborative, content, snapshot, candidate_keys
 
 def _rank(reader, own, passengers, artists, genres, now, *, artist_refs=None):
     artist_refs = artist_refs or {}
-    keys = {row["video_id"]: row.get("key") for row in own}
+    keys = {source_id(row): row.get('key') for row in own}
     candidate_keys = {key for key in keys.values() if key}
     observed = reader.tracks.identity_keys_for_videos([row["video_id"] for row in passengers])
     for row in passengers:
@@ -39,7 +40,7 @@ def _rank(reader, own, passengers, artists, genres, now, *, artist_refs=None):
         if video not in keys:
             key = observed.get(video)
             artist = selected_artist(row, artists, artist_refs)
-            # A title/name match cannot prove that a provider upload belongs to
+            # A title/name match cannot prove that a provider source belongs to
             # the selected recording when artists share a display name.
             if key is None and not (artist and artist.startswith('@artist:')):
                 key = identity_key(row["title"], row["artist"])
@@ -59,18 +60,19 @@ def transitions(store):
     @contextmanager
     def inputs():
         owned = getattr(store, '_read_only', False) or store._lock.held_by_current_thread
-        with (nullcontext(store) if owned else store.read_view(tracked=True, pinned=True)) as reader:
+        with (nullcontext(store) if owned else store.read_view(pinned=True)) as reader:
             def excluded_videos(rows, now):
-                videos = {row['video_id']: row for row in rows}
-                known = reader.tracks.identity_keys_for_videos(list(videos))
-                keys = {video: known.get(video) or identity_key(row['title'], row['artist'])
+                videos = {source_id(row): row for row in rows}
+                known = reader.tracks.identity_keys_for_videos([row['video_id'] for row in rows if row['video_id']])
+                keys = {video: row.get('key') or known.get(video) or identity_key(row['title'], row['artist'])
                         for video, row in videos.items()}
                 blocked = reader.rec_model.disliked_identity_keys(keys=keys.values(), now=now)
                 return frozenset(video for video, key in keys.items() if key in blocked)
 
             yield RoadTripFacts(reader.rec_query, reader.rec_model, reader.genres,
                                 rank=lambda *args, **kwargs: _rank(reader, *args, **kwargs),
-                                excluded_videos=excluded_videos)
+                                excluded_videos=excluded_videos, version_policy=reader.tracks.version_policy,
+                                version_keys=reader.tracks.identity_keys_for_sources)
     return RoadTripTransitions(inputs)
 
 

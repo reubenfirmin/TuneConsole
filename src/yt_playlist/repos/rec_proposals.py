@@ -1,8 +1,10 @@
 """Current proposal state and the inputs required to refresh it."""
 import json
 
-from yt_playlist.core import (choice_learning_state, home_outputs, home_revisit_progress,
-    library_taste_summary, recommendation_requests, worker_settings)
+from yt_playlist.core import home_outputs, home_revisit_progress
+from yt_playlist.repos import worker_settings
+from . import choice_learning_publications as choice_learning_state
+from yt_playlist.repos import home_display_records, library_taste_summary, recommendation_requests
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.repos import proposal_storage
 
@@ -27,26 +29,19 @@ class RecProposalsRepo(Repo):
         with self.conn.atomic(join=True):
             home_revisit_progress.save(self.conn, remaining)
 
-    @snapshot_read
-    def cache_rows(self):
-        return [dict(row) for row in self.conn.execute('SELECT surface,payload FROM rec_proposals')]
-
-    @synchronized
-    def publish_pruned_cache(self, prepared):
-        from yt_playlist.repos.discovery_cache import publish
-        with self.conn.atomic():
-            publish(self.conn, prepared)
-
     @synchronized
     def discard_learned_outputs(self):
         from yt_playlist.core import recommendation_setting_outputs
-        from yt_playlist.core.recommendation_invalidation import clear_display, clear_findings
+        from yt_playlist.repos.recommendation_invalidation import clear_display, clear_findings
         with self.conn.atomic():
-            self.conn.execute('DELETE FROM rec_proposals')
             library_taste_summary.clear(self.conn)
             clear_display(self.conn)
             clear_findings(self.conn)
             recommendation_setting_outputs.clear(self.conn)
+
+    @lookup_read
+    def display_publication_id(self, surface):
+        return home_outputs.publication_id(self.conn, surface)
 
     @lookup_read
     def group_checkpoint(self):
@@ -55,7 +50,7 @@ class RecProposalsRepo(Repo):
 
     @lookup_read
     def preview_recommendations(self, generation, schema):
-        return home_outputs.preview_recommendations(self.conn, generation, schema)
+        return home_display_records.preview_recommendations(self.conn, generation, schema)
 
     @lookup_read
     def vibe_request(self):
@@ -83,7 +78,7 @@ class RecProposalsRepo(Repo):
             return result.rowcount == 1
 
     @synchronized
-    def publish_prepared_home(self, payload, now, *, surface="home_prepared", input_revision=None) -> None:
+    def publish_prepared_home(self, payload, now, *, surface, input_revision=None) -> None:
         """Publish pre-encoded Home output; the snapshot publisher owns the transaction."""
         proposal_storage.publish(self._store, surface, payload, now, input_revision=input_revision)
 
@@ -98,6 +93,10 @@ class RecProposalsRepo(Repo):
         surfaces = ('choice_interests', 'choice_bandit')
         return tuple(choice_learning_state.refresh_input(self.conn, surface, store=self._store) or {}
                      for surface in surfaces)
+
+    @lookup_read
+    def recurring_choice_publication(self):
+        return choice_learning_state.recurring_publication(self.conn, store=self._store)
 
     @snapshot_read
     def has_proposals(self, surface):

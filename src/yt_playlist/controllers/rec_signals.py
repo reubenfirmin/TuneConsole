@@ -1,4 +1,4 @@
-"""Mood history retention and theme persistence."""
+"""Mood history and theme persistence."""
 MOOD_EVENT_CAP = 200
 
 
@@ -28,7 +28,7 @@ class RecommendationSignals:
     def log_graduation(self, axis, source, score, factor, new_weight, now):
         return self.repository.log_graduation(axis, source, score, factor, new_weight, now)
 
-    def recent_graduations(self, limit=50, *, since=None, until=None):
+    def recent_graduations(self, limit=None, *, since=None, until=None):
         return self.repository.recent_graduations(limit, since=since, until=until)
 
     def graduation_audit_rows(self):

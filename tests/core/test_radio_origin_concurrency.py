@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from tests.core.test_predecessor_writes import installed
-from yt_playlist.core import radio_provenance
+from yt_playlist.repos import radio_provenance
 from yt_playlist.rec import transient
 from yt_playlist.repos.radio_checkpoints import RadioCheckpointRepo
 from yt_playlist.web.radio_launch import RadioLaunch

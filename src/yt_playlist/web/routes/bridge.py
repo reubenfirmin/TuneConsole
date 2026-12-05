@@ -9,13 +9,16 @@ import logging
 import re
 import time
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from anyio import CancelScope
+from contextlib import nullcontext
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.core.activity import activity_for
+from yt_playlist.core.db_context import RequestRead
 from yt_playlist.controllers.playback_observations import player_snapshot as _now_playing_snapshot
 from yt_playlist.web.context import Ctx
 
@@ -81,14 +84,50 @@ def build(ctx, *, observations=None) -> APIRouter:
     @router.post("/play")
     async def play(request: Request):
         try:
-            url = (await request.json()).get("url") or ""
+            payload = await request.json()
+            url = payload.get("url") or ""
         except Exception:
             url = ""
         if not url.startswith("https://music.youtube.com/"):
             return {"ok": False, "error": "url must be a music.youtube.com link"}
         commands = Ctx.playback_commands(ctx)
         intent = commands.admit()
-        return await activity_for(ctx).to_thread(commands.play, url, intent)
+        def dispatch():
+            store = getattr(ctx, 'store', None)
+            with RequestRead(store).entered() if store is not None else nullcontext():
+                # A prepared occurrence needs only a read and a player command.
+                # Never put its audio behind recommendation preparation.
+                return commands.play(url, intent,
+                    continuation=payload.get('continuation') is True,
+                    generated=payload.get('generated') is True,
+                    playback_id=uuid4().hex if payload.get('mixed') is True else None,
+                    playlist_id=payload.get('playlistId'), occurrence_id=payload.get('occurrenceId'),
+                    radio_launch_id=payload.get('radioLaunchId'))
+        return await run_in_threadpool(dispatch)
+
+    @router.get("/bridge/track-end")
+    def track_end():
+        playing = bridge.now_playing
+        seen = bridge.now_playing_seen_at
+        if playing and (seen is None or time.monotonic() - seen > 8):
+            playing = None
+        if not playing:
+            retained = bridge.resumable_player
+            retained_at = bridge.resumable_player_seen_at
+            if (bridge.connected and retained and retained.get('paused') and retained.get('ended') is True
+                    and retained.get('playback_id') and retained_at is not None
+                    and time.monotonic() - retained_at < 300):
+                playing, seen = retained, retained_at
+        fields = ("video_id", "playback_id", "paused", "position", "muted", "tab_muted", "output_ready", "ended",
+                  "resume_unverified", "playlist_ytm_id", "playback_failure")
+        sample = {field: playing.get(field) for field in fields} if playing else None
+        if sample is not None:
+            native_entry = Ctx.playback_commands(ctx).native_playlist_entry(playing)
+            if native_entry is not None:
+                sample['queue_entry'] = native_entry
+        return {"connected": bridge.connected, "last_end": bridge.last_track_end,
+                "uncertain_end": bridge.last_uncertain_end, "seen_at": seen,
+                "playing": sample}
 
     @router.post("/now-playing/rate")
     async def now_playing_rate(request: Request):
@@ -96,25 +135,45 @@ def build(ctx, *, observations=None) -> APIRouter:
             data = await request.json()
             action, video_id = data.get("action"), data.get("videoId")
             like_status = data.get("likeStatus")
+            advance = data.get('advance', True)
         except Exception:
             action = video_id = None
             like_status = None
+            advance = True
         if action not in ("like", "dislike"):
-            return {"ok": False, "error": "action must be 'like' or 'dislike'"}
+            return {"ok": False}
         if not isinstance(video_id, str) or not video_id:
-            return {"ok": False, "error": "displayed video ID is required"}
+            return {"ok": False}
         if like_status is not None and like_status not in ("LIKE", "DISLIKE", "INDIFFERENT"):
-            return {"ok": False, "error": "invalid rating state"}
+            return {"ok": False}
+        if not isinstance(advance, bool):
+            return {'ok': False}
         try:
-            result = await Ctx.playback_commands(ctx).rate(action, video_id, like_status)
+            commands = Ctx.playback_commands(ctx)
+
+            def requested_rating():
+                recording = ctx.store.tracks.recording_for_source(video_id)
+                status = like_status
+                if recording is not None and status is None:
+                    want = 'LIKE' if action == 'like' else 'DISLIKE'
+                    current = ctx.store.tracks.recording_rating_status(recording)
+                    status = 'INDIFFERENT' if current == want else want
+                return recording, status
+
+            # Resolve the displayed state through this request's independent
+            # reader. Only the subsequent mutation belongs on the coordinator.
+            recording, like_status = await run_in_threadpool(requested_rating)
+            if recording is not None:
+                result = await commands.rate_recording(
+                    recording, like_status, advance=advance)
+            else:
+                result = await commands.rate(action, video_id, like_status, advance=advance)
+            if not result.get('ok'):
+                return {'ok': False}
         except Exception:
             logger.warning("rating failed: video=%s desired=%s", video_id, like_status, exc_info=True)
-            return {"ok": False, "error": "Rating not confirmed. Check it in YouTube Music before trying again."}
-        # Player or local-history trouble cannot undo the confirmed provider write.
-        if result.get("player_error"):
-            return {"ok": True, "error": "", "player_error":
-                    "Rating saved. Some updates are not confirmed; check it in YouTube Music."}
-        return {"ok": True, "error": ""}
+            return {"ok": False}
+        return {"ok": True}
 
     @router.post("/now-playing/next")
     async def now_playing_next(request: Request):
@@ -125,11 +184,15 @@ def build(ctx, *, observations=None) -> APIRouter:
                 return {"ok": False, "error": "displayed video ID is required"}
             result = await Ctx.playback_commands(ctx).skip(video_id)
             if not result.get("ok"):
-                logger.warning("skip not confirmed: video=%s reason=%s", video_id, result.get("error"))
+                logger.warning("skip dispatch failed: video=%s reason=%s", video_id, result.get("error"))
             return result
         except Exception as exc:
             logger.warning("skip failed: video=%s", video_id, exc_info=True)
             return {"ok": False, "error": str(exc)}
+
+    @router.post('/now-playing/seek')
+    async def now_playing_seek(videoId: str, position: float):
+        return await Ctx.playback_commands(ctx).seek(videoId, position)
 
     @router.post("/now-playing/toggle")
     async def now_playing_toggle(action: str = "toggle", resume: bool = False, videoId: str = "",
@@ -238,20 +301,34 @@ def build(ctx, *, observations=None) -> APIRouter:
                                     radio_launch[0], action, version)
                     continue
                 if kind == 'pevent' and msg.get('kind') == 'native-playing':
+                    player_playlist, video_id = msg.get('playlist'), msg.get('videoId')
+                    at, source = msg.get('playingAt'), msg.get('playingSource')
+                    now_ms = time.time_ns() // 1_000_000
+                    confirmed = (isinstance(video_id, str) and isinstance(player_playlist, str)
+                                 and type(at) is int and 0 < at <= now_ms
+                                 and source in ('media-event', 'media-sample')
+                                 and not (msg.get('paused') or msg.get('muted') or msg.get('volume') == 0))
                     if radio_launch and not radio_playing:
                         launch_id, video, playlist, sent_at = radio_launch
-                        player_playlist = msg.get('playlist')
-                        at = msg.get('playingAt')
-                        source = msg.get('playingSource')
-                        now = time.time_ns() // 1_000_000
-                        if (msg.get('videoId') == video and isinstance(player_playlist, str)
-                                and player_playlist.removeprefix('RDAMPL') == playlist
-                                and type(at) is int and sent_at <= at <= now
-                                and source in ('media-event', 'media-sample')
-                                and not (msg.get('paused') or msg.get('muted') or msg.get('volume') == 0)):
+                        if (confirmed and video_id == video and player_playlist.removeprefix('RDAMPL') == playlist
+                                and sent_at <= at):
                             logger.info('Radio launch timing: launch=%r stage=playing at_ms=%d websocket_to_playing_ms=%d '
-                                        'player_to_server_ms=%d source=%s', launch_id, at, at - sent_at, now - at, source)
+                                        'player_to_server_ms=%d source=%s', launch_id, at, at - sent_at, now_ms - at, source)
                             radio_playing = True
+                    if (store is not None and confirmed and msg.get('activePlayback') is True
+                            and msg.get('brandKnown') is True and isinstance(msg.get('brandId', ''), str)
+                            and re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id) and player_playlist):
+                        try:
+                            observations.receive('live', {'videoId': video_id, 'playlist': player_playlist,
+                                'brandId': msg.get('brandId', ''), 'brandKnown': True, 'videoVerified': True,
+                                'metadataVerified': False,
+                                'nativeRadioStart': msg.get('newQueueStart') is not True,
+                                'newQueueStart': msg.get('newQueueStart') is True,
+                                'listeningId': msg.get('listeningId'),
+                                'timeZone': msg.get('timeZone')},
+                                getattr(ctx, 'now_fn', time.time)())
+                        except Exception:
+                            logger.warning('failed to persist native Radio start', exc_info=True)
                     continue
                 if kind == "rating-reconciliation":
                     state = msg.get("state")
@@ -279,6 +356,7 @@ def build(ctx, *, observations=None) -> APIRouter:
                         "recovering": bool(msg.get("recovering")), "error": str(msg.get("error") or "")[:500]}
                     if counts["ytm_tabs"] == 0:
                         bridge.resumable_player = None
+                        bridge.resumable_player_seen_at = None
                     versions = msg.get("versions")
                     if isinstance(versions, list):
                         bridge.sensor_health["versions"] = [
@@ -291,20 +369,24 @@ def build(ctx, *, observations=None) -> APIRouter:
                 if kind == "player-closed":
                     bridge.now_playing = bridge.resumable_player = None
                     bridge.now_playing_seen_at = None
+                    bridge.resumable_player_seen_at = None
                     continue
                 if kind == "now-heartbeat":
-                    if msg.get("title"):
-                        bridge.now_playing = _now_playing_snapshot(msg, bridge.now_playing)
-                        bridge.resumable_player = dict(bridge.now_playing)
+                    if msg.get("videoId") or msg.get("title"):
+                        bridge.observe_player(_now_playing_snapshot(msg, bridge.now_playing))
                     if bridge.now_playing is not None:
                         bridge.now_playing_seen_at = time.monotonic()
-                    if msg.get("title"):
-                        observations.prepare_radio(bridge.now_playing or {}, msg)
+                    if msg.get("videoId") or msg.get("title"):
+                        observations.now_playing(bridge.now_playing)
+                        if msg.get('title'):
+                            observations.prepare_radio(bridge.now_playing or {}, msg)
+                        if (bridge.now_playing or {}).get('duration_verified') and store is not None:
+                            observations.receive('duration', msg, getattr(ctx, 'now_fn', time.time)())
                     continue
                 if kind == "play":
-                    bridge.now_playing = _now_playing_snapshot(msg)
-                    bridge.resumable_player = dict(bridge.now_playing)
+                    bridge.observe_player(_now_playing_snapshot(msg))
                     bridge.now_playing_seen_at = time.monotonic()
+                    observations.now_playing(bridge.now_playing)
                     if (msg.get("paused") or msg.get("muted") or msg.get("tabMuted")
                             or msg.get("volume") == 0):
                         continue
@@ -318,16 +400,35 @@ def build(ctx, *, observations=None) -> APIRouter:
                     continue
                 if kind == "pevent":
                     now = getattr(ctx, "now_fn", time.time)()
+                    if msg.get("kind") == "mixed-ended":
+                        video_id, playback_id = msg.get("videoId"), msg.get("playbackId")
+                        if isinstance(video_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                            bridge.track_ended(video_id, playback_id)
+                        continue
+                    if msg.get('kind') == 'ended' and msg.get('outputEnded') is True:
+                        video_id = msg.get('videoId')
+                        if isinstance(video_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+                            bridge.track_ended(video_id, msg.get('playbackId'))
                     if msg.get("kind") == "state":
                         for player in (bridge.now_playing, bridge.resumable_player):
-                            if player is not None:
+                            if player is not None and player.get("playback_id") == msg.get("playbackId"):
                                 sv, nv = msg.get("videoId"), player.get("video_id")
                                 if not sv or not nv or sv == nv:
                                     player["paused"] = msg.get("state") == "paused"
+                                    if 'ended' in msg:
+                                        player['ended'] = msg['ended'] is True
+                                        if player['ended']:
+                                            if player is bridge.now_playing:
+                                                bridge.now_playing_seen_at = time.monotonic()
+                                            if player is bridge.resumable_player:
+                                                bridge.resumable_player_seen_at = time.monotonic()
                     elif msg.get("kind") == "bye":
-                        bridge.now_playing = None
-                        bridge.resumable_player = None
-                        bridge.now_playing_seen_at = None
+                        if (bridge.now_playing or {}).get("playback_id") == msg.get("playbackId"):
+                            bridge.now_playing = None
+                            bridge.now_playing_seen_at = None
+                        if (bridge.resumable_player or {}).get("playback_id") == msg.get("playbackId"):
+                            bridge.resumable_player = None
+                            bridge.resumable_player_seen_at = None
                     if store is not None:
                         try:
                             observations.receive('player', msg, now)

@@ -12,7 +12,7 @@ import numpy as np
 
 from ..support.external_experiment import ROOT, digest, save
 from .output_evaluation import ARMS, SEED, configure, inside
-from . import replay_runtime
+from . import replay_runtime, repo_sources
 
 
 def activate_runtime(directory):
@@ -264,18 +264,7 @@ def report(directory, local, runs):
                 for name, value in restrictions.items()):
             raise ValueError('Paired arms changed explicit restriction cases')
     with closing(sqlite3.connect((directory / 'source.db').as_uri() + '?mode=ro', uri=True)) as conn:
-        identities = dict(conn.execute('SELECT s.video_id,r.identity_key FROM track_sources s '
-                                       'JOIN recordings r ON r.id=s.recording_id WHERE s.video_id IS NOT NULL'))
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        artist_table = 'entry_artists' if 'entry_artists' in tables else 'track_artists'
-        artist_ids = {}
-        for key, artist in conn.execute('SELECT DISTINCT r.identity_key,a.artist_id FROM recordings r '
-                'JOIN catalog_entries e ON e.recording_id=r.id JOIN ' + artist_table + ' a ON a.entry_id=e.id'):
-            artist_ids.setdefault(key, []).append(artist)
-        # An album name is not a globally unique album identity. Qualify it by
-        # canonical artist set; missing names cannot connect unrelated tracks.
-        albums = {r[0]: r[1:] for r in conn.execute(
-            'SELECT video_id,album,album_browse_id FROM track_sources WHERE video_id IS NOT NULL')}
+        identities, artist_ids, albums = repo_sources.replay.annotation_context(conn)
     captures = json.loads((arms['combined'][0] / 'capture-joins.json').read_text())
     joined, missing = [], []
     for row in annotations['rows']:
@@ -286,6 +275,7 @@ def report(directory, local, runs):
         artists = sorted(artist_ids.get(key, []))
         if not artists and row['artist'].strip():
             artists = ['name:' + row['artist'].strip().casefold()]
+        # Qualify album names by artist so unrelated releases stay separate.
         album_name, album_id = albums.get(row['video_id'], (None, None))
         album = (album_name or '').strip().casefold()
         joined.append({**row, 'key': key, 'artists': artists,
@@ -341,7 +331,8 @@ def report(directory, local, runs):
     if replay_runtime.runtime_hashes() != json.loads((directory / 'plan.json').read_text())['runtime_files']:
         raise ValueError('Report runtime changed')
     save(directory / 'comparison-receipt.json', {'report_sha256': digest(directory / 'comparison.json'),
-        'script_sha256': digest(__file__), 'local_receipt_sha256': digest(local / 'receipt.json'),
+        'script_sha256': digest(__file__), 'query_sources': repo_sources.source_hashes(),
+        'local_receipt_sha256': digest(local / 'receipt.json'),
         'arm_receipts': {arm: digest(run / 'receipt.json') for arm, (run, _) in arms.items()}})
     print(json.dumps({'comparison': str(directory / 'comparison.json'), 'local': result['local']}), flush=True)
 

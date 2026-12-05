@@ -48,12 +48,7 @@ def quiet_pool(quiet_schema, tmp_path, monkeypatch, home_routes_only, without_me
 
 
 def quiet_case(store, selected, monkeypatch):
-    # Retry/error state does not depend on refingerprinting every fitted model
-    # or collecting old policies. Their real owners are test_measurement_isolation
-    # and test_measurement_storage. Policy records and publication remain real.
-    monkeypatch.setattr(measurement, 'serving_policy', lambda owner, now, **kwargs:
-        ('quiet-fresh-inputs', {'schema': 4, 'algorithm': 'quiet-fresh-fixture',
-                              'genres': owner.rec_proposals.get_proposals('home_genre_request')}))
+    # Retry/error state uses completed model inputs; publication remains real.
     monkeypatch.setattr(measurement, 'maintain_storage', lambda *args, **kwargs: None)
     # Choice learning is below the rendered job/error state and is not consumed
     # by these assertions. Actual capture has its own test_choice_evidence owners.
@@ -91,13 +86,13 @@ def quiet_case(store, selected, monkeypatch):
             fail()
         return keys()
 
-    def calculate_bundles(reader, now, policies):
+    def calculate_bundles(reader, now):
         case.calculations.append(True)
         if case.boundary == 'prepare' and case.fault:
             fail()
         # Error handling coordinates completed rankings; numerical rankers have
         # separate owners. Keep actual policy capture and SQL/file publication.
-        pools = {lane: policies.stamp(tracks, lane) for lane, tracks in selected.items()}
+        pools = {lane: list(tracks) for lane, tracks in selected.items()}
         pools['fresh'] = []
         return {'all': pools, '_meta': {'full_pools': True, 'comfort_pool': 0}}, []
 
@@ -111,7 +106,7 @@ def quiet_case(store, selected, monkeypatch):
         # Ordinary Home reads may schedule maintenance. A completed explicit
         # build forces publication; failed builds must never do that.
         (case.refreshes if kwargs.get('force') else case.schedules).append(kwargs)
-    monkeypatch.setattr(ctx.rec_worker, 'trigger_home_refresh', refresh)
+    monkeypatch.setattr(ctx.rec_worker, '_schedule', refresh)
     # Reuse one real application/portal lifetime across polling and retries.
     with http:
         try:

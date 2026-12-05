@@ -12,7 +12,7 @@ from tests.rec.test_vibe_prediction import drain, fits, track
 from yt_playlist.core import audio_embedding, features
 from experiments.audio_lab_tools.legacy import audio_vibe_external as external
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model, audio_vibe_prediction as predictor
-from yt_playlist.rec import audio_vibe_relax, vibe_joint_state, vibe_preparation
+from yt_playlist.rec import audio_vibe_relax, vibe_preparation
 
 
 def bundled():
@@ -128,7 +128,6 @@ def test_retired_model_configuration_cannot_publish_or_replace_measurements(stor
     value = controlled(samples)
     path = enable(value, tmp_path, monkeypatch)
     disable_models(monkeypatch)
-    monkeypatch.setattr(vibe_joint_state, 'QUALIFICATIONS', {})
     # Startup and incomplete captures remain useful without manufacturing evidence.
     drain(store).close()
     assert not fits(store, measured)
@@ -146,6 +145,7 @@ def test_retired_model_configuration_cannot_publish_or_replace_measurements(stor
     monkeypatch.setenv(audio_vibe_relax.MODE_KEY, 'active')
     drain(store).close()
     before = fits(store, measured)
+    neighbour_before = fits(store, neighbour)
     assert before['relax']['source'] == 'audio_measurement' and before['relax']['support'] == 1
     history = list(store.conn.execute('SELECT id FROM measurements ORDER BY id'))
     assert history
@@ -159,6 +159,6 @@ def test_retired_model_configuration_cannot_publish_or_replace_measurements(stor
     store.conn.set_trace_callback(None)
     assert fits(store, measured) == before
     assert list(store.conn.execute('SELECT id FROM measurements ORDER BY id')) == history
-    assert not fits(store, neighbour)
+    assert fits(store, neighbour) == neighbour_before
     assert store.audio_vibes.feedback(samples[0]['run_id']) == feedback
     assert not any('audio_annotation' in sql or 'audio_taxonom' in sql for sql in statements)

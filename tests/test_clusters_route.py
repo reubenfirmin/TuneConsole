@@ -36,6 +36,7 @@ def test_page_renders_canvas(store):
     store.rec_model.replace_rec_vectors([row])   # model built over a real recording
     html = c.get("/clusters").text
     assert "cluster-canvas" in html          # the pan/zoom canvas mount point
+    assert 'Allow multiple versions' not in html
 
 
 def test_page_without_model_prompts_to_sync(store):
@@ -77,8 +78,8 @@ def test_expand_empty_without_model(store):
 
 def seed_cluster_discoveries(store):
     seed, seed_vector = _modelled_track(store, 'seed', 'Seed', 'Seed Artist', _unit(0))
-    discoveries = [('first|artist', 'first-upload', 'First', _unit(0)),
-                   ('second|artist', 'second-upload', 'Second', _unit(20))]
+    discoveries = [('first|artist', 'first-video', 'First', _unit(0)),
+                   ('second|artist', 'second-video', 'Second', _unit(20))]
     for key, video, title, _ in discoveries:
         store.discovery.upsert_discovered_track(key, video, title, 'Artist', None, None, 'Metal', None, None, 1.)
     store.rec_model.replace_rec_vectors([seed_vector])
@@ -89,13 +90,15 @@ def seed_cluster_discoveries(store):
     return seed
 
 
-def mark_cluster_upload_unavailable(store, use_alternate=False):
-    with store.conn:
-        if use_alternate:
-            store.conn.execute("INSERT INTO track_sources (recording_id,video_id,available,title,artist) "
-                               "SELECT recording_id,'alternate-upload',1,title,artist FROM track_sources "
-                               "WHERE video_id='first-upload'")
-        store.conn.execute("UPDATE track_sources SET available=0 WHERE video_id='first-upload'")
+def mark_cluster_video_unavailable(store, use_alternate=False):
+    first = store.tracks.track_detail('first-video')
+    if use_alternate:
+        repository = store.tracks.repository
+        with repository.catalog_transaction():
+            repository.create_entry(first['recording_id'], first['identity_key'], 'alternate-video', None,
+                                    first['title'], first['artist'])
+        store.tracks.observe_track_entry('alternate-video', first['title'], first['artist'], available=True, now=2)
+    store.tracks.observe_track_entry('first-video', first['title'], first['artist'], available=False, now=2)
 
 
 def test_expand_uses_current_discovery_availability_with_the_same_content_generation(store):
@@ -103,15 +106,15 @@ def test_expand_uses_current_discovery_availability_with_the_same_content_genera
     seed = seed_cluster_discoveries(store)
     generation = store.rec_model.content_generation()['generation']
 
-    def uploads():
+    def videos():
         response = client.post('/clusters/expand', json={'pos_keys': [seed], 'include_new': True, 'k': 2})
         assert response.status_code == 200
         return [row['video_id'] for row in response.json()['ring']]
 
-    assert uploads() == ['first-upload', 'second-upload']
-    mark_cluster_upload_unavailable(store)
+    assert videos() == ['first-video', 'second-video']
+    mark_cluster_video_unavailable(store)
     assert store.rec_model.content_generation()['generation'] == generation
-    assert uploads() == ['second-upload']
+    assert videos() == ['second-video']
 
 
 def _save_client(store, *, catalog=None):
@@ -121,29 +124,37 @@ def _save_client(store, *, catalog=None):
     return TestClient(app, base_url="http://127.0.0.1"), fc
 
 
+def _saved_playlist(store, provider):
+    # Storage never chooses a different save destination or writes a remote list.
+    assert not provider.created and not provider.added
+    playlist, = store.playlists.get_playlists()
+    entries = store.playlists.device_playlist(playlist.id)['entries']
+    return playlist, [entry['primary_video_id'] for entry in entries]
+
+
 @pytest.mark.parametrize('use_alternate', [False, True], ids=['omit', 'alternate'])
-def test_save_resolves_current_uploads_for_the_original_recordings(store, use_alternate):
+def test_save_resolves_current_videos_for_the_original_recordings(store, use_alternate):
     seed = seed_cluster_discoveries(store)
-    uploads = ['first-upload', 'second-upload', 'alternate-upload']
+    videos = ['first-video', 'second-video', 'alternate-video']
     client, provider = _save_client(store, catalog={
-        video: _track(video, video, 'Artist', set_video_id=f'set-{video}') for video in uploads
+        video: _track(video, video, 'Artist', set_video_id=f'set-{video}') for video in videos
     })
     expansion = client.post('/clusters/expand', json={'pos_keys': [seed], 'include_new': True, 'k': 2})
     assert expansion.status_code == 200
     ring = expansion.json()['ring']
-    assert [row['video_id'] for row in ring] == uploads[:2]
+    assert [row['video_id'] for row in ring] == videos[:2]
     keys = [row['key'] for row in ring]
-    mark_cluster_upload_unavailable(store, use_alternate)
+    mark_cluster_video_unavailable(store, use_alternate)
 
     result = client.post('/clusters/save', data={
         'name': 'Retained cluster', 'keep_keys': json.dumps(keys), 'journey': 'shuffle',
     })
     assert result.status_code == 200
     assert result.headers['HX-Trigger'] == 'cluster-saved'
-    expected = ['alternate-upload', 'second-upload'] if use_alternate else ['second-upload']
-    playlist, saved = provider.added[0]
+    expected = ['alternate-video', 'second-video'] if use_alternate else ['second-video']
+    playlist, saved = _saved_playlist(store, provider)
     assert sorted(saved) == expected
-    assert store.playlist_recipes.get_recipe(playlist)['journey'] == 'shuffle'
+    assert store.playlist_recipes.get_recipe(playlist.playlist_scope_id)['journey'] == 'shuffle'
 
 
 def test_save_resolves_keys_to_tracks(store, caplog):
@@ -156,24 +167,19 @@ def test_save_resolves_keys_to_tracks(store, caplog):
     r = c.post("/clusters/save", data={"name": "My Cluster", "keep_keys": json.dumps(keep),
                                        "central_keys": "[]"})
     assert r.status_code == 200
-    assert len(fc.created) == 1
-    ytm, title, _ = fc.created[0]
-    playlist, = store.playlists.get_playlists()
-    assert f'data-generated-playlist="{ytm}"' in r.text
+    playlist, videos = _saved_playlist(store, fc)
+    assert f'data-generated-playlist="{playlist.id}"' in r.text
     assert f'window.location.assign("/playlist/{playlist.id}")' in r.text
     assert r.headers['HX-Trigger'] == 'cluster-saved'
     # a cluster now saves with its own 'cluster' recipe (#15), so the title is versioned like any
     # generated mix ("My Cluster #1") and its recipe is persisted.
-    assert title == "My Cluster #1"
-    assert len(fc.added) == 1 and fc.added[0][0] == ytm
-    videos = fc.added[0][1]
+    assert playlist.title == "My Cluster #1"
     assert sorted(videos) == ["va", "vb"]
-    assert [track['videoId'] for track in fc.get_playlist(ytm)['tracks']] == videos
     assert playlist.track_count == 2
     assert [(track[0], track[1]) for track in store.playlists.get_playlist_tracks_with_meta(
         playlist.id)] == [(identity_key('Ta' if video == 'va' else 'Tb', 'Art'), video)
                          for video in videos]
-    assert store.playlist_recipes.get_recipe(ytm)["model"] == "cluster"
+    assert store.playlist_recipes.get_recipe(playlist.playlist_scope_id)["model"] == "cluster"
     assert 'verify_written_sequence' not in caplog.text
 
 
@@ -188,7 +194,8 @@ def test_save_always_folds_in_central_tracks(store):
 
     # The "Include central tracks" toggle is gone: central seed tracks are always folded into the save.
     c.post("/clusters/save", data={"name": "With Central", "keep_keys": keep, "central_keys": central})
-    assert "vc" in fc.added[0][1]
+    _, videos = _saved_playlist(store, fc)
+    assert "vc" in videos
 
 
 @pytest.mark.parametrize('journey, order', [
@@ -205,9 +212,9 @@ def test_save_applies_era_direction_to_two_discoveries(store, journey, order):
         'central_keys': '[]', 'journey': journey,
     })
     assert response.headers['HX-Trigger'] == 'cluster-saved'
-    playlist_id, written = provider.added[0]
+    playlist, written = _saved_playlist(store, provider)
     assert written == order
-    assert store.playlist_recipes.get_recipe(playlist_id)['journey'] == journey
+    assert store.playlist_recipes.get_recipe(playlist.playlist_scope_id)['journey'] == journey
 
 
 def test_save_spaces_canonical_credits_on_discoveries(store):
@@ -224,7 +231,7 @@ def test_save_spaces_canonical_credits_on_discoveries(store):
         'central_keys': '[]', 'journey': 'shuffle',
     })
     assert response.headers['HX-Trigger'] == 'cluster-saved'
-    _, written = provider.added[0]
+    _, written = _saved_playlist(store, provider)
     assert set(written) == set(keys)
     assert written[1] == 'separator'
 
@@ -236,8 +243,7 @@ def test_save_rejects_empty(store):
 
 
 def test_save_persists_canvas_for_reopen(store, caplog):
-    """#48: a successful save stashes the full canvas keyed by the new playlist's ytm, and
-    /clusters/state/<ytm> returns it verbatim so the cluster can be reopened and regrown."""
+    """A saved playlist retains its full canvas for reopening and regrowing."""
     c, fc = _save_client(store, catalog={
         'va': _track('va', 'Ta', 'Art', set_video_id='set-va')})
     store.tracks.upsert_track("va", "Ta", "Art", None, None)
@@ -246,21 +252,18 @@ def test_save_persists_canvas_for_reopen(store, caplog):
     r = c.post("/clusters/save", data={"name": "Reopenable", "keep_keys": keep,
                                        "central_keys": "[]", "state": state})
     assert r.status_code == 200
-    assert len(fc.created) == 1
-    ytm = fc.created[0][0]
-    playlist, = store.playlists.get_playlists()
-    assert f'data-generated-playlist="{ytm}"' in r.text
+    playlist, videos = _saved_playlist(store, fc)
+    assert f'data-generated-playlist="{playlist.id}"' in r.text
     assert f'window.location.assign("/playlist/{playlist.id}")' in r.text
     assert r.headers['HX-Trigger'] == 'cluster-saved'
-    assert fc.created[0][1] == 'Reopenable #1'
-    assert fc.added == [(ytm, ['va'])]
-    assert [track['videoId'] for track in fc.get_playlist(ytm)['tracks']] == ['va']
+    assert playlist.title == 'Reopenable #1'
+    assert videos == ['va']
     assert playlist.track_count == 1
     assert [(track[0], track[1]) for track in store.playlists.get_playlist_tracks_with_meta(
         playlist.id)] == [(identity_key('Ta', 'Art'), 'va')]
-    assert store.playlist_recipes.get_recipe(ytm)['model'] == 'cluster'
+    assert store.playlist_recipes.get_recipe(playlist.playlist_scope_id)['model'] == 'cluster'
     assert 'verify_written_sequence' not in caplog.text
-    got = c.get(f"/clusters/state/{ytm}")
+    got = c.get(f"/clusters/state/{playlist.playlist_scope_id}")
     assert got.status_code == 200 and got.json() == json.loads(state)
 
 
@@ -276,4 +279,5 @@ def test_save_without_state_stores_no_canvas(store):
     store.tracks.upsert_track("va", "Ta", "Art", None, None)
     keep = json.dumps([identity_key("Ta", "Art")])
     c.post("/clusters/save", data={"name": "NoCanvas", "keep_keys": keep, "central_keys": "[]"})
-    assert c.get(f"/clusters/state/{fc.created[0][0]}").status_code == 404
+    playlist, _ = _saved_playlist(store, fc)
+    assert c.get(f"/clusters/state/{playlist.playlist_scope_id}").status_code == 404

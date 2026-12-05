@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from yt_playlist.rec import actions
 from yt_playlist.rec.actions import CLEANUP_SURFACE
+from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient, _track
 from tests.template_support import playlist_rows
@@ -51,6 +52,11 @@ def test_delete_removes_and_refreshes(store, monkeypatch, tmp_path):
 
     r = c.post("/playlists/delete", data={"ids": str(a)})
     assert _refreshes(r)
+    assert store.playlists.get_playlist(a) is not None
+    assert "PLA" in store.playlists.get_hidden_playlists()
+    assert fc.deleted == []
+    [action_id] = queued_playlist_deletions(store)
+    run_playlist_delete(store, action_id, {iid: fc}, 1.0)
     assert store.playlists.get_playlist(a) is None and fc.deleted == ["PLA"]
 
 
@@ -69,11 +75,18 @@ def test_delete_refreshes_cached_cleanup_summary(store, monkeypatch, tmp_path):
     assert store.rec_proposals.get_proposals(CLEANUP_SURFACE)["count"] == 2      # both dupes pending
     fc = FakeClient(tracks={"PLA": [_track(f"v{i}", f"S{i}", "X") for i in range(4)]})
     c = _client(store, lambda: {iid: fc})
+    scheduled = []
+    monkeypatch.setattr(c.app.state.ctx.rec_worker, "trigger_cleanup_refresh", lambda: scheduled.append("cleanup"))
 
     r = c.post("/playlists/delete", data={"ids": str(a)})
     assert _refreshes(r)
-    assert store.playlists.get_playlist(a) is None
+    assert scheduled == ["cleanup"]
+    assert "PLA" in store.playlists.get_hidden_playlists()
+    actions.refresh_cleanup(store, 1.0)  # the scheduled background projection
     assert store.rec_proposals.get_proposals(CLEANUP_SURFACE)["count"] == 0      # survivor is no longer a dupe
+    [action_id] = queued_playlist_deletions(store)
+    run_playlist_delete(store, action_id, {iid: fc}, 1.0)
+    assert store.playlists.get_playlist(a) is None
 
 
 def test_delete_hides_system_playlist_and_refreshes(store, monkeypatch, tmp_path):
@@ -103,6 +116,18 @@ def test_copy_creates_playlist_and_refreshes(store, monkeypatch, tmp_path):
     assert _refreshes(r)
     copied = next(p for p in store.playlists.get_playlists() if p.title == "Rock Copy")
     assert copied.thumbnail == "https://example.com/song.jpg"
+    action = next(a for a in store.actions.get_actions() if a.kind == "copy_playlist")
+    log = c.get("/actions")
+    assert log.status_code == 200
+    assert 'copied “Rock” to “Rock Copy”' in log.text
+    assert f'action="/undo/{action.id}"' in log.text
+    # The existing Action Log control must undo the saved local copy without
+    # waiting for a mirror or deleting anything from the source playlist.
+    assert c.post(f"/undo/{action.id}").status_code == 200
+    assert store.actions.get_action(action.id).status == "undone"
+    assert store.playlists.get_playlist(copied.id) is None
+    assert store.playlists.get_playlist(a).track_count == 2
+    assert not fc.created and not fc.deleted
 
 
 def test_copy_merge_unions_tracks_and_refreshes(store, monkeypatch, tmp_path):
@@ -137,7 +162,7 @@ def test_copy_into_appends_union_skipping_dupes(store, monkeypatch, tmp_path):
     r = c.post("/playlists/copy-into", data={"ids": str(src), "target": str(dst)})
     assert _refreshes(r)
     assert store.playlists.get_playlist_track_ids(dst) == [t[1], t[0], t[2]]   # existing kept, v0/v2 appended
-    assert fc.added == [("PLB", ["v0", "v2"])]                       # v1 skipped (already present)
+    assert fc.added == []  # the mirror follows the local edit in background
 
 
 def test_copy_into_requires_a_destination(store):
@@ -161,7 +186,7 @@ def test_copy_into_rejects_system_target(store, monkeypatch, tmp_path):
     assert r.status_code == 422 and "regular playlist" in r.text.lower()
 
 
-def test_copy_into_rejects_cross_account_target(store, monkeypatch, tmp_path):
+def test_copy_into_cross_account_target_preserves_local_copy(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     a = store.accounts.upsert_account("main", None, True)
     b = store.accounts.upsert_account("alt", "BA", False)             # a second account
@@ -171,7 +196,8 @@ def test_copy_into_rejects_cross_account_target(store, monkeypatch, tmp_path):
     c = _client(store, lambda: {a: FakeClient(), b: FakeClient()})
 
     r = c.post("/playlists/copy-into", data={"ids": str(src), "target": str(dst)})
-    assert r.status_code == 422 and "same account" in r.text.lower()    # cross-account add refused
+    assert _refreshes(r)
+    assert store.playlists.get_playlist_track_ids(dst) == store.playlists.get_playlist_track_ids(src)
 
 
 def test_promote_moves_playlist_out_of_generated(store):
@@ -222,11 +248,8 @@ def test_playlist_rows_use_song_artwork_when_no_cover_is_available(
     subjects = [('none', 'No art', None), ('blank', 'Blank art', ''),
                 ('a', 'First art', first), ('b', 'Second art', second)]
     seed_publication_subjects(store, [dict(key=title.lower() + '|artist', video_id=video,
-        title=title, artist='Artist') for video, title, _thumbnail in subjects])
-    with store.conn:
-        store.conn.executemany('UPDATE track_sources SET thumbnail=? WHERE video_id=?',
-                               [(thumbnail, video) for video, _title, thumbnail in subjects])
-    entries = dict(store.conn.execute('SELECT video_id,id FROM track_sources'))
+        title=title, artist='Artist', thumbnail=thumbnail) for video, title, thumbnail in subjects])
+    entries = store.tracks.track_ids_for_videos(video for video, _title, _thumbnail in subjects)
     no_art, blank_art, a, b = [entries[video] for video, _title, _thumbnail in subjects]
     playlists = {}
     for ytm, thumbnail in (("new", None), ("generated", ""), ("covered", cover), ("empty", None)):
@@ -362,11 +385,15 @@ def test_generated_only_does_not_show_main_table_group_controls(store):
     assert 'class="gen-grp-head"' in html and 'class="playlist-shortcut"' in html
     assert "Generated playlists" in html and "Collapse generated playlists" in html
     assert ">Activity<span" in html and 'class="pl-activity"' in html
+    notice = html.split('class="section-note gen-gc-note"', 1)[1].split('</p>', 1)[0]
+    assert 'Cleanup removes generated playlists here and on YouTube' in notice
+    assert 'use <strong>Promote to library</strong> to keep them.' in notice
+    assert 'undo' not in notice.lower() and 'href="/actions"' not in notice
 
 
 def test_waterfall_registry_includes_all_providers():
     from yt_playlist.providers import waterfall
     # the waterfall harness can dispatch to every provider, each exposing the probe interface
-    assert set(waterfall.REGISTRY) == {"musicbrainz", "lastfm", "discogs", "deezer", "acousticbrainz"}
+    assert set(waterfall.REGISTRY) == {"musicbrainz", "lastfm", "discogs", "deezer", "acousticbrainz", "wikidata", "itunes"}
     for mod in waterfall.REGISTRY.values():
         assert hasattr(mod, "probe") and hasattr(mod, "available")

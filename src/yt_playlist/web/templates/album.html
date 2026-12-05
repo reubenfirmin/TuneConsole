@@ -26,18 +26,32 @@
   <div class="pl-headmain">
     <h1>{{ album.title }}</h1>
     <p class="pl-stats">
-      {# A compilation upload has no single album artist, so YouTube returns none: an empty amber
+      {# A privately owned compilation has no single album artist, so YouTube returns none: an empty amber
          pill in the header is worse than no pill. #}
-      {% if album.artist %}{{ artist_credit(dict(album, browse=browse_id), 'album-artist', album=true) }}{% endif %}
+      {% if artist_href %}<a class="album-artist" href="{{ artist_href }}">{{ album.artist }}</a>
+      {% elif album.artist %}{{ artist_credit(dict(album, browse=browse_id), 'album-artist', album=true) }}{% endif %}
       {% if album.year %}<span class="stat">{{ album.year }}</span>{% endif %}
       <span class="stat"><strong>{{ album.tracks|length }}</strong>&nbsp;track{{ '' if album.tracks|length == 1 else 's' }}</span>
     </p>
     <div class="pl-actions">
       {% include '_partials/album_controls.html' %}
+      {% if can_share %}
+      <button type="button" class="btn-ghost album-share-button" data-album-share
+              data-share-url="/album/{{ browse_id }}/share.txt" data-share-name="{{ album.title }}.txt"
+              aria-controls="album-share-status" title="Download one song URL per line as a .txt">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor"
+             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+          <line x1="8.6" y1="10.7" x2="15.4" y2="6.3"/><line x1="8.6" y1="13.3" x2="15.4" y2="17.7"/>
+        </svg>
+        <span>Share album</span>
+      </button>
+      {% endif %}
     </div>
+    <p id="album-share-status" class="album-share-status" role="status" aria-live="polite"></p>
   </div>
   {# Enrichment runs over the album's tracks once they're folded into the library, which happens when
-     you save it (or immediately, if it's your own upload), so the icons are always shown (parity
+     you save it (or immediately, if it's your privately owned release), so the icons are always shown (parity
      with playlists) but disabled until the album is in your library. #}
   <div class="head-tools" x-data="{ cpOpen: false, cpName: {{ album.title|tojson|forceescape }}, cpOutcome: '' }"
        @app-page-leaving.window="if ($event.detail.state &amp;&amp; cpOpen) $event.detail.state.albumPlaylistDraft = { browse: {{ browse_id|tojson|forceescape }}, name: cpName, outcome: cpOutcome }"
@@ -74,14 +88,6 @@
         </div>
       </div>
     </template>
-    <a class="head-icon" href="/album/{{ browse_id }}/share.txt" download="{{ album.title }}.txt"
-       title="Share: download one song URL per line as a .txt" aria-label="Share album">
-      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor"
-           stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
-        <line x1="8.6" y1="10.7" x2="15.4" y2="6.3"/><line x1="8.6" y1="13.3" x2="15.4" y2="17.7"/>
-      </svg>
-    </a>
     <button type="button" class="head-icon" :class="{ on: running }"
             @click="start()" :disabled="running{% if not in_library %} || true{% endif %}"
             {# A bare & here on purpose: this string is inside {{ }}, so Jinja escapes it to &amp;
@@ -133,6 +139,6 @@
 </div>
 {% endif %}
 {% endblock %}
-{% block page_styles %}
-<link rel="stylesheet" href="/static/album-choices.css?v={{ asset_v }}">
+{% block page_assets %}
+<script defer src="/static/album-share.js?v={{ asset_v }}"></script>
 {% endblock %}

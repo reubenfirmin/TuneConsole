@@ -9,6 +9,27 @@ from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient, _track
 from tests.web_support import _client
 from tests.web_consumer_support import install_routes, route_schema, route_store
+
+
+def test_cleanup_distinguishes_unsynced_from_caught_up(route_store, monkeypatch):
+    install_routes(monkeypatch, 'cleanup')
+    store = route_store
+    c = _client(store, lambda: {})
+    new_library = c.get('/cleanup').text
+    assert 'Sync your playlists to check for duplicates and overlaps.' in new_library
+    assert 'id="cleanup-clear-title"' not in new_library
+    assert 'aria-label="Cleanup sections"' not in new_library
+    account = store.accounts.upsert_account('main', None, True)
+    playlist = store.playlists.upsert_playlist(account, 'PLKEPT', 'Kept playlist', 0, 'h', 1.)
+    assert 'id="empty"' in c.get('/cleanup').text
+    provider_id = store.playlists.get_playlist(playlist).playlist_scope_id
+    assert c.post('/cleanup/ignore', data={'ytm': provider_id, 'category': 'empty'}).status_code == 200
+    reviewed = c.get('/cleanup').text
+    assert '<h2 id="cleanup-clear-title">No cleanup suggestions</h2>' in reviewed
+    assert 'id="empty"' not in reviewed and 'id="overlaps"' not in reviewed
+    assert '<summary>Skipped cleanup suggestions</summary>' in reviewed
+
+
 def test_dupe_detail_renders(store):
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PLA", "A", 1, "h", 1.0)
@@ -39,9 +60,9 @@ def test_overlap_suppress_and_unsuppress(store):
     r = c.post("/overlaps/suppress", data={"a": "PLFAV", "b": "PLSML"})
     assert r.status_code == 200 and r.headers.get("hx-refresh") == "true"   # pair -> Hidden, recompute
     # check the section header specifically (other copy may mention "hidden")
-    assert 'Hidden overlaps <span class="count">' in c.get("/cleanup").text
+    assert '<summary>Hidden overlaps</summary>' in c.get("/cleanup").text
     c.post("/overlaps/unsuppress", data={"a": "PLSML", "b": "PLFAV"})
-    assert 'Hidden overlaps <span class="count">' not in c.get("/cleanup").text
+    assert '<summary>Hidden overlaps</summary>' not in c.get("/cleanup").text
 
 
 def test_overlaps_suppress_many(store):
@@ -188,16 +209,14 @@ def test_overlap_ignore_excludes_playlist(route_store, monkeypatch):
     t1 = store.tracks.upsert_track("v1", "S1", "X", None, 1); t2 = store.tracks.upsert_track("v2", "S2", "X", None, 1)
     store.playlists.set_playlist_tracks(fav, [t1, t2]); store.playlists.set_playlist_tracks(a, [t1]); store.playlists.set_playlist_tracks(b, [t2])
     c = _client(store, lambda: {iid: FakeClient()})
-    assert "Big Mixtape" in c.get("/cleanup").text                       # overlaps present
+    assert 'data-section="overlaps"' in c.get("/cleanup").text
     r = c.post("/overlaps/ignore", data={"ytm": "PLFAV"})
     assert r.status_code == 200 and r.headers.get("hx-refresh") == "true"
     body = c.get("/cleanup").text
-    # overlaps card spans from its header to the next section header
-    overlaps_card = body.split('id="overlaps"')[1].split('<h2 class="section')[0]
-    assert "Big Mixtape" not in overlaps_card                     # gone from overlaps table
+    assert 'data-section="overlaps"' not in body
     assert "Playlists excluded from overlap checks" in body
     c.post("/overlaps/unignore", data={"ytm": "PLFAV"}, follow_redirects=False)
-    assert "Big Mixtape" in c.get("/cleanup").text                       # back
+    assert 'data-section="overlaps"' in c.get("/cleanup").text
 
 def test_system_playlist_excluded_from_overlaps(store):
     from yt_playlist.library.analysis import find_overlaps, prepare_cleanup

@@ -10,6 +10,17 @@ from yt_playlist.web import radio_session
 from yt_playlist.web.radio_session import PlaylistRadio
 
 
+def run_monitor(controller, session, *, before_turn=None):
+    """Drive the production iterator with controlled observations, without a clock wait."""
+    steps = controller._monitor(session)
+    try:
+        for delay in steps:
+            if before_turn is not None:
+                before_turn(delay)
+    finally:
+        steps.close()
+
+
 @pytest.fixture
 def controlled_radio_checkpoints(monkeypatch):
     """Supply checkpoint storage beneath actual session encoding and journaling.
@@ -33,7 +44,7 @@ def control_radio_checkpoints(monkeypatch):
         state = json.loads(saves[-1])
         return state, (state['episode_id'], len(saves))
 
-    def save(controller, encoded, *, expected, predecessor=None):
+    def save(controller, encoded, *, expected):
         saves.append(encoded)
         return json.loads(encoded)['episode_id'], len(saves)
 
@@ -157,7 +168,12 @@ def poc(monkeypatch, store):
 
 @contextmanager
 def radio_controller(monkeypatch, store, pool):
-    """Exercise the real controller with explicit catalog inputs and playlist I/O."""
+    """Exercise installed native Radio sessions and their recovery protocol.
+
+    New recording-based launches are covered by test_radio_recordings. These
+    fixtures deliberately establish the older native session format so its
+    continuing writes and recovery remain covered until that format is retired.
+    """
     remote, frames, workers = Playlist(), [], []
     try:
         identity = store.accounts.get_master_account().id
@@ -184,7 +200,7 @@ def radio_controller(monkeypatch, store, pool):
                              current_playback_intent=ownership.current_playback_intent,
                              send_control=send_control, requests=[], native_ids=[], auto_adopt=True)
 
-    async def request_control(frame):
+    def request_control(frame):
         bridge.requests.append(frame)
         player = dict(bridge.now_playing or {})
         video = player.get("video_id")
@@ -203,12 +219,56 @@ def radio_controller(monkeypatch, store, pool):
             "native": {"available": True, "videoIds": native},
             "refresh": "requested" if frame["refresh"] else "not requested"})
 
-    bridge.request_control = request_control
+    bridge.request_control_sync = request_control
     ctx = SimpleNamespace(bridge=bridge, store=store,
                           now_fn=lambda: 1234.0, client_provider=lambda: {identity: remote})
     controller = PlaylistRadio(ctx)
     ctx.radio = controller
-    monkeypatch.setattr(controller.work, "start_thread", lambda *args, **kw: workers.append((args, kw)))
+    controllers = [controller]
+    initialize = PlaylistRadio.__init__
+
+    def restored_initialize(self, context):
+        initialize(self, context)
+        if context is ctx:
+            controllers.append(self)
+
+    monkeypatch.setattr(PlaylistRadio, '__init__', restored_initialize)
+    def native_start(self, seed_video_id=None, local_date=None, menu_id=None, *, playlist_id=None,
+                     intent=None, launch=None, recording_key=None, seed_playback_id=None):
+        from contextlib import nullcontext
+        from yt_playlist.core.activity import WorkClosing
+        # The browser sends canonical recording keys. This fixture exercises
+        # native recovery, so translate only its offered recordings to videos.
+        if recording_key is not None and seed_video_id is None:
+            seed_video_id = next((track['video_id'] for track in pool if track['key'] == recording_key), None)
+        with (nullcontext(launch) if launch is not None else self.launch_request()) as launch:
+            if launch.recover_seeded:
+                return self.recover_seeded_start(launch, intent)
+            if launch.replay:
+                return self.replay_start(launch)
+            if intent is None and not launch.cancelled.is_set():
+                intent = self.ctx.bridge.begin_playback_intent()
+            try:
+                return self._start(seed_video_id, local_date, menu_id, playlist_id=playlist_id,
+                                   intent=intent, launch=launch)
+            except WorkClosing:
+                launch.cancelled.set()
+                return {'ok': False, 'reason': 'Stopped during start.', **self.status()}
+    monkeypatch.setattr(PlaylistRadio, 'start', native_start)
+    monkeypatch.setattr(controller.work, "start_worker", lambda *args, **kw: workers.append((args, kw)))
+    schedule = controller.work.schedule
+
+    def hold_monitor(name, target, **kwargs):
+        if name.startswith('radio-session-'):
+            # Wake advances the existing named turn; it does not start another
+            # monitor. Match the production coordinator's coalescing here.
+            if any(options.get('name') == name for _, options in workers):
+                return
+            workers.append(((target,), {'name': name, 'args': (), **kwargs}))
+            return
+        return schedule(name, target, **kwargs)
+
+    monkeypatch.setattr(controller.work, 'schedule', hold_monitor)
     class Candidates:
         def __init__(self, store, now, tuning=None, *, now_source=None, initial_queue=False):
             self.store = store
@@ -220,7 +280,6 @@ def radio_controller(monkeypatch, store, pool):
             self.now_posterior, self.now_gain = {}, 0.
             self.by_video = {t["video_id"]: t for t in pool}
             self.by_key = {t["key"]: t for t in pool}
-            self.fingerprint = "fixed-test-candidates"
             self.modes = {}
             self.refresh_exclusions(now)
 
@@ -256,10 +315,11 @@ def radio_controller(monkeypatch, store, pool):
             return pool[:n]
 
         def next_track(self, history, *, target=None, feedback=None, excluded=(), current=None,
-                       destination=(), recipe=None, policy='upload', mix_position=None, reserved=()):
-            used = {t["video_id"] for t in history} | set(excluded)
+                       destination=(), recipe=None, policy='source', mix_position=None, reserved=()):
+            used = {t["key"] for t in history} | set(excluded)
             ordered = list(reversed(pool)) if self.tuning["comfort"] < .5 else pool
-            return next((t for t in ordered if t["video_id"] not in used and t['key'] not in self.blocked), None)
+            return next((t for t in ordered if t['key'] not in used and t.get('video_id') not in used
+                         and t['key'] not in self.blocked), None)
 
         def direction_anchor(self, history, anchors, *, excluded=(), feedback=None, mix_position=None):
             return self.next_track(history + anchors, excluded=excluded)
@@ -285,9 +345,16 @@ def radio_controller(monkeypatch, store, pool):
     # Fixture disposal is not an explicit user Stop. A restart may have
     # replaced this controller's checkpoint; do not persist its stale session.
     try:
-        controller.suspend()
+        for instance in controllers:
+            instance.suspend()
     finally:
-        controller.work.stop_executor()
+        # Restored controllers share this coordinator. Close their iterators
+        # before the Store fixture closes, including after failed assertions.
+        for instance in controllers:
+            controller.work.coordinator.call(instance.stop_workers)
+        controller.work.close_admission()
+        controller.work.coordinator.shutdown()
+        assert controller.work.coordinator.join(5)
 
 
 def play(controller, video, playlist="PLSESSION", **extra):

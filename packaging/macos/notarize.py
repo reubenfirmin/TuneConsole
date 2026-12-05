@@ -36,6 +36,13 @@ def verify_receipt(root, arch, sha256):
     return receipt["team_id"]
 
 
+def verify_receipts(root, checksums):
+    teams = {verify_receipt(root, arch, checksums[f"TuneConsole-macos-{arch}.dmg"])
+             for arch in ARCHITECTURES}
+    if len(teams) != 1:
+        raise ValueError("macOS downloads must be signed by the same Apple team")
+
+
 def execute(*args, timeout=60):
     completed = subprocess.run([str(arg) for arg in args], text=True, timeout=timeout,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

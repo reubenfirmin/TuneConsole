@@ -2,7 +2,7 @@ import pytest
 
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core.artists import ensure
+from yt_playlist.repos.artist_catalog import ensure
 
 
 @pytest.fixture(scope='module')
@@ -31,7 +31,7 @@ def _catalog(store, prefix, title, artist, count):
 
 
 def _legacy(store, wanted):
-    from yt_playlist.core.catalog_query import PLAYABLE_LIBRARY_SQL
+    from yt_playlist.repos.catalog_query import PLAYABLE_LIBRARY_SQL
 
     return [{"key": r["k"], "title": r["title"], "artist": r["artist"], "album": r["album"] or "",
              "video_id": r["vid"], "thumbnail": r["thumb"], "genre": r["genre"] or ""}
@@ -55,8 +55,9 @@ def test_artist_expansion_preserves_playable_representative_and_credits(store):
     expected = _legacy(store, guest)
     assert len(expected) == 1
     assert expected[0]["video_id"] == "b"
-    assert store.rec_query.tracks_by_artists(["Guest", "First", "unknown"]) == expected
-    assert store.rec_query.tracks_by_artists([guest]) == expected
+    assert store.rec_query.tracks_by_artists(["Guest", "First", "unknown"]) == [
+        {**expected[0], 'recording_id': recording}]
+    assert store.rec_query.tracks_by_artists([guest]) == [{**expected[0], 'recording_id': recording}]
     assert store.rec_query.tracks_by_artists([]) == []
     assert store.rec_query.tracks_by_artists(["unknown"]) == []
 
@@ -91,22 +92,27 @@ def test_artist_expansion_work_is_bounded_by_requested_catalog(store):
     assert after == before
     assert large <= small * 2 + 500
     credits = [step for step in plan if 'ix_entry_artist_subject (artist_id=?)' in step]
-    sources = [step for step in plan if '(recording_id=?)' in step
-               and ('ix_entries_recording' in step or 'ix_youtube_recording' in step)]
+    sources = [step for step in plan if 'SEARCH s USING INTEGER PRIMARY KEY (rowid=?)' in step]
     assert credits, '\n'.join(plan)
     assert sources, '\n'.join(plan)
     indexes = credits + sources
     print(f"Artist expansion: 8 matches, library 8 to 1508; VM steps {small} to {large}; indexes: {indexes}")
 
 
-def test_many_requested_artists_deduplicate_across_batches(store):
+def test_many_requested_artists_use_one_query_and_deduplicate_recordings(store):
     credits = [{"name": f"Credit {i}"} for i in range(401)]
-    # Put this recording's two credits in different 400-artist query batches.
     # The remaining artists are real lookup subjects, not an oversized credit.
     for credit in credits:
         store.artists.ensure_artist(credit['name'])
     store.tracks.upsert_track("shared", "Collaboration", "Credit 0", "Album", 200,
                              credits=[credits[0], credits[-1]])
-    rows = store.rec_query.tracks_by_artists([c["name"] for c in credits])
+    statements = []
+    with store.read_snapshot() as snapshot:
+        snapshot.store.conn.set_trace_callback(statements.append)
+        try:
+            rows = snapshot.store.rec_query.tracks_by_artists([c['name'] for c in credits])
+        finally:
+            snapshot.store.conn.set_trace_callback(None)
     assert len(rows) == 1
     assert rows[0]["video_id"] == "shared"
+    assert sum('WITH credited AS MATERIALIZED' in sql for sql in statements) == 1

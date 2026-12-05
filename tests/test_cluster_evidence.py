@@ -14,9 +14,9 @@ from tests.test_connection_explain import _playlist, _track
 
 def test_evidence_detaches_all_values_and_presentation_from_sqlite(store):
     iid, _ = _seed_library(store)
-    child = _track(store, 'Child', 'Artist', genre='techno', year='1991')
-    path = _track(store, 'Parent', 'Other', genre='techno', year='1999')
-    _playlist(store, iid, 'Evidence', [child, path])
+    child, child_entry = _track(store, 'Child', 'Artist', genre='techno', year='1991')
+    path, path_entry = _track(store, 'Parent', 'Other', genre='techno', year='1999')
+    _playlist(store, iid, 'Evidence', [child_entry, path_entry])
     evidence = store.cluster_evidence.connection(child, [path])
     matches = store.cluster_evidence.seed_matches('Ritmo')
 
@@ -64,14 +64,13 @@ def test_search_projection_preserves_kind_and_rank_order_without_mutating_seed_k
 
 def test_quarantine_and_explicit_adoption_agree_across_all_evidence_reads(store):
     iid, _ = _seed_library(store)
-    child = _track(store, 'Child', 'Artist')
-    path = _track(store, 'Parent', 'Other')
-    pid = _playlist(store, iid, 'Ritmo generated', [child, path], ytm='generated')
+    child, child_entry = _track(store, 'Child', 'Artist')
+    path, path_entry = _track(store, 'Parent', 'Other')
+    pid = _playlist(store, iid, 'Ritmo generated', [child_entry, path_entry], ytm='generated')
     # Add modelled tracks so search would find this playlist without quarantine.
-    seed_id = store.conn.execute("SELECT id FROM catalog_tracks WHERE title='Spektrum'").fetchone()[0]
-    store.playlists.set_playlist_tracks(pid, [seed_id, *[
-        store.conn.execute('SELECT id FROM catalog_tracks WHERE identity_key=?', (key,)).fetchone()[0]
-        for key in (child, path)]])
+    videos = ['r1', 'v_Child_Artist', 'v_Parent_Other']
+    entries = store.tracks.track_ids_for_videos(videos)
+    store.playlists.set_playlist_tracks(pid, [entries[video] for video in videos])
     store.playlists.mark_generated_playlist('generated')
     store.playlists.set_playlist_group('generated', 'Favorites')
 
@@ -87,9 +86,9 @@ def test_quarantine_and_explicit_adoption_agree_across_all_evidence_reads(store)
 
 def test_playlist_cap_is_strict_and_duplicate_path_tracks_do_not_inflate_counts(store):
     iid = store.accounts.upsert_account('main', None, True)
-    child = _track(store, 'Child', 'Artist')
-    path = _track(store, 'Parent', 'Other')
-    _playlist(store, iid, 'Small', [child, path])
+    child, child_entry = _track(store, 'Child', 'Artist')
+    path, path_entry = _track(store, 'Parent', 'Other')
+    _playlist(store, iid, 'Small', [child_entry, path_entry])
     assert store.cluster_evidence.connection(child, [path], max_playlist=1).playlists == ()
     evidence = store.cluster_evidence.connection(child, [child, path, path, ''], max_playlist=2)
     assert len(evidence.playlists) == 1
@@ -99,8 +98,8 @@ def test_playlist_cap_is_strict_and_duplicate_path_tracks_do_not_inflate_counts(
 def test_shared_album_and_same_account_day_are_grounded_separately(store):
     iid = store.accounts.upsert_account('main', None, True)
     other = store.accounts.upsert_account('other', None, False)
-    child = _track(store, 'Child', 'Artist', album='Album', album_browse_id='release')
-    path = _track(store, 'Parent', 'Artist', album='Album', album_browse_id='release')
+    child, _ = _track(store, 'Child', 'Artist', album='Album', album_browse_id='release')
+    path, _ = _track(store, 'Parent', 'Artist', album='Album', album_browse_id='release')
     store.history.record_history_plays(iid, 43200, [(child, 'Today')], source_timezone='UTC')
     store.history.record_history_plays(other, 43200, [(path, 'Today')], source_timezone='UTC')
     evidence = store.cluster_evidence.connection(child, [path])
@@ -118,9 +117,9 @@ def test_empty_normalized_query_has_no_matches(store, query):
 
 def test_evidence_repository_is_available_on_pinned_readers(store):
     iid, _ = _seed_library(store)
-    child = _track(store, 'Child', 'Artist')
-    path = _track(store, 'Parent', 'Other')
-    _playlist(store, iid, 'Evidence', [child, path])
+    child, child_entry = _track(store, 'Child', 'Artist')
+    path, path_entry = _track(store, 'Parent', 'Other')
+    _playlist(store, iid, 'Evidence', [child_entry, path_entry])
     with store.read_snapshot() as snapshot:
         evidence = snapshot.store.cluster_evidence.connection(child, [path])
         matches = snapshot.store.cluster_evidence.seed_matches('Ritmo')

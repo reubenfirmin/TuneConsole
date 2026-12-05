@@ -68,7 +68,8 @@ def _mini_suite(tmp_path):
     """Both controller and workers load the real plugins with an isolated lock."""
     repo = Path(__file__).resolve().parents[1]
     (tmp_path / "pytest.ini").write_text(
-        f"[pytest]\ntestpaths = tests\npythonpath = {repo}\naddopts = -p pytest_coverage_guard\n")
+        f"[pytest]\ntestpaths = tests\npythonpath = {repo}\n"
+        "addopts = -p pytest_coverage_guard -p no:tests.browser_fixtures -p no:doctest -p no:unittest\n")
     (tmp_path / "tests").mkdir()
     lock_path = tmp_path / "owner.lock"
     (tmp_path / "conftest.py").write_text(
@@ -367,6 +368,7 @@ import pytest_time_limit
 
 # Deadline accounting has independent owners. Install the actual monitor, then
 # deliver its real signal only after the parent observes both live SQL owners.
+pytest_time_limit.SessionLimit.protect_browser_transport = lambda self: None
 start_timer = pytest_time_limit.SessionLimit.start_timer
 def parent_gated_timer(self, delay, interval=0):
     start_timer(self, delay, interval)

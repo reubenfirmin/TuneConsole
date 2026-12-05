@@ -1,6 +1,6 @@
 """A retained Home read cannot hide newer listening or release membership."""
 import pytest
-from yt_playlist.core.albums import observe
+from yt_playlist.repos.album_catalog import observe
 
 
 @pytest.mark.parametrize('include_generated', [False, True])
@@ -21,12 +21,12 @@ def test_recency_reads_current_history_and_album_membership(file_backed_store, i
         return reader.collection.saved_albums_recency(
             browse_ids=['album'], include_generated=include_generated)
 
-    with store.read_view(tracked=True) as older:
+    with store.read_view() as older:
         assert read(older) == {'album': expected}
         store.history.record_history_plays(account, 172800, [key], source_timezone='UTC')
-        with store.read_view(tracked=True) as newer:
+        with store.read_view() as newer:
             assert read(newer) == {'album': expected + 86400}
         assert read(older) == {'album': expected + 86400}
     store.collection.remove_saved_album('album')
-    with store.read_view(tracked=True) as reader:
+    with store.read_view() as reader:
         assert read(reader) == {}

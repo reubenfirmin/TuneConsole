@@ -2,7 +2,7 @@
    {kind, title, rows:[{type,label,sub,href,thumbnail,external}]}. Note: section.rows (NOT
    .items: Jinja resolves `.items` to the dict method). #}
 {% from '_partials/song_affordances.html' import song_art, playlist_add %}
-{% from '_partials/playback_art.html' import playback_art %}
+{% from '_partials/thumbnails.html' import album_thumbnail, artist_thumbnail, playlist_thumbnail %}
 {% if sections %}
 <ul class="omni-list" aria-label="Search results">
   {% for s in sections %}
@@ -18,7 +18,9 @@
     </div>
     {% else %}
     <div class="omni-row" data-library-kind="{{ it.type }}">
-      {{ playback_art(it.thumbnail, it.label, it.play_url, it.type, album_browse=it.browse_id or '') }}
+      {% if it.type == 'artist' %}{{ artist_thumbnail(it.thumbnail, it.label) }}
+      {% elif it.type == 'album' %}{{ album_thumbnail(it.thumbnail, it.label, browse_id=it.browse_id or '', request=it.playback_request or none, url=it.play_url) }}
+      {% elif it.type == 'playlist' %}{{ playlist_thumbnail(it.thumbnail, it.label, request=it.playback_request or none, url=it.play_url) }}{% endif %}
       <a class="omni-text" href="{{ it.href }}"{% if it.external %} target="_blank" rel="noopener"{% endif %}>
         <span class="omni-label">{{ it.label }}</span>
         {% if it.sub %}<span class="omni-sub">{{ it.sub }}</span>{% endif %}

@@ -8,7 +8,7 @@
 <div{% if stale %} hx-get="/home/new-artists" hx-trigger="intersect once delay:3s" hx-swap="outerHTML"{% endif %}>
 <h2 class="section">New artists for you{% if stale %} <span class="refreshing">refreshing…</span>{% endif %}</h2>
 <p class="section-note">Artists connected to the music you save, play, and revisit.</p>
-<div class="tile-grid" id="new-artist-grid">
+<div class="tile-grid" id="new-artist-grid" data-discovery-offer="{{ discovery_offer_id|default('') }}">
   {% for a in artists %}
   {% set links = artist_links(a) %}
   {{ tile('artist', a.thumbnail, a.artist, none,

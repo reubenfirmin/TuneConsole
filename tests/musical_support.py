@@ -2,7 +2,7 @@
 from uuid import NAMESPACE_URL, uuid5
 
 from tests.recommendation_support import publish_bundles
-from yt_playlist.core.metadata_observations import MetadataObservation
+from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.rec import musical_preparation, musical_profiles
 from yt_playlist.rec.progressive import Budget, Preparation
 
@@ -55,33 +55,37 @@ def publish_intensities(store, values, now=1000):
     """Publish controlled completed profiles for tests of their consumers."""
     from yt_playlist.core.audio_vibe_contract import INTENSITY_ENERGIZE
 
-    rows = []
-    for key, intensity in values.items():
+    bodies = {}
+    for intensity in dict.fromkeys(values.values()):
         profile = musical_profiles.resolve([], overrides={'intensity': intensity})
-        rows.append((key, musical_profiles.canonical(profile), profile['version'],
-                     musical_profiles.digest(profile)))
+        bodies[intensity] = (musical_profiles.canonical(profile), profile['version'],
+                             musical_profiles.digest(profile))
+    rows = [(key, *bodies[intensity]) for key, intensity in values.items()]
     store.musical_profiles.publish_recordings(rows, now)
     publish_measured_vibes(store, INTENSITY_ENERGIZE, values, now)
 
 
 def publish_measured_vibes(store, vibe, values, now):
     """Record qualified measurements and the current fits consumed by serving."""
-    from yt_playlist.core import vibe_versions
+    from yt_playlist.repos import vibe_versions
     from yt_playlist.rec.vibe_recording_rules import version
 
+    if not values:
+        return
     with store.conn:
         measurement = store.conn.execute('SELECT coalesce(max(id),0)+1 FROM measurements').fetchone()[0]
-        stamp = version()
-        version_id = vibe_versions.intern(store.conn, stamp)
-        for index, (key, score) in enumerate(values.items()):
-            recording = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()[0]
-            identity = measurement + index
-            store.conn.execute('INSERT INTO measurements(id,recording_id,vibe,score,support,source,'
-                'model_version_id,input_digest,measured_at) VALUES (?,?,?,?,?,?,?,?,?)', (
-                identity, recording, vibe, score, 1., 'audio_measurement',
-                version_id, musical_profiles.digest([vibe, score, now]), now))
-            store.conn.execute('INSERT INTO recording_vibes(recording_id,vibe,score,support,source,measurement_id,'
-                'inputs_version_id) VALUES (?,?,?,?,?,?,?) ON CONFLICT(recording_id,vibe) DO UPDATE SET '
-                'score=excluded.score,support=excluded.support,source=excluded.source,measurement_id=excluded.measurement_id,'
-                'prediction_id=NULL,inputs_version_id=excluded.inputs_version_id',
-                (recording, vibe, score, 1., 'audio_measurement', identity, version_id))
+        version_id = vibe_versions.intern(store.conn, version())
+        marks = ','.join('?' for _ in values)
+        recordings = dict(store.conn.execute(
+            f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({marks})', tuple(values)))
+        scores = [(measurement + index, recordings[key], score) for index, (key, score) in enumerate(values.items())]
+        store.conn.executemany('INSERT INTO measurements(id,recording_id,vibe,score,support,source,'
+            "model_version_id,input_digest,measured_at) VALUES (?,?,?,?,1.,'audio_measurement',?,?,?)",
+            [(identity, recording, vibe, score, version_id, musical_profiles.digest([vibe, score, now]), now)
+             for identity, recording, score in scores])
+        store.conn.executemany('INSERT INTO recording_vibes(recording_id,vibe,score,support,source,measurement_id,'
+            "inputs_version_id) VALUES (?,?,?,1.,'audio_measurement',?,?) "
+            'ON CONFLICT(recording_id,vibe) DO UPDATE SET score=excluded.score,support=excluded.support,'
+            'source=excluded.source,measurement_id=excluded.measurement_id,prediction_id=NULL,'
+            'inputs_version_id=excluded.inputs_version_id',
+            [(recording, vibe, score, identity, version_id) for identity, recording, score in scores])

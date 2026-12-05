@@ -1,3 +1,7 @@
+from html import unescape
+import json
+import re
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +16,11 @@ def _client(store, now=1000.0):
                       base_url="http://127.0.0.1")
 
 
+def _chart_evidence(html):
+    return {group: {row['l']: row['v'] for row in json.loads(unescape(tip))['rows']}
+            for group, tip in re.findall(r'data-group="([^"]+)" data-tip="([^"]+)"', html)}
+
+
 def test_taste_shows_offered_and_picked(store):
     store.modes.replace_modes([
         {"mode_id": 1, "label": "house", "families": [["house", 1]],
@@ -23,12 +32,15 @@ def test_taste_shows_offered_and_picked(store):
     r = _client(store).get("/taste/panels/generated")
     assert r.status_code == 200
     assert "House" in r.text
-    assert "Offers" in r.text and "Selections" in r.text
+    assert "Mixes included" in r.text and "Mixes created" in r.text
+    assert "Older mix records · Last 90 days · 1 group" in r.text
     assert "50/100" in r.text     # Beta(2, 2), not a card appearance forecast
     assert "Estimated range" in r.text
-    assert "Dot position: choice score" in r.text
-    assert "Bar width: uncertainty" in r.text
-    assert "your saved genre weights are separate" in r.text
+    assert "middle 80%" in r.text
+    assert "Inclusion does not confirm that you saw the mix" in r.text
+    assert _chart_evidence(r.text)['1']['Mixes included'] == '2'
+    assert _chart_evidence(r.text)['1']['Mixes created'] == '1'
+    assert "choice-reading-key" not in r.text and "generation-calculation" not in r.text
 
 
 def _styles(store, count=3):
@@ -47,13 +59,16 @@ def test_overview_leaves_choice_score_calculation_in_generated_playlists(store):
         store.modes.log_pick(playlist, 1, now=100.0)
     client = _client(store)
     overview = client.get("/taste/panels/overview").text
-    assert "21 selections · 56 offers" in overview
-    assert "Still learning which groups to bring back" in overview
+    assert "Your mix preferences" in overview
+    assert "Choose a Mix Tape or On Air stream to see your choices here" in overview
+    assert "See all choices &amp; how they’re used" in overview
+    assert "21 selections · 56 offers" not in overview
     assert "38/100" not in overview and "assumed selection" not in overview
     generated = client.get("/taste/panels/generated").text
-    assert "21 selections from 56 offers" in generated
-    assert "38/100" in generated
-    assert "its bar spans" in generated
+    row = _chart_evidence(generated)['1']
+    assert row['Mixes created'] == '21' and row['Mixes included'] == '56'
+    assert row['Choice score'] == '38/100'
+    assert 'Estimated range' in row
 
 
 def test_choice_chart_uses_the_sampler_evidence_and_shows_uncertainty(store):
@@ -115,9 +130,13 @@ def test_overview_compares_supported_preferences_without_forecasting_menu_shares
     assert all(a["low"] > b["high"] for a in contrast["favored"]
                for b in contrast["less_supported"])
     html = _client(store).get("/taste/panels/overview").text
-    assert "Your choices favor" in html and "<h3>Over</h3>" in html
-    assert "30 selections · 100 offers" in html
-    assert "0 selections · 100 offers" in html
+    assert "Your mix preferences" in html
+    assert "Your choices favor" not in html
+    assert "30 selections · 100 offers" not in html
+    generated = _client(store).get("/taste/panels/generated").text
+    rows = _chart_evidence(generated)
+    assert rows['1']['Mixes created'] == '30' and rows['1']['Mixes included'] == '100'
+    assert rows['2']['Mixes created'] == '0' and rows['2']['Mixes included'] == '100'
     assert "Want a different direction?" not in html
     assert 'href="/#directions"' not in html
     assert "choice-chart-row" not in html and "/100" not in html
@@ -132,7 +151,7 @@ def test_choice_contrast_waits_when_preferences_overlap(store):
     evidence = choice_evidence(store)
     assert evidence["contrast"] is None
     html = _client(store).get("/taste/panels/overview").text
-    assert "There isn’t a clear preference to compare yet" in html
+    assert "Choose a Mix Tape or On Air stream to see your choices here" in html
     assert "Your choices favor" not in html
 
 

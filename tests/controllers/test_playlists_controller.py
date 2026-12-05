@@ -66,13 +66,14 @@ def test_cleanup_classifies_provider_types_and_retains_unique_recording_keys(pla
     assert result.excluded == {4}
 
 
-def test_snapshot_hashes_canonical_distinct_entries_before_sql_publication(playlists):
+def test_snapshot_preserves_occurrences_while_hashing_distinct_recordings(playlists):
     playlists.repository.playlist_revision.return_value = 7
     playlists.repository.snapshot_track_facts.return_value = [
         {'id': 8, 'identity_key': 'same'}, {'id': 8, 'identity_key': 'same'}, {'id': 9, 'identity_key': 'same'}]
-    playlists.publish_playlist_snapshot(3, 'remote', 'Title', [1, 8, 9], 10, expected_revision=7)
-    playlists.repository.publish_playlist_snapshot.assert_called_once_with(3, 'remote', 'Title', [8, 9], 10,
-        expected_revision=7, digest=content_hash(['same', 'same']), thumbnail=None, created_at=None)
+    playlists.publish_playlist_snapshot(3, 'remote', 'Title', [8, 8, 9], 10, expected_revision=7)
+    playlists.repository.publish_playlist_snapshot.assert_called_once_with(3, 'remote', 'Title', [8, 8, 9], 10,
+        expected_revision=7, digest=content_hash(['same', 'same']), thumbnail=None, created_at=None,
+        remote_items=None)
 
 
 def test_stale_snapshot_does_not_resolve_or_publish_membership(playlists):
@@ -105,12 +106,18 @@ def test_incremental_ingestion_requires_exact_prefix_and_no_unresolved_members(p
     assert [call.args[0] for call in playlists.tracks.upsert_track.call_args_list] == observed
 
 
-@pytest.mark.parametrize('tracks', [[{'video_id': ''}], [{'video_id': 'one'}, {'video_id': 'one'}]])
-def test_invalid_remote_sequence_does_not_partially_ingest_catalog(playlists, tracks):
-    with pytest.raises(ValueError, match='distinct playable uploads'):
-        playlists.publish_confirmed_tracks(4, 'Title', tracks, 10)
+def test_invalid_remote_sequence_does_not_partially_ingest_catalog(playlists):
+    with pytest.raises(ValueError, match='playable YouTube sources'):
+        playlists.publish_confirmed_tracks(4, 'Title', [{'video_id': ''}], 10)
     playlists.tracks.upsert_track.assert_not_called()
     playlists.repository.publish_confirmed.assert_not_called()
+
+
+def test_confirmed_remote_sequence_keeps_duplicate_occurrences(playlists):
+    playlists.tracks.upsert_track.side_effect = [8, 8]
+    playlists.tracks.identity_keys_for_videos.return_value = {'one': 'same'}
+    playlists.publish_confirmed_tracks(4, 'Title', [{'video_id': 'one'}, {'video_id': 'one'}], 10)
+    assert playlists.repository.publish_confirmed.call_args.args[2] == ['one', 'one']
 
 
 def test_failed_catalog_observation_does_not_publish_partial_playlist(playlists):

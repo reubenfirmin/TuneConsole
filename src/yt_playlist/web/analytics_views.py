@@ -39,6 +39,9 @@ def ticker(facts, dim):
 
     return {'axis_max': data['axis_max'], 'rows': [
         {**row, 'geo': candle_geometry(row, data['axis_max']), 'link': link(row['cat']),
+         'browse_id': facts['browse'].get(row['cat']) if dim == 'album' else None,
+         'album_id': int(row['cat'].removeprefix('@album:')) if dim == 'album' else None,
+         'playlist_id': facts['playlists'].get(row['cat']) if dim == 'playlist' else None,
          'thumbnail': facts['thumbnails'].get(row['cat']),
          'label': facts['labels'].get(row['cat'], row['cat'])}
         for row in [r for r in data['rows'] if r['high'] > 0][:100]]}

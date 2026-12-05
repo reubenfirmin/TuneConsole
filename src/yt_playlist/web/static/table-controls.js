@@ -1,12 +1,38 @@
-function rowSort(pid) {
+function rowSort(pid, editRevision = '') {
   // Generic click-to-sort for a static-row table; reorders <tr class="srow"> by data-<key>.
   // Numeric when both values parse as numbers, else locale string compare.
   // Also hosts playlist editing dialogs, invoked by the shared song menu.
   let alternateRequest = null;
+  let sourceRequest = null;
   return {
-    pid: pid, key: '', dir: 1,
+    pid: pid, editRevision, key: '', dir: 1,
+    selecting: false, selectedRows: {},
     _sortable: null,
-    destroy() { this.closeAlternates(); this._sortable?.destroy(); },
+    destroy() { this.closeAlternates(); this.closeSource(); this._sortable?.destroy(); },
+    beginSelection() {
+      this.selectedRows = {};
+      this.selecting = true;
+      this._sortable?.option('disabled', true);
+    },
+    cancelSelection() {
+      this.selecting = false;
+      this.selectedRows = {};
+      this._sortable?.option('disabled', this.key !== '');
+    },
+    selectTrack(index, checked) {
+      this.selectedRows = {...this.selectedRows, [index]: checked};
+    },
+    get selectedCount() { return Object.values(this.selectedRows).filter(Boolean).length; },
+    selectedTracks() {
+      return Array.from(this.$refs.body.querySelectorAll('tr.srow'))
+        .filter(row => this.selectedRows[row.dataset.playlistIndex])
+        .map(row => ({recording_id: Number(row.dataset.recordingId) || null,
+          video_id: row.dataset.vid || null, local_id: row.dataset.localId || null}));
+    },
+    runSelectedCommands() {
+      const tracks = this.selectedTracks();
+      if (tracks.length) this.$dispatch('command-run-open', {tracks});
+    },
     // alternate-versions modal
     altOpen: false, altLoading: false, altAdding: false, altTitle: '', altVid: '', altStatus: '', altHasResults: false,
     placementStatus: '',
@@ -14,7 +40,7 @@ function rowSort(pid) {
       if (!state) return;
       const results = document.querySelector('#alt-results');
       state.playlistEdits = {pid: this.pid, placement: this.placementStatus,
-        remove: this.rmOpen ? {vid: this.rmVid, title: this.rmTitle, status: this.rmErr} : null,
+        remove: this.rmOpen ? {vid: this.rmVid, occurrence: this.rmOccurrence, title: this.rmTitle, status: this.rmErr} : null,
         alternate: this.altOpen ? {vid: this.altVid, title: this.altTitle, status: this.altStatus,
           html: results?.innerHTML || '',
           checked: Array.from(results?.querySelectorAll('input[name="track"]:checked') || [], input => input.dataset.videoId)} : null};
@@ -22,10 +48,11 @@ function rowSort(pid) {
     restoreRecovery(state) {
       const saved = state?.playlistEdits;
       if (saved?.pid !== this.pid) return;
-      const exists = vid => !!this.$refs.body.querySelector(`tr.srow[data-vid="${CSS.escape(vid)}"]`);
+      const exists = (vid, occurrence) => !!this.$refs.body.querySelector(occurrence
+        ? `tr.srow[data-occurrence="${occurrence}"]` : `tr.srow[data-vid="${CSS.escape(vid)}"]`);
       this.placementStatus = saved.placement;
-      if (saved.remove && exists(saved.remove.vid)) {
-        this.rmVid = saved.remove.vid; this.rmTitle = saved.remove.title;
+      if (saved.remove && exists(saved.remove.vid, saved.remove.occurrence)) {
+        this.rmVid = saved.remove.vid; this.rmOccurrence = saved.remove.occurrence; this.rmTitle = saved.remove.title;
         this.rmErr = saved.remove.status; this.rmOpen = true;
       }
       if (saved.alternate && exists(saved.alternate.vid)) {
@@ -56,9 +83,10 @@ function rowSort(pid) {
       // A manual drag-reorder only makes sense in the playlist's TRUE order. Once a column sort is
       // applied, the on-screen order isn't canonical, so persisting a single drag would scramble the
       // real order. Disable dragging until the view is reloaded back to the default order.
-      if (this._sortable) this._sortable.option('disabled', this.key !== '');
+      if (this._sortable) this._sortable.option('disabled', this.selecting || this.key !== '');
     },
     ind(k) { return this.key === k ? (this.dir === 1 ? 'is-ascending' : 'is-descending') : ''; },
+
 
     // Only a successful read replaces results. Failed refreshes retain checked
     // versions, and an explicit retry owns a fresh bounded request.
@@ -124,8 +152,91 @@ function rowSort(pid) {
       this.altOpen = false; this.altLoading = false;
       alternateRequest?.abort(); alternateRequest = null;
     },
+
+    // The source picker edits the saved occurrence. A source ID used by an
+    // earlier Play request is not an exact pin unless the listener chose it.
+    sourceOpen: false, sourceLoading: false, sourceBusy: false, sourceMissing: false,
+    sourceHadChoice: false,
+    sourceTitle: '', sourceOccurrence: null, sourceRevision: '', sourceSelected: '',
+    sourceChoices: [], sourceStatus: '',
+    get sourceHasAvailable() { return this.sourceChoices.some(copy => copy.available); },
+    get sourceHasLocal() { return this.sourceChoices.some(copy => copy.available && copy.source === 'local'); },
+    get sourceHasYouTube() { return this.sourceChoices.some(copy => copy.available && copy.source === 'youtube'); },
+    get sourceCanSave() {
+      if (this.sourceLoading || !this.sourceSelected || this.sourceSelected === 'missing') return false;
+      if (this.sourceSelected === 'automatic') return this.sourceHasAvailable || this.sourceHadChoice;
+      if (this.sourceSelected === 'local') return this.sourceHasLocal;
+      if (this.sourceSelected === 'youtube') return this.sourceHasYouTube;
+      if (this.sourceSelected.startsWith('pin:')) {
+        const id = Number(this.sourceSelected.slice(4));
+        return this.sourceChoices.some(copy => copy.source_id === id && copy.available);
+      }
+      return false;
+    },
+    async chooseSource(_vid, title, occurrence) {
+      if (!occurrence || this.sourceBusy) return;
+      sourceRequest?.abort();
+      const controller = new AbortController();
+      sourceRequest = controller;
+      this.sourceOpen = true; this.sourceLoading = true;
+      this.sourceTitle = title; this.sourceOccurrence = occurrence;
+      this.sourceStatus = ''; this.sourceChoices = []; this.sourceSelected = '';
+      this.sourceMissing = false; this.sourceHadChoice = false;
+      try {
+        const response = await fetch(`/playlist/${this.pid}/source/${occurrence}`,
+          {signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])});
+        if (!response.ok) throw new Error('Source choices unavailable');
+        const data = await response.json();
+        if (controller !== sourceRequest || !this.sourceOpen) return;
+        this.sourceRevision = data.revision;
+        this.sourceChoices = data.sources;
+        this.sourceHadChoice = !!(data.pin || data.policy);
+        const pinned = data.sources.find(copy => copy.source_id === data.pin);
+        this.sourceMissing = !!(data.pin && !pinned?.available) ||
+          !!(data.policy && !data.sources.some(copy => copy.source === data.policy && copy.available));
+        this.sourceSelected = data.pin ? (pinned?.available ? `pin:${data.pin}` : 'missing') :
+          data.policy || 'automatic';
+      } catch (error) {
+        if (controller === sourceRequest && this.sourceOpen) {
+          console.debug('[Playlist source] choices unavailable', error);
+          this.sourceStatus = 'Could not check copies. Close and try again.';
+        }
+      } finally {
+        if (controller === sourceRequest) this.sourceLoading = false;
+      }
+    },
+    closeSource() {
+      if (this.sourceBusy) return;
+      this.sourceOpen = false;
+      sourceRequest?.abort(); sourceRequest = null;
+    },
+    async saveSource() {
+      if (this.sourceBusy || !this.sourceCanSave) return;
+      const occurrence = this.sourceOccurrence;
+      const choice = this.sourceSelected;
+      const body = new URLSearchParams({revision: this.sourceRevision,
+        policy: choice.startsWith('pin:') ? 'pin' : choice});
+      if (choice.startsWith('pin:')) body.set('pin', choice.slice(4));
+      this.sourceBusy = true; this.sourceStatus = '';
+      try {
+        const response = await fetch(`/playlist/${this.pid}/source/${occurrence}`, {
+          method: 'POST', body, signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) throw new Error('Source choice not confirmed');
+        window.location.reload();
+      } catch (error) {
+        console.debug('[Playlist source] save not confirmed', error);
+        // An uncertain write must be read back before another attempt. Reopen
+        // the picker to fetch the current saved choice and revision.
+        this.sourceSelected = 'missing';
+        this.sourceStatus = 'Choice not confirmed. Close and reopen to check it before trying again.';
+      } finally {
+        this.sourceBusy = false;
+      }
+    },
     alternateAdded(event) {
       this.altAdding = false;
+      if (event.detail.xhr.getResponseHeader('X-Playlist-Version-Conflict')) return;
       if (event.detail.xhr.status >= 200 && event.detail.xhr.status < 300) {
         this.altStatus = '';
         this.closeAlternates();
@@ -133,20 +244,21 @@ function rowSort(pid) {
     },
 
     // remove-track confirmation modal
-    rmOpen: false, rmBusy: false, rmErr: '', rmVid: '', rmTitle: '',
-    removeTrack(vid, title) {
-      this.rmVid = vid; this.rmTitle = title; this.rmErr = ''; this.rmOpen = true;
+    rmOpen: false, rmBusy: false, rmErr: '', rmVid: '', rmTitle: '', rmOccurrence: null,
+    removeTrack(vid, title, occurrence = null) {
+      this.rmVid = vid || ''; this.rmOccurrence = occurrence; this.rmTitle = title; this.rmErr = ''; this.rmOpen = true;
     },
     async confirmRemove() {
       if (this.rmBusy) return;
       this.rmBusy = true;
       this.rmErr = '';
-      const tr = document.querySelector(`tr.srow[data-vid="${CSS.escape(this.rmVid)}"]`);
+      const selector = this.rmOccurrence ? `[data-occurrence="${this.rmOccurrence}"]` : `[data-vid="${CSS.escape(this.rmVid)}"]`;
+      const tr = this.$refs.body.querySelector('tr.srow' + selector);
       // Only a confirmed success removes the row and closes this action. A
       // failed receipt leaves it open for the GET reconciliation owner.
       try {
         await htmx.ajax('POST', `/playlist/${this.pid}/remove-track`,
-          { source: this.$refs.removeSubmit, values: { video_id: this.rmVid }, target: tr, swap: 'outerHTML' });
+          { source: this.$refs.removeSubmit, values: { video_id: this.rmVid, occurrence_id: this.rmOccurrence || '' }, target: tr, swap: 'outerHTML' });
       } catch (e) { /* The request event retains the action's unresolved status. */ }
       finally { this.rmBusy = false; }
     },
@@ -163,7 +275,7 @@ function rowSort(pid) {
       this._sortable?.destroy();
       this._sortable = Sortable.create(tb, {
         handle: '.drag-handle',
-        disabled: this.key !== '',           // only draggable in the true (unsorted) order
+        disabled: this.selecting || this.key !== '', // only draggable in the true order outside selection
         draggable: 'tr.srow',
         animation: 160,
         // Native drag image (a faithful, full-width snapshot of the row) floats under the cursor.
@@ -180,7 +292,8 @@ function rowSort(pid) {
           // htmx persists the new order (no swap: the DOM is already reordered); on failure the
           // server replies HX-Refresh to reload and resync the true order.
           htmx.ajax('POST', `/playlist/${this.pid}/reorder`,
-            { values: { video_id: moved, before_video_id: beforeVid }, swap: 'none' });
+            { values: { video_id: moved, before_video_id: beforeVid,
+                occurrence_id: e.item.dataset.occurrence || '', before_occurrence_id: next?.dataset.occurrence || '' }, swap: 'none' });
         },
       });
     },

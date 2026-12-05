@@ -88,6 +88,8 @@ class RateLimiter:
         self._last_call = 0.0
 
     def wait(self, min_interval=None):
+        from yt_playlist.core.worker_coordinator import require_compute_phase
+        require_compute_phase()
         interval = self.min_interval if min_interval is None else min_interval
         with self._lock:
             delay = interval - (time.monotonic() - self._last_call)

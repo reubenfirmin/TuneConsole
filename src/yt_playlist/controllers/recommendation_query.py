@@ -143,8 +143,12 @@ class RecommendationQuery:
     def track_audio_features(self):
         return self.repository.track_audio_features()
 
-    def tracks_by_keys(self, keys):
-        return self._credited(self.repository.tracks_by_keys(keys))
+    def tracks_by_keys(self, keys, **options):
+        return self._credited(self.repository.tracks_by_keys(keys, **options))
+
+    def playback_sources_by_key(self, keys=None, *, source='all', track_length_limit=False):
+        maximum = self.eligibility.maximum_duration() if track_length_limit else None
+        return self.repository.playback_sources_by_key(keys, source=source, maximum_duration=maximum)
 
     def group_candidates(self, keys):
         return self._credited(self.repository.group_candidates(keys))

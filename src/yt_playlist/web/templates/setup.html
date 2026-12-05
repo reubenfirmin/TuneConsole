@@ -1,10 +1,8 @@
 {% extends "base.html" %}{% from "_macros.html" import banner %}{% block title %}Setup · TuneConsole{% endblock %}
-{% block page_class %}page-setup{% endblock %}
-{% block page_styles %}<link rel="stylesheet" href="/static/setup.css?v={{ asset_v }}">{% endblock %}
+{% block page_class %}page-tools-setup{% endblock %}
 {% block body %}
 <div class="page-head">
-  <h1>Set up TuneConsole</h1>
-  <p>Connect YouTube Music, choose where Home starts, and import your playlists and listening history.</p>
+  <h1>Setup</h1>
 </div>
 
 {% if error %}{% call banner('err') %}<strong>{{ error }}</strong>{% endcall %}{% endif %}
@@ -18,17 +16,30 @@
   </div>
 
   <div class="tabs" role="tablist">
-    <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'browser' }"
-            @click="tab = 'browser'" :aria-selected="tab === 'browser'">Pairing</button>
     <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'home' }"
             @click="tab = 'home'" :aria-selected="tab === 'home'">Home</button>
+    <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'browser' }"
+            @click="tab = 'browser'" :aria-selected="tab === 'browser'">Pairing</button>
     <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'enrichment' }"
             @click="tab = 'enrichment'" :aria-selected="tab === 'enrichment'">Enrichment</button>
     <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'import' }"
+            id="setup-import-tab" aria-controls="setup-import-panel"
             @click="tab = 'import'" :aria-selected="tab === 'import'">Import</button>
+    {% if local_folders is defined %}
+    <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'local-music' }"
+            id="setup-local-music-tab" aria-controls="setup-local-music-panel"
+            @click="tab = 'local-music'" :aria-selected="tab === 'local-music'">Local music</button>
+    {% endif %}
     <button type="button" class="tab-btn" role="tab" :class="{ active: tab === 'identities' }"
             @click="tab = 'identities'" :aria-selected="tab === 'identities'">Identities</button>
   </div>
+
+  {% if local_folders is defined %}
+  <div class="tab-panel" role="tabpanel" id="setup-local-music-panel" aria-labelledby="setup-local-music-tab"
+       x-show="tab === 'local-music'" x-cloak>
+    {% include "_partials/local_music_setup.html" %}
+  </div>
+  {% endif %}
 
   <div class="tab-panel" role="tabpanel" x-show="tab === 'home'" x-cloak>
     <section class="card" aria-labelledby="setup-home-title">
@@ -70,10 +81,7 @@
       <span class="connection-dot">&#9679;</span>
       <div>
         <strong x-text="connected ? 'Extension connected' : 'Extension not connected'"></strong>
-        <div class="section-note connection-copy"
-             x-text="connected
-               ? 'Music requests are authenticated live by your signed-in browser session. Your session cookies stay in the browser.'
-               : 'Open a signed-in music.youtube.com tab. Until the extension connects, the app cannot reach YouTube Music at all.'"></div>
+        <p x-show="!connected" class="section-note connection-copy">Open a signed-in music.youtube.com tab.</p>
       </div>
     </div>
     <div class="card" x-show="!connected" x-cloak>
@@ -101,13 +109,9 @@
           <a href="/privacy">privacy policy</a>). To revoke access, remove the extension or sign out of
           YouTube Music in the browser.</p>
       </details>
-      <p class="section-note">Install the TuneConsole extension and it connects automatically, there is
-        nothing to paste. Keep a <code class="mono">music.youtube.com</code> tab open while signed in.
-        The extension is recognized by its identity, so no other program can use this connection.</p>
-
       <div class="btn-row btn-row-spaced">
         <a class="btn btn-primary" href="https://chromewebstore.google.com/detail/opmmbolbdgdkphfocffpjpgmelkkjkcn"
-           target="_blank" rel="noopener">Get the extension {{ arrow_icon('external') }}</a>
+           target="_blank" rel="noopener">Get the extension</a>
       </div>
     </div>
   </div>
@@ -120,18 +124,40 @@
     </div>
   </div>
 
-  {# ── Tab 3: Local listening-history imports ─────────────────────────────────────────── #}
-  <div class="tab-panel" role="tabpanel" x-show="tab === 'import'" x-cloak>
-    <div class="card">
-      <h2 class="section section-flush">Import Spotify playlists and albums</h2>
+  <div class="tab-panel" role="tabpanel" id="setup-import-panel" aria-labelledby="setup-import-tab"
+       x-show="tab === 'import'" x-cloak>
+    <section class="card" aria-labelledby="setup-import-summary-title">
+      <h2 class="section section-flush" id="setup-import-summary-title">Previous imports</h2>
+      <div id="setup-import-summary" hx-get="/setup/import-summary"
+           hx-trigger="history-import-updated from:body" hx-swap="innerHTML" hx-sync="this:replace">
+        {% include '_partials/setup_import_summary.html' %}
+      </div>
+      {% for source, label in [('spotify', 'Spotify listening history'), ('takeout', 'YouTube listening history')] %}
+      <div id="setup-history-{{ source }}" class="setup-history-status" aria-label="{{ label }} progress"
+           hx-get="/import/history/status?source={{ source }}"
+           hx-trigger="every 1s [setupHistoryImportInProgress('{{ source }}')]"
+           hx-on::before-swap="this.dataset.wasActive = !!this.querySelector('[data-history-import-active]')"
+           hx-on::after-swap="if (this.dataset.wasActive === 'true' && !this.querySelector('[data-history-import-active]')) htmx.trigger(document.body, 'history-import-updated')">
+        {% with status=history_import_statuses[source] %}{% include '_partials/setup_history_progress.html' %}{% endwith %}
+      </div>
+      {% endfor %}
+      <label class="setup-import-label" for="setup-import-source">Import from</label>
+      <select id="setup-import-source" x-model="importSource">
+        <option value="">Choose a source</option>
+        <option value="spotify-library">Spotify playlists and albums</option>
+        <option value="spotify">Spotify listening history</option>
+        <option value="takeout">YouTube listening history (Google Takeout)</option>
+      </select>
+    </section>
+    <section class="card" aria-labelledby="setup-spotify-library-title" x-show="importSource === 'spotify-library'" x-cloak>
+      <h2 class="section section-flush" id="setup-spotify-library-title">Import Spotify playlists and albums</h2>
       <div id="spotify-library-import-block">
       {% if spotify_library_job and spotify_library_job.status in ('queued', 'running') %}
         {% with job=spotify_library_job %}{% include "_partials/spotify_library_status.html" %}{% endwith %}
+      {% elif spotify_library_selection %}
+        {% with parsed=spotify_library_selection.parsed, identities=spotify_library_selection.identities, selection_token=spotify_library_selection.selection_token %}{% include "_partials/spotify_library_select.html" %}{% endwith %}
       {% else %}
-      <p class="section-note">Upload Spotify’s <strong>Account Data</strong> zip to recreate your
-        playlists and save your albums in YouTube Music. TuneConsole matches songs and albums locally
-        through the YouTube Music identity you choose. Select playlists, preview song matches, then
-        confirm the transfer. Interrupted playlists resume when you retry the same export.</p>
+      <p class="section-note">Choose playlists and albums from your Spotify <strong>Account Data</strong> zip to import into YouTube Music. The results show what was added and what was already there.</p>
       <details class="advanced advanced-spaced">
         <summary>How to export</summary>
         <ul class="section-note takeout-steps">
@@ -139,96 +165,89 @@
             rel="noopener"><strong>Account Privacy</strong></a> page.</li>
           <li>Under <strong>Download your data</strong>, select <strong>Account data</strong> and
             submit the request. Spotify may ask you to confirm it by email.</li>
-          <li><strong>Be prepared to wait several days.</strong> Spotify does not create the download
-            immediately; it emails you when the Account Data zip is finally ready.</li>
-          <li>Download that zip and upload it here as-is. It should contain files such as
+          <li>Spotify emails the download link when the export is ready. This can take several days.</li>
+          <li>Download that zip and open it here as-is. It should contain files such as
             <code class="mono">Playlist1.json</code> and <code class="mono">YourLibrary.json</code>.
             Extended Streaming History and Technical Log Information are different packages.</li>
         </ul>
       </details>
-      <form hx-post="/import/spotify-library/v6" hx-target="#spotify-library-import-result"
+      <form hx-post="/import/spotify-library" hx-target="#spotify-library-import-result"
             hx-swap="innerHTML" hx-encoding="multipart/form-data" hx-disabled-elt="find button"
-            hx-on::response-error="document.getElementById('spotify-library-import-result').textContent = 'TuneConsole was updated while it was running. Restart TuneConsole, then try the import again.'">
-        <div class="takeout-file" x-data="{ fname: '' }">
-          <label class="btn-ghost btn-sm takeout-file-label">
+            x-data="{ fname: '' }"
+            hx-on::response-error="document.getElementById('spotify-library-import-result').textContent = 'Could not read the export. Choose the file to try again.'">
+        <div class="takeout-file">
+          <label class="btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
+                 @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
             Choose file
-            <input class="visually-hidden-file" type="file" name="file"
+            <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
                    accept=".zip,application/zip" required
                    @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
           </label>
-          <span class="section-note mono flush-margin" x-text="fname || 'no file selected'"></span>
+          <span class="setup-selected-file" x-show="fname" x-cloak>
+            <span class="mono" x-text="fname"></span>
+            <button type="button" class="setup-file-clear" aria-label="Clear selected file"
+                    @click="$refs.file.value = ''; fname = ''">×</button>
+          </span>
         </div>
-        <div class="btn-row btn-row-spaced">
+        <div class="btn-row btn-row-spaced" x-show="fname" x-cloak>
           <button type="submit" class="btn-primary btn-sm">Choose playlists and destination</button>
         </div>
+        <p class="setup-file-pending section-note" role="status">Opening the export. Stay here to choose what to import.</p>
       </form>
       <div id="spotify-library-import-result" class="section-note"></div>
-      {% if spotify_library_job %}
+      {% if spotify_library_job and spotify_library_job.status != 'done' %}
         {% with job=spotify_library_job %}{% include "_partials/spotify_library_status.html" %}{% endwith %}
       {% endif %}
       {% endif %}
       </div>
-    </div>
-    <div class="card">
-      <h2 class="section section-flush">Import Spotify listening history</h2>
+    </section>
+    <section class="card" aria-labelledby="setup-spotify-history-title" x-show="importSource === 'spotify'" x-cloak>
+      <h2 class="section section-flush" id="setup-spotify-history-title">Import Spotify listening history</h2>
       <div id="spotify-import-block">
-      {% if spotify_history is not defined %}
-      <p class="section-note">Restart TuneConsole to use the updated Spotify history import.</p>
-      {% else %}
-      <p class="section-note">Upload your Spotify Extended Streaming History to fold past Spotify
-        listening into TuneConsole’s taste model. Everything is processed locally on this machine:
-        the file never leaves it. History is added to your main TuneConsole identity.
-        Matching library tracks contribute listening days, recent taste,
-        and listening patterns used by recommendations. Frequently heard artists outside your
-        library can appear in Discovery. New imports exclude private sessions and listens under
-        30 seconds; skip flags do not create dislikes. Like other listening history, eligible
-        plays can gradually update saved taste preferences.</p>
-      {% include "_partials/spotify_history_controls.html" %}
+      <p class="section-note">Open your <strong>Extended Streaming History</strong> export to add past plays to your main identity. TuneConsole processes the file locally and skips private sessions and listens under 30 seconds.</p>
+      {% include "_partials/spotify_history_notice.html" %}
       <details class="advanced advanced-spaced">
         <summary>How to export</summary>
         <ul class="section-note takeout-steps">
           <li>Open Spotify’s <a href="https://www.spotify.com/account/privacy/" target="_blank"
             rel="noopener"><strong>Account Privacy</strong></a> page.</li>
-          <li>Under <strong>Download your data</strong>, select both
-            <strong>Account data</strong> and <strong>Extended streaming history</strong>, then request
-            the data. Spotify may ask you to confirm the request by email, and the download emails
-            can take several days to arrive.</li>
-          <li>When Spotify emails that each package is ready, download and keep both zip files.
-            Account data contains your playlists, saved songs, albums, and artists; Extended
-            streaming history contains your past plays.</li>
-          <li>Upload the <strong>Extended streaming history</strong> zip here as-is. Use the separate
-            form above for the Account Data zip.</li>
+          <li>Under <strong>Download your data</strong>, request <strong>Extended streaming history</strong>. Spotify may ask you to confirm by email.</li>
+          <li>When the download link arrives, open the <strong>Extended streaming history</strong> zip here as-is.</li>
         </ul>
       </details>
       <form hx-post="/import/spotify/v2" hx-target="#spotify-import-result" hx-swap="innerHTML"
-            hx-encoding="multipart/form-data" hx-disabled-elt="find button">
-        <div class="takeout-file" x-data="{ fname: '' }">
-          <label class="btn-ghost btn-sm takeout-file-label">
+            x-data="{ fname: '' }"
+            hx-encoding="multipart/form-data" hx-disabled-elt="find button" data-history-file="spotify">
+        <div class="takeout-file">
+          <label class="btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
+                 @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
             Choose file
-            <input class="visually-hidden-file" type="file" name="file"
+            <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
                    accept=".json,.zip,application/json,application/zip" required
                    @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
           </label>
-          <span class="section-note mono flush-margin" x-text="fname || 'no file selected'"></span>
+          <span class="setup-selected-file" x-show="fname" x-cloak>
+            <span class="mono" x-text="fname"></span>
+            <button type="button" class="setup-file-clear" aria-label="Clear selected file"
+                    @click="$refs.file.value = ''; fname = ''">×</button>
+          </span>
         </div>
-        <div class="btn-row btn-row-spaced">
+        <div class="btn-row btn-row-spaced" x-show="fname" x-cloak>
           <button type="submit" class="btn-primary btn-sm">Import Spotify history</button>
         </div>
+        <p class="setup-file-pending section-note" role="status">Opening the file. Stay here until processing starts.</p>
       </form>
       <div id="spotify-import-result"></div>
-      <div hx-get="/import/history/status?source=spotify" hx-trigger="every 1s" aria-live="polite"></div>
-      {% endif %}
       </div>
-    </div>
-    <div class="card setup-destination" id="setup-takeout" tabindex="-1" role="region" aria-labelledby="setup-takeout-title">
+    </section>
+    <section class="card setup-destination" id="setup-takeout" tabindex="-1" aria-labelledby="setup-takeout-title"
+             x-show="importSource === 'takeout'" x-cloak>
       <h2 class="section section-flush" id="setup-takeout-title">Import YouTube history (Google Takeout)</h2>
       {# On a successful import the route retargets the htmx swap at this whole block, replacing
          the instructions + form with the result card. Errors keep the narrower default target
          (#takeout-import-result) so the form survives for a retry. #}
       <div id="takeout-import-block">
-      <p class="section-note">The live sync only sees new plays going forward. Upload your Google
-        Takeout <code class="mono">watch-history.json</code> to backfill your full listening
-        history. Everything is processed locally on this machine: the file never leaves it.</p>
+      <p class="section-note">Open your Google Takeout zip or <code class="mono">watch-history.json</code> to add older YouTube Music plays. TuneConsole processes the file locally.</p>
       <details class="advanced advanced-spaced">
         <summary>How to export</summary>
         <ul class="section-note takeout-steps">
@@ -242,31 +261,35 @@
           <li>Click <strong>Multiple formats</strong>, scroll down to <strong>History</strong>, click
             the menu at the right where it says <strong>HTML</strong>, and choose
             <strong>JSON</strong></li>
-          <li>Export, then upload the downloaded <code class="mono">takeout-*.zip</code> here as is
+          <li>Export, then open the downloaded <code class="mono">takeout-*.zip</code> here as is
             (or the <code class="mono">watch-history.json</code> from inside it)</li>
         </ul>
       </details>
       <form hx-post="/import/takeout" hx-target="#takeout-import-result" hx-swap="innerHTML"
-            hx-encoding="multipart/form-data" hx-disabled-elt="find button">
-        <div class="takeout-file" x-data="{ fname: '' }">
-          <label class="btn-ghost btn-sm takeout-file-label">
+            x-data="{ fname: '' }"
+            hx-encoding="multipart/form-data" hx-disabled-elt="find button" data-history-file="takeout">
+        <div class="takeout-file">
+          <label class="btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
+                 @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
             Choose file
-            <!-- visually hidden rather than display:none, so the browser can still anchor the
-                 required-field validation bubble to the input -->
-            <input class="visually-hidden-file" type="file" name="file" accept=".json,.zip,application/json,application/zip" required
+            <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
+                   accept=".json,.zip,application/json,application/zip" required
                    @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
           </label>
-          <span class="section-note mono flush-margin"
-                x-text="fname || 'no file selected'"></span>
+          <span class="setup-selected-file" x-show="fname" x-cloak>
+            <span class="mono" x-text="fname"></span>
+            <button type="button" class="setup-file-clear" aria-label="Clear selected file"
+                    @click="$refs.file.value = ''; fname = ''">×</button>
+          </span>
         </div>
-        <div class="btn-row btn-row-spaced">
+        <div class="btn-row btn-row-spaced" x-show="fname" x-cloak>
           <button type="submit" class="btn-primary btn-sm">Import history</button>
         </div>
+        <p class="setup-file-pending section-note" role="status">Opening the file. Stay here until processing starts.</p>
       </form>
       <div id="takeout-import-result"></div>
-      <div hx-get="/import/history/status?source=takeout" hx-trigger="every 1s" aria-live="polite"></div>
       </div>
-    </div>
+    </section>
   </div>
 
   {# ── Tab 4: Identities ────────────────────────────────────────────────────────────── #}
@@ -278,9 +301,7 @@
         <h2 class="section section-flush">Your identities</h2>
         <p class="notice err" role="alert" x-show="identitySaveError" x-text="identitySaveError" x-cloak></p>
         <p class="notice err" role="alert" x-show="identityRemoveError" x-text="identityRemoveError" x-cloak></p>
-        <p class="section-note">Add one row for each YouTube identity. Choose a <strong>main identity</strong>
-          to receive playlists merged from multiple identities. Leave <strong>Brand account ID</strong>
-          blank for your personal account. Changes save and check automatically.</p>
+        <p class="section-note">Your main identity receives merged playlists. Leave <strong>Brand account ID</strong> blank for a personal account.</p>
 
         <section id="identity-id-guide" class="identity-add-help" x-ref="identityGuide" popover="manual"
                  aria-labelledby="identity-id-guide-title" @toggle="identityGuideOpen = $event.newState === 'open'"
@@ -293,7 +314,7 @@
           </header>
           <ol>
             <li>Click <a class="btn btn-ghost btn-sm" href="https://myaccount.google.com/brandaccounts"
-              target="_blank" rel="noopener">Open Google Brand Accounts {{ arrow_icon('external') }}</a>.
+              target="_blank" rel="noopener">Open Google Brand Accounts</a>.
               Use the Google account signed in to YouTube Music.</li>
             <li>Under <strong>Your Brand Accounts</strong>, click the identity’s name. If it is missing,
               use your profile picture at the top right to switch Google accounts.</li>
@@ -377,18 +398,22 @@
 
 <script>
 function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage, hasError = false) {
-  // Tabs are pure client state. ?tab=home|enrichment|import|identities deep-links a tab
+  // Tabs are pure client state. ?tab= deep-links a tab by name
   // (the home nudge cards use it); anything else lands on Pairing. The pairing indicator polls
   // GET /bridge/status every couple seconds so it flips to connected the moment the extension
   // pairs, no reload needed. Alpine calls init() automatically since it's a method on the
   // x-data object.
-  const wanted = new URLSearchParams(location.search).get('tab');
+  const params = new URLSearchParams(location.search);
+  const wanted = params.get('tab');
+  const source = params.get('source');
+  const deepLinks = ['home', 'browser', 'identities', 'enrichment', 'import', 'local-music'];
   return {
     rows: rows,
     masterIdx: masterIdx,
     configured: configured,
     savedIdentities: savedIdentities,
-    tab: hasError ? 'identities' : (['home', 'identities', 'enrichment', 'import'].includes(wanted) ? wanted : 'browser'),
+    tab: hasError ? 'identities' : (deepLinks.includes(wanted) ? wanted : 'home'),
+    importSource: ['spotify-library', 'spotify', 'takeout'].includes(source) ? source : '',
     connected: false,
     saving: false, saveQueued: false, saveTask: null, identitySaveError: '',
     removingIdentity: false, identityRemoveError: '', identityMessage: initialMessage || '',
@@ -428,9 +453,10 @@ function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage,
     },
     destroy() { clearInterval(this._statusTimer); },
     revealDestination() {
-      const tab = {'#setup-takeout': 'import', '#setup-lastfm': 'enrichment'}[location.hash];
+      const tab = {'#setup-takeout': 'import', '#setup-lastfm': 'enrichment', '#setup-acoustid': 'enrichment'}[location.hash];
       if (!tab) return;
       this.tab = tab;
+      if (location.hash === '#setup-takeout') this.importSource = 'takeout';
       this.$nextTick(() => {
         const destination = document.getElementById(location.hash.slice(1));
         destination?.focus({preventScroll: true});
@@ -509,7 +535,6 @@ function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage,
             this.identitySaveError = '';
             this.identityMessage = '';
             this.$dispatch('auth-checked', { labels: result.auth_labels });
-            this.updateMoveLink();
           } catch (error) {
             this.identitySaveError = error.message || 'Could not save these changes. Edit the field to try again.';
           }
@@ -517,17 +542,6 @@ function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage,
       } finally {
         this.saving = false;
         for (const id of changedIds) this.checkIdentities(id);
-      }
-    },
-    updateMoveLink() {
-      const menu = document.querySelector('.tools-pop');
-      let move = menu?.querySelector('a[href="/move"]');
-      if (this.savedIdentities.length < 2) move?.remove();
-      else if (menu && !move) {
-        move = document.createElement('a');
-        move.href = '/move';
-        move.textContent = 'Move';
-        menu.querySelector('a[href="/cleanup"]')?.after(move);
       }
     },
     dropRow(i) {
@@ -555,7 +569,6 @@ function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage,
         this.identityMessage = result.message;
         this.identitySaveError = '';
         this.$dispatch('auth-checked', { labels: result.auth_labels });
-        this.updateMoveLink();
         const url = new URL(location.href);
         url.searchParams.set('tab', 'identities');
         url.searchParams.set('flash', result.message);

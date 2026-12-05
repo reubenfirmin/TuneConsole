@@ -4,7 +4,7 @@ import threading
 import pytest
 
 from tests.core.test_predecessor_writes import installed
-from yt_playlist.core import sync_state
+from yt_playlist.repos import sync_state
 from yt_playlist.library import sync_outcomes
 
 

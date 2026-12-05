@@ -2,7 +2,7 @@
 import json
 import math
 
-from . import worker_settings
+from yt_playlist.repos import worker_settings
 
 
 KEY = 'ppr_experiment_decisions'

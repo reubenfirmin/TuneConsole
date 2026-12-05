@@ -55,7 +55,8 @@ def test_explicit_genre_mute_does_not_mean_revert_into_a_soft_preference(store):
 def test_genre_mute_excludes_owned_recommendations_until_manual_unmute(store, scorer):
     iid = store.accounts.upsert_account("main", None, True)
     techno, folk, unknown = _tracks(store)
-    tids = [row["id"] for row in store.conn.execute("SELECT id FROM catalog_tracks WHERE id IN (SELECT id FROM track_sources WHERE library_origin IS NOT NULL) ORDER BY id")]
+    entries = store.tracks.track_ids_for_videos(('t', 'f', 'u'))
+    tids = [entries[video] for video in ('t', 'f', 'u')]
     pid = store.playlists.upsert_playlist(iid, "PL", "Listening", 3, "h", 0)
     store.playlists.set_playlist_tracks(pid, tids)
     store.rec_model.replace_rec_vectors([(key, np.array([1., 0.], dtype=np.float32).tobytes())
@@ -85,6 +86,7 @@ def test_genre_mutes_suppress_library_and_discovery_keys_without_hiding_unknowns
     store.tracks.upsert_track("unknown", "Unknown", "Artist", None, None)
     store.discovery.upsert_discovered_track("cold|artist", "cold", "Cold", "Artist", "", None,
                                   "Deep House", "2000", "source", 0)
+    store.tracks.set_track_genre(store.tracks.track_ids_for_videos(['cold'])['cold'], 'Deep House')
     store.rec_model.set_weight(axis, 0, lo=0, hi=2, now=1)
     for surface in ("for_you", "suggest"):
         assert store.rec_model.suppressed_keys(surface, 100 * 86400) == {"known|artist", "cold|artist"}

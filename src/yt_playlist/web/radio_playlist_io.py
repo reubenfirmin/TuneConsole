@@ -4,7 +4,7 @@ import logging
 import math
 from typing import Literal
 
-from yt_playlist.core.album_snapshot import LibrarySnapshotError
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 from yt_playlist.library.playlist_snapshot import validate_playlist
 from yt_playlist.util.duration import parse_duration
 from yt_playlist.util.matching import recording_title, track_artist
@@ -32,7 +32,7 @@ def duration_seconds(value):
 
 
 def readback_durations(tracks, remote, *, previous=()):
-    """Fill missing times from the exact confirmed upload, retaining known values."""
+    """Fill missing times from the exact confirmed video, retaining known values."""
     rows = {row['videoId']: row for row in remote}
     known = {track['video_id']: track.get('duration') for track in previous}
     result = []
@@ -77,7 +77,7 @@ def append_receipt(result):
 
 def matches_substitution(requested, row, receipt):
     if receipt.get("status") == "STATUS_SUCCEEDED" and receipt.get("setVideoId"):
-        # Music can acknowledge the requested video but read back another upload
+        # Music can acknowledge the requested video but read back another video
         # with different credits. The playlist occurrence handle proves which
         # row we added; differing handles must not fall back to metadata matching.
         return row.get("setVideoId") == receipt["setVideoId"]
@@ -134,7 +134,10 @@ class RadioPlaylistIO:
         prefix = ([t["video_id"] for t in previous]
                   if local_id not in self._unpublished and len(tracks) > len(previous)
                   and list(tracks[:len(previous)]) == previous else None)
-        self.playlists.publish_confirmed_tracks(local_id, title, tracks, now, expected_prefix=prefix)
+        result = self.playlists.publish_confirmed_tracks(
+            local_id, title, tracks, now, expected_prefix=prefix, preserve_local_edits=True)
+        if result is None:
+            raise PlaylistChanged('The saved playlist changed. Radio stopped to preserve those changes.')
         self._unpublished.discard(local_id)
 
     @staticmethod

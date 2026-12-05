@@ -20,6 +20,8 @@ class Node:
     feature_type: str = ""
     app_area: str = ""
     ui_location: str = ""
+    example: tuple[tuple[str, str], ...] = ()
+    technical_notes: str = ""
 
 
 @dataclass(frozen=True)
@@ -36,5 +38,5 @@ PERIODS = (
     ("session", "TODAY", "Current local calendar day, including earlier sessions"),
     ("recent", "RECENT", "Bounded multi-day evidence with source-specific decay"),
     ("durable", "PERMANENT", "Learned taste from sustained evidence across days and episodes"),
-    ("structural", "Outside the stack", "Song properties, relationships, services and selection rules"),
+    ("structural", "Not tied to listening time", "Song properties, relationships, services and selection rules"),
 )

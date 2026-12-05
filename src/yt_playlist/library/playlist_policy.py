@@ -4,12 +4,12 @@ from types import SimpleNamespace
 
 
 def copy_memberships(sources, destination=(), *, recipe=None, policy='recording'):
-    """Plan from ordered (recording key, exact upload) facts; never substitute uploads.
+    """Plan from ordered (recording key, exact YouTube source) facts; never substitute sources.
 
     ``policy`` names the existing caller's deduplication contract. Version policy
     can be supplied here later without acquiring destination state in a planner.
     """
-    if policy not in {'recording', 'upload'}:
+    if policy not in {'recording', 'source'}:
         raise ValueError('unknown membership policy')
     have = {key if policy == 'recording' else video for key, video in destination}
     seen, result = set(), []
@@ -23,8 +23,8 @@ def copy_memberships(sources, destination=(), *, recipe=None, policy='recording'
     return result
 
 
-def generated_memberships(tracks, destination=(), *, recipe=None, policy='upload', maximum=None):
-    """Keep the posted exact-upload order, using only supplied membership and length facts."""
+def generated_memberships(tracks, destination=(), *, recipe=None, policy='source', maximum=None):
+    """Keep the posted exact-source order, using only supplied membership and length facts."""
     selected = copy_memberships([[(t.get('key'), t.get('video_id')) for t in tracks]],
                                 destination, recipe=recipe, policy=policy)
     by_video = {}
@@ -34,7 +34,7 @@ def generated_memberships(tracks, destination=(), *, recipe=None, policy='upload
             if maximum is None or by_video[video].get('duration') is None or by_video[video]['duration'] <= maximum]
 
 
-def tv_continuation(items, destination, *, recipe, policy='upload'):
+def tv_continuation(items, destination, *, recipe, policy='source'):
     present = {video for _, video in destination}
     old = [track for track in recipe.get('videos', []) if track['video_id'] in present]
     return old, generated_memberships(items, destination, recipe=recipe, policy=policy)
@@ -42,7 +42,8 @@ def tv_continuation(items, destination, *, recipe, policy='upload'):
 
 def collection_targets(playlists, eligible, retries, now):
     """Retain due durable intentions even after local rows have disappeared."""
-    current = {(p.account_id, p.provider_playlist_id): p for p in playlists}
+    current = {(p.account_id, p.provider_playlist_id) if p.provider_playlist_id is not None
+               else ('playlist', p.id): p for p in playlists}
     targets = {key: p for key, p in current.items() if p.id in eligible}
     for account, remote, deadline in retries:
         key = account, remote
@@ -133,14 +134,6 @@ def occurrence_order(tracks, desired):
     for index, track in enumerate(tracks):
         occurrences[track['videoId']].append(index)
     return [occurrences[video].popleft() for video in desired]
-
-
-def collection_eligible(*, quarantined, first_seen, recency, now, grace_s, played_fraction=.5):
-    created = first_seen or now
-    if not quarantined or now - created < grace_s:
-        return False
-    played = sum(at is not None and at >= created for at in recency)
-    return not recency or played / len(recency) < played_fraction
 
 
 def retry_state(account, remote, now, previous, *, first_delay=3600, max_delay=86400):

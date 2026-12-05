@@ -4,7 +4,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from yt_playlist.core import listening, listening_calendar
+from yt_playlist.repos import listening_calendar_storage as listening_calendar
+from yt_playlist.repos import listening_writes as listening
 
 
 def stamp(local, timezone='UTC'):

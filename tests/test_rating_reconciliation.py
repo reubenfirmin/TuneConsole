@@ -1,12 +1,13 @@
-"""Account/upload evidence survives combination, missing contexts and identity corrections."""
+"""Account and YouTube video evidence survives combination, missing contexts and identity corrections."""
 import json
 from types import SimpleNamespace
 
 import pytest
 
 from tests.conftest import FakeClient
-from yt_playlist.core import catalog
 from yt_playlist.core.bridge import BridgeError
+from yt_playlist.core.config import AccountConfig
+from yt_playlist.core.playback_feedback import drain
 from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE
 from yt_playlist.library import live_plays, player_events, ratings, sync
 from yt_playlist.controllers import library_synchronization as acquisition
@@ -40,9 +41,15 @@ def _taste_likes(store, now):
             for row in store.history.taste_rating_page((-1, -1), now, limit=16)]
 
 
+def _feedback_age(store, key, kind):
+    row, = [row for row in store.tracks.repository.rating_feedback_rows([key])
+            if row['kind'] == kind]
+    return row['created_at'], row['until']
+
+
 @pytest.mark.parametrize('status', ['LIKE', 'DISLIKE'])
 @pytest.mark.parametrize('reverse', [False, True])
-def test_neutral_sibling_is_not_an_unlike_of_the_rated_upload(store, status, reverse):
+def test_neutral_sibling_is_not_an_unlike_of_the_rated_video(store, status, reverse):
     owner = store.accounts.upsert_account('Main', None, True)
     key = _siblings(store)
     items = [('a', status), ('b', 'INDIFFERENT')]
@@ -57,15 +64,11 @@ def test_neutral_sibling_is_not_an_unlike_of_the_rated_upload(store, status, rev
     assert store.rec_model.recent_liked_with_ts() == []
     assert _taste_likes(store, 10) == []
     assert _learning_state(store, now=30) == learning
-    first_feedback = store.rec_model.disliked_with_ts() if status == 'DISLIKE' else [
-        tuple(row) for row in store.conn.execute(
-            "SELECT item_key,created_at FROM rec_feedback WHERE kind='like'")]
+    first_feedback = _feedback_age(store, key, status.lower())
     sync.sync_identity(store, owner, _client(list(reversed(items))), now=20)
     _assert_feedback(store, key, status)
     assert _learning_state(store, now=30) == learning
-    assert (store.rec_model.disliked_with_ts() if status == 'DISLIKE' else [
-        tuple(row) for row in store.conn.execute(
-            "SELECT item_key,created_at FROM rec_feedback WHERE kind='like'")]) == first_feedback
+    assert _feedback_age(store, key, status.lower()) == first_feedback
     # Only a genuine unlike of A withdraws A's contribution; no mutation propagates to B.
     sync.sync_identity(store, owner, _client([('b', 'INDIFFERENT'), ('a', 'INDIFFERENT')]), now=30)
     _assert_feedback(store, key, 'INDIFFERENT')
@@ -95,7 +98,7 @@ def test_neutral_account_is_not_an_unlike_from_another_account(store, status, re
     _assert_feedback(store, key, 'INDIFFERENT')
 
 
-@pytest.mark.parametrize('scope', ['upload', 'account'])
+@pytest.mark.parametrize('scope', ['video', 'account'])
 @pytest.mark.parametrize('reverse', [False, True])
 def test_explicit_conflicts_use_dislike_then_like_until_all_contributions_are_cleared(
         store, scope, reverse):
@@ -103,8 +106,8 @@ def test_explicit_conflicts_use_dislike_then_like_until_all_contributions_are_cl
     second = store.accounts.upsert_account('Other', 'other', False)
     key = _siblings(store)
     contributions = [(first, 'a', 'LIKE'),
-                     (first if scope == 'upload' else second,
-                      'b' if scope == 'upload' else 'a', 'DISLIKE')]
+                     (first if scope == 'video' else second,
+                      'b' if scope == 'video' else 'a', 'DISLIKE')]
     if reverse:
         contributions.reverse()
     learning = _learning_state(store, now=50)
@@ -154,18 +157,20 @@ def test_unavailable_account_contributions_remain_until_authoritatively_withdraw
         monkeypatch.setattr(acquisition, 'with_retry', lambda fn, **kwargs: fn())
         sync.sync_identity(store, first, client, now=20)
     else:
-        with store.conn:
-            store.conn.execute('UPDATE accounts SET active=0 WHERE id=?', (first,))
+        store.accounts.replace_accounts([AccountConfig('Other', 'other', True, second)])
+        assert {account.id for account in store.accounts.get_accounts()} == {second}
     sync.sync_identity(store, second, _client([('a', 'INDIFFERENT')]), now=30)
     _assert_feedback(store, key, status)
     assert store.tracks.item_rating(first, 'a')['status'] == status
-    with store.conn:
-        store.conn.execute('UPDATE accounts SET active=1 WHERE id=?', (first,))
+    if unavailable == 'inactive':
+        store.accounts.replace_accounts([AccountConfig('Main', None, True, first),
+                                         AccountConfig('Other', 'other', False, second)])
+        assert {account.id for account in store.accounts.get_accounts()} == {first, second}
     sync.sync_identity(store, first, _client([('a', 'INDIFFERENT')]), now=40)
     _assert_feedback(store, key, 'INDIFFERENT')
 
 
-def test_api_native_and_player_paths_share_account_and_exact_upload_reconciliation(store):
+def test_api_native_and_player_paths_share_account_and_exact_video_reconciliation(store):
     first = store.accounts.upsert_account('Main', None, True)
     second = store.accounts.upsert_account('Other', 'other', False)
     key = _siblings(store)
@@ -173,6 +178,7 @@ def test_api_native_and_player_paths_share_account_and_exact_upload_reconciliati
     api = SimpleNamespace(rate_song=lambda *args: calls.append(args))
     ratings.set_rating(store, first, 'a', 'DISLIKE', api, 10)
     ratings.set_rating(store, second, 'b', 'LIKE', api, 20)
+    drain(store)
     _assert_feedback(store, key, 'DISLIKE')
     assert calls == [('a', 'DISLIKE'), ('b', 'LIKE')]
     assert store.tracks.pending_action_ratings(second) == []
@@ -183,6 +189,7 @@ def test_api_native_and_player_paths_share_account_and_exact_upload_reconciliati
              'body': json.dumps({'target': {'videoId': 'a'}}), 'brandId': '',
              'phase': 'settled', 'success': True, 'httpStatus': 200}
     assert player_events.handle_player_event(ctx, event, 30)
+    drain(store)
     _assert_feedback(store, key, 'LIKE')
     assert store.tracks.item_rating(second, 'b')['status'] == 'LIKE'
     assert store.tracks.pending_action_ratings(first) == []
@@ -190,15 +197,18 @@ def test_api_native_and_player_paths_share_account_and_exact_upload_reconciliati
     message = {'title': 'Song', 'artist': 'Artist', 'videoId': 'a', 'brandId': '',
                'likeStatus': 'DISLIKE'}
     live_plays.handle_play_event(ctx, message, 31)
+    drain(store)
     _assert_feedback(store, key, 'LIKE')
     # A real native dislike on B wins, while A's exact neutral remains unchanged.
     event.update(url='https://music.youtube.com/youtubei/v1/like/dislike',
                  body=json.dumps({'target': {'videoId': 'b'}}), brandId='other')
     assert player_events.handle_player_event(ctx, event, 40)
+    drain(store)
     _assert_feedback(store, key, 'DISLIKE')
     assert store.tracks.item_rating(first, 'a')['status'] == 'INDIFFERENT'
     event['url'] = 'https://music.youtube.com/youtubei/v1/like/removelike'
     assert player_events.handle_player_event(ctx, event, 50)
+    drain(store)
     _assert_feedback(store, key, 'INDIFFERENT')
 
 
@@ -211,10 +221,12 @@ def test_live_player_like_cannot_override_another_accounts_dislike(store):
     message = {'title': 'Song', 'artist': 'Artist', 'videoId': 'b', 'brandId': 'other',
                'likeStatus': 'LIKE'}
     live_plays.handle_play_event(ctx, message, 20)
+    drain(store)
     _assert_feedback(store, key, 'DISLIKE')
     assert store.tracks.item_rating(second, 'b')['status'] == 'LIKE'
     message['likeStatus'] = 'INDIFFERENT'
     live_plays.handle_play_event(ctx, message, 21)
+    drain(store)
     assert store.tracks.item_rating(second, 'b')['status'] == 'LIKE'
     ratings.record_confirmed(store, first, 'a', 'INDIFFERENT', 30)
     _assert_feedback(store, key, 'LIKE')
@@ -222,7 +234,7 @@ def test_live_player_like_cannot_override_another_accounts_dislike(store):
 
 @pytest.mark.parametrize('status', ['LIKE', 'DISLIKE'])
 @pytest.mark.parametrize('partial', [False, True])
-def test_reassociation_moves_only_the_rated_uploads_feedback_without_replaying_learning(
+def test_reassociation_moves_only_the_rated_videos_feedback_without_replaying_learning(
         store, status, partial):
     owner = store.accounts.upsert_account('Main', None, True)
     old_key = _siblings(store)
@@ -253,14 +265,13 @@ def test_reassociation_moves_only_the_rated_uploads_feedback_without_replaying_l
     assert store.rec_signals.get_theme('artist:Other artist') is None
 
 
-@pytest.mark.parametrize('legacy_path', [False, True], ids=['controller', 'legacy'])
-@pytest.mark.parametrize('retained_upload', [False, True], ids=['last-upload', 'retained-upload'])
+@pytest.mark.parametrize('retained_video', [False, True], ids=['last-video', 'retained-video'])
 @pytest.mark.parametrize('status', ['LIKE', 'DISLIKE'])
-def test_correcting_unrated_upload_keeps_independent_recording_feedback(
-        store, legacy_path, retained_upload, status):
+def test_correcting_unrated_video_keeps_independent_recording_feedback(
+        store, retained_video, status):
     owner = store.accounts.upsert_account('Main', None, True)
     moved = 'b'
-    if retained_upload:
+    if retained_video:
         old_key = _siblings(store)
         ratings.record_confirmed(store, owner, 'a', status, 10)
         ratings.record_confirmed(store, owner, moved, 'INDIFFERENT', 11)
@@ -278,28 +289,22 @@ def test_correcting_unrated_upload_keeps_independent_recording_feedback(
     store.rec_model.mark_graduated_once(new_key, 'like_grad', 20)
 
     def feedback():
-        return [tuple(row) for row in store.conn.execute(
-            'SELECT item_key,kind,created_at,until FROM rec_feedback WHERE item_key IN (?,?) '
-            'ORDER BY item_key,kind', (old_key, new_key))]
+        return sorted((row['item_key'], row['kind'], row['created_at'], row['until'])
+                      for row in store.rec_model.repository.rating_rows([old_key, new_key]))
 
     before = feedback()
     assert len(before) == 4
     correction = dict(source='corrected', evidence={'review': 'different recording'}, now=30)
-    if legacy_path:
-        with store.conn:
-            catalog.associate_item(store.conn, moved, target['recording_id'], **correction)
-    else:
-        store.tracks.associate_youtube_item(moved, target['recording_id'], **correction)
+    store.tracks.associate_youtube_item(moved, target['recording_id'], **correction)
     assert store.tracks.identity_key_for_video(moved) == new_key
     assert store.tracks.resolve_identity_key(old_key) == old_key
     assert feedback() == before
 
 
-@pytest.mark.parametrize('legacy_path', [False, True], ids=['controller', 'legacy'])
 @pytest.mark.parametrize('status', ['LIKE', 'DISLIKE'])
 @pytest.mark.parametrize('moved_first', [False, True])
-def test_rated_upload_correction_splits_the_two_recordings_feedback(
-        store, monkeypatch, legacy_path, status, moved_first):
+def test_rated_video_correction_splits_the_two_recordings_feedback(
+        store, monkeypatch, status, moved_first):
     owner = store.accounts.upsert_account('Main', None, True)
     old_key = _siblings(store)
     entry = store.tracks.upsert_track('c', 'Other song', 'Other artist', 'Album', 200)
@@ -310,32 +315,25 @@ def test_rated_upload_correction_splits_the_two_recordings_feedback(
         ratings.record_confirmed(store, owner, video, status, at)
     raw = {video: store.tracks.item_rating(owner, video) for video, _ in observations}
 
-    def feedback(key):
-        return tuple(store.conn.execute(
-            'SELECT created_at,until FROM rec_feedback WHERE item_key=? AND kind=?',
-            (key, status.lower())).fetchone())
-
-    old_age, target_age = feedback(old_key), feedback(new_key)
+    kind = status.lower()
+    old_age = _feedback_age(store, old_key, kind)
+    target_age = _feedback_age(store, new_key, kind)
     inputs = dict(source='corrected', evidence={'review': 'different recording'}, now=40)
-    if legacy_path:
-        with store.conn:
-            catalog.associate_item(store.conn, 'b', target['recording_id'], **inputs)
-    else:
-        def interrupt(*args, **kwargs):
-            raise RuntimeError('interrupted before rating projection')
+    def interrupt(*args, **kwargs):
+        raise RuntimeError('interrupted before rating projection')
 
-        with monkeypatch.context() as patch:
-            patch.setattr(store.rec_model, 'reassociate_rating_feedback', interrupt)
-            with pytest.raises(RuntimeError, match='interrupted before rating projection'):
-                store.tracks.associate_youtube_item('b', target['recording_id'], **inputs)
-        assert store.tracks.identity_key_for_video('b') == new_key
-        store.tracks.associate_youtube_item('b', target['recording_id'], **inputs)
+    with monkeypatch.context() as patch:
+        patch.setattr(store.rec_model, 'reassociate_rating_feedback', interrupt)
+        with pytest.raises(RuntimeError, match='interrupted before rating projection'):
+            store.tracks.associate_youtube_item('b', target['recording_id'], **inputs)
+    assert store.tracks.identity_key_for_video('b') == new_key
+    store.tracks.associate_youtube_item('b', target['recording_id'], **inputs)
 
     def redate(row, at):
         return at, (row[1] - row[0] + at if row[1] is not None else None)
 
-    assert feedback(old_key) == (redate(old_age, 30) if moved_first else old_age)
-    assert feedback(new_key) == (old_age if moved_first else target_age)
+    assert _feedback_age(store, old_key, kind) == (redate(old_age, 30) if moved_first else old_age)
+    assert _feedback_age(store, new_key, kind) == (old_age if moved_first else target_age)
     assert store.tracks.identity_key_for_video('b') == new_key
     assert store.tracks.identity_key_for_video('a') == old_key
     assert {video: store.tracks.item_rating(owner, video) for video, _ in observations} == raw
@@ -378,14 +376,16 @@ def test_partial_reassociation_reveals_retained_like_and_moves_dislike(store, re
     assert store.tracks.pending_action_ratings(owner) == []
 
 
-def test_live_rating_without_exact_upload_does_not_invent_account_evidence(store):
+def test_live_rating_without_exact_video_does_not_invent_account_evidence(store):
     owner = store.accounts.upsert_account('Main', None, True)
     key = _siblings(store)
     sync.sync_identity(store, owner, _client([('a', 'DISLIKE')]), now=10)
     live_plays.handle_play_event(SimpleNamespace(store=store), {
         'title': 'Song', 'artist': 'Artist', 'likeStatus': 'LIKE', 'brandId': ''}, 20)
     _assert_feedback(store, key, 'DISLIKE')
-    assert store.conn.execute('SELECT COUNT(*) FROM item_ratings').fetchone()[0] == 1
+    assert store.tracks.item_rating(owner, 'a')['status'] == 'DISLIKE'
+    assert store.tracks.item_rating(owner, 'b') is None
+    assert [row['video_id'] for row in store.tracks.repository.rating_rows([key])] == ['a']
 
 
 def _learning_state(store, *, now):
@@ -412,9 +412,10 @@ def test_clearing_feedback_cannot_relearn_retained_likes(store, source):
         assert facets == {}
     assert store.rec_model.baseline_weights(now=40) == {}
     learning = _learning_state(store, now=40)
-    guards = [tuple(row) for row in store.conn.execute(
-        "SELECT item_key,kind,created_at FROM rec_feedback WHERE kind IN ('like_grad','dislike_grad') "
-        "ORDER BY item_key")]
+    guard_keys = [key, 'old dislike|artist']
+    guards = {row['kind']: row for row in store.rec_model.repository.rating_rows(guard_keys)
+              if row['kind'] in ('like_grad', 'dislike_grad')}
+    assert guards.keys() == {'like_grad', 'dislike_grad'}
 
     for now in (20, 30, 40):
         retained = store.tracks.item_rating(owner, 'rated')
@@ -423,8 +424,8 @@ def test_clearing_feedback_cannot_relearn_retained_likes(store, source):
         assert store.tracks.item_rating(owner, 'rated') == retained
         assert store.rec_model.recent_liked_keys() == []
         assert store.rec_model.suppressed_keys('for_you', now) == set()
-        assert [tuple(row) for row in store.conn.execute(
-            'SELECT item_key,kind,created_at FROM rec_feedback ORDER BY item_key')] == guards
+        assert store.rec_model.repository.feedback_summary() == dict.fromkeys(guards, 1)
+        assert {row['kind']: row for row in store.rec_model.repository.rating_rows(guard_keys)} == guards
         ratings.reconcile_pending(store, owner, None)
         sync.sync_identity(store, owner, _client([('rated', 'LIKE')]), now=now)
         _assert_feedback(store, key, 'LIKE')
@@ -461,9 +462,8 @@ def test_reassociation_merges_established_feedback_by_earliest_age_without_renew
         second_key = store.tracks.identity_key_for_video(videos[1])
         assert store.rec_model.mark_graduated_once(first_key, 'like_grad', 10)
         assert store.rec_model.mark_graduated_once(second_key, 'like_grad', 20)
-    expected = tuple(store.conn.execute(
-        'SELECT created_at,until FROM rec_feedback WHERE item_key=? AND kind=?',
-        (first_key, status.lower())).fetchone())
+    kind = status.lower()
+    expected = _feedback_age(store, first_key, kind)
     learning = _learning_state(store, now=40)
     raw = {video: store.tracks.item_rating(owner, video) for video in videos}
 
@@ -471,19 +471,15 @@ def test_reassociation_merges_established_feedback_by_earliest_age_without_renew
                                        evidence={'review': 'same recording'}, now=30,
                                        same_recording=not partial)
 
-    feedback = lambda: tuple(store.conn.execute(
-        'SELECT created_at,until FROM rec_feedback WHERE item_key=? AND kind=?',
-        (key, status.lower())).fetchone())
-    assert feedback() == expected
+    assert _feedback_age(store, key, kind) == expected
     assert _learning_state(store, now=40) == learning
     assert {video: store.tracks.item_rating(owner, video) for video in videos} == raw
     if status == 'LIKE':
-        assert store.conn.execute("SELECT created_at FROM rec_feedback WHERE item_key=? AND kind='like_grad'",
-                                  (key,)).fetchone()[0] == 10
+        assert _feedback_age(store, key, 'like_grad')[0] == 10
     if not partial:
-        assert not store.conn.execute('SELECT 1 FROM rec_feedback WHERE item_key=?', (old_key,)).fetchone()
+        assert store.rec_model.repository.rating_rows([old_key]) == []
     sync.sync_identity(store, owner, _client([(video, status) for video in reversed(videos)]), now=40)
-    assert feedback() == expected
+    assert _feedback_age(store, key, kind) == expected
     assert _taste_likes(store, 40) == ([(key, 10), (key, 20)] if status == 'LIKE' else [])
     assert _learning_state(store, now=40) == learning
 
@@ -491,40 +487,39 @@ def test_reassociation_merges_established_feedback_by_earliest_age_without_renew
 @pytest.mark.parametrize('partial', [False, True])
 def test_masked_reassociated_like_keeps_its_guard_and_never_replays_learning(store, partial):
     owner = store.accounts.upsert_account('Main', None, True)
-    source = store.tracks.upsert_track('rated-upload', 'Source', 'Artist A', 'A', 200)
+    source = store.tracks.upsert_track('rated-video', 'Source', 'Artist A', 'A', 200)
     if partial:
         store.tracks.upsert_track('neutral-sibling', 'Source', 'Artist A', 'A', 200)
         store.tracks.associate_youtube_item(
             'neutral-sibling', store.tracks.catalog_subject(source)['recording_id'],
             source='verified', evidence={'recording': 'same'}, now=1)
-    target = store.tracks.upsert_track('disliked-upload', 'Destination', 'Artist B', 'B', 200)
+    target = store.tracks.upsert_track('disliked-video', 'Destination', 'Artist B', 'B', 200)
     target_recording = store.tracks.catalog_subject(target)['recording_id']
-    key = store.tracks.identity_key_for_video('disliked-upload')
-    ratings.record_confirmed(store, owner, 'rated-upload', 'LIKE', 10)
-    old_key = store.tracks.identity_key_for_video('rated-upload')
+    key = store.tracks.identity_key_for_video('disliked-video')
+    ratings.record_confirmed(store, owner, 'rated-video', 'LIKE', 10)
+    old_key = store.tracks.identity_key_for_video('rated-video')
     assert store.rec_model.mark_graduated_once(old_key, 'like_grad', 10)
     if partial:
         ratings.record_confirmed(store, owner, 'neutral-sibling', 'INDIFFERENT', 11)
-    ratings.record_confirmed(store, owner, 'disliked-upload', 'DISLIKE', 20)
+    ratings.record_confirmed(store, owner, 'disliked-video', 'DISLIKE', 20)
     learning = _learning_state(store, now=80)
     weights = store.rec_model.get_weights(now=40)
-    raw = store.tracks.item_rating(owner, 'rated-upload')
+    raw = store.tracks.item_rating(owner, 'rated-video')
 
-    store.tracks.associate_youtube_item('rated-upload', target_recording, source='corrected',
+    store.tracks.associate_youtube_item('rated-video', target_recording, source='corrected',
                                        evidence={'review': 'different recording'}, now=30)
 
     _assert_feedback(store, key, 'DISLIKE')
-    assert store.conn.execute("SELECT created_at FROM rec_feedback WHERE item_key=? AND kind='like_grad'",
-                              (key,)).fetchone()[0] == 10
-    assert store.tracks.item_rating(owner, 'rated-upload') == raw
+    assert _feedback_age(store, key, 'like_grad')[0] == 10
+    assert store.tracks.item_rating(owner, 'rated-video') == raw
     assert _learning_state(store, now=80) == learning
     # Removing the masking dislike exposes retained evidence, with no new like action.
-    ratings.record_confirmed(store, owner, 'disliked-upload', 'INDIFFERENT', 40)
+    ratings.record_confirmed(store, owner, 'disliked-video', 'INDIFFERENT', 40)
     _assert_feedback(store, key, 'LIKE')
     assert store.rec_model.recent_liked_with_ts() == [(key, 10)]
     for moment, status in [(50, 'LIKE'), (60, 'INDIFFERENT'), (70, 'LIKE'), (80, 'LIKE')]:
-        sync.sync_identity(store, owner, _client([('rated-upload', status),
-                                                ('disliked-upload', 'INDIFFERENT')]), now=moment)
+        sync.sync_identity(store, owner, _client([('rated-video', status),
+                                                ('disliked-video', 'INDIFFERENT')]), now=moment)
         assert _taste_likes(store, moment) == [(key, 10)]
         assert _learning_state(store, now=80) == learning
         assert store.rec_model.get_weights(now=40) == weights

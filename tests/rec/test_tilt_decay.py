@@ -26,10 +26,11 @@ def test_ranking_contribution_fades_by_source_half_life(transient_store, space, 
         store.rec_signals.recent_mood_events.return_value = [(now, 1, [key])]
     elif source == "play":
         store.history.recent_plays_with_ts.return_value = [(key, now)]
-        store.history.play_events_since.side_effect = lambda cutoff, *args, **kwargs: (
+        store.history.listening_window_plays.side_effect = lambda cutoff, *args, **kwargs: (
             [{'identity_key': key, 'played_at': now}] if cutoff <= now else [])
     elif source == "like":
-        store.rec_model.recent_liked_with_ts.return_value = [(key, now)]
+        store.rec_model.recent_liked_with_ts.side_effect = lambda *, since, until: (
+            [(key, now)] if since <= now <= until else [])
     else:
         store.player_events.recent_skips_with_ts.side_effect = lambda cutoff: [(key, now)] if cutoff <= now else []
 

@@ -20,7 +20,7 @@ def _metadata(kind, value):
         # Keep enough original metadata to apply the current SQL projection on
         # every turn. A prepared legacy menu can acquire a different context.
         result = {key: value[key] for key in
-                  ('id', 'context', 'observed_at', 'format', 'precision') if key in value}
+                  ('id', 'context', 'observed_at', 'format', 'precision', 'album_pool') if key in value}
         result['at'] = value.get('at')
         if 'options' in value:
             result['options'] = [{'id': option['id']} for option in value['options']]
@@ -77,11 +77,14 @@ class Inventory:
             self.progress['files_saved'] = len(self.entries)
             self.dirty = 0
 
-    def scan(self):
+    def scan(self, *, should_yield=None):
         found = {}
         paths = self.ledger.paths()
         self.progress['files_total'] = len(paths)
         for path in paths:
+            if should_yield is not None and should_yield():
+                self._save()
+                return None
             check_cancellable_work()
             key = str(path.relative_to(self.ledger.directory))
             try:

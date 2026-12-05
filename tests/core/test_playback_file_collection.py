@@ -1,4 +1,4 @@
-"""Playback retention visits abandoned FAO stages and retired predecessor files."""
+"""Playback retention visits abandoned FAO stages while keeping the current inbox."""
 import time
 from contextlib import closing
 
@@ -6,7 +6,7 @@ import pytest
 
 from tests.playback_feedback_support import event
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
-from yt_playlist.core import fao, playback_feedback, playback_inbox_upgrade
+from yt_playlist.core import fao, playback_feedback
 from yt_playlist.core.store import Store
 
 
@@ -31,12 +31,8 @@ def collect(store, now):
     pytest.fail('Managed-file collection did not complete within 128 turns')
 
 
-def test_collection_keeps_queue_and_expires_abandoned_and_retired_files(tmp_path, _pristine_current_schema):
+def test_collection_keeps_queue_and_expires_abandoned_files(tmp_path, _pristine_current_schema):
     database = tmp_path / 'state.db'
-    previous_inbox = playback_inbox_upgrade.legacy_path(database)
-    identity = 'a' * 64
-    retired = playback_inbox_upgrade.observation_root(previous_inbox) / identity[:2] / (identity + '.json')
-    fao.write(retired, b'{"format":1}')
     store = Store(database)
     with closing(store.conn):
         initialize_consumer(store, _pristine_current_schema)
@@ -51,10 +47,10 @@ def test_collection_keeps_queue_and_expires_abandoned_and_retired_files(tmp_path
         abandoned.write_bytes(b'incomplete private stream')
         try:
             collect(store, time.time())
-            assert retired.exists() and abandoned.exists()
+            assert abandoned.exists()
             store.retention.managed.close()
             collect(store, time.time() + 31 * 86400)
-            assert not retired.exists() and not abandoned.exists()
+            assert not abandoned.exists()
             assert fao.read(queue.path).bytes == original
             assert playback_feedback.drain(store) == 2
             assert playback_feedback.drain(store) == 0

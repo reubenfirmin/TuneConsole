@@ -11,6 +11,22 @@ from unittest.mock import Mock
 from yt_playlist.enrich.enrich_worker import EnrichWorker
 from yt_playlist.providers.base import EnrichmentResult
 from yt_playlist.providers.waterfall import run_waterfall
+from yt_playlist.core.worker_coordinator import finalize
+
+
+@pytest.fixture(autouse=True)
+def close_workers(monkeypatch):
+    workers = []
+    original = EnrichWorker.__init__
+    def initialize(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        workers.append(self)
+    monkeypatch.setattr(EnrichWorker, '__init__', initialize)
+    yield
+    for worker in workers:
+        worker.shutdown()
+        worker.work.coordinator.shutdown()
+        assert worker.work.coordinator.join(5)
 
 
 def make_worker(store, now=1000.0, fill=None):
@@ -20,7 +36,7 @@ def make_worker(store, now=1000.0, fill=None):
         calls.append([t["id"] for t in tracks])
         for t in tracks:
             if fill:
-                fill(s, t)
+                finalize(fill, s, t)
 
     ctx = SimpleNamespace(store=store, now_fn=lambda: now, logger=logging.getLogger("test"))
     w = EnrichWorker(ctx, waterfall_fn=fake_wf)
@@ -28,21 +44,20 @@ def make_worker(store, now=1000.0, fill=None):
     return w
 
 
-def test_ticker_yields_to_foreground_and_stops_without_another_batch(store, monkeypatch):
+def test_turn_runs_one_batch_and_stops_without_another_batch(store, monkeypatch):
     from yt_playlist.core.activity import check_stopping
     worker = make_worker(store)
-    checkpoints = []
-    monkeypatch.setattr(store.priority, 'checkpoint', lambda stopped: checkpoints.append(stopped()))
     batches = []
-    def drain():
+    def drain(*, limit):
+        assert limit == 1
         check_stopping()
         batches.append(True)
         worker.shutdown()
         return 0
     monkeypatch.setattr(worker, 'drain_once', drain)
-    worker._loop()
+    worker.work.start_worker(worker._turn, name='enrichment').result(5)
     assert batches == [True]
-    assert False in checkpoints and True in checkpoints
+    assert worker._shutdown and worker.work.wait(0)
 
 
 @pytest.mark.parametrize('stop', ['admission', 'worker'])
@@ -61,9 +76,8 @@ def test_shutdown_sql_interrupt_exits_without_batch_failure(store, monkeypatch, 
             worker.shutdown()
         return 0
 
-    store.conn.create_function('stop_enrichment', 0, stop_during_query)
-
-    def drain():
+    def drain(*, limit):
+        store.conn.create_function('stop_enrichment', 0, stop_during_query)
         batches.append(True)
         # The Store's real progress handler must interrupt this running query.
         store.conn.execute('WITH RECURSIVE n(x) AS (VALUES(stop_enrichment()) UNION ALL '
@@ -71,13 +85,9 @@ def test_shutdown_sql_interrupt_exits_without_batch_failure(store, monkeypatch, 
         pytest.fail('Shutdown did not interrupt enrichment SQL')
 
     monkeypatch.setattr(worker, 'drain_once', drain)
-    # A broken classification must terminate instead of idling indefinitely.
-    idle = Mock(side_effect=lambda _timeout: worker.shutdown())
-    monkeypatch.setattr(worker._wake, 'wait', idle)
     with caplog.at_level(logging.WARNING, logger='test'):
-        worker._loop()
+        worker.work.start_worker(worker._turn, name='enrichment').result(5)
     assert batches == [True] and interruptions == [stop]
-    idle.assert_not_called()
     assert not [record for record in caplog.records if record.name == 'test']
     assert worker.work.wait(0) and worker.work.active == ()
     assert not store.conn.in_transaction
@@ -89,9 +99,8 @@ def test_shutdown_sql_interrupt_exits_without_batch_failure(store, monkeypatch, 
 def test_unexpected_sql_failure_still_logs_batch_traceback(store, monkeypatch, caplog, failure):
     worker = make_worker(store)
     batches = []
-    store.conn.create_function('interrupt_enrichment', 0, lambda: (store.conn.interrupt(), 0)[1])
-
-    def drain():
+    def drain(*, limit):
+        store.conn.create_function('interrupt_enrichment', 0, lambda: (store.conn.interrupt(), 0)[1])
         batches.append(True)
         if failure == 'interrupted':
             store.conn.execute('SELECT interrupt_enrichment()').fetchone()
@@ -100,10 +109,9 @@ def test_unexpected_sql_failure_still_logs_batch_traceback(store, monkeypatch, c
         pytest.fail('Controlled SQL failure was not raised')
 
     monkeypatch.setattr(worker, 'drain_once', drain)
-    monkeypatch.setattr(worker._wake, 'wait', lambda _timeout: worker.shutdown())
-    with caplog.at_level(logging.WARNING, logger='test'):
-        worker._loop()
-    failures = [record for record in caplog.records if record.message == 'enrich worker batch failed']
+    with pytest.raises(sqlite3.OperationalError):
+        worker.work.start_worker(worker._turn, name='enrichment').result(5)
+    failures = [record for record in caplog.records if record.message == 'Worker turn failed: enrichment']
     assert batches == [True] and len(failures) == 1
     assert isinstance(failures[0].exc_info[1], sqlite3.OperationalError)
     assert failures[0].exc_info[2] is not None
@@ -118,15 +126,30 @@ def _unprocessed(store, vid="v1", title="S", artist="A"):
     return store.tracks.upsert_track(vid, title, artist, None, 200, created_at=1.0)
 
 
+@pytest.mark.parametrize('scope', ['queue', 'priority', 'resweep'])
+def test_normal_provider_selection_honors_priority_and_resweep(store, scope):
+    first = _unprocessed(store, 'first', 'First')
+    second = _unprocessed(store, 'second', 'Second')
+    worker = make_worker(store)
+    store.settings.set_setting('enrich_batch_size', '1')
+    if scope == 'priority':
+        worker.prioritize([store.tracks.catalog_subject(second)['identity_key']])
+    elif scope == 'resweep':
+        complete_entries(store, [first, second], now=1.)
+        store.settings.set_setting('enrich_resweep_days', '0')
+    assert worker.drain_once() == 1
+    assert worker.calls == [[second if scope == 'priority' else first]]
+
+
 def test_drain_processes_batch_and_marks_timestamps(store):
     t = _unprocessed(store)
     w = make_worker(store, now=1000.0)
     assert w.drain_once(limit=10) == 1
     assert w.calls == [[t]]                                 # waterfall got the batch
-    row = store.conn.execute(
-        "SELECT first_enriched_at f, last_enriched_at l FROM catalog_tracks WHERE id=?", (t,)).fetchone()
-    assert row["f"] == 1000.0 and row["l"] == 1000.0
+    row = store.tracks.track_detail('v1')
+    assert row['first_enriched_at'] == 1000.0 and row['last_enriched_at'] == 1000.0
     assert store.enrichment_reports.queue_remaining() == 0                    # nothing left unprocessed
+    assert len(store.enrichment_reports.repository.run_events()) == 1  # no provider finding still completes
 
 
 def test_stamps_caught_up_after_primary_drains(store):
@@ -176,6 +199,47 @@ def test_current_radio_view_moves_ahead_of_older_radio_requests(store):
     assert worker.calls == [[current]]
 
 
+def test_priority_batches_leave_room_for_backlog(store):
+    older = [_unprocessed(store, f'older-{i}', f'Older {i}') for i in range(20)]
+    shown = [_unprocessed(store, f'shown-{i}', f'Shown {i}') for i in range(30)]
+    worker = make_worker(store)
+    worker.prioritize([store.tracks.catalog_subject(tid)['identity_key'] for tid in shown])
+    assert worker.drain_once(limit=40) == 40
+    assert worker.calls == [shown[:24] + older[:16]]
+    assert store.enrichment_reports.queue_remaining() == 10
+    arrivals = [_unprocessed(store, f'new-{i}', f'New {i}') for i in range(25)]
+    worker.prioritize([store.tracks.catalog_subject(tid)['identity_key'] for tid in arrivals])
+    assert worker.drain_once(limit=40) == 35
+    assert worker.calls[1][:24] == arrivals[:24]
+    assert set(older[16:]).issubset(worker.calls[1][24:])
+    assert store.enrichment_reports.queue_remaining() == 0
+
+
+def test_artwork_retry_failure_cannot_abort_ordinary_metadata(store, monkeypatch, caplog):
+    from yt_playlist.enrich import artwork
+    tid = _unprocessed(store)
+    retry = Mock(side_effect=TypeError('malformed artwork retry state'))
+    monkeypatch.setattr(artwork, 'retry_due', retry)
+    worker = make_worker(store)
+    with caplog.at_level(logging.WARNING, logger='test'):
+        assert worker.drain_once() == 1
+    assert worker.calls == [[tid]]
+    assert store.enrichment_reports.queue_remaining() == 0
+    assert 'artwork retry failed; continuing metadata enrichment' in caplog.text
+
+
+@pytest.mark.parametrize('failure', ['WorkClosing', 'WorkBudgetExceeded'])
+def test_artwork_retry_preserves_worker_cancellation(store, monkeypatch, failure):
+    from yt_playlist.core import activity
+    from yt_playlist.enrich import artwork
+    _unprocessed(store)
+    monkeypatch.setattr(artwork, 'retry_due', Mock(side_effect=getattr(activity, failure)('stop')))
+    worker = make_worker(store)
+    with pytest.raises(getattr(activity, failure)):
+        worker.drain_once()
+    assert not worker.calls
+
+
 def test_radio_request_interrupts_bulk_at_the_next_track_boundary(store):
     first = _unprocessed(store, "v1", "One")
     second = _unprocessed(store, "v2", "Two")
@@ -198,10 +262,9 @@ def test_radio_request_interrupts_bulk_at_the_next_track_boundary(store):
     assert worker.drain_once(limit=40) == 1
     assert probed == [first]
     assert store.enrichment_reports.queue_remaining() == 2
-    assert worker.drain_once(limit=40) == 1
-    assert probed == [first, shown]
-    assert worker.drain_once(limit=40) == 1
+    assert worker.drain_once(limit=40) == 2
     assert probed == [first, shown, second]
+    assert store.enrichment_reports.queue_remaining() == 0
 
 
 def test_radio_priority_respects_pause_and_recent_attempts(store):
@@ -248,8 +311,7 @@ def test_resweep_reprocesses_stale_incomplete(store):
     assert store.enrichment_queue.next_enrich_batch(10) == []               # not in primary (already processed)
     assert w.drain_once() == 1                             # picked up by re-sweep
     assert w.calls == [[t]]
-    assert store.conn.execute(
-        "SELECT last_enriched_at l FROM catalog_tracks WHERE id=?", (t,)).fetchone()["l"] == 1000.0
+    assert store.tracks.track_detail('v1')['last_enriched_at'] == 1000.0
 
 
 def test_enrichment_fills_via_waterfall_are_persisted(store):
@@ -260,7 +322,7 @@ def test_enrichment_fills_via_waterfall_are_persisted(store):
     assert store.enrichment_reports.coverage_stats()["genre"] == 1
 
 
-def test_library_enrichment_schedules_changed_recordings(store, monkeypatch):
+def test_library_enrichment_records_changes_without_waking_recommendations(store, monkeypatch):
     from yt_playlist.rec import model_refresh
     _unprocessed(store)
     worker = make_worker(store)
@@ -268,7 +330,8 @@ def test_library_enrichment_schedules_changed_recordings(store, monkeypatch):
     rebuild = Mock()
     monkeypatch.setattr(model_refresh, "rebuild", rebuild)
     assert worker.drain_once() == 1
-    worker.ctx.rec_worker.trigger_content_update.assert_called_once_with({"s|a"})
+    worker.ctx.rec_worker.trigger_content_update.assert_not_called()
+    assert store.rec_refresh.has_pending_changes()
     rebuild.assert_not_called()
 
 
@@ -278,10 +341,8 @@ def test_tracks_skipped_by_waterfall_remain_in_primary_queue(store):
     w = make_worker(store, now=1000.0)
     w.waterfall_fn = lambda *_args, **_kwargs: [first]
     assert w.drain_once(limit=10) == 1
-    assert store.conn.execute(
-        "SELECT first_enriched_at FROM catalog_tracks WHERE id=?", (first,)).fetchone()[0] == 1000.0
-    assert store.conn.execute(
-        "SELECT first_enriched_at FROM catalog_tracks WHERE id=?", (second,)).fetchone()[0] is None
+    assert store.tracks.track_detail('v1')['first_enriched_at'] == 1000.0
+    assert store.tracks.track_detail('v2')['first_enriched_at'] is None
     assert [t["id"] for t in store.enrichment_queue.next_enrich_batch(10)] == [second]
 
 
@@ -299,7 +360,7 @@ def test_real_waterfall_commits_each_track_before_next_lookup(store, interrupt):
             assert worker.busy
             assert track["title"] in worker.activity["text"]
             if track["id"] == first and interrupt == "pause":
-                store.settings.set_setting("enrich_worker_enabled", "0")
+                finalize(store.settings.set_setting, "enrich_worker_enabled", "0")
             if track["id"] == second:
                 # This is still inside the waterfall: the batch hasn't returned yet.
                 assert store.enrichment_reports.queue_remaining() == 1

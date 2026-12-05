@@ -1,7 +1,8 @@
 """SQL records for model comparisons, forecast series and restore points."""
 import json
 
-from yt_playlist.core import model_restore_artifact, recommendation_work
+from yt_playlist.core import model_restore_artifact
+from yt_playlist.repos import recommendation_work
 from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 
@@ -11,12 +12,6 @@ class ModelSelectionRepo(Repo):
     def delete_history(self):
         with self.conn.atomic():
             self.conn.execute('DELETE FROM rec_model_selection_runs')
-
-    @synchronized
-    def retire_model_display(self):
-        from yt_playlist.core.recommendation_invalidation import clear_model_display
-        with self.conn.atomic():
-            clear_model_display(self.conn)
 
     @lookup_read
     def schedule_state(self):

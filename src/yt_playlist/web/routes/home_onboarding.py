@@ -3,10 +3,8 @@ import time
 
 from fastapi import APIRouter, Request, Response
 
+from yt_playlist.library.local_music import ACOUSTID_REMINDER_DISMISSED
 from yt_playlist.rec import onboarding
-
-LASTFM_NUDGE_SNOOZE_S = 30 * 86400
-TAKEOUT_NAG_SNOOZE_S = 90 * 86400
 
 
 def lastfm_nudge_due(store, now=None):
@@ -34,6 +32,11 @@ def build(ctx):
     @router.post("/onboard/takeout/dismiss")
     def dismiss_takeout_nag():
         onboarding.dismiss_takeout_nag(store, now_fn())
+        return Response(status_code=200)
+
+    @router.post('/onboard/acoustid/dismiss')
+    def dismiss_acoustid_nudge():
+        store.settings.set_setting(ACOUSTID_REMINDER_DISMISSED, str(now_fn()))
         return Response(status_code=200)
 
     @router.post("/onboard/identities/dismiss")
@@ -79,8 +82,9 @@ def build(ctx):
         return onboarding.status(store, now_fn(), ctx.jobs, ctx.rec_worker)
 
     @router.get('/home/onboard/progress')
-    def home_onboard_progress():
-        return onboarding.import_progress(store, ctx.jobs, ctx.rec_worker)
+    def home_onboard_progress(request: Request):
+        return {**onboarding.import_progress(store, ctx.jobs, ctx.rec_worker),
+                'local_folders': request.app.state.local_music.has_folders()}
 
     @router.get("/home/onboard/start")
     def home_onboard_start(request: Request):

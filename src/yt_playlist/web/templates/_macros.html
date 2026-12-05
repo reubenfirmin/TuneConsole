@@ -41,11 +41,10 @@
 </svg>
 {%- endmacro %}
 
-{# Graphics-first recommendation tile: cover art + a source badge by default; title/subtitle/note
-   and a ▶ play button reveal on hover. The cover routes into the app (`land`); ▶ opens YouTube
-   Music (`play`). One hue per signal, so the feed scans at a glance. Extras (feedback, Add) via
-   {% call %}. #}
+{# Recommendation tile: shared entity artwork and playback, with a separate detail
+   link for the title. Extras (feedback, Add) come from the caller. #}
 {% macro tile(source, cover, title, sub, land, play=None, note=None, discovery_id=None, badge=True) -%}
+{% from '_partials/thumbnails.html' import artist_thumbnail, album_thumbnail, track_thumbnail %}
 {% set b = {
   'neighbourhood': ('Taste', 'b-indigo'), 'rotation': ('Rotation', 'b-indigo'),
   'deep_cut': ('Deep cut', 'b-teal'), 'comfort': ('Comfort', 'b-amber'),
@@ -54,21 +53,18 @@
   'fresh': ('Fresh', 'b-cyan'), 'artist': ('New artist', 'b-pink'), 'fit': ('Fits here', 'b-teal'),
   'track': ('New song', 'b-cyan')
 }.get(source, (source, 'b-indigo')) -%}
-<div class="tile"{% if discovery_id %} data-discovery-kind="{{ source }}" data-discovery-id="{{ discovery_id }}"{% endif %}>
-  <a class="tile-cover{{ ' no-art' if not cover }}"{% if land %} href="{{ land }}"{% if land.startswith('http') %} target="_blank" rel="noopener"{% endif %}{% endif %}>
-    <span class="tile-image{{ ' art-artist' if source == 'artist' else ' art-album' if source in ('album', 'revisit') else '' }}">
-      {% if cover %}<img src="{{ cover }}" alt="" loading="lazy" referrerpolicy="no-referrer"
-           onerror="this.closest('.tile-cover').classList.add('no-art'); this.remove()">{% endif %}
-    </span>
+<div class="tile"{% if discovery_id %} data-discovery-kind="{{ source }}" data-discovery-id="{{ discovery_id }}" data-discovery-surface="home-discover"{% endif %}>
+  <div class="tile-cover art-{{ 'artist' if source == 'artist' else 'album' if source in ('album', 'revisit') else 'track' }}{{ ' no-art' if not cover }}">
+    {% if source == 'artist' %}{{ artist_thumbnail(cover, title, css='tile-image') }}
+    {% elif source in ('album', 'revisit') %}{{ album_thumbnail(cover, title, url=play, css='tile-image') }}
+    {% else %}{{ track_thumbnail(cover, title, url=play, css='tile-image') }}{% endif %}
     {% if badge %}<span class="tile-badge {{ b[1] }}">{{ b[0] }}</span>{% endif %}
-    <span class="tile-scrim">
+    <a class="tile-scrim"{% if land %} href="{{ land }}"{% if land.startswith('http') %} target="_blank" rel="noopener"{% endif %}{% endif %}>
       <span class="tile-title" title="{{ title }}">{{ title }}</span>
       {% if sub %}<span class="tile-sub">{{ sub }}</span>{% endif %}
       {% if note %}<span class="tile-note">{{ note }}</span>{% endif %}
-    </span>
-  </a>
-  {% if play %}<a class="tile-play" href="{{ play }}" target="_blank" rel="noopener"
-       title="Play on YouTube Music" aria-label="Play on YouTube Music">▶</a>{% endif %}
+    </a>
+  </div>
   {% if caller %}{{ caller() }}{% endif %}
 </div>
 {%- endmacro %}
@@ -83,5 +79,5 @@
    icon lookup works without threading the kind through every call site. #}
 {% macro pllink(ytm, title, count=None) -%}
 {% set kind = kinds.get(ytm) if kinds is defined and kinds else None -%}
-{{ kindicon(kind) }}<a class="ptitle" href="https://music.youtube.com/playlist?list={{ ytm }}" target="_blank" rel="noopener">{{ title }} {{ arrow_icon('external') }}</a>{% if count is not none %}<span class="pcount">{{ count }} song{{ '' if count == 1 else 's' }}</span>{% endif %}<span class="pid">{{ ytm }}</span>
+{{ kindicon(kind) }}<a class="ptitle" href="https://music.youtube.com/playlist?list={{ ytm }}" target="_blank" rel="noopener">{{ title }}</a>{% if count is not none %}<span class="pcount">{{ count }} song{{ '' if count == 1 else 's' }}</span>{% endif %}<span class="pid">{{ ytm }}</span>
 {%- endmacro %}

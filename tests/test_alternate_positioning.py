@@ -1,6 +1,7 @@
 """#40: alternate placement must survive YouTube indexing lag and failed moves."""
 import json
-from unittest.mock import Mock
+from functools import partial
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -66,12 +67,15 @@ def seed(store, *, completed_catalog=False):
                       title=t['title'], artist='Artist', album='Alb', duration_s=200)
                  for t in tracks]
         seed_publication_subjects(store, items, unowned={item['key'] for item in items[2:]})
-        tids = [store.conn.execute('SELECT id FROM track_sources WHERE video_id=?',
-                                  (t['videoId'],)).fetchone()[0] for t in tracks[:2]]
+        videos = [track['videoId'] for track in tracks[:2]]
+        entries = store.tracks.track_ids_for_videos(videos)
+        tids = [entries[video] for video in videos]
     else:
         tids = [store.tracks.upsert_track(t["videoId"], t["title"], "Artist", "Alb", 200) for t in tracks[:2]]
-    pid = store.playlists.upsert_playlist(iid, "PL", "Mix", 2, "hash", 1)
-    store.playlists.set_playlist_tracks(pid, tids)
+    pid = store.playlists.publish_playlist_snapshot(
+        iid, "PL", "Mix", tids, 1, expected_revision=0,
+        remote_items=[{"video_id": track["videoId"], "handle": track["setVideoId"]}
+                      for track in tracks[:2]])
     client = LaggingClient(playlists=[{"playlistId": "PL", "title": "Mix"}],
                            tracks={"PL": tracks[:2]}, catalog={t["videoId"]: t for t in tracks})
     chosen = [{"videoId": t["videoId"], "title": t["title"], "artist": "Artist", "duration": 200}
@@ -87,21 +91,18 @@ def remote(client):
     return [t["videoId"] for t in client._tracks["PL"]]
 
 
+def keep_known_track(store, video_id, *args, library=True, **kwargs):
+    entry = store.tracks.track_ids_for_videos([video_id])[video_id]
+    if library:
+        store.tracks.repository.add_library_membership(entry, now=None)
+    return entry
+
+
 @pytest.fixture
 def completed_placement_catalog(store, monkeypatch, native_sql_calls, without_query_timing):
     inputs = seed(store, completed_catalog=True)
 
-    def known_track(video_id, *args, **kwargs):
-        entry = store.conn.execute('SELECT id,recording_id FROM track_sources WHERE video_id=?',
-                                   (video_id,)).fetchone()
-        assert entry is not None, video_id
-        if kwargs.get('library', True):
-            with store.conn:
-                store.conn.execute("UPDATE track_sources SET library_origin='fixture',library_added_at=NULL WHERE id=? AND library_origin IS NULL",
-                                   (entry['recording_id'],))
-        return entry['id']
-
-    monkeypatch.setattr(store.tracks, 'upsert_track', known_track)
+    monkeypatch.setattr(store.tracks, 'upsert_track', partial(keep_known_track, store))
     retry = playlist_positions.with_retry
     monkeypatch.setattr(playlist_positions, 'with_retry',
                         lambda fn, **kwargs: retry(fn, **kwargs, sleep=lambda delay: None))
@@ -114,7 +115,15 @@ def test_add_positions_multiple_alternates_despite_lag(store, return_handles):
     client.return_handles = return_handles
     client.hidden_reads = 1 if not return_handles else 100
     result = executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
-    assert result["position_pending"] == 0
+    if return_handles:
+        # Handles do not make an incomplete playlist read safe for a move.
+        assert result["position_pending"] == 1
+        assert local(store, pid) == ["anchor", "alt1", "alt2", "next"]
+        assert remote(client) == ["anchor", "next", "alt1", "alt2"]
+        client.hidden_reads = 0
+        assert playlist_positions.retry_insertions(store, pid, client, 101) == 0
+    else:
+        assert result["position_pending"] == 0
     assert local(store, pid) == remote(client) == ["anchor", "alt1", "alt2", "next"]
     assert store.actions.get_actions()[0].status == "executed"
     assert client.added == [("PL", ["alt1", "alt2"])]
@@ -127,18 +136,9 @@ def test_pending_move_survives_restart_and_sync_without_adding_again(tmp_path, c
                         lambda fn, **kwargs: retry(fn, **kwargs, sleep=lambda delay: None))
     path = str(tmp_path / "library.db")
     store = consumer_store(path)
-    def known_track(video_id, *args, **kwargs):
-        row = store.conn.execute('SELECT id FROM track_sources WHERE video_id=?',
-                                 (video_id,)).fetchone()
-        assert row is not None, video_id
-        if kwargs.get('library', True):
-            with store.conn:
-                store.conn.execute("UPDATE track_sources SET library_origin='fixture',library_added_at=NULL WHERE id=? AND library_origin IS NULL",
-                                   (row[0],))
-        return row[0]
     with reuse_reporting_reader(store, monkeypatch):
         iid, pid, client, chosen = seed(store, completed_catalog=True)
-        monkeypatch.setattr(store.tracks, 'upsert_track', known_track)
+        monkeypatch.setattr(store.tracks, 'upsert_track', partial(keep_known_track, store))
         client.return_handles = False
         client.hidden_reads = 100
         result = executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
@@ -161,10 +161,10 @@ def test_pending_move_survives_restart_and_sync_without_adding_again(tmp_path, c
                 # repository binding and the persisted pending action stay real.
                 startup.setattr(migrations, 'migrate', admitted)
                 store.init_schema()
-            admitted.assert_called_once_with(store.conn)
+            admitted.assert_called_once_with(store.conn, prepare_change=ANY)
             # The same four completed catalog subjects are reconciled on every
             # remote read. Placement owns membership/order, not metadata ingest.
-            monkeypatch.setattr(store.tracks, 'upsert_track', known_track)
+            monkeypatch.setattr(store.tracks, 'upsert_track', partial(keep_known_track, store))
             # A sync during the lag must preserve the requested tracks and their pending move.
             sync.sync_identity(store, iid, client, 101)
             assert local(store, pid) == ["anchor", "alt1", "alt2", "next"]
@@ -288,7 +288,7 @@ def test_merge_removal_then_undo_and_sync_never_resume_the_old_placement(
     assert store.actions.get_action(merge_action.id).status == "undone"
 
 
-def test_undo_of_a_legacy_merge_cancels_placement_before_its_refresh(store, monkeypatch, tmp_path):
+def test_undo_of_untracked_merge_cancels_placement_and_preserves_local_conflict(store, monkeypatch, tmp_path):
     from yt_playlist.library.playlist_undo import undo_action
     from yt_playlist.library.undo_conflicts import playlist_state
 
@@ -298,7 +298,8 @@ def test_undo_of_a_legacy_merge_cancels_placement_before_its_refresh(store, monk
     executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     placement = store.actions.get_actions()[0]
     before = remote(client)
-    # A forward merge written by an older version left the placement pending.
+    # An untracked remote edit leaves the pending local order distinct from
+    # the remote baseline. Undo must not silently replace that local choice.
     client._tracks["PL"] = client._tracks["PL"][:2]
     post = playlist_state(client.get_playlist("PL", limit=None))
     aid = store.actions.record_action("apply_merge", "{}", "{}", "executed", json.dumps({
@@ -306,11 +307,13 @@ def test_undo_of_a_legacy_merge_cancels_placement_before_its_refresh(store, monk
                       "post": post["videos"], "post_state": post}],
     }), 101)
     client.fail_moves = False
-    undo_action(store, aid, {iid: client}, 102)
-    assert local(store, pid) == remote(client) == before
+    with pytest.raises(ValueError, match="local edits were preserved"):
+        undo_action(store, aid, {iid: client}, 102)
+    assert local(store, pid) == ["anchor", "alt1", "alt2", "next"]
+    assert remote(client) == before
     assert store.actions.get_action(placement.id).status == "cancelled"
     sync.refresh_playlist(store, iid, client, "PL", "Mix", 103)
-    assert local(store, pid) == remote(client) == before
+    assert local(store, pid) == ["anchor", "alt1", "alt2", "next"]
 
 
 @pytest.mark.parametrize("failed", [False, True])

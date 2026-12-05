@@ -268,9 +268,9 @@ def test_live_checks_use_each_identity_through_the_browser_bridge(store, tmp_pat
         assert "Cannot access this brand account" in checked.text
 
 
-def test_removing_identity_updates_setup_menu_and_move_choices(route_store, tmp_path, monkeypatch):
+def test_removing_identity_updates_playlist_organizer_and_move_choices(route_store, tmp_path, monkeypatch):
     store = route_store
-    install_routes(monkeypatch, 'setup', 'playlists', 'move')
+    install_routes(monkeypatch, 'setup', 'playlists', 'move', 'cleanup')
     runtime = Runtime(store, tmp_path / "config.toml")
     runtime.apply_setup([
         {"label": "main", "credential_ref": "browser.json", "is_master": True},
@@ -281,7 +281,7 @@ def test_removing_identity_updates_setup_menu_and_move_choices(route_store, tmp_
     store.playlists.upsert_playlist(ids["Second identity"], "PL2", "Removed identity mix", 0, "h", 1.0)
     app = create_app(store, runtime.clients, now_fn=lambda: 1.0, setup=runtime)
     client = TestClient(app, base_url="http://127.0.0.1")
-    assert '<a href="/move"' in client.get("/setup").text
+    assert '<a href="/move"' in client.get("/cleanup").text
 
     # Removing one of three accounts must also refresh the remaining Move dropdown choices.
     response = client.post(f'/setup/identities/{ids["Second identity"]}/remove')
@@ -292,13 +292,15 @@ def test_removing_identity_updates_setup_menu_and_move_choices(route_store, tmp_
     assert "Removed identity mix" not in move.text
     assert {i.label for i in move.context["identities"]} == {"main", "Third identity"}
 
-    # Removing the last secondary account hides Move and leaves no selectors on a direct visit.
+    # Removing the last secondary account hides the tabs and opens Cleanup from old Move links.
     response = client.post(f'/setup/identities/{ids["Third identity"]}/remove')
     assert response.status_code == 200
-    for path in ("/setup", "/playlists", "/move"):
+    for path in ("/setup", "/playlists", "/cleanup", "/move"):
         assert '<a href="/move"' not in client.get(path).text
     setup = client.get("/setup")
     assert setup.context["rows"] == [{"id": ids["main"], "label": "main", "brand": ""}]
     move = client.get("/move")
-    assert "You need at least two identities" in move.text
-    assert '<option value=' not in move.text
+    assert move.url.path == '/cleanup'
+    assert 'aria-label="Playlist Organizer sections"' not in move.text
+    assert '<select aria-label="From"' not in move.text
+    assert '<select aria-label="To"' not in move.text

@@ -2,8 +2,8 @@
 import pytest
 
 from tests.test_saved_album_snapshot import _production_client
-from yt_playlist.core.history_snapshot import HistorySnapshotError
-from yt_playlist.core import sync_state
+from yt_playlist.integrations.youtube_music_history import HistorySnapshotError
+from yt_playlist.repos import sync_state
 from yt_playlist.library import sync
 from yt_playlist.controllers import library_synchronization as acquisition
 

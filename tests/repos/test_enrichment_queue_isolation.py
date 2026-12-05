@@ -188,7 +188,7 @@ def test_resweep_rechecks_current_inputs_after_snapshot_selection(database, monk
                 if change == 'removed':
                     database.conn.execute('UPDATE track_sources SET library_origin=NULL,library_added_at=NULL WHERE id=?', (first['id'],))
                 elif change == 'provider':
-                    database.conn.execute("UPDATE enrichment_provider_config SET fingerprint='changed'")
+                    database.conn.execute("UPDATE enrichment_provider_config SET fingerprint='changed' WHERE provider='deezer'")
                 elif change == 'pending':
                     database.conn.execute("INSERT INTO enrichment_provider_state "
                                           "(recording_id,provider,cycle,at,status,failures,retry_at,error,queued) "
@@ -201,5 +201,7 @@ def test_resweep_rechecks_current_inputs_after_snapshot_selection(database, monk
 
     monkeypatch.setattr(database.enrichment_queue, 'read_snapshot', changed_reader)
     result = database.enrichment_queue.resweep_batch(2, 500, providers=['deezer'], now=1000)
-    expected = [] if change in ('cooldown', 'provider') else ['Second']
+    # Completed metadata and audio do not close a missing graph connection.
+    expected = [] if change in ('cooldown', 'provider') else (
+        ['First', 'Second'] if change == 'metadata' else ['Second'])
     assert [t['title'] for t in result] == expected

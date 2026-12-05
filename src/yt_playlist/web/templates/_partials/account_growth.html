@@ -5,7 +5,7 @@
     <p class="festival-intro-sub" x-show="(starterReady || choosingArtists) && connected" x-cloak x-text="choosingArtists ? 'Choose your songs and artists' : starterPlayed ? 'Enjoy your first set while we find more music for you' : 'Your first set is ready'"></p>
     <div class="festival-entry-action" x-show="!connected && !imported && !running && !songs && !artists_required" x-cloak>
       <a class="btn btn-primary" href="https://chromewebstore.google.com/detail/opmmbolbdgdkphfocffpjpgmelkkjkcn"
-         target="_blank" rel="noopener">Get the extension {{ arrow_icon('external') }}</a>
+         target="_blank" rel="noopener">Get the extension</a>
       <p>Then open <a href="https://music.youtube.com/" target="_blank" rel="noopener">YouTube Music</a>.</p>
     </div>
     <div class="arrival-progress" x-show="(!starterReady && !choosingArtists || !connected) && (connected || running || imported || songs > 0)" x-cloak
@@ -13,7 +13,7 @@
       <span class="arrival-wave" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></span>
       <span x-text="progressLabel">Bringing in your music</span>
     </div>
-    <button class="btn btn-primary festival-first-set" type="button" x-show="(starterReady || choosingArtists) && connected" x-cloak @click="showStarter()"><span x-text="choosingArtists ? 'Choose music' : 'Go to my first set'">Go to my first set</span> {{ arrow_icon('right') }}</button>
+    <button class="btn btn-primary festival-first-set" type="button" x-show="(starterReady || choosingArtists) && connected" x-cloak @click="showStarter()"><span x-text="choosingArtists ? 'Choose music' : 'Go to my first set'">Go to my first set</span></button>
   </header>
   {% else %}
   <div class="growth-map-tools">

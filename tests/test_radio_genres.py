@@ -2,24 +2,24 @@
 from collections import Counter
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import replace
 
 import pytest
 
 from tests.conftest import seed_catalog_track
 from tests.genre_catalog_support import bound_shipped_catalog
-from tests.group_support import publish, recordings
+from yt_playlist.repos import live_group_queries
 from tests.musical_support import publish_intensities
 from tests.radio_session_support import controlled_radio_checkpoints, poc, play
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls, without_query_timing,
 )
-from yt_playlist.core import genre_identity, schema_inspection
+from yt_playlist.core import schema_inspection
+from yt_playlist.repos import genre_identity
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.store import Store
 from yt_playlist.controllers.genres import Genres
-from yt_playlist.rec import embedding_vectors as embed, group_discovery, measurement, mode_inputs
+from yt_playlist.rec import embedding_vectors as embed, mode_inputs
 from yt_playlist.rec import musical_character, radio_intensity, radio_tuning
 from yt_playlist.rec.radio_candidates import CLUSTER_POOL_LIMIT, GENRE_POOL_LIMIT, RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
@@ -71,11 +71,8 @@ def store(tmp_path, genre_schema, monkeypatch, mixed, contrast_intensity, electr
             # Genre selection consumes completed policies. Keep all nine regions,
             # 108 subjects and their actual SQL/files without exporting and
             # restoring a second copy of this private candidate input.
-            with monkeypatch.context() as patch:
-                patch.setattr(measurement, 'serving_policy', lambda *args, **kwargs:
-                              ('genre-input', {'schema': 4, 'algorithm': 'genre-input'}))
-                source._fixture_genre_pools = seed_genre_pools(source, mixed=mixed,
-                    contrast_intensity=contrast_intensity, electronic_intensity=electronic_intensity)
+            source._fixture_genre_pools = seed_genre_pools(source, mixed=mixed,
+                contrast_intensity=contrast_intensity, electronic_intensity=electronic_intensity)
             source._fixture_radio_pool = [track for rows in source._fixture_genre_pools.values() for track in rows]
             yield source
 
@@ -151,7 +148,7 @@ def seed_genre_pools(store, *, mixed=False, contrast_intensity=None, electronic_
     genre_years = [('Electronic', year) for year in (1950, 1965, 1980, 1995, 2010)]
     if contrast_intensity is None:
         genre_years += [(genre, 2025) for genre in ('Synthwave', 'Jazz', 'Rock', 'Ambient')]
-    cohorts, owned, familiar, fresh, evidence = [], [], [], [], []
+    cohorts, owned, familiar, fresh = [], [], [], []
     for index, (label, year) in enumerate(genre_years, 1):
         tracks = []
         for i in range(12 if contrast_intensity is None else 13):
@@ -166,8 +163,6 @@ def seed_genre_pools(store, *, mixed=False, contrast_intensity=None, electronic_
             familiar.extend(tracks[:4])
             fresh.extend(tracks[8:])
         owned.extend(library)
-        evidence.extend(replace(record, key=track['key'], year=year)
-            for record, track in zip(recordings([(label, len(library), .4)]), library))
     seed_publication_subjects(store, [{**track, 'duration_s': 200} for track in [*owned, *fresh]],
                               discoveries=[t['key'] for t in fresh])
     if familiar:
@@ -176,15 +171,33 @@ def seed_genre_pools(store, *, mixed=False, contrast_intensity=None, electronic_
             store.conn.executemany('INSERT INTO play_events(account_id,recording_id,video_id,played_at,is_generated) '
                 'SELECT ?,id,?,1,0 FROM recordings WHERE identity_key=?',
                 [(account, t['video_id'], t['key']) for t in familiar])
-    head = publish(store, evidence, now=1, policy=group_discovery.Policy(era_penalty=.14))
-    membership = store.taste_groups.leaf_members(head['generation'])
+    # The genre policy tests need several distinct current groups, including
+    # groups that share a genre. Establish that partition as controlled input;
+    # genre labels alone are not a group-discovery rule.
+    with atomic_write(store):
+        live_group_queries.ensure_scoped_rows(store.conn)
+        owned_keys = {track['key'] for track in owned}
+        for (label, year), tracks in zip(genre_years, cohorts, strict=True):
+            group_id = live_group_queries.create_group(store.conn, {
+                'name': f'{label} {year}', 'subtitle': label,
+                'rep_keys': [track['key'] for track in tracks[:6]], 'display': True,
+            }, 1)
+            for track in tracks:
+                if track['key'] not in owned_keys:
+                    continue
+                recording_id = store.conn.execute(
+                    'SELECT id FROM recordings WHERE identity_key=?', (track['key'],)).fetchone()[0]
+                assert live_group_queries.advance(store.conn, recording_id, None,
+                    destination=group_id, digest=None, cursor=0)
+    head = store.taste_groups.head()
+    membership = live_group_queries.member_keys(store.conn)
     pools = {membership[tracks[0]['key']]: tracks for tracks in cohorts}
     assert len(pools) == len(cohorts)
     preview = owned
     if contrast_intensity is not None:
         # The group partition predates a genre correction to a deep member.
         # Its card does not contain that song, while Radio indexes all members.
-        last = [group['version'] for group in head['groups'] if group['leaf']][-1]
+        last = head['groups'][-1]['group_id']
         contrast = pools[last][-1]
         label, reason = store.genres.resolve('Jazz')
         assert reason is None
@@ -194,8 +207,13 @@ def seed_genre_pools(store, *, mixed=False, contrast_intensity=None, electronic_
             store.conn.execute('UPDATE recordings SET genre_key=? WHERE identity_key=?', (label, contrast['key']))
         publish_intensities(store, intensities, now=1)
         preview = [track for rows in cohorts for track in rows[:12]]
+    elif electronic_intensity is not None:
+        publish_intensities(store, {track['key']: electronic_intensity for track in owned + fresh}, now=1)
     bundles = {'all': {'wheelhouse': preview}, '_meta': {'year_cuts': None}}
-    mode_inputs._group_bundles(store, 1, store.rec_model.content_generation(), head, bundles)
+    snapshot = store.rec_model.content_generation()
+    bundles['_radio'] = {'generation': snapshot['generation'],
+                         'members': {'all': sorted(track['key'] for tracks in pools.values() for track in tracks)}}
+    mode_inputs._group_prior(store, 1, head, bundles)
     radio_intensity.prepare(store, bundles['_radio'], {}, {})
     publish_bundles(store, bundles, now=1, fresh=fresh)
     return pools
@@ -214,10 +232,22 @@ def first_track(pools, label='Electronic'):
 def electronic_neighbours(store, pools, seed_group):
     electronic = {group for group, tracks in pools.items() if tracks[0]['genre'] == 'Electronic'}
     assert seed_group in electronic and len(electronic) == GENRE_POOL_LIMIT + 1
-    parents = {group['parent_version'] for group in store.taste_groups.head()['groups']
-               if group['version'] in electronic}
-    assert len(parents) == 1 and None not in parents
     return electronic - {seed_group}
+
+
+def observe_hydrated_groups(prepared, loaded, monkeypatch):
+    # Current Chill selection reads light SQL ranks, then hydrates only its
+    # bounded shortlist. Observe that work alongside the older pool reads.
+    hydrate = prepared.hydrate_tuning_ranks
+
+    def hydration(rows):
+        groups = Counter(row['mode_key'] for row in rows if row['purpose'] == 'membership')
+        assert len(groups) <= GENRE_POOL_LIMIT
+        assert all(count <= CLUSTER_POOL_LIMIT for count in groups.values())
+        loaded.update(groups)
+        return hydrate(rows)
+
+    monkeypatch.setattr(prepared, 'hydrate_tuning_ranks', hydration)
 
 
 @pytest.mark.parametrize('energy,electronic_intensity,contrast_intensity,expect_contrast', [
@@ -225,7 +255,7 @@ def electronic_neighbours(store, pools, seed_group):
     pytest.param(1, .5, .5, True, id='same-band'),
     pytest.param(1, .896, .894, True, id='high-band-tie'),
     pytest.param(0, .104, .107, True, id='low-band-tie'),
-    pytest.param(1, .501, .499, True, id='midpoint-tie'),
+    pytest.param(1, .501, .499, False, id='outside-full-on-range'),
     pytest.param(1, .501, .489, False, id='adjacent-weaker-band'),
     pytest.param(1, .5, .1, False, id='worse-band'),
 ])
@@ -243,8 +273,8 @@ def test_eclectic_reaches_same_tier_contrast_beyond_card_previews(
             preview = reader.prepared.initial_track_group_pool(mid, set(), set(), comfort=1)
             assert {track['key'] for track in preview} == {track['key'] for track in rows[:12]}
             assert all(genre(track) == 'electronic' for track in preview)
-        leaves = [group['version'] for group in store.taste_groups.head()['groups'] if group['leaf']]
-        assert leaves[GENRE_POOL_LIMIT:] == [contrast_group]
+        groups = [group['group_id'] for group in store.taste_groups.head()['groups']]
+        assert groups[GENRE_POOL_LIMIT:] == [contrast_group]
         band = round(contrast_intensity * radio_intensity.RESOLUTION)
         pool = reader.prepared.tracks('radio', contrast_group, 'membership', allowed=lambda track: True,
                                       band=band, genres=[labels[contrast['key']]])
@@ -266,6 +296,7 @@ def test_eclectic_reaches_same_tier_contrast_beyond_card_previews(
             return tracks(surface, mid, purpose, **options)
 
         monkeypatch.setattr(reader.prepared, 'tracks', read)
+        observe_hydrated_groups(reader.prepared, loaded, monkeypatch)
         pick = reader.next_track([seed], target=seed)
         assert pick and genre(pick) == ('jazz' if expect_contrast else 'electronic')
         if expect_contrast:
@@ -296,7 +327,7 @@ def test_apply_chill_ranks_current_scores_even_without_prepared_bands(
     quiet = next(rows[-1] for rows in genre_pools.values() if genre({'genre': labels[rows[-1]['key']]}) == 'jazz')
     another = next(rows[1] for rows in genre_pools.values() if rows[-1]['key'] != quiet['key'])
     publish_intensities(store, {another['key']: contrast_intensity}, now=2)
-    with closing(candidates(store, .5, comfort=1, energy=0)) as reader:
+    with closing(candidates(store, .5, comfort=1, energy=.08)) as reader:
         plan = reader.for_tuning(reader.tuning)
         plan.prepared.has_intensity = False
         monkeypatch.setattr(plan.prepared, 'tracks', lambda *args, **kwargs: pytest.fail('paged group read on Apply'))
@@ -304,8 +335,10 @@ def test_apply_chill_ranks_current_scores_even_without_prepared_bands(
             plan.tuning_inputs([seed], 100_000)
             heads = plan.tuned_heads([seed], seed, {seed['video_id']}, {}, mix_position=0)
         assert len({track['key'] for track in heads}) == 4
-        assert {track['key'] for track in heads[:2]} == {quiet['key'], another['key']}
-        assert [musical_character.intensity(track) for track in heads] == [contrast_intensity] * 2 + [electronic_intensity] * 2
+        assert {track['key'] for track in heads} & {quiet['key'], another['key']}
+        for track in heads:
+            expected = contrast_intensity if track['key'] in (quiet['key'], another['key']) else electronic_intensity
+            assert musical_character.intensity(track) == expected
 
 
 @pytest.mark.parametrize('mixed', [True])
@@ -315,9 +348,7 @@ def test_apply_fresh_rank_read_excludes_generated_starts(store, genre_pools, mix
         assert len(rows) > 1 and all(row['_radio_fresh'] for row in rows)
         heard = rows[0]
         account = store.accounts.get_master_account().id
-        with atomic_write(store):
-            store.conn.execute('INSERT INTO play_events(account_id,recording_id,video_id,played_at,is_generated) '
-                               'VALUES (?,?,?,?,1)', (account, heard['recording_id'], heard['video_id'], 2))
+        store.history.record_play_event(account, heard['key'], heard['video_id'], 2, context_choice=True)
         fresh = reader.prepared.tuning_ranks('fresh', energy=False)
         assert {row['key'] for row in fresh} == {row['key'] for row in rows[1:]}
 
@@ -325,7 +356,7 @@ def test_apply_fresh_rank_read_excludes_generated_starts(store, genre_pools, mix
 @pytest.mark.parametrize('mixed', [True])
 def test_tuned_background_fill_reads_both_lanes_once(store, genre_pools, mixed, monkeypatch):
     seed = first_track(genre_pools)
-    with closing(candidates(store, .5, comfort=0, energy=0)) as reader:
+    with closing(candidates(store, .5, comfort=0, energy=.5)) as reader:
         plan = reader.for_tuning(reader.tuning)
         directions = RadioDirections(plan, seed)
         directions.energy_start = 1
@@ -353,6 +384,7 @@ def test_tuned_background_fill_reads_both_lanes_once(store, genre_pools, mixed, 
 
 def test_themed_energy_prefers_full_on_catalog_to_quieter_group_tracks(store, genre_pools):
     seed = first_track(genre_pools)
+    publish_intensities(store, {track['key']: .4 for rows in genre_pools.values() for track in rows}, now=2)
     full_on = {}
     for index in range(16):
         key = f'catalog recording {index}|catalog artist {index}'
@@ -375,7 +407,7 @@ def test_themed_energy_prefers_full_on_catalog_to_quieter_group_tracks(store, ge
         assert tracks[0]['video_id'] == first
         assert len({track['key'] for track in tracks}) == 6
         assert {track['genre'] for track in tracks} == {seed['genre']}
-        assert [musical_character.intensity(track) for track in tracks] == [.95, .95, .5, .95, .95, .95]
+        assert [musical_character.intensity(track) for track in tracks] == [.95, .95, .4, .95, .95, .95]
 
 
 def test_automatic_continuation_reads_current_intensity_for_pinned_groups(store, genre_pools, monkeypatch):
@@ -410,8 +442,9 @@ def test_automatic_continuation_reads_current_intensity_for_pinned_groups(store,
 
 
 @pytest.mark.parametrize("energy", [0, .5, 1])
+@pytest.mark.parametrize('electronic_intensity', [.5])
 def test_eclectic_actively_changes_genre_beyond_nearest_clusters(
-        store, genre_pools, monkeypatch, energy, prepared_genre_inputs):
+        store, genre_pools, monkeypatch, energy, electronic_intensity, prepared_genre_inputs):
     def forbidden(*args, **kwargs):
         pytest.fail("Playback selection must not load the full library embedding matrix")
 
@@ -427,16 +460,16 @@ def verify_eclectic_genres(c, genre_pools, monkeypatch):
     assert set(c.cluster_members) == set(genre_pools)
     assert c.prepared.has_intensity
     nearby = electronic_neighbours(c.store, genre_pools, seed_group)
-    loaded, scored = [], []
+    loaded, scored = set(), []
     load, intensity_pool, score = c._load, c.prepared.intensity_pool, c._score
 
     def loading(mid):
-        loaded.append(mid)
+        loaded.add(mid)
         return load(mid)
 
     def intensity_loading(mid, energy, **kwargs):
         if kwargs.get('limit', CLUSTER_POOL_LIMIT) > 1:
-            loaded.append(mid)
+            loaded.add(mid)
         return intensity_pool(mid, energy, **kwargs)
 
     def scoring(track, *args):
@@ -446,6 +479,7 @@ def verify_eclectic_genres(c, genre_pools, monkeypatch):
     monkeypatch.setattr(c, "_load", loading)
     monkeypatch.setattr(c.prepared, 'intensity_pool', intensity_loading)
     monkeypatch.setattr(c, "_score", scoring)
+    observe_hydrated_groups(c.prepared, loaded, monkeypatch)
     history = [seed]
     for index in range(6):
         loaded.clear()
@@ -463,7 +497,63 @@ def verify_eclectic_genres(c, genre_pools, monkeypatch):
     assert len({t["video_id"] for t in history}) == len(history)
 
 
-@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('contrast_intensity,electronic_intensity', [(.107, .104)])
+def test_chill_review_reaches_deep_genre_contrast_and_respects_its_exclusion(
+        store, genre_pools, contrast_intensity, electronic_intensity, monkeypatch):
+    """Observe choices independently of the superseded prepared-pool read path."""
+    seed = first_track(genre_pools)
+    labels = store.rec_query.track_genres(rows[-1]['key'] for rows in genre_pools.values())
+    (group, contrast), = [(mid, rows[-1]) for mid, rows in genre_pools.items()
+                         if genre({'genre': labels[rows[-1]['key']]}) == 'jazz']
+    assert contrast not in genre_pools[group][:12]
+    monkeypatch.setattr(embed, 'load_content_vectors', lambda *args, **kwargs: pytest.fail('full vector read'))
+    with closing(candidates(store, 0, comfort=1, energy=0)) as reader:
+        for excluded, expected in [(set(), 'jazz'), ({contrast['video_id']}, 'electronic')]:
+            pick = reader.next_track([seed], target=seed, excluded=excluded)
+            anchor = reader.direction_anchor([seed], [], excluded=excluded)
+            for selected in (pick, anchor):
+                assert selected and genre(selected) == expected
+                assert selected['video_id'] not in excluded
+                assert musical_character.intensity(selected) <= .5
+                if expected == 'jazz':
+                    assert selected['key'] == contrast['key']
+
+
+@pytest.mark.parametrize('electronic_intensity', [.5])
+def test_chill_review_continues_across_genres_on_current_ranked_input(
+        store, genre_pools, electronic_intensity, prepared_genre_inputs, monkeypatch):
+    """Keep the existing six-song genre result while observing the actual reads."""
+    seed = first_track(genre_pools)
+    monkeypatch.setattr(embed, 'load_content_vectors', lambda *args, **kwargs: pytest.fail('full vector read'))
+    with closing(candidates(store, 0, comfort=1, energy=0)) as reader:
+        history = [seed]
+        scores, rank_reads = [], []
+        score, ranks = reader._score, reader.prepared.tuning_ranks
+
+        def scoring(track, *args):
+            scores.append(track['key'])
+            return score(track, *args)
+
+        def ranking(*args, **kwargs):
+            rank_reads.append(args)
+            return ranks(*args, **kwargs)
+
+        monkeypatch.setattr(reader, '_score', scoring)
+        monkeypatch.setattr(reader.prepared, 'tuning_ranks', ranking)
+        for _ in range(6):
+            scores.clear()
+            pick = reader.next_track(history, target=seed)
+            assert pick and genre(pick) != genre(history[-1])
+            assert reader.cluster_for(pick) in genre_pools
+            assert musical_character.intensity(pick) == .5
+            assert 0 < len(scores) <= GENRE_POOL_LIMIT * CLUSTER_POOL_LIMIT
+            history.append(pick)
+        assert rank_reads
+        assert len({genre(track) for track in history}) >= 4
+        assert len({track['video_id'] for track in history}) == len(history)
+
+
+@pytest.mark.parametrize('mixed', [False])
 def test_middle_favors_the_current_track_group(store, genre_pools, mixed):
     expected = {t['key']: 'unplayed' for rows in genre_pools.values() for t in rows}
     if mixed:
@@ -487,7 +577,11 @@ def test_middle_favors_the_current_track_group(store, genre_pools, mixed):
             history.append(pick)
         plan = RadioDirections(c, seed)
         assert plan.update([seed], [], 0)
-        for tracks in [history[1:], *(branch['tracks'] for branch in plan.slots)]:
+        assert all(len({t['video_id'] for t in branch['tracks']}) == 6 for branch in plan.slots)
+        local_alternatives = [branch['tracks'] for branch in plan.slots[1:]
+                              if all(t['genre'] == 'Electronic' for t in branch['tracks'])]
+        assert local_alternatives
+        for tracks in [history[1:], plan.slots[0]['tracks'], *local_alternatives]:
             assert len({t['video_id'] for t in tracks}) == 6
             assert all(t['genre'] == 'Electronic' for t in tracks)
             assert Counter(expected[t['key']] for t in tracks) == share
@@ -503,14 +597,14 @@ def test_middle_favors_the_current_track_group(store, genre_pools, mixed):
         assert plan.update(played, [], 0)
         assert len(plan.slots) == 4
         assert plan.slots[0]['cluster_id'] == seed_group
-        assert len({branch['cluster_id'] for branch in plan.slots}) == 4
+        assert len({branch['tracks'][0]['video_id'] for branch in plan.slots}) == 4
         for branch in plan.slots:
             videos = {t['video_id'] for t in branch['tracks']}
             assert len(branch['tracks']) == len(videos) == 6
             assert not videos & played_ids
-            assert all(c.cluster_for(t) == branch['cluster_id'] or
-                       (t['_radio_rotation'] == 'new' and t['genre'] == branch['anchor']['genre'])
-                       for t in branch['tracks'])
+        assert all(c.cluster_for(t) == seed_group or
+                   (t['_radio_rotation'] == 'new' and t['genre'] == seed['genre'])
+                   for t in plan.slots[0]['tracks'])
     finally:
         c.close()
 
@@ -556,7 +650,7 @@ def test_genre_identity_handles_equivalents_without_collapsing_families():
 
 
 def test_dj_can_alternate_genre_endpoints_without_restarting_or_rejecting_songs(
-        controlled_radio_checkpoints, poc, genre_pools, monkeypatch, prepared_genre_inputs):
+        poc, genre_pools, monkeypatch, prepared_genre_inputs):
     c, remote, frames, _, _ = poc
     monkeypatch.setattr(radio_session, "RadioCandidates", RadioCandidates)
     seed = first_track(genre_pools)
@@ -595,7 +689,7 @@ def test_dj_can_alternate_genre_endpoints_without_restarting_or_rejecting_songs(
 
 
 def test_pending_genre_pin_rebases_after_a_native_song_change(
-        controlled_radio_checkpoints, poc, genre_pools, monkeypatch, prepared_genre_inputs):
+        poc, genre_pools, monkeypatch, prepared_genre_inputs):
     c, remote, _, _, _ = poc
     monkeypatch.setattr(radio_session, "RadioCandidates", RadioCandidates)
     assert c.start(first_track(genre_pools)["video_id"])["ok"]

@@ -1,10 +1,13 @@
 """Resumable SQL ownership checks for a bounded collection-file batch."""
 from contextlib import contextmanager
 
-from yt_playlist.core import action_backup_inventory, model_state, spotify_records, sync_state
+from yt_playlist.repos import sync_state
+from yt_playlist.repos import spotify_records
+from yt_playlist.repos import action_backup_inventory
+from yt_playlist.repos import model_state
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.collection_owners import OWNERS, OWNER_KEYS, PLAYLIST_DOCUMENTS, TASTE_CONTROLS
-from yt_playlist.core.collection_recovery_epoch import revision
+from yt_playlist.repos.collection_recovery_epoch import revision
 from .base import Repo, synchronized
 
 
@@ -39,7 +42,7 @@ class OwnershipScan:
             "SELECT value->>'recovery_filename' FROM settings WHERE key IN (?,?,?)",
             (*TASTE_CONTROLS.values(), sync_state.ATTEMPT))
             if filename in names)
-        self._owned.update(filename for prefix in spotify_records.ARCHIVE_PREFIXES.values()
+        self._owned.update(filename for prefix in spotify_records.FILE_PREFIXES
                            for _, _, filename, _, _ in spotify_records.references(conn, prefix) if filename in names)
         marks = ','.join('?' for _ in names)
         while self._table_index < len(FILE_OWNERS):

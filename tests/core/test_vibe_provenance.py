@@ -8,7 +8,8 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import fao, vibe_history, vibe_provenance as owner, vibe_versions
+from yt_playlist.core import fao, vibe_history, vibe_provenance as owner
+from yt_playlist.repos import vibe_versions
 from yt_playlist.core import vibe_models as vibe_model_files
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.store import Store
@@ -33,9 +34,9 @@ def evidence(store):
     recordings = [r[0] for r in store.conn.execute('SELECT id FROM recordings ORDER BY id')]
     with atomic_write(store):
         artist = store.conn.execute('SELECT id FROM artists LIMIT 1').fetchone()[0]
-        basis = vibe_versions.stored(store.conn, 'basis')
-        measurement_version = vibe_versions.column(store.conn, 'measurements')
-        prediction_version = vibe_versions.column(store.conn, 'predictions')
+        basis = vibe_versions.intern(store.conn, 'basis')
+        measurement_version = 'model_version_id'
+        prediction_version = 'policy_version_id'
         mids = [store.conn.execute(f'INSERT INTO measurements(recording_id,vibe,score,support,source,{measurement_version},input_digest,measured_at) '
             "VALUES (?,'relax',.5,1,'provider_measurement',?,?,1)", (rid, basis, str(rid))).lastrowid for rid in recordings[:2]]
         pid = store.conn.execute(f'INSERT INTO predictions(recording_id,vibe,score,support,kind,{prediction_version},predicted_at) '
@@ -44,13 +45,14 @@ def evidence(store):
 
 
 def shared_receipt(store, mids, artist, *, conditioning=None):
-    from yt_playlist.rec import vibe_joint_model as joint
+    # A historical manifest is an archive, not a reason to retain its estimator.
     rows = [{'recording': store.conn.execute('SELECT recording_id FROM measurements WHERE id=?', (mid,)).fetchone()[0],
              'measurement': mid, 'artists': [artist], 'genre': None, 'album': None,
              'source': 'provider_measurement/basis', 'version': 'basis',
              'input_digest': store.conn.execute('SELECT input_digest FROM measurements WHERE id=?', (mid,)).fetchone()[0],
              'score': .5, 'support': 1.} for mid in mids]
-    value = joint.fit(rows, 'relax', fixed=joint.INITIAL)
+    value = {'format': 3, 'vibe': 'relax', 'configuration': {'retired': True},
+             'inputs': rows, 'diagnostics': {}}
     generation, staged = vibe_model_files.stage(store.conn, value)
     try:
         if staged:
@@ -62,12 +64,13 @@ def shared_receipt(store, mids, artist, *, conditioning=None):
 
 
 @pytest.mark.parametrize('boundary', ['file', 'status'])
-def test_native_model_interruption_keeps_the_old_head_and_pending_record(file_consumer_store, monkeypatch, boundary):
+def test_archived_model_interruption_keeps_prior_receipt_and_pending_file(file_consumer_store, monkeypatch, boundary):
     from yt_playlist.repos import vibe_model_file_writes
     store = file_consumer_store
-    _pid, mids, artist, _rid = evidence(store)
+    pid, mids, artist, _rid = evidence(store)
     receipt, previous = shared_receipt(store, mids, artist)
-    store.vibe_predictions.repository.install_joint_model('relax', receipt['generation'], {}, [], False)
+    with atomic_write(store):
+        owner.publish_many(store.conn, [(pid, receipt, [artist])])
     value = {**previous, 'diagnostics': {**previous['diagnostics'], 'replacement': True}}
     generation, staged = store.vibe_models.stage(value)
     with closing(sqlite3.connect(store._db_path)) as observer:
@@ -87,30 +90,31 @@ def test_native_model_interruption_keeps_the_old_head_and_pending_record(file_co
             else:
                 patch.setattr(vibe_model_file_writes, 'complete', interrupted_status)
             with pytest.raises(OSError, match='interrupted'):
-                store.vibe_predictions.publish_joint_model('relax', generation, {'outcome': 'ready'}, mids, staged, False)
+                store.vibe_models.publish(staged)
     finally:
         staged.close()
-    assert store.vibe_predictions.joint_state('relax')[0] == receipt['generation']
+    assert owner.read(store.conn, pid) == {**receipt, 'inputs': mids}
     assert store.vibe_models.read(receipt['generation']) == previous
     assert store.conn.execute("SELECT file_status FROM collection_file_writes WHERE kind='vibe-model'").fetchone()[0] == 'pending'
     with store.read_snapshot() as snapshot:
         generation, retry = snapshot.store.vibe_models.stage(value)
         try:
-            assert snapshot.publish_ordered(lambda: store.vibe_predictions.publish_joint_model(
-                'relax', generation, {'outcome': 'ready'}, mids, retry, False))
+            assert snapshot.publish_ordered(lambda: store.vibe_models.publish(retry))
         finally:
             retry.close()
-    assert store.vibe_predictions.joint_state('relax')[0] == generation
+    assert store.vibe_models.repository.file_reference(generation) == retry.file_id
     assert store.vibe_models.read(generation) == value
 
 
 def test_native_model_same_digest_replacement_keeps_pinned_ids_and_exact_backup(file_consumer_store, tmp_path):
     store = file_consumer_store
-    _pid, mids, artist, _rid = evidence(store)
+    pid, mids, artist, _rid = evidence(store)
     receipt, value = shared_receipt(store, mids, artist)
+    with atomic_write(store):
+        owner.publish_many(store.conn, [(pid, receipt, [artist])])
     generation, first = store.vibe_models.stage(value)
     try:
-        store.vibe_predictions.publish_joint_model('relax', generation, {'outcome': 'ready'}, mids, first, False)
+        store.vibe_models.publish(first)
     finally:
         first.close()
     with store.read_snapshot() as snapshot:
@@ -119,7 +123,7 @@ def test_native_model_same_digest_replacement_keeps_pinned_ids_and_exact_backup(
         assert old_id == first.file_id
         generation, second = store.vibe_models.stage(value)
         try:
-            store.vibe_predictions.publish_joint_model('relax', generation, {'outcome': 'ready'}, mids, second, False)
+            store.vibe_models.publish(second)
         finally:
             second.close()
         assert second.file_id != first.file_id
@@ -143,8 +147,8 @@ def test_batch_read_preserves_mixed_lineage_and_bounds_schema_and_file_reads(sto
     other_chunk = (ready // owner.CHUNK_ROWS + 1) * owner.CHUNK_ROWS + 1
     expired = other_chunk + 1
     with atomic_write(store):
-        basis = vibe_versions.stored(store.conn, 'basis')
-        version = vibe_versions.column(store.conn, 'predictions')
+        basis = vibe_versions.intern(store.conn, 'basis')
+        version = 'policy_version_id'
         for pid in (ready, other_chunk, expired):
             store.conn.execute(f'INSERT INTO predictions(id,recording_id,vibe,score,support,kind,{version},predicted_at) '
                 "VALUES (?,?,'relax',.5,1,'artist',?,1)", (pid,rid,basis))
@@ -209,7 +213,7 @@ def test_current_protection_expiry_snapshot_and_independent_restore(store, tmp_p
     with atomic_write(store):
         owner.publish_many(store.conn, [(pid, inputs, [artist])])
         store.conn.execute("INSERT INTO recording_vibes VALUES (?,'relax',.5,1,'artist',NULL,?,?,NULL,NULL,NULL,NULL)",
-                           (rid, pid, vibe_versions.stored(store.conn, 'basis')))
+                           (rid, pid, vibe_versions.intern(store.conn, 'basis')))
     assert store.retention.maintain_prediction_provenance(40 * DAY) == 0
     if shared_model:
         model_path = vibe_model_files.directory(store.conn) / vibe_model_files.relative(inputs['generation'])
@@ -246,9 +250,9 @@ def test_current_protection_expiry_snapshot_and_independent_restore(store, tmp_p
 
     with atomic_write(store):
         new_pid = owner.next_id(store.conn)
-        version = vibe_versions.column(store.conn, 'predictions')
+        version = 'policy_version_id'
         store.conn.execute(f'INSERT INTO predictions(id,recording_id,vibe,score,support,kind,{version},predicted_at) '
-            "VALUES (?,?,'relax',.5,1,'artist',?,2)", (new_pid, rid, vibe_versions.stored(store.conn, 'basis')))
+            "VALUES (?,?,'relax',.5,1,'artist',?,2)", (new_pid, rid, vibe_versions.intern(store.conn, 'basis')))
         owner.publish_many(store.conn, [(new_pid, inputs, [artist])])
     if shared_model:
         orphan = {**value, 'diagnostics': {**value['diagnostics'], 'unpublished': True}}
@@ -284,41 +288,34 @@ def test_current_protection_expiry_snapshot_and_independent_restore(store, tmp_p
         copied.conn.close()
 
 
-@pytest.mark.parametrize('prior', [False, True])
-def test_changed_target_conditioning_gets_distinct_receipt_when_numeric_result_is_unchanged(store, prior):
-    from yt_playlist.rec import vibe_joint_model as joint
-
+def test_heuristic_replaces_old_estimate_without_destroying_historical_receipt(store):
     legacy_pid, mids, artist, rid = evidence(store)
     legacy_receipt, _value = shared_receipt(store, mids, artist)
     with atomic_write(store):
         owner.publish_many(store.conn, [(legacy_pid, legacy_receipt, [artist])])
     key = store.tracks.identity_key_for_video('target')
     track = {'evidence': None, 'artist': json.dumps([artist]), 'genre': None, 'version': 'basis'}
-    fit = {'generation': legacy_receipt['generation'], 'model_version': joint.VERSION,
-           'score': .5, 'support': 1., 'source': 'artist', 'recordings': 2,
-           'mean_variance': .01, 'new_track_variance': .05}
+    fit = {'score': .5, 'support': .5, 'source': 'artist', 'recordings': 2,
+           'variance': .04, 'inputs': {'one': mids[0], 'two': mids[1]}}
 
-    def conditioning(value):
-        return {'genre': None, 'album': None, 'metadata_prior': value} if prior else {'genre': None, 'album': value}
-
-    def publish(value):
-        resolved = {key: {'relax': {**fit, 'conditioning': conditioning(value)}}}
+    def publish():
+        resolved = {key: {'relax': fit}}
         with store.read_snapshot() as snapshot:
             prepared = snapshot.store.vibe_predictions.prepare_publication({key: track}, resolved, [], 10)
             try:
                 assert snapshot.publish_ordered(lambda: store.vibe_predictions.publish_prepared(prepared))
             finally:
                 prepared.close()
-        return store.conn.execute("SELECT prediction_id,score,support FROM recording_vibes "
+        return store.conn.execute("SELECT prediction_id,score,support,variance FROM recording_vibes "
                                   "WHERE recording_id=? AND vibe='relax'", (rid,)).fetchone()
 
-    first_value, second_value = (.2, .8) if prior else ('first', 'second')
-    first, second = publish(first_value), publish(second_value)
-    assert tuple(first)[1:] == tuple(second)[1:] == (.5, 1.)
-    assert first[0] != second[0]
-    assert publish(second_value)[0] == second[0]
-    assert owner.read(store.conn, first[0])['conditioning'] == conditioning(first_value)
-    assert owner.read(store.conn, second[0])['conditioning'] == conditioning(second_value)
+    first = publish()
+    assert tuple(first)[1:] == (.5, .5, .04)
+    assert first[0] != legacy_pid
+    assert publish()[0] == first[0]
+    assert owner.read(store.conn, first[0]) == {'inputs': mids, 'artists': [artist]}
+    assert tuple(store.conn.execute('SELECT model_generation,interval90 FROM predictions WHERE id=?',
+                                    (first[0],)).fetchone()) == (None, None)
     assert owner.read(store.conn, legacy_pid) == {**legacy_receipt, 'inputs': mids}
 
 
@@ -331,14 +328,14 @@ def test_original_subject_validation_and_ids_survive_retirement(store):
             (mids[0],)).lastrowid
         owner.publish_many(store.conn, [(pid, [wrong], [artist])])
     with pytest.raises(ValueError, match='distinct original'), atomic_write(store):
-        version = vibe_versions.column(store.conn, 'measurements')
+        version = 'model_version_id'
         duplicate = store.conn.execute(f'INSERT INTO measurements(recording_id,vibe,score,support,source,{version},input_digest) '
             "SELECT recording_id,vibe,score,support,source,?,input_digest FROM measurements WHERE id=?",
-            (vibe_versions.stored(store.conn, 'other'), mids[0])).lastrowid
+            (vibe_versions.intern(store.conn, 'other'), mids[0])).lastrowid
         owner.publish_many(store.conn, [(pid, [mids[0], duplicate], [artist])])
     with atomic_write(store):
-        version = vibe_versions.column(store.conn, 'predictions')
-        basis = vibe_versions.stored(store.conn, 'basis')
+        version = 'policy_version_id'
+        basis = vibe_versions.intern(store.conn, 'basis')
         for at in (None, 200 * DAY):
             store.conn.execute(f'INSERT INTO predictions(recording_id,vibe,score,support,kind,{version},predicted_at) '
                 "VALUES (?,'relax',.5,1,'artist',?,?)", (rid, basis, at))
@@ -354,19 +351,13 @@ def test_original_subject_validation_and_ids_survive_retirement(store):
     assert owner.next_id(store.conn) == highwater
 
 
-@pytest.mark.parametrize('shared_model', [False, True])
-def test_periodic_preparation_stages_off_lock_and_rejects_stale_allocation(store,monkeypatch,shared_model):
+def test_periodic_preparation_stages_off_lock_and_rejects_stale_allocation(store,monkeypatch):
     _pid,mids,artist,rid = evidence(store)
     key = store.conn.execute('SELECT identity_key FROM recordings WHERE id=?',(rid,)).fetchone()[0]
     tracks = {key:{'evidence':None,'artist':json.dumps([artist]),'genre':None,'version':'basis'}}
     resolved = {key:{'relax':{'source':'artist','score':.5,'support':1.,
                                   'inputs':{'one':mids[0],'two':mids[1]}}}}
     expected = {'inputs': mids, 'artists': [artist]}
-    if shared_model:
-        receipt, _value = shared_receipt(store, mids, artist)
-        resolved[key]['relax'] = {'source':'artist','score':.5,'support':1.,'recordings':2,
-            'model_version':'joint-control', **receipt}
-        expected = {**receipt, 'inputs': mids}
     original = fao.prepare
     calls = []
     def stage(*args,**kwargs):
@@ -377,9 +368,9 @@ def test_periodic_preparation_stages_off_lock_and_rejects_stale_allocation(store
     with store.read_snapshot() as snapshot:
         with closing(snapshot.store.vibe_predictions.prepare_publication(tracks,resolved,set(),5)) as plan:
             with atomic_write(store):
-                version = vibe_versions.column(store.conn, 'predictions')
+                version = 'policy_version_id'
                 store.conn.execute(f'INSERT INTO predictions(recording_id,vibe,score,support,kind,{version},predicted_at) '
-                    "VALUES (?,'relax',.5,1,'artist',?,4)",(rid,vibe_versions.stored(store.conn, 'competing')))
+                    "VALUES (?,'relax',.5,1,'artist',?,4)",(rid,vibe_versions.intern(store.conn, 'competing')))
             assert not snapshot.publish_ordered(lambda:store.vibe_predictions.publish_prepared(plan))
     assert calls
     assert not list(owner.directory(store.conn).rglob('.fao-pending-*'))

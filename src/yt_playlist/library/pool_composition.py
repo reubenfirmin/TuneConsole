@@ -15,8 +15,7 @@ def builds(ctx):
             fresh(ctx.store).populate(client, now, include_genres, avoid_genres, on_progress),
         prepare_fresh=lambda now: mode_composition.scheduled(ctx.store, now), head=lambda surface: ctx.store.recommendations.head(surface),
         prepare_library=lambda now, parameters: library(ctx.store).prepare(now, parameters),
-        refresh_candidates=lambda: ctx.rec_worker.trigger_candidate_refresh(),
-        refresh_home=lambda **kwargs: ctx.rec_worker.trigger_home_refresh(**kwargs), now=ctx.now_fn, logger=ctx.logger)
+        now=ctx.now_fn, logger=ctx.logger)
 
 
 def fresh(store):
@@ -33,9 +32,9 @@ def library(store):
         with store.read_snapshot() as captured:
             reader = captured.store
             yield SimpleNamespace(calculate=lambda now, parameters: library_pool._calculate(reader, now, parameters),
-                policies=lambda now: measurement.PoolPolicies(reader, now), recommendations=reader.recommendations,
+                recommendations=reader.recommendations,
                 serial=reader.prepared_content.serial, release=captured.release_reader, publish=captured.publish_ordered)
 
-    return LibraryPoolPreparation(store.rec_ledger, store.recommendations,
+    return LibraryPoolPreparation(store.recommendations,
         vibe=lambda now: home_vibe.current(store, now), scheduled=lambda now: mode_composition.scheduled(store, now),
         snapshot=snapshot)

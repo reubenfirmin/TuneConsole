@@ -8,7 +8,7 @@ import threading
 import pytest
 
 from yt_playlist.core.activity import WorkClosing, cancellable_work
-from yt_playlist.core.mode_offers import PREFIX as MODE_OFFER_PREFIX
+from yt_playlist.repos.mode_offers import PREFIX as MODE_OFFER_PREFIX
 from yt_playlist.repos.base import Repo, lookup_read
 
 
@@ -63,6 +63,7 @@ def test_track_admission_reuses_available_connection_and_contended_inputs_use_pr
              lambda: store.recording_keys.repository.listening_keys(subject['recording_id']),
              lambda: store.tracks.repository.catalog_metadata_inputs(entry, ('genre',)),
              lambda: store.tracks.repository.artwork_inputs(entry),
+             lambda: store.tracks.repository.has_local_sources(),
              lambda: store.artists.repository.credit_observation_inputs(entry),
              lambda: store.albums.repository.linked_artist_inputs(album)]
     expected = [read() for read in reads]
@@ -89,6 +90,34 @@ def test_track_admission_reuses_available_connection_and_contended_inputs_use_pr
             release.set()
         pending.result(timeout=2)
     assert len(readers) == len(reads)
+    for reader in readers:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            reader.conn.execute('SELECT 1')
+
+
+@pytest.mark.parametrize('present', [False, True])
+def test_admission_only_opens_local_comparison_for_present_files(
+        file_backed_store, tmp_path, monkeypatch, present):
+    from tests.web.test_recording_ratings import identified_local
+
+    store = file_backed_store
+    identified_local(store, tmp_path)
+    if not present:
+        store.conn.execute("UPDATE track_sources SET local_present=0 WHERE source_type='local'")
+        store.conn.commit()
+    readers = []
+    read_view = store.read_view
+
+    @contextmanager
+    def observed_view():
+        with read_view() as reader:
+            readers.append(reader)
+            yield reader
+
+    monkeypatch.setattr(store, 'read_view', observed_view)
+    assert store.tracks.repository.has_local_sources() is present
+    store.tracks.upsert_track('unrelated-upload', 'Unrelated', 'Other Artist', duration_s=200)
+    assert len(readers) == int(present)
     for reader in readers:
         with pytest.raises(sqlite3.ProgrammingError, match='closed'):
             reader.conn.execute('SELECT 1')
@@ -250,14 +279,14 @@ def test_home_reads_keep_owned_changes_and_finish_before_a_busy_writer(file_back
                 read = lambda: store.rec_model.disliked_key_page(after=keys[0], limit=2)
                 committed, uncommitted = [keys[1], keys[3]], [keys[3], keys[4]]
         elif operation == 'identity_key_for_video':
-            observed = store.tracks.upsert_track('observed-upload', 'First song', 'Artist', None, 100)
-            other = store.tracks.upsert_track('other-upload', 'Other song', 'Artist', None, 100)
+            observed = store.tracks.upsert_track('observed-video', 'First song', 'Artist', None, 100)
+            other = store.tracks.upsert_track('other-video', 'Other song', 'Artist', None, 100)
             original = store.tracks.catalog_subject(observed)
             target = store.tracks.catalog_subject(other)
             assert original['recording_id'] != target['recording_id']
             assert original['identity_key'] != target['identity_key']
-            read = lambda: (store.tracks.identity_key_for_video('observed-upload'),
-                            store.tracks.identity_key_for_video('unknown-upload'))
+            read = lambda: (store.tracks.identity_key_for_video('observed-video'),
+                            store.tracks.identity_key_for_video('unknown-video'))
             change = ('UPDATE track_sources SET recording_id=? WHERE id=?',
                       (target['recording_id'], observed))
             committed = (original['identity_key'], None)

@@ -34,7 +34,6 @@ def test_ongoing_direction_planning_keeps_bridge_status_and_readers_available(po
     assert controller.start()['ok']
     play(controller, 'v2')
     controller.suspend()
-    controller.session.candidates.fingerprint = 'previous-publication'
     controller._persist(controller.session)
     restored = PlaylistRadio(controller.ctx)
     controller.ctx.radio = restored

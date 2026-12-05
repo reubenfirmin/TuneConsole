@@ -6,6 +6,7 @@ import pytest
 
 from tests.legacy_recommendation_fixture_support import recommendations
 from tests.enrichment_support import seed_discovered_enrichment
+from tests.recommendation_support import mark_video_unavailable
 from tests.repos.test_typed_recommendation_publication import publish, plan
 from tests.rec.test_stored_fresh import fresh
 from tests.store_fixture_support import native_sql_calls
@@ -29,7 +30,7 @@ def disable_periodic_library_sync():
 def home(fresh):
     store, _ = fresh
     original = plan(store, key='home-inputs')
-    ranked = pools.prepare('full-home', original.policy_version, '7' * 64, 'card',
+    ranked = pools.prepare('full-home', '7' * 64, 'card',
                            [pools.Candidate(index + 3, 1 / (index + 1)) for index in range(260)])
     prepared = replace(original, slots=(publication.Slot('home', 'all', 'wheelhouse', ranked),
         publication.Slot('home', 'mode-one', 'wheelhouse', ranked),
@@ -70,8 +71,8 @@ def test_distinct_metadata_pages_advance_once_per_recording_across_shared_slots(
 
 def test_unavailable_whole_page_still_advances_to_later_metadata(home):
     store, generation, _ = home
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE recording_id BETWEEN 3 AND 130')
+    for index in range(128):
+        mark_video_unavailable(store, f'fresh-video-{index}', now=10)
     first = store.recommendations.recording_metadata_page('home', generation=generation)
     assert first['tracks'] == [] and first['after'] == 130 and not first['exhausted']
     second = store.recommendations.recording_metadata_page('home', generation=generation, after=first['after'])
@@ -120,18 +121,18 @@ def test_genre_options_resolve_each_distinct_label_once(home, monkeypatch):
 def test_menu_generation_changes_only_when_private_output_becomes_a_head(home, monkeypatch):
     store, _, prepared = home
     forbid_bundle_and_files(monkeypatch)
-    before = home_prepared._proposal_generation(store)
+    before = store.recommendations.head('home')['id']
     next_plan = replace(prepared, external_key='private-home-inputs')
     build = store.recommendations.claim(next_plan)
     store.recommendations.stage(next_plan, build)
-    assert home_prepared._proposal_generation(store) == before
+    assert store.recommendations.head('home')['id'] == before
     store.recommendations.publish(build, 12)
-    assert home_prepared._proposal_generation(store) != before
+    assert store.recommendations.head('home')['id'] != before
 
 
 def test_unprepared_home_generation_and_genres_need_no_bundle(recommendations, monkeypatch):
     forbid_bundle_and_files(monkeypatch)
-    assert isinstance(home_prepared._proposal_generation(recommendations), str)
+    assert recommendations.recommendations.head('home') is None
     assert isinstance(home_themes.genre_options(recommendations, genre_plays={}), list)
 
 
@@ -143,38 +144,23 @@ def test_taste_examples_advance_past_an_unavailable_page_without_decoding_candid
         assert surface not in ('mode_bundles', 'fresh_pool')
         return original(self, surface)
     monkeypatch.setattr(RecommendationProposals, '_proposal_json', read)
-    with store.conn:
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE recording_id BETWEEN 3 AND 130')
+    for index in range(128):
+        mark_video_unavailable(store, f'fresh-video-{index}', now=10)
     examples = taste_viz._stored_examples(store, 10)
     assert examples['wheelhouse']['key'] == 'fresh-128'
     assert examples['wheelhouse']['serving_context']['recommendation_generation_id'] == generation
     assert all(examples[lane] is None for lane in ('explore', 'fresh', 'comfort'))
 
 
-def test_tv_seed_interleave_keeps_rare_mode_candidates_without_a_global_head_cutoff(fresh, monkeypatch):
-    from tests.rec.test_stored_home import candidates, publish_bundle
-    from yt_playlist.rec import tv
-    store, _ = fresh
-    values = candidates(store)
-    publish_bundle(store, {'all': {'wheelhouse': values}, '1': {'wheelhouse': values[258:]}})
-    original = RecommendationProposals._proposal_json
-    def read(self, surface):
-        assert surface not in ('mode_bundles', 'fresh_pool')
-        return original(self, surface)
-    monkeypatch.setattr(RecommendationProposals, '_proposal_json', read)
-    def forbidden(*args, **kwargs):
-        pytest.fail('TV must read ranking slots together')
-    monkeypatch.setattr(RecommendationPublications, 'candidate_page', forbidden)
-    assert tv._ranked_seed_keys(store, 3) == ['fresh-0', 'fresh-258', 'fresh-1']
-
-
 def test_album_companions_find_best_tail_matches_with_artist_caps_and_bounded_pages(home, monkeypatch):
     store, generation, _ = home
     forbid_bundle_and_files(monkeypatch)
     rec_params.set_param(store, 'modes_artist_cap', 1)
-    with store.conn:
-        store.conn.execute("UPDATE track_sources SET artist='Repeated artist' WHERE recording_id>=250")
-        store.conn.execute('UPDATE track_sources SET available=0 WHERE recording_id=260')
+    videos = [f'fresh-video-{index}' for index in range(247, 260)]
+    entries = store.tracks.track_ids_for_videos(videos)
+    for video in videos:
+        store.tracks.set_track_artist(entries[video], 'Repeated artist')
+    mark_video_unavailable(store, 'fresh-video-257', now=10)
     angles = np.linspace(1.4, 0, 260)
     vectors = np.column_stack((np.cos(angles), np.sin(angles)))
     keys = {f'fresh-{index}': index for index in range(260)}

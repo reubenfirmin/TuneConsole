@@ -10,15 +10,15 @@ from tests.rec.test_progressive import drain
 from yt_playlist.controllers.musical_profiles import MusicalProfiles
 from yt_playlist.library.suggestion_composition import suggestions
 from yt_playlist.rec import (
-    artist_model, content_character, content_model, embed, model_refresh, musical_profiles, vibe_joint_state,
+    artist_model, content_character, content_model, embed, model_refresh, musical_profiles,
 )
 from yt_playlist.rec.progressive import Preparation
-from yt_playlist.rec.vibe_score_policy import joint_suffix, serving_prefix
+from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 
 def _estimated(profile, scope, support=.6, *, qualified=True):
     stamp = serving_prefix() + 'test-model'
-    fit_stamp = stamp + '/' + joint_suffix(vibe_joint_state.config_identity()) if qualified else stamp
+    fit_stamp = stamp + '/historical-calculation' if qualified else stamp
     profile['vibes'] = {'inputs_version': stamp, 'intensity_fits': {'energize': {
         'source': scope, 'score': .9, 'support': support, 'inputs_version': fit_stamp}}}
     return profile
@@ -36,7 +36,8 @@ def test_content_admits_original_and_qualified_missing_intensity_once():
     assert content_character.evidence(conflicted)[0]['tempo'][1] < track['tempo'][1] / 2
     inherited = musical_profiles.resolve([source(scope='release', tags=[{'name': 'Ambient'}])])
     assert content_character.evidence(inherited) == ({}, {})
-    assert content_character.evidence(_estimated(inherited, 'artist', qualified=False)) == ({}, {})
+    assert content_character.evidence(_estimated(inherited, 'artist', qualified=False)) == (
+        {'intensity': (.9, .3)}, {})
     merged = musical_profiles.resolve([source(tags=[{'name': 'Ambient'}]), raw])
     assert content_character.evidence(merged)[0]['relaxed'] == track['relaxed']
 
@@ -100,7 +101,9 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
     seed_catalog_track(store, nearer, 'Near', 'Artist B', video_id='near', genre='Techno')
     store.discovery.upsert_discovered_track(cold, 'cold', 'Cold', 'Artist C', '', None,
                                             'Techno', None, None, 1)
-    cold_rid = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (cold,)).fetchone()[0]
+    cold_entry = store.tracks.track_ids_for_videos(['cold'])['cold']
+    store.tracks.set_track_genre(cold_entry, 'Techno')
+    cold_rid = store.tracks.catalog_subject(cold_entry)['recording_id']
     evidence = {seed: .2, nearer: .9, cold: .2}
 
     def recording_inputs(_profiles, keys, *, source_scopes=None):

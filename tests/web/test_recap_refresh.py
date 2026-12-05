@@ -34,7 +34,7 @@ def test_recap_refresh_is_owned_by_monthly_projection_and_coalesces(_client, mon
         monkeypatch.setattr(worker, '_start_loop', lambda: launches.append(True))
         return True
     state = bind_worker(monkeypatch, configure)
-    client, store = _client(story, snapshot_guards=True)
+    client, store = _client(story)
     worker = state['worker']
     try:
         for _ in range(3):
@@ -86,7 +86,7 @@ def test_cached_recap_requests_energy_evidence_without_showing_old_claim(_client
         return True
 
     state = bind_worker(monkeypatch, configure)
-    client, store = _client(story, snapshot_guards=True)
+    client, store = _client(story)
     worker = state['worker']
     try:
         response = client.get('/trends/story/2026-06')

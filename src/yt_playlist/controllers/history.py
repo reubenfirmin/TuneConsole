@@ -3,25 +3,33 @@ import datetime
 import logging
 import time
 from collections import Counter, OrderedDict
+from itertools import batched
 
 from yt_playlist.core.history_policy import (
     EXACT_TOLERANCE_S, UNDATED_BUCKETS, parse_played_date as _parse_played_date,
     removable_source, repeats_live_event, play_subject,
 )
-from yt_playlist.core.listening import machine_timezone
+from yt_playlist.repos.listening_writes import machine_timezone
 from yt_playlist.core.listening_calendar import zone, day_at
+from yt_playlist.core.worker_coordinator import checkpoint, finalizer
 from yt_playlist.repos.base import GENERATED_GROUP
 
 logger = logging.getLogger(__name__)
 
 
 class History:
-    def __init__(self, repository, artists, maintenance, transient_playlists, guard, calendar):
+    def __init__(self, repository, artists, maintenance, transient_playlists, guard, calendar, discovery,
+                 *, source_files, progress=None, listened=None):
         self.repository, self.artists, self.maintenance = repository, artists, maintenance
         self.transient_playlists, self.guard = transient_playlists, guard
         self.calendar = calendar
+        self.discovery = discovery
+        self.source_files = source_files
+        self.progress = progress
+        self.listened = listened
         self._bucket_warnings = OrderedDict()
 
+    @finalizer
     def _calendar(self, account_id, source_timezone=None):
         explicit = zone(source_timezone) is not None
         if source_timezone and not explicit:
@@ -38,36 +46,44 @@ class History:
         return current['timezone']
 
     def record_history_plays(self, account_id, taken_at, items, *, source_timezone=None):
+        calendar = self._calendar(account_id, source_timezone)
+        source_zone = source_timezone if zone(source_timezone) else calendar
+        parsed, skipped, observations = {}, Counter(), []
+        for item in items:
+            bare = isinstance(item, str)
+            key, played = (item, 'today') if bare else item
+            if not key:
+                continue
+            bucket = (played or '').strip().lower()
+            if bucket not in parsed:
+                parsed[bucket] = _parse_played_date(played, taken_at, source_zone)
+            stamp = parsed[bucket]
+            if stamp is None:
+                skipped[bucket] += 1
+                continue
+            day = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).date().isoformat()
+            observations.append((key, day, 'independent' if bare else 'ytm_history'))
+        result = 0
+        for batch in batched(observations, 128):
+            checkpoint()
+            result += self._record_history_batch(account_id, taken_at, batch, source_zone)
+        self._log_undated_buckets(account_id, skipped)
+        return result
+
+    @finalizer
+    def _record_history_batch(self, account_id, taken_at, batch, source_zone):
         with self.guard():
-            calendar = self._calendar(account_id, source_timezone)
-            source_zone = source_timezone if zone(source_timezone) else calendar
-            parsed, skipped, observations, subjects, foreign = {}, Counter(), [], {}, set()
-            for item in items:
-                bare = isinstance(item, str)
-                key, played = (item, 'today') if bare else item
-                if not key:
-                    continue
-                bucket = (played or '').strip().lower()
-                if bucket not in parsed:
-                    parsed[bucket] = _parse_played_date(played, taken_at, source_zone)
-                stamp = parsed[bucket]
-                if stamp is None:
-                    skipped[bucket] += 1
-                    continue
-                day = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).date().isoformat()
-                if key not in subjects:
-                    subjects[key] = self._subject(key, None)
-                subject, recording = subjects[key]
-                observations.append((key, subject, recording, day, day if source_zone == calendar else None,
-                                     'independent' if bare else 'ytm_history'))
+            calendar = self._calendar(account_id)
+            observations, foreign = [], set()
+            for key, day, source in batch:
+                subject, recording = self._subject(key, None)
+                observations.append((key, subject, recording, day, day if source_zone == calendar else None, source))
                 if source_zone != calendar:
                     foreign.add((subject, day, source_zone))
             before = self.repository.day_count(account_id)
             self.repository.record_days(account_id, taken_at, observations, source_zone)
             self.calendar.reconcile(account_id, observations=foreign)
-            result = max(0, self.repository.day_count(account_id) - before)
-            self._log_undated_buckets(account_id, skipped)
-            return result
+            return max(0, self.repository.day_count(account_id) - before)
 
     def _log_undated_buckets(self, account_id, skipped):
         if not skipped:
@@ -100,7 +116,8 @@ class History:
 
     def record_play_event(self, account_id, identity_key, video_id, played_at,
                           playlist_ytm_id=None, like_status=None, *, source_timezone=None,
-                          context_choice=False, report_observation=False, verified_album=None):
+                          context_choice=False, report_observation=False, verified_album=None,
+                          new_queue_start=False, browser_listen_id=None):
         with self.guard():
             calendar = self._calendar(account_id, source_timezone)
             quarantined = self.repository.playlist_quarantined(account_id, playlist_ytm_id, GENERATED_GROUP)
@@ -109,16 +126,34 @@ class History:
             verified_playlist = verified_album['playlist'] if verified_album else None
             selected_at = verified_album['at'] if verified_album else None
             with self.repository.transaction():
-                row = self.repository.matching_event(account_id, subject, video_id, played_at, EXACT_TOLERANCE_S,
-                                                     verified_playlist=verified_playlist, selected_at=selected_at)
+                latest = self.repository.latest_event(account_id)
+                same_live = repeats_live_event(latest, subject, video_id, played_at,
+                                               verified_playlist=verified_playlist, selected_at=selected_at)
+                changed_queue = bool(new_queue_start and same_live and latest['playlist_ytm_id']
+                                     and playlist_ytm_id and latest['playlist_ytm_id'] != playlist_ytm_id)
+                completed = bool(same_live and video_id and self.repository.completed_play_between(
+                    account_id, video_id, latest['playlist_ytm_id'], latest['played_at'], played_at))
+                # A transport retry keeps its exact listen, even after another
+                # song starts. Timestamp proximity cannot identify an A/B/A
+                # return: its new browser counter belongs to a new occurrence.
+                row = self.repository.browser_listen_event(account_id, video_id, browser_listen_id) \
+                    if browser_listen_id else None
+                if row is None and not completed and not changed_queue:
+                    row = self.repository.matching_event(
+                        account_id, subject, video_id, played_at, EXACT_TOLERANCE_S,
+                        verified_playlist=verified_playlist, selected_at=selected_at)
+                    if (row is not None and browser_listen_id and row['browser_listen_id']
+                            and row['browser_listen_id'] != browser_listen_id
+                            and not (same_live and row['id'] == latest['id'])):
+                        row = None
                 if row is None:
-                    latest = self.repository.latest_event(account_id)
-                    if repeats_live_event(latest, subject, video_id, played_at,
-                                          verified_playlist=verified_playlist, selected_at=selected_at):
+                    if same_live and not completed and not changed_queue:
+                        # A document reconnect during the uninterrupted song
+                        # may replace its counter without losing measured time.
                         row = latest
                 generated = int(bool(quarantined or context_choice or transient))
                 if row is None:
-                    self.repository.append_event(account_id, identity_key, played_at, video_id=video_id,
+                    event = self.repository.append_event(account_id, identity_key, played_at, video_id=video_id,
                         playlist_ytm_id=playlist_ytm_id, like_status=like_status, is_generated=generated,
                         subject=subject, recording=recording, day=day_at(played_at, calendar), source='live')
                     timestamp = played_at
@@ -132,11 +167,49 @@ class History:
                     self.repository.update_event(event, account_id, video_id, playlist, like_status, generated,
                                                  context_choice=corroborated)
                     self.repository.project_event(event, day_at(timestamp, calendar), 'live')
+                if browser_listen_id:
+                    self.repository.bind_browser_listen(event, browser_listen_id)
+                self.discovery.record_track_played(recording, event, timestamp)
             self.calendar.reconcile(account_id, events={(subject, timestamp)})
+            if self.progress is not None:
+                first = self.progress.read()['facts'].get('first_live_at')
+                self.progress.record(played_at, facts={'has_starts': True,
+                    'first_live_at': min(first, timestamp) if first is not None else timestamp})
+            if self.listened is not None:
+                self.listened(played_at)
             new = row is None
             return (new, new or not row['live']) if report_observation else new
 
+    def record_local_listen(self, media_id, capture, reference, audible, generated, completed, played_at, timezone,
+                            *, playlist_id=None):
+        with self.guard(), self.repository.transaction():
+            recorded = self.repository.record_local_listen(media_id, capture, reference, audible, generated,
+                completed, played_at, timezone, playlist_id=playlist_id)
+            if recorded:
+                event = self.repository.local_listen_event(capture)
+                self.discovery.record_track_played(event['recording_id'], event['id'], event['played_at'])
+                if self.progress is not None:
+                    first = self.progress.read()['facts'].get('first_live_at')
+                    self.progress.record(played_at, facts={'has_starts': True,
+                        'first_live_at': min(first, played_at) if first is not None else played_at})
+            return recorded
+
+    def record_browser_duration(self, account_id, video_id, listen_id, seconds, *, audible):
+        return self.repository.record_browser_duration(account_id, video_id, listen_id, seconds, audible=audible)
+
     def import_listening_events(self, account_id, rows, *, source='takeout', source_timezone=None):
+        from itertools import batched
+        added_days = added_events = 0
+        for batch in batched(rows, 128):
+            checkpoint()
+            days, events = self._import_listening_batch(account_id, batch,
+                source=source, source_timezone=source_timezone)
+            added_days += days
+            added_events += events
+        return added_days, added_events
+
+    @finalizer
+    def _import_listening_batch(self, account_id, rows, *, source, source_timezone):
         with self.guard():
             calendar = self._calendar(account_id, source_timezone)
             before, added, affected = self.repository.day_count(account_id), 0, set()
@@ -149,6 +222,10 @@ class History:
                     added += new
                     affected.add((subject, timestamp))
             self.calendar.reconcile(account_id, events=affected)
+            if self.progress is not None and source == 'takeout' and added:
+                count = self.progress.read()['facts'].get('takeout', 0)
+                self.progress.record(time.time(), facts={'takeout': count + added,
+                    'takeout_imported': True, 'takeout_started': True})
             return max(0, self.repository.day_count(account_id) - before), added
 
     def _import_event(self, account, key, subject, recording, video, timestamp, source, calendar):
@@ -170,6 +247,15 @@ class History:
         return self.import_listening_events(account_id, rows, source=source)[1]
 
     def import_spotify_listens(self, account_id, rows):
+        from itertools import batched
+        totals = [0, 0, 0]
+        for batch in batched(rows, 128):
+            checkpoint()
+            totals = [left + right for left, right in zip(totals, self._import_spotify_batch(account_id, batch))]
+        return tuple(totals)
+
+    @finalizer
+    def _import_spotify_batch(self, account_id, rows):
         with self.guard():
             calendar = self._calendar(account_id)
             artists, prepared = {}, []
@@ -194,6 +280,55 @@ class History:
             self.calendar.reconcile(account_id, events=affected)
             return max(0, self.repository.day_count(account_id) - before), added, listens_added
 
+    def _spotify_sources(self, document):
+        from yt_playlist.repos.spotify_records import REFERENCE
+        return self.source_files.read(tuple(document[field] for field in REFERENCE),
+                                      kind='spotify-import', owner=document['id'])
+
+    def retain_spotify_sources(self, account, rows):
+        """Keep song identity only. Original dates already belong to the receipts.
+
+        Never retain device, location, private listens or the uploaded ZIP. This
+        file survives replacing/deleting the separate library-import report.
+        """
+        with self.guard(), self.source_files.retained():
+            document = next((row for row in self.repository.spotify_source_documents() if row['id'] == account), None)
+            sources = self._spotify_sources(document) if document else {}
+            for row in rows:
+                uri = row['spotify_uri']
+                sources[uri] = {**sources.get(uri, {}), **{key: row[key]
+                    for key in ('title', 'artist', 'album', 'artists', 'duration_s', 'provider_title') if row.get(key)}}
+            integrity = self.source_files.describe('spotify-import', account, sources)
+            identity = self.repository.reserve_spotify_source(account, integrity)
+            reference = self.source_files.publish_reserved(identity, 'spotify-import', account,
+                                                          sources, expected=integrity)
+            self.repository.save_spotify_source(account, identity, reference)
+
+    def reconcile_spotify(self, matcher_factory):
+        """Attach newly identifiable receipts through the original dated event path."""
+        added = 0
+        matcher = None
+        with self.source_files.retained():
+            for document in self.repository.spotify_source_documents():
+                sources = self._spotify_sources(document)
+                matches, listens = {}, []
+                for row in self.repository.unresolved_spotify_listens(document['id']):
+                    source = sources.get(row['track_uri'])
+                    if not source:
+                        continue
+                    uri = row['track_uri']
+                    if uri not in matches:
+                        if matcher is None:
+                            matcher = matcher_factory()
+                        result = matcher.catalog(source)['match']
+                        matches[uri] = result['identity_key'] if result else None
+                    if matches[uri]:
+                        listens.append((uri, row['ended_at'], source['artist'], matches[uri]))
+                if listens:
+                    _, events, _ = self.import_spotify_listens(document['id'], listens)
+                    added += events
+        return added
+
     def remove_listening_source(self, source, account_id=None):
         self.repository.remove_listening_source(removable_source(source), account_id)
         for account in self.repository.calendar_accounts(account_id):
@@ -201,9 +336,6 @@ class History:
 
     def repair_verified_imports(self):
         return self.maintenance.repair_verified_imports()
-
-    def remove_spotify_history(self):
-        return self.maintenance.remove_spotify_history()
 
     def reset_play_history(self, account_id=None):
         return self.repository.reset_play_history(account_id)
@@ -242,6 +374,9 @@ class History:
     def listening_calendars(self):
         return self.repository.listening_calendars()
 
+    def listening_window_plays(self, since, until, *, live_only=False):
+        return self.repository.listening_window_plays(since, until, live_only=live_only)
+
     def live_play_activity(self, since, until):
         return self.repository.live_play_activity(since, until)
 
@@ -251,8 +386,8 @@ class History:
     def taste_rating_page(self, after, until, *, limit):
         return self.repository.taste_rating_page(after, until, limit=limit)
 
-    def taste_rating_revision(self):
-        return self.repository.taste_rating_revision()
+    def taste_rating_revision(self, through):
+        return self.repository.taste_rating_revision(through)
 
     def taste_play_extent(self, through):
         return self.repository.taste_play_extent(through)
@@ -260,9 +395,14 @@ class History:
     def next_taste_like(self, after):
         return self.repository.next_taste_like(after)
 
+    @finalizer
     def record_takeout_import(self, fingerprint, account_id, imported_at, parsed, unparsed_dates):
-        return self.repository.record_takeout_import(fingerprint, account_id, imported_at,
+        result = self.repository.record_takeout_import(fingerprint, account_id, imported_at,
             parsed[0]['ts'] if parsed else None, parsed[-1]['ts'] if parsed else None, unparsed_dates)
+        if self.progress is not None:
+            self.progress.record(imported_at, facts={'takeout_imported': bool(parsed), 'takeout': len(parsed),
+                                                     'takeout_started': True})
+        return result
 
     def listening_day_counts(self, account_id=None):
         return self.repository.listening_day_counts(account_id)
@@ -275,3 +415,6 @@ class History:
 
     def spotify_history_stats(self):
         return self.repository.spotify_history_stats()
+
+    def takeout_history_stats(self):
+        return self.repository.takeout_history_stats()

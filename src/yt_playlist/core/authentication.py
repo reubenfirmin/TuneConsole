@@ -1,5 +1,5 @@
 """Recognize expired provider sessions from supplied failures."""
-from yt_playlist.core.album_snapshot import LibrarySnapshotError
+from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 
 
 def is_auth_error(error):

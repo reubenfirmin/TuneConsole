@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 import sqlite3
 
 from yt_playlist.core.activity import WorkBudgetExceeded
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.rec import album_feedback_policy as policy
 
 
@@ -16,6 +17,7 @@ class AlbumFeedback:
                 'opportunity_id': row['opportunity_id'], 'action_id': row['action_id']}
                 for row in self.repository.original_rows()}
 
+    @finalizer
     def merge_albums(self, target, retired, now):
         with self.repository.transaction():
             rows = self.repository.merge_inputs(target, retired)
@@ -34,7 +36,7 @@ class AlbumFeedback:
                 yield artifacts, durable | set(opportunities)
 
     def replace(self, browse, kind, now, opportunity_id=None, *, account_id=None):
-        with self.fence():
+        with self.fence(exclusive=False):
             policy.validate_time(now)
             with self.repository.transaction():
                 account_id, active = self.repository.account(account_id)
@@ -49,5 +51,6 @@ class AlbumFeedback:
         rows = self.repository.pending_responses(after=after, limit=limit)
         return self.repository.pending_responses(after=0, limit=limit) if not rows and after else rows
 
+    @finalizer
     def acknowledge_response(self, action_id):
         return self.repository.acknowledge_response(action_id)

@@ -31,7 +31,7 @@ def evaluation():
     (['a', 'missing'], {'a': 7}, None),
     ([], {}, None),
 ])
-def test_annotations_require_all_uploads_to_identify_the_same_recording(evaluation, videos, identities, recording):
+def test_annotations_require_all_videos_to_identify_the_same_recording(evaluation, videos, identities, recording):
     row = {'id': 1, 'run_id': 'run', 'legacy_run_key': None, 'state': 'empty'}
     evidence = {'videos': videos, 'labels': [], 'sample_ids': [], 'evaluation': None}
     evaluation.repository.annotation_rows.return_value = [row]

@@ -1,18 +1,19 @@
 """Retry schedules, provider coverage, and configuration refresh decisions."""
 import json
 from sqlite3 import IntegrityError
+from .metadata_values import ITEM_FIELDS
 
-from .activity import WorkBudgetExceeded
-from .metadata_contract import ALTERNATIVE_SECONDS
-from .schema_contract import MigrationError
 
-MAX_STATE_BYTES = 8 * 1024 * 1024
+
+def has_suggestions(fields):
+    return any(value is not None and value != [] and value != {} and
+               (not isinstance(value, str) or value.strip()) for value in fields.values())
 
 
 def attempt_status(fields, retry):
     if type(retry) is not bool:
         raise ValueError('Provider retry flag must be a boolean')
-    return 'retry' if retry else 'found' if fields else 'no_match'
+    return 'retry' if retry else 'found' if has_suggestions(fields) else 'no_match'
 
 
 def attempt_replayed(previous, status):
@@ -33,6 +34,11 @@ def attempt_state(previous, cycle, fields, *, now, retry, retry_after, error, pr
     failures = ((previous['failures'] if same_cycle else 0) + 1) if retry else 0
     deadline = max(now + min(3600, 30 * 2 ** min(failures - 1, 7)), retry_after) if retry else 0
     retained = {**(prior or {} if same_cycle else {}), **fields}
+    # A complete recheck that supplies no track genre supersedes that provider's
+    # old genre answer. Keep other facts from the same cycle and retain all
+    # previous answers while a transient retry is pending.
+    if not retry and 'genre' not in fields:
+        retained.pop('genre', None)
     if runtime:
         if 'year' in fields and 'mb_year' not in fields:
             retained.pop('mb_year', None)
@@ -42,40 +48,32 @@ def attempt_state(previous, cycle, fields, *, now, retry, retry_after, error, pr
             'retry_at': deadline, 'error': '' if runtime else error, 'reset_fields': not same_cycle}
 
 
-def attempt_document(subject, provider, result, run_id, error):
+def attempt_document(subject, provider, result, run_id, error, genre_tags=()):
     return {'entry_id': subject['entry_id'], 'recording_id': subject['recording_id'],
             'input_video_id': subject['video_id'], 'provider': provider,
-            'fields': result['fields'], 'run_id': run_id, 'at': result['at'],
-            'expires_at': result['at'] + ALTERNATIVE_SECONDS, 'error': error}
+            'fields': result['fields'], 'genre_tags': list(genre_tags), 'run_id': run_id, 'at': result['at'],
+            'error': error}
+
+
+def answer_history(previous, current):
+    """Fold earlier answers into compact permanent provenance."""
+    history = [list(item) for item in previous.get('history', ())]
+    prior_at = previous.get('at')
+    for field, value in previous.get('fields', {}).items():
+        source = (previous.get('inputs', {}).get(field,
+                  [previous.get('entry_id'), previous.get('input_video_id')])
+                  if ('mb_year' if field == 'year' else field) in ITEM_FIELDS else None)
+        prior = next((item for item in history if item[0] == field and item[1] == value
+                      and (item[5] if len(item) > 5 else None) == source), None)
+        if prior is None:
+            history.append([field, value, prior_at, prior_at, 1] + ([source] if source else []))
+        else:
+            prior[3], prior[4] = prior_at, prior[4] + 1
+    return history
 
 
 def alternative_available(row, now):
-    return row['provider_id'] is not None and row['state']['at'] > now - ALTERNATIVE_SECONDS
-
-
-def field_deliveries(rows):
-    references = {row['delivery_id']: row['reference'] for row in rows}
-    sizes = [reference[2] for reference in references.values()]
-    if any(size is None for size in sizes) or sum(sizes) > MAX_STATE_BYTES:
-        raise WorkBudgetExceeded('Provider state exceeds its delivery read budget')
-    return references
-
-
-def prepared_fields(body, fields):
-    values = json.loads(body['row']['fields_json'])
-    if not isinstance(values, dict) or list(values) != fields:
-        raise MigrationError('Metadata operational fields differ from their retained delivery')
-    return values
-
-
-def referenced_fields(rows, bodies):
-    result = {}
-    for row in rows:
-        body = bodies[row['delivery_id']]
-        if row['field'] not in body:
-            raise ValueError('Provider field reference differs from its delivery')
-        result[row['field']] = body[row['field']]
-    return result
+    return row['provider_id'] is not None
 
 
 def observation_page_bounds(after_id, limit):
@@ -86,20 +84,36 @@ def observation_page_bounds(after_id, limit):
 
 
 def runtime_observations(row, data, after_id):
-    for position, (field, value) in enumerate(sorted(data['observations'].items()), 1):
-        cursor = row['cursor'] * 64 + position
+    # The current file folds replaced values into a compact history. Expose
+    # those values through the same paged reader, before the current heads.
+    # A wide per-source cursor leaves room for continuing enrichment without
+    # overlapping the next source's IDs.
+    provider, scope, entity = json.loads(row['source_key'])
+    history = []
+    for item in data.get('history', ()):
+        field, value, kind, unit, first_run, first_at, last_run, last_at, count = item[:9]
+        history.append((field, value, first_run, first_at, {
+            **(item[9] if len(item) > 9 else {}),
+            'schema': 1, 'scope': scope, 'entity_id': entity, 'kind': kind,
+            'unit': unit, 'delivery_id': first_run, 'last_delivery_id': last_run,
+            'last_observed_at': last_at, 'count': count}))
+    current = []
+    for field, value in sorted(data['observations'].items()):
+        origin = data.get('field_sources', {}).get(field)
+        provenance = {**value['provenance'], **data.get('attributions', {}).get(field, {})}
+        for raw in data.get('raw', ()):
+            if raw.get('field') == field and raw.get('value') == value['value']:
+                provenance.update({key: item for key, item in raw.items() if key not in ('field', 'value')})
+        provenance['delivery_id'] = origin[0] if origin else data.get('run_id')
+        current.append((field, value['value'], provenance['delivery_id'],
+                        origin[1] if origin else data.get('at'), provenance))
+    for position, (field, value, delivery, observed_at, provenance) in enumerate((*history, *current), 1):
+        cursor = row['cursor'] * (1 << 32) + position
         if cursor > after_id:
-            yield {'id': cursor, 'delivery_id': data.get('run_id'), 'provider': row['provider'],
+            yield {'id': cursor, 'delivery_id': delivery, 'provider': provider,
                 'entry_id': data.get('entry_id'), 'recording_id': data.get('recording_id'),
-                'observed_at': data.get('at'), 'field': field,
-                'value': value['value'], 'provenance': value['provenance']}
-
-
-def native_observation(row, payload):
-    provenance = {name: value for name, value in payload.items() if name not in ('field', 'value')}
-    provenance.setdefault('delivery_id', row['delivery_key'])
-    return {**{name: row[name] for name in ('id', 'delivery_id', 'provider', 'entry_id', 'recording_id', 'observed_at')},
-            'field': payload['field'], 'value': payload['value'], 'provenance': provenance}
+                'observed_at': observed_at, 'field': field,
+                'value': value, 'provenance': provenance}
 
 
 def integration_retry(provider, previous, *, now, retry_after, error):
@@ -110,7 +124,7 @@ def integration_retry(provider, previous, *, now, retry_after, error):
 
 
 def artwork_retry(previous, outcome, now):
-    failures = (previous['failures'] if previous else 0) + 1 if outcome.status == 'retry' else 0
+    failures = ((previous['failures'] or 0) if previous else 0) + 1 if outcome.status == 'retry' else 0
     retry_at = now + max(outcome.retry_in, min(900, 60 * 2 ** min(failures - 1, 4))) if failures else 0
     return dict(status=outcome.status, failures=failures, retry_at=retry_at, error=outcome.error)
 
@@ -151,7 +165,7 @@ def configuration_changes(configuration, inputs):
 
 
 def refresh_page(rows, cutoff, *, runtime):
-    stale, jobs = [], []
+    jobs = []
     for row in rows:
         if runtime:
             newer = row['at'] is not None and row['at'] * 1_000_000 > cutoff
@@ -159,8 +173,8 @@ def refresh_page(rows, cutoff, *, runtime):
         else:
             newer = row['last_attempt'] > cutoff
             completed = row['completed_attempt'] > cutoff
-        if row['at'] is not None and not newer:
-            stale.append(row['id'])
-        if row['first_enriched_at'] is not None and not completed:
+        # A prior provider answer can exist before the recording's first full
+        # enrichment. Queue that answer for recheck without discarding it.
+        if (row['first_enriched_at'] is not None or row['at'] is not None) and not completed:
             jobs.append(row['id'])
-    return stale, jobs
+    return jobs

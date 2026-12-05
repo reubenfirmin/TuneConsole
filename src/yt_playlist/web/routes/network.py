@@ -6,7 +6,7 @@ rotating log, with permitted services grouped by purpose. Enforcement lives in
 """
 from fastapi import APIRouter, Request
 
-from yt_playlist.egress import ALLOWED_DOMAINS, ALLOWED_REQUESTS, ALLOWED_POST_REQUESTS, guard
+from yt_playlist.egress import ALLOWED_DOMAINS, ALLOWED_REQUESTS, ALLOWED_POST_REQUESTS, ITUNES_SEARCH_URL, guard
 
 
 _DOMAIN_GROUPS = (
@@ -20,6 +20,7 @@ _DOMAIN_GROUPS = (
         "description": "Genres, release dates, and audio features.",
         "domains": {"musicbrainz.org", "discogs.com", "audioscrobbler.com", "last.fm",
                     "deezer.com", "acousticbrainz.org"},
+        "endpoint": 'GET ' + ITUNES_SEARCH_URL + '?…',
     },
     {
         "title": "Artist and Genre Summaries",

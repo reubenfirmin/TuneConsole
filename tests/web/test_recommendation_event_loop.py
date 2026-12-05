@@ -8,8 +8,9 @@ import httpx
 import pytest
 
 from tests.conftest import FakeClient, _track, seed_catalog_track
-from tests.home_fixture_support import without_metadata_providers
+from tests.home_fixture_support import returning_listener, without_metadata_providers
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
+from tests.test_playlist_mirroring import MirrorClient
 from yt_playlist.web.app import create_app
 
 
@@ -53,12 +54,14 @@ def form_routes(path, monkeypatch, without_metadata_providers):
     """Construct the real form owner without unrelated application routers."""
     from fastapi import APIRouter
     from yt_playlist.web import app as webapp
-    from yt_playlist.web.routes import app_update, audio_vibes, cleanup, clusters, home, road_trip, suggest, taste
+    from yt_playlist.web.routes import app_update, audio_vibes, cleanup, clusters, home, likes, road_trip, suggest, taste, track
 
     owners = {'home': home, 'clusters': clusters, 'overlaps': cleanup,
               'taste': taste, 'recs': suggest, 'road_trip': road_trip}
     owner = owners.get(path.split('/')[1])
     modules = (app_update, audio_vibes) + ((owner,) if owner else ())
+    if path.startswith('/track/'):
+        modules += (likes, track)
     monkeypatch.setattr(webapp, 'build_all', lambda ctx: [module.build(ctx) for module in modules])
     if path not in ('/play', '/now-playing/rate'):
         monkeypatch.setattr(webapp, 'build_bridge_route', lambda ctx: APIRouter())
@@ -78,7 +81,7 @@ def form_routes(path, monkeypatch, without_metadata_providers):
     ('/home/format', {'panel': 'radio'}),
     ('/home/format', {'format': 'radio'}),
     ('/home/growth/format', {'format': 'radio'}),
-    ('/home/generate', {'tracks': '[{"video_id":"song","title":"Song","artist":"Artist"}]'}),
+    ('/home/generate', {'name': 'My Mix', 'tracks': '[{"video_id":"song","title":"Song","artist":"Artist"}]'}),
     ('/clusters/save', {'keep_keys': '[]'}),
     ('/overlaps/suppress-many', {'pairs': '[["PLA","PLB"]]'}),
     ('/taste/weight', {'axis': 'genre:house', 'weight': '0.5'}),
@@ -96,8 +99,12 @@ def form_routes(path, monkeypatch, without_metadata_providers):
     ('/road_trip/draft/1/tilt/v2', {'party': 'theirs', 'axis': 'genre:house', 'share': '50'}),
     ('/road_trip/draft/1/unpin', {'party': 'theirs', 'axis': 'genre:house'}),
     ('/road_trip/draft/1/save', {}),
+    ('/now-playing/rate', {'action': 'like', 'videoId': 'song', 'likeStatus': 'LIKE'}),
+    ('/track/recording/1/rating', {'status': 'LIKE', 'advance': 'false'}),
+    ('/track/like', {'video_id': 'song', 'on': '1'}),
+    ('/track/local-song/local-rating', {'recording': 'b6e98506-5896-47ba-8a99-af2dd8cebb18', 'status': 'LIKE'}),
 ])
-def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request, path, data, form_routes):
+def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request, tmp_path, path, data, form_routes):
     existing_draft = data.get('id') == 'existing'
     if existing_draft:
         from tests.web.test_road_trip_routes import _recipe, _recipe_form, _stub_pools
@@ -110,17 +117,19 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
         data = _recipe_form(store, rid, own_pct=20, familiarity_pct=80)
     guarded_home = path.startswith('/home/') and path != '/home/generate'
     if path == '/home/vibe':
-        from tests.test_growth_destinations import publish_full_journey
-
-        publish_full_journey(store)
+        returning_listener(store, 'vibes', now=1000)
     elif guarded_home:
         request.getfixturevalue('earned_home_template').restore(store)
     clients = {}
-    if path in ('/home/generate', '/now-playing/rate'):
+    rating_request = path in ('/now-playing/rate', '/track/recording/1/rating', '/track/like')
+    if path == '/home/generate' or rating_request:
         account = store.accounts.upsert_account('main', None, True)
-        provider = FakeClient(catalog={'song': _track('song', 'Song', 'Artist')})
+        provider = (MirrorClient() if path == '/home/generate' else
+                    FakeClient(catalog={'song': _track('song', 'Song', 'Artist')}))
         clients[account] = provider
         store.tracks.upsert_track('song', 'Song', 'Artist', '', 180)
+        if path == '/track/recording/1/rating':
+            assert store.tracks.recording_for_source('song') == 1
     if path in ('/recs/feedback', '/recs/mood'):
         seed_catalog_track(store, 'song', 'Song', 'Artist', video_id='song')
     if path == '/recs/journey':
@@ -129,20 +138,23 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
         assert pid == int(data['pid'])
         store.playlist_recipes.set_recipe(store.playlists.get_playlist(pid).playlist_scope_id,
                                           {'journey': 'shuffle'}, 1000)
+    if path == '/track/local-song/local-rating':
+        from tests.web.test_recording_ratings import identified_local
+        identified_local(store, tmp_path)
     app = create_app(store, lambda: clients, now_fn=lambda: 1000, background_work=False)
     monkeypatch.setattr(app.state.ctx.bridge, 'send_control', lambda frame, *, intent: True)
     if path == '/home/vibe':
         from tests.web.test_vibe_event_loop import render_preset
+        from yt_playlist.library import vibes_access_composition
         from yt_playlist.web.routes.home_views import HomeViews
 
+        assert vibes_access_composition.allowed(store, 1000)
         monkeypatch.setattr(HomeViews, 'cards_safe', render_preset)
-    if guarded_home:
+    elif guarded_home:
         from yt_playlist.web.routes.home_access import state
         growth = state(app.state.ctx)
         assert growth['ready_areas']['directions'], [
             (node['id'], node['usable'], node['ready']) for node in growth['nodes']]
-        if path == '/home/vibe':
-            assert growth['vibes_ready']
 
     @app.get('/_test/event-loop')
     async def probe():
@@ -200,14 +212,28 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
     assert result.status_code in expected
     if path in ('/play', '/now-playing/rate'):
         assert result.json()['ok'] is True
-    if path == '/now-playing/rate':
+    if rating_request:
         assert provider.rated == [('song', 'LIKE')]
         assert store.tracks.item_rating(account, 'song')['status'] == 'LIKE'
+    if path == '/track/local-song/local-rating':
+        assert result.json()['ok'] is True
+        assert result.json()['status'] == 'LIKE'
+        assert store.tracks.repository.device_rating('local-song') == 'LIKE'
     if path == '/home/generate':
         assert result.status_code == 200
-        assert len(provider.created) == 1
-        playlist = store.playlists.get_playlist_for_account(account, provider.created[0][0])
-        assert playlist is not None and playlist.track_count == 1
+        playlists = store.playlists.get_playlists()
+        assert len(playlists) == 1, result.text
+        playlist, = playlists
+        assert playlist.account_id in (None, account) and playlist.track_count == 1
+        assert [track[1] for track in store.playlists.get_playlist_tracks_with_meta(
+            playlist.id)] == ['song']
+        assert f'data-generated-playlist="{playlist.id}"' in result.text
+        # Home launches can confirm the mirror after the authoritative save.
+        # The same local receipt and complete order survive another reconciliation.
+        assert provider.creations == 1
+        assert store.playlists.reconcile_mirror(playlist.id, {account: provider}) == 'confirmed'
+        assert provider.creations == 1
+        assert [track['videoId'] for track in provider.playlists['PL_MIRROR_1']['tracks']] == ['song']
     if path == '/clusters/save':
         assert 'Keep at least one track to create a playlist.' in result.text
     if path == '/overlaps/suppress-many':
@@ -316,16 +342,17 @@ def test_cluster_save_keeps_event_loop_responsive_throughout(store, monkeypatch,
                 release.set()
                 result = await asyncio.wait_for(request, 5)
             assert result.status_code == 200
-            assert len(client.created) == 1
-            ytm = client.created[0][0]
-            playlist = store.playlists.get_playlist_for_account(iid, ytm)
-            assert playlist is not None and playlist.track_count == 1
-            assert f'data-generated-playlist="{ytm}"' in result.text
+            playlist, = store.playlists.get_playlists()
+            assert playlist.account_id in (None, iid) and playlist.track_count == 1
+            assert f'data-generated-playlist="{playlist.id}"' in result.text
             assert f'window.location.assign("/playlist/{playlist.id}")' in result.text
             assert result.headers['HX-Trigger'] == 'cluster-saved'
-            assert client.added == [(ytm, ['v1'])]
+            assert not client.created and not client.added
             assert [(track[0], track[1]) for track in store.playlists.get_playlist_tracks_with_meta(
                 playlist.id)] == [(key, 'v1')]
 
     asyncio.run(exercise())
-    assert len(client.created) == 1
+    playlist, = store.playlists.get_playlists()
+    mirror = MirrorClient()
+    assert store.playlists.reconcile_mirror(playlist.id, {iid: mirror}) == 'confirmed'
+    assert [track['videoId'] for track in mirror.playlists['PL_MIRROR_1']['tracks']] == ['v1']
