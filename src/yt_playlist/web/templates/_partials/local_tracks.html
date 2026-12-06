@@ -62,7 +62,7 @@
             {% endif %}
             {% endcall %}
           </div></td>
-          {% with video_id = track.video_id, recording_id = track.recording_id, liked = track.liked %}
+          {% with video_id = track.video_id, recording_id = track.recording_id, liked = track.liked, rating_status = track.rating_status %}
             {% if recording_id and track.identified %}{% include "_partials/liked_cell.html" %}
             {% else %}<td class="liked-col"><div class="track-cell"></div></td>{% endif %}
           {% endwith %}

@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime
 
+from yt_playlist.controllers.charts import _PLAYLIST_SESSION_GAP_SECONDS
 from yt_playlist.library.analysis import SYSTEM_PLAYLIST_IDS
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.repos.base import GENERATED_GROUP
@@ -15,34 +16,25 @@ def feedback_version(tracks):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()[:20]
 
 
-def playlist_rows(playlists, *, labels, groups, recipe_dates, stats, thumbnails, hidden,
-                  quarantined, kinds, recipes, now):
-    rows = []
-    for p in playlists:
-        scope = p.playlist_scope_id
-        if scope in hidden:
-            continue
-        last, listens = stats.get(p.id, (None, 0))
-        generated = scope in quarantined
-        created = p.created_at
-        if generated and created is None:
-            created = recipe_dates.get(scope)
+def playlist_rows(result, *, now):
+    for row in result['rows']:
+        row['is_video'] = bool(row['is_video'])
+        row['is_generated'] = bool(row['is_generated'])
+        created = row['created']
+        if row['is_generated'] and created is None:
+            created = row['generated_created']
             if created is None:
-                dated = re.search(r' - ([A-Za-z]+ \d{1,2} \d{4})(?: #\d+)?$', p.title or '')
+                dated = re.search(r' - ([A-Za-z]+ \d{1,2} \d{4})(?: #\d+)?$', row['title'] or '')
                 if dated:
                     try:
                         created = datetime.strptime(dated[1], '%B %d %Y').timestamp()
                     except ValueError:
                         pass
-        rows.append(dict(id=p.id, ytm=p.provider_playlist_id, title=p.title,
-            identity=labels.get(p.account_id, ''), thumbnail=thumbnails.get(p.id), count=p.track_count,
-            kind=kinds[p.id], is_video=(recipes.get(scope) or {}).get('media') == 'video',
-            group=groups.get(scope, ''), is_generated=generated, last=last, listens=listens,
-            created=p.created_at, generated_created=created,
-            is_new=not generated and p.provider_playlist_id not in SYSTEM_PLAYLIST_IDS and
-                p.created_at is not None and now - 7 * 86400 <= p.created_at <= now))
-    return dict(rows=rows, group_names=sorted({g for g in groups.values() if g}, key=str.lower),
-                has_groups=any(r['group'] and r['group'] != GENERATED_GROUP for r in rows))
+        row['generated_created'] = created
+        row['is_new'] = (not row['is_generated'] and row['ytm'] not in SYSTEM_PLAYLIST_IDS
+            and row['created'] is not None and now - 7 * 86400 <= row['created'] <= now)
+    result['has_groups'] = any(row['group'] and row['group'] != GENERATED_GROUP for row in result['rows'])
+    return result
 
 
 class PlaylistQueries:
@@ -54,21 +46,8 @@ class PlaylistQueries:
 
     def listing(self, result_id='', *, playlist_ids=None):
         with self.read_view() as reader:
-            playlists = reader.playlists.get_playlists()
-            if playlist_ids is not None:
-                ids = set(playlist_ids)
-                playlists = [playlist for playlist in playlists if playlist.id in ids]
-            result = playlist_rows(playlists,
-                labels={a.id: a.label for a in reader.accounts.get_accounts()},
-                groups=reader.playlists.get_playlist_groups(),
-                recipe_dates=reader.playlist_recipes.get_recipe_created_ats(),
-                stats=reader.charts.get_playlist_playback_stats(), thumbnails=reader.playlists.get_playlist_thumbnails(),
-                hidden=reader.playlists.get_hidden_playlists(),
-                quarantined={p.playlist_scope_id for p in playlists
-                             if reader.playlists.is_quarantined_playlist(p.playlist_scope_id)},
-                kinds={p.id: reader.playlists.playlist_kind(p.id) for p in playlists},
-                recipes={p.playlist_scope_id: reader.playlist_recipes.get_recipe(p.playlist_scope_id) for p in playlists},
-                now=self.now())
+            result = playlist_rows(reader.playlists.listing_rows(gap_seconds=_PLAYLIST_SESSION_GAP_SECONDS,
+                playlist_ids=playlist_ids), now=self.now())
             result['gc_days'] = self.gc_days(reader)
         job = self.jobs.get(int(result_id)) if str(result_id).isdigit() else None
         result['action_result'] = job.result if job and job.kind == 'playlist_action_result' else None

@@ -1,24 +1,30 @@
 """Worker entry points for Vibe recording preparation."""
+import time
+
 from yt_playlist.rec.vibe_recording_rules import *
 from yt_playlist.rec.vibe_recording_rules import measured as measured_values, _measured
 from yt_playlist.rec import acousticbrainz_vibe_preparation
 
 
-def measurement_inputs():
-    from yt_playlist.library.vibe_composition import prediction
-
-    return prediction().capture().input_identity()
+GROOM_INTERVAL = 15 * 60
 
 
 def due(store):
     return (store.vibe_predictions.pending() is not None
+            or bool(store.vibe_predictions.labeled())
+            or store.vibe_predictions.label_cleanup_due()
             or acousticbrainz_vibe_preparation.due(store)
-            or store.vibe_predictions.measurement_refresh_needed(measurement_inputs()))
+            or time.monotonic() >= getattr(store, '_next_vibe_groom_at', 0))
 
 
 def step(store, batch=32):
-    store.vibe_predictions.sync_measurement_identity(measurement_inputs())
-    dispatched = store.vibe_predictions.fanout(batch)
+    now = time.monotonic()
+    if now >= getattr(store, '_next_vibe_groom_at', 0):
+        store.vibe_predictions.queue(['*'])
+        store._next_vibe_groom_at = now + GROOM_INTERVAL
+    dispatched = store.vibe_predictions.reprocess_labeled(batch)
+    dispatched = store.vibe_predictions.fanout(batch) or dispatched
+    dispatched = bool(store.vibe_predictions.retire_labels(batch)) or dispatched
     if acousticbrainz_vibe_preparation.step(store) or acousticbrainz_vibe_preparation.rescore(store, batch):
         return True
     return dispatched

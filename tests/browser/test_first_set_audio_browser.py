@@ -84,7 +84,9 @@ def test_first_set_button_starts_real_media(installed_bridge, entry_point, pytes
     with page.expect_response(lambda response: urlsplit(response.url).path == '/api/music/play') as started:
         control.click()
     response = started.value.json()
-    assert response['status'] == 'playing', response
+    # Play is one-way: the response reports dispatch; actual audio is observed
+    # independently below.
+    assert response['status'] == 'dispatched', response
     page.wait_for_function('''() => {
       const state = window.playbackController.state();
       return state && !state.starting && !state.paused && !state.failed;
@@ -107,9 +109,12 @@ def test_first_set_button_starts_real_media(installed_bridge, entry_point, pytes
     # request. Inspect Music's actual destination, not the pre-dispatch request.
     query = parse_qs(urlsplit(music.url).query)
     if entry_point == 'song-picker':
-        assert query['list'] == [provider.created[0][0]]
-        assert [row['videoId'] for row in provider.get_playlist(query['list'][0])['tracks']] == selected_videos
-        assert query['index'] == ['0']
+        # The known first song starts at once; the complete queue is created
+        # and attached afterward, so the first URL need not carry a playlist.
+        assert query['v'] == [state['entry']['videoId']]
+        h.eventually(lambda: provider.created and [row['videoId'] for row in
+            provider.get_playlist(provider.created[0][0])['tracks']] == selected_videos,
+            lambda: f'complete queue was not created: {provider.created!r}')
         expect(page.get_by_role('heading', name='Your music is on its way.')).to_be_visible()
     else:
         assert 'list' not in query and not provider.created

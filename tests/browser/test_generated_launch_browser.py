@@ -1,6 +1,8 @@
 """Mix Tape launches preserve their whole order in the ordinary playlist UI."""
 
+import asyncio
 import json
+import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -81,19 +83,36 @@ def generated_board_app(store, generated_board_template):
 def generation_app(monkeypatch, generated_board_app, page):
     base, ctx, provider = generated_board_app
     bridge, frames = ctx.bridge, []
-    bridge._send = lambda frame: None
+    bridge.queue_frames = []
 
-    def navigate(frame, *, intent=None):
-        if intent is not None and not bridge.playback_intent_current(intent):
-            return False
+    async def navigate(frame):
+        if frame['type'] == 'playpause':
+            await control(frame, timeout=3)
+            return
+        if frame['type'] in ('refresh-view', 'ensure-playlist-items'):
+            # One-way extension commands: Chrome executes them independently.
+            return
+        if frame['type'] == 'radio-session':
+            bridge.queue_frames.append(frame)
+            if (bridge.now_playing and bridge.now_playing.get('video_id') in frame['videoIds']
+                    and bridge.now_playing.get('playback_id') == (frame.get('seedPlayback') or {}).get('playbackId')):
+                bridge.now_playing = {**bridge.now_playing, 'playlist_ytm_id': frame['playlist']}
+                bridge.now_playing_seen_at = time.monotonic()
+            player = dict(bridge.now_playing or {})
+            bridge.observe_radio({'playlist': frame['playlist'], 'ok': True,
+                                  'expected': {'playlist': frame['playlist'], 'videoIds': frame['videoIds']},
+                                  'playback_synced': player.get('playlist_ytm_id') == frame['playlist']
+                                  and player.get('video_id') in frame['videoIds'],
+                                  'native': {'videoIds': frame['videoIds']}, 'player': player})
+            return True
         frames.append(frame)
         query = parse_qs(urlsplit(frame['url']).query)
         playlist = query.get('list', [None])[0]
         video = query['v'][0]
-        bridge.now_playing = {'video_id': video, 'playback_id': frame.get('playbackId'),
+        bridge.observe_player({'video_id': video, 'playback_id': frame.get('playbackId'),
                               'playlist_ytm_id': playlist,
-                              'paused': False, 'output_ready': True, 'muted': False, 'tab_muted': False}
-        bridge.now_playing_seen_at = time.monotonic()
+                              'brand_known': True, 'brand_id': '',
+                              'paused': False, 'output_ready': True, 'muted': False, 'tab_muted': False})
         return True
 
     async def control(frame, *, timeout):
@@ -104,11 +123,24 @@ def generation_app(monkeypatch, generated_board_app, page):
             bridge.now_playing_seen_at = time.monotonic()
         return 200, json.dumps({'ok': True, 'paused': paused, 'videoId': frame.get('videoId')})
 
-    monkeypatch.setattr(bridge, 'send_control', navigate)
+    # Replace only the companion transport. Real send_control must reserve
+    # intents, prepare navigation and register the occurrence token used by
+    # ended observations; bypassing it makes queue continuation impossible.
+    loop = asyncio.new_event_loop()
+    transport = threading.Thread(target=loop.run_forever, name='generated-player-transport')
+    transport.start()
+    connection = bridge.connect(navigate, loop)
     monkeypatch.setattr(bridge, 'request_control', control)
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
-    page.goto(base)
-    return base, provider, bridge, frames
+    try:
+        page.goto(base)
+        yield base, provider, bridge, frames
+    finally:
+        bridge.disconnect(connection)
+        loop.call_soon_threadsafe(loop.stop)
+        transport.join(5)
+        assert not transport.is_alive()
+        loop.close()
 
 
 def _selected(card):
@@ -120,6 +152,16 @@ def _await_playback(page, playlist):
       const status = window.playbackController.nativeStatus();
       return status?.now_playing?.playlist_ytm_id === playlist && !status.now_playing.paused;
     }''', arg=playlist, timeout=15000)
+
+
+def _published_queue(page, store, playlist, provider):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        state = store.playlists.mirror_state(playlist)
+        if state and state['mirror_baseline'] and not state['mirror_attempt']:
+            return state['provider_playlist_id']
+        page.wait_for_timeout(25)
+    pytest.fail('The complete saved queue was not published')
 
 
 @pytest.mark.parametrize('response_kind', ['fragment', 'redirect', 'artist'])
@@ -145,41 +187,34 @@ def test_generated_response_launches_once_with_a_connected_player(
         }''', data)
     page.wait_for_function('() => !!document.querySelector("[data-generated-playlist], #playlist-track-body")')
     saved = next(row for row in store.playlists.get_playlists() if row.title == data['name'])
+    page.wait_for_function('''playlist => {
+      const state = window.playbackController.state();
+      return state?.entry.playlistId === playlist && state.entry.videoId === 'one' &&
+        !state.starting && !state.failed && !state.paused;
+    }''', arg=saved.id, timeout=15000)
     if response_kind == 'artist':
-        # First-set launch and resume share the recording player. nativeStatus
-        # deliberately hides its fallback while that player owns playback.
-        page.wait_for_function('''playlist => {
-          const state = window.playbackController.state();
-          return state?.entry.playlistId === playlist && state.entry.videoId === 'one' &&
-            !state.starting && !state.failed && !state.paused;
-        }''', arg=saved.id, timeout=15000)
-        assert bridge.now_playing['playlist_ytm_id'] == saved.provider_playlist_id
-        assert bridge.now_playing['output_ready'] and not bridge.now_playing['paused']
         page.screenshot(path=f"{pytestconfig.getoption('output')}/first-set-confirmed.png", full_page=True)
         page.get_by_role('link', name='Open my first set', exact=True).click()
-    else:
-        _await_playback(page, saved.provider_playlist_id)
     page.wait_for_url(f'{base}/playlist/{saved.id}')
     expect(page.locator('#playlist-track-body > tr')).to_have_count(2)
     assert page.locator('#playlist-track-body > tr').evaluate_all(
         "rows => rows.map(row => row.dataset.vid)") == ['one', 'two']
     expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute('data-vid', 'one')
-    assert len(provider.created) == 1 and len(frames) == 1
-    expected = {'v': ['one'], 'list': [saved.provider_playlist_id]}
-    if response_kind == 'artist':
-        expected['index'] = ['0']
-        assert frames[0]['playbackId'] == bridge.now_playing['playback_id']
-    assert parse_qs(urlsplit(frames[0]['url']).query) == expected
+    deadline = time.monotonic() + 15
+    while not provider.created and time.monotonic() < deadline:
+        page.wait_for_timeout(25)
+    assert len(provider.created) == len(frames) == 1
+    _await_playback(page, provider.created[0][0])
+    assert frames[0]['playbackId'] == bridge.now_playing['playback_id']
+    assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': ['one']}
     page.screenshot(path=f"{pytestconfig.getoption('output')}/generated-{response_kind}-playlist.png", full_page=True)
 
 
-def test_mix_card_waits_for_pending_mirror_then_launches_complete_sequence(
+def test_mix_card_plays_before_pending_mirror_then_attaches_complete_sequence(
         generation_app, page, store, monkeypatch, pytestconfig):
     from pathlib import Path
-    from yt_playlist.controllers import generated_playlists
 
-    base, provider, _, frames = generation_app
-    monkeypatch.setattr(generated_playlists, 'MIRROR_LAUNCH_WAIT_S', 0)
+    base, provider, bridge, frames = generation_app
     get_playlist = provider.get_playlist
     visible = {'ready': False}
 
@@ -195,40 +230,43 @@ def test_mix_card_waits_for_pending_mirror_then_launches_complete_sequence(
     card.locator('.gen-poster').focus()
     with page.expect_response(lambda response: response.url.endswith('/home/generate')) as request:
         card.locator('.gen-play').click()
-    assert request.value.json()['pending'] is True
-    assert not frames
+    assert not request.value.json().get('pending')
+    assert len(frames) == 1
+    assert bridge.now_playing['video_id'] == chosen[0] and not bridge.now_playing['paused']
     expect(card.get_by_role('link', name='Open saved mix')).to_have_count(0)
     expect(card.get_by_text('songs saved', exact=False)).to_have_count(0)
-    card.screenshot(path=Path(pytestconfig.getoption('--output')) / 'mix-waiting-for-youtube.png')
     saved = next(row for row in store.playlists.get_playlists()
                  if row.title.startswith('More in your wheelhouse'))
     assert [row['video_id'] for row in store.charts.playlist_tracks_detail(saved.id)] == chosen
-    visible['ready'] = True
     page.wait_for_url(f'{base}/playlist/{saved.id}', timeout=15000)
-    _await_playback(page, saved.provider_playlist_id)
+    page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'mix-playing-before-youtube-readback.png')
+    visible['ready'] = True
+    deadline = time.monotonic() + 15
+    while not provider.created and time.monotonic() < deadline:
+        page.wait_for_timeout(25)
+    _await_playback(page, provider.created[0][0])
     assert len(provider.created) == len(provider.added) == len(frames) == 1
     assert provider.added[0][1] == chosen
-    assert parse_qs(urlsplit(frames[0]['url']).query) == {
-        'v': [chosen[0]], 'list': [saved.provider_playlist_id]}
+    assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': [chosen[0]]}
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'mix-recovered-native-playlist.png',
                     full_page=True)
 
 
 @pytest.mark.parametrize('width,height', [(1280, 800), (1920, 1080)])
-def test_saved_mix_header_repairs_an_interrupted_queue_before_native_playback(
+def test_saved_mix_header_plays_while_repairing_an_interrupted_queue(
         generation_app, page, store, pytestconfig, width, height):
     from pathlib import Path
-    from tests.test_playlist_mirroring import _video
+    from tests.test_playlist_mirroring import _video, settle_mirror
 
     base, provider, _, frames = generation_app
     account = store.accounts.get_master_account().id
     playlist = store.playlists.create_device_playlist('Chosen Mix Tape',
         [_video(store, video) for video in ('one', 'two', 'three')], account_id=account, generated=True)
-    assert store.playlists.reconcile_mirror(playlist, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: provider}) == 'confirmed'
     state = store.playlists.mirror_state(playlist)
     remote = state['provider_playlist_id']
     # Reproduce the saved initial interrupted_update, with only one song saved
-    # remotely. The ordinary header must repair it before sending navigation.
+    # remotely. Header Play must dispatch without waiting for its repair.
     baseline = json.loads(state['mirror_baseline'])
     baseline['items'] = []
     assert store.playlists.repository.confirm_mirror(playlist, baseline)
@@ -248,8 +286,10 @@ def test_saved_mix_header_repairs_an_interrupted_queue_before_native_playback(
     }''', timeout=15000)
 
     assert len(frames) == 1
-    assert parse_qs(urlsplit(frames[0]['url']).query) == {
-        'v': ['one'], 'list': [remote], 'index': ['0']}
+    assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': ['one']}
+    deadline = time.monotonic() + 15
+    while store.playlists.mirror_state(playlist)['mirror_attempt'] and time.monotonic() < deadline:
+        page.wait_for_timeout(25)
     assert [row['videoId'] for row in provider._tracks[remote]] == ['one', 'two', 'three']
     assert store.playlists.mirror_state(playlist)['mirror_attempt'] is None
     assert store.playlists.device_playlist(playlist) == saved
@@ -282,6 +322,7 @@ def test_restored_mix_recovers_expired_artwork(generation_app, page, pytestconfi
     page.route('https://i.ytimg.com/**', lambda route: route.fulfill(
         content_type='image/svg+xml', body='''<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
         <rect width="200" height="200" fill="teal"/><circle cx="100" cy="100" r="60" fill="gold"/></svg>'''))
+    expect(page.locator('#gen-wheelhouse [data-tracks]')).to_be_attached()
     page.evaluate('''() => {
       const context = generationContext(document.querySelector('#gen-wheelhouse'));
       context.tracks.forEach(track => { track.thumbnail = location.origin + '/expired-cover.svg'; });
@@ -341,6 +382,22 @@ def test_seed_grid_has_one_play_overlay_and_keeps_title_links(
 @pytest.mark.parametrize('renamed', [False, True])
 @pytest.mark.parametrize('reload_session', [False, True])
 def test_mix_replaces_on_air_and_returns_to_chooser(
+        request, browser_name, pytestconfig, paused, renamed, reload_session):
+    from pathlib import Path
+    from tests.browser_deadline import supervise_journey
+
+    # Reports must live outside Playwright's output root: its session cleanup
+    # replaces that root, including while an isolated child starts.
+    report = Path('build/on-air-restart-reports') / request.node.name
+    if not supervise_journey(request, browser_name, report, seconds=120):
+        return
+    _mix_replaces_on_air_and_returns_to_chooser(
+        request.getfixturevalue('generation_app'), request.getfixturevalue('generated_board_app'),
+        request.getfixturevalue('page'), request.getfixturevalue('store'), pytestconfig,
+        paused, renamed, reload_session)
+
+
+def _mix_replaces_on_air_and_returns_to_chooser(
         generation_app, generated_board_app, page, store, pytestconfig, paused, renamed, reload_session):
     from pathlib import Path
     from tests.home_fixture_support import returning_listener
@@ -374,9 +431,17 @@ def test_mix_replaces_on_air_and_returns_to_chooser(
     with page.expect_response(lambda response: response.url.endswith('/home/generate')) as saved:
         page.locator('#gen-wheelhouse .gen-play').click()
     page.wait_for_url('**' + saved.value.json()['playlist_url'])
-    remote = bridge.now_playing['playlist_ytm_id']
-    assert remote
+    mix_id = int(saved.value.json()['playlist_url'].rsplit('/', 1)[1])
+    page.wait_for_function('''playlist => {
+      const state = window.playbackController.state();
+      return state?.entry.playlistId === playlist && !state.starting && !state.paused;
+    }''', arg=mix_id)
     assert not ctx.radio.status()['active']
+    # Useful Mix audio precedes independent native publication. The handoff
+    # checks below need the completed native source, rather than assuming it
+    # was already attached when the saved app playlist opened.
+    remote = _published_queue(page, store, mix_id, provider)
+    _await_playback(page, remote)
     page.goto(base + '/#radio')
     expect(page.locator('.radio-session')).to_be_hidden()
     expect(page.locator('.radio-seed')).to_have_count(16, timeout=20000)
@@ -970,7 +1035,7 @@ def test_unaccepted_stream_song_preserves_current_playback(
     assert ctx.radio.status()['active']
 
 
-def test_save_keeps_loader_until_playlist_opens_without_a_confirmation_screen(generation_app, page, pytestconfig):
+def test_save_keeps_loader_until_playlist_opens_without_a_confirmation_screen(generation_app, page, store, pytestconfig):
     from pathlib import Path
     from tests.browser.test_mixed_playback_browser import audio_fixture
 
@@ -1034,8 +1099,9 @@ def test_save_keeps_loader_until_playlist_opens_without_a_confirmation_screen(ge
         assert page.evaluate('window.confirmationScreens') == 0
         expect(page.locator('.gen-done')).to_have_count(0)
         expect(card).to_be_visible()
-        assert not page.evaluate('document.querySelector("audio").paused')
-        assert len(popups) == 1 and not frames
+        assert page.evaluate('document.querySelector("audio").paused')
+        assert len(popups) == 1 and len(frames) == 1
+        assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': [selected[0]]}
         expect(popups[0].locator('.gen-loader')).to_be_visible()
         expect(popups[0].locator('head link[rel="stylesheet"]')).to_have_count(1)
         assert popups[0].locator('head link[rel="stylesheet"]').get_attribute('href') == (
@@ -1060,9 +1126,9 @@ def test_save_keeps_loader_until_playlist_opens_without_a_confirmation_screen(ge
             pending.pop('route').fulfill(response=pending['response'])
     response = pending['response']
     assert response.headers.get('x-mix-playback') == '1'
-    remote = provider.created[0][0]
-    assert response.json()['playback_url'] == 'https://music.youtube.com/watch?' + urlencode(
-        {'v': selected[0], 'list': remote})
+    playlist = int(response.json()['playlist_url'].rsplit('/', 1)[1])
+    remote = _published_queue(page, store, playlist, provider)
+    assert [entry['videoId'] for entry in response.json()['entries']] == selected
     assert [track['videoId'] for track in provider._tracks[remote]] == selected
     _await_playback(page, remote)
     assert page.evaluate('document.querySelector("audio").paused')
@@ -1075,8 +1141,7 @@ def test_save_keeps_loader_until_playlist_opens_without_a_confirmation_screen(ge
     assert popups[0].is_closed() and not errors
     assert len(provider.created) == 1 and len(frames) == 1
     assert bridge.now_playing['video_id'] == selected[0]
-    assert frames[0]['url'] == response.json()['playback_url']
-    assert page.evaluate('window.playbackController.state()') is None
+    assert page.evaluate('window.playbackController.state().entry.videoId') == selected[0]
 
 
 def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, page, store, pytestconfig):
@@ -1102,12 +1167,12 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
         card.locator('.gen-play').click()
     response = saved.value
     assert response.status == 200 and response.headers.get('x-mix-playback') == '1'
-    remote = provider.created[0][0]
+    playlist = int(response.json()['playlist_url'].rsplit('/', 1)[1])
+    remote = _published_queue(page, store, playlist, provider)
     assert len(selected) > 1
     assert [track['videoId'] for track in provider._tracks[remote]] == selected
     assert provider.added == [(remote, selected)]
-    assert response.json()['playback_url'] == 'https://music.youtube.com/watch?' + urlencode(
-        {'v': selected[0], 'list': remote})
+    assert [entry['videoId'] for entry in response.json()['entries']] == selected
     _await_playback(page, remote)
     page.wait_for_url(base + response.json()['playlist_url'])
     assert len(popups) == 1
@@ -1119,7 +1184,7 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
     assert popups[0].is_closed()
     assert bridge.now_playing['video_id'] == selected[0]
     assert len(provider.created) == 1 and len(frames) == 1
-    assert frames[0]['url'] == response.json()['playback_url']
+    assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': [selected[0]]}
     playlist = store.playlists.get_playlist_for_account(store.accounts.get_master_account().id, remote).id
     assert [row[1] for row in store.playlists.get_playlist_tracks_with_meta(playlist)] == selected
     scope = store.conn.execute('SELECT playlist_scope_id FROM playlists WHERE id=?', (playlist,)).fetchone()[0]
@@ -1137,6 +1202,7 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'restored-mix-playlist.png', full_page=True)
     expect(page.locator('.gen-done')).to_have_count(0)
     # Starting the saved playlist again must retain its native full sequence.
+    page.evaluate('window.playbackController.stop()')
     bridge.now_playing = None
     page.evaluate('window.playbackStatus.refresh()')
     play = page.locator('.pl-actions > .playlist-play')
@@ -1144,7 +1210,7 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
     play.click()
     _await_playback(page, remote)
     assert len(frames) == 2
-    assert parse_qs(urlsplit(frames[-1]['url']).query) == {'v': [selected[0]], 'list': [remote]}
+    assert parse_qs(urlsplit(frames[-1]['url']).query) == {'v': [selected[0]], 'list': [remote], 'index': ['0']}
     assert len(provider.created) == 1
 
 
@@ -1172,7 +1238,8 @@ def test_unknown_mix_save_preserves_offer_without_duplicate_save(generation_app,
     expect(page.get_by_role('button', name='Check saved mix')).to_have_count(0)
     assert transition.value.is_closed()
     assert requests == [None]
-    assert len(provider.created) == 0 and not frames
+    assert len(provider.created) == 0 and len(frames) == 1
+    assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': [selected[0]]}
     created = {row.id for row in store.playlists.get_playlists()} - before
     assert not created
 
@@ -1186,7 +1253,7 @@ def test_unknown_mix_save_preserves_offer_without_duplicate_save(generation_app,
     expect(page.get_by_text('Your next mixes will appear as your library is prepared.', exact=True)).to_have_count(0)
     assert _selected(card) == selected
     assert {row.id for row in store.playlists.get_playlists()} - before == created
-    assert len(requests) == 1 and not frames
+    assert len(requests) == 1 and len(frames) == 1
 
 
 def test_lost_mix_save_reply_opens_confirmed_playlist(generation_app, page, store):
@@ -1234,4 +1301,38 @@ def test_rejected_mix_keeps_the_offer_available_without_a_result_screen(generati
     expect(card.locator('.gen-play')).to_be_enabled()
     assert _selected(card) == selected and transition.value.is_closed()
     expect(page.locator('.gen-focus:visible, .gen-done')).to_have_count(0)
-    assert not provider.created and not frames
+    assert not provider.created and len(frames) == 1
+    assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': [selected[0]]}
+
+
+def test_mix_card_over_active_on_air_issues_its_save_and_opens_the_playlist_quickly(
+        generation_app, generated_board_app, page, store):
+    """The save is simple CRUD, issued with the first song and never gated on it."""
+    from tests.home_fixture_support import returning_listener
+
+    base, provider, bridge, frames = generation_app
+    _, ctx, _ = generated_board_app
+    returning_listener(store, 'radio')
+    selected = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))
+    started = ctx.radio.start(recording_key=selected[0]['key'])
+    page.evaluate('entries => window.playbackController.play(entries)', started['entries'])
+    page.wait_for_function('window.playbackController.state()?.paused === false')
+    page.get_by_role('tab', name='On air', exact=True).click()
+    expect(page.locator('.radio-session')).to_be_visible(timeout=15000)
+    page.get_by_role('tab', name='Mix tapes', exact=True).click()
+    page.locator('#gen-wheelhouse .gen-poster').focus()
+    before_frames = len(frames)
+    clicked = time.monotonic()
+    with page.expect_response(lambda response: response.url.endswith('/home/generate'), timeout=15000) as saved:
+        page.locator('#gen-wheelhouse .gen-play').click()
+    result = saved.value.json()
+    page.wait_for_url('**' + result['playlist_url'], timeout=15000)
+    elapsed = time.monotonic() - clicked
+    mix_id = int(result['playlist_url'].rsplit('/', 1)[1])
+    assert store.playlists.get_playlist(mix_id) is not None
+    assert not ctx.radio.status()['active']
+    # One first-song dispatch only: the save never replays the sounding song.
+    mix_frames = frames[before_frames:]
+    assert len(mix_frames) == 1, mix_frames
+    assert parse_qs(urlsplit(mix_frames[0]['url']).query).get('list') == ['PL_NEW_1']
+    assert elapsed < 6, f'start-to-playlist took {elapsed:.2f}s'

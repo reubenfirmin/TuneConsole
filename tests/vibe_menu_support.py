@@ -48,13 +48,12 @@ def vibe_selection():
     # The original 116 subjects, six presets, shared library reserves and full
     # profiles remain. Catalog acquisition, inference and publication are below
     # this boundary; both selection algorithms and profile hydration stay real.
-    stamp = 'completed-measurement-inputs'
     profiles = {}
     for soft in (True, False):
         attributes = {'intensity': .1 if soft else .9, 'mood_relaxed': .9 if soft else .1,
                       'mood_happy': .8 if soft else .2}
         profile = musical_profiles.resolve([], overrides=attributes)
-        profile['vibes'] = {'inputs_version': stamp, 'fits': {
+        profile['vibes'] = {'fits': {
             preset: {'score': home_vibe.heuristic_affinity(profile, preset), 'support': .8,
                      'source': 'audio_measurement'} for preset in home_vibe.PRESETS}}
         profiles[soft] = profile

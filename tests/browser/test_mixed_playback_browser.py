@@ -38,6 +38,7 @@ def audio_fixture(seconds, *, silent=False):
 
 @pytest.mark.parametrize('feature', ['mix-tape', 'radio'])
 def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, monkeypatch, page, pytestconfig, feature):
+    from tests.home_fixture_support import returning_listener
     from yt_playlist.rec import mode_surfaces
     from yt_playlist.repos import recording_selection
 
@@ -56,8 +57,7 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
         store.settings.set_setting('onboard_listening_format', 'radio')
     # Exercise an already reached listening feature. Fresh-user First sounds and
     # progression are covered separately, using the same recording catalog.
-    store.rec_proposals.put_proposals('listening_choices', {
-        'home_format': {'episodes': {'radio' if feature == 'radio' else 'mixes': 1}}}, 2000)
+    returning_listener(store, 'radio' if feature == 'radio' else 'mixes', now=2000)
     app = create_app(store, dict, background_work=False, now_fn=lambda: 2200)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -99,7 +99,8 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
                 while monotonic() < deadline:
                     session = app.state.ctx.radio.session
                     if (session.position == 0 and session.directions and not session.directions.filling
-                            and not session.directions_worker_active):
+                            and not session.directions_worker_active
+                            and any(branch and branch['tracks'] for branch in session.directions.slots)):
                         break
                     page.wait_for_timeout(25)
                 else:
@@ -173,14 +174,27 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
             expect(card.locator('.gen-focus')).not_to_be_visible()
             card.hover()
             page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'ordinary-mix-before-playback.png')
-            with page.expect_response(lambda result: result.url.endswith('/home/generate')) as saved:
+            saves = []
+            page.route('**/home/generate', lambda route: saves.append(route))
+            with page.expect_request('**/home/generate'):
                 card.get_by_role('button', name='Save and play this mix', exact=True).click()
+            page.wait_for_function('''() => [...document.querySelectorAll('audio')].some(
+                audio => !audio.paused && audio.currentTime > .1 && audio.currentSrc.includes('/local-audio/'))''')
+            before_save = page.evaluate('window.playbackController.state()')
+            assert before_save['entry']['recordingId'] == selected[0]['recording_id']
+            assert not before_save['entry'].get('playlistId')
+            assert len(saves) == 1
+            with page.expect_response(lambda result: result.url.endswith('/home/generate')) as saved:
+                saves[0].continue_()
             receipt = saved.value
             assert receipt.headers.get('x-mix-playback') == '1', receipt.text()
             device = receipt.json()
             assert len(device['entries']) == selected_count
             assert all(entry['source'] == 'local' and entry['generated'] for entry in device['entries'])
             page.wait_for_url(base + device['playlist_url'])
+            after_save = page.evaluate('window.playbackController.state()')
+            assert after_save['entry']['recordingId'] == before_save['entry']['recordingId']
+            assert after_save['position'] >= before_save['position']
             expect(page.locator('#playlist-track-body > tr')).to_have_count(selected_count)
             expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute(
                 'data-occurrence', str(device['entries'][0]['occurrenceId']))
@@ -662,7 +676,7 @@ def wait_for_tagged_file(page):
     expect(page.get_by_role('table').get_by_role('link', name='First local', exact=True)).to_be_visible(timeout=10_000)
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1024, 1040, 1200, 1440, 1920])
 def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, request, width):
     base, _, music = mixed_app
     page.set_viewport_size({'width': width, 'height': 900})
@@ -691,7 +705,15 @@ def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, req
     assert alignment['headerBottom'] <= alignment['rowTop'] + 1, alignment
     assert max(alignment['offsets']) <= 2, alignment
     card = page.get_by_role('region', name='Track table')
+    page.evaluate('document.fonts.ready')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert card.evaluate('element => element.scrollWidth <= element.clientWidth + 1')
+    assert table.locator('tbody td').evaluate_all('''cells => cells.every(cell => {
+      const bounds = cell.closest('.local-track-card').getBoundingClientRect();
+      const rect = cell.getBoundingClientRect();
+      return rect.left >= bounds.left && rect.right <= bounds.right + 1
+        && cell.scrollWidth <= cell.clientWidth + 1;
+    })''')
     assert table.locator('thead th').evaluate_all('''headers => headers.every(
       header => header.scrollWidth <= header.clientWidth + 1)''')
     assert row.locator('.local-track-folder .track-cell').evaluate('''cell => {
@@ -702,7 +724,7 @@ def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, req
     expect(page.locator('main')).to_have_css('opacity', '1')
     page.screenshot(path=str(Path(request.config.getoption('output')) / f'local-playlist-table-{width}.png'),
                     full_page=True)
-    # Secondary columns remain reachable when the desktop sidebar leaves less space.
+    # Every column fits before the browser tries to scroll a requested control into view.
     row.locator('.col-length').scroll_into_view_if_needed()
     length = row.locator('.col-length').bounding_box()
     bounds = card.bounding_box()
@@ -718,6 +740,14 @@ def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, req
                     full_page=True)
     expect(menu).to_be_visible()
     expect(row.locator('.local-track-state')).to_be_visible()
+
+    if width == 1040:
+        table.get_by_role('link', name='Folder', exact=True).click()
+        expect(table.locator('.local-folder-column')).to_have_attribute('aria-sort', 'ascending')
+        assert table.locator('thead th').evaluate_all('''headers => headers.every(
+          header => header.scrollWidth <= header.clientWidth + 1)''')
+        table.get_by_role('link', name='Song', exact=True).click()
+        expect(table.locator('.local-title-column')).to_have_attribute('aria-sort', 'ascending')
 
     row.get_by_role('button', name='More actions for First local').click()
     expect(page.get_by_role('menuitem', name='Review identification')).to_be_visible()
@@ -1496,14 +1526,18 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
 
     original.rename(music / 'offline.wav')
     remote = []
+    playback = {}
 
     def play_video(route):
         assert page.evaluate('[...document.querySelectorAll("audio")].every(audio => audio.paused)')
-        remote.append(route.request.post_data_json['url'].split('=')[-1])
-        route.fulfill(json={'ok': True, 'playback_id': 'fallback-playback'})
+        body = route.request.post_data_json
+        remote.append(body['url'].split('=')[-1])
+        # The app names its own playback intent; actual output reports that identity.
+        playback['id'] = body.get('playbackId') or 'fallback-playback'
+        route.fulfill(json={'ok': True, 'playback_id': playback['id']})
 
     def video_sample():
-        return {'video_id': remote[-1], 'playback_id': 'fallback-playback',
+        return {'video_id': remote[-1], 'playback_id': playback['id'],
                 'title': 'First YouTube', 'artist': 'Artist',
                 'paused': False, 'position': 0.1, 'output_ready': True} if remote else None
 
@@ -1789,7 +1823,10 @@ def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_a
         remote['start'] = monotonic()
         remote['end'] = None
         remote['commands'].append(('play', remote['id']))
-        remote['playback_id'] = f'playback-{len(remote["commands"])}'
+        # Play is one-way: the app names its own intent and the extension
+        # reports that identity back with the media it actually plays.
+        remote['playback_id'] = (route.request.post_data_json.get('playbackId')
+                                 or f'playback-{len(remote["commands"])}')
         route.fulfill(json={'ok': True, 'playback_id': remote['playback_id']})
 
     def stop_youtube(route):
@@ -1867,7 +1904,7 @@ def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_a
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
-def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tmp_path, monkeypatch):
+def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tmp_path, monkeypatch, output_path):
     harness = installed_bridge
     base = harness.worker.evaluate('TC_CONFIG.appOrigin')
     page = harness.context.new_page()
@@ -1970,13 +2007,28 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
                            "window.playbackController.state().paused === false")
     skipped_url = remote.url
     skipped = harness.bridge.now_playing['playback_id']
+    # The queue repeats this song, so YouTube's native Next stays on the same
+    # video. Next is one extension command: no second Play navigation and no
+    # acknowledgement is required of the extension.
+    remote.evaluate("(video) => { fixture.nextVideoIds = [video]; }", video)
     page.evaluate("() => { void window.playbackController.command('next'); }")
-    remote.wait_for_url(lambda url: url != skipped_url and f'watch?v={video}&tcPlayback=' in url)
+    try:
+        harness.eventually(lambda: remote.evaluate('fixture.clicks') == ['next'])
+    finally:
+        evidence = Path(output_path)
+        evidence.mkdir(parents=True, exist_ok=True)
+        (evidence / 'duplicate-next-observation.json').write_text(json.dumps({
+            'before_url': skipped_url, 'after_url': remote.url,
+            'before_playback_id': skipped, 'now_playing': harness.bridge.now_playing,
+            'controller': page.evaluate('window.playbackController.state()'),
+            'music': remote.evaluate('''() => ({video: fixture.videoId,
+                clicks: fixture.clicks, paused: document.querySelector('video').paused})'''),
+            'retained_next': harness.worker.evaluate("chrome.storage.local.get('next-intent')"),
+        }, indent=2, default=str))
     _sample(harness, remote)
-    page.wait_for_function("window.playbackController.state()?.index === 1 && "
-                           "window.playbackController.state().paused === false")
-    assert harness.bridge.now_playing['playback_id'] != skipped
-    harness.bridge.track_ended(video, skipped)
-    assert harness.bridge.last_track_end is None
+    assert remote.url == skipped_url, 'Next must not navigate the Music tab again'
+    assert remote.evaluate('fixture.videoId') == video
+    assert not remote.locator('video').evaluate('(video) => video.paused')
+    assert page.evaluate('window.playbackController.state().entry.videoId') == video
     remote.close()
     page.close()

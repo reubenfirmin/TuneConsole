@@ -1,7 +1,9 @@
 """Live Merge editing, job receipts and saved results through Apply."""
+import json
 import socket
 from pathlib import Path
 from threading import Event
+from urllib.parse import urlsplit
 
 import pytest
 import uvicorn
@@ -86,8 +88,17 @@ def test_merge_receipt_waits_visibly_then_renders_the_saved_edit(live_merge_app,
         expect(page.locator('.topbar')).to_be_visible()
         page.screenshot(path=str(output / f'merge-waiting-{delivery}-{width}.png'), full_page=True)
         if delivery == 'interrupted-poll':
-            page.route('**/merge/update?job_id=*', lambda route: route.abort('failed'))
-            expect(page.locator('.merge-count .spinner')).to_be_hidden()
+            with page.expect_request(lambda outgoing: outgoing.method == 'GET'
+                                     and urlsplit(outgoing.url).path == '/merge'):
+                page.route('**/merge/update?job_id=*', lambda route: route.abort('failed'))
+            assert not holding.done()
+            assert json.loads(case['store'].actions.get_draft(case['ids']).params_json)['excluded'] == []
+            expect(page.locator('.merge-count .spinner')).to_be_visible()
+            expect(page.locator('.merge-fields')).to_have_attribute('aria-busy', 'true')
+            expect(page.get_by_role('button', name='Apply', exact=True)).to_be_disabled()
+            expect(page.locator('#merge-body input[type=checkbox]').last).to_be_disabled()
+            expect(page.get_by_text('2 / 2', exact=True)).to_be_visible()
+            page.screenshot(path=str(output / f'merge-reconciling-{delivery}-{width}.png'), full_page=True)
         released.set()
         holding.result(5)
         expect(page.get_by_text('1 / 2', exact=True)).to_be_visible()
@@ -95,12 +106,14 @@ def test_merge_receipt_waits_visibly_then_renders_the_saved_edit(live_merge_app,
         expect(page.locator('.merge-count .spinner')).to_be_hidden()
         expect(page.get_by_role('button', name='Apply', exact=True)).to_be_enabled()
         expect(page.locator('#merge-body input[type=checkbox]').first).not_to_be_checked()
+        page.evaluate('''() => Promise.all(document.getAnimations().filter(animation =>
+            Number.isFinite(animation.effect.getComputedTiming().iterations)
+        ).map(animation => animation.finished.catch(() => {})))''')
         page.screenshot(path=str(output / f'merge-saved-{delivery}-{width}.png'), full_page=True)
         assert len(posts) == 1
         if delivery == 'lost-receipt':
             assert receipts == [202]
         draft = case['store'].actions.get_draft(case['ids'])
-        import json
         assert json.loads(draft.params_json)['excluded'] == ['v:v1']
         page.reload()
         expect(page.get_by_text('1 / 2', exact=True)).to_be_visible()

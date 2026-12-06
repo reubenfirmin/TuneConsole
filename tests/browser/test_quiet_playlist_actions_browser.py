@@ -1,6 +1,7 @@
 """Actual playlist actions preserve their controls through quiet GET recovery."""
 import json
 import inspect
+import threading
 from unittest.mock import Mock
 
 import pytest
@@ -9,6 +10,7 @@ from playwright.sync_api import expect
 from tests.browser.quiet_action_support import action_evidence, assert_quiet_action, quiet_actions_app
 from tests.conftest import _track
 from tests.test_quiet_playlist_actions import diagnostic
+from yt_playlist.core.config import AccountConfig
 from yt_playlist.util.action_kinds import ADD_TRACKS
 from yt_playlist.web.background_jobs import BackgroundJobs
 
@@ -70,7 +72,7 @@ def open_action(case, page, operation):
         page.get_by_role('menuitem', name='Find alternate versions', exact=True).click()
         dialog = page.get_by_role('dialog', name='Alternate versions', exact=True)
         expect(dialog.get_by_text('Owned Song (Live)', exact=True)).to_be_visible()
-        dialog.locator('input[name="track"]').check()
+        dialog.locator('input[name="track"]').first.check()
         return url, lambda: dialog.get_by_role('button', name='Add to playlist', exact=True).click()
     page.get_by_role('menuitem', name='Remove from playlist', exact=True).click()
     return url, lambda: page.get_by_role('button', name='Remove', exact=True).click()
@@ -104,14 +106,47 @@ def assert_retained(case, page, operation):
 
 @pytest.mark.parametrize('viewport', [(1024, 768), (1440, 1000), (1920, 1080)])
 def test_alternate_versions_scrolling_list_adds_selected_versions(
-        quiet_actions_app, page, action_evidence, viewport):
+        quiet_actions_app, page, action_evidence, viewport, monkeypatch):
     case = quiet_actions_app
+    # These choice events need one identifiable main account. The general
+    # action fixture deliberately seeds three accounts without brand IDs.
+    case['store'].accounts.replace_accounts([
+        AccountConfig('Main', None, True, account_id=case['main_id'])])
     prepare_playlist(case, 'add-tracks')
     versions = [_track(f'version-{index}', f'Owned Song (Live {index + 1:02})',
                        'Artist & Friends', dur=200 + index)
                 for index in range(14)]
     case['main']._search_results = versions
     case['main']._catalog.update({track['videoId']: track for track in versions})
+    for track in versions:
+        track.pop('duration_seconds')
+    case['main']._song_durations.update({f'version-{index}': 200 + index for index in range(14)})
+    release = threading.Event()
+    active, peak, calls = 0, 0, []
+    lock = threading.Lock()
+    original = case['main'].get_song
+    def delayed_duration(video):
+        nonlocal active, peak
+        with lock:
+            calls.append(video)
+            active += 1
+            peak = max(peak, active)
+        try:
+            release.wait()
+            return original(video)
+        finally:
+            with lock:
+                active -= 1
+    monkeypatch.setattr(case['main'], 'get_song', delayed_duration)
+    try:
+        _alternate_scrolling_workflow(case, page, action_evidence, viewport, release)
+        assert set(calls) == {f'version-{index}' for index in range(14)}
+        assert peak <= 3
+    finally:
+        release.set()
+
+
+def _alternate_scrolling_workflow(case, page, action_evidence, viewport, release):
     page.set_viewport_size({'width': viewport[0], 'height': viewport[1]})
     page.goto(f"{case['base']}/playlist/{case['source']}")
     page.get_by_role('button', name='More actions for Owned Song', exact=True).click()
@@ -121,6 +156,9 @@ def test_alternate_versions_scrolling_list_adds_selected_versions(
     dialog = page.get_by_role('dialog', name='Alternate versions', exact=True)
     results = dialog.locator('.alt-list')
     expect(results.locator('.alt-row')).to_have_count(14)
+    expect(results.locator('.alt-dur').first).to_have_text('-')
+    expect(dialog.get_by_role('button', name='Add to playlist', exact=True)).to_be_enabled()
+    expect(results.get_by_role('link', name='Play', exact=True)).to_have_count(0)
     expect(dialog.get_by_role('button', name='Search again', exact=True)).to_have_count(0)
     expect(results).to_have_css('scrollbar-width', 'thin')
     assert results.evaluate('el => getComputedStyle(el).scrollbarColor') != 'auto'
@@ -135,8 +173,25 @@ def test_alternate_versions_scrolling_list_adds_selected_versions(
     page.wait_for_function("document.querySelector('.alt-list').scrollTop > 0")
     last = results.locator('.alt-row').last
     last.locator('input').check()
-    expect(last.get_by_role('link', name='Play', exact=True)).to_have_attribute(
+    play = last.get_by_role('link', name='Play Owned Song (Live 14)', exact=True)
+    last.locator('.entity-thumbnail').hover()
+    expect(play).to_have_css('opacity', '1')
+    expect(play).to_have_attribute(
         'href', 'https://music.youtube.com/watch?v=version-13')
+    play.focus()
+    expect(play).to_have_css('opacity', '1')
+    page.route('**/play', lambda route: route.fulfill(json={'ok': True}))
+    with page.expect_request('**/play') as played:
+        play.click()
+    assert played.value.post_data_json == {'url': 'https://music.youtube.com/watch?v=version-13'}
+    before = results.evaluate('el => {window.alternateList2068 = el; return el.scrollTop;}')
+    release.set()
+    expect(last.locator('.alt-dur')).to_have_text('3:33')
+    expect(results.locator('.alt-dur').first).to_have_text('3:20')
+    assert results.evaluate('el => el === window.alternateList2068 && el.scrollTop === ' + str(before))
+    expect(results.locator('input[data-video-id="version-0"]')).to_be_checked()
+    expect(last.locator('input')).to_be_checked()
+    assert json.loads(last.locator('input').input_value())['duration'] == 213
     last_box, list_box = last.bounding_box(), results.bounding_box()
     assert last_box['y'] >= list_box['y']
     assert last_box['y'] + last_box['height'] <= list_box['y'] + list_box['height'] + 1
@@ -149,8 +204,86 @@ def test_alternate_versions_scrolling_list_adds_selected_versions(
     saved = case['store'].charts.playlist_tracks_detail(case['source'])
     assert [track['video_id'] for track in saved] == expected
     assert [track['duration'] for track in saved[1:3]] == [200, 213]
+    events = case['store'].player_events.player_events_since(0, kind='alt_version')
+    assert [(event['video_id'], json.loads(event['payload'])) for event in events] == [
+        ('version-0', {'old': 'owned-song', 'new': 'version-0'}),
+        ('version-13', {'old': 'owned-song', 'new': 'version-13'}),
+    ]
+    assert all(event['account_id'] == case['main_id'] and event['playlist_ytm_id'] == 'SOURCE'
+               for event in events)
     page.reload()
     assert page.locator('tr.srow').evaluate_all('(rows) => rows.map(row => row.dataset.vid)') == expected
+    assert_quiet_action(page)
+
+
+def test_alternate_duration_cancels_when_switching_songs(quiet_actions_app, page, monkeypatch):
+    case = quiet_actions_app
+    prepare_playlist(case, 'add-tracks')
+    case['main']._search_results = [_track('old-version', 'Owned Song (Live)', 'Artist', dur=None)]
+    release, started, finished = threading.Event(), threading.Event(), threading.Event()
+    original = case['main'].get_song
+    case['main']._song_durations['new-version'] = 300
+    def get_song(video):
+        if video != 'old-version':
+            return original(video)
+        started.set()
+        try:
+            release.wait()
+            return {'videoDetails': {'videoId': video, 'lengthSeconds': '257'}}
+        finally:
+            finished.set()
+    monkeypatch.setattr(case['main'], 'get_song', get_song)
+    try:
+        open_action(case, page, 'add-tracks')
+        dialog = page.get_by_role('dialog', name='Alternate versions', exact=True)
+        assert started.wait(5)
+        with page.expect_event('requestfailed', predicate=lambda request: '/alternates/duration?' in request.url):
+            dialog.get_by_role('button', name='Cancel', exact=True).click()
+        case['main']._search_results = [_track('new-version', 'Next Song (Live)', 'Artist', dur=None)]
+        page.get_by_role('button', name='More actions for Next Song', exact=True).click()
+        page.get_by_role('menuitem', name='Find alternate versions', exact=True).click()
+        expect(dialog.locator('h3')).to_contain_text('Next Song')
+        expect(dialog.locator('.alt-dur')).to_have_text('5:00')
+        release.set()
+        assert finished.wait(5)
+        expect(dialog.locator('.alt-dur')).to_have_text('5:00')
+        expect(dialog.locator('input[data-video-id="new-version"]')).not_to_be_checked()
+        expect(dialog.locator('input[data-video-id="old-version"]')).to_have_count(0)
+        assert_quiet_action(page)
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize('failure', ['unavailable', 'mismatched', 'malformed'])
+def test_alternate_duration_failure_keeps_other_times_selection_and_add(
+        quiet_actions_app, page, failure):
+    case = quiet_actions_app
+    prepare_playlist(case, 'add-tracks')
+    case['main']._search_results = [
+        _track('owned-live', 'Owned Song (Live)', 'Artist', dur=None),
+        _track('other-version', 'Owned Song (Remix)', 'Artist', dur=None)]
+    case['main']._song_durations.update({'owned-live': 300, 'other-version': 257})
+    def fail_time(route):
+        if failure == 'unavailable':
+            route.fulfill(status=503, body='')
+        elif failure == 'mismatched':
+            route.fulfill(json={'video_id': 'different-video', 'duration': 999})
+        else:
+            route.fulfill(content_type='application/json', body='internal-diagnostic-879: invalid metadata')
+    page.route('**/alternates/duration?video_id=owned-live', fail_time)
+    open_action(case, page, 'add-tracks')
+    dialog = page.get_by_role('dialog', name='Alternate versions', exact=True)
+    first, second = dialog.locator('.alt-row').all()
+    expect(first.locator('.alt-dur')).to_have_text('-')
+    expect(second.locator('.alt-dur')).to_have_text('4:17')
+    expect(first.locator('input')).to_be_checked()
+    second.locator('input').check()
+    dialog.get_by_role('button', name='Add to playlist', exact=True).click()
+    expect(dialog).not_to_be_visible()
+    expected = ['owned-song', 'owned-live', 'other-version', 'next-song']
+    saved = case['store'].charts.playlist_tracks_detail(case['source'])
+    assert [track['video_id'] for track in saved] == expected
+    assert [track['duration'] for track in saved[1:3]] == [300, 257]
     assert_quiet_action(page)
 
 
@@ -198,6 +331,9 @@ def test_completed_real_mutation_with_lost_receipt_is_only_reconciled_with_get(
     # after observing the local commit and GET recovery, then drain it before
     # releasing the fixture's Store.
     ctx = case['app'].state.ctx
+    ctx.work.run_worker('playlist_mirror', BackgroundJobs(ctx)._mirror)
+    assert store.playlists.playback_plan(target) == {'kind': 'local'}
+    # Sending the update and observing it are separate ordinary mirror turns.
     ctx.work.run_worker('playlist_mirror', BackgroundJobs(ctx)._mirror)
     assert store.playlists.playback_plan(target) == {
         'kind': 'provider', 'provider_id': 'SOURCE', 'first_video_id': 'owned-song'}

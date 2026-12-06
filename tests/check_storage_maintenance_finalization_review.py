@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.playback_feedback import drain
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.rec import choice_evidence
 from yt_playlist.rec.rec_worker import RecWorker
 
@@ -66,7 +67,7 @@ def test_scheduled_storage_owners_finish_without_readonly_writes_and_preserve_cu
     try:
         worker.start_ticker()
         assert finished.wait(10), 'The real storage-maintenance dispatch did not finish'
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         after = {kind: store.rec_ledger.evidence().get(kind, identity)
                  for kind, identity in [('opportunity', 'recent-offer'), ('response', 'recent-choice')]}
         progress = {name: {'result': state.result, 'pending': state.pending,

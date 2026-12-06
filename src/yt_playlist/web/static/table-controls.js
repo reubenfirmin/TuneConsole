@@ -3,6 +3,7 @@ function rowSort(pid, editRevision = '') {
   // Numeric when both values parse as numbers, else locale string compare.
   // Also hosts playlist editing dialogs, invoked by the shared song menu.
   let alternateRequest = null;
+  let alternateDurationRequest = null;
   let sourceRequest = null;
   return {
     pid: pid, editRevision, key: '', dir: 1,
@@ -66,11 +67,12 @@ function rowSort(pid, editRevision = '') {
         // Rebind its submit control as well as the restored result inputs.
         this.$nextTick(() => htmx.process(results.closest('[role="dialog"]')));
         this.altHasResults = !!results.querySelector('input[name="track"]');
+        this.fillAlternateDurations(results);
       }
     },
     sortBy(k) {
       if (this.key === k) { this.dir = -this.dir; } else { this.key = k; this.dir = 1; }
-      const tb = this.$refs.body;
+      const tb = this.$refs.body || this.$el.closest('table')?.tBodies[0];
       if (!tb) return;
       Array.from(tb.querySelectorAll('tr.srow'))
         .sort((x, y) => {
@@ -93,6 +95,7 @@ function rowSort(pid, editRevision = '') {
     async findAlternates(vid, title) {
       if (this.altAdding) return;
       alternateRequest?.abort();
+      alternateDurationRequest?.abort();
       const controller = new AbortController();
       alternateRequest = controller;
       const results = document.querySelector('#alt-results');
@@ -133,6 +136,7 @@ function rowSort(pid, editRevision = '') {
         results.replaceChildren(content);
         htmx.process(results);
         this.altHasResults = !!results.querySelector('input[name="track"]');
+        this.fillAlternateDurations(results);
       } catch (error) {
         if (current()) {
           console.debug('[Alternate versions] read unavailable', error);
@@ -151,6 +155,49 @@ function rowSort(pid, editRevision = '') {
     closeAlternates() {
       this.altOpen = false; this.altLoading = false;
       alternateRequest?.abort(); alternateRequest = null;
+      alternateDurationRequest?.abort(); alternateDurationRequest = null;
+    },
+    async fillAlternateDurations(results) {
+      alternateDurationRequest?.abort();
+      const pending = Array.from(results.querySelectorAll('input[name="track"]'))
+        .filter(input => !JSON.parse(input.value).duration);
+      if (!pending.length) return;
+      const controller = new AbortController(), vid = this.altVid;
+      alternateDurationRequest = controller;
+      const current = () => alternateDurationRequest === controller && this.altOpen &&
+        this.altVid === vid && results.isConnected && !controller.signal.aborted;
+      const cancel = () => controller.abort();
+      const timer = setTimeout(cancel, 20000);
+      window.addEventListener('pagehide', cancel, {once: true});
+      window.addEventListener('app-page-leaving', cancel, {once: true});
+      const fill = async () => {
+        while (pending.length && current()) {
+          const input = pending.shift(), track = JSON.parse(input.value);
+          try {
+            const response = await fetch(`/playlist/${this.pid}/alternates/duration?video_id=${encodeURIComponent(track.videoId)}`,
+              {signal: controller.signal});
+            if (!response.ok) continue;
+            const data = await response.json();
+            if (!current() || !input.isConnected) return;
+            if (data.video_id !== track.videoId || !Number.isInteger(data.duration) || data.duration <= 0) continue;
+            const value = JSON.stringify({...track, duration: data.duration});
+            input.value = value;
+            input.setAttribute('value', value);
+            input.closest('.alt-row').querySelector('.alt-dur').textContent =
+              `${Math.floor(data.duration / 60)}:${String(data.duration % 60).padStart(2, '0')}`;
+          } catch (error) {
+            if (current()) console.debug('[Alternate versions] duration unavailable', error);
+          }
+        }
+      };
+      try {
+        await Promise.all(Array.from({length: Math.min(3, pending.length)}, fill));
+      } finally {
+        clearTimeout(timer);
+        window.removeEventListener('pagehide', cancel);
+        window.removeEventListener('app-page-leaving', cancel);
+        if (alternateDurationRequest === controller) alternateDurationRequest = null;
+      }
     },
 
     // The source picker edits the saved occurrence. A source ID used by an

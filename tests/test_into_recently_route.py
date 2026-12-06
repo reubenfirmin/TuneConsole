@@ -178,8 +178,8 @@ def test_story_artist_songs_follow_recent_identity_when_the_display_name_is_ambi
         extra = catalog_writes.upsert(store.conn, 'catalog-only', 'Scored outside Library', 'Band',
                                       artist_browse_id='UC_heard', library=False)
         store.conn.execute(
-            "INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,inputs_version) "
-            "SELECT recording_id,'relax',.9,1,'heuristic','fixture' FROM track_sources WHERE id=?", (extra,))
+            "INSERT INTO recording_vibes(recording_id,vibe,score,support,source) "
+            "SELECT recording_id,'relax',.9,1,'heuristic' FROM track_sources WHERE id=?", (extra,))
     assert store.artists.resolve('Band') is None
     _heard(store, 'heard-act')
     monkeypatch.setattr(transient, 'facet_leans', lambda *a: {'artist:Band': 1})

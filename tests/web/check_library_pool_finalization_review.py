@@ -12,11 +12,13 @@ import pytest
 from tests.recommendation_support import publish_bundles, seed_library_favorites
 from yt_playlist.core.store import Store
 from yt_playlist.core.worker_coordinator import require_compute_phase
+from yt_playlist.library import pool_composition
 from yt_playlist.rec import home_cards, library_pool_inputs, taste_analysis
 from yt_playlist.web.app import create_app
 
 
-@pytest.mark.parametrize('entry', ['wheelhouse', 'explore', 'comfort', 'temporal', 'empty-comfort'])
+@pytest.mark.parametrize('entry', ['wheelhouse', 'explore', 'comfort', 'temporal', 'empty-comfort',
+                                 'retained-comfort'])
 def test_normal_library_pool_job_retains_scoped_output_and_live_feedback(
         file_backed_store, monkeypatch, record_property, caplog, entry):
     store = file_backed_store
@@ -61,10 +63,24 @@ def test_normal_library_pool_job_retains_scoped_output_and_live_feedback(
     jazz_family, rock_family = axes['Jazz'][0], axes['Rock'][0]
     record_property('initial_prepared_genre_options', summary['genre_options'])
     assert {jazz_family, rock_family} <= {row['family'] for row in summary['genre_options']}
-    lane = 'comfort' if entry == 'empty-comfort' else entry
+    empty = entry in ('empty-comfort', 'retained-comfort')
+    lane = 'comfort' if empty else entry
     parameters = {'lane': lane, 'epoch': home_cards._epoch(store, 'cards'),
                   'include_genres': [jazz_family], 'avoid_genres': [rock_family]}
     excluded = [subjects[2]['key']]
+    previous = None
+    if entry == 'retained-comfort':
+        pool_composition.library(store).prepare(now, parameters)
+        previous = store.recommendations.clicked_pool('home_pool:comfort')
+        assert previous and len(library_pool_inputs.pick(store, now, parameters, excluded)) >= 4
+        # Calculate against metadata that no longer matches Jazz. Restore it
+        # after calculation so the previous list is usable again at completion.
+        for track in entries[:20]:
+            store.tracks.set_track_genre(track, 'Rock')
+    if empty:
+        store.rec_proposals.put_proposals('home_genre_request', {
+            'epoch': parameters['epoch'], 'include_genres': parameters['include_genres'],
+            'avoid_genres': parameters['avoid_genres']}, now)
     app = create_app(store, dict, now_fn=lambda: now, background_work=False)
     work = app.state.ctx.work
     writer, calculate, finalize = store.conn, library_pool_inputs._calculate, work.coordinator.finalize
@@ -78,6 +94,12 @@ def test_normal_library_pool_job_retains_scoped_output_and_live_feedback(
     def observed_calculate(reader, *args, **kwargs):
         require_compute_phase()
         rows = calculate(reader, *args, **kwargs)
+        if entry == 'retained-comfort' and not calculations:
+            assert rows == []
+            def restore_genres():
+                for track in entries[:20]:
+                    store.tracks.set_track_genre(track, 'Jazz')
+            work.command(restore_genres)
         calculations.append({'phase': phase('Library calculation'),
             'independent_reader': reader._read_only and reader.conn is not writer, 'tracks': rows})
         return rows
@@ -118,7 +140,7 @@ def test_normal_library_pool_job_retains_scoped_output_and_live_feedback(
         record_property('explicit_publications', publications)
         record_property('saved_clicked_pool', saved)
         record_property('worker_exceptions', errors)
-        if entry == 'empty-comfort':
+        if empty:
             record_property('empty_status_fragment', status.text)
         assert status.status_code == 200, status.text
         assert job.done and job.error is None, (job.error, errors)
@@ -127,10 +149,36 @@ def test_normal_library_pool_job_retains_scoped_output_and_live_feedback(
         assert turns and all(row[1:3] == (1, True) for row in turns)
         assert all(row[1:3] == (0, True) for row in publications)
         assert not errors, errors
-        if entry == 'empty-comfort':
-            assert calculations[0]['tracks'] == [] and saved is None
+        if empty:
+            assert calculations[0]['tracks'] == [] and saved == previous
+            assert job.result == {'empty': True}
             assert 'Not enough matching songs in your library.' in status.text
             assert 'hx-trigger="every 2s"' not in status.text
+            board = http.get('/home/cards')
+            record_property('empty_board_fragment', board.text)
+            assert board.status_code == 200
+            comfort = re.search(r'<section\b[^>]*id="gen-comfort".*?</section>', board.text, re.S)
+            assert comfort and 'Not enough matching songs in your library.' in comfort[0], board.text
+            assert 'hx-trigger="every 2s"' not in comfort[0]
+            assert 'data-tracks=' not in comfort[0]
+            reopened = Store.open_current(store._db_path)
+            try:
+                assert reopened.recommendations.clicked_pool('home_pool:comfort') == previous
+            finally:
+                reopened.conn.close()
+            if previous:
+                assert len(library_pool_inputs.pick(store, now, parameters, excluded)) >= 4
+                retry = http.post('/home/library-pool', data={**parameters,
+                    'exclude_keys': json.dumps(excluded)})
+                assert retry.status_code == 200 and work.wait(10)
+                retry_job = app.state.ctx.jobs.latest('library_pool', parameters)
+                assert retry_job is not job and retry_job.done and retry_job.error is None
+                assert retry_job.result == {'empty': False}
+                completed = http.get(f'/home/library-pool/{retry_job.id}')
+                assert completed.status_code == 200 and 'data-tracks=' in completed.text
+                assert 'Not enough matching songs in your library.' not in completed.text
+                record_property('retry_job_result', retry_job.result)
+                record_property('retry_status_fragment', completed.text)
             return
         match = re.search(r"data-tracks='([^']*)'", status.text)
         assert match, status.text

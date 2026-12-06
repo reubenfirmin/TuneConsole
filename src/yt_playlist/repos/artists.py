@@ -284,6 +284,23 @@ class ArtistRepo(Repo):
         return {r[0] for r in self.conn.execute('SELECT DISTINCT name FROM artists')}
 
     @synchronized
+    def album_navigation_credits(self, browse_ids):
+        """Ordered credits for the exact albums on an index, in bounded reads."""
+        values = list(dict.fromkeys(browse for browse in browse_ids if browse))
+        result = {browse: [] for browse in values}
+        for offset in range(0, len(values), 400):
+            batch = values[offset:offset + 400]
+            placeholders = ','.join('?' for _ in batch)
+            for row in self.conn.execute(
+                    'SELECT p.provider_id,aa.artist_id,aa.credit,a.name '
+                    'FROM album_provider_ids p JOIN album_artists aa ON aa.album_id=p.album_id '
+                    'JOIN artists a ON a.id=aa.artist_id '
+                    f"WHERE p.provider='youtube' AND p.provider_id IN ({placeholders}) "
+                    'ORDER BY p.provider_id,aa.position', batch):
+                result[row['provider_id']].append(dict(row))
+        return result
+
+    @synchronized
     def album_credits(self, browse_id):
         # Provider aliases belong to one artist, not additional credit positions.
         # Keep their lookup scalar so identity grooming cannot multiply credits.

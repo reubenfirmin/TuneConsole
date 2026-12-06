@@ -6,7 +6,7 @@ recording when the shared player dispatches it.
 """
 from datetime import date
 from contextlib import nullcontext
-from copy import copy, deepcopy
+from copy import deepcopy
 from uuid import uuid4
 import logging
 import json
@@ -15,16 +15,20 @@ from yt_playlist.core.music_api_contract import PlayMusic, TrackSelection
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library.recording_playlists import save_generated
 from yt_playlist.library.playback_sources import playlist_sources
+from yt_playlist.library.playback_context import actual_entry, matching_occurrence, observation
 from yt_playlist.library.playlist_metadata import versioned_title
-from yt_playlist.rec import choice_evidence, radio_tuning
+from yt_playlist.rec import choice_evidence, radio_tuning, radio_rotation
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_startup import eligible_seeds
 from yt_playlist.web.radio_projection import history_tracks, upcoming_tracks
-from yt_playlist.web.radio_playlist_io import PlaylistPending
 from yt_playlist.web.radio_state import Phase, Session
 
 logger = logging.getLogger(__name__)
+
+
+class PlaylistPending(Exception):
+    """The app's reader worker has not saved the next occurrence yet."""
 
 
 class RecordingRadioPlayback:
@@ -34,15 +38,7 @@ class RecordingRadioPlayback:
         self.dispatch_update = dispatch_update
         self.operation = operation
 
-    def seed_entry(self, seed_key=None, *, video_id=None, menu_id=None):
-        """Resolve only the selected recording's audio, without preparing a session.
-
-        Playback comes FIRST: the shared player must confirm this seed playing
-        before start() saves a playlist, reads the version graph, creates a
-        YouTube mirror, or loads any recommendation inputs. A known song does
-        not need any of that work to play. Keep this boundary even when those
-        operations appear cheap on an already prepared test library.
-        """
+    def resolve_seed(self, seed_key=None, *, video_id=None, menu_id=None):
         seed = (self.store.radio_catalog.recording_details([seed_key]).get(seed_key) if seed_key else
                 self.store.radio_catalog.details([video_id]).get(video_id) if video_id else None)
         if seed is None:
@@ -50,6 +46,34 @@ class RecordingRadioPlayback:
         seeds = eligible_seeds(self.store, [seed], self.now_fn(), automatic=bool(menu_id))
         if not seeds:
             raise ValueError('Choose a currently playable On Air song.')
+        return seeds[0]
+
+    def seed_title(self, local_date=None):
+        day = date.fromisoformat(local_date) if local_date else date.fromtimestamp(self.now_fn())
+        return versioned_title(self.store, f'Radio Session · {day.isoformat()}')
+
+    def save_seed_playlist(self, seed_key=None, *, video_id=None, menu_id=None):
+        """Save the clicked recording as the session's one-song ordinary playlist.
+
+        Runs on the coordinator. The later launch adopts this exact playlist
+        instead of saving another one, so a seed has one local and one provider
+        playlist from the first navigation onward.
+        """
+        seed = self.resolve_seed(seed_key, video_id=video_id, menu_id=menu_id)
+        pid = save_generated(self.store, self.music(), self.seed_title(), [seed], now=self.now_fn())
+        saved = self.store.playlists.device_playlist(pid)
+        return {'playlist_id': pid, 'occurrence_id': saved['entries'][0]['id'],
+                'recording_id': seed['recording_id']}
+
+    def seed_entry(self, seed_key=None, *, video_id=None, menu_id=None):
+        """Resolve only the selected recording's audio, without preparing a session.
+
+        Dispatch comes FIRST: resolve the known song and send Play without
+        awaiting a saved playlist, version graph or recommendation inputs.
+        Preparation then runs independently in its worker. It must never wait
+        for a playing report or extension completion; commands are one-way.
+        """
+        seed = self.resolve_seed(seed_key, video_id=video_id, menu_id=menu_id)
         api = self.music()
         # Use the same recording/source policy as the eventual ordinary On Air
         # occurrence. No catalog-wide version policy or playlist is needed.
@@ -58,12 +82,26 @@ class RecordingRadioPlayback:
         entry = api.select(TrackSelection(track_id=seed['recording_id']), sources=sources)[2]
         return {**entry, 'recordingKey': seed['key'], 'generated': True}
 
+    def _adoptable_seed_playlist(self, playlist_id, seeds):
+        """The seed's own one-song playlist, only while it still is exactly that."""
+        if type(playlist_id) is not int or len(seeds) != 1:
+            return None
+        saved = self.store.playlists.device_playlist(playlist_id)
+        if (not saved or len(saved['entries']) != 1
+                or saved['entries'][0]['recording_id'] != seeds[0].get('recording_id')):
+            return None
+        playlist = self.store.playlists.get_playlist(playlist_id)
+        if playlist is None:
+            return None
+        return {'id': playlist_id, 'title': playlist.title}
+
     def start(self, seed_key=None, *, video_id=None, playlist_id=None, menu_id=None, local_date=None,
-              seed_started=False):
+              seed_started=False, adopt_playlist_id=None):
         from yt_playlist.rec.radio_restored import RestoredCandidates
 
-        # Save the known seed without loading recommendation inputs. Its first
-        # playing acknowledgement starts successor and stream preparation.
+        # Save the known seed without loading recommendation inputs. The launch
+        # job schedules successors and streams after publication, independently
+        # of YouTube output or whether the HTTP response reaches the browser.
         candidates = RestoredCandidates(self.store, self.now_fn, {}, RadioCandidates, initial_queue=True)
         try:
             if playlist_id is not None:
@@ -78,21 +116,34 @@ class RecordingRadioPlayback:
                                        automatic=seed is None or bool(menu_id) and not seed_started)
             if not seeds:
                 raise ValueError('Choose a currently playable On Air song.')
+            # Charge the seed's allocation when we issue the app queue, just
+            # like each successor. Read only these requested recordings: cold
+            # launch must not wait for the full recommendation model. Later
+            # listens can change novelty facts, never this issued allocation.
+            facts = self.store.radio_catalog.rotation_facts([track['key'] for track in seeds])
+            for track in seeds:
+                track.update(radio_rotation.metadata(facts.get(track['key'])))
+                radio_rotation.issue(track)
             candidates.retain(seeds)
             day = date.fromisoformat(local_date) if local_date else date.fromtimestamp(self.now_fn())
             title = versioned_title(self.store, f'Radio Session · {day.isoformat()}')
+            adopted = self._adoptable_seed_playlist(adopt_playlist_id, seeds) if playlist_id is None else None
+            if adopted is not None:
+                title = adopted['title']
             s = Session(None, candidates, None, title, app_owned=True, phase=Phase.PLAYING)
             s.started_at, s.tracks, s.selected = self.now_fn(), list(seeds), list(seeds)
-            s.local_id = (self.music().copy_playlist([playlist_id], title, generated=True)['pid'] if playlist_id is not None
+            # An adopted seed playlist already exists locally and in YouTube.
+            # Never save or create a second one for the same launch.
+            s.local_id = (adopted['id'] if adopted is not None else
+                          self.music().copy_playlist([playlist_id], title, generated=True)['pid'] if playlist_id is not None
                           else save_generated(self.store, self.music(), title, seeds, now=self.now_fn()))
             if playlist_id is not None:
                 self.reconcile(s)
             s.directions = RadioDirections(candidates, seeds[0])
             s.choices[seeds[0]['key']] = {'id': uuid4().hex,
                 'option_id': seeds[0].get('video_id') or seeds[0]['key'], 'menu_id': menu_id or 'direct'}
-            # A dispatch request is not a listen. The player reports the saved
-            # occurrence after audio starts; common listening capture owns plays.
-            s.playback_confirmed = True
+            # A dispatch request is not a listen. Common listening capture owns
+            # plays; its reports do not authorize launch or preparation work.
             return s
         except BaseException:
             candidates.close()
@@ -153,12 +204,22 @@ class RecordingRadioPlayback:
             raise ValueError('Radio playback occurrence is no longer current')
         return index
 
-    def observe(self, s, occurrence_id, *, prepare=True):
-        index = self._index(s, occurrence_id)
+    def rotate(self, s, occurrence_id, *, index=None):
+        """Move the app-owned playing slot, independently of provider output.
+
+        The shared playlist controller owns occurrence rotation for both local
+        and YouTube audio. Its generic queue event calls this domain operation;
+        a YouTube report must never call it directly or confirm its completion.
+        ``heard`` here is the session's queue timeline, not the listening ledger.
+        Actual listening evidence remains owned by common playback capture.
+        """
+        # The controller resolves membership before taking its state lock.
+        # Direct domain callers can resolve the same occurrence themselves.
+        index = self._index(s, occurrence_id) if index is None else index
+        if s.selected_occurrence_id == occurrence_id:
+            s.selected_occurrence_id = None
         s.tracks[index].pop('unplayed', None)
         if index != s.position:
-            first_seed_report = s.position < 0 and index == 0
-            seed_menu_ready = first_seed_report and any(s.directions.slots)
             track = s.tracks[index]
             s.position, s.furthest = index, max(s.furthest, index)
             s.heard.append(track)
@@ -168,11 +229,6 @@ class RecordingRadioPlayback:
             # single count used by expiry, live status and saved views.
             if len(s.heard) > 1:
                 s.transition += 1
-            # A menu already planned from this seed is still current at its
-            # first playback report. If planning is underway, the worker sees
-            # the changed history and retries its one unpublished snapshot.
-            if prepare and not seed_menu_ready:
-                self.schedule_directions(s)
         return index
 
     def advance(self, s, occurrence_id, *, unplayed=False):
@@ -183,14 +239,9 @@ class RecordingRadioPlayback:
             # listen from crossing it. The existing checkpoint retains this.
             if not any(heard['key'] == track['key'] for heard in s.heard):
                 track['unplayed'] = True
-        elif index >= s.position:
-            # A late repeated end for a prior occurrence cannot rewind the
-            # current song or insert that old song into heard history again.
-            index = self.observe(s, occurrence_id)
         if index + 1 < len(s.tracks):
-            # Playback uses the committed successor first. Its playing report
-            # replenishes the window; neither feedback nor picking belongs on
-            # this transition's critical path, including after restart.
+            # Serving an entry does not rotate the playing slot. The shared
+            # queue owns that event after adopting its next occurrence.
             return self.entries(s, position=index + 1, count=1)
         if s.exhausted:
             return []
@@ -236,9 +287,13 @@ class RecordingRadioPlayback:
 
     @staticmethod
     def _selection_state(s):
-        return (tuple(track['key'] for track in s.tracks), s.position, s.candidates,
-                s.directions.menu_id if s.directions else None,
-                s.directions.active if s.directions else None)
+        active = s.directions.active if s.directions else None
+        branch = s.directions.slots[active] if active is not None else None
+        # Advancing the sounding occurrence or replacing another stream does
+        # not invalidate a useful choice for this same saved tail. An explicit
+        # stream/source change still changes this concrete selection identity.
+        return (tuple(track['key'] for track in s.tracks), s.candidates,
+                active, branch['id'] if branch else None)
 
     @finalizer
     def _append_prepared(self, s, track, previous, versions):
@@ -253,12 +308,18 @@ class RecordingRadioPlayback:
             s.tracks.append(track)
             s.selected = list(s.tracks)
             s.exhausted = False
+            if self.dispatch_update is not None:
+                self.dispatch_update(s)
             return True
 
     def select(self, s, proposal_id, menu_id, recording_key=None):
         slot, branch = s.directions.find(proposal_id)
         if menu_id != s.directions.menu_id or branch is None:
             return {'ok': False, 'stale': True}
+        if recording_key is None and slot == s.directions.active:
+            # Clicking the selected heading makes no new stream choice. Keep
+            # its saved tail and any already admitted tuning request intact.
+            return {'ok': True, 'unchanged': True}
         tracks = upcoming_tracks(branch['tracks'], history_tracks(s.tracks, s.heard, s.position, s.furthest),
                                  s.tracks[max(0, s.furthest) + 1:],
                                  excluded={t['key'] for t in s.tracks if t.get('unplayed')})
@@ -285,12 +346,19 @@ class RecordingRadioPlayback:
         # occurrence and source policy as every other playlist play.
         if not stream and queued is not None:
             # The saved tail is authoritative, including deliberate repeats and
-            # source pins. Its playing acknowledgement replenishes it normally.
-            return {'ok': True, 'entries': self.entries(s, position=queued, count=1)}
+            # source pins. App queue rotation replenishes it normally.
+            entries = self.entries(s, position=queued, count=1)
+            s.selected_occurrence_id = entries[0]['occurrenceId']
+            return {'ok': True, 'entries': entries}
         result = self.music().add_recording(s.local_id, TrackSelection(track_id=track['recording_id']))
         if result['added']:
             s.tracks.append(track)
         s.selected = list(s.tracks)
+        selected = self.entries(s, position=len(s.tracks) - 1, count=1)
+        if not stream:
+            s.selected_occurrence_id = selected[0]['occurrenceId']
+        if self.dispatch_update is not None:
+            self.dispatch_update(s)
         # The selected head is already saved. Replenishment belongs to the
         # reader worker, after the foreground selection releases its lock.
         # Calling fill_forward here would reacquire that lock and perform
@@ -301,53 +369,61 @@ class RecordingRadioPlayback:
             # recording before ordinary exploration can choose another song.
             # The current occurrence and its audio remain untouched.
             return {'ok': True}
-        position = next(i for i, saved in enumerate(s.tracks) if saved['key'] == recording_key)
-        return {'ok': True, 'entries': self.entries(s, position=position, count=1)}
+        return {'ok': True, 'entries': selected}
 
-    def tune(self, s, values):
+    def prepare_tuning(self, s, values):
+        """Prepare controls on a reader; each stream computes its own new output."""
         values = radio_tuning.controls(values)
         previous = s.candidates
         if values == previous.tuning:
-            return
+            return None
         candidates = previous.for_tuning(values)
         shared_publication = candidates is not None
         if candidates is None:
             candidates = RadioCandidates(self.store, self.now_fn(), values)
         try:
             candidates.retain(s.tracks)
-            planned = copy(s)
-            planned.tracks = s.tracks[:max(0, s.position) + 1]
-            planned.selected = list(planned.tracks)
-            planned.candidates = candidates
-            planned.directions = s.directions.snapshot()
-            planned.directions.candidates = candidates
-            if values['energy'] != previous.tuning['energy'] or planned.directions.energy_start is None:
-                planned.directions.energy_start = len(s.heard)
-            self.policy.update_directions(planned.candidate_view(), planned.history_view(), force=True)
-            self._discard_future(s)
-            s.candidates, s.directions = candidates, planned.directions
+            return previous, candidates, shared_publication
         except BaseException:
             if not shared_publication:
                 candidates.close()
             raise
+
+    def apply_tuning(self, s, prepared):
+        """Publish prepared controls while retaining current playback and history.
+
+        Snapshot at adoption rather than before calculation: audio can advance
+        while a model loads. Independent stream jobs replace their previews
+        afterward; no all-stream calculation belongs in this writer operation.
+        """
+        previous, candidates, shared_publication = prepared
+        directions = s.directions.snapshot()
+        directions.candidates = candidates
+        if candidates.tuning['energy'] != previous.tuning['energy'] or directions.energy_start is None:
+            directions.energy_start = len(s.heard)
+        self._discard_future(s, preserve_selection=True)
+        candidates.retain(s.tracks)
+        s.candidates, s.directions = candidates, directions
         # A tuning copy shares the publication's retain marker with its owner.
         # An independently loaded replacement owns a different publication.
-        if not shared_publication:
-            previous.close()
-        self.schedule_directions(s)
+        return previous if not shared_publication else None
 
-    def _discard_future(self, s):
+    def _discard_future(self, s, *, preserve_selection=False):
         """Explicit changes keep heard songs and the current occurrence intact."""
         end = max(0, s.position)
+        playlist = self.store.playlists.device_playlist(s.local_id)
+        if preserve_selection and s.selected_occurrence_id is not None:
+            # The listener already chose this exact occurrence. Tuning may run
+            # before the generic queue event, including after restart. Preserve
+            # that saved prefix without pretending playback has rotated.
+            chosen = next((i for i, row in enumerate(playlist['entries'])
+                           if row['id'] == s.selected_occurrence_id), None)
+            if chosen is not None:
+                end = max(end, chosen)
+        elif not preserve_selection:
+            s.selected_occurrence_id = None
         if end + 1 >= len(s.tracks):
             return
-        # Dispatch before replacing the old future, without waiting for a
-        # receipt. The companion handles the boundary independently. A delayed
-        # or disconnected extension cannot veto the listener's selection;
-        # observed playback is reconciled even if the old successor starts.
-        if self.dispatch_update is not None:
-            self.dispatch_update(s)
-        playlist = self.store.playlists.device_playlist(s.local_id)
         mirror = self.store.playlists.mirror_state(s.local_id)
         if mirror and mirror['mirror_baseline']:
             confirmed = json.loads(mirror['mirror_baseline']).get('items', [])
@@ -374,6 +450,8 @@ class RecordingRadioPlayback:
                                                   occurrence=playlist['entries'][end]['id'])
         s.tracks = s.tracks[:end + 1]
         s.selected = list(s.tracks)
+        if self.dispatch_update is not None:
+            self.dispatch_update(s)
 
     def retired_occurrence(self, s, playing, account):
         """Identify actual output in a confirmed tail superseded by a choice.
@@ -393,56 +471,38 @@ class RecordingRadioPlayback:
                 continue
             for item in state.get('occurrences', ()):
                 entry = item['entry']
-                if (entry['occurrenceId'] not in present
-                        and entry.get('videoId') == playing.get('video_id')
+                match = matching_occurrence([{'id': entry['occurrenceId'],
+                    'recording_id': entry.get('recordingId'), 'video_id': entry.get('videoId'),
+                    'title': entry.get('title'), 'artist': entry.get('artist')}], playing, self.store.tracks)
+                if (entry['occurrenceId'] not in present and match is not None
                         and (index is None or index == item['index'])):
                     candidates[entry['occurrenceId']] = item
-        return next(iter(candidates.values())) if len(candidates) == 1 else None
+        if len(candidates) == 1:
+            item = next(iter(candidates.values()))
+            return {**item, 'entry': actual_entry(item['entry'], playing, self.store.tracks)}
+        return None
 
     def owns_output(self, s, playing, account):
         mirror = self.store.playlists.mirror_state(s.local_id)
-        return bool(mirror and account == mirror['account_id'] and
-            (playing.get('playlist_ytm_id') or '').removeprefix('RDAMPL') == mirror['provider_playlist_id'])
+        if not mirror or account != mirror['account_id']:
+            return False
+        # The retained document context is a candidate, not evidence that an
+        # unrelated actual song belongs here. observed_entry performs that check.
+        context = playing.get('playlist_context') or playing.get('playlistContext')
+        return bool(observation(playing)['playlist'].removeprefix('RDAMPL') == mirror['provider_playlist_id']
+                    or context == mirror.get('playlist_scope_id')
+                    or context == mirror['provider_playlist_id'])
 
     def observed_entry(self, s, playing, account):
         """Resolve actual output without requiring publication of our intent."""
         if not self.owns_output(s, playing, account):
             return None
         playlist = self.store.playlists.device_playlist(s.local_id)
-        matches = [(index, item) for index, item in enumerate(playlist['entries'])
-                   if item['primary_video_id'] == playing.get('video_id')]
-        if len(matches) > 1:
-            matches = [(index, item) for index, item in matches
-                       if index == (playing.get('queue_item') or {}).get('index')]
-        if len(matches) != 1:
+        if playlist is None:
             return None
-        index, _ = matches[0]
+        match = matching_occurrence(playlist['entries'], playing, self.store.tracks)
+        if match is None:
+            return None
+        index = next(i for i, item in enumerate(playlist['entries']) if item['id'] == match['id'])
         entry = self.entries(s, position=index, count=1)[0]
-        return {**entry, 'source': 'youtube', 'videoId': playing['video_id']}
-
-    def adopt_output(self, s, playing):
-        """Insert the heard recording before the still-selected future.
-
-        This runs on the frontend writer. It is reconciliation of actual audio,
-        never a command to play, and never treats our planned stream as truth.
-        """
-        video = playing['video_id']
-        source = self.store.tracks.observe_track_entry(video, playing.get('title') or video,
-            playing.get('artist') or '', thumbnail=playing.get('thumbnail'), now=self.now_fn())
-        recording = self.store.tracks.recording_for_source(video)
-        playlist = self.store.playlists.device_playlist(s.local_id)
-        self.store.playlists.edit_device_playlist(s.local_id, playlist['content_hash'], 'insert_after',
-            occurrence=playlist['entries'][max(0, s.position)]['id'],
-            added=[(source, recording, None, None, source)])
-        self.reconcile(s)
-        return self.entries(s, position=max(0, s.position) + 1, count=1)[0]
-
-    def restore_native_occurrence(self, s, occurrence_id, playing, account):
-        retired = self.retired_occurrence(s, playing, account)
-        if retired is None or retired['entry']['occurrenceId'] != occurrence_id:
-            return False
-        playlist = self.store.playlists.device_playlist(s.local_id)
-        self.store.playlists.edit_device_playlist(s.local_id, playlist['content_hash'], 'restore_after',
-            occurrence=playlist['entries'][max(0, s.position)]['id'], added=[retired['item']])
-        self.reconcile(s)
-        return True
+        return actual_entry(entry, playing, self.store.tracks)

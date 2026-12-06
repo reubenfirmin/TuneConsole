@@ -76,9 +76,12 @@ class ModelCollection:
     def __init__(self, root, cursor):
         self.root, self.cursor = root, cursor
 
-    def generations(self, limit):
+    def generations(self, limit, *, state=None):
+        self.cursor.finished = False
         for _ in range(limit):
             path = self.cursor.next()
+            if self.cursor.finished:
+                return
             if path is not None and path.stem.isdecimal():
                 identity = int(path.stem)
                 if identity > 0 and path.relative_to(self.root) == relative(identity):
@@ -87,12 +90,15 @@ class ModelCollection:
             if (path is not None and path.suffix == '.json' and _DIGEST.fullmatch(path.stem)
                     and path.relative_to(self.root) == relative(path.stem)):
                 yield path.stem
+        if state is not None and not self.cursor.finished:
+            state['more'] = True
 
     def created_at(self, generation):
-        return fao.read(self.root / relative(generation)).info.ctime_ns / 1e9
+        return fao.read(self.root / relative(generation)).info.mtime_ns / 1e9
 
     def remove(self, generation):
-        fao.delete(self.root / relative(generation))
+        path = self.root / relative(generation)
+        return bool(fao.delete(path, missing_ok=True)) or not path.exists()
 
     def save(self):
         self.cursor.save()
@@ -136,11 +142,16 @@ def read(root, generation, file_id=None):
                        or not math.isfinite(row['score']) or not 0 <= row['score'] <= 1
                        or not math.isfinite(row['support']) or not 0 < row['support'] <= 1
                        or any(not isinstance(row[key], str) or not row[key]
-                              for key in ('source','version','input_digest'))
+                              for key in ('source','input_digest'))
                        for row in rows)):
             raise ValueError('Invalid shared training manifest')
     except (KeyError, TypeError, ValueError) as exc:
         raise fao.CorruptFile('Invalid shared vibe generation') from exc
+    # The digest verifies the original bytes. Retired score labels do not
+    # describe the measurement and need no historical file conversion.
+    for item in rows:
+        item.pop('version', None)
+        item['source'] = item['source'].split('/', 1)[0]
     return value
 
 

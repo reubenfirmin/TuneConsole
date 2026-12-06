@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.rec import access
+from yt_playlist.core.worker_coordinator import INTERACTIVE
 from yt_playlist.web.context import Ctx
 from yt_playlist.web.artist_links import radio_navigation
 
@@ -40,7 +41,9 @@ async def launch_radio(ctx, data):
         # A submitted launch remains owned while its work drains, including
         # when the requesting client disconnects.
         with ownership:
-            return await ctx.radio.work.to_thread(commands.start, data, intent, launch)
+            prepared = ctx.radio.work.start_worker(commands.start,
+                args=(data, intent, launch), worker='radio_launch', priority=INTERACTIVE)
+            return await asyncio.wrap_future(prepared)
 
     with ExitStack() as ownership:
         intent, launch = ownership.enter_context(commands.admit_start(data))
@@ -91,6 +94,14 @@ def build(ctx):
         radio.prepare()
         return present(radio.state())
 
+    @router.get('/radio/launch/{launch_id}')
+    def launch_status(launch_id: str):
+        # Reconcile only the admitted application job. This read cannot start
+        # playback, schedule preparation, or wait for extension observations.
+        if not 1 <= len(launch_id) <= 64:
+            return {'launch_id': launch_id, 'pending': False, 'ok': False, 'unknown': True}
+        return present(radio.launch_result(launch_id))
+
     @router.get("/radio/seeds")
     def seeds():
         requested_at = time.monotonic()
@@ -109,12 +120,12 @@ def build(ctx):
                                        advance=True, unplayed=data.unplayed, unplayed_reason=data.unplayed_reason)
         return result
 
-    @router.post('/radio/playing')
-    async def playing(data: PlaybackOccurrence, request: Request):
-        logger.info('Radio playing reported: episode=%s occurrence=%s client=%r',
-                    data.episode_id, data.occurrence_id,
-                    request.headers.get('x-playback-client', 'unreported')[:200])
-        return await playback_command(radio.recording_transition, data.episode_id, data.occurrence_id)
+    @router.post('/radio/rotate')
+    async def rotate(data: PlaybackOccurrence):
+        # This is the app queue's playing-slot event, not a YouTube command
+        # acknowledgement. Initial preparation starts with the launch itself;
+        # rotation only advances that existing queue and schedules its refill.
+        return await playback_command(radio.rotate_recording, data.episode_id, data.occurrence_id)
 
     @router.get("/radio/playlist")
     def playlist(request: Request):
@@ -130,12 +141,7 @@ def build(ctx):
             if not isinstance(data.get('episode_id'), str):
                 return {'ok': False}
             return await present_command(radio.recording_resume, data['playlist_id'], data['episode_id'], data['position'])
-        fields = ('playlist_id', 'video_id', 'episode_id')
-        if any(not isinstance(data.get(key), str) or not data[key] for key in fields):
-            return {'ok': False}
-        intent = Ctx.radio_commands(ctx).admit_resume()
-        return await radio.work.to_thread(radio.resume_playback,
-            data['playlist_id'], data['video_id'], data['episode_id'], intent=intent)
+        return {'ok': False}
 
     @router.post("/radio/start")
     async def start(request: Request):
@@ -151,6 +157,9 @@ def build(ctx):
         if data.get('launch_id') is not None and not 1 <= len(data['launch_id']) <= 64:
             return {"ok": False, "reason": "Invalid Radio Session request."}
         if data.get('seed_playback_id') is not None and not 1 <= len(data['seed_playback_id']) <= 64:
+            return {"ok": False, "reason": "Invalid Radio Session request."}
+        seed_playlist = data.get('seed_playlist_id')
+        if seed_playlist is not None and (type(seed_playlist) is not int or not 0 < seed_playlist < 2**63):
             return {"ok": False, "reason": "Invalid Radio Session request."}
         playlist_id = data.get("playlist_id")
         if playlist_id is not None and (type(playlist_id) is not int or not 0 < playlist_id < 2**63
@@ -168,8 +177,9 @@ def build(ctx):
 
     @router.post('/radio/seed')
     async def seed(data: SeedPlayback):
-        # The browser plays this exact recording BEFORE calling /radio/start.
-        # Never move session saving, version scans or mirror work into here.
+        # Dispatch this recording, then start preparation independently. No
+        # output/playing acknowledgement gates the application launch job.
+        # Session saving, version scans and mirror work stay in its worker.
         try:
             return await playback_command(Ctx.radio_commands(ctx).seed, data.model_dump())
         except access.AccessDenied as exc:
@@ -216,7 +226,12 @@ def build(ctx):
         logger.info("Radio tuning requested: serial=%d values=%s client=%r", serial, values,
                     request.headers.get('x-radio-tuning-client', 'unknown')[:64])
 
-        return await present_command(commands.tune, values, serial)
+        # Candidate preparation may load the model. Only the resulting control
+        # change and saved-tail edit return to the frontend writer.
+        prepared = radio.work.start_worker(commands.tune,
+            args=(values, serial), worker='radio_tuning', priority=INTERACTIVE)
+        state = await asyncio.shield(asyncio.wrap_future(prepared))
+        return await run_in_threadpool(present, state)
 
     @router.post("/radio/seen")
     async def seen(request: Request):

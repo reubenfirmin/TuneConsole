@@ -10,7 +10,8 @@ import pytest
 from tests.conftest import FakeClient, _track, seed_catalog_track
 from tests.home_fixture_support import returning_listener, without_metadata_providers
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
-from tests.test_playlist_mirroring import MirrorClient
+from tests.test_playlist_mirroring import MirrorClient, settle_mirror
+from tests.test_rating_capture import eventually
 from yt_playlist.web.app import create_app
 
 
@@ -194,11 +195,24 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
                     response = await client.get('/_test/event-loop')
                     assert response.status_code == 200
                     assert time.monotonic() - started < 1
-                    assert not form.done(), 'Form completed before the operation was released'
-                    assert f'request {path}' in app.state.ctx.work.active
+                    if (path == '/home/growth/format'
+                            or path == '/home/format' and data != {'panel': 'directions'}):
+                        # The prepared state already rejects this unavailable
+                        # format; rejecting it needs no writer transaction.
+                        if form.done():
+                            assert form.result().status_code == 409
+                    else:
+                        assert not form.done(), 'Form completed before the operation was released'
+                        assert f'request {path}' in app.state.ctx.work.active
                 finally:
                     release.set()
                     result = await asyncio.wait_for(form, 5)
+                if rating_request:
+                    assert result.json()['ok'] is True
+                    assert store.tracks.item_rating(account, 'song')['status'] == 'LIKE'
+                    # Delivery runs after the saved response. Let the live app
+                    # finish it before shutting down its disposable workers.
+                    await asyncio.to_thread(eventually, lambda: provider.rated == [('song', 'LIKE')])
                 return result
             finally:
                 release.set()
@@ -230,12 +244,13 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
         assert f'data-generated-playlist="{playlist.id}"' in result.text
         # Home launches can confirm the mirror after the authoritative save.
         # The same local receipt and complete order survive another reconciliation.
-        assert provider.creations == 1
-        assert store.playlists.reconcile_mirror(playlist.id, {account: provider}) == 'confirmed'
+        assert settle_mirror(store.playlists, playlist.id, {account: provider}) == 'confirmed'
         assert provider.creations == 1
         assert [track['videoId'] for track in provider.playlists['PL_MIRROR_1']['tracks']] == ['song']
     if path == '/clusters/save':
         assert 'Keep at least one track to create a playlist.' in result.text
+    if path == '/home/growth/format':
+        assert store.settings.get_setting('home_format') is None
     if path == '/overlaps/suppress-many':
         assert len(store.overlaps.get_suppressed_overlap_pairs()) == 1
     if path == '/recs/feedback':
@@ -354,5 +369,5 @@ def test_cluster_save_keeps_event_loop_responsive_throughout(store, monkeypatch,
     asyncio.run(exercise())
     playlist, = store.playlists.get_playlists()
     mirror = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist.id, {iid: mirror}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist.id, {iid: mirror}) == 'confirmed'
     assert [track['videoId'] for track in mirror.playlists['PL_MIRROR_1']['tracks']] == ['v1']

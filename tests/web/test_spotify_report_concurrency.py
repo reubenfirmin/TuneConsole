@@ -19,7 +19,7 @@ from yt_playlist.library.spotify_library import import_spotify_library, SPOTIFY_
 from yt_playlist.web.app import create_app
 from yt_playlist.web import spotify_import
 from yt_playlist.web.spotify_import import JOB_KEY, save_job
-from yt_playlist.core.worker_coordinator import checkpoint
+from yt_playlist.core.worker_coordinator import BACKGROUND, checkpoint
 
 
 def provider_wait(event):
@@ -166,7 +166,7 @@ def test_startup_recovers_a_genuinely_interrupted_import_and_poll_is_read_only(s
     app = create_app(store, lambda: {identity: AlbumClient()}, now_fn=lambda: 1000,
                      background_work=False)
     with TestClient(app, base_url="http://127.0.0.1:8123") as web:
-        app.state.ctx.work.coordinator.call(lambda: None, priority=2)
+        app.state.ctx.work.coordinator.call(lambda: None, priority=BACKGROUND)
         recovered = spotify_import.load_job(store)
         assert recovered["status"] == "error" and recovered["finished_at"] == 1000
         assert recovered["account_id"] == identity and recovered["started_at"] == 900

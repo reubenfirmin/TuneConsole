@@ -78,7 +78,7 @@ def pending_audio_remeasurement(conn):
     """Protect direct fits while changed recording inputs await preparation."""
     return {recording_id for recording_id, in conn.execute('''
         SELECT DISTINCT r.id FROM recordings r
-        JOIN vibe_recording_fits fit ON fit.recording_id=r.id
+        JOIN recording_vibes fit ON fit.recording_id=r.id
         WHERE fit.source='audio_measurement'
           AND EXISTS (SELECT 1 FROM sample_attributes s
                       WHERE s.recording_id=r.id AND s.file_status='ready')

@@ -85,5 +85,5 @@ def describe(profile, sources=(), *, truncated=False):
             'basis': _VIBE_SOURCES[source] if supported else '',
             'recordings': fit.get('recordings') if source in POOLED_SOURCES else None})
     return {'rows': rows, 'known': sum(row['known'] for row in rows), 'total': len(rows),
-            'vibes': vibe_rows, 'vibe_version': vibes.get('version'), 'vibe_inputs_version': vibes.get('inputs_version'),
+            'vibes': vibe_rows,
             'sources': retained, 'truncated': truncated or bool((profile or {}).get('sources_truncated'))}

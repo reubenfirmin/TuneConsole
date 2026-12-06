@@ -13,6 +13,8 @@ from .evidence_ledger import _mkdir, canonical
 
 _CURSORS = OrderedDict()
 _LOCK = RLock()
+ORPHAN_GRACE_SECONDS = 15 * 60
+PENDING_STAGE_GRACE_SECONDS = 3600
 
 
 @contextmanager
@@ -113,6 +115,7 @@ class Cursor:
             if self.following is None and len(self.prefixes) > 1:
                 self.prefix = (self.prefix + 1) % len(self.prefixes)
                 self.after = ''
+                self.finished = self.prefix == 0
             else:
                 # A caller draining a private, stable directory can stop at
                 # this boundary. Runtime collectors continue around the ring.

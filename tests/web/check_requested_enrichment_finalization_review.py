@@ -45,12 +45,12 @@ def test_requested_waterfall_publishes_only_the_requested_rows_on_the_coordinato
 
     def probe(track, _store):
         calls.append((track['id'], store.conn.execute('PRAGMA query_only').fetchone()[0],
-                      work.coordinator.current, get_ident()))
+                      work.coordinator.current, work.coordinator.writing, get_ident()))
         return EnrichmentResult('musicbrainz', {'year': '1997'}, genre_tags=('rock',))
 
     def publish(*args, **kwargs):
         publications.append((store.conn.execute('PRAGMA query_only').fetchone()[0],
-                             work.coordinator.current, get_ident()))
+                             work.coordinator.current, work.coordinator.writing, get_ident()))
         return original_attempt(*args, **kwargs)
 
     monkeypatch.setattr(musicbrainz, 'probe', probe)
@@ -85,9 +85,9 @@ def test_requested_waterfall_publishes_only_the_requested_rows_on_the_coordinato
             for source in [*ids, 'outside']])
         assert events[-1]['type'] == 'end' and not events[-1].get('error')
         assert [row[0] for row in calls] == expected
-        assert calls and all(row[1:3] == (1, True) for row in calls)
-        assert publications and all(row[:2] == (0, True) for row in publications)
-        assert len({row[-1] for row in calls + publications}) == 1
+        assert calls and all(row[1:4] == (1, True, False) for row in calls)
+        assert publications and all(row[:3] == (0, True, True) for row in publications)
+        assert {row[-1] for row in calls}.isdisjoint(row[-1] for row in publications)
         for source, tid in ids.items():
             detail = store.tracks.track_detail(source)
             assert (detail['genre'], detail['mb_year']) == (('Rock', '1997') if tid in expected else (None, None))

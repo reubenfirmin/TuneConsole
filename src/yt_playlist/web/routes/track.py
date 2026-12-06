@@ -48,6 +48,8 @@ def build(ctx):
         from yt_playlist.web.context import Ctx
         playlists = Ctx.playlist_queries(ctx).listing(playlist_ids=[p['id'] for p in track['playlists']])
         variants = track_detail.variants(ctx.store, track, relationships) if known else []
+        metadata_sources = ctx.store.enrichment_reports.track_metadata_provenance(track) if known else []
+        track.pop('_metadata_entries', None)
         albums = ctx.store.tracks.recording_albums(
             [track['recording_id'], *(row['recording_id'] for row in variants)]) if known else []
         if not albums and (track.get('album') or browse):
@@ -62,6 +64,7 @@ def build(ctx):
             'ledger': history['ledger'], 'listening_times': history['listening_times'],
             'musical': describe(profile, sources, truncated=truncated),
             'variant_tracks': variants,
+            'metadata_sources': metadata_sources,
             'playlist_rows': playlists['rows'], 'has_groups': playlists['has_groups'],
             'albums': albums, 'saved_owners': ctx.store.collection.saved_album_owners(),
             'saved': bool(browse and browse in ctx.store.collection.saved_album_ids()),

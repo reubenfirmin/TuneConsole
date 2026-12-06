@@ -1,12 +1,13 @@
 """Coordinate prediction domain plans, sample/model files and SQL owners."""
 import json
+import time
 
-from yt_playlist.core import audio_vibe_metadata, sample_files, vibe_manifest, vibe_publication
+from yt_playlist.core import audio_vibe_metadata, file_collection, sample_files, vibe_manifest, vibe_publication
 from yt_playlist.core.vibe_confidence import confidence, fit_confidence
-from yt_playlist.core.activity import WorkBudgetExceeded, check_stopping
-from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, INTENSITY_CHANNELS, PREDICTION_VERSION
+from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work, check_stopping
+from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, INTENSITY_CHANNELS
 from yt_playlist.controllers.vibe_prediction import configured
-from yt_playlist.rec import audio_vibe_values, vibe_fit, vibe_presets, vibe_score_versions
+from yt_playlist.rec import audio_vibe_values, vibe_fit, vibe_presets
 
 
 
@@ -19,12 +20,8 @@ def overlay_profiles(profiles, rows):
     for profile in profiles.values():
         profile.pop('vibes', None)
     for key, row in rows:
-        vibes = profiles[key].setdefault('vibes', {'version': PREDICTION_VERSION,
-            'inputs_version': row['inputs_version'], 'fits': {}})
+        vibes = profiles[key].setdefault('vibes', {'fits': {}})
         fit = {name: row[name] for name in ('score', 'support', 'source')}
-        if (row['vibe'] in INTENSITY_CHANNELS or row['prediction_id'] is not None
-                or row['source'] == ACOUSTICBRAINZ_ESTIMATE):
-            fit['inputs_version'] = row['inputs_version']
         if row['recordings'] is not None:
             fit.update({name: row[name] for name in ('recordings', 'variance')})
         fit['confidence'] = fit_confidence(fit)
@@ -42,10 +39,10 @@ class VibePredictions:
         self.models, self.refresh = models, refresh
         self.genres = genres
         self.file_repository = file_repository if file_repository is not None else repository
+        self.pending_collection = False
 
     def prepare_publication(self, tracks, resolved, touched, now):
-        calculation = vibe_score_versions.measurement_calculation()
-        requests = [(key, calculation, track['evidence']['input_digest'], track['version'])
+        requests = [(key, track['evidence']['input_digest'])
                     for key, track in tracks.items() if track and track['evidence']]
         originals = {original for fits in resolved.values() for fit in fits.values()
                      if fit['source'] in ('artist_genre', 'artist', 'genre')
@@ -95,26 +92,88 @@ class VibePredictions:
         retired = self.maintain_history(now)
         self.collect_provenance(now)
         self.models.collect(now)
+        self.pending_collection = bool(
+            self.pending_collection
+            or getattr(self, '_history_pending', False)
+            or getattr(self.models, 'pending_collection', False)
+        )
         return expired + retired
 
-    def maintain_history(self, now, limit=128):
-        with self.provenance.history() as after:
-            if after is None:
-                return 0
-            retired, following = self.repository.retire_history(now, after, limit)
-            self.provenance.save_history(following)
-            return retired
+    def maintain_history(self, now, limit=None, *, slice_limit=512, max_seconds=0.5):
+        if limit is not None:
+            with self.provenance.history() as after:
+                if after is None:
+                    return 0
+                retired, following = self.repository.retire_history(now, after, limit)
+                self.provenance.save_history(following)
+                return retired
+        self._history_pending = False
+        total = 0
+        deadline = time.monotonic() + max_seconds
+        seen_after = None
+        while True:
+            with self.provenance.history() as after:
+                if after is None or after == seen_after:
+                    return total
+                seen_after = after
+                retired, following = self.repository.retire_history(now, after, slice_limit)
+                self.provenance.save_history(following)
+                total += retired
+            if following == 0:
+                self._history_pending = False
+                return total
+            if time.monotonic() >= deadline:
+                self._history_pending = True
+                return total
+            try:
+                check_cancellable_work()
+            except WorkBudgetExceeded:
+                self._history_pending = True
+                return total
 
-    def collect_provenance(self, now, limit=16):
+    def collect_provenance(self, now, limit=None, *, slice_limit=256, max_seconds=1.0):
         self.repository.assert_idle()
+        cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
         examined = 0
-        with self.provenance.garbage(limit=limit) as candidates:
-            for path, content, identity, group in candidates:
-                ready, owned = self.repository.provenance_owners(identity, group)
-                self.provenance.prune(path, content, file_id=identity, ready=ready, owned=owned,
-                                      before=now - 30 * 86400)
-                examined += 1
-        return examined
+        if limit is not None:
+            removed_ids = []
+            with self.provenance.garbage(limit=limit) as candidates:
+                for path, content, identity, group in candidates:
+                    ready, owned = self.repository.provenance_owners(identity, group)
+                    if self.provenance.prune(path, content, file_id=identity, ready=ready, owned=owned,
+                                             before=cutoff) and identity is not None:
+                        removed_ids.append(identity)
+                    examined += 1
+            if removed_ids:
+                self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+            return examined
+        deadline = time.monotonic() + max_seconds
+        self.pending_collection = False
+        while True:
+            state = {'more': False, 'blocked': False}
+            removed_ids = []
+            try:
+                with self.provenance.garbage(limit=slice_limit, state=state) as candidates:
+                    for path, content, identity, group in candidates:
+                        check_cancellable_work()
+                        ready, owned = self.repository.provenance_owners(identity, group)
+                        if self.provenance.prune(path, content, file_id=identity, ready=ready, owned=owned,
+                                                 before=cutoff) and identity is not None:
+                            removed_ids.append(identity)
+                        examined += 1
+            except WorkBudgetExceeded:
+                if removed_ids:
+                    self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+                self.pending_collection = True
+                return examined
+            if removed_ids:
+                self.repository.delete_unreferenced_provenance_receipts(removed_ids)
+            if not state['more'] or state['blocked']:
+                self.pending_collection = False
+                return examined
+            if time.monotonic() >= deadline:
+                self.pending_collection = True
+                return examined
 
     def publish_prepared(self, plan):
         self.repository.assert_idle()
@@ -127,14 +186,27 @@ class VibePredictions:
     def pending(self):
         return self.repository.pending()
 
-    def measurement_refresh_needed(self, identity):
-        return self.repository.measurement_refresh_needed(identity)
+    def labeled(self, limit=1):
+        return self.repository.labeled(limit)
 
-    def sync_measurement_identity(self, identity):
-        return self.repository.sync_measurement_identity(identity)
+    def reprocess_labeled(self, limit):
+        keys = self.repository.labeled(limit)
+        if keys:
+            self.repository.queue_recordings(keys)
+        return bool(keys)
+
+    def retire_labels(self, limit):
+        measurements, predictions = self.repository.unused_labels(limit)
+        return self.repository.retire_labels(measurements, predictions, limit)
+
+    def label_cleanup_due(self):
+        return self.repository.label_cleanup_due()
 
     def fanout(self, limit=32):
         return self.repository.fanout(limit)
+
+    def queue(self, keys):
+        return self.repository.queue(keys)
 
     def acousticbrainz_matches(self, keys):
         return self.repository.acousticbrainz_matches(keys)

@@ -156,6 +156,18 @@ Set `TUNECONSOLE_VISUAL_REVIEW=1` to retain optional review screenshots. Pixel
 assertions and browser failure artifacts retain their normal capture behavior.
 Phone viewports and mobile emulation are out of scope.
 
+### Audio collection
+
+[Audio browser checks](browser/test_audio_vibes_browser.py) cover sampling,
+cards, judgments and prepared inference inputs. Record which clocks, media
+recorders or deliveries a check controls. Native capture acceptance needs
+actual media capture and inference plus inspection of the delivered and
+persisted sample. Controlled scheduling or card checks cannot establish that
+result. Check packaged bytes, restart/redelivery and multiple-tab ownership
+when those behaviors are under test; skipped or interrupted journeys remain
+unverified. The current timing and ownership rules belong to the
+[extension contract](../extension/README.md#audio-collection).
+
 ## Benchmarks and investigations
 
 `tests/bench_*.py` are opt-in recurring acceptance checks:

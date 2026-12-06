@@ -71,7 +71,9 @@ def create_server(url='http://127.0.0.1:8765', *, transport=None):
         """Play a track, album or playlist through the open app's normal player.
 
         Preserve saved order. source_id pins one YouTube video for a track; source selects
-        local or YouTube. Returns playing only after the player confirms a start.
+        local or YouTube. Returns dispatched when a YouTube request is sent;
+        playing means the player has observed a start. Do not replay dispatched
+        requests while waiting for independent playback observations.
         unavailable/unconfirmed is not success. Do not blindly retry a timed-out play.
         """
         return await request('POST', '/play', selection.model_dump(mode='json'))

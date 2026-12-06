@@ -75,14 +75,6 @@ def coefficients(state):
     return state.get('coefficients', bundled()['coefficients'])
 
 
-def version_prefix():
-    return 'acousticbrainz/' + bundled()['identity'] + '/'
-
-
-def estimate_version(model):
-    return version_prefix() + fingerprint(model)
-
-
 def score(values, model):
     seed = bundled()
     vector = [(value - mean) / scale for value, mean, scale in zip(values, seed['mean'], seed['scale'], strict=True)]

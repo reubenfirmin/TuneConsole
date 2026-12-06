@@ -154,6 +154,8 @@ def test_library_import_creates_matches_and_is_idempotent(store):
 
 
 def test_spotify_import_preserves_repeated_song_occurrences(store):
+    from tests.test_playlist_mirroring import settle_mirror
+
     identity = store.accounts.upsert_account('main', None, True)
     client = SongClient()
     report = import_spotify_library(
@@ -163,6 +165,7 @@ def test_spotify_import_preserves_repeated_song_occurrences(store):
     playlist, = store.playlists.get_playlists()
     expected = ['yt-One', 'yt-One', 'yt-Two']
     assert store.playlists.repository.confirmed_facts(playlist.id)['videos'] == expected
+    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
     assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == expected
 
 
@@ -230,6 +233,9 @@ def test_playlist_duplicate_detection_preserves_song_counts(store, same_export):
     expected = [['yt-One', 'yt-One', 'yt-Two'], ['yt-One', 'yt-Two']]
     assert sorted(store.playlists.repository.confirmed_facts(playlist.id)['videos']
                   for playlist in playlists) == expected
+    from tests.test_playlist_mirroring import settle_mirror
+    for playlist in playlists:
+        assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
     assert sorted([track['videoId'] for track in client._tracks[playlist.provider_playlist_id]]
                   for playlist in playlists) == expected
 
@@ -256,6 +262,8 @@ def test_playlist_duplicate_detection_ignores_order_with_equal_song_counts(store
     expected = ['yt-One', 'yt-One', 'yt-Two']
     assert len(client.created) == 1
     assert store.playlists.repository.confirmed_facts(playlist.id)['videos'] == expected
+    from tests.test_playlist_mirroring import settle_mirror
+    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
     assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == expected
 
 
@@ -492,13 +500,17 @@ def test_lost_batch_response_is_confirmed_by_readback_without_replay(file_backed
     identity = store.accounts.upsert_account("main", None, True)
     client = LostResponse()
     raw = _playlists_zip(("Road songs", ["One", "Two"]))
-    assert import_spotify_library(store, raw, client, identity, 100)["playlists_imported"] == 1
+    first = import_spotify_library(store, raw, client, identity, 100)
+    assert first["playlists_failed"] == 1
     assert store.playlists.get_playlists()[0].track_count == 2
     store.conn.close()
     store = Store(path)
     try:
         store.init_schema()
-        report = import_spotify_library(store, raw, client, identity, 101)
+        recovered = import_spotify_library(store, raw, client, identity, 101)
+        assert recovered["playlists_imported"] == 1
+        assert len(client.created) == len(client.added) == 1
+        report = import_spotify_library(store, raw, client, identity, 102)
         assert report["playlists_skipped"] == 1 and report["tracks_imported"] == 0
         assert report["details"]["playlists"][0]["reason"] == "previously_imported"
         assert len(client.created) == len(client.added) == 1
@@ -723,6 +735,8 @@ def test_later_import_match_does_not_restore_a_song_the_user_removed(store, monk
     assert import_spotify_library(store, raw, client, identity, 101)['playlists_imported'] == 1
     assert [entry['primary_video_id'] for entry in store.playlists.device_playlist(playlist.id)['entries']] == [
         'yt-Two']
+    from tests.test_playlist_mirroring import settle_mirror
+    assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
     assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == ['yt-Two']
     saved = store.playlists.device_playlist(playlist.id)
     store.playlists.edit_device_playlist(playlist.id, saved['content_hash'], 'undo')
@@ -800,3 +814,28 @@ def test_second_spotify_edition_is_skipped_after_equivalent_album_is_saved(store
     assert report["albums_skipped"] == 1
     assert report["albums_unmatched"] == 0
     assert report["details"]["albums"][1]["reason"] == "already_in_library"
+
+
+def test_spotify_import_reports_imported_with_async_extension_handoff_and_skips_repeat(store, monkeypatch):
+    identity = store.accounts.upsert_account('main', None, True)
+    client = SongClient()
+    dispatched = []
+    monkeypatch.setattr(client, 'ensure_playlist_items',
+                        lambda pid, reqs: dispatched.append((pid, [r['videoId'] for r in reqs])))
+    raw = _playlists_zip(('Async mix', ['One', 'Two']))
+
+    report = import_spotify_library(store, raw, client, identity, 100)
+    assert report['playlists_imported'] == 1
+    assert report['playlists_failed'] == 0
+    assert report['tracks_imported'] == 2
+    assert report['tracks_unmatched'] == 0
+    playlist, = store.playlists.get_playlists()
+    assert playlist.provider_playlist_id
+    assert dispatched == [(playlist.provider_playlist_id, ['yt-One', 'yt-Two'])]
+    assert client._tracks[playlist.provider_playlist_id] == []
+
+    again = import_spotify_library(store, raw, client, identity, 101)
+    assert again['playlists_skipped'] == 1
+    assert again['playlists_imported'] == 0
+    assert again['playlists_failed'] == 0
+    assert len(client.created) == 1

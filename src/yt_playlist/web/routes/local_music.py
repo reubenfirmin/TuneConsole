@@ -17,7 +17,7 @@ from yt_playlist.library.device_queue import youtube_entry
 from yt_playlist.web.commands import journal_endpoint
 
 
-TRACKS_PER_PAGE = 200
+TRACKS_PER_PAGE = 100
 TRACK_COLUMNS = {'title': 'Song', 'artist': 'Artist', 'album': 'Album', 'year': 'Year',
                  'genre': 'Genre', 'folder': 'Folder', 'plays': 'Plays', 'duration': 'Length'}
 IDENTIFICATION_LABELS = {
@@ -176,6 +176,7 @@ def build(ctx, music):
             row.update(recording_id=detail.get('recording_id'), video_id=detail.get('video_id'),
                        genre=detail.get('genre') or '', plays=detail.get('plays') or 0,
                        liked=bool(detail.get('liked')), local_id=row['id'],
+                       rating_status=detail.get('rating_status', 'INDIFFERENT'),
                        local_metadata=not row['identified'],
                        thumbnail=row['entry'].get('thumbnail'))
         parameters = {'q': q, 'page': page, 'status': status, 'sort': sort, 'direction': direction}

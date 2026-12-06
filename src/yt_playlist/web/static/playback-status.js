@@ -35,7 +35,8 @@
     }
   }
 
-  function publish(data, requestedAt = null) {
+  function publish(data, requestedAt = null, ratingVersion = data.ratingVersion ?? 0) {
+    data = {...data, ratingVersion};
     bridgeSnapshot = data;
     window.playbackStatus.audioSnapshot = data;
     const tv = window.tvPlaybackControls;
@@ -82,7 +83,8 @@
 
   function refresh() {
     if (inFlight) return inFlight.promise;
-    const request = {controller: new AbortController(), promise: null, startedAt: clock()};
+    const request = {controller: new AbortController(), promise: null, startedAt: clock(),
+      ratingVersion: window.tcRatings?.version() ?? 0};
     const deadline = setTimeout(() => request.controller.abort(), 7000);
     inFlight = request;
     request.promise = fetch('/bridge/status', {signal: request.controller.signal})
@@ -92,7 +94,7 @@
       })
       .then(data => {
         if (!data || typeof data.connected !== 'boolean') throw new Error('Invalid playback status');
-        if (inFlight === request) publish(data, request.startedAt);
+        if (inFlight === request) publish(data, request.startedAt, request.ratingVersion);
       })
       .catch(() => {
         if (inFlight !== request) return;
@@ -101,7 +103,7 @@
           last_known_player: bridgeSnapshot?.connected &&
             (bridgeSnapshot.now_playing || bridgeSnapshot.last_known_player),
           resumable_player: bridgeSnapshot?.resumable_player,
-          radio_resume: bridgeSnapshot?.radio_resume});
+          radio_resume: bridgeSnapshot?.radio_resume, ratingVersion: bridgeSnapshot?.ratingVersion});
       })
       .finally(() => {
         clearTimeout(deadline);

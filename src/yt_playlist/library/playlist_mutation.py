@@ -1,5 +1,4 @@
 """Verified, ordered playlist writes, independent of HTTP and radio session state."""
-from collections import Counter
 from dataclasses import dataclass
 from typing import Literal
 
@@ -124,12 +123,12 @@ def apply_playlist_permutation(client, playlist_id, tracks, target, *, movable=N
 
 
 def restore_playlist_sequence(client, playlist_id, desired_video_ids, *, saved_membership=False,
-                              movable_video_ids=None, on_append=None, validate_target=lambda: None):
+                              movable_video_ids=None, restore_missing=True, validate_target=lambda: None):
     """Restore exact playback IDs, order and repeated occurrences from an Undo snapshot.
 
     Unlike the radio queue's unique-song contract, recovery preserves occurrences. Positional
     writes use current setVideoId handles, and success always requires a complete readback.
-    ``on_append`` retains acknowledged occurrence counts before a later read can lag or fail.
+    Mirrors delegate missing membership to the extension with ``restore_missing=False``.
     """
     desired = list(desired_video_ids)
     error = None
@@ -139,25 +138,18 @@ def restore_playlist_sequence(client, playlist_id, desired_video_ids, *, saved_m
         if [track['videoId'] for track in tracks] == desired:
             return PlaylistResult('complete', tuple(desired))
         additions, duplicates = missing_occurrences(tracks, desired)
-        present, acknowledged = Counter(track['videoId'] for track in tracks), Counter()
+        if additions and not restore_missing:
+            return PlaylistResult('partial', tuple(track['videoId'] for track in tracks))
         for start in range(0, len(additions), 100):
             validate_target()
             batch = additions[start:start + 100]
             # YouTube otherwise rejects a batch containing a repeated occurrence.
             if duplicates:
-                result = client.add_playlist_items(playlist_id, batch, duplicates=True)
+                client.add_playlist_items(playlist_id, batch, duplicates=True)
             else:
-                result = client.add_playlist_items(playlist_id, batch)
-            if on_append is not None and mutation_status(result) == 'STATUS_SUCCEEDED':
-                acknowledged.update(batch)
-                on_append({video: present[video] + count for video, count in acknowledged.items()})
+                client.add_playlist_items(playlist_id, batch)
         tracks = _read(client, playlist_id, saved_membership=saved_membership)
         validate_target()
-        observed = Counter(track['videoId'] for track in tracks)
-        if on_append is not None and any(
-                observed[video] < present[video] + count
-                for video, count in acknowledged.items()):
-            return PlaylistResult('partial', tuple(track['videoId'] for track in tracks))
         if [track['videoId'] for track in tracks] == desired:
             return PlaylistResult('complete', tuple(desired))
         extras = excess_occurrences(tracks, desired)

@@ -58,7 +58,7 @@ class RecommendationProposals:
                     reference = self.files.publish_reserved(identity, part, expected=integrity)
                     durable.append((surface, key, *reference))
                     file_ids.append(identity)
-                self.report_repository.publish(prepared, durable, file_ids=file_ids)
+                finalize(self.report_repository.publish, prepared, durable, file_ids=file_ids)
             return
         self.repository.put_encoded(surface, encoded, now)
 

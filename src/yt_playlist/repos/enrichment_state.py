@@ -283,7 +283,13 @@ class EnrichmentStateRepo(Repo):
                 conflict['file'] = metadata_file_writes.reference(self.conn, 'conflicts', (conflict['id'],), conflict['revision'])
             sources = [dict(row) for row in self.conn.execute('SELECT s.source_key,s.revision FROM rec_musical_sources s '
                 'JOIN rec_musical_links l ON l.source_key=s.source_key WHERE l.recording_id=?', (recording,))]
-            rows.append({'recording_id': recording, 'conflicts': conflicts, 'sources': sources})
+            alternatives = [(row[0], float(row[1])) for row in self.conn.execute(
+                'SELECT p.metadata_provider_id,s.at FROM enrichment_provider_state s '
+                'JOIN enrichment_provider_config p ON p.provider=s.provider '
+                "WHERE s.recording_id=? AND s.status<>'queued' AND p.metadata_provider_id IS NOT NULL",
+                (recording,))]
+            rows.append({'recording_id': recording, 'conflicts': conflicts, 'sources': sources,
+                         'alternatives': alternatives})
         return rows
 
     @synchronized
@@ -331,6 +337,36 @@ class EnrichmentStateRepo(Repo):
             self.conn.executemany("UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata' "
                                   'AND file_address=?', [(identity,) for identity in identities])
             return identities
+
+    @synchronized
+    def retire_recording_alternatives(self, recording_id, keep_pairs, *, limit=256):
+        from yt_playlist.core.metadata_file_contract import owner_key, revision_key
+        keep = {(owner_key('alternatives', (recording_id, provider_id)), revision_key(at))
+                for provider_id, at in keep_pairs}
+        with self.conn.atomic():
+            rows = self.conn.execute(
+                'SELECT file_address,metadata_owner_key,owner_id->>2 FROM collection_file_writes '
+                "INDEXED BY ix_collection_metadata_subject WHERE kind='runtime-metadata' "
+                "AND owner_id->>0='alternatives' AND owner_id->>3=? AND selected=1 ORDER BY file_address",
+                (recording_id,)).fetchall()
+            identities = [row[0] for row in rows if (row[1], row[2]) not in keep][:limit]
+            if identities:
+                self.conn.executemany("UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata' "
+                                      'AND file_address=?', [(identity,) for identity in identities])
+            return identities
+
+    @synchronized
+    def delete_metadata_receipts(self, identities):
+        if not identities:
+            return 0
+        with self.conn.atomic():
+            return metadata_file_writes.delete_unselected(self.conn, identities)
+
+    @synchronized
+    def unselected_metadata_receipts(self, *, limit=256):
+        return [row[0] for row in self.conn.execute(
+            "SELECT file_address FROM collection_file_writes WHERE kind='runtime-metadata' "
+            "AND selected=0 AND file_status='ready' ORDER BY id LIMIT ?", (limit,))]
 
     @synchronized
     def enrichment_cooldowns(self):

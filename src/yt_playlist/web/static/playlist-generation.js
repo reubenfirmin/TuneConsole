@@ -240,6 +240,8 @@ function generationRestoreUnresolved() {
     };
     record.node = node;
     generationWindows.set(node.id, record);
+    // A marker with no launch has no server save to look up: it is stale.
+    if (!record.context.launchId) { generationRecover(record); return; }
     generationFailure(record);
   });
 }
@@ -292,6 +294,25 @@ function generationFailure(record) {
   }
 }
 
+// Clear every unresolved-save marker for a card whose save never reached the
+// server, and make its controls usable again.
+function generationRecover(record) {
+  const node = record.node;
+  genComplete(record.token, false);
+  try {
+    const prefix = 'tc-generation:' + node.id + ':';
+    const lane = 'tc-mix-return:' + location.pathname + '#' + node.id;
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith(prefix) || key === lane || key.startsWith(lane + ':')) sessionStorage.removeItem(key);
+    }
+  } catch (_) {}
+  generationRestoredCards.delete(node);
+  node.querySelector('[data-generation-error]')?.remove();
+  node.querySelectorAll('[hx-post="/home/generate"], .gen-poster, .gen-refresh, .gen-rm').forEach(button => {
+    button.disabled = false;
+  });
+}
+
 async function generationCheckReceipt(record) {
   if (record.checkingReceipt || !generationOwnsCard(record)) return;
   record.checkedReceipt = record.checkingReceipt = true;
@@ -301,17 +322,24 @@ async function generationCheckReceipt(record) {
     const response = await fetch('/home/generate/reconcile', {method: 'POST', signal: controller.signal,
       body: new URLSearchParams({launch_id: record.context.launchId})});
     const receipt = response.ok && await response.json();
+    if (receipt === null && generationOwnsCard(record) && !record.context.saved &&
+        !record.context.playlist_url && !record.context.device_url) {
+      // The server has no save for this launch, so nothing was written: the
+      // marker is stale. Free the card instead of leaving it disabled.
+      generationRecover(record);
+      return;
+    }
     if (!receipt || !generationOwnsCard(record)) return;
     if (receipt.saved) Object.assign(record.context, {saved: receipt.saved, added: receipt.added});
     if (receipt.device_url) Object.assign(record.context, {device_url: receipt.device_url, added: receipt.added});
     if (receipt.playlist_url) Object.assign(record.context, {playlist_url: receipt.playlist_url, added: receipt.added});
     generationRememberReturn(record.context);
     if (receipt.pending) {
-      record.waitingMirror = true;
-      record.mirrorDeadline ||= Date.now() + 30000;
+      record.waitingSave = true;
+      record.saveDeadline ||= Date.now() + 30000;
       return;
     }
-    record.waitingMirror = false;
+    record.waitingSave = false;
     if (receipt.playlist_url) {
       if (record.token === record.context.launchId && (receipt.playback_url || receipt.entries)) {
         generationOpenPlaylist(record, receipt);
@@ -324,8 +352,8 @@ async function generationCheckReceipt(record) {
   finally {
     clearTimeout(timer);
     record.checkingReceipt = false;
-    if (record.waitingMirror && generationOwnsCard(record)) {
-      if (Date.now() < record.mirrorDeadline) setTimeout(() => generationCheckReceipt(record), 700);
+    if (record.waitingSave && generationOwnsCard(record)) {
+      if (Date.now() < record.saveDeadline) setTimeout(() => generationCheckReceipt(record), 700);
       else {
         const destination = record.context.playlist_url;
         genComplete(record.token, false);
@@ -392,31 +420,81 @@ function generationRequest(elt) {
   return Array.from(generationWindows.values()).find(item => item.node.contains(elt));
 }
 
-function generationOpenPlaylist(record, {entries, playback_url, playlist_url}) {
+async function generationOpenPlaylist(record, {entries, playback_url, playlist_url}) {
   if (record.navigating) return;
   record.navigating = true;
   clearTimeout(record.timer);
+  // Decide between attaching to the dispatched seed and playing the saved mix
+  // only after the seed dispatch has settled, so the first song never replays.
+  if (record.seedPromise) await Promise.race([record.seedPromise, new Promise(resolve => setTimeout(resolve, 4000))]);
   document.dispatchEvent(new CustomEvent('generated-playlist-saved', {
     detail: {launch_id: record.token},
   }));
   // Receipt recovery repeats only the playback handoff, never the playlist write.
+  if (record.seedStarted) {
+    if (!window.playbackController.attachGenerated(record.token, entries)) {
+      genComplete(record.token, false);
+      return;
+    }
+    window.location.assign(playlist_url);
+    return;
+  }
   const playback = playback_url ? window.tcPlay(playback_url) : window.playbackController.play(entries);
   const started = playback.catch(error => console.debug('Mix playback unavailable', error));
   if (playback_url) started.finally(() => window.location.assign(playlist_url));
   else window.location.assign(playlist_url);
 }
 
-document.addEventListener('htmx:confirm', event => {
+// A card whose earlier save is still unresolved reconciles that save instead of
+// starting another. This must be decided before any song is dispatched: a seed
+// that plays while its save is refused leaves audio with no playlist.
+function generationBlocked(elt) {
+  const node = generationCard(elt);
+  if (!node) return false;
+  let unresolved = false;
+  try { unresolved = generationUnresolved(node, generationKey(node)); } catch (_) {}
+  if (unresolved) generationRestoreUnresolved();
+  return unresolved;
+}
+
+document.addEventListener('htmx:confirm', async event => {
   const {path, elt, question, issueRequest} = event.detail;
   if (event.defaultPrevented || question || !isGeneratedPlayback(path)) return;
   event.preventDefault();
+  if (path === '/home/generate' && generationBlocked(elt)) return;
+  const record = generationRequest(elt);
+  if (path === '/home/generate' && record && record.context.launchId === record.token && !record.sent) {
+    if (record.starting) return;
+    record.starting = true;
+    // The save is simple CRUD and never waits on playback. Dispatch the first
+    // song and issue the save together: the intent ID is made here so the
+    // request does not depend on the seed response, on playback state, or on
+    // an On Air session ending. A failed or slow seed cannot block the save.
+    record.seedPlaybackId = window.playbackController.newIntentId();
+    const seed = window.playbackController.startGenerated(
+      record.context.tracks, record.token, record.context.name, record.seedPlaybackId)
+      .then(started => { record.seedStarted = !!started; return started; })
+      .catch(error => {
+        console.debug('Mix seed dispatch deferred', error);
+        record.seedStarted = false;
+        return null;
+      });
+    record.seedPromise = seed;
+    // Give the dispatch a short head start so its playback intent is
+    // registered before the save binds the queue; never wait on its result.
+    await Promise.race([seed, new Promise(resolve => setTimeout(resolve, 1500))]);
+    record.starting = false;
+  }
   issueRequest(true);
 });
 
 document.addEventListener('htmx:configRequest', event => {
   if (!isGeneratedPlayback(event.detail.path)) return;
   const record = generationRequest(event.detail.elt);
-  if (record) event.detail.parameters.launch_id = record.token;
+  if (record) {
+    event.detail.parameters.launch_id = record.token;
+    if (record.seedPlaybackId) event.detail.parameters.seed_playback_id = record.seedPlaybackId;
+  }
 });
 
 // HTMX delivers this before following HX-Redirect, without replacing the mix.
@@ -469,16 +547,6 @@ document.addEventListener('htmx:afterRequest', event => {
       generationOpenPlaylist(record, result);
     } else {
       genComplete(record.token, false);
-    }
-  } else if (event.detail.xhr.getResponseHeader('X-Mix-Pending') === '1') {
-    const result = JSON.parse(event.detail.xhr.responseText);
-    clearTimeout(record.timer);
-    if (generationOwnsCard(record)) {
-      Object.assign(record.context, {playlist_url: result.playlist_url, added: result.added});
-      generationRememberReturn(record.context);
-      record.waitingMirror = true;
-      record.mirrorDeadline = Date.now() + 30000;
-      generationCheckReceipt(record);
     }
   } else if (event.detail.xhr.getResponseHeader('X-Mix-Rejected') === '1') {
     genComplete(record.token, true);

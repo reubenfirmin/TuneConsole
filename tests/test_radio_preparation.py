@@ -7,8 +7,8 @@ import threading
 
 import pytest
 from yt_playlist.web import radio_session
-from yt_playlist.rec.radio_directions import RadioDirections
-from tests.radio_session_support import play, radio_controller, run_monitor
+from tests.radio_session_support import play, radio_controller, wait_for_preparation
+from tests.test_radio_session import saved
 from tests.recommendation_support import publish_bundles
 from tests.store_fixture_support import file_consumer_store, without_query_timing
 
@@ -18,7 +18,7 @@ pytestmark = pytest.mark.usefixtures('without_query_timing', 'native_sql_calls')
 
 @pytest.fixture
 def disable_periodic_library_sync():
-    """These controllers never construct the HTTP app or its periodic workers."""
+    """Keep unrelated library maintenance out of this real application fixture."""
 
 
 @pytest.fixture(scope='module')
@@ -42,28 +42,45 @@ def poc(monkeypatch, file_consumer_store):
     for track in pool:
         track['key'] = identity_key(track['title'], track['artist'])
     seed_publication_subjects(file_consumer_store, pool)
+    details = file_consumer_store.radio_catalog.details([track['video_id'] for track in pool])
+    pool = [{**track, **details[track['video_id']]} for track in pool]
     with radio_controller(monkeypatch, file_consumer_store, pool) as state:
         yield state
 
 
 def test_heartbeat_preparation_waits_until_maintenance_finishes(poc, monkeypatch):
-    c, _, _, workers, _ = poc
+    c, *_ = poc
+    entered, release = threading.Event(), threading.Event()
+    dispatch = c.work.start_worker
+    calls, workers = [], []
+
+    def held(target, **kwargs):
+        def run():
+            entered.set()
+            assert release.wait(5)
+            return target()
+        workers.append(dispatch(run, **kwargs))
+        return workers[-1]
+
+    monkeypatch.setattr(c.work, 'start_worker', held)
+    monkeypatch.setattr(c, 'join', lambda: calls.append('join'))
+    monkeypatch.setattr(c, 'seeds', lambda: calls.append('seeds'))
     c.ctx.store.activity_paused = True
     c.prepare()
     assert not workers and not c.preparing
     c.ctx.store.activity_paused = False
-    c.prepare()
-    assert len(workers) == 1 and c.preparing
-    calls = []
-    monkeypatch.setattr(c, 'join', lambda: calls.append('join'))
-    monkeypatch.setattr(c, 'seeds', lambda: calls.append('seeds'))
-    # A pause after scheduling also prevents work when the thread begins.
-    c.ctx.store.activity_paused = True
-    workers[0][0][0]()
+    try:
+        c.prepare()
+        assert entered.wait(3) and len(workers) == 1 and c.preparing
+        # A pause after admission also prevents work when the reader begins.
+        c.ctx.store.activity_paused = True
+    finally:
+        release.set()
+    workers[0].result(5)
     assert calls == [] and not c.preparing
     c.ctx.store.activity_paused = False
     c.prepare()
-    workers[1][0][0]()
+    workers[1].result(5)
     assert calls == ['join', 'seeds'] and not c.preparing
 
 
@@ -105,6 +122,7 @@ def prepare_radio_track_groups(controller, pool, monkeypatch):
     from tests.group_support import publish_keyed
     from yt_playlist.rec.radio_candidates import RadioCandidates
     from tests.model_support import build_content_model
+    from yt_playlist.core.bundle_plan import ITEM_FIELDS
 
     store = controller.ctx.store
     ids = store.tracks.track_ids_for_videos([t["video_id"] for t in pool])
@@ -117,13 +135,21 @@ def prepare_radio_track_groups(controller, pool, monkeypatch):
         (genre, [track['key'] for track in pool[index * 8:(index + 1) * 8]], .1 + index * .25)
         for index, genre in enumerate(genres)], now=1234)
     for index, genre in enumerate(genres):
-        tracks.extend({**track, 'genre': genre, 'year': '2001'} for track in pool[index * 8:(index + 1) * 8])
+        tracks.extend({**{key: value for key, value in track.items() if key in ITEM_FIELDS},
+                       'genre': genre, 'year': '2001'} for track in pool[index * 8:(index + 1) * 8])
     publish_bundles(store, {'all': {'wheelhouse': tracks},
                             '_radio': {'members': {'all': [track['key'] for track in tracks]}}}, 1234)
     monkeypatch.setattr(radio_session, "RadioCandidates", RadioCandidates)
 
 
-def test_monitor_upgrades_fallback_to_distinct_prepared_streams_without_changing_playback(poc, monkeypatch):
+def maintain(controller):
+    """Exercise the recurring app maintenance operation on its actual reader."""
+    controller.work.coordinator.submit(
+        lambda: controller._maintain_recordings(controller.session)).result(20)
+    wait_for_preparation(controller)
+
+
+def test_app_maintenance_upgrades_fallback_without_changing_saved_queue(poc, monkeypatch):
     from yt_playlist.rec import content_model, embedding_training as training, embedding_vectors as embed
 
     c, remote, frames, _, pool = poc
@@ -142,12 +168,7 @@ def test_monitor_upgrades_fallback_to_distinct_prepared_streams_without_changing
     monkeypatch.setattr(training, "build_vectors_from_baskets", forbidden)
     monkeypatch.setattr(content_model, "build_library_content", forbidden)
     monkeypatch.setattr(c.ctx.store.rec_model, "content_generation", forbidden)
-    waits = iter([False, True])
-    def wait(_):
-        if next(waits):
-            s.stop.set()
-    monkeypatch.setattr(s.wake, "wait", wait)
-    run_monitor(c, s, before_turn=wait)
+    maintain(c)
 
     assert s.candidates is not original and s.candidates is s.directions.candidates
     assert len(s.candidates.modes) == 4
@@ -156,34 +177,31 @@ def test_monitor_upgrades_fallback_to_distinct_prepared_streams_without_changing
     assert s.tracks == tracks and s.heard == heard and s.choices == choices
     assert s.directions.slots[s.directions.active]["id"] == active["id"]
     assert s.directions.slots[s.directions.active]["tracks"] == queue
-    assert c.ctx.bridge.now_playing["video_id"] == "v2"
-    assert remote.ids == [t["video_id"] for t in tracks]
-    assert not remote.adds and not remote.removes and len(frames) == 1
-    saved = c.persistence.load()
-    assert "fingerprint" not in saved
+    assert c.ctx.bridge.now_playing is None
+    assert [entry['identity_key'] for entry in saved(c)['entries']] == [t['key'] for t in tracks]
+    assert not any(frame['type'] == 'navigate' for frame in frames)
+    checkpoint = c.persistence.load()
+    assert 'fingerprint' not in checkpoint
 
 
-def test_pool_recovery_waits_for_an_explicit_stream_switch_to_finish(poc, monkeypatch):
+def test_explicit_selected_source_survives_late_prepared_pool_upgrade(poc, monkeypatch):
     c, remote, _, _, pool = poc
     c.start()
     play(c, "v2")
     s, original = c.session, c.session.candidates
     branch = c.status()["directions"][2]
-    c.select(branch["id"], c.status()["menu_id"])
-    requested = s.requested_direction
-    prepare_radio_track_groups(c, pool, monkeypatch)
-    c._refresh_candidates(s)
-    assert s.candidates is original and s.requested_direction is requested
-    c.advance(s)
-    assert s.requested_direction is None and s.replacement is None
+    assert c.select(branch["id"], c.status()["menu_id"])['ok']
+    wait_for_preparation(c)
     assert s.directions.active == 2
-    selected = list(s.directions.slots[2]["tracks"])
-    saved_ids = list(remote.ids)
-    c._refresh_candidates(s)
+    selected = [track['key'] for track in s.directions.slots[2]['tracks']]
+    saved_ids = [entry['identity_key'] for entry in saved(c)['entries']]
+    prepare_radio_track_groups(c, pool, monkeypatch)
+    maintain(c)
     assert s.candidates is not original
-    assert s.directions.active == 2 and s.directions.slots[2]["tracks"] == selected
-    assert remote.ids == saved_ids
-    assert c.ctx.bridge.now_playing["video_id"] == "v2"
+    assert s.directions.active == 2
+    assert [track['key'] for track in s.directions.slots[2]['tracks']] == selected
+    assert [entry['identity_key'] for entry in saved(c)['entries']] == saved_ids
+    assert s.position == 1 and c.ctx.bridge.now_playing is None
 
 
 def test_missing_pools_keep_the_menu_stable_until_scheduled_preparation(poc):
@@ -192,14 +210,11 @@ def test_missing_pools_keep_the_menu_stable_until_scheduled_preparation(poc):
     play(c, "v2")
     s, original = c.session, c.session.candidates
     menu = c.status()["menu_id"]
-    requested = []
-    c.ctx.rec_worker = SimpleNamespace(busy=False, trigger_mode_refresh=lambda: requested.append(True))
-    c._refresh_candidates(s)
+    maintain(c)
     s.candidates_checked_at = 0
-    c._refresh_candidates(s)
-    assert requested == []
+    maintain(c)
     assert s.candidates is original and c.status()["menu_id"] == menu
-    assert remote.ids == ["v1", "v2", "v3"] and not remote.adds and not remote.removes
+    assert [entry['identity_key'] for entry in saved(c)['entries']] == [track['key'] for track in s.tracks]
 
 
 def test_shared_publication_keeps_fallback_without_rebuilding_candidates(poc, monkeypatch):
@@ -210,13 +225,13 @@ def test_shared_publication_keeps_fallback_without_rebuilding_candidates(poc, mo
     original = session.candidates
     directions = c.status()['directions']
     playlist = session.playlist
-    prepares = []
-    c.ctx.rec_worker = SimpleNamespace(busy=False, trigger_mode_refresh=lambda: prepares.append(True))
 
     prepare_radio_track_groups(c, pool, monkeypatch)
     store = c.ctx.store
     grouped = store._fixture_bundle_payload
-    publish_bundles(store, {'all': {'wheelhouse': pool[:8]}}, 1235)
+    from yt_playlist.core.bundle_plan import ITEM_FIELDS
+    partial = [{key: value for key, value in track.items() if key in ITEM_FIELDS} for track in pool[:8]]
+    publish_bundles(store, {'all': {'wheelhouse': partial}}, 1235)
     production = radio_session.RadioCandidates
     builds = []
 
@@ -227,17 +242,17 @@ def test_shared_publication_keeps_fallback_without_rebuilding_candidates(poc, mo
     monkeypatch.setattr(radio_session, 'RadioCandidates', build)
     for _ in range(3):
         session.candidates_checked_at = 0
-        c._refresh_candidates(session)
+        maintain(c)
         assert session.candidates is original and c.status()['directions'] == directions
-    assert not builds and not prepares
+    assert not builds
 
     publish_bundles(store, grouped, 1236)
     session.candidates_checked_at = 0
-    c._refresh_candidates(session)
+    maintain(c)
     assert builds == [True] and len(session.candidates.modes) == 4
     assert c.session is session and session.playlist == playlist
-    assert c.ctx.bridge.now_playing['video_id'] == 'v2'
-    assert remote.ids == ['v1', 'v2', 'v3'] and not remote.adds and not remote.removes and len(frames) == 1
+    assert c.ctx.bridge.now_playing is None
+    assert not any(frame['type'] == 'navigate' for frame in frames)
 
 
 def test_failed_pool_upgrade_preserves_the_existing_streams_until_retry(poc, monkeypatch):
@@ -247,28 +262,28 @@ def test_failed_pool_upgrade_preserves_the_existing_streams_until_retry(poc, mon
     s, candidates = c.session, c.session.candidates
     directions, menu = s.directions, c.status()["menu_id"]
     prepare_radio_track_groups(c, pool, monkeypatch)
-    update = RadioDirections.update
+    factory = radio_session.RadioCandidates
 
     def fail(*args, **kwargs):
         raise RuntimeError("Temporary preparation failure")
 
-    monkeypatch.setattr(RadioDirections, "update", fail)
+    monkeypatch.setattr(radio_session, 'RadioCandidates', fail)
     with pytest.raises(RuntimeError, match="Temporary preparation failure"):
-        c._refresh_candidates(s)
+        maintain(c)
     assert s.candidates is candidates and s.directions is directions
     assert c.status()["menu_id"] == menu
     assert len(c.status()["directions"]) == 4
-    monkeypatch.setattr(RadioDirections, "update", update)
+    monkeypatch.setattr(radio_session, 'RadioCandidates', factory)
     s.candidates_checked_at = 0
-    c._refresh_candidates(s)
+    maintain(c)
     assert s.candidates is not candidates and len(s.candidates.modes) == 4
-    assert remote.ids == ["v1", "v2", "v3"] and not remote.adds and not remote.removes
+    assert [entry['identity_key'] for entry in saved(c)['entries']] == [track['key'] for track in s.tracks]
 
 
 def test_metadata_enrichment_is_requested_only_after_render_and_bad_fit_is_replaced(poc, monkeypatch):
     c, *_ = poc
     requests = []
-    c.ctx.enrich_worker = SimpleNamespace(prioritize=lambda keys: requests.append(list(keys)))
+    monkeypatch.setattr(c.ctx.enrich_worker, 'prioritize', lambda keys: requests.append(list(keys)))
     c.start()
     play(c, "v1")
     assert not requests
@@ -277,14 +292,33 @@ def test_metadata_enrichment_is_requested_only_after_render_and_bad_fit_is_repla
     c.seen(s.directions.menu_id)
     assert len(requests) == 1
     assert requests[0][0] == s.tracks[0]["key"]
-    old = s.directions.slots[1]["tracks"][0]
-    monkeypatch.setattr(s.candidates, "refresh_metadata", lambda tracks: old.update(genre="Metal", year="2000") or True)
-    monkeypatch.setattr(s.candidates, "fits", lambda track, anchor: track["video_id"] != old["video_id"])
-    c.listening.refresh_metadata(s)
+    committed = saved(c)['entries']
+    committed_keys = {entry['identity_key'] for entry in committed}
+    # Saved upcoming occurrences keep their deliberate audio source. Challenge
+    # a tentative recommendation so enrichment must repair every preview that
+    # contains it without rewriting the queue already promised to the listener.
+    old = next(track for track in s.directions.slots[1]['tracks']
+               if track['key'] not in committed_keys)
+
+    def enriched(tracks):
+        for track in tracks:
+            if track['key'] == old['key']:
+                track.update(genre='Metal', year='2000')
+        return True
+
+    model = s.candidates.planning_model()
+    monkeypatch.setattr(model, 'refresh_metadata', enriched)
+    monkeypatch.setattr(model, "fits", lambda track, anchor: track["video_id"] != old["video_id"])
+    maintain(c)
     assert s.metadata_revision == 1
-    c.advance(s)
-    assert all(old["video_id"] not in [t["video_id"] for t in b["tracks"]] for b in s.directions.slots)
-    assert s.observed_video == "v1"
+    assert old['video_id'] in s.metadata_rejected
+    assert all(old["video_id"] not in [t["video_id"] for t in b["tracks"]] for b in s.directions.slots), {
+        'rejected': sorted(s.metadata_rejected),
+        'blocked': sorted(s.directions.blocked),
+        'slots': [[t['video_id'] for t in branch['tracks']] for branch in s.directions.slots],
+    }
+    assert saved(c)['entries'] == committed
+    assert s.position == 0 and c.ctx.bridge.now_playing is None
 
 
 def test_radio_refreshes_metadata_for_current_and_played_table_rows(poc, monkeypatch):
@@ -292,7 +326,7 @@ def test_radio_refreshes_metadata_for_current_and_played_table_rows(poc, monkeyp
 
     c, *_ = poc
     requests = []
-    c.ctx.enrich_worker = SimpleNamespace(prioritize=lambda keys: requests.append(list(keys)))
+    monkeypatch.setattr(c.ctx.enrich_worker, 'prioritize', lambda keys: requests.append(list(keys)))
     c.start()
     play(c, "v1")
     play(c, "v2")
@@ -304,22 +338,21 @@ def test_radio_refreshes_metadata_for_current_and_played_table_rows(poc, monkeyp
         tid = ids[track["video_id"]]
         seed_enrichment(c.ctx.store, tid, "Techno", "2001")
     # Use the production catalog refresh against the fixture's deterministic sampler.
-    s.candidates.store = c.ctx.store
-    s.candidates.read_store = c.ctx.store
+    model = s.candidates.planning_model()
+    model.store = c.ctx.store
+    model.read_store = c.ctx.store
     from yt_playlist.controllers.radio_inputs import inputs_for
-    s.candidates.inputs = inputs_for(c.ctx.store)
-    s.candidates.affinities = {}
-    s.candidates._credit_cache = {}
-    s.candidates.prepared = SimpleNamespace(track_facts=lambda kind, keys, load: load(keys))
-    monkeypatch.setattr(s.candidates, "_rotation_facts",
-                        lambda tracks: RadioCandidates._rotation_facts(s.candidates, tracks), raising=False)
-    monkeypatch.setattr(s.candidates, "_energy", lambda tracks: False, raising=False)
-    monkeypatch.setattr(s.candidates, "_artist_credits",
-                        lambda tracks, refresh=False: RadioCandidates._artist_credits(
-                            s.candidates, tracks, refresh=refresh), raising=False)
-    monkeypatch.setattr(s.candidates, "refresh_metadata",
-                        lambda tracks: RadioCandidates.refresh_metadata(s.candidates, tracks))
-    c.listening.refresh_metadata(s)
+    model.inputs = inputs_for(c.ctx.store)
+    model.affinities = {}
+    model._credit_cache = {}
+    model.prepared = SimpleNamespace(track_facts=lambda kind, keys, load: load(keys))
+    # Bind hydration to each detached candidate copy, rather than closing over
+    # the live model and silently bypassing the worker's publication boundary.
+    monkeypatch.setattr(type(model), '_rotation_facts', RadioCandidates._rotation_facts, raising=False)
+    monkeypatch.setattr(type(model), '_energy', lambda self, tracks: False, raising=False)
+    monkeypatch.setattr(type(model), '_artist_credits', RadioCandidates._artist_credits, raising=False)
+    monkeypatch.setattr(type(model), 'refresh_metadata', RadioCandidates.refresh_metadata)
+    maintain(c)
     state = c.status()
     assert state["metadata_revision"] == 1
     assert all(t["genre"] == "Techno" and t["year"] == "2001" for t in state["tracks"][:2])

@@ -23,7 +23,7 @@ def test_committed_successor_does_not_wait_for_planner_or_append(store, tmp_path
         rows = store.radio_catalog.starter_library_tracks(600)
         started = radio.start(recording_key=rows[0]['key'])
         first = started['entries'][0]
-        assert radio.recording_transition(started['episode_id'], first['occurrenceId'])['ok']
+        assert radio.rotate_recording(started['episode_id'], first['occurrenceId'])['ok']
         deadline = time.monotonic() + 10
         while radio.session.directions_worker_active and time.monotonic() < deadline:
             time.sleep(.01)

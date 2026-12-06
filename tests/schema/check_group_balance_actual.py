@@ -202,7 +202,7 @@ def test_balancing_uses_scoped_evidence_and_preserves_unsupported_singletons():
 
         outside = conn.execute('''SELECT r.id,r.identity_key,r.effective_title,r.effective_artist,
             f.vibe,f.score,f.support FROM recordings r
-            JOIN vibe_recording_fits f ON f.recording_id=r.id
+            JOIN recording_vibes f ON f.recording_id=r.id
             WHERE r.redirect_recording_id IS NULL
               AND NOT (r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album)
               AND f.source='audio_measurement' AND f.support>0 AND f.score>0

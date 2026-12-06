@@ -36,11 +36,25 @@ def _use_playlist_mirror(h):
     h.app.state.ctx.client_provider = lambda: {h.main: h.on_air_provider}
 
 
-@pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
+@pytest.mark.parametrize('bridge_bootstrap', ['full_app'])
 @pytest.mark.parametrize('reload_page', [False, True], ids=['same-page', 'page-reloaded'])
 @pytest.mark.parametrize('slow_reply', [False, True], ids=['saved-successor', 'continuation-timeout'])
 @pytest.mark.parametrize('end_before_join', [False, True], ids=['joined-before-end', 'end-during-rejoin'])
 def test_native_radio_ends_after_backend_restart_while_planning_is_blocked(
+        request, slow_reply, end_before_join, reload_page, bridge_bootstrap, pytestconfig):
+    from tests.browser_deadline import supervise_journey
+
+    # Keep the real extension, backend restart and actual media endings inside
+    # an owned process group. A blocked server must not strand pytest teardown.
+    report = Path('build/on-air-backend-restart-reports') / request.node.name
+    if not supervise_journey(request, 'chromium', report, seconds=110):
+        return
+    _native_radio_ends_after_backend_restart_while_planning_is_blocked(
+        request.getfixturevalue('installed_bridge'), request.getfixturevalue('monkeypatch'),
+        slow_reply, end_before_join, reload_page, pytestconfig)
+
+
+def _native_radio_ends_after_backend_restart_while_planning_is_blocked(
         installed_bridge, monkeypatch, slow_reply, end_before_join, reload_page, pytestconfig):
     import threading
     import time

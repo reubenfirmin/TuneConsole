@@ -152,10 +152,11 @@ def test_exposure_uses_current_edition_and_only_visible_story_families():
     owner.listening.prepared.return_value = {'id': 'current', 'stories': [
         {'id': 'a', 'family': 'return'}, {'id': 'b', 'family': 'discovery'}]}
     assert owner.impressions('old', object())  # Stale editions have always been ignored.
-    queue.enqueue.assert_not_called()
+    queue.record.assert_not_called()
     assert not owner.impressions('current', ['a'] * 5)
     assert owner.impressions('current', ['a', 'unknown'])
-    assert queue.enqueue.call_args.args[2] == {'a', 'family:return', 'hero:a'}
+    kind, body, _now = queue.record.call_args.args
+    assert kind == 'editorial' and set(body['signatures']) == {'a', 'family:return', 'hero:a'}
 
 
 def test_story_query_refresh_and_viewed_command_preserve_pause():

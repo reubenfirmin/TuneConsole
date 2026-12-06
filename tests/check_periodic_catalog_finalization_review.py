@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from tests.test_catalog_song_versions import grouped, official
 from yt_playlist.core.store import Store
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.repos import catalog_grooming, metadata_writes, recording_selection, worker_settings
 
@@ -46,7 +47,7 @@ def periodic_once(store, monkeypatch, family):
     try:
         worker.start_ticker()
         assert finished.wait(10), 'The selected real periodic turn did not finish'
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         return {'turns': turns, 'publications': publications, 'errors': errors,
                 'mix_selection_prepared': worker._mix_selection_prepared}
     finally:

@@ -14,11 +14,33 @@ from yt_playlist.rec import catalog_artist_grooming, catalog_source_grooming, ca
 from yt_playlist.repos import catalog_grooming, worker_settings
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
 from yt_playlist.repos import catalog_source_grooming as source_repo
-from yt_playlist.repos.catalog_query import enrichment_recordings_sql
 
 
 PAIRS = ((6284, 16191), (6294, 16201), (6292, 16202), (6290, 16204), (3911, 5537))
 RECORDINGS = sorted({recording for pair in PAIRS for recording in pair} | {13265})
+
+
+@pytest.fixture(autouse=True)
+def single_source_turns(monkeypatch):
+    """Step one source at a time to observe resume points between sources."""
+    monkeypatch.setattr(catalog_source_grooming, 'TURN_SECONDS', 0)
+
+
+def position(store, cursor, *, retained=False):
+    """Place this runtime's source scan immediately before a named row."""
+    scan = store.tracks._catalog_source_scan(retained, False)
+    scan.cursor, scan.next_at = cursor, 0
+
+
+def admit_fernwake(store):
+    """Save Fernwake's release when this capture no longer owns it; report whether it did."""
+    source = store.tracks.catalog_source_subject(16191)
+    if store.conn.execute(f'SELECT 1 FROM ({enrichment_recordings_sql()}) WHERE recording_id=?',
+                          (source['recording_id'],)).fetchone() is not None:
+        return False
+    store.collection.add_saved_album({'browse': source['album_browse_id'],
+                                      'title': source['album'], 'artist': source['orig_artist']})
+    return True
 
 
 def inputs(store):
@@ -34,15 +56,14 @@ def test_named_source_repairs_without_fabricated_provider_evidence():
     store = Store(path)
     with closing(store.conn):
         store.init_schema()
+        saved_for_scope = admit_fernwake(store)
         before = inputs(store)
         assert set(RECORDINGS) <= {source['recording_id'] for source in before}
         # Resume the real worker immediately before each named source. The
         # provider is disconnected in this isolated snapshot; do not fabricate
         # official-track evidence to make the missing links pass.
         for source in before:
-            with store.conn.atomic():
-                worker_settings.save(store.conn, source_repo.STATE, json.dumps({
-                    'cursor': source['id'] - 1, 'retained_cursor': source['id'] - 1}))
+            position(store, source['id'] - 1, retained=True)
             candidate = store.tracks.next_catalog_source_subject(10**12, retained_only=True)
             if candidate and candidate['id'] == source['id']:
                 catalog_source_grooming.run_one(store, 10**12, {})
@@ -75,6 +96,7 @@ def test_named_source_repairs_without_fabricated_provider_evidence():
                                                     set(memberships.get(keys[pair[1]], ())))} for pair in PAIRS]
         report_file('source-metadata-repair.json').write_text(json.dumps({
             'provider_access': 'disconnected; retained evidence only', 'controlled_cursor_resumptions': True,
+            'controlled_collection_save': saved_for_scope,
             'before': before, 'after': after, 'changes': changes, 'links': links}, indent=2))
 
 
@@ -99,6 +121,7 @@ def test_later_retained_credit_progresses_past_provider_dependent_source_after_r
     store = Store(path)
     with closing(store.conn):
         store.init_schema()
+        saved_for_scope = admit_fernwake(store)
         later = store.tracks.catalog_source_subject(16191)
         assert later['artist_browse_id'] is None
         assert later['retained']['artist_browse_id'][0] == 'UCcgCr-JIQTaasUxUewAjheQ'
@@ -115,20 +138,22 @@ def test_later_retained_credit_progresses_past_provider_dependent_source_after_r
                 earlier = candidate
                 break
         assert earlier is not None
-        with store.conn.atomic():
-            worker_settings.save(store.conn, source_repo.STATE, json.dumps({
-                'cursor': earlier['id'] - 1, 'retained_cursor': earlier['id'] - 1}))
+        position(store, earlier['id'] - 1)
+        position(store, earlier['id'] - 1, retained=True)
         assert catalog_work_grooming.run_one(store, 10**12, clients=lambda: clients)
         assert store.tracks.catalog_source_subject(earlier['id'])['video_type'] is None
 
     restarted = Store(path)
     with closing(restarted.conn):
         restarted.init_schema()
+        # Restart begins new passes; resume them at the named neighbourhood.
+        position(restarted, earlier['id'] - 1)
+        position(restarted, earlier['id'] - 1, retained=True)
         examined = []
         while restarted.tracks.catalog_source_subject(later['id'])['artist_browse_id'] is None:
             candidate = restarted.tracks.next_catalog_source_subject(10**12, retained_only=True)
             assert candidate is not None and candidate['id'] <= later['id']
-            assert candidate['id'] > (examined[-1] if examined else earlier['id'])
+            assert candidate['id'] > (examined[-1] if examined else earlier['id'] - 1)
             examined.append(candidate['id'])
             assert catalog_work_grooming.run_one(restarted, 10**12, clients=lambda: clients)
         repaired = restarted.tracks.catalog_source_subject(later['id'])
@@ -140,6 +165,7 @@ def test_later_retained_credit_progresses_past_provider_dependent_source_after_r
         assert not requested or set(requested) == {earlier['video_id']}
         report_file('retained-source-queue-progress.json').write_text(json.dumps({
             'provider_access': provider_failure or 'disconnected', 'provider_requests': requested,
+            'controlled_collection_save': saved_for_scope,
             'controlled_cursor_start': earlier['id'] - 1, 'restarted_after_first_pass': True,
             'earlier_provider_dependent_source': earlier['id'], 'provider_retry_source': pending['id'],
             'later_repaired_source': repaired['id'], 'artist_browse_id': repaired['artist_browse_id'],
@@ -156,8 +182,7 @@ def test_fernwake_exact_watch_evidence_reaches_actual_version_pair():
         store.init_schema()
         source = store.tracks.repository.catalog_source_subject(16191)
         assert source['recording_id'] == 16191 and source['video_type'] is None
-        with store.conn.atomic():
-            worker_settings.save(store.conn, source_repo.STATE, json.dumps({'cursor': source['id'] - 1}))
+        position(store, source['id'] - 1)
         selected = store.tracks.next_catalog_source_subject(10**12)
         report_file('fernwake-watch-bridge-inputs.json').write_text(json.dumps({
             'source': source, 'selected_source': selected,
@@ -258,8 +283,8 @@ def test_unreadable_reported_source_allows_later_source_and_artist_progress_afte
             'artists': [{'name': broken['orig_artist'], 'id': broken['artist_browse_id']}],
             'videoType': 'MUSIC_VIDEO_TYPE_ATV', 'duration_seconds': broken['duration_s'],
         }
+        position(store, broken['id'] - 1)
         with store.conn.atomic():
-            worker_settings.save(store.conn, source_repo.STATE, json.dumps({'cursor': broken['id'] - 1}))
             worker_settings.save(store.conn, 'catalog_artist_identity_sweep', '{}')
         assert store.tracks.next_catalog_source_subject(10**12)['id'] == broken['id']
         with closing(store.conn.execute('SELECT id FROM track_sources ORDER BY id')) as cursor:
@@ -267,9 +292,9 @@ def test_unreadable_reported_source_allows_later_source_and_artist_progress_afte
             assert catalog_work_grooming.run_one(store, 10**12, clients=lambda: {1: client})
         failed_request = ('album', broken['album_browse_id']) if broken_endpoint == 'album' else ('watch', video_id)
         assert failed_request in requests
-        first_source_state = json.loads(worker_settings.read(store.conn, source_repo.STATE))
+        first_source_cursor = store.tracks._catalog_source_scan(False, False).cursor
         first_artist_state = json.loads(worker_settings.read(store.conn, 'catalog_artist_identity_sweep'))
-        assert first_source_state['cursor'] == broken['id']
+        assert first_source_cursor == broken['id']
         assert first_artist_state['cursor'] > 0 and artist_lookups
         after_broken = store.tracks.catalog_source_subject(broken['id'])
         assert after_broken['album'] in (None, '')
@@ -290,7 +315,8 @@ def test_unreadable_reported_source_allows_later_source_and_artist_progress_afte
     restarted = Store(path)
     with closing(restarted.conn):
         restarted.init_schema()
-        assert json.loads(worker_settings.read(restarted.conn, source_repo.STATE)) == first_source_state
+        # Source positions are runtime-only; resume just past the unreadable row.
+        position(restarted, broken['id'])
         assert json.loads(worker_settings.read(restarted.conn, 'catalog_artist_identity_sweep')) == first_artist_state
         assert restarted.tracks.catalog_source_subject(broken['id']) == after_broken
         with closing(restarted.conn.execute('SELECT id FROM artists ORDER BY id')) as cursor:
@@ -300,9 +326,9 @@ def test_unreadable_reported_source_allows_later_source_and_artist_progress_afte
         changes = {field: [later[field], repaired[field]] for field in source_repo.FIELDS
                    if later[field] != repaired[field]}
         assert changes
-        final_source_state = json.loads(worker_settings.read(restarted.conn, source_repo.STATE))
+        final_source_cursor = restarted.tracks._catalog_source_scan(False, False).cursor
         final_artist_state = json.loads(worker_settings.read(restarted.conn, 'catalog_artist_identity_sweep'))
-        assert final_source_state['cursor'] == later['id']
+        assert final_source_cursor == later['id']
         assert final_artist_state['cursor'] > first_artist_state['cursor']
         assert requests.count(failed_request) == 1
         assert repaired['recording_id'] == later['recording_id'] and repaired['video_id'] == later['video_id']
@@ -315,6 +341,6 @@ def test_unreadable_reported_source_allows_later_source_and_artist_progress_afte
             'restarted_after_first_pass': True, 'broken_source': broken['id'],
             'broken_album': broken['album_browse_id'], 'requests': requests,
             'broken_after_first_pass': after_broken, 'later_source': later['id'], 'later_changes': changes,
-            'source_states': [first_source_state, final_source_state],
+            'source_cursors': [first_source_cursor, final_source_cursor],
             'artist_states': [first_artist_state, final_artist_state], 'artist_lookups': artist_lookups,
             'new_artist_identity_proof': False}, indent=2))

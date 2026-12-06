@@ -154,36 +154,27 @@ def maintain_retention(store):
         store.group_evidence.collect_unpublished_mixes()
         reap_pending(store)
 
-    def files(*, groups=False):
-        attribute = '_group_output_collector' if groups else '_recommendation_output_collector'
-        collector = getattr(store, attribute, None)
+    def files():
+        collector = getattr(store, '_recommendation_output_collector', None)
         if collector is None:
-            if groups:
-                from yt_playlist.core.recommendation_outputs import OrphanCollector
-                # Current definitions live in SQLite. The old packed group
-                # documents have no owners after the upgrade.
-                collector = OrphanCollector(store.group_evidence.files.groups, owners=())
-            else:
-                collector = store.group_evidence.output_collector()
-            setattr(store, attribute, collector)
+            collector = store._recommendation_output_collector = store.group_evidence.output_collector()
         while True:
             progress = store.group_evidence.collect_output_files(collector)
-            prefix = 'group_' if groups else ''
             for name, value in (('output_files', progress.files), ('output_bytes', progress.byte_size),
                                 ('checked_files', progress.checked)):
-                result[prefix + name] = result.get(prefix + name, 0) + value
+                result[name] = result.get(name, 0) + value
             if progress.blocked:
                 result['pending'] = True
                 return
             if not progress.pending:
-                delattr(store, attribute)
+                delattr(store, '_recommendation_output_collector')
                 return
             if exhausted():
                 return
 
     turns = [(lambda: sql_turn(store.recommendations.cleanup_generations), .1),
-             (lambda: sql_turn(store.recommendations.cleanup_pools), .1), (files, .25),
-             (group_cleanup, .25), (lambda: files(groups=True), .1)]
+             (lambda: sql_turn(store.recommendations.cleanup_pools), .1), (files, 1.0),
+             (group_cleanup, .25)]
     with store._lock:
         if not hasattr(store, '_retention_lock'):
             store._retention_lock = threading.Lock()
@@ -205,8 +196,7 @@ def maintain_retention(store):
 
 def close_retention(store):
     """Release any directory iterator after the worker has stopped."""
-    for attribute in ('_recommendation_output_collector', '_group_output_collector'):
-        collector = getattr(store, attribute, None)
-        if collector is not None:
-            collector.close()
-            delattr(store, attribute)
+    collector = getattr(store, '_recommendation_output_collector', None)
+    if collector is not None:
+        collector.close()
+        delattr(store, '_recommendation_output_collector')

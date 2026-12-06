@@ -18,6 +18,14 @@ class VibeModelsRepo(Repo):
         with self.conn.atomic():
             vibe_model_file_writes.complete(self.conn, identity, generation, size)
 
+    @finalizer
+    @synchronized
+    def delete_files(self, identities):
+        if not identities:
+            return 0
+        with self.conn.atomic():
+            return vibe_model_file_writes.delete_identities(self.conn, identities)
+
     @synchronized
     def file_reference(self, generation):
         with keyed_reads(self._store, 'collection_file_writes', (bytes.fromhex(generation).hex(),)):

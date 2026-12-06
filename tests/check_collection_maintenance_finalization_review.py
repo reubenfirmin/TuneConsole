@@ -11,6 +11,7 @@ import pytest
 from tests.file_custody_support import expire_file
 from yt_playlist.controllers.collection_retention import CollectionCollector
 from yt_playlist.core import collection_recovery, fao
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.rec import rec_params
 from yt_playlist.rec.rec_worker import RecWorker
 
@@ -53,7 +54,7 @@ def scheduled(store, monkeypatch, name, done, turns, publications):
     try:
         worker.start_ticker()
         assert finished.wait(10), f'The scheduled {name} did not reach its observable result'
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         yield work
     finally:
         worker.shutdown()

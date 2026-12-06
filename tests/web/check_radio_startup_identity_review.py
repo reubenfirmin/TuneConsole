@@ -20,7 +20,7 @@ def test_rejected_startup_preserves_other_heard_fields_and_retry_adds_no_saved_o
         monkeypatch.setattr(radio.policy, 'next_track', lambda _: next(successors, None))
         started = radio.start(recording_key=rows['review-0']['key'])
         first = started['entries'][0]
-        assert radio.recording_transition(started['episode_id'], first['occurrenceId'])['ok']
+        assert radio.rotate_recording(started['episode_id'], first['occurrenceId'])['ok']
         assert radio.work.wait(10)
 
         def heard_without_artist_hydration():

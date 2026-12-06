@@ -148,6 +148,13 @@ document.addEventListener('htmx:afterSwap', (e) => {
 
   function highlightCurrent() {
     var current = window.playbackController?.state();
+    var actual = window.playbackStatus?.snapshot;
+    actual = actual?.connected ? actual.now_playing : null;
+    // Highlighting is presentation of the actual song. The app queue entry
+    // only picks among duplicate rows while YouTube still plays that video;
+    // YouTube's own queue can move on without the app adopting the change.
+    if (current && current.entry.source === 'youtube' && actual?.video_id &&
+        actual.video_id !== current.entry.videoId) current = null;
     if (current) {
       var rows = Array.from(document.querySelectorAll('tr[data-vid]')).filter(row => !row.closest('.radio-playlist'));
       rows.forEach(row => row.classList.remove('now-playing'));

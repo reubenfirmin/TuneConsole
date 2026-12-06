@@ -282,15 +282,14 @@ def _work_subject(conn, recording):
             SELECT video_id,orig_title,orig_artist,album,duration_s,video_type,
                    artist_browse_id,album_browse_id,metadata_corrected_fields
             FROM track_sources WHERE recording_id=? AND source_type='youtube'
-              AND effective_available IS NOT 0 AND video_type='MUSIC_VIDEO_TYPE_ATV'
+              AND effective_available IS NOT 0
               AND orig_title IS NOT NULL AND orig_artist IS NOT NULL AND album IS NOT NULL
-              AND artist_browse_id IS NOT NULL AND album_browse_id IS NOT NULL
               AND duration_s>0 ORDER BY video_id
         ''', (recording,)):
             source = dict(row)
             corrected = json.loads(source.pop('metadata_corrected_fields') or '{}')
             if (all(source[field].strip() for field in
-                    ('orig_title', 'orig_artist', 'album', 'artist_browse_id', 'album_browse_id'))
+                    ('orig_title', 'orig_artist', 'album'))
                     and not any(corrected.get(field) for field in source)):
                 sources.append(source)
     references = {row[0]: [] for row in conn.execute('''
@@ -318,6 +317,18 @@ def _work_subject(conn, recording):
         source.pop('metadata_corrected_fields')
         if source not in references[reference]:
             references[reference].append(source)
+    # General enrichment may retain a work suggestion from a more recent
+    # recording lookup than its selected recording identifier. Investigate
+    # that reference as a lead, corroborating it against each source as usual.
+    from yt_playlist.providers.musicbrainz import recording_id_from_reference
+    for (evidence,) in conn.execute(f'''
+        SELECT l.evidence FROM recording_relationships l
+        WHERE l.recording_id=? AND l.kind='performance_of' AND l.source='musicbrainz'
+          AND l.status='candidate' AND {recording_relationships.CURRENT}
+    ''', (recording,)):
+        reference = recording_id_from_reference(json.loads(evidence).get('recording_reference'))
+        if reference and reference not in references:
+            references[reference] = sources.copy()
     return {'recording_id': recording,
             'references': [{'reference': reference, 'sources': captures}
                            for reference, captures in sorted(references.items())],
@@ -386,9 +397,8 @@ def prepare_work_subject(conn, now):
         row = conn.execute(f'''
             SELECT s.recording_id FROM track_sources s
             WHERE s.recording_id>? AND s.source_type='youtube' AND s.effective_available IS NOT 0
-              AND s.video_type='MUSIC_VIDEO_TYPE_ATV' AND s.duration_s>0
+              AND s.duration_s>0
               AND s.orig_title IS NOT NULL AND s.orig_artist IS NOT NULL AND s.album IS NOT NULL
-              AND s.artist_browse_id IS NOT NULL AND s.album_browse_id IS NOT NULL
               {deferred}
               AND EXISTS (SELECT 1 FROM ({scope}))
             GROUP BY s.recording_id ORDER BY s.recording_id LIMIT 1

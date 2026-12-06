@@ -8,7 +8,6 @@ from pathlib import Path
 from yt_playlist.rec import audio_vibe_runtime as bounded
 
 FORMAT = 'audio-vibe-relax-1'
-VERSION = 'relax-routing-1'
 MAX_BYTES = 256 * 1024
 DEFAULT_PATH = Path(__file__).with_name('data') / 'relax-vibes.json'
 ENVIRONMENT_KEY = 'YT_PLAYLIST_AUDIO_VIBE_RELAX_MODEL'
@@ -29,10 +28,6 @@ def configured_path():
 
 def mode():
     return 'active' if bounded.configured(MODE_KEY, 'active') == 'active' else 'off'
-
-
-def identity():
-    return bounded.identity(VERSION, mode(), configured_path(), load)
 
 
 def validate(artifact):

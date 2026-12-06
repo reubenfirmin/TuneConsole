@@ -94,7 +94,12 @@ def configure(log_path=None) -> None:
     path = log_path or paths.app_log_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.handlers.TimedRotatingFileHandler(
-        path, when="midnight", backupCount=7, encoding="utf-8")
+        path, when="midnight", backupCount=3, encoding="utf-8")
+    for expired in handler.getFilesToDelete():
+        try:
+            os.remove(expired)
+        except OSError:
+            pass
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
     root.addHandler(handler)
     _installed.append(handler)

@@ -97,8 +97,8 @@ class ProfileFiles:
                                   for key, owner, size, version, digest in record['rows'])
         return references
 
-    def garbage(self, before, *, limit=16):
-        return _garbage(self, before, limit=limit)
+    def garbage(self, before, *, limit=256, state=None):
+        return _garbage(self, before, limit=limit, state=state)
 
     @staticmethod
     def remove(path, info):
@@ -262,9 +262,9 @@ def references(conn):
 
 
 @contextmanager
-def _garbage(files, before, *, limit):
-    if type(limit) is not int or not 1 <= limit <= 256:
-        raise ValueError('Profile collection budget must be 1 to 256')
+def _garbage(files, before, *, limit, state=None):
+    if type(limit) is not int or not 1 <= limit <= 512:
+        raise ValueError('Profile collection budget must be 1 to 512')
     def shard(name):
         return len(name) == 2 and all(c in '0123456789abcdef' for c in name)
     # The installed cursor stores a numeric kind/shard index. The new traversal
@@ -273,11 +273,16 @@ def _garbage(files, before, *, limit):
             prefixes=('recording', 'source', 'recording/by-id', 'source/by-id')) as work, \
             file_collection.collector(files.root) as admitted:
         if not admitted:
+            if state is not None:
+                state['blocked'] = True
             yield iter(())
             return
+        work.finished = False
         def candidates():
             for _ in range(limit):
                 path = work.next()
+                if work.finished:
+                    return
                 if path is None:
                     continue
                 identity = record_id(path)
@@ -291,10 +296,14 @@ def _garbage(files, before, *, limit):
                 else:
                     continue
                 try:
+                    if path.stat().st_mtime > before:
+                        continue
                     info = fao.read(path, max_bytes=MAX_BYTES).info
-                    if info.ctime_ns / 1e9 <= before:
+                    if info.mtime_ns / 1e9 <= before:
                         yield parts[0], reference, path, info
                 except (FileNotFoundError, fao.FileChanged):
                     continue
+            if state is not None and not work.finished:
+                state['more'] = True
         yield candidates()
         work.save()

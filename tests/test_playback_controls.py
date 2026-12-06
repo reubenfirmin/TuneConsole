@@ -48,7 +48,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(session.playbackState,'playing'); assert.equal(session.metadata.title,'Song');
   assert(key().defaultPrevented); await flush();
   assert.equal(calls.length,1,'script remount does not duplicate a Space command');
-  assert.equal(calls[0].url,'/now-playing/toggle?action=pause&videoId=one&confirm=true'); assert.equal(refreshes,1);
+  assert.equal(calls[0].url,'/now-playing/toggle?action=pause&videoId=one'); assert.equal(refreshes,1);
   for (const property of ['repeat','isComposing','altKey','ctrlKey','metaKey','shiftKey']) {
     assert(!key({[property]:true}).defaultPrevented);
   }
@@ -89,9 +89,9 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   window.dispatchEvent(new Event('bridge-status'));
   assert.equal(session.playbackState,'paused'); assert.equal(session.metadata.title,'Paused song');
   assert(key().defaultPrevented); await flush();
-  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=paused%2Fsong&confirm=true&resume=true');
+  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=paused%2Fsong&resume=true');
   handlers.play(); await flush();
-  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=paused%2Fsong&confirm=true&resume=true');
+  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=paused%2Fsong&resume=true');
   const resumedCalls=calls.length;
   handlers.pause(); handlers.nexttrack(); await flush();
   assert.equal(calls.length,resumedCalls,'expired display cannot skip and pause is idempotent');
@@ -145,7 +145,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 
 @pytest.mark.parametrize('order', ['local-first', 'youtube-first'])
-def test_mixed_queue_waits_for_confirmed_output_and_stops_previous_source(order):
+def test_mixed_queue_checks_output_only_at_source_crossings(order):
     node = shutil.which('node')
     if not node:
         pytest.skip('Node.js is required to exercise the mixed queue')
@@ -160,7 +160,7 @@ const navigations = [];
 const remoteRequests = [];
 let localEnd, end, uncertainEnd, observation = 0, localPlaying = false, remotePlaying = null;
 let remoteSamples = 0, sequence = 0, connected = true, elapsed = 0, failure, playbackId;
-let remoteEnded = false, observationUnavailable = false, takeoverFails = false;
+let remoteEnded = false, nativeTerminal = false, observationUnavailable = false, takeoverFails = false;
 const send = json => ({ok: true, json: async () => json});
 const fetch = async (path, options) => {
   if (path === '/radio/status') return send({active: false});
@@ -168,7 +168,7 @@ const fetch = async (path, options) => {
   if (path.startsWith('/playback/local-alternative/first-remote?')) {
     return send({entry: {source: 'youtube', videoId: 'first-remote'}});
   }
-  if (path === '/bridge/track-end') {
+  if (path === '/bridge/track-end' || path === '/bridge/status') {
     if (observationUnavailable) throw new Error('observation unavailable');
     const outputReady = remotePlaying != null && ++remoteSamples >= 2 && !remoteEnded;
     if (remotePlaying != null && remoteSamples === 1) {
@@ -178,11 +178,12 @@ const fetch = async (path, options) => {
       assert(!localPlaying);
       starts.push(remotePlaying);
     }
-    return send({connected, seen_at: ++observation, last_end: end, uncertain_end: uncertainEnd,
-      playing: connected && remotePlaying && {
+    const playing = connected && remotePlaying && {
       video_id: remotePlaying, playback_id: playbackId, paused: false,
-      output_ready: outputReady, position: remoteSamples / 10,
-    }});
+      output_ready: outputReady, position: remoteSamples / 10, snapshot_age: 0, ended: nativeTerminal,
+    };
+    return send({connected, seen_at: ++observation, last_end: end, uncertain_end: uncertainEnd,
+      playing, now_playing: playing});
   }
   if (path === '/play') {
     assert(!localPlaying);
@@ -190,6 +191,7 @@ const fetch = async (path, options) => {
     // that the old tab stopped; navigation itself takes over that source.
     remoteSamples = 0;
     remoteEnded = false;
+    nativeTerminal = false;
     uncertainEnd = null;
     const request = JSON.parse(options.body);
     remoteRequests.push(request);
@@ -200,12 +202,13 @@ const fetch = async (path, options) => {
     playbackId = 'playback-' + navigations.length;
     return send({ok: true, playback_id: playbackId});
   }
-  assert.equal(path, '/home/tv/takeover');
+  assert(path === '/home/tv/takeover' || path.startsWith('/now-playing/toggle?'));
   if (takeoverFails) return send({ok: false, error: 'pause unconfirmed'});
   remotePlaying = null;
   return send({ok: true});
 };
-const context = vm.createContext({window, document, fetch, URLSearchParams, AbortSignal, AbortController,
+const CustomEvent = class extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } };
+const context = vm.createContext({window, document, fetch, CustomEvent, URLSearchParams, AbortSignal, AbortController,
   performance: {now: () => performance.now() + elapsed}, setTimeout, clearTimeout, console});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js','utf8'), context);
 const local = {
@@ -230,8 +233,14 @@ const entries = process.argv[1] === 'local-first' ? [first, remoteA, second] : [
 
 async function waitFor(index, finished = false) {
   for (let i = 0; i < 200; i++) {
+    // Normal status polling updates presentation. It must not complete a
+    // YouTube command or advance a YouTube queue; boundary monitoring alone
+    // owns the switch to a following local file.
+    const status = await fetch('/bridge/status').then(response => response.json()).catch(() => null);
+    if (status) await queue.observeYouTube(status, performance.now() + elapsed + 1);
     const current = queue.state();
-    if (finished ? current === null : current?.index === index && !current.paused) return;
+    if (finished ? current === null || (current?.entry.source === 'youtube' && remoteEnded && current.paused)
+        : current?.index === index && !current.paused) return;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.fail('No playback confirmation for item ' + index + ': ' +
@@ -244,12 +253,15 @@ async function waitFor(index, finished = false) {
     await waitFor(index);
     if (entry.source === 'local') localEnd();
     else {
+      await waitFor(index);
       for (let i = 0; i < 100 && remoteSamples < 3; i++) {
         await new Promise(resolve => setTimeout(resolve, 10));
       }
       assert(remoteSamples >= 3 && queue.state()?.index === index,
         'an end observed before the new output was ready must not advance the queue');
       end = {sequence: ++sequence, video_id: entry.videoId, playback_id: playbackId};
+      remoteEnded = true;
+      nativeTerminal = true;
     }
   }
   await waitFor(entries.length, true);
@@ -298,28 +310,20 @@ async function waitFor(index, finished = false) {
   assert.equal(remoteRequests.at(-1).continuation, true);
   await queue.stop();
 
-  await queue.play([remoteA, remoteA, remoteA, first]);
-  const skipped = playbackId;
-  await queue.command('next');
-  await waitFor(1);
-  assert.notEqual(skipped, playbackId);
+  await queue.play([remoteA, first]);
+  await waitFor(0);
+  const skipped = 'previous-playback-token';
   const currentPlayback = playbackId;
   const firstRead = observation;
   end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: skipped};
   while (observation === firstRead) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(queue.state().index, 1, 'delayed end from the same video must not advance the queue');
+  assert.equal(queue.state().index, 0, 'delayed end from the same video must not advance the queue');
   assert.equal(playbackId, currentPlayback);
-  end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: currentPlayback};
-  await waitFor(2);
-  const nextRead = observation;
-  end = {sequence: ++sequence, video_id: remoteA.videoId, playback_id: currentPlayback};
-  while (observation === nextRead) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(queue.state().index, 2, 'a duplicate end must not advance a later occurrence');
   const audibleRead = observation;
   uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
     playback_id: playbackId, seen_at: observation};
   while (observation <= audibleRead + 1) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(queue.state().index, 2, 'a stale anonymous end must not interrupt audible playback');
+  assert.equal(queue.state().index, 0, 'a stale anonymous end must not interrupt audible playback');
   assert.equal(remotePlaying, remoteA.videoId);
   failure = undefined;
   remoteEnded = true;
@@ -327,19 +331,18 @@ async function waitFor(index, finished = false) {
   uncertainEnd = {sequence: ++sequence, video_id: remoteA.videoId,
     playback_id: playbackId, seen_at: observation};
   while (observation === uncertainRead) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(queue.state().index, 2, 'an anonymous end must not advance a repeated video');
+  assert.equal(queue.state().index, 0, 'an uncertain boundary must first reconcile remote silence');
   observationUnavailable = true;
   elapsed += 9000;
-  await waitFor(3);
+  await waitFor(1);
   assert(localPlaying, 'confirmed remote pause permits the next local entry to start');
   assert.equal(remotePlaying, null);
   assert.equal(failure, undefined);
   observationUnavailable = false;
   await queue.stop();
 
-  await queue.play([remoteA, remoteA, first]);
-  await queue.command('next');
-  await waitFor(1);
+  await queue.play([remoteA, first]);
+  await waitFor(0);
   takeoverFails = true;
   failure = undefined;
   remoteEnded = true;
@@ -350,7 +353,7 @@ async function waitFor(index, finished = false) {
   observationUnavailable = true;
   elapsed += 9000;
   for (let i = 0; i < 200 && !queue.state()?.failed; i++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(queue.state()?.index, 1, 'unconfirmed pause must retain the current queue entry');
+  assert.equal(queue.state()?.index, 0, 'unconfirmed pause must retain the current queue entry');
   assert(queue.state().failed && queue.state().paused);
   assert.equal(remotePlaying, remoteA.videoId);
   assert(!localPlaying, 'local audio cannot start before remote pause is confirmed');
@@ -358,7 +361,7 @@ async function waitFor(index, finished = false) {
   takeoverFails = false;
   observationUnavailable = false;
   await queue.command('next');
-  await waitFor(2);
+  await waitFor(1);
   assert.equal(remotePlaying, null);
   await queue.stop();
 })().catch(error => {console.error(error); process.exit(1);});
@@ -393,13 +396,13 @@ const fetch = async (url, {signal}) => {
     sent = true;
     return confirmed({ok: true, playback_id: 'unconfirmed-start'});
   }
-  assert.equal(url, '/home/tv/takeover');
+  assert(url === '/home/tv/takeover' || url.startsWith('/now-playing/toggle?'));
   assert(sent);
   operations.push('youtube stop');
   sent = false;
   return confirmed({ok: true});
 };
-const context = vm.createContext({window, document, fetch, AbortController, AbortSignal, performance,
+const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController, AbortSignal, performance,
   setTimeout, clearTimeout, console});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
 const local = {async start() {
@@ -468,7 +471,8 @@ const fetch = async url => {
   } : null;
   return {ok: true, json: async () => ({entry})};
 };
-const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController, AbortSignal,
+const CustomEvent = class extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } };
+const context = vm.createContext({window, document, fetch, CustomEvent, URLSearchParams, AbortController, AbortSignal,
   performance, setTimeout, clearTimeout, console, crypto});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
 const source = {

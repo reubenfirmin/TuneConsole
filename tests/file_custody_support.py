@@ -24,10 +24,12 @@ def verify(conn):
 
 
 def expire_file(path):
-    """Age real FAO bytes past the 30-day unowned-file grace period."""
+    """Age real FAO bytes past the unowned-file grace period."""
     with fao.read(path) as content:
         encoded, age = content.read(), content.info
-    fao.write(path, fao.Content(encoded, metadata=replace(age, ctime_ns=age.ctime_ns - 31 * 86400 * 10**9)))
+    delta = 31 * 86400 * 10**9
+    fao.write(path, fao.Content(encoded, metadata=replace(
+        age, mtime_ns=age.mtime_ns - delta, ctime_ns=age.ctime_ns - delta)))
 
 
 class FileInventory:

@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient
 from yt_playlist.core.bridge import Bridge
 from yt_playlist.core.store import Store
-from yt_playlist.core.worker_coordinator import require_compute_phase
+from yt_playlist.core.worker_coordinator import BACKGROUND, require_compute_phase
 from yt_playlist.rec import home_prepared
 from yt_playlist.web.app import create_app
 
@@ -81,7 +81,7 @@ def test_home_artwork_dispatch_preserves_partial_work_and_recovers_after_reopen(
         reply = http.get(path)
         assert reply.status_code == 200, reply.text
         assert finished.wait(15), 'Normal Home request did not finish the scheduled artwork turn'
-        active_work[0].coordinator.call(lambda: None, priority=2)
+        active_work[0].coordinator.call(lambda: None, priority=BACKGROUND)
         return reply
 
     app, finished = application(store)

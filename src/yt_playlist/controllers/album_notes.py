@@ -1,6 +1,7 @@
 """Editorial demand and publication, independent of SQL and file storage details."""
 from yt_playlist.repos import album_note_outputs, album_note_requests
 from yt_playlist.repos.recommendation_work import finite
+from yt_playlist.core.worker_coordinator import finalizer
 
 
 class AlbumNotes:
@@ -38,6 +39,10 @@ class AlbumNotes:
             return
         cache = self.proposals.get_proposals('album_notes') or {}
         finite(now)
+        return self._request(albums, cache, now, current_only=current_only, visible=visible)
+
+    @finalizer
+    def _request(self, albums, cache, now, *, current_only, visible):
         with self.repository.transaction():
             previous = self.repository.requests()
             queued = self._demand(albums, cache, dict(previous), now, current_only, visible)

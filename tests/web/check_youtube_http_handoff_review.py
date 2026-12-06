@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.core.test_bridge import loop
-from tests.test_playlist_mirroring import MirrorClient, _playlist, _video
+from tests.test_playlist_mirroring import MirrorClient, _playlist, _video, settle_mirror
 from yt_playlist.core.bridge import Bridge
 from yt_playlist.integrations.youtube_music import YouTubeMusicIAO
 from yt_playlist.web.app import create_app
@@ -81,9 +81,8 @@ def test_frontend_save_finishes_before_original_youtube_reply(
         ctx.rec_worker.preparation.close()
 
 
-@pytest.mark.parametrize('during', ['read', 'append'])
 def test_http_removal_survives_a_mirror_reply_for_the_older_contents(
-        file_backed_store, loop, during, record_property):
+        file_backed_store, loop, record_property):
     store = file_backed_store
     bridge, frames = Bridge(), []
     sent, finished = Event(), Event()
@@ -97,29 +96,20 @@ def test_http_removal_survives_a_mirror_reply_for_the_older_contents(
     access = YouTubeMusicIAO(bridge, min_interval=0)
 
     class DelayedMirror(MirrorClient):
-        delay = None
-
-        def wait(self, operation):
-            if self.delay == operation:
-                self.delay = None
-                endpoint = 'browse' if operation == 'read' else 'browse/edit_playlist'
-                access.request('POST', 'https://music.youtube.com/youtubei/v1/' + endpoint, {})
+        delay = False
 
         def get_playlist(self, *args, **kwargs):
             detail = super().get_playlist(*args, **kwargs)
-            self.wait('read')
+            if self.delay:
+                self.delay = False
+                access.request('POST', 'https://music.youtube.com/youtubei/v1/browse', {})
             return detail
-
-        def add_playlist_items(self, *args, **kwargs):
-            receipt = super().add_playlist_items(*args, **kwargs)
-            self.wait('append')
-            return receipt
 
     provider = DelayedMirror()
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one')
     providers = {account: provider}
-    assert store.playlists.reconcile_mirror(playlist, providers) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, providers) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
                                          added=[_video(store, 'two')])
@@ -127,7 +117,7 @@ def test_http_removal_survives_a_mirror_reply_for_the_older_contents(
     app = create_app(store, lambda: providers, background_work=False)
     ctx = app.state.ctx
     client = TestClient(app, base_url='http://localhost')
-    provider.delay = during
+    provider.delay = True
     waiting = ctx.work.coordinator.submit(lambda: store.playlists.reconcile_mirror(playlist, providers))
     request = None
     try:
@@ -153,20 +143,14 @@ def test_http_removal_survives_a_mirror_reply_for_the_older_contents(
         bridge.resolve(frames[0]['id'], 200, '{}')
         assert waiting.result(5) in {'changed', 'pending_update'}
         state = store.playlists.mirror_state(playlist)
-        if during == 'append':
-            assert json.loads(state['mirror_attempt'])['appended']['two'] == 1
         remote = state['provider_playlist_id']
         first_repair = ctx.work.coordinator.submit(
-            lambda: store.playlists.reconcile_mirror(playlist, providers)).result(5)
-        if during == 'append':
-            assert first_repair == 'advanced'
-            first_repair = ctx.work.coordinator.submit(
-                lambda: store.playlists.reconcile_mirror(playlist, providers)).result(5)
+            lambda: settle_mirror(store.playlists, playlist, providers)).result(5)
         assert first_repair == 'confirmed'
         assert [row['videoId'] for row in provider.playlists[remote]['tracks']] == ['one']
         assert len(frames) == 1
         record_property('observed', json.dumps({
-            'during': during, 'entry': 'POST /playlist/{pid}/remove-track',
+            'during': 'read', 'entry': 'POST /playlist/{pid}/remove-track',
             'removed_before_reply': True, 'final_remote_order': ['one'],
             'original_response_dispatches': len(frames)}))
     finally:

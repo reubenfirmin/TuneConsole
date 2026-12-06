@@ -1,40 +1,57 @@
 """Repair exact YouTube source metadata; album membership never implies official audio."""
 import json
 import logging
+from time import monotonic
 from urllib.error import HTTPError
 
 from yt_playlist.core.accounts import catalog_client
+from yt_playlist.core.activity import check_stopping
+from yt_playlist.core.worker_coordinator import checkpoint
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
-from yt_playlist.integrations.youtube_music_errors import YouTubeMusicResponseError
+from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, YouTubeMusicResponseError
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.util.music_catalog import release_year, source_fields
 from yt_playlist.repos.catalog_source_grooming import FIELDS, LOOKUP_FIELDS, correction_fields
 
 
 logger = logging.getLogger(__name__)
+# Other background jobs wait for this turn, so stop starting sources after this.
+TURN_SECONDS = 5
 
 
 def run_one(store, now, clients):
+    """Repair pending sources one after another until the turn's time limit."""
     youtube = YouTubeMusicAccess.for_client(catalog_client(clients))
+    deadline = monotonic() + TURN_SECONDS
+    worked, failures = False, []
     try:
-        return _run_one(store, now, youtube)
+        while _run_one(store, now, youtube, failures):
+            worked = True
+            # A failed lookup moves on to the next source on the next turn.
+            if failures or monotonic() >= deadline:
+                break
+            check_stopping()
+            checkpoint()
     except (HTTPError, IntegrationUnavailable) as error:
         # Preserve the pending provider position, but let later saved proof
         # progress during an outage just as it does without a connected client.
         # The shared YouTube access layer owns request pacing and cooldowns.
         if youtube is not None and _run_one(store, now, None):
-            logger.warning('Source metadata lookup deferred while saved evidence progresses: %s', error)
-            return True
-        raise
+            worked = True
+        if not worked:
+            raise
+        logger.warning('Source metadata lookup deferred after completed repairs: %s', error)
+    return worked
 
 
-def _lookup(source_id, method, identity, **options):
+def _lookup(source_id, method, identity, failures=None, **options):
+    """Return the readable part of a response, and whether the answer was complete."""
     try:
         response = method(identity, **options)
     except HTTPError as error:
         if error.code != 404:
             raise
-        return {}
+        return {}, True
     except (KeyError, IndexError, TypeError, ValueError, YouTubeMusicResponseError) as error:
         # A completed response that the SDK cannot parse supplies no proof.
         # Finish this source so later sources and artist investigations run;
@@ -43,22 +60,29 @@ def _lookup(source_id, method, identity, **options):
         logger.warning('Unparseable YouTube %s response for source %s (%s): %s: %s',
                        method.__name__, source_id, identity, type(error).__name__,
                        str(error).partition('\n')[0][:240])
-        return {}
+        return {}, False
+    except YouTubeMusicError as error:
+        # The lookup did not complete, so it says nothing about this source.
+        # Leave it unchecked for a later pass instead of holding every source behind it.
+        logger.warning('YouTube %s did not complete for source %s (%s)', method.__name__, source_id, identity)
+        if failures is not None:
+            failures.append(error)
+        return {}, False
     if response is None:
-        return {}
+        return {}, True
     if not isinstance(response, dict) or not isinstance(response.get('tracks') or [], list):
         logger.warning('Invalid YouTube %s response for source %s (%s)',
                        method.__name__, source_id, identity)
-        return {}
+        return {}, False
     tracks = response.get('tracks') or []
     if any(not isinstance(row, dict) for row in tracks):
         logger.warning('Invalid YouTube %s track rows for source %s (%s)',
                        method.__name__, source_id, identity)
-        return {**response, 'tracks': [row for row in tracks if isinstance(row, dict)]}
-    return response
+        return {**response, 'tracks': [row for row in tracks if isinstance(row, dict)]}, False
+    return response, True
 
 
-def _run_one(store, now, youtube):
+def _run_one(store, now, youtube, failures=None):
     retained_only = youtube is None
     source = store.tracks.next_catalog_source_subject(now, retained_only=retained_only)
     year_only = False
@@ -68,7 +92,8 @@ def _run_one(store, now, youtube):
         source = store.tracks.next_catalog_source_subject(now, year_only=True)
         year_only = True
     if source is None:
-        return False
+        # Saved proof can arrive after the provider has settled a source.
+        return False if retained_only else _run_one(store, now, None)
     corrected = json.loads(source['metadata_corrected_fields'] or '{}')
     missing = {field for field in FIELDS if source[field] in (None, '')
                and not any(corrected.get(key) for key in correction_fields(field))}
@@ -121,7 +146,9 @@ def _run_one(store, now, youtube):
         # still has to yield promptly to the next retained candidate; after
         # the last one, next_subject records the scan's hourly deadline.
         return store.tracks.next_catalog_source_subject(now, retained_only=True) is not None
+    checked = False
     if youtube is not None and pending_lookup:
+        checked = True
         if not retain_partial():
             return False
         # Once exact watch proof has been retained, an album-only retry can
@@ -130,8 +157,8 @@ def _run_one(store, now, youtube):
         watch_needed = (bool((missing & set(LOOKUP_FIELDS)) - {'album'})
                         or not source['album_browse_id'] or year_missing)
         if watch_needed:
-            response = _lookup(source['id'], youtube.get_watch_playlist, source['video_id'], limit=1)
-            for row in (response or {}).get('tracks') or []:
+            response, checked = _lookup(source['id'], youtube.get_watch_playlist, source['video_id'], failures, limit=1)
+            for row in response.get('tracks') or []:
                 if row.get('videoId') != source['video_id']:
                     continue
                 values = source_fields(row)
@@ -150,12 +177,14 @@ def _run_one(store, now, youtube):
         if release and ('album' in missing - fields.keys() or year_missing):
             if not retain_partial():
                 return False
-            album = _lookup(source['id'], youtube.get_album, release)
+            album, complete = _lookup(source['id'], youtube.get_album, release, failures)
+            checked = checked and complete
             # The exact requested YouTube source must occur on this release. Neither
             # an album title nor its other tracks can prove official status.
-            if any(row.get('videoId') == source['video_id'] for row in (album or {}).get('tracks') or []):
+            if any(row.get('videoId') == source['video_id'] for row in album.get('tracks') or []):
                 accept({'album': album.get('title')}, {'video_id': source['video_id'],
                     'endpoint': 'get_album', 'browse_id': release, 'title': album.get('title')})
                 if year_missing or release_year(album.get('year')) is not None:
                     retain_year(release_year(album.get('year')), release, 'get_album.year')
-    return store.tracks.finish_catalog_source_subject(source, fields, evidence, now, year_only=year_only)
+    return store.tracks.finish_catalog_source_subject(source, fields, evidence, now, year_only=year_only,
+                                                      checked=checked)

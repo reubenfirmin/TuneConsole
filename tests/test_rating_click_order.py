@@ -71,11 +71,11 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(calls[0].body.likeStatus, 'LIKE');
   player.apply(snapshot('LIKE'));
   assert.equal(player.nowPlaying.likeStatus, 'INDIFFERENT', 'older confirmation cannot replace queued intent');
-  calls[0].resolve({ok: true});
+  calls[0].resolve({ok: true, status:'LIKE'});
   await first; await flush();
   assert.equal(calls.length, 2);
   assert.equal(calls[1].body.likeStatus, 'INDIFFERENT');
-  calls[1].resolve({ok: true}); await last;
+  calls[1].resolve({ok: true, status:'INDIFFERENT'}); await last;
   player.apply(snapshot('INDIFFERENT'));
   assert.equal(player.nowPlaying.likeStatus, 'INDIFFERENT');
   const interrupted = player.rate('like'); await flush();
@@ -91,12 +91,73 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   player.rate('dislike'); await flush();
   assert.equal(calls.length, 5, 'dislike/skip cannot be issued twice while pending');
   assert.equal(calls[4].body.videoId, 'song');
-  calls[4].resolve({ok: true}); await dislike;
+  calls[4].resolve({ok: true, status:'DISLIKE'}); await dislike;
 })().catch(error => {console.error(error);process.exitCode=1;});
 """
     result = subprocess.run([node, "-e", script], cwd=Path(__file__).parents[1],
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('storage', ['youtube', 'local'])
+def test_all_visible_copies_share_rating_without_polling(storage):
+    from tests.test_track_playback_controls import run_node
+
+    run_node(r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget(), calls = [];
+window.playbackStatus = {progress: () => null, refresh() {}};
+window.playbackController = {command() {}};
+const context = vm.createContext({window, location:new URL('http://localhost/'), URL,
+  CustomEvent, AbortController, AbortSignal, URLSearchParams,
+  crypto:require('node:crypto').webcrypto, document:{querySelector:() => null}, console,
+  fetch:(url, options) => new Promise(resolve => calls.push({url, options,
+    reply:data => resolve({ok:true, json:async () => data})}))});
+for (const file of ['rating-actions', 'track-detail', 'player-card'])
+  vm.runInContext(fs.readFileSync(`src/yt_playlist/web/static/${file}.js`, 'utf8'), context);
+const tick = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  const player = vm.runInContext('playerStatus()', context);
+  const one = vm.runInContext("trackDetails('one', 'INDIFFERENT', 42)", context);
+  const copy = vm.runInContext("trackDetails('two', 'INDIFFERENT', 42)", context);
+  const unrelated = vm.runInContext("trackDetails('three', 'INDIFFERENT', 43)", context);
+  for (const component of [player, one, copy, unrelated])
+    window.addEventListener('track-like-changed', event => component.ratingChanged(event.detail));
+  const entry = {recordingId:42, title:'Song', artist:'Artist', mediaUrl:'/local-audio/file'};
+  const snapshot = version => ({connected:true, ratingVersion:version,
+    now_playing:{recording_id:42, video_id:'two', likeStatus:'INDIFFERENT'}});
+  const local = process.argv[1] === 'local';
+  if (local) {
+    player.applyQueue({entry, paused:true});
+    calls[0].reply({status:'INDIFFERENT'}); await tick();
+  } else player.apply(snapshot(window.tcRatings.version()));
+  const earlierRead = window.tcRatings.version();
+  const click = one.rate('LIKE'); await tick();
+  for (const component of [one, copy]) assert.equal(component.status, 'LIKE');
+  assert.equal(player.nowPlaying.likeStatus, 'LIKE');
+  assert.equal(unrelated.status, 'INDIFFERENT');
+  // A response requested during the pending write can still contain old data.
+  const duringWrite = window.tcRatings.version();
+  calls.at(-1).reply({ok:true, recording_id:42, status:'LIKE'}); await click;
+  if (local) player.applyQueue({entry:{...entry}, paused:false});
+  else player.apply(snapshot(duringWrite));
+  assert.equal(player.nowPlaying.likeStatus, 'LIKE', 'old reads and queue rebuilds preserve the shared heart');
+  window.tcRatings.observe({recordingId:42, videoId:'two'}, 'INDIFFERENT', earlierRead);
+  assert.equal(copy.status, 'LIKE');
+  const skull = player.rate('dislike'); await tick();
+  for (const component of [one, copy]) assert.equal(component.status, 'DISLIKE');
+  calls.at(-1).reply({ok:true, recording_id:42, status:'DISLIKE'}); await skull;
+  assert.equal(player.nowPlaying.likeStatus, 'DISLIKE');
+  // The saved aggregate can differ from the click, for example another account's Dislike.
+  const conflicting = copy.rate('LIKE'); await tick();
+  calls.at(-1).reply({ok:true, recording_id:42, status:'DISLIKE'}); await conflicting;
+  for (const component of [one, copy]) assert.equal(component.status, 'DISLIKE');
+  assert.equal(player.nowPlaying.likeStatus, 'DISLIKE');
+  assert.equal(unrelated.status, 'INDIFFERENT');
+  assert.equal(calls.filter(call => !call.options?.method).length, local ? 1 : 0,
+    'synchronizing copies requires no rating polling');
+})().catch(error => {console.error(error);process.exitCode=1;});
+""", storage)
 
 
 @pytest.mark.parametrize('storage', ['youtube', 'local'])

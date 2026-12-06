@@ -581,7 +581,9 @@ class LocalMusic:
             return True
 
     def has_folders(self):
-        return bool(self.snapshot.get('folders'))
+        # Folder registration is published with every folder mutation. Navigation
+        # needs no track metadata refresh or filesystem inspection.
+        return bool(self._published[0].get('folders'))
 
     def check_folders(self):
         """Find changed audio in every registered folder without probing unchanged files."""

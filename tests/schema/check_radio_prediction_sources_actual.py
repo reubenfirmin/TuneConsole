@@ -27,7 +27,7 @@ def test_retained_artist_prediction_sources():
                 WHERE s.video_id='jqBSCRPkUow' ''').fetchone())
             recording = report['target']['id']
             report['fits'] = []
-            for row in conn.execute('SELECT * FROM vibe_recording_fits WHERE recording_id=?', (recording,)):
+            for row in conn.execute('SELECT * FROM recording_vibes WHERE recording_id=?', (recording,)):
                 fit = dict(row)
                 fit['confidence'] = fit_confidence(fit)
                 if fit['prediction_id']:
@@ -45,7 +45,7 @@ def test_retained_artist_prediction_sources():
                        m.id,m.vibe,m.score,m.support,m.source,m.measured_at,
                        v.artist_key,v.subgenre_key,v.measurement_id AS currently_selected_measurement
                 FROM measurements m JOIN recordings r ON r.id=m.recording_id
-                LEFT JOIN vibe_recording_fits v ON v.recording_id=r.id AND v.vibe=m.vibe
+                LEFT JOIN recording_vibes v ON v.recording_id=r.id AND v.vibe=m.vibe
                 WHERE lower(r.artist) LIKE '%prodigy%' AND m.vibe IN ('energize','release')
                 ORDER BY r.id,m.vibe,m.id''')]
             report['reconstruction'] = []

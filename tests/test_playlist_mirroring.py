@@ -6,8 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.web.radio_playlist_io import PlaylistChanged, RadioPlaylistIO
-
 
 class MirrorClient:
     def __init__(self):
@@ -17,6 +15,7 @@ class MirrorClient:
         self.fail_after_create = False
         self.fail_after_add = False
         self.next_handle = 0
+        self.requirements = []
 
     def _track(self, video):
         self.next_handle += 1
@@ -52,6 +51,21 @@ class MirrorClient:
             self.fail_after_add = False
             raise OSError('add acknowledgement lost')
         return {'status': 'STATUS_SUCCEEDED'}
+
+    def ensure_playlist_items(self, identity, items):
+        """Simulate an extension which handles its requirement immediately.
+
+        Dedicated extension tests exercise its independent persistence/retry loop.
+        Backend callers receive no acknowledgement, even with this fast browser.
+        """
+        self.requirements.append(deepcopy(items))
+        present = {track['videoId'] for track in self.playlists[identity]['tracks']}
+        missing = [item['videoId'] for item in items if not present.intersection(item['videoIds'])]
+        for start in range(0, len(missing), 100):
+            try:
+                self.add_playlist_items(identity, missing[start:start + 100])
+            except OSError:
+                pass
 
     def remove_playlist_items(self, identity, tracks):
         self.writes += 1
@@ -123,6 +137,15 @@ class FullySubstitutingMirror(SubstitutingMirror):
     replace_item_identity = True
 
 
+def settle_mirror(playlists, playlist, clients, **options):
+    """Run independent observations after the fixture extension handles its command."""
+    for _ in range(3):
+        status = playlists.reconcile_mirror(playlist, clients, **options)
+        if status != 'pending_update':
+            return status
+    return status
+
+
 def _video(store, video):
     source = store.tracks.upsert_track(video, video, 'Artist', available=True)
     return source, store.tracks.catalog_subject(source)['recording_id'], None
@@ -156,7 +179,7 @@ def test_occurrence_context_uses_the_mirror_index_without_replacing_local_only_s
     first, local, second, repeated = saved['entries']
     client = MirrorClient()
     assert store.playlists.occurrence_playback_context(playlist, first['id'], 'one') is None
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     # A partial mirror cannot play the entire queue, but its exact source can
     # open inside the growing provider playlist while the app owns transitions.
     assert store.playlists.playback_plan(playlist) == {'kind': 'local'}
@@ -185,21 +208,24 @@ def test_occurrence_context_uses_the_mirror_index_without_replacing_local_only_s
     appended = store.playlists.device_playlist(playlist)['entries'][-1]
     assert context(playlist, appended['id'], 'three', allow_pending_append=True) is None
     assert native(playlist, 'PL_MIRROR_1', 'two', index=1) == second['id']
-    assert native(playlist, 'PL_MIRROR_1', 'three', index=3) is None
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    # Actual output can identify a saved append before provider readback.
+    assert native(playlist, 'PL_MIRROR_1', 'three', index=3) == appended['id']
+    assert native(playlist, 'PL_MIRROR_1', 'not-saved', index=3) is None
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert context(playlist, repeated['id'], 'one')['index'] == 2
     state = store.playlists.repository.mirror_state(playlist)
     assert store.playlists.repository.set_mirror_attempt(playlist, state['local_revision'],
         {'kind': 'conflict', 'reason': 'concurrent_edits'})
     assert context(playlist, first['id'], 'one') is None
     assert context(playlist, first['id'], 'one', allow_pending_append=True) is None
-    assert native(playlist, 'PL_MIRROR_1', 'two', index=1) is None
+    # A mirror conflict blocks dispatch, not independent playback evidence.
+    assert native(playlist, 'PL_MIRROR_1', 'two', index=1) == second['id']
 
 
 def test_pending_append_context_cannot_keep_a_removed_or_replaced_mirror_sequence(store):
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one', 'two', 'three')
-    assert store.playlists.reconcile_mirror(playlist, {account: MirrorClient()}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: MirrorClient()}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
                                          occurrence=saved['entries'][1]['id'])
@@ -213,7 +239,7 @@ def test_conflicting_youtube_edit_never_replays_an_uncertain_write(store):
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one', 'two')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     remote = store.playlists.get_playlist(playlist).provider_playlist_id
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
@@ -233,7 +259,7 @@ def test_conflicting_youtube_edit_never_replays_an_uncertain_write(store):
     assert store.playlists.device_playlist(playlist) == saved
     # When a later complete provider read agrees, recover without another edit.
     client.playlists[remote]['tracks'] = client.playlists[remote]['tracks'][:1]
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.writes == writes
     assert [track['videoId'] for track in client.playlists[remote]['tracks']] == ['one']
     assert [entry['video_id'] for entry in store.playlists.repository.mirror_state(playlist)['entries']] == ['one']
@@ -243,14 +269,14 @@ def test_matching_local_and_youtube_append_advances_the_confirmed_baseline(store
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
                                          added=[_video(store, 'two')])
     client.playlists['PL_MIRROR_1']['tracks'].append(client._track('two'))
     writes = client.writes
 
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.writes == writes
     assert [item['video_id'] for item in store.playlists.repository.mirror_state(playlist)['entries']] == [
         'one', 'two']
@@ -265,7 +291,7 @@ def test_generated_playlist_repairs_any_observed_sequence_to_its_saved_occurrenc
     playlist = store.playlists.create_device_playlist('Chosen Mix Tape',
         [_video(store, video) for video in ('one', 'two', 'one')], account_id=account, generated=True)
     remote = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     state = store.playlists.mirror_state(playlist)
     if attempt_kind:
@@ -276,7 +302,7 @@ def test_generated_playlist_repairs_any_observed_sequence_to_its_saved_occurrenc
     remote.playlists['PL_MIRROR_1']['tracks'] = [remote._track(video) for video in observed]
     remote.playlists['PL_MIRROR_1']['title'] = 'Changed on YouTube'
 
-    assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
 
     assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == ['one', 'two', 'one']
     assert remote.playlists['PL_MIRROR_1']['title'] == 'Chosen Mix Tape'
@@ -284,7 +310,7 @@ def test_generated_playlist_repairs_any_observed_sequence_to_its_saved_occurrenc
     assert store.playlists.mirror_state(playlist)['mirror_attempt'] is None
     assert store.playlists.playback_plan(playlist)['kind'] == 'provider'
     writes = remote.writes
-    assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
     assert remote.writes == writes  # Once repaired, readback does not rewrite the queue.
 
 
@@ -329,7 +355,7 @@ def test_generated_partial_write_recovers_the_latest_saved_order_after_restart(s
         restarted.init_schema()
         assert restarted.playlists.reconcile_mirror(playlist, {}) == 'waiting_for_account'
         assert restarted.playlists.device_playlist(playlist) == saved
-        assert restarted.playlists.reconcile_mirror(playlist, {account: remote}) == 'confirmed'
+        assert settle_mirror(restarted.playlists, playlist, {account: remote}) == 'confirmed'
         assert restarted.playlists.device_playlist(playlist) == saved
         assert restarted.playlists.mirror_state(playlist)['mirror_attempt'] is None
         assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == ['two', 'three']
@@ -339,7 +365,7 @@ def test_generated_partial_write_recovers_the_latest_saved_order_after_restart(s
 @pytest.mark.parametrize('generated', [False, True])
 @pytest.mark.parametrize('acknowledgement', ['STATUS_SUCCEEDED', {'status': 'STATUS_SUCCEEDED'}])
 @pytest.mark.parametrize('remote_type', [MirrorClient, FullySubstitutingMirror])
-def test_acknowledged_append_waits_for_readback_after_restart(
+def test_extension_addition_needs_no_backend_receipt_after_restart(
         store, tmp_path, monkeypatch, generated, acknowledgement, remote_type):
     import sqlite3
     from contextlib import closing
@@ -349,10 +375,10 @@ def test_acknowledged_append_waits_for_readback_after_restart(
     playlist = store.playlists.create_device_playlist('Songs', [_video(store, 'one')],
         account_id=account, generated=generated)
     remote = remote_type()
-    assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
-        added=[_video(store, 'one'), _video(store, 'two')])
+        added=[_video(store, 'two')])
     saved = store.playlists.device_playlist(playlist)
     read = remote.get_playlist
     stale = read('PL_MIRROR_1')
@@ -367,9 +393,8 @@ def test_acknowledged_append_waits_for_readback_after_restart(
     monkeypatch.setattr(remote, 'add_playlist_items', acknowledged)
     monkeypatch.setattr(remote, 'get_playlist', lambda *_args, **_options: deepcopy(stale))
     assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
-    assert calls == [['one', 'two']]
-    assert json.loads(store.playlists.mirror_state(playlist)['mirror_attempt'])['appended'] == {
-        'one': 2, 'two': 1}
+    assert calls == [['two']]
+    assert 'appended' not in json.loads(store.playlists.mirror_state(playlist)['mirror_attempt'])
     path = tmp_path / 'restart.db'
     with closing(sqlite3.connect(path)) as snapshot:
         store.conn.backup(snapshot)
@@ -379,12 +404,12 @@ def test_acknowledged_append_waits_for_readback_after_restart(
         restarted.init_schema()
         assert restarted.playlists.reconcile_mirror(playlist, {}) == 'waiting_for_account'
         assert restarted.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
-        assert calls == [['one', 'two']]
+        assert calls == [['two']]
         assert restarted.playlists.device_playlist(playlist) == saved
         monkeypatch.setattr(remote, 'get_playlist', read)
-        assert restarted.playlists.reconcile_mirror(playlist, {account: remote}) == 'confirmed'
-        assert calls == [['one', 'two']]
-        assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == ['one', 'one', 'two']
+        assert settle_mirror(restarted.playlists, playlist, {account: remote}) == 'confirmed'
+        assert calls == [['two']]
+        assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == ['one', 'two']
         assert restarted.playlists.mirror_state(playlist)['mirror_attempt'] is None
         assert restarted.playlists.playback_plan(playlist)['kind'] == 'provider'
 
@@ -418,13 +443,13 @@ def test_accepted_append_retains_progress_when_local_order_changes_during_write(
     monkeypatch.setattr(remote, 'get_playlist', delayed_read)
     assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
     attempt = store.playlists.mirror_state(playlist)['mirror_attempt']
-    assert json.loads(attempt)['appended'] == {'one': 1, 'two': 1}
+    assert 'appended' not in json.loads(attempt)
     assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
-    assert store.playlists.mirror_state(playlist)['mirror_attempt'] == attempt
-    assert calls == [['one', 'two']]
+    assert 'appended' not in json.loads(store.playlists.mirror_state(playlist)['mirror_attempt'])
+    assert calls == [['one', 'two'], ['three']]
 
     visible = True
-    assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
     assert calls == [['one', 'two'], ['three']]
     assert [row['videoId'] for row in read('PL_MIRROR_1')['tracks']] == ['two', 'three']
     assert [row['primary_video_id'] for row in store.playlists.device_playlist(playlist)['entries']] == ['two', 'three']
@@ -457,11 +482,12 @@ def test_accepted_batch_survives_a_later_failed_batch(store, monkeypatch, reject
     monkeypatch.setattr(remote, 'add_playlist_items', fail_second_batch)
     monkeypatch.setattr(remote, 'get_playlist', delayed_read)
     assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
-    assert json.loads(store.playlists.mirror_state(playlist)['mirror_attempt'])['appended'] == dict.fromkeys(videos[:100], 1)
+    assert 'appended' not in json.loads(store.playlists.mirror_state(playlist)['mirror_attempt'])
+    assert [row['videoId'] for row in read('PL_MIRROR_1')['tracks']] == videos[:100]
     assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'
-    assert calls == [videos[:100], videos[100:]]
+    assert calls == [videos[:100], videos[100:], videos[100:]]
     visible = True
-    assert store.playlists.reconcile_mirror(playlist, {account: remote}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: remote}) == 'confirmed'
     assert calls == [videos[:100], videos[100:], videos[100:]]
     assert [row['videoId'] for row in read('PL_MIRROR_1')['tracks']] == videos
     assert store.playlists.mirror_state(playlist)['mirror_attempt'] is None
@@ -473,14 +499,14 @@ def test_substituted_music_video_does_not_rewrite_or_conflict_with_saved_playlis
     playlist = _playlist(store, account, 'original', 'other', 'original')
     client = remote_type()
     saved = store.playlists.device_playlist(playlist)
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
-    assert client.creations == client.writes == 1
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
+    assert client.creations == 1 and client.writes == 2
     assert [track['videoId'] for track in client.playlists['PL_MIRROR_1']['tracks']] == [
         'original', 'other', 'original']
     assert store.playlists.playback_plan(playlist)['kind'] == 'provider'
     assert store.playlists.device_playlist(playlist) == saved
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
-    assert client.creations == client.writes == 1
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
+    assert client.creations == 1 and client.writes == 2
 
 
 @pytest.mark.parametrize('remote_type', [SubstitutingMirror, FullySubstitutingMirror])
@@ -488,7 +514,7 @@ def test_previously_conflicted_mirror_recovers_by_readback_without_repeating_the
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'original', 'other')
     client = remote_type()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     state = store.playlists.mirror_state(playlist)
     # Match the installed incident: creation was confirmed empty, the append
     # landed, then an early readback was persisted as interrupted_update.
@@ -520,16 +546,19 @@ def test_spotify_playlist_creation_confirms_substitutions_without_rewriting_sour
                                       'artists': [{'name': 'Zoo Brazil'}]}}
         for _ in tracks]}
     importer = commands(store)
+    # The extension first ensures membership without failing the import call.
+    # Historical repeated occurrences finish on a later observation.
     remote_id, _, resumed = _transfer_playlist(importer, client, account, playlist, 'substitution', 100, None)
     assert remote_id == 'PL_MIRROR_1' and not resumed
     receipt = store.settings.spotify_transfer_receipts(account)['substitution']
     assert receipt['complete'] and receipt['order_verified']
+    assert settle_mirror(store.playlists, receipt['local_playlist_id'], {account: client}) == 'confirmed'
     assert receipt['source_video_ids'] == ['6skzbCSIu0E'] * 2
     saved = store.playlists.device_playlist(receipt['local_playlist_id'])
     assert [row['primary_video_id'] for row in saved['entries']] == ['6skzbCSIu0E'] * 2
     assert _transfer_playlist(importer, client, account, playlist, 'substitution', 101, 2)[2]
     assert store.playlists.device_playlist(receipt['local_playlist_id']) == saved
-    assert client.creations == client.writes == 1
+    assert client.creations == 1 and client.writes == 2
 
 
 def test_an_unrelated_video_cannot_satisfy_an_acknowledged_append(store, monkeypatch):
@@ -551,7 +580,7 @@ def test_an_unrelated_video_cannot_satisfy_an_acknowledged_append(store, monkeyp
     # substitute is evidence that the acknowledged original has arrived.
     client.playlists['PL_MIRROR_1']['tracks'][0]['videoId'] = 'unrelated'
     visible = True
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'pending_update'
+    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'conflict'
     assert client.creations == client.writes == 1
     assert store.playlists.device_playlist(playlist) == saved
 
@@ -560,7 +589,7 @@ def test_stale_source_pin_keeps_local_dispatch_without_changing_confirmed_mirror
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     unrelated_local, *_ = _local(store, tmp_path)
     with store.conn:
         store.conn.execute("UPDATE playlist_items SET source_pin_id=?,playback_source_policy='local' WHERE playlist_id=?",
@@ -569,44 +598,61 @@ def test_stale_source_pin_keeps_local_dispatch_without_changing_confirmed_mirror
     assert store.playlists.transfer_projection(playlist)[0][0]['video_id'] == 'one'
 
 
-def test_radio_confirmation_preserves_a_newer_local_playlist_edit(store):
+def test_generated_queue_confirmation_preserves_a_newer_local_playlist_edit(store, monkeypatch):
     account = store.accounts.upsert_account('main', None, True)
-    tracks = [{'video_id': video, 'title': video, 'artist': 'Artist'}
-              for video in ('one', 'two', 'three')]
-    playlist, _ = store.playlists.create_radio_playlist(
-        'Radio', tracks, account_id=account, episode_id='edited-radio', now=1)
-    saved = store.playlists.device_playlist(playlist)
-    store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
-                                         occurrence=saved['entries'][1]['id'])
-    before = store.playlists.device_playlist(playlist)
+    playlist = store.playlists.create_device_playlist('Radio',
+        [_video(store, video) for video in ('one', 'two', 'three')], account_id=account, generated=True)
+    client = MirrorClient()
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
+    read = client.get_playlist
+    edited = None
 
-    with pytest.raises(PlaylistChanged, match='saved playlist changed'):
-        RadioPlaylistIO(store.playlists).publish(playlist, 'Radio', tracks[:1], tracks[:2], 2)
+    def read_before_local_edit(identity, limit=None):
+        nonlocal edited
+        detail = read(identity, limit=limit)
+        if edited is None:
+            saved = store.playlists.device_playlist(playlist)
+            store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
+                                                 occurrence=saved['entries'][1]['id'])
+            edited = store.playlists.device_playlist(playlist)
+        return detail
 
-    assert store.playlists.device_playlist(playlist) == before
+    monkeypatch.setattr(client, 'get_playlist', read_before_local_edit)
+    # A complete provider read can finish after a newer saved edit. It must
+    # preserve that edit, then project the current saved queue on the next turn.
+    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'changed'
+    assert store.playlists.device_playlist(playlist) == edited
     assert [entry['video_id'] for entry in store.playlists.repository.mirror_state(playlist)['entries']] == [
         'one', 'three']
-
-
-def test_radio_attachment_does_not_adopt_a_concurrent_edit_as_its_own(store):
-    account = store.accounts.upsert_account('main', None, True)
-    tracks = [{'video_id': video, 'title': video, 'artist': 'Artist'}
-              for video in ('one', 'two')]
-    playlist, marker = store.playlists.create_radio_playlist(
-        'Radio', tracks, account_id=account, episode_id='slow-create', now=1)
-    original = store.playlists.device_playlist(playlist)
-    store.playlists.edit_device_playlist(playlist, original['content_hash'], 'append',
-                                         added=[_video(store, 'three')])
-    with store.conn.atomic():
-        store.playlists.repository.attach_radio_launch(
-            playlist, account, 'radio-remote', 'Generated', marker,
-            {'title': 'Radio', 'description': marker, 'videos': ['one'], 'handles': ['handle-one']}, 2)
-    edited = store.playlists.device_playlist(playlist)
-
-    with pytest.raises(PlaylistChanged, match='saved playlist changed'):
-        RadioPlaylistIO(store.playlists).publish(playlist, 'Radio', tracks[:1], tracks, 3)
-
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
+    assert [track['videoId'] for track in client.playlists['PL_MIRROR_1']['tracks']] == ['one', 'three']
     assert store.playlists.device_playlist(playlist) == edited
+    assert client.creations == 1
+
+
+def test_generated_queue_attachment_keeps_an_edit_made_during_provider_creation(store, monkeypatch):
+    account = store.accounts.upsert_account('main', None, True)
+    playlist = store.playlists.create_device_playlist('Radio',
+        [_video(store, video) for video in ('one', 'two')], account_id=account, generated=True)
+    original = store.playlists.device_playlist(playlist)
+    client = MirrorClient()
+    create = client.create_playlist
+
+    def create_before_local_edit(title, description, *, video_ids=None):
+        remote = create(title, description, video_ids=video_ids)
+        store.playlists.edit_device_playlist(playlist, original['content_hash'], 'append',
+                                             added=[_video(store, 'three')])
+        return remote
+
+    monkeypatch.setattr(client, 'create_playlist', create_before_local_edit)
+    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'pending_update'
+    edited = store.playlists.device_playlist(playlist)
+    assert edited['entries'][:2] == original['entries']
+    assert len(edited['entries']) == 3
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
+    assert store.playlists.device_playlist(playlist) == edited
+    assert [track['videoId'] for track in client.playlists['PL_MIRROR_1']['tracks']] == ['one', 'two', 'three']
+    assert client.creations == 1
 
 
 def test_combining_playlists_keeps_repeats_from_the_contributing_source(store):
@@ -684,7 +730,7 @@ def test_conflicting_youtube_edit_preserves_unmatched_local_song(store, tmp_path
         _video(store, 'one'), _local(store, tmp_path),
         _video(store, 'two')], account_id=account)
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     remote = store.playlists.get_playlist(playlist).provider_playlist_id
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
@@ -726,7 +772,7 @@ def test_cross_account_copy_grooms_rejected_exact_track_into_same_mirror(store):
     assert store.playlists.playback_plan(copied.id)['kind'] == 'local'
 
     client.reject = False
-    assert store.playlists.reconcile_mirror(copied.id, {target_account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, copied.id, {target_account: client}) == 'confirmed'
     assert [item['videoId'] for item in client.get_playlist('PL_MIRROR_1')['tracks']] == ['one', 'two']
     assert store.playlists.playback_plan(copied.id) == {
         'kind': 'provider', 'provider_id': 'PL_MIRROR_1', 'first_video_id': 'one'}
@@ -747,7 +793,7 @@ def test_zero_projection_never_creates_empty_mirror_and_first_video_creates_one(
                                          occurrence=saved['entries'][0]['id'])
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append', added=[item])
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.creations == 1
     assert store.playlists.playback_plan(playlist)['kind'] == 'provider'
 
@@ -764,7 +810,7 @@ def test_lost_create_acknowledgement_adopts_one_mirror_after_restart(store):
         pass
     else:
         raise AssertionError('The simulated acknowledgement must be lost')
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.creations == 1
     assert [track['videoId'] for track in client.playlists['PL_MIRROR_1']['tracks']] == ['one']
 
@@ -790,7 +836,7 @@ def test_new_mirror_survives_a_temporarily_missing_provider_read(store, monkeypa
 
     assert client.creations == 1
     assert store.playlists.get_playlist(playlist).provider_playlist_id == 'PL_MIRROR_1'
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.creations == 1
     assert [track['videoId'] for track in client.playlists['PL_MIRROR_1']['tracks']] == ['one', 'two']
 
@@ -815,7 +861,7 @@ def test_definitive_create_rejection_can_retry_when_account_returns(store, monke
         raise AssertionError('The provider must reject this create')
     assert store.playlists.repository.mirror_state(playlist)['mirror_attempt'] is None
     monkeypatch.setattr(client, 'create_playlist', create)
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.creations == 1
 
 
@@ -823,15 +869,15 @@ def test_lost_update_acknowledgement_uses_readback(store):
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
                                          added=[_video(store, 'two')])
     client.fail_after_add = True
 
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     writes = client.writes
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.writes == writes
     assert [track['videoId'] for track in client.playlists['PL_MIRROR_1']['tracks']] == ['one', 'two']
 
@@ -842,7 +888,7 @@ def test_account_outage_keeps_local_playlist_and_reconciles_on_return(store):
     client = MirrorClient()
     assert store.playlists.reconcile_mirror(playlist, {}) == 'waiting_for_account'
     assert store.playlists.playback_plan(playlist)['kind'] == 'local'
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
 
 
 def test_playlist_created_before_first_account_gains_a_mirror_without_losing_local_playlist(store):
@@ -852,7 +898,7 @@ def test_playlist_created_before_first_account_gains_a_mirror_without_losing_loc
 
     account = store.accounts.upsert_account('main', None, True)
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert store.playlists.get_playlist(playlist).account_id == account
     assert [item['videoId'] for item in client.playlists['PL_MIRROR_1']['tracks']] == ['one']
     assert [item['video_id'] for item in store.playlists.repository.mirror_state(playlist)['entries']] == ['one']
@@ -863,7 +909,7 @@ def test_remote_title_change_is_imported_without_overwriting_it(store):
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     client.playlists['PL_MIRROR_1']['title'] = 'Changed on YouTube'
     assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'imported'
     assert store.playlists.get_playlist(playlist).title == 'Changed on YouTube'
@@ -874,7 +920,7 @@ def test_removed_app_mirror_keeps_local_order_and_can_be_recreated(store, monkey
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one', 'two')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     original = client.get_playlist
     del client.playlists['PL_MIRROR_1']
 
@@ -890,7 +936,7 @@ def test_removed_app_mirror_keeps_local_order_and_can_be_recreated(store, monkey
     assert store.playlists.playback_plan(playlist)['kind'] == 'local'
     assert [item['video_id'] for item in store.playlists.repository.mirror_state(playlist)['entries']] == [
         'one', 'two']
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.creations == 2
     assert [item['videoId'] for item in client.playlists['PL_MIRROR_2']['tracks']] == ['one', 'two']
 
@@ -899,7 +945,7 @@ def test_confirmed_mirror_survives_one_temporary_provider_404(store, monkeypatch
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one', 'two')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     original = client.get_playlist
     missing_reads = 1
 
@@ -915,7 +961,7 @@ def test_confirmed_mirror_survives_one_temporary_provider_404(store, monkeypatch
     monkeypatch.setattr(client, 'get_playlist', temporarily_missing)
     assert store.playlists.reconcile_mirror(playlist, {account: client}) != 'remote_removed'
     assert store.playlists.get_playlist(playlist).provider_playlist_id == 'PL_MIRROR_1'
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert client.creations == 1
 
 
@@ -923,7 +969,7 @@ def test_confirmed_mirror_survives_missing_listing_when_second_read_finds_it(sto
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     original = client.get_playlist
     reads = 0
 
@@ -938,7 +984,7 @@ def test_confirmed_mirror_survives_missing_listing_when_second_read_finds_it(sto
 
     monkeypatch.setattr(client, 'get_playlist', temporarily_missing)
     monkeypatch.setattr(client, 'get_library_playlists', lambda limit=None: [])
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert reads == 2
     assert store.playlists.get_playlist(playlist).provider_playlist_id == 'PL_MIRROR_1'
     assert client.creations == 1
@@ -949,7 +995,7 @@ def test_last_mirrorable_entry_retires_only_after_checking_remote_edits(store, t
     source = _video(store, 'one')
     playlist = store.playlists.create_device_playlist('Songs', [source], account_id=account)
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
 
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
@@ -969,7 +1015,7 @@ def test_last_mirrorable_entry_retires_an_unchanged_app_mirror(store, tmp_path):
     source = _video(store, 'one')
     playlist = store.playlists.create_device_playlist('Songs', [source], account_id=account)
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
                                          occurrence=saved['entries'][0]['id'])
@@ -988,7 +1034,7 @@ def test_retirement_keeps_link_when_delete_read_is_temporarily_missing(store, tm
     playlist = store.playlists.create_device_playlist('Songs', [_video(store, 'one')],
                                                      account_id=account)
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
                                          occurrence=saved['entries'][0]['id'])
@@ -1029,7 +1075,7 @@ def test_remote_order_and_addition_join_local_playlist_without_losing_local_only
     playlist = store.playlists.create_device_playlist('Songs', [one, _local(store, tmp_path), three],
                                                       account_id=account)
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     remote = client.playlists['PL_MIRROR_1']['tracks']
     remote.insert(0, remote.pop())
     discovered = client._track('new')
@@ -1054,7 +1100,7 @@ def test_confirmed_remote_edit_keeps_unmatched_local_song(store, tmp_path):
     playlist = store.playlists.create_device_playlist('Songs', [one, _local(store, tmp_path), two],
                                                       account_id=account)
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     remote = client.playlists['PL_MIRROR_1']['tracks']
     remote.pop(0)
     store.playlists.accept_confirmed_remote_edit(playlist, client.get_playlist('PL_MIRROR_1'))
@@ -1071,7 +1117,7 @@ def test_remote_ingestion_retains_source_evidence(store, entrypoint, metadata):
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one', 'two')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     remote = client.playlists['PL_MIRROR_1']['tracks']
     track = client._track('new-video')
     if metadata != 'unknown':
@@ -1118,7 +1164,7 @@ def test_missing_remote_handles_prevents_a_partial_rewrite(store):
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one', 'two')
     client = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'remove',
                                          occurrence=saved['entries'][0]['id'])
@@ -1128,7 +1174,7 @@ def test_missing_remote_handles_prevents_a_partial_rewrite(store):
     assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'pending_handles'
     assert client.writes == writes
     client.playlists['PL_MIRROR_1']['tracks'][0]['setVideoId'] = handle
-    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
 
 
 def test_copy_into_playlist_does_not_claim_a_concurrent_edit_was_copied(store, monkeypatch):

@@ -303,3 +303,29 @@ def test_merge_preserves_occurrences_with_changed_sources_and_playback_substitut
     assert client.added == [('KEEP', ['c'])]
     assert client.deleted == ['SOURCE']
     assert [t.get('playlistVideoId') or t['videoId'] for t in client._tracks['KEEP']] == ['current', 'b', 'c']
+
+
+@pytest.mark.parametrize('saved_readback', [False, True])
+def test_completed_merge_undo_removes_a_playback_substitute_by_its_saved_item_id(
+        merge, store, monkeypatch, saved_readback):
+    iid, keep, other, client = merge(['a', 'b'], ['b', 'c'])
+    read = client.get_playlist
+    def substituted(playlist, **kwargs):
+        detail = read(playlist, **kwargs)
+        if playlist == 'KEEP':
+            detail['tracks'] = [dict(track, videoId='playable-c', playlistVideoId='c')
+                                if track['videoId'] == 'c' else track for track in detail['tracks']]
+        return detail
+    monkeypatch.setattr(client, 'get_playlist', substituted)
+    executor.apply_result(store, {iid: client}, [keep, other], ['a', 'b', 'c'], keep, 2)
+    action = store.actions.get_actions()[0]
+    entry = json.loads(action.undo_json)['restored'][0]
+    assert entry['post'] == ['a', 'b', 'playable-c']
+    added_handle = client._tracks['KEEP'][-1]['setVideoId']
+    if saved_readback:
+        monkeypatch.setattr(client, 'get_playlist', read)
+    undo_action(store, action.id, {iid: client}, 3)
+    assert [t['videoId'] for t in client._tracks['KEEP']] == ['a', 'b']
+    assert [row[1] for row in store.playlists.get_playlist_tracks_with_meta(keep)] == ['a', 'b']
+    assert client.removed[-1][1][0]['setVideoId'] == added_handle
+    assert store.actions.get_action(action.id).status == 'undone'

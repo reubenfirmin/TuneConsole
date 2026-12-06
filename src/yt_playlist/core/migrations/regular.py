@@ -33,6 +33,13 @@ from . import discovery_shown_counts
 from . import spotify_import_results
 from . import onboarding_progress
 from . import compact_choice_capture
+from . import extension_playlist_requirements
+from . import vibe_source_priority
+from . import vibe_version_removal
+from . import radio_command_retirement
+from . import catalog_source_sweep_retirement
+from . import source_metadata_checked
+from . import compact_metadata_and_relationship_history
 from . import retire_archive_evidence_view, retire_archive_publications, retire_generic_proposals, retire_group_evidence_views, source_pin_retirement
 from .runner import Context, RELEASE_VERSION, _release_changes, release_version, validate_version
 
@@ -137,6 +144,17 @@ POST_RELEASE_CHANGES = (
     Change(280, spotify_import_results.NAME, spotify_import_results.install, spotify_import_results.validate),
     Change(281, onboarding_progress.NAME, onboarding_progress.install, onboarding_progress.validate),
     Change(282, compact_choice_capture.NAME, compact_choice_capture.install, compact_choice_capture.validate),
+    Change(283, extension_playlist_requirements.NAME, extension_playlist_requirements.install,
+           extension_playlist_requirements.validate),
+    Change(284, vibe_source_priority.NAME, vibe_source_priority.install, vibe_source_priority.validate),
+    Change(285, vibe_version_removal.NAME, vibe_version_removal.install, vibe_version_removal.validate),
+    Change(286, radio_command_retirement.NAME, radio_command_retirement.install, radio_command_retirement.validate),
+    Change(287, catalog_source_sweep_retirement.NAME, catalog_source_sweep_retirement.install,
+           catalog_source_sweep_retirement.validate),
+    Change(288, source_metadata_checked.NAME, source_metadata_checked.install, source_metadata_checked.validate),
+    Change(289, compact_metadata_and_relationship_history.NAME,
+           compact_metadata_and_relationship_history.install,
+           compact_metadata_and_relationship_history.validate),
 )
 
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES
@@ -174,12 +192,11 @@ def migrate(conn, *, clock=time.time, prepare_change=None):
                 change = CHANGES[applied]
                 now = clock()
                 prepared = prepare_change(change.name, now) if prepare_change is not None else None
-
                 # Rebuilding the metadata evidence owners drops tables that
                 # formerly held foreign keys. SQLite requires FK enforcement
                 # to be disabled before this transaction, then checked before
                 # commit by the migration itself.
-                retire_evidence = CHANGES[applied].name == retire_metadata_evidence.NAME
+                retire_evidence = change.name in (retire_metadata_evidence.NAME, vibe_version_removal.NAME)
                 if retire_evidence:
                     conn.execute('PRAGMA foreign_keys=OFF')
                 conn.execute('BEGIN IMMEDIATE')

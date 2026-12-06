@@ -101,8 +101,10 @@ def test_release_upgrade_keeps_paid_attempts_and_unlinks_recommendation_history(
                 [(i, request, f'old-usage-{i}') for i, request in enumerate((20, 21, 22), start=1)])
         rows = [tuple(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')]
 
-        store.init_schema()
+        migrate(conn)
         assert conn.execute("SELECT rootpage FROM sqlite_schema WHERE name='album_description_requests'").fetchone()[0] == root
+        store.init_schema()
+        assert conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
         assert [tuple(row) for row in conn.execute('SELECT * FROM album_description_requests ORDER BY id')] == rows
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'

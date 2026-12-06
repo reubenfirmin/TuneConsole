@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from tests.home_fixture_support import returning_listener
 from tests.test_playlist_mirroring import MirrorClient, _playlist
 from yt_playlist.web.app import create_app
+from yt_playlist.core.worker_coordinator import URGENT
 
 
 @pytest.fixture
@@ -44,7 +45,9 @@ def held_preparation(radio):
         entered.set()
         assert release.wait(15), 'Test did not release preparation'
 
-    pending = radio.work.coordinator.submit(prepare)
+    # Ordinary calculations run on independent readers. Hold the actual FIFO
+    # writer to establish that Stop does not wait for checkpoint publication.
+    pending = radio.work.coordinator.submit(prepare, priority=URGENT)
     try:
         assert entered.wait(5)
         yield pending
@@ -58,8 +61,6 @@ def test_http_stop_interrupts_preparation_and_queues_only_its_checkpoint(
         radio_app, store, monkeypatch, target):
     client, radio, playlists = radio_app
     started = start(client, radio, playlists[0], 'current-launch')
-    before = radio.persistence.load()
-    playlist = store.playlists.device_playlist(started['local_id'])
     saved_on = []
     save = radio.persistence.save
 
@@ -67,10 +68,17 @@ def test_http_stop_interrupts_preparation_and_queues_only_its_checkpoint(
         saved_on.append(current_thread().name)
         return save(*args, **kwargs)
 
-    monkeypatch.setattr(radio.persistence, 'save', record_save)
     body = {target: started[target]} if target else None
     with ThreadPoolExecutor(1) as requests:
         with held_preparation(radio) as pending:
+            # Activity.wait can observe the gap between one stream's finish
+            # and its next scheduled turn. A useful publication may therefore
+            # commit after Start's wait but before this writer hold begins.
+            # Capture the checkpoint and install save tracking only once the
+            # actual writer is held, before Stop can change any live state.
+            before = radio.persistence.load()
+            playlist = store.playlists.device_playlist(started['local_id'])
+            monkeypatch.setattr(radio.persistence, 'save', record_save)
             for _ in range(2):
                 response = requests.submit(client.post, '/radio/stop', json=body).result(2)
                 assert response.status_code == 200 and response.json()['ok']
@@ -82,8 +90,11 @@ def test_http_stop_interrupts_preparation_and_queues_only_its_checkpoint(
     assert radio.work.wait(10)
     checkpoint = radio.persistence.load()
     assert checkpoint['episode_id'] == started['episode_id'] and checkpoint['stopped']
-    for key in ('position', 'transition', 'heard'):
+    for key in ('local_id', 'tracks', 'position', 'furthest', 'transition', 'heard', 'tuning', 'choices',
+                'selected_occurrence_id'):
         assert checkpoint[key] == before[key]
+    for key in ('active', 'slots'):
+        assert checkpoint['directions'][key] == before['directions'][key]
     assert store.playlists.device_playlist(started['local_id']) == playlist
     assert saved_on and set(saved_on) == {'worker-coordinator'}
 

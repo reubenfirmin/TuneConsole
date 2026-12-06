@@ -24,6 +24,8 @@ def test_worker_jobs_from_tools_audit(live_app, page, request, width):
     expect(page.get_by_role('heading', name='Worker jobs')).to_be_visible()
     expect(page.get_by_role('heading', name='Past 60 minutes')).to_be_visible()
     expect(page.locator('.wa-phase-label')).to_have_text(['Idle', 'Read', 'Finalize'])
+    expect(page.locator('.wa-phase-track')).to_have_count(1)
+    expect(page.locator('.wa-phase-track > .wa-phase-fill')).to_have_count(3)
     expect(page.get_by_role('table')).to_have_count(4)
     groups = page.locator('.wa-group')
     assert groups.locator('h2').all_text_contents()[0].strip().startswith('Frequent checks')
@@ -135,6 +137,8 @@ def test_hourly_phase_values_and_numeric_sorting(live_app, page, request, width)
     advance(180)
     executions.run('enrichment', work, 150, 50, 5)
     executions.run('catalog_work_evidence', work, 300, .125)
+    advance(3600 - clock.tick)
+    executions.observe()
 
     page.set_viewport_size({'width': width, 'height': 1080 if width == 1920 else 900})
     page.goto(live_app + '/playlists')
@@ -154,6 +158,24 @@ def test_hourly_phase_values_and_numeric_sorting(live_app, page, request, width)
         assert row.locator('.wa-phase-values').evaluate('el => el.scrollWidth <= el.clientWidth')
     assert float(page.locator('[data-phase="read"]').get_attribute('data-seconds')) >= 750
     assert float(page.locator('[data-phase="finalize"]').get_attribute('data-seconds')) >= 155.125
+    expect(page.locator('.wa-phase-track')).to_have_count(1)
+    geometry = page.locator('.wa-phase-track').evaluate('''track => ({
+        width: track.getBoundingClientRect().width,
+        segments: [...track.children].map(segment => {
+            const box = segment.getBoundingClientRect();
+            return {x: box.x, y: box.y, width: box.width};
+        })
+    })''')
+    segments = geometry['segments']
+    assert len(segments) == 3
+    for previous, following in zip(segments, segments[1:]):
+        assert following['y'] == previous['y']
+        assert following['x'] == pytest.approx(previous['x'] + previous['width'], abs=.1)
+    seconds = page.locator('.wa-phase-item').evaluate_all(
+        'items => items.map(item => Number(item.dataset.seconds))')
+    assert sum(seconds) == pytest.approx(3600, abs=1)
+    for segment, duration in zip(segments, seconds):
+        assert segment['width'] / geometry['width'] == pytest.approx(duration / 3600, abs=.001)
     for table in page.get_by_role('table').all():
         assert table.evaluate('el => el.scrollWidth <= el.parentElement.clientWidth')
     frequent = page.get_by_role('table').first

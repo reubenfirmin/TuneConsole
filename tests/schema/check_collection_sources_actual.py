@@ -18,19 +18,19 @@ def test_collection_deduplicates_local_copy_in_actual_library():
     with closing(store.conn):
         store.init_schema()
         repository = store.collection.repository
-        albums = repository.collection_album_inputs()
-        if not albums['tracks']:
+        track = store.conn.execute(
+            'SELECT t.identity_key key,t.artist FROM catalog_tracks t JOIN playlist_tracks p ON p.track_id=t.id '
+            'JOIN recordings r ON r.id=t.recording_id JOIN album_tracks a ON a.entry_id=t.id '
+            "WHERE r.has_saved_source AND t.artist<>'' ORDER BY t.id LIMIT 1").fetchone()
+        if track is None:
             pytest.skip('No playlist albums in this library')
-        track = albums['tracks'][0]
-        artist_track = next(row for row in repository.collection_artist_inputs()['tracks']
-                            if row['key'] == track['key'])
         before = {kind: getattr(store.collection, 'collection_' + kind)()
                   for kind in ('albums', 'artists')}
         recording = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?',
                                        (track['key'],)).fetchone()[0]
         with store.conn:
             source = track_sources.create(store.conn, recording, None,
-                None, 'Controlled local copy', artist_track['artist'],
+                None, 'Controlled local copy', track['artist'],
                 local={'local_id': 'collection-audit', 'local_root': '/controlled',
                        'local_path': '/controlled/copy.wav', 'local_revision': '[1,2,3,4]',
                        'local_details': '{}', 'local_present': 1})

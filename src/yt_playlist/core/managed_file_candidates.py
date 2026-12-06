@@ -1,8 +1,87 @@
 """Database-free, bounded directory work for idle file collection."""
 import json
+import os
 from pathlib import Path
 
 from . import fao, file_collection, metadata_file_contract, metadata_runtime_files
+from .activity import check_cancellable_work
+
+
+def prune_retired_tree(root, *, budget=512):
+    """Remove a retired ownerless directory tree in bounded chunks without following symlinks.
+
+    Returns (removed_entries, complete). Never opens domain files or touches SQLite.
+    """
+    root = Path(root)
+    if root.is_symlink() or root.is_file():
+        root.unlink(missing_ok=True)
+        return 1, True
+    if not root.is_dir():
+        return 0, True
+
+    readers_lock = root / '.readers.lock'
+    has_lock = readers_lock.exists()
+
+    def _sweep():
+        removed = 0
+        stack = [root]
+        visited_dirs = []
+        while stack and removed < budget:
+            check_cancellable_work()
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if removed >= budget:
+                            return removed, False
+                        if current == root and entry.name == '.readers.lock':
+                            continue
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            try:
+                                os.unlink(entry.path)
+                                removed += 1
+                            except FileNotFoundError:
+                                pass
+                        else:
+                            stack.append(Path(entry.path))
+                            visited_dirs.append(Path(entry.path))
+            except FileNotFoundError:
+                continue
+        if stack:
+            return removed, False
+        for subdir in reversed(visited_dirs):
+            try:
+                subdir.rmdir()
+            except OSError:
+                pass
+        return removed, True
+
+    if has_lock:
+        with file_collection.collector(root) as admitted:
+            if not admitted:
+                return 0, False
+            removed, complete = _sweep()
+            if not complete:
+                return removed, False
+        try:
+            readers_lock.unlink(missing_ok=True)
+        except OSError:
+            pass
+    else:
+        removed, complete = _sweep()
+        if not complete:
+            return removed, False
+
+    try:
+        root.rmdir()
+        return removed, True
+    except OSError:
+        # Another pass will clean any remaining nested empty directories.
+        try:
+            has_entries = any(os.scandir(root))
+        except FileNotFoundError:
+            return removed, True
+        return removed, not has_entries
 
 
 def metadata_owner(root, path):
@@ -30,10 +109,11 @@ class Orphans:
         self.position = 0
         self.paths = None
 
-    def candidates(self, now, limit=16):
+    def candidates(self, now, limit=256):
         root, domain = self.contracts[self.position]
         if self.paths is None:
             self.paths = file_collection.walk_entries(root)
+        cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
         for _ in range(limit):
             try:
                 path = next(self.paths)
@@ -44,8 +124,10 @@ class Orphans:
             if path is None:
                 continue
             try:
+                if path.stat().st_mtime > cutoff:
+                    continue
                 info = fao.read(path).info
-                if info.ctime_ns / 1e9 <= now - 30 * 86400:
+                if info.mtime_ns / 1e9 <= cutoff:
                     yield root, domain, path, info
             except (FileNotFoundError, fao.FileChanged):
                 continue
@@ -78,8 +160,9 @@ class Pending:
         for root in set(roots):
             yield from file_collection.walk_entries(root, pending=True)
 
-    def step(self, now, limit=16):
+    def step(self, now, limit=256):
         removed = 0
+        cutoff = now - file_collection.PENDING_STAGE_GRACE_SECONDS
         for _ in range(limit):
             try:
                 path = next(self.paths)
@@ -89,7 +172,7 @@ class Pending:
             if path is None or not path.name.startswith('.fao-pending-'):
                 continue
             try:
-                if path.stat().st_ctime <= now - 7 * 86400:
+                if path.stat().st_mtime <= cutoff:
                     removed += fao.delete(path, missing_ok=True)
             except FileNotFoundError:
                 pass

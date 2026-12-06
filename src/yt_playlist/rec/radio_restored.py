@@ -9,9 +9,10 @@ class RestoredCandidates:
     """Saved metadata serves projection and selection; planning loads the model.
 
     The single WorkerCoordinator owns model construction. This object's lock
-    protects only metadata publication, never model loading. Live playback can
-    retain a newly observed recording while preparation is running. Do not put
-    the factory under this lock or introduce a competing preparation executor.
+    protects only metadata publication, never model loading or hydration reads.
+    Queue reconciliation can retain a recording while preparation is running.
+    Neither the factory nor ``model.retain`` may run under this lock: a writer
+    publishing a stream can hold the database while it retains metadata.
     """
 
     def __init__(self, store, now_fn, state, factory, *, initial_queue=False):
@@ -20,6 +21,9 @@ class RestoredCandidates:
         self._model = None
         self._initial_queue = initial_queue
         self._state_lock = threading.RLock()
+        # Independent stream readers share one lazy model construction. This is
+        # separate from metadata publication: playback retain never waits for it.
+        self._planning_lock = threading.Lock()
         context = state.get('candidate_context') or {}
         choice_context = dict(context.get('choice_context') or {})
         choice_context.pop('comparison', None)
@@ -51,14 +55,17 @@ class RestoredCandidates:
         return getattr(model if model is not None else self.planning_model(), name)
 
     def retain(self, tracks):
+        tracks = list(tracks)
         with self._state_lock:
-            if self._model is not None:
-                self._model.retain(tracks)
-                return
             for track in tracks:
                 if video := track.get('video_id'):
                     self._saved['by_video'][video] = track
                 self._saved['by_key'][track['key']] = track
+            model = self._model
+        # Hydration may read musical profiles and artist credits. Waiting for
+        # those reads with the metadata lock held inverts the writer's locks.
+        if model is not None:
+            model.retain(tracks)
 
     def _artist_credits(self, tracks, *, refresh=False):
         if self._model is not None and hasattr(self._model, '_artist_credits'):
@@ -80,16 +87,29 @@ class RestoredCandidates:
         return plan(values) if plan else None
 
     def planning_model(self, *, initial_queue=False):
+        with self._planning_lock:
+            return self._load_model(initial_queue=initial_queue)
+
+    def _load_model(self, *, initial_queue=False):
         if self._model is None:
             options = {'initial_queue': True} if self._initial_queue or initial_queue else {}
             model = self._factory(self.store, self._now_fn(), self._saved['tuning'], now_source=self, **options)
             try:
                 with self._state_lock:
-                    # Merge metadata observed during construction before making
-                    # the model visible. The frontend never waits for its load.
-                    model.retain(deepcopy(list(self._saved['by_key'].values())))
+                    saved = dict(self._saved['by_key'])
+                model.retain(deepcopy(list(saved.values())))
+                with self._state_lock:
+                    # Keep metadata arriving during hydration too. After this
+                    # short publication, new retains reach the model directly.
+                    pending = deepcopy([track for key, track in self._saved['by_key'].items()
+                                        if saved.get(key) is not track])
                     self._model = model
+                if pending:
+                    model.retain(pending)
             except BaseException:
+                with self._state_lock:
+                    if self._model is model:
+                        self._model = None
                 prepared = getattr(model, 'prepared', None)
                 if prepared is not None:
                     prepared.close()

@@ -195,7 +195,7 @@ def main(argv=None):
         for source in sorted(sources):
             archive.write(ROOT / source, source)
     save(output / 'plan.json', {'created_at': stamp(), 'baseline_id': args.baseline_id, 'inputs': INPUTS,
-         'specialists': models, 'measurement_version': vibe_recording_rules.version(),
+         'specialists': models,
          'comparator': 'Production provider fill-in with audio hidden and original overrides',
          'outer_folds': FOLDS, 'seed': ridge.SEED, 'alphas': ridge.ALPHAS,
          'source_sha256': digest(output / 'source.zip')})

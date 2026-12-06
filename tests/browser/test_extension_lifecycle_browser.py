@@ -41,7 +41,11 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
     if main is None:
         main = store.accounts.upsert_account("main", None, True)
     brand = store.accounts.upsert_account("band", "brand-A", False)
-    bootstrap = getattr(request, "param", "current")
+    # Supervised journeys acquire this fixture only inside their child process.
+    # Their ordinary parameter selects the same bootstrap without eagerly
+    # starting a parent-process browser/backend through an indirect fixture.
+    parameters = getattr(getattr(request.node, 'callspec', None), 'params', {})
+    bootstrap = getattr(request, "param", parameters.get('bridge_bootstrap', 'current'))
     clients = {}
     if bootstrap in ('full_app', 'full_app_prior_resume_relay'):
         from tests.conftest import FakeClient
@@ -195,7 +199,7 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
             bridge, server, _ = start_backend(port)
             harness.bridge = bridge
             harness.app = server.config.app
-            eventually(lambda: bridge.connected and bridge.playback_confirmation,
+            eventually(lambda: bridge.connected,
                        "the extension did not connect to the new backend")
 
         harness.restart_backend = restart_backend

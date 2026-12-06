@@ -56,14 +56,15 @@ const window = Object.assign(new EventTarget(), {
 const context = vm.createContext({window, location: new URL('http://localhost/'), URL,
   crypto:require('node:crypto').webcrypto,
   URLSearchParams, AbortSignal, CustomEvent, console, document: {querySelector: () => null},
-  fetch: async (url, options) => { requests.push({url, options}); return {ok:true,json:async () => ({ok:true})}; }});
+  fetch: async (url, options) => { requests.push({url, options});
+    return {ok:true,json:async () => ({ok:true,status:options.body.get('status')})}; }});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/rating-actions.js','utf8'), context);
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/player-card.js','utf8'), context);
 const dock = vm.runInContext('playerStatus()', context);
 const entry = {source:storage, recordingId:42, title:'Song', artist:'Artist', listeningChoice:'search:chosen',
   ...(storage === 'local' ? {mediaUrl:'/local-audio/one'} : {videoId:'youtube-video'})};
 window.playbackController.state = () => ({entry:dock.mixedEntry || entry});
-dock.confirmedRatings['recording:42'] = 'INDIFFERENT';
+window.tcRatings.observe({recordingId:42}, 'INDIFFERENT');
 // The initial rating was already read. Progress and repeated state events must not reset it.
 dock.mixedEntry = entry;
 window.playbackStatus.snapshot = {connected:true, now_playing:{video_id:'youtube-video',
@@ -97,15 +98,16 @@ dock.applyQueue({entry, paused:false});
 """, storage)
 
 
-@pytest.mark.parametrize('scenario', ['paused', 'playing', 'changed', 'changed_during_seek'])
+@pytest.mark.parametrize('scenario', ['paused', 'playing', 'changed', 'changed_during_seek',
+                                      'duplicate', 'wrong_account', 'unknown_account'])
 def test_cloud_seek_keeps_playback_state_and_checks_current_identity(scenario):
     run_node(r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const scenario = process.argv[1], handlers = {}, runtime = {}, messages = [];
-let videoId = scenario === 'changed' ? 'other' : 'song', position = 10;
+let videoId = scenario === 'changed' ? 'other' : 'song', position = 10, seeks = 0;
 const video = {paused:scenario !== 'playing', duration:200, seeking:false,
   get currentTime() {return position;}, set currentTime(value) {
-    position = value;
+    seeks++;position = value;
     if (scenario === 'changed_during_seek') videoId='other';
   }};
 const window = {addEventListener: (name, fn) => {handlers[name]=fn;},
@@ -113,7 +115,8 @@ const window = {addEventListener: (name, fn) => {handlers[name]=fn;},
     if (!msg.__tcSensorProbe) return;
     queueMicrotask(() => handlers.message({source:window,data:{__tcSensorVersion:4,
       __tcSensorRevision:8,__tcSensorProbeId:msg.__tcSensorProbe.id,
-      __tcNow:{videoId, paused:video.paused, playlist:'PL', brandId:'brand',
+      __tcNow:{videoId, paused:video.paused, playlist:'PL', brandKnown:scenario!=='unknown_account',
+        brandId:scenario==='wrong_account'?'other':'brand',
         queueItem:{videoId, index:3}}}}));
   }};
 const document = {addEventListener() {}, querySelector: query => query === 'video' ? video : null};
@@ -125,11 +128,20 @@ vm.runInNewContext(fs.readFileSync('extension/content.js','utf8'), {
   setTimeout,clearTimeout,setInterval:()=>0,
 });
 (async () => {
-  const result = await new Promise(resolve => runtime.receive({type:'player-control',action:'seek',
-    videoId:'song',playlist:'PL',queueIndex:3,position:45}, {}, resolve));
-  assert.equal(result.ok,['paused','playing'].includes(scenario));
+  const command={type:'player-control',action:'seek',confirm:true,intentId:'retained-seek',
+    videoId:'song',brandId:'brand',playlist:'PL',queueIndex:3,position:45};
+  const result = await new Promise(resolve => runtime.receive(command, {}, resolve));
+  assert.equal(result.ok,['paused','playing','duplicate'].includes(scenario));
   assert.equal(video.paused,scenario !== 'playing','seek does not play or pause');
-  if (scenario === 'changed') assert.equal(position,10,'a stale control does not seek a different song');
+  if (['changed','wrong_account','unknown_account'].includes(scenario))
+    assert.equal(position,10,'a stale or unbound control does not seek another output');
   if (result.ok) assert.equal(result.position,45);
+  if(scenario==='duplicate') {
+    position=55;
+    const duplicate=await new Promise(resolve=>runtime.receive(command,{},resolve));
+    assert.equal(duplicate.ok,true);
+    assert.equal(seeks,1,'retry after a lost response must not seek twice');
+    assert.equal(position,55,'playback can progress while a seek response is recovered');
+  }
 })().catch(error => {console.error(error);process.exitCode=1;});
 """, scenario)

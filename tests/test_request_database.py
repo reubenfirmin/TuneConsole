@@ -2,7 +2,7 @@
 import sqlite3
 import threading
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Form
 from fastapi.testclient import TestClient
 
 from yt_playlist.core.activity import Activity
@@ -35,7 +35,8 @@ def test_captured_repository_reads_while_worker_holds_writer(file_backed_store):
             finally:
                 store.conn.rollback()
 
-    running = work.start_worker(background)
+    # This fixture deliberately holds a writer; ordinary workers are query-only.
+    running = work.submit(background)
     assert entered.wait(5)
     try:
         with TestClient(app) as client:
@@ -87,10 +88,11 @@ def test_sync_commands_and_nested_routers_use_coordinator(file_backed_store):
     child, parent = APIRouter(), APIRouter()
 
     @child.post('/write/{value}')
-    def write(value: str):
-        assert work.coordinator.current
-        store.settings.set_setting('test_command', value)
-        return {'saved': value}
+    def write(value: str, target: str = Form(...), name: str = Form(...)):
+        assert work.coordinator.current and work.coordinator.writing
+        saved = f'{value}:{target}:{name}'
+        store.settings.set_setting('test_command', saved)
+        return {'saved': saved}
 
     @child.post('/capture')
     @journal_endpoint
@@ -103,9 +105,11 @@ def test_sync_commands_and_nested_routers_use_coordinator(file_backed_store):
     include_commands(app, parent, work)
     try:
         with TestClient(app) as client:
-            assert client.post('/write/confirmed').json() == {'saved': 'confirmed'}
+            response = client.post('/write/confirmed', data={'target': 'playlist', 'name': 'Evening mix'})
+            assert response.status_code == 200
+            assert response.json() == {'saved': 'confirmed:playlist:Evening mix'}
             assert client.post('/capture').json() == {'accepted': True}
-        assert store.settings.get_setting('test_command') == 'confirmed'
+        assert store.settings.get_setting('test_command') == 'confirmed:playlist:Evening mix'
     finally:
         work.coordinator.shutdown()
         assert work.coordinator.join(5)
@@ -148,7 +152,8 @@ def test_app_navigation_and_journal_capture_do_not_join_a_busy_writer(file_backe
             finally:
                 store.conn.rollback()
 
-    running = ctx.work.start_worker(background)
+    # Retain the held-write invariant through the coordinator's command entry.
+    running = ctx.work.submit(background)
     assert entered.wait(5)
     acquire_writer = store._connection_lock.acquire
 

@@ -42,6 +42,18 @@ class EnrichmentReports:
                     candidates.append({'provider': reference['provider'], 'value': data.get('fields', {}).get('genre') or ''})
         return reporting.genre_provenance(facts['track'], candidates, self._candidates(facts['conflict']))
 
+    def track_metadata_provenance(self, track):
+        from yt_playlist.enrich.track_provenance import compose
+
+        facts = self.repository.track_metadata_facts(track['recording_id'])
+        if facts is None:
+            return []
+        for group in ('choices', 'providers', 'native'):
+            for row in facts[group]:
+                row['data'] = self.read_document(*row['document'], missing=True,
+                    **({'reference': row['file']} if row.get('file') else {})) or {}
+        return compose(track, facts)
+
     def _conflicts(self, rows):
         return [{**{key: value for key, value in row.items() if key != 'evidence'},
                  'candidates': self._candidates(row['evidence'])} for row in rows]
@@ -65,9 +77,6 @@ class EnrichmentReports:
     def unresolved_conflicts_for_playlist(self, playlist_id):
         return self._conflicts(self.repository.unresolved_conflicts_for_playlist(playlist_id))
 
-    def unresolved_conflicts_for_album(self, browse_id):
-        return self._conflicts(self.repository.unresolved_conflicts_for_album(browse_id))
-
     def unresolved_conflicts_for_entries(self, entries):
         return self._conflicts(self.repository.unresolved_conflicts_for_entries(entries))
 
@@ -84,9 +93,6 @@ class EnrichmentReports:
 
     def conflict_count_for_playlist(self, playlist_id):
         return self.repository.conflict_count_for_playlist(playlist_id)
-
-    def conflict_count_for_album(self, browse_id):
-        return self.repository.conflict_count_for_album(browse_id)
 
     def outstanding_conflicts(self):
         return self.repository.outstanding_conflicts()

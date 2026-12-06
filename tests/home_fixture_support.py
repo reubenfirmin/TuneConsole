@@ -18,6 +18,18 @@ def service(store):
                                      taste_analysis.library_summary(store))
 
 
+def publish_album_pool(store, items, now=1000, *, context=None):
+    """Retain controlled album inputs in the current worker publication format."""
+    from yt_playlist.core import album_choice_capture
+    from yt_playlist.rec import choice_evidence
+
+    payload = {'built_at': now,
+               'album_pool': store.rec_ledger.evidence().artifact(album_choice_capture.pool(items)),
+               'context': choice_evidence.freeze_context(store, {} if context is None else context)}
+    store.rec_proposals.put_proposals('album_prepared', payload, now)
+    return payload
+
+
 @pytest.fixture
 def home_routes_only(monkeypatch):
     """Keep real Home HTTP handling without constructing unrelated routers."""

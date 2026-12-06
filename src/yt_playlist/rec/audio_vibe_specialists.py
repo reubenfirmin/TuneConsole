@@ -6,7 +6,3 @@ SPECIALISTS = (
     ('cruise', audio_vibe_cruise), ('release', audio_vibe_release), ('relax', audio_vibe_relax),
     ('uplift', audio_vibe_uplift), ('energize', audio_vibe_energize), ('concentrate', audio_vibe_focus),
 )
-
-
-def identity():
-    return '/'.join(module.identity() for _vibe, module in SPECIALISTS)

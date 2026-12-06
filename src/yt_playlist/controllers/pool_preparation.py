@@ -39,8 +39,7 @@ class PoolBuilds:
     def library(self, parameters, progress):
         try:
             progress('Finding matching songs in your library…')
-            self.prepare_library(self.now(), parameters)
-            return PoolOutcome()
+            return PoolOutcome(result=self.prepare_library(self.now(), parameters))
         except Exception:
             self.logger.warning('Library pool build failed', exc_info=True)
             return PoolOutcome(error="Couldn't prepare this mix just now. Try again.")
@@ -108,13 +107,18 @@ class LibraryPoolPreparation:
 
     def prepare(self, now, parameters):
         if self.vibe(now):
-            return self.scheduled(now)
+            self.scheduled(now)
+            return None
         with self.snapshot() as capture:
             tracks = capture.calculate(now, parameters)
             plan = capture.recommendations.prepare_clicked_pool('home_pool:' + parameters['lane'],
                 {'parameters': parameters, 'tracks': tracks}, now, input_revision=capture.serial())
             capture.release()
+            if plan is None:
+                # This job found nothing; retain the previous stored recording list.
+                return {'empty': True}
             build = self.recommendations.claim(plan)
             self.recommendations.remember_clicked_pool_parameters(build.generation_id, parameters, now)
             self.recommendations.stage(plan, build)
-            return capture.publish(lambda: self.recommendations.publish(build, now), validate_inputs=False)
+            capture.publish(lambda: self.recommendations.publish(build, now), validate_inputs=False)
+            return {'empty': False}

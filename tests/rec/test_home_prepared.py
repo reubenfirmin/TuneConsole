@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient
 from tests.home_fixture_support import home_routes_only, publish_menu, returning_listener, service
 from tests.onboarding_support import publish_live_mix_inputs
+from tests.test_music_search import wait_for_projection
 from tests.store_fixture_support import (_file_consumer_store, bounded_consumer_schema,
                                          initialize_consumer, reuse_reporting_reader)
 from yt_playlist.core import schema_inspection
@@ -203,6 +204,11 @@ def test_ordinary_home_assembles_from_ranks_without_loading_a_finished_board(
                             base_url="http://127.0.0.1")) as client:
         response = getattr(client, method)(path)
         assert response.status_code == 200
+        if path == '/':
+            assert rendered[-1][2]['home_default_panel'] == 'directions'
+            assert rendered[-1][2]['home_panel_deferred']
+            response = client.get('/?panel=directions&fragment=1')
+            assert response.status_code == 200
         if path in ("/", "/home/cards", "/home/feed"):
             rendered_path, _, context = rendered[-1]
             assert rendered_path == path
@@ -222,11 +228,15 @@ def test_visible_live_home_without_modes_records_exposures(store, cached_home_ht
 
     response = client.get("/")
     assert response.status_code == 200
-    assert 'id="home-feed"' in response.text
     assert 'id="onboarding-feed"' not in response.text
+    assert 'data-home-skeleton' in response.text
+    response = client.get('/?panel=directions&fragment=1')
+    assert response.status_code == 200
+    assert 'id="home-feed"' in response.text
     assert 'data-preparing="false"' in response.text
     assert all(f'"key": "{track["key"]}"' in response.text for track in tracks)
     assert store.modes.impression_counts() == {}
+    wait_for_projection(store.playback_feedback.pending, 0)
     offers = store.rec_ledger.evidence().records('opportunity')
     assert len(offers) == 1 and offers[0]['format'] == 'mixes'
     assert len(offers[0]['options']) == 4
@@ -238,8 +248,14 @@ def test_visible_live_home_without_modes_records_exposures(store, cached_home_ht
     for path in ('/home/cards', '/home/feed', '/'):
         repeated = client.get(path)
         assert repeated.status_code == 200
+        if path == '/':
+            assert 'data-home-skeleton' in repeated.text
+            repeated = client.get('/?panel=directions&fragment=1')
+            assert repeated.status_code == 200
         assert 'data-preparing="false"' in repeated.text
         assert all(f'"key": "{track["key"]}"' in repeated.text for track in tracks)
+        wait_for_projection(store.playback_feedback.pending, 0)
+        assert store.rec_ledger.evidence().records('opportunity') == offers
         assert store.rec_proposals.get_proposals('home_choice') == held
 
 def test_live_empty_slot_stays_clickable_and_polls_for_a_replacement(store, cached_home_http):
@@ -279,13 +295,17 @@ def test_ui_remains_available_during_library_summary_sql_and_shutdown_interrupts
         shutdown_sql_store, monkeypatch):
     store = shutdown_sql_store
     started = threading.Event()
+    writer = store.conn
     def slow(reader, **kwargs):
-        assert reader.conn is not store.conn
+        assert reader.conn is not writer
+        assert reader.conn.execute('PRAGMA query_only').fetchone()[0] == 1
         reader.conn.create_function("started", 0, lambda: (started.set(), 0)[1])
         reader.conn.execute("WITH RECURSIVE slow(n) AS (VALUES(started()) UNION ALL SELECT n+1 "
                             "FROM slow WHERE n<1000000000) SELECT sum(n) FROM slow").fetchone()
     monkeypatch.setattr(home_themes, "genre_options", slow)
-    worker = RecWorker(SimpleNamespace(store=store, work=Activity(), logger=logging.getLogger(__name__),
+    work = Activity()
+    work.coordinator.writer = store
+    worker = RecWorker(SimpleNamespace(store=store, work=work, logger=logging.getLogger(__name__),
                                        now_fn=lambda: 1000))
     def interact():
         with store.read_view() as reader:
@@ -299,8 +319,12 @@ def test_ui_remains_available_during_library_summary_sql_and_shutdown_interrupts
         worker.join(3)
     finally:
         worker.shutdown()
-        worker.join(5)
-        store.conn.close()
+        work.close_admission()
+        try:
+            worker.join(5)
+        finally:
+            work.coordinator.shutdown()
+            assert work.coordinator.join(5)
 
 @pytest.fixture
 def store(tmp_path, cached_menu_schema, monkeypatch):

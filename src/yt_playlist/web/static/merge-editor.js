@@ -70,9 +70,8 @@ function mergeEditor() {
         if (signal.aborted) return;
         console.debug('Merge update reconciliation', error);
         this.statusUrl = null;
-        this.busy = false;
         // Read the saved editor after a failed/expired job or interrupted poll.
-        // Page recovery preserves the player and never replays the mutation.
+        // Keep controls waiting until page recovery renders the saved state.
         window.refreshHomePage?.();
       }
     },

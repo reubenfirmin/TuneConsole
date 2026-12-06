@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Request
 
 from yt_playlist.controllers.model_admin import graph
-from yt_playlist.controllers.worker_audit import inventory as worker_inventory, phase_chart
+from yt_playlist.controllers.worker_audit import page as worker_audit_page
 from yt_playlist.core import schema_diagram, updatecheck
 from yt_playlist.core.activity import work_budget
 from yt_playlist.core.db_reads import READ_SECONDS, read_sql_snapshot
@@ -27,11 +27,8 @@ def build(ctx) -> APIRouter:
 
     @router.get("/worker-audit")
     def worker_audit(request: Request):
-        runs = ctx.work.executions.records()
+        runs = ctx.work.executions.audit_records()
         now, phases = ctx.work.executions.timings()
-        return ctx.templates.TemplateResponse(request, "worker_audit.html", {
-            "groups": worker_inventory(runs, now=now, phases=phases),
-            "phase_chart": phase_chart(phases, now=now),
-        })
+        return ctx.templates.TemplateResponse(request, "worker_audit.html", worker_audit_page(runs, phases, now=now))
 
     return router

@@ -15,7 +15,7 @@ from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.library import track_detail
 from yt_playlist.rec import catalog_source_grooming, catalog_work_grooming, home_cards, recipes
 from yt_playlist.rec.surfaces import ForYouItem
-from yt_playlist.repos import catalog_artist_evidence, catalog_grooming, catalog_source_grooming as source_repo, worker_settings
+from yt_playlist.repos import catalog_artist_evidence, catalog_grooming, worker_settings
 from yt_playlist.util.version_policy import VersionSelection, capture
 from yt_playlist.web.app import create_app
 
@@ -82,7 +82,7 @@ def test_named_relationships_recover_reach_versions_and_saved_mix(monkeypatch):
         with store.conn.atomic():
             store.conn.execute("DELETE FROM recording_identifiers WHERE scheme='musicbrainz' "
                 "AND entity_type='recording' AND recording_id IN (263,559,596,804,1953,2990)")
-            worker_settings.save(store.conn, source_repo.STATE, json.dumps({'retained_cursor': 558}))
+        store.tracks._catalog_source_scan(True, False).cursor = 558
         assert catalog_source_grooming.run_one(store, now, {})
         assert store.artists.track_credits(559)[0]['artist_id'] == store.artists.track_credits(17034)[0]['artist_id']
         assert store.conn.execute('SELECT redirect_artist_id FROM artists WHERE id=?',

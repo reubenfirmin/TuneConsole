@@ -74,10 +74,15 @@ async def exercise_mix(client, ctx, store, bridge, report):
     async def send(frame):
         if frame.get('type') == 'navigate':
             frames.append(frame)
-            playlist = parse_qs(urlparse(frame['url']).query)['list'][0]
-            bridge.now_playing = {'playlist_ytm_id': playlist,
-                'video_id': provider._tracks[playlist][0]['videoId'], 'paused': False}
+            query = parse_qs(urlparse(frame['url']).query)
+            bridge.now_playing = {'playlist_ytm_id': query.get('list', [''])[0],
+                'video_id': query['v'][0], 'paused': False, 'output_ready': True,
+                'playback_id': frame.get('playbackId'), 'brand_known': True,
+                'brand_id': account.brand_account_id or ''}
             bridge.now_playing_seen_at = time.monotonic()
+        if frame.get('type') == 'radio-session':
+            assert frame['seedPlayback']['playbackId'] == bridge.now_playing['playback_id']
+            bridge.now_playing = {**bridge.now_playing, 'playlist_ytm_id': frame['playlist']}
         if 'id' in frame:
             bridge.resolve(frame['id'], 503, '{}')
 
@@ -116,9 +121,17 @@ async def exercise_mix(client, ctx, store, bridge, report):
         tracks={'MIX_SYNC': [_track('mix-sync-a', 'Sync A', 'Fixture'), _track('mix-sync-b', 'Sync B', 'Fixture')]})
     sync = asyncio.create_task(asyncio.to_thread(sync_identity, store, sync_account, sync_client, now=time.time()))
     started = time.monotonic()
+    seed = (await client.post('/home/generate/seed', json={'tracks': selected['tracks']})).json()
+    assert seed['ok'] and seed['entry']['source'] == 'youtube'
+    played = (await client.post('/play', json={
+        'mixed': True, 'generated': True,
+        'url': 'https://music.youtube.com/watch?v=' + seed['entry']['videoId']})).json()
+    assert played['ok'] and played['playback_id']
+    assert not provider.created
     pending = asyncio.create_task(client.post('/home/generate', data={
         'name': selected['name'], 'recipe': selected['recipe'], 'tracks': json.dumps(selected['tracks']),
-        'launch_id': 'isolated-actual-mix'}))
+        'mix_card': '1', 'seed_playback_id': played['playback_id'],
+        'launch_id': 'isolated-actual-mix'}, headers={'HX-Request': 'true'}))
     probes = report['mix_probes'] = []
     while not pending.done():
         for route in ('/bridge/status', '/radio/status'):
@@ -131,20 +144,22 @@ async def exercise_mix(client, ctx, store, bridge, report):
     response = pending.result()
     report['mix_result'] = {'seconds': time.monotonic() - started, 'status': response.status_code,
                             'body': response.text}
-    assert response.status_code == 200 and 'data-generated-playlist="ISOLATED_MIX"' in response.text
+    assert response.status_code == 200 and response.json()['entries']
+    local_id = response.json()['entries'][0]['playlistId']
     await asyncio.wait_for(sync, 15)
     deadline = time.monotonic() + 15
-    while not frames and time.monotonic() < deadline:
+    while (not provider.created or not provider._tracks['ISOLATED_MIX'] or
+           bridge.now_playing['playlist_ytm_id'] != 'ISOLATED_MIX') and time.monotonic() < deadline:
         await asyncio.sleep(.1)
     assert len(provider.created) == len(frames) == 1
-    assert 'list=ISOLATED_MIX' in frames[0]['url']
+    assert parse_qs(urlparse(frames[0]['url']).query) == {'v': [seed['entry']['videoId']]}
     assert [track['video_id'] for track in selected['tracks']] == [
         track['videoId'] for track in provider._tracks['ISOLATED_MIX']]
     assert bridge.now_playing['playlist_ytm_id'] == 'ISOLATED_MIX' and not bridge.now_playing['paused']
     report['mix_navigation'] = frames
     report['mix_queue'] = [track['videoId'] for track in provider._tracks['ISOLATED_MIX']]
 
-    saved_recipe = store.playlist_recipes.get_recipe('ISOLATED_MIX')
+    saved_recipe = store.playlist_recipes.get_recipe(store.playlists.get_playlist(local_id).playlist_scope_id)
     assert (saved_recipe.get('opportunity_id'), saved_recipe.get('option_id')) == (opportunity, options[0])
     assert account_for_brand(store.accounts.get_accounts(), account.brand_account_id) == account.id
     observations = ctx.bridge_observations()
@@ -170,7 +185,7 @@ async def exercise_mix(client, ctx, store, bridge, report):
         pending = store.playback_feedback.pending()
         report['pending_mix_attribution'] = {
             'offer_saved': ledger.get('opportunity', opportunity) is not None,
-            'choice_saved': ledger.get('response', 'generate:ISOLATED_MIX:choice') is not None,
+            'choice_saved': ledger.get('response', f'generate:playlist:{local_id}:choice') is not None,
             'start_saved': ledger.get('response', f'{prefix}:start') is not None,
             'first_experience_saved': ledger.get('response', f"{prefix}:track:{first['video_id']}") is not None,
             'player_observations_accepted': accepted, 'awaiting_playback_replay': store.playback_feedback.pending(),
@@ -190,7 +205,7 @@ async def exercise_mix(client, ctx, store, bridge, report):
     visible, _, decisions = choice_attribution.trace(offer, events, horizon)
     assert visible == set(options)
     assert [(row['choice']['id'], row['option']['id'], row['shown']) for row in decisions] == [
-        ('generate:ISOLATED_MIX:choice', options[0], True)]
+        (f'generate:playlist:{local_id}:choice', options[0], True)]
     outcomes = decisions[0]['outcomes']
     assert [row['details']['video_id'] for row in outcomes if row['kind'] == 'start'] == [first['video_id']]
     assert [row['details']['video_id'] for row in outcomes if row['kind'] == 'experience'] == [
@@ -320,7 +335,7 @@ def test_actual_library_mix_launch(request, tmp_path, monkeypatch):
     report = {'source': str(source), 'source_access': 'SQLite mode=ro; files read only',
               'python': sys.version, 'status': 'copying', 'source_hashes': {}}
     for name in ('web/routes/home_generation.py', 'web/routes/home.py', 'web/static/playlist-generation.js',
-                 'web/templates/playlist.html', 'library/playlist_navigation.py'):
+                 'web/templates/playlist.html', 'library/generated_playback.py'):
         path = Path(__file__).resolve().parents[2] / 'src/yt_playlist' / name
         report['source_hashes'][name] = hashlib.sha256(path.read_bytes()).hexdigest()
     try:

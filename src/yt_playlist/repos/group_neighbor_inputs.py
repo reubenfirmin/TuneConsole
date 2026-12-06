@@ -72,12 +72,12 @@ def measured_vibe_fits(conn, recording_ids):
     if not ids:
         return fits
     marks = ','.join('?' for _ in ids)
-    for recording_id, vibe, score, support, source, version in conn.execute(
-            'SELECT recording_id,vibe,score,support,source,inputs_version '
-            f'FROM vibe_recording_fits WHERE recording_id IN ({marks}) '
+    for recording_id, vibe, score, support, source in conn.execute(
+            'SELECT recording_id,vibe,score,support,source '
+            f'FROM recording_vibes WHERE recording_id IN ({marks}) '
             "AND source='audio_measurement' AND support>0", ids):
         fits.setdefault(recording_id, {})[vibe] = {
-            'score': score, 'support': support, 'source': source, 'inputs_version': version}
+            'score': score, 'support': support, 'source': source}
     return fits
 
 

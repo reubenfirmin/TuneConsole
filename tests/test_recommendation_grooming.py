@@ -15,10 +15,26 @@ def test_observation_application_does_not_schedule_recommendations(monkeypatch):
         def __getattr__(self, name):
             raise AssertionError(f'Evidence application consulted recommendation worker: {name}')
 
-    ctx = SimpleNamespace(store=object(), rec_worker=UnexpectedWorker(), logger=logging.getLogger(__name__))
-    monkeypatch.setattr(playback_feedback, 'drain', lambda store: 8)
-    # The next evidence batch may run immediately. No recommendation job joins it.
-    assert Ctx._apply_observations(ctx) == Again(0)
+    work, drained = Activity(), []
+    ctx = SimpleNamespace(store=object(), work=work, rec_worker=UnexpectedWorker(),
+                          logger=logging.getLogger(__name__))
+
+    def drain(store):
+        drained.append(store)
+        return 8
+
+    monkeypatch.setattr(playback_feedback, 'drain', drain)
+    try:
+        # The next evidence batch may run immediately. No recommendation job joins it.
+        assert Ctx._apply_observations(ctx) == Again(0)
+        assert drained == [ctx.store]
+    finally:
+        work.close_admission()
+        try:
+            assert work.wait(5)
+        finally:
+            work.coordinator.shutdown()
+            assert work.coordinator.join(5)
 
 
 def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeypatch):
@@ -29,7 +45,8 @@ def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeyp
     work = Activity()
     work.coordinator.writer = store
     work.coordinator.clock = lambda: clock[0]
-    # Drive the actual scheduler deterministically instead of waiting 15 minutes.
+    # Register the scheduled work before starting the real coordinator.
+    start = work.coordinator.start
     monkeypatch.setattr(work.coordinator, 'start', lambda: None)
     ctx = SimpleNamespace(store=store, work=work, client_provider=dict,
         now_fn=lambda: clock[0], logger=logging.getLogger(__name__))
@@ -54,10 +71,15 @@ def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeyp
             work.coordinator.cancel(key)
 
     def run_due():
-        while (selected := work.coordinator._take()) is not None:
-            work.coordinator._execute(*selected)
+        with work.coordinator._condition:
+            work.coordinator._condition.notify_all()
+            assert work.coordinator._condition.wait_for(
+                lambda: not any(work.coordinator._reading.values())
+                and not any(turn.due <= clock[0] for turn in work.coordinator._turns.values()), 5)
 
     try:
+        monkeypatch.setattr(work.coordinator, 'start', start)
+        start()
         run_due()  # Startup pass.
         assert len(observations) == 1
         for seconds in (10, 60, 180, 899):
@@ -72,5 +94,8 @@ def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeyp
         assert {Job.RATINGS, Job.TASTE, Job.HOME} <= observations[-1][1]
     finally:
         worker.shutdown()
+        work.close_admission()
+        assert work.wait(5)
         work.coordinator.shutdown()
+        assert work.coordinator.join(5)
         worker.preparation.close()

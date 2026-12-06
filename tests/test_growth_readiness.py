@@ -4,6 +4,7 @@ from copy import deepcopy
 import time
 from unittest.mock import Mock
 from tests.derived_rating_support import seed_dislike
+from tests.home_fixture_support import publish_album_pool
 
 import pytest
 
@@ -127,11 +128,9 @@ def test_replaced_model_context_does_not_qualify_taste(store):
 def test_album_gate_needs_an_actual_choice_and_rechecks_feedback(store):
     items = [{'browse_id': f'MPRE{i}', 'artist': f'Artist {i}', 'title': f'Record {i}',
               'classification': 'discovery', 'score': .9} for i in range(2)]
-    store.rec_proposals.put_proposals('album_prepared',
-        {'built_at': 1000, 'context': {}, 'items': items[:1]}, 1000)
+    publish_album_pool(store, items[:1])
     assert not growth_readiness.albums(store, 1000)
-    store.rec_proposals.put_proposals('album_prepared',
-        {'built_at': 1000, 'context': {}, 'items': items}, 1000)
+    publish_album_pool(store, items)
     assert growth_readiness.albums(store, 1000)
     store.accounts.upsert_account('Main', None, True)
     album_feedback.set_feedback(store, 'MPRE0', 'reject', now=1000)
@@ -153,7 +152,7 @@ def test_small_interludes_need_a_useful_shelf_rather_than_a_cache_row():
 
 def test_vibe_input_requires_supported_prediction_or_measurement():
     track = {'musical': {'version': musical_character.VERSION, 'vibes': {
-        'inputs_version': vibe_preparation.version(), 'fits': {
+        'fits': {
         'relax': {'score': .8, 'support': .2, 'source': 'artist_genre'}}}}}
     assert vibe_support.supported(track, 'relax')
     # Labels on retained evidence do not change whether its score is usable.
@@ -175,7 +174,8 @@ def test_compatible_vibe_evidence_survives_model_replacement_and_still_rechecks_
         store, monkeypatch, completed_vibe_menus):
     lanes = completed_vibe_menus
     assert growth_readiness.vibes(store, 1000)
-    monkeypatch.setattr(audio_vibe_specialists, 'identity', lambda: 'replacement-model')
+    for _vibe, module in audio_vibe_specialists.SPECIALISTS:
+        monkeypatch.setenv(module.MODE_KEY, 'off')
     assert growth_readiness.vibes(store, 1001)
     with atomic_write(store):
         for track in lanes['fresh'][3:]:
@@ -246,7 +246,6 @@ def completed_vibe_inputs(store, monkeypatch, native_sql_calls):
     # feedback. The real worker/update owners below cover profile production.
     # Retain all 116 original subjects and completed profiles for every lane.
     # Synchronous private reads keep native SQL below the diagnostic clocks.
-    monkeypatch.setattr(audio_vibe_specialists, 'identity', lambda: 'readiness-model')
     lanes, audio_inputs = vibe_menu_inputs(store, lane_count=16, fresh_count=48, comfort_count=36)
     rec_params.set_param(store, 'comfort_min_pool', 36)
     profiles = {}
@@ -254,7 +253,7 @@ def completed_vibe_inputs(store, monkeypatch, native_sql_calls):
         attributes = {'intensity': .1 if soft else .9, 'mood_relaxed': .9 if soft else .1,
                       'mood_happy': .8 if soft else .2}
         profile = musical_profiles.resolve([], overrides=attributes)
-        profile['vibes'] = {'inputs_version': vibe_preparation.version(), 'fits': {
+        profile['vibes'] = {'fits': {
             preset: {'score': home_vibe.heuristic_affinity(profile, preset),
                      'support': .8, 'source': 'audio_measurement'}
             for preset in home_vibe.PRESETS}}
@@ -291,7 +290,6 @@ def measured_readiness_worker(store, monkeypatch):
 
     from tests.genre_catalog_support import bound_catalog
     from yt_playlist.repos import metadata_runtime
-    from yt_playlist.repos import vibe_versions
     from yt_playlist.core.db_diagnostics import DiagnosticConnection
     from yt_playlist.rec import vibe_pools
 
@@ -304,8 +302,6 @@ def measured_readiness_worker(store, monkeypatch):
     # This owner changes a recording's own measured support through the real
     # worker. Admission/training of optional statistical models is a lower
     # collaborator; no model is admitted in this controlled catalog.
-    for _vibe, module in audio_vibe_specialists.SPECIALISTS:
-        monkeypatch.setattr(module, 'identity', lambda: 'readiness-unconfigured-model')
     # This synchronous private database has no compactor or competing query
     # thread. Keep native SQLite execution, constraints and transactions while
     # excluding per-row timing and handle admission below the worker contract.
@@ -317,9 +313,7 @@ def measured_readiness_worker(store, monkeypatch):
     for owner, name in ((metadata_runtime, 'active'),):
         installed = getattr(owner, name)(store.conn)
         monkeypatch.setattr(owner, name, lambda _conn, installed=installed: installed)
-    # Admit the configured version on the empty catalog, within measured setup.
-    # Otherwise the first evidence edit also refreshes all 116 already-current
-    # profiles through the unrelated model-replacement queue.
+    # Start the first cyclic pass on the empty catalog within measured setup.
     vibe_preparation.step(store, batch=512)
     assert not vibe_preparation.due(store)
 

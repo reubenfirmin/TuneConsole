@@ -117,7 +117,7 @@ class History:
     def record_play_event(self, account_id, identity_key, video_id, played_at,
                           playlist_ytm_id=None, like_status=None, *, source_timezone=None,
                           context_choice=False, report_observation=False, verified_album=None,
-                          new_queue_start=False, browser_listen_id=None):
+                          new_queue_start=False, browser_listen_id=None, publish_progress=True):
         with self.guard():
             calendar = self._calendar(account_id, source_timezone)
             quarantined = self.repository.playlist_quarantined(account_id, playlist_ytm_id, GENERATED_GROUP)
@@ -171,28 +171,30 @@ class History:
                     self.repository.bind_browser_listen(event, browser_listen_id)
                 self.discovery.record_track_played(recording, event, timestamp)
             self.calendar.reconcile(account_id, events={(subject, timestamp)})
-            if self.progress is not None:
-                first = self.progress.read()['facts'].get('first_live_at')
-                self.progress.record(played_at, facts={'has_starts': True,
-                    'first_live_at': min(first, timestamp) if first is not None else timestamp})
-            if self.listened is not None:
-                self.listened(played_at)
+            if publish_progress:
+                self.publish_listen_progress(played_at, timestamp, live=True)
             new = row is None
             return (new, new or not row['live']) if report_observation else new
 
     def record_local_listen(self, media_id, capture, reference, audible, generated, completed, played_at, timezone,
-                            *, playlist_id=None):
+                            *, playlist_id=None, publish_progress=True):
         with self.guard(), self.repository.transaction():
             recorded = self.repository.record_local_listen(media_id, capture, reference, audible, generated,
                 completed, played_at, timezone, playlist_id=playlist_id)
             if recorded:
                 event = self.repository.local_listen_event(capture)
                 self.discovery.record_track_played(event['recording_id'], event['id'], event['played_at'])
-                if self.progress is not None:
-                    first = self.progress.read()['facts'].get('first_live_at')
-                    self.progress.record(played_at, facts={'has_starts': True,
-                        'first_live_at': min(first, played_at) if first is not None else played_at})
+                if publish_progress:
+                    self.publish_listen_progress(played_at, event['played_at'])
             return recorded
+
+    def publish_listen_progress(self, played_at, timestamp, *, live=False):
+        if self.progress is not None:
+            first = self.progress.read()['facts'].get('first_live_at')
+            self.progress.record(played_at, facts={'has_starts': True,
+                'first_live_at': min(first, timestamp) if first is not None else timestamp})
+        if live and self.listened is not None:
+            self.listened(played_at)
 
     def record_browser_duration(self, account_id, video_id, listen_id, seconds, *, audible):
         return self.repository.record_browser_duration(account_id, video_id, listen_id, seconds, audible=audible)

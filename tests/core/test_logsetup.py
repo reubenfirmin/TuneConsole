@@ -200,3 +200,21 @@ def test_uncaught_thread_exception_is_logged(tmp_path):
     text = (tmp_path / "app.log").read_text()
     assert "uncaught exception in thread exploder" in text
     assert "RuntimeError: thread boom" in text
+
+
+def test_configure_retains_three_days_and_prunes_older_backups_on_startup(tmp_path):
+    from yt_playlist.egress import EgressGuard
+
+    for day in range(1, 8):
+        (tmp_path / f"app.log.2026-12-0{day}").write_text("old\n")
+        (tmp_path / f"network.log.2026-12-0{day}").write_text("old\n")
+    logsetup.configure(log_path=tmp_path / "app.log")
+    assert _file_handlers(logging.getLogger())[0].backupCount == 3
+    assert sorted(p.name for p in tmp_path.glob("app.log.*")) == [
+        "app.log.2026-12-05", "app.log.2026-12-06", "app.log.2026-12-07",
+    ]
+    guard = EgressGuard(log_path=tmp_path / "network.log")
+    assert guard.log_path == tmp_path / "network.log"
+    assert sorted(p.name for p in tmp_path.glob("network.log.*")) == [
+        "network.log.2026-12-05", "network.log.2026-12-06", "network.log.2026-12-07",
+    ]

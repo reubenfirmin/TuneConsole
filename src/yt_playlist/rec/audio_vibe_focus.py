@@ -8,7 +8,6 @@ from yt_playlist.core.audio_model_files import artifact_loader
 from yt_playlist.rec import audio_vibe_runtime as bounded
 
 FORMAT = 'audio-vibe-focus-1'
-VERSION = 'focus-routing-1'
 MAX_BYTES = 64 * 1024
 DEFAULT_PATH = Path(__file__).with_name('data') / 'focus-vibes.json'
 ENVIRONMENT_KEY = 'YT_PLAYLIST_AUDIO_VIBE_FOCUS_MODEL'
@@ -25,10 +24,6 @@ def configured_path():
 
 def mode():
     return 'active' if bounded.configured(MODE_KEY, 'active') == 'active' else 'off'
-
-
-def identity():
-    return bounded.identity(VERSION, mode(), configured_path(), load)
 
 
 def validate(artifact):

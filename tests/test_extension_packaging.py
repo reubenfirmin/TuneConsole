@@ -103,7 +103,7 @@ const {radio, sensors, audioCapture, audioCollection} = require('./tests/extensi
     ok: true, json: async () => JSON.parse(fs.readFileSync(new URL(url), 'utf8')),
   })}, root);
 (async () => {
-  const result = await radio.update({playlist:'PL_fixture',videoIds:['first','next'],refresh:1,id:42});
+  const result = await radio.update({playlist:'PL_fixture',videoIds:['first','next'],refresh:1});
   assert.equal(result.playback_synced,true);
   assert(calls.some(call => call.files?.includes('music_setup.js')),
     'setup must reach an already-open tab without a backend connection or install event');
@@ -113,11 +113,10 @@ const {radio, sensors, audioCapture, audioCollection} = require('./tests/extensi
   assert.equal(radioCalls[1].target.tabId,7);
   assert.deepEqual(JSON.parse(JSON.stringify(radioCalls[1].args)),
     [{playlist:'PL_fixture',videoIds:['first','next'],refresh:true,removedCurrent:null,
-      advanceFrom:null,seedPlayback:null,skipFrom:null}]);
-  const guards = {advanceFrom:{videoId:'first',playbackId:'advance'},
-    seedPlayback:{videoId:'first',playbackId:'seed'},
-    skipFrom:{videoId:'first',playbackId:'skip'}};
-  await radio.update({playlist:'PL_fixture',videoIds:['first','next'],...guards,id:43});
+      advanceFrom:null,seedPlayback:null}]);
+  const guards = {advanceFrom:{indices:[21,22],brandId:'main'},
+    seedPlayback:{videoId:'first',playbackId:'seed'}};
+  await radio.update({playlist:'PL_fixture',videoIds:['first','next'],...guards});
   assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1).args)),
     [{playlist:'PL_fixture',videoIds:['first','next'],refresh:false,removedCurrent:null,...guards}]);
   assert.equal((await sensors.probe()).healthy,true,

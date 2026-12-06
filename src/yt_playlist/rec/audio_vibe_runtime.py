@@ -14,21 +14,11 @@ from yt_playlist.core.audio_model_files import AudioModelFiles, artifact_loader
 from yt_playlist.rec import audio_vibe_arc
 
 MAX_EXCERPTS = 128
-ARITHMETIC_VERSION = 'native-coefficients-sumprod-1'
 MODEL_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError)
 
 
 def configured(name, default):
     return AudioModelFiles(os.environ).configured(name, default)
-
-
-def identity(version, selected_mode, path, loader):
-    if selected_mode != 'off' and path:
-        try:
-            return '/'.join((version, selected_mode, ARITHMETIC_VERSION, loader(path)['sha256']))
-        except MODEL_ERRORS:
-            pass
-    return '/'.join((version, selected_mode, 'unavailable'))
 
 
 def valid_hash(value):

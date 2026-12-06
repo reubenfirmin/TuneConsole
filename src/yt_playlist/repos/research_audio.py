@@ -96,20 +96,21 @@ def checkpoint_recordings(conn):
 
 
 def checkpoint_predictions(conn):
-    fits = [dict(row) for row in conn.execute('SELECT * FROM vibe_recording_fits ORDER BY recording_id,vibe')]
-    predictions = [dict(row) for row in conn.execute('SELECT * FROM vibe_predictions WHERE id IN '
+    fits = [dict(row) for row in conn.execute('SELECT * FROM recording_vibes ORDER BY recording_id,vibe')]
+    predictions = [dict(row) for row in conn.execute('SELECT id,recording_id,vibe,score,support,subgenre_key,'
+        'kind,lineage_complete,predicted_at,interval90 FROM predictions WHERE id IN '
         '(SELECT prediction_id FROM recording_vibes WHERE prediction_id IS NOT NULL) ORDER BY id')]
     return fits, predictions
 
 
 def checkpoint_measurements(conn, measurement_ids):
     return [dict(row) for row in conn.execute('''
-        SELECT m.id,m.recording_id,m.vibe,m.score,m.support,m.source,v.value AS model_version,m.input_digest,m.measured_at
-        FROM measurements m JOIN vibe_versions v ON v.id=m.model_version_id ORDER BY m.id''')
+        SELECT id,recording_id,vibe,score,support,source,input_digest,measured_at
+        FROM measurements ORDER BY id''')
         if row['id'] in measurement_ids]
 
 
-def focus_library_rows(conn, focus_version):
+def focus_library_rows(conn):
     from yt_playlist.repos.catalog_query import PLAYABLE_LIBRARY_SQL
 
     return conn.execute(f"""
@@ -119,14 +120,12 @@ def focus_library_rows(conn, focus_version):
                       WHERE i.recording_id = t.recording_id AND i.value = t.mb_recording_id
                         AND i.scheme = 'musicbrainz' AND i.entity_type = 'recording'
                         AND i.source = 'acousticbrainz') AS confirmed_provider_mbid,
-               CASE WHEN v.source = 'audio_measurement' AND instr(u.value, ?) > 0
+               CASE WHEN v.source = 'audio_measurement'
                          THEN v.score END AS specialist
         FROM ({PLAYABLE_LIBRARY_SQL}) t
         LEFT JOIN recording_vibes v ON v.recording_id = t.recording_id AND v.vibe = 'concentrate'
-        LEFT JOIN measurements m ON m.id = v.measurement_id
-        LEFT JOIN vibe_versions u ON u.id = m.model_version_id
         ORDER BY t.recording_id
-        """, (focus_version,)).fetchall()
+        """).fetchall()
 
 
 def playable_library_videos(conn):
@@ -135,14 +134,12 @@ def playable_library_videos(conn):
     return conn.execute(f'SELECT recording_id,video_id FROM ({PLAYABLE_LIBRARY_SQL})').fetchall()
 
 
-def library_source_counts(conn, *, model_hash=None):
+def library_source_counts(conn):
     from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL
 
-    version = 'AND inputs_version LIKE ?' if model_hash is not None else ''
-    values = ('%/' + model_hash,) if model_hash is not None else ()
-    return conn.execute('SELECT source,COUNT(DISTINCT recording_id) n FROM vibe_recording_fits '
+    return conn.execute('SELECT source,COUNT(DISTINCT recording_id) n FROM recording_vibes '
                         f'WHERE recording_id IN (SELECT recording_id FROM ({LIBRARY_RECORDINGS_SQL})) '
-                        f'{version} GROUP BY source', values).fetchall()
+                        'GROUP BY source').fetchall()
 
 
 def latest_complete_library_runs(conn):
@@ -155,5 +152,5 @@ def latest_complete_library_runs(conn):
 
 
 def recording_fits(conn, recording_id):
-    return conn.execute('SELECT vibe,score,source,inputs_version '
-                        'FROM vibe_recording_fits WHERE recording_id=?', (recording_id,)).fetchall()
+    return conn.execute('SELECT vibe,score,source '
+                        'FROM recording_vibes WHERE recording_id=?', (recording_id,)).fetchall()

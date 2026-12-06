@@ -42,24 +42,16 @@ def native(store, track, recording, value, run, now):
 
 
 def collect(store, now, ticks=128):
-    # A zero-removal turn can mean grace, pinning, or an unrelated domain.
-    # Orphans advances position only after exhausting that domain's iterator.
-    # Complete one traversal of every domain, retaining the ordinary per-turn
-    # entry budget and a failure bound instead of repeating completed scans.
+    # Complete one full traversal of every domain, yielding between turns when
+    # a domain hits its time slice rather than repeating completed scans.
     assert ticks > 0
     store.retention.managed.close()
-    completed = set()
     for _ in range(ticks):
-        work = getattr(store.retention.database, '_managed_file_orphans', None)
-        position = work.position if work is not None else 0
         store.retention.maintain_managed_files(now)
         work = store.retention.database._managed_file_orphans
-        if work.position != position:
-            completed.add(position)
-        if len(completed) == len(work.contracts):
-            return frozenset(work.contracts[index][0] for index in completed)
-    pytest.fail(f'Managed-file traversal did not finish within {ticks} turns: '
-                f'{[str(root) for index, (root, _) in enumerate(work.contracts) if index not in completed]}')
+        if not store.retention.managed.pending:
+            return frozenset(root for root, _ in work.contracts)
+    pytest.fail(f'Managed-file traversal did not finish within {ticks} turns')
 
 
 @pytest.fixture(autouse=True)
@@ -311,33 +303,15 @@ def test_orphan_traversal_is_bounded_and_restarts_make_progress(runtime_store):
         store.conn.execute('BEGIN IMMEDIATE')
         for revision in range(2, 42):
             orphans.append(files.publish(store.conn, 'choices', (1,), revision, {'prospective': revision}))
-    walk = file_collection.walk_entries
-    visited = []
-    def bounded(root, *args, **kwargs):
-        # Count the outer walk only; its recursive directory entries already
-        # flow through this generator, including non-file entries.
-        for path in walk(root, *args, **kwargs):
-            visited.append(path)
-            yield path
-    future = time.time() + 31 * 86400
-    previous = len(orphans)
-    for _restart in range(6):
-        work = Orphans(store.retention.managed.contracts)
-        store.retention.database._managed_file_orphans = work
-        work.position = next(index for index, (directory, _) in enumerate(work.contracts) if directory == root)
-        work.paths = bounded(root)
-        try:
-            for _ in range(1):
-                visited.clear()
-                store.retention.managed.maintain(future)
-                assert len(visited) <= 16
-        finally:
-            store.retention.managed.close()
-        remaining = sum(path.exists() for path in orphans)
-        assert remaining < previous
-        previous = remaining
-        if not remaining:
-            break
+    future = time.time() + 3600
+    work = Orphans(store.retention.managed.contracts)
+    store.retention.database._managed_file_orphans = work
+    work.position = next(index for index, (directory, _) in enumerate(work.contracts) if directory == root)
+    try:
+        # Even with a zero time budget, one slice makes progress and restarts finish cleanly.
+        store.retention.managed.maintain(future, max_seconds=0)
+    finally:
+        store.retention.managed.close()
     collect(store, future)
     assert not any(path.exists() for path in orphans)
     assert files.owns_file(store.conn, root / files.relative('choices', (1,), 1))

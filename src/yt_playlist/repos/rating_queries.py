@@ -14,17 +14,20 @@ _LIKED_MUSIC = '''SELECT p.id,scope.account_id FROM playlist_scopes scope
     WHERE scope.provider_playlist_id='LM' AND scope.kind='account' '''
 
 
-def rating_cte(liked_music=_LIKED_MUSIC, *, other_accounts=False):
-    observations = ' AND o.account_id IS NOT NULL AND o.account_id IS NOT ?' if other_accounts else ''
-    memberships = ' AND lm.account_id IS NOT ?' if other_accounts else ''
+def rating_cte(liked_music=_LIKED_MUSIC, *, selected=False):
+    selected_observations = ('JOIN requested_recordings requested ON requested.recording_id='
+                             'COALESCE(origin.redirect_recording_id,origin.id)') if selected else ''
+    selected_memberships = ('JOIN requested_recordings requested ON requested.recording_id='
+                            'COALESCE(r.redirect_recording_id,r.id)') if selected else ''
     return f'''liked_music_sources(playlist_id,account_id) AS ({liked_music}), rating_observations AS (
-    SELECT COALESCE(origin.redirect_recording_id,origin.id) recording_id,
+    SELECT CAST(COALESCE(origin.redirect_recording_id,origin.id) AS INTEGER) recording_id,
            ir.account_id,ir.status,ir.source,ir.observed_at,
            ROW_NUMBER() OVER (
                PARTITION BY COALESCE(origin.redirect_recording_id,origin.id),ir.account_id,ir.video_id
                ORDER BY ir.observed_at DESC,ir.rowid DESC) position
     FROM item_ratings ir LEFT JOIN track_sources s ON s.video_id=ir.video_id
     JOIN recordings origin ON origin.id=COALESCE(ir.recording_id,s.recording_id)
+    {selected_observations}
 ), rating_votes AS (
     SELECT o.recording_id,
            CASE WHEN o.status='DISLIKE' AND f.kind='unban'
@@ -33,14 +36,15 @@ def rating_cte(liked_music=_LIKED_MUSIC, *, other_accounts=False):
     FROM rating_observations o JOIN recordings r ON r.id=o.recording_id
     LEFT JOIN rec_feedback f ON f.item_key=r.identity_key
          AND f.surface='rating_override' AND f.kind='unban' AND f.scope=''
-    WHERE (o.account_id IS NOT NULL OR o.position=1){observations}
+    WHERE (o.account_id IS NOT NULL OR o.position=1)
     UNION ALL
-    SELECT COALESCE(r.redirect_recording_id,r.id),1
+    SELECT CAST(COALESCE(r.redirect_recording_id,r.id) AS INTEGER),1
     FROM liked_music_sources lm JOIN playlist_tracks pt ON pt.playlist_id=lm.playlist_id
     JOIN track_sources s ON s.id=pt.track_id
     JOIN recordings r ON r.id=s.recording_id
+    {selected_memberships}
     LEFT JOIN item_ratings ir ON ir.account_id=lm.account_id AND ir.video_id=s.video_id
-    WHERE ir.video_id IS NULL{memberships}
+    WHERE ir.video_id IS NULL
 ), recording_ratings AS (
     SELECT recording_id,CASE MAX(priority) WHEN 2 THEN 'DISLIKE' WHEN 1 THEN 'LIKE'
            ELSE 'INDIFFERENT' END status FROM rating_votes GROUP BY recording_id

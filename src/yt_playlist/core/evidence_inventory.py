@@ -11,6 +11,7 @@ from .activity import check_cancellable_work
 from .evidence_contract import artifact_components, canonical
 
 SAVE_EVERY = 8
+YIELD_CHECK_EVERY = 64
 
 
 def _metadata(kind, value):
@@ -81,8 +82,8 @@ class Inventory:
         found = {}
         paths = self.ledger.paths()
         self.progress['files_total'] = len(paths)
-        for path in paths:
-            if should_yield is not None and should_yield():
+        for index, path in enumerate(paths):
+            if should_yield is not None and index % YIELD_CHECK_EVERY == 0 and should_yield():
                 self._save()
                 return None
             check_cancellable_work()

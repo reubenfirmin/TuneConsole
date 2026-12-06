@@ -14,6 +14,7 @@ from yt_playlist.core.work_errors import WorkBudgetExceeded
 
 log = logging.getLogger(__name__)
 _RUNNING = ContextVar('worker_execution', default=())
+PHASE_FLUSH_INTERVAL_S = 5.0
 
 
 @contextmanager
@@ -50,7 +51,7 @@ def worker_publication(target):
     running = _RUNNING.get()
     if running:
         controller, job, _ = running[-1]
-        # A dispatched publication may overlap or outlive its calculation.
+        # A dispatched publication may outlive its calculation.
         running = ((controller, job, Execution()),)
 
     def publish():
@@ -92,8 +93,10 @@ class Execution:
 
 
 class WorkerExecutions:
-    def __init__(self, ledger, *, now=time.time, monotonic=time.monotonic):
+    def __init__(self, ledger, *, now=time.time, monotonic=time.monotonic,
+                 phase_flush_interval=PHASE_FLUSH_INTERVAL_S):
         self.ledger, self.now, self.monotonic = ledger, now, monotonic
+        self.phase_flush_interval = phase_flush_interval
         self._lock, self._flush_lock = threading.RLock(), threading.Lock()
         self._origin_at, self._origin = now(), monotonic()
         self._observed = self._origin
@@ -128,15 +131,19 @@ class WorkerExecutions:
         return dict(kind='phases', id=identity, started_at=self._at(self._observed),
                     finished_at=self._at(tick), phases=phases)
 
-    def observe(self):
+    def observe(self, *, force=False):
         """Retain a complete observation, including concurrent and idle time.
 
         Reader boundaries call this outside the writer grant. One record holds
         the coverage interval and every active phase, so a crash cannot turn an
         unfinished concurrent reader into fabricated historical idle time.
+        Flushes are coalesced to `phase_flush_interval` seconds unless forced,
+        while live/in-memory timings stay exact.
         """
         with self._lock:
             tick = max(self._observed, self.monotonic())
+            if not force and tick - self._observed < self.phase_flush_interval:
+                return
             self._sequence += 1
             record = self._snapshot(tick, f'{self._session}:{self._sequence}')
             self._observed = tick
@@ -165,8 +172,8 @@ class WorkerExecutions:
 
     def timings(self):
         """Combine retained observations and one coherent live snapshot."""
-        since = self._at(self.monotonic()) - 3600
-        records = {row['id']: row for row in self.ledger.records(timings=True, since=since)}
+        _, retained = self.ledger.audit(lambda: self._at(self.monotonic()))
+        records = {row['id']: row for row in retained}
         with self._lock:
             tick = max(self._observed, self.monotonic())
             records.update((row['id'], row) for row in self._history)
@@ -240,3 +247,7 @@ class WorkerExecutions:
 
     def records(self):
         return self.ledger.records()
+
+    def audit_records(self):
+        runs, _ = self.ledger.audit(lambda: self._at(self.monotonic()))
+        return runs

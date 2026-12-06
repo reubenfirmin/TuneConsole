@@ -166,7 +166,19 @@ class PlaylistOps:
         if track is None:
             raise ActionInputError('playlist_song_missing')
         client = self._require_client(playlist_id)
-        return search_versions(client, track["title"], track["artist"], exclude=video_id)
+        results = search_versions(client, track["title"], track["artist"], exclude=video_id)
+        durations = self.store.tracks.durations_for_videos(
+            [result['videoId'] for result in results if result['duration'] is None])
+        for result in results:
+            if result['duration'] is None and (durations.get(result['videoId']) or 0) > 0:
+                result['duration'] = durations[result['videoId']]
+        return results
+
+    def alternate_duration(self, playlist_id, video_id):
+        """Fill a missing result time without repeating the search or saving a track."""
+        client = self._require_client(playlist_id)
+        duration = self.store.tracks.durations_for_videos([video_id]).get(video_id)
+        return duration if duration and duration > 0 else fetch_song_duration(client, video_id)
 
     def add_tracks(self, playlist_id, tracks, after_video_id=None, *, suggestion=False, **options) -> dict:
         pl = self.store.playlists.get_playlist(playlist_id)

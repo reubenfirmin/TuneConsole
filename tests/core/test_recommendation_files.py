@@ -57,7 +57,8 @@ def test_bounded_cleanup_keeps_live_and_fresh_files_and_expires_abandoned_record
     current, fresh, expired = [files.publish_reserved(identity, encoded, expected=integrity)[0]
                                for identity in (41, 42, 43)]
     age = fao.read(expired).info
-    fao.write(expired, fao.Content(encoded, metadata=replace(age, ctime_ns=age.ctime_ns - 31 * 86400 * 10**9)))
+    delta = 20 * 60 * 10**9
+    fao.write(expired, fao.Content(encoded, metadata=replace(age, mtime_ns=age.mtime_ns - delta)))
     legacy = tmp_path / integrity[0][:2] / (integrity[0] + '.json')
     fao.write(legacy, encoded)
     collector = recommendation_outputs.OrphanCollector(tmp_path)

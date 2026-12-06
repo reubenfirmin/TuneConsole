@@ -5,7 +5,7 @@ DERIVED = ('listening_evidence', 'eligible_listening_evidence', 'listening_days'
     'listening_daily_items', 'listening_daily_snapshots', 'listening_activity', 'listening_day_counts')
 
 
-def materialized(keys=None):
+def materialized(keys=None, *, key_query=None):
     """Capture listening subjects once, optionally restricting them by identity key.
 
     Scoped reads use the indexed recording ID and unresolved key lookup paths.
@@ -17,11 +17,11 @@ def materialized(keys=None):
     names.update(sources='play_event_sources', calendar='play_event_calendar')
     inputs = []
     subjects = ('play_event_subjects', 'listening_observation_subjects')
-    if keys is None:
+    if keys is None and key_query is None:
         inputs.extend(f'{names[name]} AS MATERIALIZED (SELECT * FROM {name})' for name in subjects)
     else:
-        values = ','.join('(?)' for _ in keys)
-        inputs.append(f'requested_listening_keys(identity_key) AS (VALUES {values})')
+        requested = key_query if key_query is not None else 'VALUES ' + ','.join('(?)' for _ in keys)
+        inputs.append(f'requested_listening_keys(identity_key) AS MATERIALIZED ({requested})')
         inputs.append('''requested_listening_subjects AS MATERIALIZED (
             SELECT k.identity_key,r.id AS recording_id FROM requested_listening_keys k
             LEFT JOIN recordings r ON r.identity_key=k.identity_key

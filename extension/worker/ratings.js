@@ -1,19 +1,11 @@
 // Reconcile one saved desired rating. Only an explicit rejection before a click is retryable.
-function createNativeRatings({pickTab, sensors, send}) {
+function createNativeRatings({pickTab, sensors}) {
   let current = null, serial = 0;
   const desiredStates = new Set(["LIKE", "DISLIKE", "INDIFFERENT"]);
 
-  function report(job, state, error = "") {
-    try {
-      send({type: "rating-reconciliation", ratingId: job.message.ratingId,
-        videoId: job.message.videoId, desiredStatus: job.message.likeStatus,
-        state, error: String(error).slice(0, 500),
-        attempts: job.attempts, elapsedMs: Date.now() - job.started,
-        first: job.first, last: job.last});
-    } catch (e) {}
-  }
-
-  function finish(job, state, error = "") {
+  // Execution and bounded recovery belong to Chrome. No pending/completion
+  // receipt goes back to the app or gates its saved rating and queue work.
+  function finish(job, state) {
     if (current !== job) return;
     current = null;
     clearTimeout(job.timer);
@@ -21,7 +13,6 @@ function createNativeRatings({pickTab, sensors, send}) {
       // Also invalidate a probe already awaiting its MAIN reply in this receiver.
       chrome.tabs.sendMessage(job.tabId, {type: "cancel-rating", ratingId: job.message.ratingId}).catch(() => {});
     }
-    if (job.deferred) report(job, state, error);
   }
 
   function valid(job) { return current === job && Date.now() < job.message.expiresAt; }
@@ -53,11 +44,6 @@ function createNativeRatings({pickTab, sensors, send}) {
     } finally { job.delivering = false; }
   }
 
-  function remember(job, result) {
-    job.last = {error: result.error || "", diagnostics: result.diagnostics || null};
-    if (!job.first) job.first = job.last;
-  }
-
   function schedule(job) {
     const delay = Math.min(2000, 250 * 2 ** (job.attempts - 1), job.message.expiresAt - Date.now());
     job.timer = setTimeout(() => recover(job), Math.max(0, delay));
@@ -65,26 +51,25 @@ function createNativeRatings({pickTab, sensors, send}) {
 
   async function recover(job) {
     if (current !== job) return;
-    if (!valid(job)) { finish(job, "failed", "Native rating deadline expired; " + job.last.error); return; }
+    if (!valid(job)) { finish(job, "failed"); return; }
     // A suspended page can leave sendMessage unresolved. End recovery on time even while
     // awaiting it; the receiver independently rejects any late probe before clicking.
-    job.timer = setTimeout(() => finish(job, "failed", "Native rating deadline expired; " + job.last.error),
+    job.timer = setTimeout(() => finish(job, "failed"),
       job.message.expiresAt - Date.now());
     let result;
     try { job.attempts += 1; result = await attempt(job); }
     catch (e) { result = {ok: false, error: String(e).slice(0, 500)}; }
     if (current !== job) return;
     clearTimeout(job.timer);
-    remember(job, result);
     if (result.ok) finish(job, "recovered");
-    else if (!result.retryable) finish(job, "failed", result.error);
+    else if (!result.retryable) finish(job, "failed");
     else schedule(job);
   }
 
   async function rate(action, videoId, likeStatus, skip = false, brandId) {
-    if (current) finish(current, "cancelled", "A newer rating superseded this request");
+    if (current) finish(current, "cancelled");
     const started = Date.now();
-    const job = current = {started, attempts: 1, reinjected: false,
+    const job = current = {attempts: 1, reinjected: false,
       message: {type: "rate", action, videoId, likeStatus, skip, brandId,
         ratingId: `${started}-${++serial}`, expiresAt: started + 30000}};
     let result;
@@ -96,14 +81,11 @@ function createNativeRatings({pickTab, sensors, send}) {
         : !tab ? {ok: false, error: "No music player is available"} : await attempt(job);
     } catch (e) { result = {ok: false, error: String(e).slice(0, 500)}; }
     if (current !== job) return {ok: true, superseded: true};
-    remember(job, result);
     if (result.retryable && !skip && typeof brandId === "string" && desiredStates.has(likeStatus) && valid(job)) {
-      job.deferred = true;
-      report(job, "pending");
       schedule(job);
       return {ok: true, pending: true};
     }
-    finish(job, result.ok ? "recovered" : "failed", result.error);
+    finish(job, result.ok ? "recovered" : "failed");
     return result;
   }
 
@@ -114,11 +96,90 @@ function createNativeRatings({pickTab, sensors, send}) {
     if (!job || job.tabId !== tabId || !["play", "now-heartbeat"].includes(msg.type)) return;
     if ((msg.videoId && msg.videoId !== job.message.videoId) ||
         (msg.brandKnown && typeof job.message.brandId === "string" && msg.brandId !== job.message.brandId)) {
-      finish(job, "cancelled", "The playing song or account changed");
+      finish(job, "cancelled");
     }
   }
 
   return {rate, observe, removed(tabId) {
-    if (current?.tabId === tabId) finish(current, "cancelled", "The music tab closed");
+    if (current?.tabId === tabId) finish(current, "cancelled");
   }};
+}
+
+// Asynchronous YouTube rating requirements belong to the browser. Newer clicks
+// for the same account and song supersede older queued states; nothing replies
+// to the app.
+function createSongRatings({requests, origin, warn = () => {}, report = () => false}) {
+  const storageKey = "song-ratings";
+  const endpoints = {LIKE: "like/like", DISLIKE: "like/dislike", INDIFFERENT: "like/removelike"};
+  const jobs = new Map();
+  const reported = new Map();
+  let loaded, running, timer, saving = Promise.resolve();
+
+  function note(job, error) {
+    const message = String(error?.message || error || "").slice(0, 200);
+    if (reported.get(job.key) === message) return;
+    reported.set(job.key, message);
+    report({type: "queue-report", area: "song-ratings", videoId: String(job.videoId).slice(0, 64),
+      rating: job.rating, error: message, pending: jobs.size});
+  }
+
+  function load() {
+    return loaded ||= chrome.storage.local.get(storageKey).then(saved => {
+      for (const job of saved[storageKey] || []) jobs.set(job.key, job);
+    });
+  }
+
+  function save() {
+    const snapshot = [...jobs.values()].map(job => structuredClone(job));
+    const result = saving.catch(() => {}).then(() => chrome.storage.local.set({[storageKey]: snapshot}));
+    saving = result;
+    return result;
+  }
+
+  async function apply(job) {
+    const endpoint = endpoints[job.rating];
+    const reply = await requests.handle({
+      method: "POST",
+      timeoutMs: 15000,
+      url: `${origin}/youtubei/v1/${endpoint}`,
+      body: {target: {videoId: job.videoId}, context: structuredClone(job.context)},
+    });
+    if (reply.status !== 200) throw Error("Rating request unavailable");
+    const data = JSON.parse(reply.body);
+    if (!data || data.error || data.responseContext?.mainAppWebResponseContext?.loggedOut === true)
+      throw Error("Rating response unavailable");
+    if (jobs.get(job.key) === job) {
+      jobs.delete(job.key);
+      reported.delete(job.key);
+      await save();
+    }
+  }
+
+  function tick() {
+    if (running) return running;
+    clearTimeout(timer);
+    running = (async () => {
+      await load();
+      for (const job of [...jobs.values()]) {
+        try { await apply(job); }
+        catch (error) { note(job, error); warn("Song rating remains pending"); }
+      }
+    })().catch(() => warn("Song ratings unavailable")).finally(() => {
+      running = null;
+      if (jobs.size) timer = setTimeout(tick, 5000);
+    });
+    return running;
+  }
+
+  async function rate(frame) {
+    if (typeof frame.videoId !== "string" || !frame.videoId || !endpoints[frame.rating] || !frame.context?.client)
+      throw Error("Invalid song rating requirement");
+    await load();
+    const key = JSON.stringify([frame.context.user?.onBehalfOfUser || "", frame.videoId]);
+    jobs.set(key, {key, videoId: frame.videoId, rating: frame.rating, context: structuredClone(frame.context)});
+    await save();
+    void tick();
+  }
+
+  return {rate, tick};
 }

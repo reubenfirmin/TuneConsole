@@ -1,7 +1,7 @@
 # Runtime file ownership
 
 Controllers coordinate database reservations, file access and completion.
-See [storage boundaries](storage-boundaries.md) for source-family ownership,
+See [storage boundaries](storage-boundaries.md) for application ownership
 and preparation commands.
 Repositories own SQL; file ports receive detached identities and receipts. A new
 receipt-owned body has a committed pending record before FAO preparation starts.
@@ -56,11 +56,14 @@ Recommendation output owners are `prepared_outputs`,
 forecast, artifact, report and checkpoint. Runtime metadata has four kinds:
 alternatives, native inputs, choices and conflicts.
 
-Playback captures, including their sequence and full bodies, live in a single
-FAO-managed queue at `D.playback-feedback/inbox.json`. Acknowledgement removes a
-capture after the library commits its projection and receipt. Startup publishes
-the installed queue durably before retiring the SQLite sidecar. Legacy observation
-files age out through ordinary orphan collection after cutover.
+Playback captures live in `D.playback-feedback/records/` as individually
+published FAO records, ordered by sequence and identified by capture ID.
+The `sequence` and `format` files hold allocation and format state. Appending
+one capture does not rewrite the backlog. Projection commits local effects
+and receipts before acknowledgement; observations with pending provider delivery
+remain retained. The upgrade reader converts the former `inbox.json` envelope
+before removing it. [Playback journal storage](playback_inbox_file.py) owns the
+exact filenames and format.
 
 Story preparation owns its replaceable Wikipedia cache at `D.wiki/cards.json`.
 The file holds hit and miss cards by subject and is bounded by the story cache's
@@ -94,7 +97,7 @@ SQLite databases and sidecars, configuration/credentials, logs, downloaded user
 imports, installed code, packaged catalogs/static resources and configured model
 resources are separate application or external boundaries. Read-only resources
 still use FAO where required; they are not newly persisted domain records. The
-[FAO source audit](../../../experiments/retained_copy/FAO-OWNERS.md#source-audit-boundaries-689)
+[FAO source audit](../../../experiments/retained_copy/FAO-OWNERS.md#source-audit-boundaries)
 defines these boundaries.
 
 ## Collection boundaries

@@ -27,6 +27,12 @@ OTHER_RECORDING = '85ba567f-e8a7-47ca-9e9d-891c63240693'
 WORK = 'c07a2379-900e-4c51-a84d-517f752bf6da'
 
 
+def retry_scheduled(music):
+    """Identification retries are a named job on the worker coordinator."""
+    with music.work.coordinator._condition:
+        return 'local recording retry' in music.work.coordinator._turns
+
+
 def wait_until(ready):
     deadline = monotonic() + 10
     while not ready() and monotonic() < deadline:
@@ -43,7 +49,7 @@ def wait_for_identification(app):
 
     def finished():
         with music.lock:
-            return (music._retry_timer is None
+            return (not retry_scheduled(music)
                     and music.identification_progress is None and music.progress is None)
 
     wait_until(finished)
@@ -116,7 +122,7 @@ def test_home_does_not_request_an_extra_mix_for_registered_local_music(store, tm
 
     folder = tmp_path / 'music'
     folder.mkdir()
-    store.onboarding_progress.record(1, used=('listening',))
+    store.onboarding_progress.record(1, unlocked=('listening',))
     account = store.accounts.upsert_account('Main', None, True)
     remote = store.tracks.upsert_track('remote', 'YouTube recording', 'Artist', '', 180, 1)
     playlist = store.playlists.upsert_playlist(account, 'PL-base', 'Existing playlist', 1, 'fixture', 1)
@@ -125,11 +131,14 @@ def test_home_does_not_request_an_extra_mix_for_registered_local_music(store, tm
 
     with TestClient(app, base_url='http://localhost') as client:
         assert client.post('/setup/local-music', data={'folder': str(folder)}).status_code == 200
+        wait_for_scan(app)
         assert app.state.local_music.has_folders()
         for params in ({}, {'fragment': 'true'}, {'song_source': 'all'}):
             page = client.get('/', params={'panel': 'directions', **params})
             assert page.status_code == 200
-            assert 'id="home-mixes-title"' in page.text
+            if params.get('fragment'):
+                # The full page loads its panels when they open; the fragment is the panel.
+                assert 'id="home-mixes-title"' in page.text
             assert 'Library mix' not in page.text
             assert 'home-library-mix' not in page.text
             assert '/home/library-mix' not in page.text
@@ -1388,7 +1397,7 @@ def test_identification_publishes_finished_tracks_and_resumes_after_cooldown(sto
     monkeypatch.setattr(musicbrainz, 'recording_details', recovered)
     restarted = create_app(store, dict, background_work=False, now_fn=lambda: now)
     with TestClient(restarted, base_url='http://localhost'):
-        assert restarted.state.local_music._retry_timer is not None
+        assert retry_scheduled(restarted.state.local_music)
         assert calls == [RECORDING, OTHER_RECORDING]
 
     restarted = create_app(store, dict, background_work=False, now_fn=lambda: now + 3601)
@@ -1547,7 +1556,7 @@ def test_identification_retry_deadlines_survive_repeated_outages_and_restart(sto
 
             wait_until(deferred)
             assert len(calls) == attempt + 1
-            assert music._retry_timer is not None
+            assert retry_scheduled(music)
             media = next(iter(music.snapshot['files']))
             assert music.identity_review(media)['reason'] == f'{provider}_deferred'
             assert music.identity_review(media)['can_retry']
@@ -1563,7 +1572,7 @@ def test_identification_retry_deadlines_survive_repeated_outages_and_restart(sto
     with TestClient(early, base_url='http://localhost'):
         assert len(calls) == 5
         assert early.state.local_music.snapshot['identity_retry'] == {provider: {'at': now[0] + 1}}
-        assert early.state.local_music._retry_timer is not None
+        assert retry_scheduled(early.state.local_music)
 
     monkeypatch.setattr(target, method, recovered)
     now[0] += 2
@@ -1683,13 +1692,16 @@ def test_local_tracks_search_sort_pagination_and_metadata_use_the_registered_inv
         first_response = client.get('/library/local')
         assert first_response.status_code == 200, first_response.text
         first_page = first_response.text
-        assert ids(first_page) == [f'local-{i}' for i in range(200)]
-        assert 'Page 1 of 2' in first_page and 'Next' in first_page
+        assert ids(first_page) == [f'local-{i}' for i in range(100)]
+        assert 'Page 1 of 3' in first_page and 'Next' in first_page
         page_two = client.get('/library/local', params={'page': 2}).text
-        assert ids(page_two) == ['local-200', 'local-201', 'local-202']
-        assert 'Page 2 of 2' in page_two and 'Previous' in page_two
+        assert ids(page_two) == [f'local-{i}' for i in range(100, 200)]
+        assert 'Page 2 of 3' in page_two and 'Previous' in page_two and 'Next' in page_two
+        page_three = client.get('/library/local', params={'page': 3}).text
+        assert ids(page_three) == ['local-200', 'local-201', 'local-202']
+        assert 'Page 3 of 3' in page_three and 'Previous' in page_three
         descending = client.get('/library/local', params={'sort': 'duration', 'direction': 'desc'}).text
-        assert ids(descending) == [f'local-{i}' for i in range(202, 2, -1)]
+        assert ids(descending) == [f'local-{i}' for i in range(202, 102, -1)]
         matches = client.get('/library/local', params={'q': 'second folder artist', 'status': 'unidentified'}).text
         assert ids(matches) == ['local-200', 'local-201']
         folder_match = client.get('/library/local', params={'q': 'live recordings'}).text

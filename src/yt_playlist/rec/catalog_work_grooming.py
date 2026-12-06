@@ -56,11 +56,14 @@ def _run_work_one(store, now, *, clients=None):
         return True
     pending = None
     try:
-        candidate, known_works = _album_work(store, sources)
-    except (IntegrationUnavailable, HTTPError) as error:
+        candidate, known_works, pending = _album_work(store, subject, now)
+    except (IntegrationUnavailable, HTTPError, SubjectChanged) as error:
         candidate, known_works, pending = None, None, error
     try:
-        if clients is not None and (candidate is not None or known_works is not None or pending is not None):
+        official_sources = [source for source in sources
+                            if source['video_type'] == 'MUSIC_VIDEO_TYPE_ATV']
+        if clients is not None and official_sources and (
+                candidate is not None or known_works is not None or pending is not None):
             youtube = YouTubeMusicAccess.for_client(catalog_client(clients()))
             if youtube is None:
                 # Confirmed work is complete without a catalog connection.
@@ -70,8 +73,8 @@ def _run_work_one(store, now, *, clients=None):
                 else:
                     store.tracks.defer_catalog_work_subject(subject, now)
                 return True
-            writer_candidate = _writer_work(store, sources, youtube, now=now,
-                lookup=candidate is None and known_works is not None)
+            writer_candidate = _writer_work(store, official_sources, youtube, now=now,
+                lookup=candidate is None and known_works is not None and official_sources == sources)
             if candidate is None and writer_candidate is not None:
                 candidate = writer_candidate if not known_works - {writer_candidate['work_reference']} else None
     except (_IncompleteYouTubeLookup, IntegrationUnavailable, HTTPError, SubjectChanged) as error:
@@ -90,48 +93,85 @@ def _run_work_one(store, now, *, clients=None):
     return True
 
 
-def _album_work(store, sources):
-    """Search recordings as leads to compositions, never as cloud identities."""
-    candidates, complete = [], True
-    references, looked_up = set(), {}
-    for source in sources:
-        # Stored enrichment IDs are search leads, never exact cloud identities.
-        # Discover from the full source title and performing credit instead, and
-        # keep release/duration corroboration before fetching work relationships.
-        results = musicbrainz.recording_candidates(source['orig_title'], source['orig_artist'],
-            album=source['album'], duration_s=source['duration_s'], store=store)
-        results = {row['id']: row for row in results
-                   if musicbrainz.album_recording_source(row, [source]) is not None}
-        if len(results) > 4:
-            return None, None
-        if not results:
-            complete = False
-        for reference in sorted(results):
-            if reference not in looked_up:
+def _album_work(store, subject, now):
+    """Reuse enrichment evidence, then investigate leads without merging recordings."""
+    sources = subject['sources']
+    retained = {payload['id']: payload for payload in
+                store.tracks.catalog_work_recordings(subject['recording_id']) if payload.get('id')}
+    fetched, candidates, references = {}, [], set()
+    complete, contrary, pending = True, False, None
+
+    def fetch(reference):
+        nonlocal pending
+        if (reference in retained and {'length', 'releases'} <= retained[reference].keys()
+                and musicbrainz.work_candidate(reference, retained[reference]) is not None):
+            return retained[reference]
+        if reference not in fetched:
+            try:
+                fetched[reference] = musicbrainz.recording_details(reference, store=store)
+            except (HTTPError, IntegrationUnavailable) as error:
+                if not isinstance(error, HTTPError) or error.code != 404:
+                    pending = pending or error
+                fetched[reference] = {}
+        return fetched[reference]
+
+    def consider(payload, source, found):
+        nonlocal contrary
+        if musicbrainz.album_recording_source(payload, [source]) is None:
+            return
+        reference = payload.get('id')
+        candidate = musicbrainz.album_work_candidate(reference, payload, [source])
+        if candidate is not None:
+            found[reference] = candidate
+        elif any(row.get('type-id') == musicbrainz.PERFORMANCE_RELATION
+                 for row in payload.get('relations') or ()):
+            contrary = True
+
+    try:
+        for source in sources:
+            found = {}
+            for payload in retained.values():
+                consider(payload, source, found)
+            if not found:
+                leads = {item['reference'] for item in subject['references'] if source in item['sources']}
+                leads.update(reference for reference, payload in retained.items()
+                             if musicbrainz.matches_recording(payload, source['orig_title'], source['orig_artist']))
+                if len(leads) <= 4:
+                    for reference in sorted(leads):
+                        consider(fetch(reference), source, found)
+            if not found:
                 try:
-                    looked_up[reference] = musicbrainz.recording_details(reference, store=store)
-                except HTTPError as error:
-                    if error.code != 404:
-                        raise
-                    looked_up[reference] = {}
-            candidate = musicbrainz.album_work_candidate(reference, looked_up[reference], [source])
-            if candidate is None:
-                # A partial/medley or conflicting work is contrary evidence;
-                # an absent work relationship merely leaves this route empty.
-                if any(row.get('type-id') == musicbrainz.PERFORMANCE_RELATION
-                       for row in looked_up[reference].get('relations') or ()):
-                    return None, None
-                complete = False
-                continue
-            candidates.append(candidate)
-            references.add(reference)
-    works = {candidate['work_reference'] for candidate in candidates}
-    if len(works) > 1:
-        return None, None
-    if not complete or not candidates:
-        return None, works
-    return ({**candidates[0], 'candidate_recording_references': sorted(references),
-             'lookup': 'source-metadata', 'source_metadata': sources}, works)
+                    results = musicbrainz.recording_candidates(source['orig_title'], source['orig_artist'],
+                        album=source['album'], duration_s=source['duration_s'], store=store)
+                except (HTTPError, IntegrationUnavailable) as error:
+                    pending = pending or error
+                    results = []
+                results = {row['id']: row for row in results
+                           if musicbrainz.album_recording_source(row, [source]) is not None}
+                if len(results) > 4:
+                    return None, None, pending
+                for reference in sorted(results):
+                    consider(fetch(reference), source, found)
+            complete &= bool(found)
+            candidates.extend(found.values())
+            references.update(found)
+        works = {candidate['work_reference'] for candidate in candidates}
+        if contrary or len(works) > 1:
+            return None, None, pending
+        if not complete or not candidates:
+            return None, works, pending
+        return ({**candidates[0], 'candidate_recording_references': sorted(references),
+                 'lookup': 'source-metadata', 'source_metadata': sources}, works, pending)
+    finally:
+        observations = [observation for reference, payload in fetched.items()
+                        if payload.get('id') == reference
+                        and (observation := musicbrainz.work_observation(payload)) is not None]
+        if observations:
+            entry = store.tracks.catalog_song_performers(sources[0]['video_id'])
+            if entry is None or entry['recording_id'] != subject['recording_id']:
+                raise SubjectChanged('Composition source changed during lookup')
+            store.enrichment_state.record_metadata_observations(entry['id'], 'musicbrainz', observations,
+                run_id=uuid4().hex, now=now, expected_recording_id=subject['recording_id'])
 
 
 def _youtube_lookup(method, video):
@@ -244,11 +284,17 @@ def _writer_work(store, sources, youtube, *, now, lookup=True):
         if not writers or normalize(source['orig_artist']) not in {normalize(name) for name in performed_by}:
             return None
         title = song_title(source['orig_title'])[0]
-        results = musicbrainz.work_candidates(title, writers, store=store)
+        # A retained work from another edit is a discovery lead. Exact-video
+        # writers must still establish this source's composition independently.
+        retained = store.tracks.catalog_work_recordings(performers['recording_id'])
+        leads = {candidate['work_reference']: {'id': candidate['work_reference'], 'title': candidate['title']}
+                 for payload in retained
+                 if (candidate := musicbrainz.work_candidate(payload['id'], payload)) is not None
+                 and musicbrainz.matches_work_title(candidate, title)}
+        results = list(leads.values()) if leads else musicbrainz.work_candidates(title, writers, store=store)
         # Search matches are only leads. Verify the title and writing relations
         # again on each detailed work; ambiguity never chooses the first hit.
-        results = {row['id']: row for row in results if musicbrainz.writer_work_candidate(
-            row['id'], row, title, writers) is not None}
+        results = {row['id']: row for row in results if musicbrainz.matches_work_title(row, title)}
         if not results or len(results) > 4:
             return None
         works = {}
@@ -259,7 +305,26 @@ def _writer_work(store, sources, youtube, *, now, lookup=True):
                 if error.code != 404:
                     raise
                 payload = {}
-            if candidate := musicbrainz.writer_work_candidate(reference, payload, title, writers):
+            candidate = musicbrainz.writer_work_candidate(reference, payload, title, writers)
+            if candidate is None and musicbrainz.matches_work_title(payload, title):
+                names = {}
+                for relation in payload.get('relations') or ():
+                    artist = relation.get('artist') or {}
+                    identity = artist.get('id')
+                    if (relation.get('type') not in ('writer', 'composer', 'lyricist')
+                            or relation.get('direction') != 'backward' or not identity or identity in names):
+                        continue
+                    try:
+                        details = musicbrainz.artist_details(identity, store=store)
+                    except HTTPError as error:
+                        if error.code != 404:
+                            raise
+                        continue
+                    if details.get('id') == identity:
+                        names[identity] = [alias['name'] for alias in details.get('aliases') or ()
+                                           if isinstance(alias, dict) and isinstance(alias.get('name'), str)]
+                candidate = musicbrainz.writer_work_candidate(reference, payload, title, writers, artist_names=names)
+            if candidate is not None:
                 works[reference] = candidate
         if len(works) != 1:
             return None

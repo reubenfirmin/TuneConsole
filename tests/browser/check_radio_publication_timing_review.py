@@ -19,21 +19,20 @@ pytestmark = pytest.mark.browser
 def test_publication_refresh_timeline(installed_bridge, monkeypatch, stream_mirror, pytestconfig,
                                       initial_refresh):
     events = []
-    observe = RadioPlayback.observe
+    dispatch = RadioPlayback.dispatch
     music_page = journey._music
     append = stream_mirror.add_playlist_items
 
-    def observe_with_timeline(self, request):
-        event = {'kind': 'observe', 'started': time.monotonic(),
-                 'refresh': request.refresh, 'pending': request.publication_pending,
+    def dispatch_with_timeline(self, request):
+        event = {'kind': 'queue-intent', 'started': time.monotonic(),
+                 'refresh': request.refresh,
                  'ids': list(request.video_ids), 'hold': stream_mirror.hold,
                  'publication_entered': stream_mirror.reply.entered.is_set(),
                  'publication_released': stream_mirror.reply.released}
         events.append(event)
         try:
-            result = observe(self, request)
-            event.update(result={key: result.state.get(key)
-                                 for key in ('refresh', 'playback_synced', 'savedIndex')})
+            result = dispatch(self, request)
+            event['delivered'] = result
             return result
         except Exception as error:
             event['error'] = repr(error)
@@ -55,7 +54,7 @@ def test_publication_refresh_timeline(installed_bridge, monkeypatch, stream_mirr
             if message.text.startswith('REVIEW_REFRESH ') else None)
         return page
 
-    monkeypatch.setattr(RadioPlayback, 'observe', observe_with_timeline)
+    monkeypatch.setattr(RadioPlayback, 'dispatch', dispatch_with_timeline)
     monkeypatch.setattr(stream_mirror, 'add_playlist_items', append_with_timeline)
     monkeypatch.setattr(journey, '_music', music_with_timeline)
     native_queue = journey.NATIVE_QUEUE

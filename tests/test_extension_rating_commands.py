@@ -15,6 +15,7 @@ import pytest
     "dislike_skip", "dislike_skip_already_set", "dislike_auto_advance", "dislike_no_next",
     "dislike_wrong_account", "next", "next_after_rating", "next_stale", "next_disabled", "next_wrong_account", "next_unknown_account",
     "next_other_playlist", "next_repeated_slot", "next_saved_repair",
+    "next_duplicate", "next_inflight", "next_reinject",
     "rating_target_only", "controller_data", "conflicting_controller", "missing_binding",
     "delayed_binding", "expired_before_probe", "expired_during_probe", "cancelled_probe", "superseded_probe",
     "unknown_expected_account",
@@ -55,7 +56,7 @@ const document={addEventListener(){},removeEventListener(){},querySelector(s){
    'https://lh3.googleusercontent.com/album':`https://i.ytimg.com/vi/${barId}/hqdefault.jpg`};
  if(s==='ytmusic-player-bar .next-button')return scenario==='dislike_no_next'?null:{
    disabled:scenario==='next_disabled',getAttribute:()=>'',querySelector:()=>null,
-   click(){clicks.push('next');playerId=barId='B';}};
+   click(){clicks.push('next');if(scenario!=='next_inflight')playerId=barId='B';}};
  if(s==='ytmusic-player-bar ytmusic-like-button-renderer')return {
    data:scenario==='controller_data'||missingBinding()?undefined:
      {target:{videoId:scenario==='wrong_control'?'B':barId}},
@@ -108,6 +109,7 @@ const desiredStatus={like_again:'LIKE',dislike_again:'DISLIKE',unlike:'INDIFFERE
  (scenario.startsWith('dislike_')?'DISLIKE':['delayed_binding','unconfirmed_click'].includes(scenario)?'LIKE':undefined);
 const skip=scenario.startsWith('dislike_') && scenario!=='dislike_again';
 assert.equal(runtime({type:scenario.startsWith('next')?'next':'rate',action,videoId:'A',
+ ...(scenario==='next_duplicate'||scenario==='next_inflight'||scenario==='next_reinject'?{intentId:'retained-next'}:{}),
  ...(scenario==='next_other_playlist'?{playlist:'OTHER'}:{}),
  ...(scenario==='next_repeated_slot'?{queueIndex:3}:{}),
  likeStatus:desiredStatus,skip,ratingAdvance:scenario==='next_after_rating',ratingId:'one',expiresAt:2000,
@@ -119,6 +121,26 @@ if(scenario==='superseded_probe')runtime({type:'rate',ratingId:'two',action:'lik
  likeStatus:'INDIFFERENT',brandId:'brand',expiresAt:2000},{},()=>{});
 assert.equal(clicks.length,0);flush();
 checkpoint('command-flushed');
+if(['next_duplicate','next_inflight','next_reinject'].includes(scenario)) {
+  assert.equal(clicks.length,1);
+  if(scenario==='next_reinject') {
+    window.__tcBridgeLoaded.revision=0;
+    vm.runInContext(fs.readFileSync('extension/content.js','utf8'),context);
+  }
+  let duplicate;
+  runtime({type:'next',videoId:'A',intentId:'retained-next'},{},result=>duplicate=result);
+  flush();
+  assert.equal(clicks.length,1,'a lost response or in-flight retry never repeats native Next');
+  if(scenario==='next_inflight') {
+    assert.equal(duplicate,undefined);
+    playerId=barId='B';
+    for(const [id,fn] of [...timers]){timers.delete(id);fn();flush();}
+  }
+  assert.equal(reply.ok,true);
+  assert.equal(duplicate.ok,true);
+  assert.equal(clicks.length,1);
+  process.exit(0);
+}
 if(scenario==='unconfirmed_click'){
   assert.equal(reply,undefined);
   assert.equal(clicks.length,1);

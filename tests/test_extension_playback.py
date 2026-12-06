@@ -102,9 +102,10 @@ const chrome = {
         return {playing:true,videoId:'song',playlist:'PL_new',
           playbackId:(scenario==='early_playback_stale'?'b':'a').repeat(32)};
       if (scenario.startsWith('next_account') && msg.type === 'sensor-ping')
-        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?31:14};
+        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?32:14,
+          documentToken:'document'};
       if (scenario.startsWith('confirmed_')) {
-        if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?13:14};
+        if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?31:32};
         if (msg.type==='player-control') {
           const attempts = messages.filter(message=>message.type==='player-control').length;
           if (scenario==='confirmed_lost_reply') throw Error('The message port closed before a response was received.');
@@ -113,7 +114,9 @@ const chrome = {
           return {ok:true,paused:true,videoId:'song'};
         }
       }
-      if(msg.type==='sensor-ping')return {ok:true,receiverRevision:scenario==='paused_legacy'?8:scenario.startsWith('tv_') && scenario!=='tv_pause_legacy'?11:9,mainVersion:4,mainRevision:9,mainAgeMs:0};
+      if(msg.type==='sensor-ping')return {ok:true,receiverRevision:scenario==='paused_legacy'?8:
+        scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:32,
+        documentToken:'document',mainVersion:4,mainRevision:27,mainAgeMs:0};
       if(msg.type==='pause-for-tv')return {ok:true,paused:scenario!=='tv_pause_failed'};
       if(scenario==='rating_handoff' && msg.type==='rate')
         return {ok:msg.videoId===(id===2?'A':'B'),error:'The playing song changed'};
@@ -227,17 +230,20 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
       assert.equal((await receive({...live, brandId:'other'})).playlistContext, undefined);
       assert.equal((await receive(live)).playlistContext, undefined);
     } else if (scenario.endsWith('_video')) {
-      assert.equal((await receive({...live, videoId:'different'})).playlistContext, undefined);
-      assert.equal((await receive(live)).playlistContext, undefined);
+      assert.equal((await receive({...live, videoId:'different'})).playlistContext, scope);
+      assert.equal((await receive({...live, type:'now-heartbeat', videoId:'different'})).playlistContext, scope,
+        'native progression carries a candidate; backend validates song membership');
+      assert.equal((await receive(live)).playlistContext, scope);
     } else if (scenario.endsWith('_document')) {
       assert.equal((await receive(live, 'other-document')).playlistContext, undefined);
       assert.equal((await receive(live)).playlistContext, undefined);
     } else if (scenario.endsWith('_queue')) {
-      assert.equal((await receive({...live, playlist:'PL_unrelated'})).playlistContext, undefined);
-      assert.equal((await receive(live)).playlistContext, undefined);
+      assert.equal((await receive({...live, playlist:'PL_unrelated'})).playlistContext, scope);
+      assert.equal((await receive(live)).playlistContext, scope);
     } else {
       await receive({...sample, kind:'mixed-ended'});
-      assert.equal((await receive(live)).playlistContext, undefined);
+      assert.equal((await receive(live)).playlistContext, scope,
+        'a native song end does not end the document playlist candidate');
     }
     // A fresh request may select the same video from a different playlist.
     const next = 'c'.repeat(32);
@@ -357,16 +363,18 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     assert.equal(frames.length,before,'Skip sends no acknowledgement to the app');
     const skips = messages.filter(message=>message.type==='next');
     assert.equal(skips.length,scenario==='next_account_legacy'?0:1);
-    if (skips.length) assert.deepEqual(skips[0],{id:3,type:'next',videoId:'song',brandId:'main',
-      playlist:'PL',queueIndex:3});
+    if (skips.length) {
+      assert.equal(typeof skips[0].intentId,'string');
+      const {intentId, ...skip} = skips[0];
+      assert.deepEqual(skip,{id:3,type:'next',videoId:'song',brandId:'main',playlist:'PL',queueIndex:3});
+    }
     assert.equal(created.length,0); assert.equal(updated.length,0);
     return;
   }
   if (scenario.startsWith('confirmed_')) {
-    await sockets[0].onmessage({data:JSON.stringify({id:88,type:'playpause',action:'pause',videoId:'song'})});
-    const result = JSON.parse(frames.at(-1).body);
-    assert.equal(frames.at(-1).id,88);
-    assert.equal(result.ok,['confirmed_pause','confirmed_missing_receiver'].includes(scenario));
+    const before=frames.length;
+    await sockets[0].onmessage({data:JSON.stringify({type:'playpause',action:'pause',videoId:'song'})});
+    assert.equal(frames.length,before,'private extension confirmation never becomes an app handshake');
     const controls = messages.filter(message=>message.type==='player-control');
     assert.equal(controls.length,scenario==='confirmed_legacy'?0:scenario==='confirmed_missing_receiver'?2:1);
     for (const control of controls) assert.deepEqual(control,
@@ -398,7 +406,7 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     await new Promise(resolve=>setImmediate(resolve));
     const controls=messages.filter(m=>['playpause','player-control'].includes(m.type));
     if (scenario==='paused_resume') {
-      assert.deepEqual(controls,[{id:2,type:'player-control',action:'play',resumeOnly:true,videoId:'paused-song'}]);
+      assert.deepEqual(controls,[{id:2,type:'player-control',action:'play',confirm:true,resumeOnly:true,videoId:'paused-song'}]);
     } else assert.equal(controls.length,0,'closed or legacy players cannot resume another song');
     assert.equal(created.length,0); assert.equal(updated.length,0);
     return;
@@ -502,11 +510,11 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     }
     await report(3, {type: 'pevent', kind: 'state', state: 'playing'});
     assert.equal(frames.length, count, 'muted playback must not replace the audible card');
-    await playback.playPause();
+    await playback.playPause({action:'pause'});
     await playback.rate('like', 'v');
     await playback.next('v');
     assert.deepEqual(messages.filter(m=>m.type!=='sensor-ping').map(m => [m.id, m.type]),
-      [[2, 'playpause'], [2, 'rate'], [2, 'next']]);
+      [[2, 'player-control'], [2, 'rate'], [2, 'next']]);
     assert.equal(messages.at(-1).videoId,'v');
     // A real ownership change follows current mute state, then preserves that owner while paused.
     old.mutedInfo = {muted: true};
@@ -528,7 +536,7 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
       brandKnown: true, brandId: 'brand-A', paused: false, muted: false});
     assert.equal(frames.at(-1).type, 'now-heartbeat');
     assert.equal(frames.filter(frame => frame.type === 'play').length, playCount);
-    await playback.playPause();
+    await playback.playPause({action:'pause'});
     assert.equal(messages.at(-1).id, 3);
     browsing.audible = false;
     await report(3, {type: 'now-heartbeat', title: 'Paused owner', paused: true});
@@ -539,12 +547,12 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     return;
   }
   if (['audible', 'heartbeat'].includes(scenario)) {
-    await playback.playPause();
+    await playback.playPause({action:'pause'});
     await playback.rate('like', 'v');
     const before = frames.length;
     await sockets[0].onmessage({data:JSON.stringify({type:'next',videoId:'v'})});
     assert.deepEqual(messages.filter(m=>m.type!=='sensor-ping').map(m => [m.id, m.type]),
-      [[2, 'playpause'], [2, 'rate'], [2, 'next']]);
+      [[2, 'player-control'], [2, 'rate'], [2, 'next']]);
     assert.equal(frames.length,before,'Skip dispatch has no reply handshake');
   }
   if (scenario === 'pending') {
@@ -559,7 +567,8 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
   if (scenario === 'concurrent') {
     await Promise.all([playback.navigate(next), playback.navigate(next + '_second')]);
     assert.equal(created.length, 1, 'overlapping launches create a single music tab');
-    assert.equal(tabs.find(t => t.id === 10).url, next + '_second');
+    const selected = tabs.find(t => t.id === 10);
+    assert.equal(selected.pendingUrl || selected.url, next + '_second');
     return;
   }
   await playback.navigate(next);
@@ -646,7 +655,7 @@ const playback=vm.runInContext('createNativeRatings',context)({
     else playback.removed(2);
     await attempt();
     assert.equal(messages.length,1,'cancel without another delivery');
-    assert.equal(frames.at(-1).state,'cancelled');
+    assert.equal(frames.length,0,'private cancellation cannot become an app receipt');
   }else if(scenario==='deadline_inflight'){
     const waiting=attempt();
     await new Promise(resolve=>setImmediate(resolve));
@@ -654,16 +663,14 @@ const playback=vm.runInContext('createNativeRatings',context)({
     clock+=31000;
     const [id,expire]=[...timers.entries()][0];timers.delete(id);expire();
     release({ok:true});await waiting;
-    assert.equal(frames.at(-1).state,'failed','ignore a late success after the deadline');
+    assert.equal(timers.size,0,'ignore a late success after the deadline');
   }else if(scenario==='persistent_binding'){
     await attempt();
     while(timers.size){
       const [id,fn]=[...timers.entries()][0];timers.delete(id);clock+=2000;await fn();
     }
-    assert.equal(frames.length,2,'one pending and one terminal diagnostic despite repeated missing bindings');
-    assert.equal(frames.at(-1).state,'failed');
-    assert.match(frames.at(-1).error,/deadline expired/);
-    assert.equal(frames.at(-1).first.diagnostics.control,'');
+    assert(messages.length>2,'missing bindings still retry privately until expiry');
+    assert.equal(frames.length,0,'neither pending nor terminal execution is reported to the app');
   }else{
     if(scenario==='expired')clock+=31000;
     if(scenario==='tab_selection_changed')selected=3;
@@ -675,10 +682,7 @@ const playback=vm.runInContext('createNativeRatings',context)({
   }
   assert.equal(timers.size,0,'settled, changed, expired, or uncertain commands cannot keep retrying');
   assert.deepEqual(injected,['missing_sensor','missing_receiver'].includes(scenario)?[2]:[]);
-  if(scenario!=='newer_rating'){
-    assert.equal(frames.length,2);
-    assert.equal(frames[0].state,'pending');
-  }
+  assert.equal(frames.length,0,'rating execution has no app acknowledgement');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
     result = subprocess.run([node, "-e", script, scenario], cwd=Path(__file__).resolve().parents[1],

@@ -22,25 +22,18 @@ def private_store():
     return store
 
 
-def test_actual_maintenance_marker_adoption_preserves_scores_and_pending_work():
-    from yt_playlist.rec import vibe_preparation
-
+def test_actual_cyclic_queue_preserves_scores_and_pending_progress():
     store = private_store()
     with closing(store.conn):
         measurements = list(map(tuple, store.conn.execute('SELECT * FROM measurements ORDER BY id')))
         served = list(map(tuple, store.conn.execute('SELECT * FROM served_vibe_fits ORDER BY recording_id,vibe')))
         assert measurements and served
-        pending = list(map(tuple, store.conn.execute('SELECT * FROM rec_vibe_pending WHERE position<>0 ORDER BY position')))
-        with store.conn:
-            store.conn.execute("UPDATE rec_vibe_pending SET cursor='old/code/labels' WHERE position=0")
-        inputs = vibe_preparation.measurement_inputs()
-        assert store.vibe_predictions.sync_measurement_identity(inputs)
-        assert not store.vibe_predictions.measurement_refresh_needed(inputs)
-        assert not store.vibe_predictions.sync_measurement_identity(inputs)
+        pending = dict(store.conn.execute('SELECT group_key,cursor FROM rec_vibe_pending WHERE position<>0'))
+        store.vibe_predictions.queue(['*'])
         assert list(map(tuple, store.conn.execute('SELECT * FROM measurements ORDER BY id'))) == measurements
         assert list(map(tuple, store.conn.execute('SELECT * FROM served_vibe_fits ORDER BY recording_id,vibe'))) == served
-        assert list(map(tuple, store.conn.execute('SELECT * FROM rec_vibe_pending WHERE position<>0 ORDER BY position'))) == pending
-        print(f'MARKER_ADOPTION: measurements={len(measurements)}, served={len(served)}, pending={len(pending)}', flush=True)
+        current = dict(store.conn.execute('SELECT group_key,cursor FROM rec_vibe_pending WHERE position<>0'))
+        assert all(current[key] == cursor for key, cursor in pending.items())
 
 
 def score_map(profile):
@@ -133,7 +126,7 @@ def test_actual_score_updates_survive_profile_publication_interruption(source, m
     evidence = ("v.source='audio_measurement' AND v.vibe IN ('energize','release')" if source == 'measurement'
                 else "v.source IN ('artist','artist_genre') AND v.variance IS NOT NULL")
     row = store.conn.execute(f'''
-        SELECT v.*,r.identity_key FROM vibe_recording_fits v
+        SELECT v.*,r.identity_key FROM recording_vibes v
         JOIN recordings r ON r.id=v.recording_id
         JOIN served_vibe_fits served ON served.recording_id=v.recording_id AND served.vibe=v.vibe
             AND served.prediction_id IS v.prediction_id AND served.measurement_id IS v.measurement_id
@@ -154,7 +147,7 @@ def test_actual_score_updates_survive_profile_publication_interruption(source, m
 
         for iteration, boundary in enumerate(('after_profile', 'during_scores', 'after_scores')):
             old = dict(store.conn.execute(
-                'SELECT * FROM vibe_recording_fits WHERE recording_id=? AND vibe=?', (recording, vibe)).fetchone())
+                'SELECT * FROM recording_vibes WHERE recording_id=? AND vibe=?', (recording, vibe)).fetchone())
             track, fits, new_score = update_inputs(store, key, old, source, iteration)
             profile = deepcopy(retained)
             profile['sources_truncated'] = bool(iteration % 2)

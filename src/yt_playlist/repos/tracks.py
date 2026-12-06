@@ -7,7 +7,7 @@ from yt_playlist.repos import catalog_grooming, recording_relationships, version
 from yt_playlist.repos import local_sources, metadata_runtime, metadata_writes as metadata
 from yt_playlist.repos import recording_library
 from yt_playlist.repos import rating_actions, rating_observations
-from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN
+from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN, rating_cte
 from yt_playlist.repos import association_work, catalog_keys as catalog
 from yt_playlist.repos import album_catalog, track_sources
 from yt_playlist.repos.album_queries import TRACK_LINKS
@@ -23,15 +23,11 @@ YOUTUBE_RECORDING_ACTIONS = ('confirm_musicbrainz_recording', 'unlink_musicbrain
 
 
 class TrackRepo(Repo):
-    def next_catalog_source_subject(self, now, *, retained_only=False, year_only=False):
+    @snapshot_read
+    def next_catalog_source_subject(self, cursor, *, retained_only=False, year_only=False):
         from yt_playlist.repos import catalog_source_grooming
-        with self._store.read_snapshot() as snapshot:
-            subject, checkpoint = catalog_source_grooming.prepare_subject(
-                snapshot.store.conn, now, retained_only=retained_only, year_only=year_only)
-            if checkpoint is not None:
-                snapshot.publish(lambda: catalog_source_grooming.publish_checkpoint(self.conn, checkpoint),
-                                 validate_inputs=False)
-            return subject
+        return catalog_source_grooming.prepare_subject(self.conn, cursor, retained_only=retained_only,
+                                                      year_only=year_only)
 
     @synchronized
     def catalog_source_subject(self, entry):
@@ -39,10 +35,9 @@ class TrackRepo(Repo):
         return catalog_source_grooming.subject(self.conn, entry)
 
     @synchronized
-    def finish_catalog_source_subject(self, subject, now, *, changed, advance=True, retained_only=False, year_only=False):
+    def finish_catalog_source_subject(self, subject, *, changed, checked_at=None):
         from yt_playlist.repos import catalog_source_grooming
-        catalog_source_grooming.finish(self.conn, subject, now, changed=changed, advance=advance,
-                                      retained_only=retained_only, year_only=year_only)
+        catalog_source_grooming.finish(self.conn, subject, changed=changed, checked_at=checked_at)
 
     def next_catalog_work_subject(self, now):
         with self._store.read_snapshot() as snapshot:
@@ -65,6 +60,22 @@ class TrackRepo(Repo):
     def defer_catalog_work_subject(self, subject, now):
         with self.conn.atomic():
             catalog_grooming.defer_work_subject(self.conn, subject, now)
+
+    @snapshot_read
+    def catalog_work_recordings(self, recording):
+        from yt_playlist.repos import metadata_native
+
+        payloads = []
+        for row in self.conn.execute('''
+            SELECT s.source_key FROM rec_musical_sources s
+            JOIN rec_musical_links l ON l.source_key=s.source_key
+            WHERE l.recording_id=? AND s.provider='musicbrainz' AND s.scope='recording'
+            ORDER BY s.entity_id
+        ''', (recording,)):
+            fact = metadata_native.source_values(self.conn, row['source_key']).get('work_relations')
+            if fact and isinstance(fact.get('value'), dict):
+                payloads.append(fact['value'])
+        return payloads
 
     @lookup_read
     def catalog_song_performers(self, video):
@@ -389,6 +400,41 @@ class TrackRepo(Repo):
             WHERE s.video_id=? OR s.local_id=?''', (identity, identity)).fetchone()
         return row[0] if row else None
 
+    @snapshot_read
+    def playback_context_recordings(self, recording_id):
+        """Song relationships for one observed recording, without a catalog scan.
+
+        Only accepted current whole-song relationships can credit another
+        performance to a queue. Samples and references are not the same song.
+        This read never associates the recordings or changes source selection.
+        """
+        recording_id = resolve_recording(self.conn, recording_id)
+        current = 'NOT EXISTS (SELECT 1 FROM recording_relationships n WHERE n.previous_id=l.id)'
+        links = [dict(row) for row in self.conn.execute(f'''
+            SELECT l.kind,l.work_id,l.version_group_id,l.related_recording_id
+            FROM recording_relationships l JOIN recordings r ON r.id=l.recording_id
+            WHERE COALESCE(r.redirect_recording_id,r.id)=? AND l.status='accepted' AND {current}
+        ''', (recording_id,))]
+        result = {recording_id}
+        for link in links:
+            if link['kind'] in ('live_of', 'remix_of', 'edit_of', 'alternate_take_of', 'cover_of'):
+                if link['related_recording_id'] is not None:
+                    result.add(resolve_recording(self.conn, link['related_recording_id']))
+            field = {'version_group': 'version_group_id', 'performance_of': 'work_id'}.get(link['kind'])
+            if field and link[field] is not None:
+                result.update(row[0] for row in self.conn.execute(f'''
+                    SELECT COALESCE(r.redirect_recording_id,r.id)
+                    FROM recording_relationships l JOIN recordings r ON r.id=l.recording_id
+                    WHERE l.kind=? AND l.{field}=? AND l.status='accepted' AND {current}
+                ''', (link['kind'], link[field])))
+        result.update(row[0] for row in self.conn.execute(f'''
+            SELECT COALESCE(r.redirect_recording_id,r.id)
+            FROM recording_relationships l JOIN recordings r ON r.id=l.recording_id
+            WHERE l.related_recording_id=? AND l.status='accepted' AND {current}
+              AND l.kind IN ('live_of','remix_of','edit_of','alternate_take_of','cover_of')
+        ''', (recording_id,)))
+        return result
+
     @lookup_read
     def recording_for_entry(self, source_id):
         """Find a source after an Unlink moved it away from its previous page."""
@@ -408,12 +454,18 @@ class TrackRepo(Repo):
         if not rows:
             return None
         track = dict(rows[0])
+        # Track Info may fill release fields from another source. Keep the
+        # supplying entry so provenance follows the displayed value.
+        track['_metadata_entries'] = {'title': min(row['id'] for row in rows),
+                                      'artist': min(row['id'] for row in rows)}
         track['album_browse'] = next((row['album_browse_id'] for row in rows if row['album_browse_id']), None)
         if not track['album_browse']:
             albums = track_album_browse_ids(self.conn, self.album_tracks_table, [row['id'] for row in rows])
             track['album_browse'] = next(iter(albums.values()), None)
         for field in ('album', 'duration_s', 'mb_year', 'thumbnail'):
-            track[field] = next((row[field] for row in rows if row[field] not in (None, '')), None)
+            supplying = next((row for row in rows if row[field] not in (None, '')), None)
+            track[field] = supplying[field] if supplying else None
+            track['_metadata_entries'][field] = supplying['id'] if supplying else track['id']
         track['duration'], track['year'] = track['duration_s'], track['mb_year']
         track['playlists'] = [dict(row) for row in self.conn.execute('''
             SELECT DISTINCT p.id,p.title,COALESCE(a.label,'This device') identity
@@ -448,6 +500,7 @@ class TrackRepo(Repo):
             )
             SELECT t.*,s.source_type,s.local_id,s.local_path,s.local_root,s.local_present,s.local_revision,
                 s.available source_available,s.mix_context,s.local_details,
+                COALESCE(rr.status,'INDIFFERENT') rating_status,
                 {LIKED} AS liked, review.id AS source_review_id,
                 COALESCE(review.review_disposition,'confirmed') AS source_review_disposition
             FROM catalog_tracks t {RATING_JOIN} JOIN track_sources s ON s.id=t.id
@@ -816,16 +869,9 @@ class TrackRepo(Repo):
 
     @lookup_read
     def recording_rating_status(self, recording_id):
-        row = self.conn.execute(f'WITH {RATING_CTE} SELECT status FROM recording_ratings '
-                                'WHERE recording_id=?', (recording_id,)).fetchone()
-        return row['status'] if row else 'INDIFFERENT'
-
-    @lookup_read
-    def recording_other_rating_status(self, recording_id, account):
-        from yt_playlist.repos.rating_queries import rating_cte
-        row = self.conn.execute(f'WITH {rating_cte(other_accounts=True)} '
-            'SELECT status FROM recording_ratings WHERE recording_id=?',
-            (account, account, recording_id)).fetchone()
+        row = self.conn.execute(f'WITH requested_recordings(recording_id) AS (VALUES (?)), '
+                                f'{rating_cte(selected=True)} SELECT status FROM recording_ratings',
+                                (recording_id,)).fetchone()
         return row['status'] if row else 'INDIFFERENT'
 
     @synchronized
@@ -1012,23 +1058,14 @@ class TrackRepo(Repo):
 
     @snapshot_read
     def entries_for_waterfall(self, entries):
+        entries = list(dict.fromkeys(entries))
         if not entries:
             return []
         rows = self.conn.execute('''SELECT id,recording_id,identity_key,video_id,title,artist,album,
-            mb_recording_id,thumbnail,duration_s FROM catalog_tracks WHERE id IN ('''
-            + ','.join('?' for _ in entries) + f') AND ({self._NEEDS}) ORDER BY id', tuple(entries))
-        return [dict(row) for row in rows]
-
-    @synchronized
-    def album_tracks_for_waterfall(self, album_browse_id) -> list:
-        """A saved album's folded-in tracks the waterfall still has work for, album-scoped twin of
-        tracks_for_waterfall."""
-        rows = self.conn.execute(
-            "SELECT t.id, t.video_id, t.title, t.artist, t.album, t.duration_s, "
-            "t.mb_recording_id, t.thumbnail FROM catalog_tracks t "
-            f"JOIN {TRACK_LINKS} a ON a.entry_id=t.id "
-            f"WHERE a.browse_id=? AND ({self._NEEDS}) ORDER BY t.id", (album_browse_id,)).fetchall()
-        return [dict(r) for r in rows]
+            mb_recording_id,thumbnail,duration_s FROM catalog_tracks t WHERE id IN ('''
+            + ','.join('?' for _ in entries) + f') AND ({self._NEEDS})', tuple(entries))
+        pending = {row['id']: dict(row) for row in rows}
+        return [pending[entry] for entry in entries if entry in pending]
 
     @lookup_read
     def artwork_inputs(self, track_id):

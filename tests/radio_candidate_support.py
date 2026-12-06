@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 
 from yt_playlist.rec import musical_character, radio_candidates, radio_intensity
-from yt_playlist.rec.vibe_score_versions import serving_prefix
 from yt_playlist.rec.stored_radio import LOOKAHEAD, PreparedRadio
 from yt_playlist.repos.tracks import TrackRepo
 
@@ -25,7 +24,6 @@ def intensity_inputs(monkeypatch):
     inputs_state = SimpleNamespace(indexed=True)
     pools, modes, profiles, vectors = {}, {}, {}, {}
     labels = ['Electronic'] * 5 + ['Synthwave', 'Jazz', 'Rock', 'Ambient']
-    stamp = serving_prefix() + 'radio-test'
     for index, label in enumerate(labels):
         mid = str(index + 1)
         angle = index * .01 if index < 6 else (index - 5) * 1.2
@@ -37,7 +35,7 @@ def intensity_inputs(monkeypatch):
             key = f'policy-{mid}-{offset}'
             energy = .04 if mid == '9' and offset >= 12 else .96
             profile = {'version': musical_character.VERSION,
-                       'vibes': {'inputs_version': stamp, 'intensity_fits': {
+                       'vibes': {'intensity_fits': {
                            'energize': {'score': energy, 'support': 1, 'source': 'audio_measurement'}}}}
             profiles[key] = profile
             vectors[key] = vector.tobytes()

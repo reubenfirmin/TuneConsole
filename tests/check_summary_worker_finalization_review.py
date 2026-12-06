@@ -8,6 +8,7 @@ import pytest
 
 from tests.conftest import seed_catalog_track
 from yt_playlist.core.store import Store
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.rec import taste_analysis
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.repos import metadata_writes
@@ -58,7 +59,7 @@ def scheduled_summaries(store, monkeypatch, now, *, timeout=10):
     try:
         worker.start_ticker()
         assert finished.wait(timeout), 'The normal summary dispatch did not finish'
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         return {
             'library_taste': store.rec_proposals.library_taste_summary(),
             'library_consumer': taste_analysis.library_summary(store),

@@ -161,32 +161,6 @@ def test_alias_claim_supplies_ordered_ids_and_explicit_retry_and_retention_cutof
         'A', 'B', 10000, expire_before=10000 - 30 * 86400, retry_before=9100)
 
 
-def test_collection_albums_composes_artwork_unique_playlists_and_listening_order(collection):
-    rows = [dict(album_id=1, album='One', artist='Artist', browse='B1', key='a', thumb=None, pls='2,3,2'),
-            dict(album_id=1, album='One', artist='Artist', browse='B1', key='b', thumb='/cover', pls='3,'),
-            dict(album_id=2, album='Two', artist='Artist', browse='B2', key='c', thumb=None, pls=None)]
-    collection.repository.collection_album_inputs.return_value = {'tracks': rows, 'plays': {'a': 2, 'b': 1, 'c': 4}}
-    assert collection.collection_albums() == [
-        dict(album='Two', artist='Artist', browse='B2', thumb=None, songs=1, plays=4, n_pls=0),
-        dict(album='One', artist='Artist', browse='B1', thumb='/cover', songs=2, plays=3, n_pls=2)]
-
-
-def test_artist_collection_deduplicates_recordings_across_releases_without_merging_homonyms(collection):
-    rows = [dict(artist_id=1, artist='Same', browse='UC1', key='song', album_id=10,
-                 album_browse='B1', thumb=None, pls='2,3'),
-            dict(artist_id=1, artist='Same', browse='UC1', key='song', album_id=11,
-                 album_browse='B2', thumb='/track', pls='3')]
-    saved = [dict(artist_id=1, artist='Same', browse='UC1', album_id=11, thumbnail='/album'),
-             dict(artist_id=2, artist='Same', browse='UC2', album_id=12, thumbnail='/other')]
-    inputs = {'tracks': rows, 'saved': saved, 'plays': {'song': 4}}
-    before = deepcopy(inputs)
-    collection.repository.collection_artist_inputs.return_value = inputs
-    assert collection.collection_artists() == [
-        dict(artist='Same', artist_id=1, browse='UC1', plays=4, thumbnail='/track', songs=1, n_albums=2, n_pls=2),
-        dict(artist='Same', artist_id=2, browse='UC2', plays=0, thumbnail='/other', songs=0, n_albums=1, n_pls=0)]
-    assert inputs == before
-
-
 def test_artist_page_includes_singles_only_from_persisted_membership_evidence(collection):
     inputs = {'albums': [dict(id=1, album='LP', browse='B', year=None, thumb=None, saved=1)],
         'singles': True, 'tracks': [

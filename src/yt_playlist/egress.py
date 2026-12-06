@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import re
 import ssl
 from urllib.error import HTTPError, URLError
@@ -146,7 +147,7 @@ class EgressGuard:
     def _configure_logger(self) -> None:
         """Point the dedicated network logger at THIS guard's rotating file.
 
-        One file per day, 7 kept. The logger does not propagate, so these lines never
+        One file per day, 3 kept. The logger does not propagate, so these lines never
         bleed into the app's console logging. /network is the place to read them.
         Production constructs exactly one guard; we *reset* (rather than accumulate)
         handlers so a re-import (uvicorn --reload) or a second instance in tests can't
@@ -157,7 +158,12 @@ class EgressGuard:
             h.close()
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.handlers.TimedRotatingFileHandler(
-            self.log_path, when="midnight", backupCount=7, encoding="utf-8")
+            self.log_path, when="midnight", backupCount=3, encoding="utf-8")
+        for expired in handler.getFilesToDelete():
+            try:
+                os.remove(expired)
+            except OSError:
+                pass
         handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
         _access.addHandler(handler)
         _access.setLevel(logging.INFO)

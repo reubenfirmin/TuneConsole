@@ -13,7 +13,7 @@
     {{ track_thumbnail(t.thumbnail, t.title, recording_id=t.recording_id, video_id=t.video_id) }}
     </div>
   </td>
-  {% if (t.recording_id or t.video_id) and t.can_like|default(true) %}{% with video_id = t.video_id or none, recording_id=t.recording_id, liked = t.liked %}{% include "_partials/liked_cell.html" %}{% endwith %}
+  {% if (t.recording_id or t.video_id) and t.can_like|default(true) %}{% with video_id = t.video_id or none, recording_id=t.recording_id, liked = t.liked, rating_status = t.rating_status %}{% include "_partials/liked_cell.html" %}{% endwith %}
   {% else %}<td class="liked-col"></td>{% endif %}
   <td class="t-wrap" title="{{ t.title }}">
     <div class="track-cell track-cell--text">

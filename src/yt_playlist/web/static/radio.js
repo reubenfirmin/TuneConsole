@@ -32,8 +32,8 @@ function radioHome(initial = {}) {
     playlistRequest: null,
     busyAction: '', seedMenu: seeds.length ? initial.seedMenu : null,
     seenMenu: null, recordedMenu: null, currentVideo: null, requestSerial: 0,
-    recordPlayback: null, pendingRecord: null, recordCoverUrl: '',
-    launchSong: pendingLaunch ? null : initial.launchPlaylist || (state.active && state.starting ? state.tracks?.[0] || {} : null),
+    recordCoverUrl: '',
+    launchSong: pendingLaunch?.song || initial.launchPlaylist || (state.active && state.starting ? state.tracks?.[0] || {} : null),
     launchPlaylist: initial.launchPlaylist || null,
     launchPreviousId: pendingLaunch?.previousId ?? null,
     launchAttempt: pendingLaunch?.id || null,
@@ -57,19 +57,10 @@ function radioHome(initial = {}) {
       return entry && this.state.episode_id != null && entry.radio?.episode_id === this.state.episode_id ? entry : null;
     },
     get recordTrack() {
-      if (this.state.app_owned) {
-        const entry = this.currentEntry;
-        return entry
-          ? {...entry, thumbnail: entry.thumbnail, key: entry.recordingKey}
-          : this.state.tracks?.[Math.max(0, this.state.position)] || this.state.history?.at(-1);
-      }
-      const history = this.state.history || (this.state.tracks || []).slice(0, this.state.history_count || 0);
-      const pending = this.pendingRecord;
-      const video = pending && Date.now() < pending.until ? pending.videoId : this.recordPlayback?.video_id || this.currentVideo ||
-        this.state.tracks?.[this.state.position]?.video_id || history.at(-1)?.video_id;
-      const track = [...history, ...(this.state.tracks || [])].find(song => song.video_id === video);
-      const playing = this.recordPlayback?.video_id === video ? this.recordPlayback : null;
-      return track?.thumbnail ? track : playing || track;
+      const entry = this.currentEntry;
+      return entry
+        ? {...entry, thumbnail: entry.thumbnail, key: entry.recordingKey}
+        : this.state.tracks?.[Math.max(0, this.state.position)] || this.state.history?.at(-1);
     },
     get recordCover() {
       const cover = this.recordTrack?.thumbnail;
@@ -160,41 +151,7 @@ function radioHome(initial = {}) {
     },
     recordCoverLoaded(element) { coverLoad?.loaded(element); },
     recordCoverError(element) { coverLoad?.failed(element); },
-    previewRecord({url, requestId}) {
-      if (!this.state.active) return;
-      const target = new URL(url, location.href);
-      const videoId = target.searchParams.get('v');
-      if (target.hostname !== 'music.youtube.com' || !videoId ||
-          (target.searchParams.has('list') && target.searchParams.get('list') !== this.state.playlist_id) ||
-          ![...(this.state.history || []), ...(this.state.tracks || [])].some(song => song.video_id === videoId)) return;
-      const previousVideo = this.recordPlayback?.video_id || this.currentVideo ||
-        this.pendingRecord?.previousVideo || this.recordTrack?.video_id;
-      this.pendingRecord = {requestId, videoId, previousVideo, until: Date.now() + 8000};
-    },
-    settleRecord({requestId, ok}) {
-      if (!ok && this.pendingRecord?.requestId === requestId) this.pendingRecord = null;
-    },
-    syncRecordPlayback(data) {
-      if (this.state.app_owned) {
-        this.markPlayingRow(this.state);
-        return;
-      }
-      const song = data?.connected && data.now_playing;
-      if (!this.state.active || !song?.video_id || song.playlist_ytm_id !== this.state.playlist_id) return;
-      const pending = this.pendingRecord;
-      if (pending && (song.video_id === pending.videoId || song.video_id !== pending.previousVideo ||
-          Date.now() >= pending.until)) this.pendingRecord = null;
-      this.recordPlayback = {...song};
-      this.currentVideo = song.video_id;
-      if (this.launchSong && song.paused === false && this.sessionId() !== this.launchPreviousId) {
-        this.finishLaunch();
-        if (!this.launchSong) {
-          this.publishSessionState();
-          this.$nextTick(() => this.fitSpace());
-        }
-      }
-      this.settleSongPlayback(song);
-    },
+    syncRecordPlayback() { this.markPlayingRow(this.state); },
     isPendingBranch(branch) {
       return this.pendingSong?.slot === branch.slot && !this.pendingSong.failed;
     },
@@ -232,10 +189,6 @@ function radioHome(initial = {}) {
         this.state.directions?.some(current => current.slot === branch.slot &&
         current.tracks.some(track => this.songId(track) === this.songId(song)));
     },
-    settleSongPlayback(song) {
-      if (this.pendingSong && song?.playlist_ytm_id === this.pendingSong.playlistId &&
-          song.video_id === this.pendingSong.videoId && song.paused === false) this.pendingSong = null;
-    },
     openTuning() {
       if (!this.growth?.vibes_access) this.$dispatch('home-vibes-access-request');
       const values = this.tuningIntent?.playlistId === this.sessionId()
@@ -255,11 +208,7 @@ function radioHome(initial = {}) {
       } catch (_) {}
     },
     get tuningWorking() {
-      const intent = this.tuningIntent;
-      if (!this.state.active || !intent || intent.playlistId !== this.sessionId()) return false;
-      const pending = this.state.tuning_pending;
-      return this.tuningBusy || (intent.status !== 'rejected' && pending != null &&
-        Object.entries(intent.values).every(([key, value]) => (pending[key] ?? null) === value));
+      return this.state.active && this.tuningBusy;
     },
     get tuningMessage() {
       if (this.tuningWorking) return 'Tuning your future songs…';
@@ -322,18 +271,16 @@ function radioHome(initial = {}) {
     get sessionStarting() { return !!(this.state.starting && this.playlistSessionId !== this.sessionId()); },
     get preparingSession() { return !!(this.state.active && this.sessionId() && this.playlistSessionId !== this.sessionId()); },
     get restoring() { return (this.resolving || this.preparingSession) && !this.launchSong && !this.sessionStarting && this.busyAction !== 'start'; },
-    get launching() { return this.resolving || this.busyAction === 'start' || !!this.launchSong || (this.state.active && this.sessionStarting) || this.preparingSession; },
+    get launching() { return this.resolving || this.launchUncertain || this.busyAction === 'start' || !!this.launchSong || (this.state.active && this.sessionStarting) || this.preparingSession; },
     get showSeeds() { return !this.state.active && !this.launching; },
-    songId(song) { return this.state.app_owned ? song.key : song.video_id; },
+    songId(song) { return song.key; },
     syncPlayback(playback) {
       this.playback = playback;
-      if (this.state.app_owned) {
-        if (playback?.entry?.radio?.episode_id === this.state.episode_id &&
-            this.pendingSong?.videoId === playback.entry.recordingKey &&
-            playback.paused === false && !playback.starting) this.pendingSong = null;
-        this.markPlayingRow(this.state);
-        this.syncArtworkMotion();
-      }
+      if (playback?.entry?.radio?.episode_id === this.state.episode_id &&
+          this.pendingSong?.videoId === playback.entry.recordingKey &&
+          playback.paused === false && !playback.starting) this.pendingSong = null;
+      this.markPlayingRow(this.state);
+      this.syncArtworkMotion();
     },
     get visibleSeeds() { return this.seeds; },
     get launchTracks() {
@@ -345,14 +292,14 @@ function radioHome(initial = {}) {
     },
     historyIds(state) {
       return (state.history || (state.tracks || []).slice(0, state.history_count || 0))
-        .map(t => state.app_owned ? t.key : t.video_id);
+        .map(t => t.key);
     },
     tableKey(state) {
       return JSON.stringify([this.sessionId(state), state.metadata_revision || 0, this.historyIds(state)]);
     },
     playlistMatches(state, root = this.$refs.playlist) {
       return !!root?.querySelector('table') && JSON.stringify(
-        Array.from(root.querySelectorAll('tr[data-vid]'), row => state.app_owned ? row.dataset.recordingKey : row.dataset.vid)
+        Array.from(root.querySelectorAll('tr[data-vid]'), row => row.dataset.recordingKey)
       ) === JSON.stringify(this.historyIds(state));
     },
     prepareSession() {
@@ -377,11 +324,11 @@ function radioHome(initial = {}) {
       }).map(branch => branch.slot);
       const tuning = this.tuningIntent;
       const sessionId = this.sessionId(state);
-      // Missing playback presence can make an ongoing saved session inactive.
-      // Only its committed values, a different owner, or Stop settle the intent.
+      // Committed values, a different session, or Stop settle an uncertain
+      // tuning request. Provider output has no role in this app command.
       if (tuning && !state.resolving && (state.stopped === true ||
           (sessionId && sessionId !== tuning.playlistId) ||
-          (sessionId === tuning.playlistId && state.tuning_confirmed !== false &&
+          (sessionId === tuning.playlistId &&
             Object.keys(tuning.values).every(key => (state.tuning?.[key] ?? null) === tuning.values[key])))) {
         this.tuningIntent = null;
         this.saveTuningIntent();
@@ -391,8 +338,6 @@ function radioHome(initial = {}) {
         this.selectedSlot = null;
         if (state.stopped || state.playlist_id !== this.state.playlist_id) this.playlistSessionId = null;
         this.currentVideo = null;
-        this.recordPlayback = null;
-        this.pendingRecord = null;
         this.pendingSong = null;
       }
       if (state.playlist_id !== this.state.playlist_id) {
@@ -400,7 +345,6 @@ function radioHome(initial = {}) {
         this.$refs.playlist.replaceChildren();
       }
       if (this.pendingSong?.accepted && state.selection_error) this.pendingSong = null;
-      if (state.browser_age != null && state.browser_age <= 8) this.settleSongPlayback(state.browser?.player);
       this.state = state;
       if (state.active) cancelSeedFocus?.();
       this.resolving = !!state.resolving;
@@ -417,15 +361,13 @@ function radioHome(initial = {}) {
     },
     finishLaunch() {
       if ((!this.launchSong && !this.launchUncertain) || this.busyAction === 'start' || this.resolving) return;
-      // An inactive or previous-session snapshot cannot settle a lost POST.
-      // A second click on the same selection reuses the original attempt.
-      if (this.launchUncertain && (!this.state.active || this.sessionId() === this.launchPreviousId)) return;
+      // Only the application launch receipt settles an interrupted request.
+      // Now Playing and an unrelated/older status snapshot cannot finish it.
+      if (this.launchUncertain) return;
       if (!this.state.active) {
         console.debug('[Radio] launch returned to song choices', this.state.error);
         this.clearLaunch();
-      } else if (this.state.playlist_id && (this.state.app_owned || !this.sessionStarting ||
-          (this.sessionId() !== this.launchPreviousId && this.recordPlayback?.paused === false &&
-           this.recordPlayback.playlist_ytm_id === this.state.playlist_id))) {
+      } else if (this.sessionId() && !this.state.starting) {
         this.playlistSessionId = this.sessionId();
         this.clearLaunch();
       }
@@ -448,8 +390,9 @@ function radioHome(initial = {}) {
     },
     deferLaunch() {
       this.launchUncertain = true;
-      this.launchSong = null;
-      this.launchPlaylist = null;
+      this.launchSong ||= this.recoverySong;
+      // Preserve the existing launch presentation while its application job
+      // is pending. Lost delivery is not a rejection or a reason to show seeds.
     },
     init() {
       this.syncRecordPlayback(window.playbackStatus?.snapshot);
@@ -542,9 +485,7 @@ function radioHome(initial = {}) {
       // Recording starts and selections return entries for the shared player.
       // Keep its current audio until acceptance; preparing a replacement or
       // receiving a stale/lost reply must not clear the playing or paused queue.
-      const launchesPlayback = path === 'select' && this.pendingSong && !this.state.app_owned;
-      const response = await (launchesPlayback ? window.playbackController.switchSource(send,
-        {radioEpisode: this.state.episode_id}) : send());
+      const response = await send();
       if (!response.ok) throw new Error('Could not reach Radio. Try again.');
       return response.json();
     },
@@ -584,12 +525,9 @@ function radioHome(initial = {}) {
     markPlayingRow(state) {
       const playlist = this.$refs.playlist;
       if (this.destroyed || !playlist?.isConnected) return;
-      const current = state.app_owned
-        ? this.currentEntry?.recordingKey
-        : (state.browser_age != null && state.browser_age <= 8 &&
-          state.browser?.player?.playlist_ytm_id === state.playlist_id ? state.browser.player.video_id : null);
+      const current = this.currentEntry?.recordingKey;
       const rows = Array.from(playlist.querySelectorAll('tr[data-vid]'));
-      const playing = rows.findLast(row => (state.app_owned ? row.dataset.recordingKey : row.dataset.vid) === current);
+      const playing = rows.findLast(row => row.dataset.recordingKey === current);
       rows.forEach(row => {
         const on = row === playing;
         row.classList.toggle('radio-playing', on);
@@ -600,6 +538,15 @@ function radioHome(initial = {}) {
     },
     async refresh() {
       const serial = ++this.requestSerial;
+      if (this.launchUncertain && this.launchAttempt) {
+        const launchId = this.launchAttempt;
+        const result = await window.playbackController.reconcileRadioLaunch(launchId, this.launchRequest);
+        if (this.destroyed || serial !== this.requestSerial || this.busy || this.launchAttempt !== launchId) return;
+        if (result.pending === true) return;
+        this.launchUncertain = false;
+        if (!result.ok) this.clearLaunch();
+        else this.applyState(result);
+      }
       const state = await this.json('status');
       if (this.destroyed || serial !== this.requestSerial || this.busy) return;
       this.applyState(state);
@@ -660,8 +607,7 @@ function radioHome(initial = {}) {
       ++this.requestSerial;
       this.busy = true;
       try {
-        const state = await this.json('stop', {method: 'POST', signal: AbortSignal.timeout(8000),
-          headers: {'Content-Type': 'application/json'}, body: JSON.stringify({launch_id: launchId})});
+        const state = await window.playbackController.cancelRadioLaunch(launchId);
         if (this.destroyed || this.launchAttempt !== launchId) return false;
         if (state?.ok !== true || typeof state.active !== 'boolean') throw new Error('Missing Radio stop receipt');
         this.clearLaunch();
@@ -710,14 +656,17 @@ function radioHome(initial = {}) {
       this.busy = true; this.busyAction = 'start';
       this.$nextTick(() => this.fitSpace());
       try {
-        const result = await window.playbackController.startRadio({
-          ...this.launchRequest, launch_id: this.launchAttempt, clicked_at_ms: clickedAt});
+        // Recovery reads the original job. Neither an interrupted response nor
+        // a second click on its song replays audio or resubmits preparation.
+        const result = await (retry ? window.playbackController.reconcileRadioLaunch(this.launchAttempt, this.launchRequest) :
+          window.playbackController.startRadio({
+            ...this.launchRequest, launch_id: this.launchAttempt, clicked_at_ms: clickedAt}));
         if (this.destroyed || serial !== this.launchSerial) return;
-        if (typeof result?.ok !== 'boolean') throw new Error('Missing Radio start receipt');
-        if (result.launch_outcome === 'uncertain') {
+        if (result?.pending === true || result?.launch_outcome === 'uncertain') {
           this.deferLaunch();
           return;
         }
+        if (typeof result?.ok !== 'boolean') throw new Error('Missing Radio start receipt');
         if (!result.ok) {
           console.debug('[Radio] launch returned to song choices', result.reason);
           this.clearLaunch();
@@ -753,7 +702,7 @@ function radioHome(initial = {}) {
     },
     async playHistory(event) {
       const button = event.target.closest('[data-radio-position]');
-      if (!button || !this.state.app_owned) return;
+      if (!button) return;
       const position = Number(button.dataset.radioPosition);
       const episode = this.state.episode_id;
       try {
@@ -774,7 +723,7 @@ function radioHome(initial = {}) {
       this.selectedSlot = branch.slot;
       this.switchChoice = {proposal_id: branch.id, menu_id: this.state.menu_id,
         slot: branch.slot, playlistId: this.state.playlist_id, leadId: branch.tracks[0] && this.songId(branch.tracks[0]),
-        ...(song ? (this.state.app_owned ? {recording_key: song.key} : {video_id: song.video_id}) : {}),
+        ...(song ? {recording_key: song.key} : {}),
         serial: ++this.switchSerial, tuningSerial: this.tuningSerial};
       this.pendingSong = song ? {videoId: this.songId(song), title: song.title, artist: song.artist,
         slot: branch.slot, playlistId: this.state.playlist_id, serial: this.switchSerial, accepted: false,
@@ -792,7 +741,6 @@ function radioHome(initial = {}) {
             this.state.playlist_id !== choice.playlistId) return null;
         const result = await this.json('select', {method: 'POST', headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({proposal_id: choice.proposal_id, menu_id: choice.menu_id,
-            ...(choice.video_id ? {video_id: choice.video_id} : {}),
             ...(choice.recording_key ? {recording_key: choice.recording_key} : {})})});
         if (this.destroyed || choice.serial !== this.switchSerial) return null;
         if (result?.ok === true && typeof result.active === 'boolean') return result;
@@ -804,7 +752,7 @@ function radioHome(initial = {}) {
         this.applyState(state);
         if (!state.active || state.playlist_id !== choice.playlistId) return null;
         const branch = state.directions?.find(branch => branch.slot === choice.slot);
-        const selectedSong = choice.recording_key || choice.video_id;
+        const selectedSong = choice.recording_key;
         const stillOffered = branch && (selectedSong
           ? branch.tracks.some(song => this.songId(song) === selectedSong)
           : branch.id === choice.proposal_id || (choice.leadId && this.songId(branch.tracks[0]) === choice.leadId));
@@ -814,7 +762,7 @@ function radioHome(initial = {}) {
           // Honor that click through the same occurrence-resume path as a
           // history-row Play button, without appending a duplicate recording.
           // Observed history can repeat songs; resume needs the saved queue index.
-          const position = state.app_owned && selectedSong
+          const position = selectedSong
             ? (state.tracks || []).findIndex(song => song.key === selectedSong) : -1;
           if (position >= 0) return this.requestHistory(position, state.episode_id);
           console.debug('[Radio] selection disappeared from the refreshed menu', choice.slot);
@@ -875,7 +823,7 @@ function radioHome(initial = {}) {
         const state = await this.json('stop', {method: 'POST', signal: AbortSignal.timeout(8000)});
         if (state?.ok !== true || typeof state.active !== 'boolean') throw new Error('Missing Radio stop receipt');
         if (state.ok === true && state.active === false) {
-          if (this.state.app_owned && this.playback?.entry?.radio?.episode_id === this.state.episode_id) {
+          if (this.playback?.entry?.radio?.episode_id === this.state.episode_id) {
             await window.playbackController.stop();
           }
           this.tuningIntent = null;

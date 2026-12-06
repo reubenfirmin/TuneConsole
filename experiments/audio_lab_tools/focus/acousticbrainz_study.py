@@ -215,7 +215,7 @@ def library_snapshot(database, output):
     uri = Path(database).resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.row_factory = sqlite3.Row
-        rows = focus_library_rows(connection, FOCUS_VERSION)
+        rows = focus_library_rows(connection)
     counts = {}
     scores = []
     for row in rows:

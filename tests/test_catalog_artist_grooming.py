@@ -793,7 +793,12 @@ def test_work_provider_outage_does_not_block_independent_artist_evidence(store, 
     def unavailable(*args, **kwargs):
         raise IntegrationUnavailable('musicbrainz', 'unavailable', 1000)
     monkeypatch.setattr(catalog_work_grooming, '_run_work_one', unavailable)
-    assert catalog_work_grooming.run_one(store, 100, clients=clients)
+    connected = clients()
+    # The source-year pass also uses this connected client. Complete empty
+    # responses leave that evidence unresolved while artist work proceeds.
+    connected[1].get_watch_playlist = lambda **kwargs: {}
+    connected[1].get_album = lambda browse: {}
+    assert catalog_work_grooming.run_one(store, 100, clients=lambda: connected)
     assert store.artists.repository.provider_id('youtube', 'artist-one') == \
         store.artists.repository.provider_id('youtube', 'artist-two')
 

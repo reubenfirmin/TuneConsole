@@ -65,7 +65,6 @@ class LikedMusic:
         pl = self._require_lm(playlist_id)
         self.set_rating(pl.account_id, video_id, False, client, now)
         count = len(self.store.playlists.get_playlist_track_ids(playlist_id))
-        self.store.playlists.set_playlist_track_count(playlist_id, count, now)
         self.store.actions.record_action(REMOVE_TRACK,
                                  json.dumps({"playlist": pl.title, "video_id": video_id, "unliked": True}),
                                  "{}", "executed", "{}", now)

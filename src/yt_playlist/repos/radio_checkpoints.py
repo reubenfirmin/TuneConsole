@@ -1,8 +1,6 @@
 """SQL checkpoint owners, queue references and revision admission for Radio."""
 import json
 
-from yt_playlist.core import radio_checkpoint_policy
-from yt_playlist.repos import playlist_scopes
 from yt_playlist.repos import radio_provenance, radio_storage
 from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
@@ -55,42 +53,32 @@ class RadioCheckpointRepo(Repo):
         """, (episode, launch_id, launch_id, launch_id)).rowcount == 1
 
     @synchronized
-    def reserve_launch(self, launch_id, episode, *, clear_seeded=False, seeded_recovery=None):
+    def reserve_launch(self, launch_id, episode):
         """Record ownership before playlist creation."""
         with self.conn.atomic():
-            accepted = launch_id is None or self._record_launch(launch_id, episode)
-            if accepted and (seeded_recovery is not None or clear_seeded):
-                self.conn.execute('UPDATE radio_sessions SET seeded_recovery=NULL WHERE seeded_recovery IS NOT NULL')
-                if seeded_recovery is not None:
-                    changed = self.conn.execute('UPDATE radio_sessions SET seeded_recovery=? WHERE id=?',
-                                                (json.dumps(seeded_recovery), episode)).rowcount
-                    if changed != 1:
-                        raise ValueError('Seeded recovery requires a launch reservation')
-            return accepted
-
-    @lookup_read
-    def pending_seeded_launch(self):
-        row = self.conn.execute('SELECT seeded_recovery FROM radio_sessions WHERE seeded_recovery IS NOT NULL').fetchone()
-        return json.loads(row[0]) if row else None
+            return launch_id is None or self._record_launch(launch_id, episode)
 
     @synchronized
-    def update_seeded_dispatch(self, launch_id, playlist, *, started, was_started=False):
-        """Change stored dispatch ownership only while this launch still owns recovery."""
-        with self.conn.atomic():
-            return self.conn.execute(
-                "UPDATE radio_sessions SET seeded_recovery=json_set(seeded_recovery, '$.playlist', ?, '$.dispatch_started', ?) "
-                "WHERE seeded_recovery IS NOT NULL AND json_extract(seeded_recovery, '$.launch_id')=? "
-                "AND coalesce(json_extract(seeded_recovery, '$.dispatch_started'), 0)=? "
-                "AND coalesce(json_extract(seeded_recovery, '$.playlist'), ?)=?",
-                (playlist, int(started), launch_id, int(was_started),
-                 playlist, playlist)).rowcount == 1
-
-    @synchronized
-    def take_seeded_launch(self, launch_id):
-        with self.conn.atomic():
-            return self.conn.execute(
-                "UPDATE radio_sessions SET seeded_recovery=NULL WHERE seeded_recovery IS NOT NULL "
-                "AND json_extract(seeded_recovery,'$.launch_id')=?", (launch_id,)).rowcount == 1
+    def upgrade_native_owner(self, owner, playlist_id, *, expected):
+        """Upgrade the exact selected native owner inside its checkpoint transaction."""
+        if not self.conn.in_transaction:
+            raise RuntimeError('Radio checkpoint upgrade requires a transaction')
+        head = self.conn.execute(radio_storage.SELECTED_REVISION).fetchone()
+        if (tuple(head) if head else None) != expected or not head or head['id'] != owner:
+            raise ValueError('Radio session changed before its checkpoint upgrade')
+        target = self.conn.execute('''
+            SELECT p.playlist_scope_id FROM active_playlists p
+            JOIN playlist_scopes scope ON scope.id=p.playlist_scope_id AND scope.kind='app'
+            WHERE p.id=?
+        ''', (playlist_id,)).fetchone()
+        if target is None:
+            raise ValueError('Radio checkpoint upgrade requires its app playlist')
+        changed = self.conn.execute('''
+            UPDATE radio_sessions SET account_id=NULL,playlist_scope_id=?
+            WHERE id=? AND selected=1 AND account_id IS NOT NULL AND revision=?
+        ''', (target['playlist_scope_id'], owner, expected[1])).rowcount
+        if changed != 1:
+            raise ValueError('Radio checkpoint no longer has a native owner')
 
     @synchronized
     def reserve_file(self, owner, integrity):
@@ -109,63 +97,31 @@ class RadioCheckpointRepo(Repo):
         return {'header': dict(header) if header else None, 'queue': queue}
 
     @snapshot_read
-    def save_facts(self, owner, account):
+    def save_facts(self, owner):
         head = self.conn.execute('SELECT id,revision,recovery_filename,recovery_digest,recovery_bytes '
                                  'FROM radio_sessions WHERE selected=1').fetchone()
         existing = self.conn.execute('SELECT account_id,revision FROM radio_sessions WHERE id=? AND revision IS NOT NULL',
                                      (owner,)).fetchone()
-        account_exists = self.conn.execute('SELECT 1 FROM accounts WHERE id=?', (account,)).fetchone() is not None
-        return {'head': dict(head) if head else None, 'existing': dict(existing) if existing else None,
-                'account_exists': account_exists}
-
-    @snapshot_read
-    def queue_entries(self, videos):
-        videos, result = list(dict.fromkeys(videos)), {}
-        if videos:
-            rows = self.conn.execute('SELECT video_id,id,recording_id FROM track_sources WHERE video_id IN ('+
-                                    ','.join('?' for _ in videos)+') ORDER BY id', videos)
-            for row in rows:
-                result.setdefault(row['video_id'], (row['recording_id'], row['id']))
-        return result
+        return {'head': dict(head) if head else None, 'existing': dict(existing) if existing else None}
 
     @synchronized
-    def launch_entries(self, videos):
-        result = {}
-        if videos:
-            rows = self.conn.execute(
-                'SELECT e.video_id,e.id,e.recording_id,r.identity_key FROM track_sources e '
-                'JOIN recordings r ON r.id=e.recording_id WHERE e.video_id IN ('
-                + ','.join('?' for _ in videos) + ') ORDER BY e.id', videos)
-            for row in rows:
-                result.setdefault(row['video_id'], (row['recording_id'], row['id'], row['identity_key']))
-        return result
-
-    @synchronized
-    def publish(self, state, phase, revision, reference, queue, operation, *, file_id, expected, now,
-                new_scope=None):
+    def publish(self, state, phase, revision, reference, queue, *, file_id, expected, now):
         owner, account = state['episode_id'], state['identity']
-        with self.conn.atomic(join=new_scope is not None):
+        with self.conn.atomic(join=True):
             head = self.conn.execute(radio_storage.SELECTED_REVISION).fetchone()
             if (tuple(head) if head else None) != expected:
                 raise ValueError('Radio session changed in another worker; reload its checkpoint')
             collection_file_writes.complete(self.conn, file_id, 'radio-session', owner, reference)
-            scope = new_scope
-            if state.get('app_owned'):
-                # The app playlist can acquire a YouTube mirror account without
-                # changing the accountless Radio episode that owns this scope.
-                row = self.conn.execute('SELECT p.playlist_scope_id FROM active_playlists p '
-                    "JOIN playlist_scopes s ON s.id=p.playlist_scope_id AND s.kind='app' "
-                    'WHERE p.id=?', (state['local_id'],)).fetchone()
-                if row is None:
-                    raise ValueError('Radio app playlist no longer exists')
-                scope = row[0]
-            elif scope is None and state.get('playlist'):
-                # Provider Radio keeps its checkpoint on the remote scope even
-                # when the corresponding playlist row has an app-owned scope.
-                scope = playlist_scopes.ensure(self.conn, state['playlist'])
-            operation_json = radio_checkpoint_policy.encode_operation(operation, revision)
+            # The app playlist can acquire a YouTube mirror account without
+            # changing the accountless Radio episode that owns this scope.
+            row = self.conn.execute('SELECT p.playlist_scope_id FROM active_playlists p '
+                "JOIN playlist_scopes s ON s.id=p.playlist_scope_id AND s.kind='app' "
+                'WHERE p.id=?', (state['local_id'],)).fetchone()
+            if row is None:
+                raise ValueError('Radio app playlist no longer exists')
+            scope = row[0]
             radio_storage.write_checkpoint(self.conn, owner, account, scope, phase, revision, reference, now,
-                                           operation_json, observed=head[0] if head else None)
+                                           observed=head[0] if head else None)
             self._publish_queue(owner, queue, new_session=head is None or head[0] != owner)
             if head is None or head[0] != owner:
                 radio_storage.select_session(self.conn, owner)

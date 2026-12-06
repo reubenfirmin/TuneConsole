@@ -17,7 +17,7 @@ def test_second_saved_successor_does_not_wait_for_delayed_playing_ack(store, pyt
         radio = app.state.ctx.radio
         started = radio.start(recording_key=store.radio_catalog.starter_library_tracks(600)[0]['key'])
         first = started['entries'][0]
-        assert radio.recording_transition(started['episode_id'], first['occurrenceId'])['ok']
+        assert radio.rotate_recording(started['episode_id'], first['occurrenceId'])['ok']
         assert radio.work.wait(10)
         saved = store.playlists.device_playlist(started['local_id'])
         assert len(saved['entries']) >= 3

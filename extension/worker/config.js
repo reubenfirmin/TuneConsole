@@ -5,8 +5,8 @@ const TC_CONFIG = Object.freeze({
   bridgeUrl: "ws://127.0.0.1:8765/bridge/ws",
   sensorVersion: 4,
   sensorRevision: 27,
-  receiverRevision: 31,
-  accountBoundNextRevision: 31,
+  receiverRevision: 32,
+  accountBoundNextRevision: 32,
   minimumSensorRevision: 8,
   minimumReceiverRevision: 7,
 });

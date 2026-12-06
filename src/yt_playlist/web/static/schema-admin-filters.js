@@ -63,7 +63,7 @@ const ownership = {
     `,
     predictions: `
         acousticbrainz_vibe_estimates collection_file_writes
-        served_vibe_fits vibe_predictions vibe_recording_fits
+        served_vibe_fits
     `,
     radio_sessions: `
         radio_queue_items radio_seed_output
@@ -111,7 +111,6 @@ const ownership = {
         tv_append_intents tv_artist_artwork tv_artist_requests tv_continuation_items tv_continuation_receipts
         tv_pool_items tv_preparation_state tv_visual_results
     `,
-    vibe_definitions: 'vibe_versions',
 };
 
 export const entityDescriptions = new Map(Object.entries({

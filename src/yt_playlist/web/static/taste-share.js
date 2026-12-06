@@ -4,6 +4,9 @@
 
   const statusText = result => {
     if (result.status === 'playing') return 'Playing guest music.';
+    // Dispatch completes the action; independent player observations confirm
+    // audio. Clear the existing action status while that observation arrives.
+    if (result.status === 'dispatched') return '';
     if (result.status === 'saved') {
       if ('added' in result) return `Saved ${result.added} songs. ${result.already_present || 0} already present; ${result.unavailable || 0} unavailable.`;
       return 'Saved to your music.';

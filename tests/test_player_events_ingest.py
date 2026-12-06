@@ -2,6 +2,7 @@
 import json
 import pytest
 
+from yt_playlist.core import playback_feedback
 from yt_playlist.library import player_events
 from yt_playlist.util.matching import identity_key
 
@@ -21,15 +22,19 @@ def test_playback_kind_persists_fields_and_payload(configured_store):
     msg = {"type": "pevent", "kind": "track_exit", "videoId": "v1", "position": 19.5,
            "duration": 400.0, "playlist": "PL9", "shuffle": "true", "repeat": "NONE", "brandId": ""}
     assert player_events.handle_player_event(_ctx(s), msg, 1000.0) is True
+    captured = s.playback_feedback.next_observation()
+    playback_feedback.drain(s)
     e = s.player_events.player_events_since(0)[0]
     assert e["kind"] == "track_exit" and e["video_id"] == "v1" and e["position"] == 19.5
     assert e["playlist_ytm_id"] == "PL9"
-    assert json.loads(e["payload"]) == {"shuffle": "true", "repeat": "NONE"}
+    assert json.loads(e["payload"]) == {
+        "shuffle": "true", "repeat": "NONE", "capture_id": captured["capture_id"]}
 
 
 def test_unknown_kind_rejected(configured_store):
     s = configured_store
     assert player_events.handle_player_event(_ctx(s), {"kind": "evil"}, 1000.0) is False
+    assert s.playback_feedback.pending() == 0
     assert s.player_events.player_events_since(0) == []
 
 
@@ -42,6 +47,7 @@ def test_rate_on_known_track_feeds_model(configured_store):
            "phase": "settled", "success": True, "httpStatus": 200,
            "body": body, "href": "https://music.youtube.com/watch?v=vidX", "brandId": ""}
     assert player_events.handle_player_event(_ctx(s), msg, 1000.0) is True
+    playback_feedback.drain(s)
     assert identity_key("Song", "Artist") in s.rec_model.disliked_identity_keys()
     e = s.player_events.player_events_since(0, kind="rate")[0]
     assert e["video_id"] == "vidX" and json.loads(e["payload"])["action"] == "dislike"
@@ -51,15 +57,22 @@ def test_rate_removelike_maps_to_indifferent_and_unknown_track_is_raw_only(confi
     s = configured_store
     body = json.dumps({"target": {"videoId": "ghost"}})
     msg = {"kind": "rate", "url": ".../youtubei/v1/like/removelike", "body": body, "brandId": "", "brandKnown": True}
-    assert player_events.handle_player_event(_ctx(s), msg, 1000.0) is True   # persisted raw
-    assert s.rec_model.disliked_identity_keys() == set()                               # but no model write
+    assert player_events.handle_player_event(_ctx(s), msg, 1000.0) is True
+    playback_feedback.drain(s)
+    raw, = s.player_events.player_events_since(0, kind='rate')
+    assert raw['video_id'] == 'ghost'
+    assert json.loads(raw['payload'])['action'] == 'removelike'
+    assert s.player_events.player_events_since(0, kind='confirmed_rating') == []
+    assert s.rec_model.disliked_identity_keys() == set()
+    assert s.rec_model.recent_liked_keys() == []
 
 
 def test_playlist_edit_extracts_playlist_and_video(configured_store):
     s = configured_store
     body = json.dumps({"playlistId": "PLmine", "actions": [{"addedVideoId": "v9", "action": "ACTION_ADD_VIDEO"}]})
     msg = {"kind": "playlist_edit", "url": ".../youtubei/v1/browse/edit_playlist", "body": body, "brandId": "", "brandKnown": True}
-    player_events.handle_player_event(_ctx(s), msg, 1000.0)
+    assert player_events.handle_player_event(_ctx(s), msg, 1000.0)
+    playback_feedback.drain(s)
     e = s.player_events.player_events_since(0)[0]
     assert e["playlist_ytm_id"] == "PLmine" and e["video_id"] == "v9"
 
@@ -68,6 +81,7 @@ def test_curation_body_is_truncated_and_bad_json_tolerated(configured_store):
     s = configured_store
     msg = {"kind": "feedback", "url": ".../youtubei/v1/feedback", "body": "{" + "x" * 9000, "brandId": "", "brandKnown": True}
     assert player_events.handle_player_event(_ctx(s), msg, 1000.0) is True
+    playback_feedback.drain(s)
     payload = json.loads(s.player_events.player_events_since(0)[0]["payload"])
     assert len(payload["body"]) <= 4096
 
@@ -81,12 +95,14 @@ def test_rate_url_with_querystring_still_parses_action(configured_store):
            "phase": "settled", "success": True, "httpStatus": 200,
            "body": body, "brandId": ""}
     assert player_events.handle_player_event(_ctx(s), msg, 1000.0) is True
+    playback_feedback.drain(s)
     assert identity_key("Song", "Artist") in s.rec_model.disliked_identity_keys()
 
 
 def test_unconfigured_store_skips(store):
     empty = store
     assert player_events.handle_player_event(_ctx(empty), {"kind": "tick", "videoId": "v"}, 1.0) is False
+    assert empty.playback_feedback.pending() == 0
 
 
 @pytest.mark.parametrize("action", ["like", "dislike"])
@@ -102,6 +118,7 @@ def test_rating_requires_confirmation_but_retains_raw_outcomes(action, outcome, 
            "brandKnown": True,
            "body": json.dumps({"target": {"videoId": "v"}}), **outcome}
     assert player_events.handle_player_event(_ctx(s), msg, 1000.0)
+    playback_feedback.drain(s)
     rating = s.tracks.item_rating(1, "v")
     assert (rating is not None) == confirmed
     if confirmed:
@@ -133,6 +150,7 @@ def test_unknown_or_legacy_curation_never_creates_account_evidence(kind, known, 
     if known is not None:
         msg['brandKnown'] = known
     assert not player_events.handle_player_event(_ctx(s), msg, 1000)
+    assert s.playback_feedback.pending() == 0
     assert s.player_events.player_events_since(0) == []
     assert s.tracks.item_rating(1, 'v') is None
     assert s.rec_model.disliked_identity_keys() == set()

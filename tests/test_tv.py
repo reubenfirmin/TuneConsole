@@ -794,8 +794,10 @@ def test_precalculated_serving_parameters_generation_and_sidebar_launch(store, t
                                     'state': 'bogus'}).status_code == 400
     assert web.post(event_url, data={'kind': 'player_error', 'video_id': 'not-in-playlist',
                                     'state': '5'}).status_code == 400
+    from tests.test_rating_capture import eventually
     assert web.post(event_url, data={'kind': 'play', 'video_id': video}).json() == {'ok': True}
     assert web.post(event_url, data={'kind': 'play', 'video_id': video}).json() == {'ok': True}
+    eventually(lambda: store.playback_feedback.pending() == 0)
     plays = store.history.play_events_since(0)
     assert len(plays) == 1 and plays[0]['playlist_ytm_id'] == playlist.provider_playlist_id
     assert 1 in store.charts.get_playlist_track_recency(include_generated=True)[playlist.id]
@@ -834,15 +836,16 @@ def test_launch_skips_unavailable_video_and_reports_an_unplayable_pool(store, tv
     assert len(client.created) == 1
 
 
-def test_missing_pool_requests_background_preparation_and_keeps_playback_locked(store, monkeypatch):
+def test_missing_pool_status_stays_passive_and_keeps_playback_locked(store, monkeypatch):
     app = create_app(store, lambda: {}, now_fn=lambda: 1)
     requests = []
     monkeypatch.setattr(app.state.ctx.rec_worker, 'trigger_tv_refresh', lambda: requests.append('tv'))
     with TestClient(app, base_url='http://127.0.0.1') as web:
         assert not web.get('/home/tv').json()['ready']
+        assert not requests
         response = web.post('/home/tv/play')
         assert response.status_code == 409
-        assert requests == ['tv']  # The readable status requests preparation; locked playback does not.
+        assert not requests
         assert tv.draw_number(store) == 0
 
 

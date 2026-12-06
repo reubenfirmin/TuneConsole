@@ -3,7 +3,6 @@ from dataclasses import replace
 import pytest
 
 from yt_playlist.rec import group_similarity as likeness
-from yt_playlist.rec import vibe_score_versions
 
 
 def track(key, genre='House', *, year=None, value=None):
@@ -50,7 +49,7 @@ def test_related_metadata_contributes_one_context_vote():
 
 
 def test_measured_vibes_enter_audio_channel_across_stamps():
-    stamp = vibe_score_versions.serving_prefix() + 'measurement'
+    stamp = 'ignored-old-fixture-stamp'
     accepted = {'Cruise': {'score': .8, 'support': .8, 'source': 'audio_measurement',
                            'inputs_version': stamp}}
     inferred = {'Cruise': {'score': .9, 'support': 1, 'source': 'artist',

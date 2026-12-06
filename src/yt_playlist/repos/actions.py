@@ -28,12 +28,8 @@ class ActionRepo(Repo):
         with self.conn.atomic(join=True):
             return self._publish_record(prepared)
 
-    @synchronized
-    def publish_radio_copy(self, prepared, *, scope, account, remote=None):
-        return self._publish_record(prepared, copy_destination=(scope, account, remote or scope))
-
-    def _publish_record(self, prepared, *, copy_destination=None):
-        prior = self.prior_intent(prepared['idempotency_key']) if copy_destination is None else None
+    def _publish_record(self, prepared):
+        prior = self.prior_intent(prepared['idempotency_key'])
         if prior is not None:
             if prior['intent_digest'] != prepared['intent_digest']:
                 raise ValueError('Idempotency key belongs to another action intent')
@@ -52,17 +48,7 @@ class ActionRepo(Repo):
             reference=reference, reviewed=reviewed, signature=prepared['signature'])
         if draft:
             return identity
-        if copy_destination is None:
-            self._store_progress(identity, prepared['progress'])
-        else:
-            scope, account, remote = copy_destination
-            targets = prepared['progress']['targets']
-            if targets != [('destination', 0, {'account': account, 'remote': remote})]:
-                raise ValueError('Radio Undo does not match the confirmed destination')
-            self.conn.execute(
-                'INSERT INTO action_targets(action_id,role,position,account_id,playlist_scope_id,'
-                "provider_playlist_id_snapshot) VALUES (?,'destination',0,?,?,?)",
-                (identity, account, scope, remote))
+        self._store_progress(identity, prepared['progress'])
         return identity
 
     @synchronized

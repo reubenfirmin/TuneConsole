@@ -9,25 +9,48 @@ Connection-bound SQL adapters reuse the connection's existing serving lock,
 including after rebinding or reopening. Plain offline connections stay owned by
 their calling preparation/recovery command.
 
-## Source families
+## Application layers
 
-Paths are relative to `src/yt_playlist`.
-
-| Family | Current owners and disposition |
+| Layer | Responsibility |
 | --- | --- |
-| Action and recovery | `controllers/actions.py`, `controllers/action_documents.py` and `controllers/workflow_settings.py` coordinate action and workflow writes. Action/settings repositories and `repos/collection_file_writes.py` own SQL receipts. `core/workflow_settings.py` interprets supplied values and SQL facts. `core/collection_files.py` and `core/action_backup_files.py` own file access. `core/collection_recovery.py` wires backup and restore through `controllers/collection_recovery.py`, `repos/collection_recovery.py`, `core/collection_backup.py` validation and `core/collection_backup_files.py`. |
-| Metadata | `controllers/metadata_choices.py`, `controllers/enrichment_state.py` and `controllers/enrichment.py` coordinate current choices, provider evidence and conflicts. `repos/metadata_file_writes.py` reserves and completes SQL receipts. `core/metadata_runtime_files.py` stores compact provider evidence, native measurements and conflict provenance. Old delivery files are read only by the upgrade conversion. |
-| Home, listening, models and reports | `controllers/home_outputs.py`, `controllers/listening_analytics.py` and `controllers/recommendation_proposals.py` coordinate publication. `core/home_outputs.py`, `core/listening_outputs.py` and `core/recommendation_reports.py` supply preparation, validation and registration functions. `controllers/settings.py` coordinates recommendation setting outputs with `repos/settings.py`. These owners use `repos/recommendation_file_writes.py` for SQL receipts and `core/recommendation_files.py` for bodies. Generation and revision checks remain with the publishing owners. |
-| Descriptions and notes | `controllers/album_descriptions.py` and `controllers/album_notes.py` coordinate requests and publication. `repos/album_descriptions.py` and `repos/album_notes.py` own SQL. `core/album_description_files.py` and `core/recommendation_files.py` handle the bodies. |
-| Audio samples and annotations | `controllers/audio_capture.py` interprets capture inputs and `controllers/audio_vibes.py` coordinates publication. `repos/audio_vibes.py` owns SQL and `core/sample_files.py` stores excerpt bodies. `core/audio_annotations.py` stores and exports complete judgment revisions from SQLite. |
-| Policies, groups, recommendations and preparation documents | `controllers/policies.py`, `controllers/group_publication.py` and `controllers/recommendation_publications.py` coordinate domain writes over their SQL repositories and the `PolicyFiles`, `GroupFiles` and `RecommendationFiles` ports. `controllers/recommendation_impressions.py` composes served-impression SQL with `core/served_files.py`. Runtime preparation and checkpoints stay with the feature owners. Playlist cleanup attempts are stored on playlist scopes by account. Spotify transfer receipts use `controllers/workflow_settings.py` with settings SQL and the collection file port. |
-| Profiles, embeddings and Vibe | `controllers/musical_profiles.py`, `controllers/embeddings.py`, `controllers/vibe_models.py` and `controllers/vibe_predictions.py` own runtime publication with their SQL repositories and the `ProfileFiles`, `EmbeddingFiles`, `VibeModelFiles` and `ProvenanceFiles` ports. Prediction retention uses the rules in `core/vibe_history.py`. |
-| Choice evidence and playback inbox | `controllers/evidence_ledger.py` uses `repos/evidence_files.py` and `core/evidence_record_files.py`. `core/evidence_contract.py` and `core/evidence_retirement.py` own validation and retirement rules. `controllers/playback_inbox.py` uses the FAO-managed JSON queue in `core/playback_inbox_file.py`. Replay commits local projections and their receipts together in the library database before acknowledging the JSON capture. |
+| Resource | Decode HTTP, WebSocket or CLI input; validate transport/origin; render application outcomes. |
+| Controller | Acquire facts, coordinate providers and storage, and apply domain decisions. |
+| Repository | Execute SQLite queries and supplied changes, including transactions, claims, identity checks and snapshots. |
+| Integration access (IAO) | Provider protocol, pacing and transport validation through an explicit access boundary. |
+| File access (FAO) | Mechanical reads, writes, publication and deletion using supplied paths and content. |
+| Business logic | Matching, ranking, eligibility and state-transition rules over supplied facts. |
+
+Composition roots wire these capabilities. Directory names do not establish a
+boundary: a controller can live under `library` or `rec`, and a SQL query can
+still encode business policy. Keep business rules detached from input acquisition.
+Repositories do not import recommendation policy, Store or web orchestration.
+Neutral contracts carry data rather than SQL connections or callbacks.
+
+Fitting, ranking and encoding finish before bounded publication. Repositories
+own SQL transactions; controllers coordinate file work outside them. Failed
+publication preserves the previous usable head. The runtime file inventory
+owns the receipt protocol and paths, and the
+[worker contract](README.md#worker-write-ownership) owns execution.
+
+## Enrichment ownership
+
+| Repository | Responsibility |
+| --- | --- |
+| `enrichment` | Canonical field changes, manual choices and conflicts. |
+| `enrichment_state` | Provider outcomes/configuration, refresh progress, retry deadlines, cooldowns and artwork state. |
+| `enrichment_queue` | Candidate selection/admission, requeueing and pass progress. |
+| `enrichment_reports` | Coverage, provenance, timeline and conflict-review projections. |
+
+Shared subject and eligibility SQL belongs in `repos/enrichment_sql.py`.
+Provider precedence and conflict decisions belong to their domain policies;
+controllers coordinate their application. Conflict choices and resolution state
+commit together. A failed provider refresh retains prior evidence. Queue
+membership and provider completion keep their concrete identity checks.
 
 The [supported release baseline](README.md#startup-and-migrations) defines the
 upgrade floor. Numbered migration history remains immutable metadata. Bounded
-regular upgrades preserve applied history and older installations follow the
-documented reinitialization path. Supported installed owners continue serving
+regular upgrades preserve applied history; unsupported older installations are
+rejected before writes. Supported installed owners continue serving
 reads and writes according to their format. New runtime files follow the
 record-ID convention in the runtime owner inventory.
 

@@ -53,6 +53,7 @@ def test_offshore_worker_links_and_renders_every_mix(page, monkeypatch):
             raise IntegrationUnavailable('musicbrainz', 'Controlled MusicBrainz HTTP 503', time() + 3600)
 
         monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_candidates', unavailable)
+        monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_details', unavailable)
         monkeypatch.setattr(catalog_grooming, 'BATCH_SIZE', 1)
         now = time()
         batches = []
@@ -69,7 +70,8 @@ def test_offshore_worker_links_and_renders_every_mix(page, monkeypatch):
                 worker_settings.save(store.conn, catalog_grooming.STATE,
                     json.dumps({'version_cursor': recording - 1}))
             started = perf_counter()
-            assert store.tracks.groom_catalog_batch(now)
+            store.tracks.groom_catalog_batch(now)
+            assert catalog_grooming._state(store.conn)['version_cursor'] == recording
             batches.append({'phase': 'local song sweep', 'recording': recording, 'seconds': perf_counter() - started})
         keys = dict(store.conn.execute('SELECT id,identity_key FROM recordings WHERE id IN (1418,16734,16741)'))
         policy = store.tracks.version_policy()

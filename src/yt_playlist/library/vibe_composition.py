@@ -5,13 +5,13 @@ from yt_playlist.controllers.vibe_prediction import configured
 def recording_preparation(reader):
     from yt_playlist.controllers.vibe_recording_preparation import RecordingPreparation
     from yt_playlist.rec import acousticbrainz_vibes
-    from yt_playlist.rec import vibe_recording_rules as vibe_preparation, vibe_heuristic
+    from yt_playlist.rec import vibe_heuristic
 
     def evidence(vibe):
         return vibe_heuristic.evidence_index(reader, vibe)
 
     return RecordingPreparation(reader.vibe_predictions, reader.musical_profiles, reader.genres,
-        prediction=lambda: prediction().capture(), version=vibe_preparation.version,
+        prediction=lambda: prediction().capture(),
         evidence=evidence,
         acousticbrainz_model=lambda: acousticbrainz_vibes.coefficients(
             acousticbrainz_vibes.saved_model(reader.vibe_predictions.acousticbrainz_model())))

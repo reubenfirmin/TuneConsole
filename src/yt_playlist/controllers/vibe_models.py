@@ -1,9 +1,10 @@
 """Shared model validation, rebuilt receipts and bounded file retirement."""
 from collections import OrderedDict
 import hashlib
+import time
 
-from yt_playlist.core import fao, vibe_model_files
-from yt_playlist.core.activity import check_stopping
+from yt_playlist.core import fao, file_collection, vibe_model_files
+from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work, check_stopping
 from yt_playlist.core.evidence_ledger import canonical
 
 
@@ -15,6 +16,7 @@ class VibeModels:
     def __init__(self, repository, files, provenance, *, file_repository=None):
         self.repository, self.files, self.provenance = repository, files, provenance
         self.file_repository = file_repository if file_repository is not None else repository
+        self.pending_collection = False
 
     @property
     def accuracy(self):
@@ -39,9 +41,9 @@ class VibeModels:
             for row in self.repository.measurements(identities[start:start + 128]):
                 item = inputs[row['id']]
                 expected = (item['recording'], value['vibe'], item['score'], item['support'],
-                            item.get('input_digest'), item.get('version'), item['source'])
+                            item.get('input_digest'), item['source'])
                 actual = (row['recording_id'], row['vibe'], row['score'], row['support'],
-                          row['input_digest'], row['exact_version'], row['source'] + '/' + row['exact_version'])
+                          row['input_digest'], row['source'])
                 if expected != actual:
                     raise fao.CorruptFile('Shared vibe manifest differs from its original measurements')
                 found.add(row['id'])
@@ -89,17 +91,56 @@ class VibeModels:
             for publication in staged:
                 publication.close()
 
-    def collect(self, now, limit=16):
-        if not 1 <= limit <= 128:
-            raise ValueError('Shared vibe collection requires a bounded limit')
-        self.repository.assert_idle()
-        with self.files.collection() as work:
-            if work is None:
-                return 0
-            removed = 0
-            for generation in work.generations(limit):
-                if not self.repository.referenced(generation) and work.created_at(generation) <= now - 30 * 86400:
-                    work.remove(generation)
-                    removed += 1
-            work.save()
+    def collect(self, now, limit=None, *, slice_limit=256, max_seconds=1.0):
+        cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
+        if limit is not None:
+            if not 1 <= limit <= 128:
+                raise ValueError('Shared vibe collection requires a bounded limit')
+            self.repository.assert_idle()
+            removed, removed_ids = 0, []
+            with self.files.collection() as work:
+                if work is None:
+                    return 0
+                for generation in work.generations(limit):
+                    if not self.repository.referenced(generation) and work.created_at(generation) <= cutoff:
+                        if work.remove(generation) is not False:
+                            removed += 1
+                            if type(generation) is int:
+                                removed_ids.append(generation)
+                work.save()
+            if removed_ids:
+                self.file_repository.delete_files(removed_ids)
             return removed
+        self.repository.assert_idle()
+        deadline = time.monotonic() + max_seconds
+        self.pending_collection = False
+        removed = 0
+        while True:
+            state = {'more': False}
+            removed_ids = []
+            try:
+                with self.files.collection() as work:
+                    if work is None:
+                        self.pending_collection = False
+                        return removed
+                    for generation in work.generations(slice_limit, state=state):
+                        check_cancellable_work()
+                        if not self.repository.referenced(generation) and work.created_at(generation) <= cutoff:
+                            if work.remove(generation) is not False:
+                                removed += 1
+                                if type(generation) is int:
+                                    removed_ids.append(generation)
+                    work.save()
+            except WorkBudgetExceeded:
+                if removed_ids:
+                    self.file_repository.delete_files(removed_ids)
+                self.pending_collection = True
+                return removed
+            if removed_ids:
+                self.file_repository.delete_files(removed_ids)
+            if not state['more']:
+                self.pending_collection = False
+                return removed
+            if time.monotonic() >= deadline:
+                self.pending_collection = True
+                return removed

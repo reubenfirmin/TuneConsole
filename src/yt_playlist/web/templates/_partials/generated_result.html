@@ -39,12 +39,9 @@
   }
   window.addEventListener('pagehide', complete, {once: true});
   window.addEventListener('app-page-changed', complete, {once: true});
-  {# The saved local order owns playback; the player chooses its confirmed mirror. #}
-  {% if mirror_pending %}window.location.assign({{ (destination_url|default(playlist_url(pid)))|tojson }});
-  {% else %}
-    {% if playback_url %}window.tcPlay({{ playback_url|tojson }}){% else %}window.tcPlayPlaylist({{ pid|tojson }}){% endif %}
-      .catch(error => console.debug('Playlist playback deferred', error))
-      .finally(() => window.location.assign({{ (destination_url|default(playlist_url(pid)))|tojson }}));
-  {% endif %}
+  {# Dispatch saved playback while native publication proceeds independently. #}
+  {% if playback_url %}window.tcPlay({{ playback_url|tojson }}){% else %}window.tcPlayPlaylist({{ pid|tojson }}){% endif %}
+    .catch(error => console.debug('Playlist playback deferred', error))
+    .finally(() => window.location.assign({{ (destination_url|default(playlist_url(pid)))|tojson }}));
 })();</script>
 {% endif %}

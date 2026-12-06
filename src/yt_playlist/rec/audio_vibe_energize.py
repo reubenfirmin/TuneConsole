@@ -5,7 +5,6 @@ from statistics import mean
 from yt_playlist.rec import audio_vibe_runtime as bounded
 
 FORMAT = 'audio-vibe-energize-1'
-VERSION = 'energize-routing-1'
 MAX_BYTES = 256 * 1024
 DEFAULT_PATH = Path(__file__).with_name('data') / 'energize-vibes.json'
 ENVIRONMENT_KEY = 'YT_PLAYLIST_AUDIO_VIBE_ENERGIZE_MODEL'
@@ -26,10 +25,6 @@ def configured_path():
 
 def mode():
     return 'active' if bounded.configured(MODE_KEY, 'active') == 'active' else 'off'
-
-
-def identity():
-    return bounded.identity(VERSION, mode(), configured_path(), load)
 
 
 def validate(artifact):

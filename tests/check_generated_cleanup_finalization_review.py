@@ -9,6 +9,7 @@ import pytest
 from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.core import fao
 from yt_playlist.core.store import Store
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.library import playlist_backups, playlist_deletion, playlist_gc_retry, playlist_generated
 from yt_playlist.rec.rec_worker import RecWorker
 
@@ -118,7 +119,7 @@ def test_scheduled_collection_preserves_protected_playlists_and_independent_prog
         monkeypatch.setattr(worker, '_periodic', selected_periodic)
         worker.start_ticker()
         assert drained[0].wait(10), 'The normal scheduled collection turn did not finish'
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         return worker, work
 
     def stop(worker, work):

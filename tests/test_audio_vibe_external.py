@@ -143,16 +143,16 @@ def test_retired_model_configuration_cannot_publish_or_replace_measurements(stor
     assert not store.conn.execute('SELECT 1 FROM measurements').fetchone()
     monkeypatch.setenv(audio_vibe_relax.ENVIRONMENT_KEY, str(audio_vibe_relax.DEFAULT_PATH))
     monkeypatch.setenv(audio_vibe_relax.MODE_KEY, 'active')
+    store._next_vibe_groom_at = 0
     drain(store).close()
     before = fits(store, measured)
     neighbour_before = fits(store, neighbour)
     assert before['relax']['source'] == 'audio_measurement' and before['relax']['support'] == 1
     history = list(store.conn.execute('SELECT id FROM measurements ORDER BY id'))
     assert history
-    stamp = vibe_preparation.version()
     value['calibration']['intercept'][0] = -2.
     path.write_text(json.dumps(value))
-    assert vibe_preparation.version() == stamp
+    store._next_vibe_groom_at = 0
     statements = []
     store.conn.set_trace_callback(statements.append)
     drain(store).close()

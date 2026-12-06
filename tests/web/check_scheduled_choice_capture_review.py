@@ -87,11 +87,10 @@ def test_http_album_choice_projects_through_scheduled_reader_and_local_finalizer
             assert sorted(row['kind'] for row in responses) == ['choice', 'visible']
             assert all(row['option_id'] == option for row in responses)
             assert phases and all(row['query_only'] == 1 for row in phases), phases
-            assert writes and all(row['query_only'] == 0 for row in writes), writes
+            assert writes and all(row['query_only'] == 1 for row in writes), writes
             reader_threads = {row['thread'] for row in phases}
-            writer_threads = {row['thread'] for row in writes}
-            assert reader_threads and len(writer_threads) == 1
-            assert reader_threads.isdisjoint(writer_threads)
+            publication_threads = {row['thread'] for row in writes}
+            assert reader_threads and publication_threads <= reader_threads
             record_property('observed', json.dumps({'entry': 'GET /?panel=album-choices&fragment=true',
                 'responses': [row['kind'] for row in responses], 'options': len(held['options']),
                 'single_body': True, 'drain_phases': phases, 'local_publications': writes,

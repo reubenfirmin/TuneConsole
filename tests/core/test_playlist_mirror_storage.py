@@ -55,7 +55,6 @@ def test_c260_upgrade_preserves_account_and_historical_entries(tmp_path, monkeyp
         history = [tuple(row) for row in conn.execute('SELECT * FROM schema_changes ORDER BY version')]
 
         store.init_schema()
-
         assert [tuple(row) for row in conn.execute(f'SELECT {columns} FROM playlist_items ORDER BY id')] == before
         assert [tuple(row) for row in conn.execute('SELECT * FROM schema_changes ORDER BY version')][:260] == history
         recording = conn.execute('SELECT recording_id FROM track_sources WHERE id=?', (source,)).fetchone()[0]
@@ -74,3 +73,30 @@ def test_c260_upgrade_preserves_account_and_historical_entries(tmp_path, monkeyp
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
         store.init_schema()
+
+
+def test_extension_upgrade_removes_only_append_receipts(tmp_path, monkeypatch):
+    bound_catalog(monkeypatch)
+    store = Store(tmp_path / 'installed.db')
+    with closing(store.conn) as conn:
+        with conn.atomic():
+            schema_bootstrap.install_release(conn, 1.)
+        with monkeypatch.context() as previous:
+            previous.setattr(regular, 'CHANGES', regular.CHANGES[:282])
+            store.init_schema()
+        account = store.accounts.upsert_account('main', None, True)
+        source = store.tracks.upsert_track('accepted-video', 'Accepted song', 'Artist', available=True)
+        recording = store.tracks.catalog_subject(source)['recording_id']
+        playlist = store.playlists.create_device_playlist('Saved', [(source, recording, None)], account_id=account)
+        state = store.playlists.mirror_state(playlist)
+        attempt = {'kind': 'update', 'marker': 'existing', 'local_revision': state['local_revision'],
+                   'videos': ['accepted-video'], 'appended': {'accepted-video': 1}, 'started_at': 1}
+        store.playlists.repository.set_mirror_attempt(playlist, state['local_revision'], attempt)
+        before = store.playlists.device_playlist(playlist)
+        history = [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')]
+        store.init_schema()
+        expected = {key: value for key, value in attempt.items() if key != 'appended'}
+        assert json.loads(store.playlists.mirror_state(playlist)['mirror_attempt']) == expected
+        assert store.playlists.device_playlist(playlist) == before
+        assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')][:282] == history
+        assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()

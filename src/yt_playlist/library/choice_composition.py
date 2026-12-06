@@ -28,6 +28,7 @@ def evidence(store):
 def playback(store, *, synchronous=False, in_projection=False):
     from yt_playlist.controllers.playback_choices import PlaybackChoices
     from yt_playlist.rec import rec_params
+    from yt_playlist.library.playback_context import matches_videos
     observations = None
 
     def response_command():
@@ -63,7 +64,8 @@ def playback(store, *, synchronous=False, in_projection=False):
         respond=respond, propagate_errors=synchronous,
         horizon=lambda: rec_params.get_param(store, 'choice_attribution_h') * 3600,
         album_capture=album_capture, source=store.collection.playback_source, recipe=store.playlist_recipes.get_recipe,
-        browse_onset=store.history.browse_playback_onset)
+        browse_onset=store.history.browse_playback_onset,
+        matches=lambda videos, body: matches_videos(store.tracks, videos, body))
 
 
 def feedback(store):

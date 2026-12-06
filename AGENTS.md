@@ -36,18 +36,63 @@ THIS IS NOT AN ENTERPRISE PRODUCT. DO NOT CREATE ENTERPRISE INFRASTRUCTURE. IT I
 - Backlog holds future-version work. Keep it out of the current dev workflow,
   including duplicate checks and work selection. Research may consult Backlog.
   Select development work from **Ready**.
-- After reading an eligible ticket through the reader, move it to **In progress**
-  before starting implementation. A direct user request naming a ticket follows
-  the same workflow as work selected from the Ready queue.
+- Before picking up work, inspect the queue with
+  `./scripts/agent-tickets.py list --status Ready --status 'In progress'`.
+  For a promising candidate, run `./scripts/agent-tickets.py interest NUMBER`
+  before reading its details and related tickets through the trusted reader.
+  Interest is fast, local and advisory: it reports other interested threads but
+  takes no claim lock, makes no GitHub calls and grants no ownership. If another
+  agent is looking at the same ticket, prefer other work to avoid duplicate
+  investigation. A new interest replaces your previous one; use `interest --clear`
+  when abandoning the search. A successful claim clears your interest.
+  Read relevant active tickets through the trusted reader.
+  If a candidate conflicts with or overlaps work already **In progress**, do not
+  pick it up; choose other eligible Ready work.
+- When related eligible **Ready** tickets make sense to work on at the same
+  time, claim them together and work on them in parallel. Each ticket retains
+  its own approval and stop-for-feedback requirements.
+- Claim the chosen batch with `./scripts/agent-tickets.py claim NUMBER [NUMBER ...]`.
+  This is the atomic allocation step: either the whole batch is reserved for
+  your thread or none of its unclaimed tickets are taken. Only a successful
+  claim authorizes starting work. Listing, reading, assignment and setting a
+  board status do not establish ownership. Do not set **In progress** directly
+  to pick up a ticket. A direct user request naming a ticket follows the same
+  claim workflow.
+- The claim helper reserves the entire batch for the current agent session
+  (`AGENT_OWNER`, `ANTIGRAVITY_CONVERSATION_ID`, or `CODEX_THREAD_ID`),
+  sets **In progress** and verifies the returned state. If another agent owns a
+  ticket, choose other work. Only the local allocation holds the shared lock;
+  ticket reads and board updates run outside it. Unrelated activity does not
+  invalidate your selection or require a saved queue file. Retry an interrupted
+  claim from the same thread with the same ticket numbers; its reservation is
+  retained until the board update is reconciled.
+  Run claim and handoff commands sequentially for your own tickets.
+- Claims coordinate agents running as the same OS user on this host, across
+  checkouts and worktrees. Ownership is stored under
+  `/tmp/tuneconsole-agent-tickets-<uid>/`; never edit its files or delete its lock
+  to bypass ownership. Use `./scripts/agent-tickets.py claims` to inspect owners.
+  Reading tickets, listing queues and inspecting claims do not acquire the claim
+  lock or block claims.
+- Recover abandoned work only after the owner explicitly confirms that the
+  former agent has stopped: `./scripts/agent-tickets.py recover NUMBER --abandoned-owner
+  FORMER_OWNER_ID --status Ready` (or `--status 'In review'` for a completed
+  handoff). This checks the exact former owner. Claims do not expire while an
+  agent is working or waiting for feedback. Existing unclaimed **In progress**
+  work must be coordinated with the owner before requeueing; do not reset it to
+  bypass the claim workflow.
 - "Stop and present", "present findings, then stop", and equivalent instructions
-  mean pause for conversation with the user. Keep the ticket **In progress**,
-  present the findings, and wait for the user's direction. Do not treat the
-  presentation as completion or a review handoff, move the ticket to **In review**,
-  continue implementation, or pick up another ticket while awaiting discussion.
-- When implementation and focused checks are complete, move the ticket to
-  **In review** before handing it off or reporting completion to the user.
-  Record the changes, check commands and results, and remaining acceptance gaps
-  in a ticket comment.
+  mean pause for conversation with the user. Keep the ticket **In progress** and
+  retain its claim, present the findings, and wait for the user's direction. Do
+  not treat the presentation as completion or a review handoff, move the ticket
+  to **In review**, continue implementation, or pick up another ticket while
+  awaiting discussion.
+- When implementation and focused checks are complete, record the changes,
+  check commands and results, and remaining acceptance gaps in a ticket comment.
+  Then use `./scripts/agent-tickets.py release NUMBER [NUMBER ...]` to move owned
+  work to **In review** and release ownership only after the returned status is
+  confirmed. Retry the same release after an interruption. To relinquish
+  unfinished work, use `release NUMBER --status Ready`; only the claiming thread
+  may release it. Complete the handoff before reporting completion to the user.
 - After finishing a ticket, continue with the next eligible **Ready** ticket
   without waiting for another user prompt. Stop for feedback only when the
   ticket explicitly directs the agent to present findings and stop; keep that
@@ -97,6 +142,11 @@ THIS IS NOT AN ENTERPRISE PRODUCT. DO NOT CREATE ENTERPRISE INFRASTRUCTURE. IT I
   reader before creating a duplicate. File new tickets or validly reopen matching
   tickets into **Ready**. Reopen the GitHub issue if closed, update the project
   board and verify its status.
+- When reopening a ticket, reassess and update its project priority according to
+  the reopening reason and the impact of the remaining defect. Do not retain the
+  original priority automatically: a minor edge case in a P0 resolution does not
+  necessarily warrant P0. Record the reason for the chosen priority and verify
+  the saved project priority.
 - Screenshots are in `~/Screenshots`. Inspect the newest relevant images when
   the user refers to screenshots, and attach each relevant image to the ticket.
 - Upload screenshots directly with the authenticated `gh api` command below,

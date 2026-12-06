@@ -44,6 +44,6 @@ async def drain_application(ctx, stop, worker_lifecycle, diagnostics, threads, *
     if not drained or not joined or any(thread.is_alive() for thread in threads):
         raise RuntimeError(f"Application shutdown timed out: {ctx.work.active}")
     if (executions := getattr(ctx.work, 'executions', None)) is not None:
-        await asyncio.to_thread(executions.observe)
+        await asyncio.to_thread(executions.observe, force=True)
     if ctx.updater is not None:
         await ctx.updater.close()

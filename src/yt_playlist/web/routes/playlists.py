@@ -1,4 +1,5 @@
 """Playlists tab: browse every playlist, sort, assign user groups, and run bulk actions."""
+import asyncio
 from yt_playlist.core.activity import activity_for
 from yt_playlist.core.action_errors import ActionInputError
 import json
@@ -166,6 +167,18 @@ def build(ctx) -> APIRouter:
         return templates.TemplateResponse(request, "_partials/alternates_results.html", ctx_data,
                                           headers={'X-Alternate-Results': 'true'})
 
+    @router.get("/playlist/{pid}/alternates/duration")
+    def playlist_alternate_duration(pid: int, video_id: str):
+        try:
+            duration = ctx.ops().alternate_duration(pid, video_id)
+        except ActionInputError as exc:
+            return JSONResponse({'validation': exc.code}, status_code=422)
+        except Exception:
+            logger.exception("alternate duration unavailable for %s in playlist %s", video_id, pid)
+            return Response(status_code=503)
+        return JSONResponse({'video_id': video_id, 'duration': duration},
+                            headers={'Cache-Control': 'no-store'})
+
     @router.post("/playlist/{pid}/add-tracks")
     async def playlist_add_tracks(pid: int, request: Request):
         # each selected alternate posts as a "track" field carrying its full track JSON; the optional
@@ -183,8 +196,13 @@ def build(ctx) -> APIRouter:
         from_suggestion = form.get("suggestion") == "1" and len(tracks) == 1 and not after_video_id
         options = {'allow_version_conflict': True} if not from_suggestion and form.get('allow_version_conflict') == '1' else {}
         try:
-            outcome = await activity_for(ctx).to_thread(ctx.library_actions().add_tracks, pid, tracks,
-                                                       after_video_id, suggestion=from_suggestion, **options)
+            # Adding a related song can acquire missing provider metadata.
+            # Keep acquisition on a reader and publish only short saved edits
+            # on the frontend writer, then deliver the queue asynchronously.
+            future = activity_for(ctx).start_worker(ctx.library_actions().add_tracks,
+                args=(pid, tracks, after_video_id), kwargs={'suggestion': from_suggestion, **options},
+                name='add playlist tracks')
+            outcome = await asyncio.shield(asyncio.wrap_future(future))
         except (PlaylistWriteUnconfirmed, PlaylistAddUncertain):
             logger.exception("add-tracks unconfirmed for playlist %s", pid)
             return Response(status_code=503, headers={"HX-Reswap": "none"})

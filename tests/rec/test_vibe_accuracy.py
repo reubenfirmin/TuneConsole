@@ -5,7 +5,6 @@ import pytest
 
 from tests.store_fixture_support import file_consumer_store
 from yt_playlist.core.vibe_accuracy_files import VibeAccuracyFiles
-from yt_playlist.repos import vibe_versions
 from yt_playlist.rec import vibe_accuracy
 
 
@@ -21,29 +20,26 @@ def test_checks_last_two_pre_audio_predictions_against_same_first_sample_and_ret
         songs['outside'] = store.conn.execute(
             "INSERT INTO recordings (identity_key,title,artist) VALUES ('outside','Outside','Artist')"
         ).lastrowid
-        audio = vibe_versions.intern(store.conn, 'audio-v1')
-        audio_new = vibe_versions.intern(store.conn, 'audio-v2')
-        forecast = vibe_versions.intern(store.conn, 'forecast')
 
         def predict(song, generation, score, at, support=1):
             store.conn.execute(
-                'INSERT INTO predictions (recording_id,vibe,score,support,kind,policy_version_id,predicted_at,model_generation) '
-                "VALUES (?,'relax',?,?,'artist',?,?,?)",
-                (songs[song], score, support, forecast, at,
+                'INSERT INTO predictions (recording_id,vibe,score,support,kind,predicted_at,model_generation) '
+                "VALUES (?,'relax',?,?,'artist',?,?)",
+                (songs[song], score, support, at,
                  bytes([generation]) * 32 if generation is not None else None))
 
-        def measure(song, score, at, version=audio, support=1):
+        def measure(song, score, at, support=1):
             store.conn.execute(
-                'INSERT INTO measurements (recording_id,vibe,score,support,source,model_version_id,input_digest,measured_at) '
-                "VALUES (?,'relax',?,?,'audio_measurement',?,?,?)",
-                (songs[song], score, support, version, f'{song}-{version}-{at}', at))
+                'INSERT INTO measurements (recording_id,vibe,score,support,source,input_digest,measured_at) '
+                "VALUES (?,'relax',?,?,'audio_measurement',?,?)",
+                (songs[song], score, support, f'{song}-{at}', at))
 
         predict('paired', 1, .2, 10)
         predict('paired', 2, .4, 20)
         predict('paired', 2, .5, 21)
         predict('paired', 3, .7, 30)
         measure('paired', .8, 40)
-        measure('paired', .1, 50, audio_new)  # Later direct-score version does not replace the first.
+        measure('paired', .1, 50)  # A later measurement does not replace the first holdout.
         predict('paired', 4, .8, 60)  # A forecast after audio cannot enter the holdout.
 
         measure('sampled first', .2, 5)
@@ -60,7 +56,7 @@ def test_checks_last_two_pre_audio_predictions_against_same_first_sample_and_ret
         measure('undated audio', .5, None)
         predict('undated audio', 1, .3, 10)
         predict('undated audio', 2, .4, 20)
-        measure('undated audio', .5, 30, audio_new)
+        measure('undated audio', .5, 30)
         predict('unsupported audio', 1, .3, 10)
         predict('unsupported audio', 2, .4, 20)
         measure('unsupported audio', .5, 30, support=0)
@@ -114,11 +110,10 @@ def test_audio_scores_without_earlier_forecasts_still_make_a_coverage_day(file_c
     store.tracks.upsert_track('unpredicted', 'Unpredicted', 'Artist', None, 60)
     recording = store.conn.execute("SELECT id FROM recordings WHERE identity_key='unpredicted|artist'").fetchone()[0]
     with store.conn:
-        audio = vibe_versions.intern(store.conn, 'audio-v1')
         store.conn.execute(
-            "INSERT INTO measurements(recording_id,vibe,score,support,source,model_version_id,input_digest,measured_at) "
-            "VALUES (?,'concentrate',.6,1,'audio_measurement',?,'direct-score',86400)",
-            (recording, audio))
+            "INSERT INTO measurements(recording_id,vibe,score,support,source,input_digest,measured_at) "
+            "VALUES (?,'concentrate',.6,1,'audio_measurement','direct-score',86400)",
+            (recording,))
     vibe_accuracy.prepare(store)
     view = vibe_accuracy.history(store.vibe_models.accuracy, 'concentrate')
     assert view['total'] == 0 and view['eligible_total'] == 1

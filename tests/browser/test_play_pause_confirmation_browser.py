@@ -28,7 +28,9 @@ def playback_bridge(monkeypatch, request, playwright):
 
         monkeypatch.setattr(playwright.chromium, "launch_persistent_context", restricted_launch)
     h = request.getfixturevalue("installed_bridge")
-    h.eventually(lambda: h.bridge.playback_confirmation)
+    # Connection admits one-way commands; no extension completion capability
+    # or reply is required before the ordinary controls can dispatch them.
+    h.eventually(lambda: h.bridge.connected)
     return h
 
 

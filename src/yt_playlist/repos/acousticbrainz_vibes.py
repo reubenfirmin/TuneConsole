@@ -34,7 +34,8 @@ def estimate_page(conn, cursor, limit):
     return conn.execute(
         f'WITH page AS (SELECT id AS recording_id,{estimates.COLUMN} FROM recordings '
         f'WHERE id>? AND {estimates.PRESENT} ORDER BY id LIMIT ?) '
-        "SELECT page.recording_id,i.classifiers,e.key AS vibe,e.value->>1 AS inputs_version,e.value->>0 AS score FROM page "
+        f"SELECT page.recording_id,i.classifiers,e.key AS vibe,{estimates.SCORE} AS score,"
+        "e.type='array' AS labeled FROM page "
         f'JOIN ({LINKED_CLASSIFIERS}) i USING(recording_id) JOIN json_each(page.{estimates.COLUMN}) e '
         'ORDER BY page.recording_id,e.key', (int(cursor or 0), limit)).fetchall()
 
@@ -53,5 +54,5 @@ def publish(conn, plan):
         if changed.rowcount != 1:
             raise ValueError('AcousticBrainz classifier source changed before publication')
     estimates.remove(conn, plan.deleted_estimates)
-    for recording, vibe, score, version in plan.estimates:
-        estimates.put(conn, recording, vibe, score, version)
+    for recording, vibe, score in plan.estimates:
+        estimates.put(conn, recording, vibe, score)

@@ -13,7 +13,6 @@ import pytest
 from tests.audio_model_support import save_measured_vibe
 from tests.test_audio_vibes import sample
 from yt_playlist.rec import home_vibe
-from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 EXT = Path(__file__).resolve().parents[2] / 'extension'
 
@@ -30,13 +29,12 @@ def vibes_enabled(monkeypatch):
 
 @pytest.fixture
 def sampled_energize_range(store):
-    version = serving_prefix() + 'browser-reference'
     for name, score in (('low', .1), ('high', .2)):
         video = 'energize-reference-' + name
         entry = store.tracks.upsert_track(video, name, 'Reference artist', library=True)
         recording = store.tracks.catalog_subject(entry)['recording_id']
         with store.conn as conn:
-            save_measured_vibe(conn, recording, 'energize', score, version)
+            save_measured_vibe(conn, recording, 'energize', score)
 
 
 def playback_route(route, state):

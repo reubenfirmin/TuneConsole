@@ -3,7 +3,7 @@ from contextlib import closing
 
 import pytest
 
-from tests.audio_model_support import save_measured_vibe
+from tests.vibe_upgrade_support import save_old_measured_vibe
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap, vibe_estimate_refresh
 from yt_playlist.core.store import Store
@@ -26,28 +26,30 @@ def test_normal_upgrade_queues_refresh_once_without_rewinding_work(tmp_path, mon
         with conn.atomic():
             recording = conn.execute("INSERT INTO recordings(identity_key,title,artist) "
                                      "VALUES ('saved-score','Saved song','Artist')").lastrowid
-            save_measured_vibe(conn, recording, 'relax', .8, 'saved-calculation')
+            save_old_measured_vibe(conn, recording, 'relax', .8)
             conn.execute('DELETE FROM rec_vibe_pending WHERE position>0')
             if cursor is not None:
                 conn.execute("INSERT INTO rec_vibe_pending(group_key,cursor) VALUES ('*',?)", (cursor,))
-        before_measurements = list(map(tuple, conn.execute('SELECT * FROM measurements')))
-        before_fits = list(map(tuple, conn.execute('SELECT * FROM vibe_recording_fits')))
+        measurement_fields = 'id,recording_id,vibe,score,support,source,input_digest,measured_at,used_by_model'
+        fit_fields = 'recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance'
+        before_measurements = list(map(tuple, conn.execute(f'SELECT {measurement_fields} FROM measurements')))
+        before_fits = list(map(tuple, conn.execute(f'SELECT {fit_fields} FROM recording_vibes')))
         before_history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
-        before_tables = list(conn.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name"))
+        before_tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
 
         # This is the same schema initialization used by an ordinary app launch.
         store.init_schema()
         pending = dict(conn.execute('SELECT group_key,cursor FROM rec_vibe_pending WHERE position>0'))
         assert pending == ({'*': cursor, '*next': ''} if cursor else {'*': ''})
-        assert list(map(tuple, conn.execute('SELECT * FROM measurements'))) == before_measurements
-        assert list(map(tuple, conn.execute('SELECT * FROM vibe_recording_fits'))) == before_fits
+        assert list(map(tuple, conn.execute(f'SELECT {measurement_fields} FROM measurements'))) == before_measurements
+        assert list(map(tuple, conn.execute(f'SELECT {fit_fields} FROM recording_vibes'))) == before_fits
         upgraded_history = list(map(tuple, conn.execute('SELECT * FROM schema_changes ORDER BY version')))
         assert upgraded_history[:len(before_history)] == before_history
         added = upgraded_history[len(before_history):]
         assert added[0][:2] == (278, vibe_estimate_refresh.NAME)
         assert [(version, name) for version, name, _at in added] == [
             (change.version, change.name) for change in regular.CHANGES[277:]]
-        assert list(conn.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")) == before_tables
+        assert {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == before_tables
 
         # Simulate worker progress before shutting down. Reopen must retain it.
         with conn.atomic():

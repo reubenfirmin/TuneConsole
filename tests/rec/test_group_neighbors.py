@@ -5,7 +5,6 @@ import sqlite3
 import pytest
 
 from yt_playlist.rec import group_neighbors, group_similarity
-from yt_playlist.rec.vibe_score_versions import serving_prefix
 from yt_playlist.repos import graph_gap, recording_neighbor_edges
 from yt_playlist.core.migrations import recording_neighbor_edges as neighbor_schema
 
@@ -41,7 +40,7 @@ def test_missing_evidence_cannot_invent_a_link_and_new_sound_can_connect_areas()
 
 
 def test_current_audio_measurements_connect_tracks_without_provider_sound_fields():
-    version = serving_prefix() + 'measured-test'
+    version = 'ignored-old-fixture-stamp'
     fit = {'cruise': {'score': .7, 'support': 1., 'source': 'audio_measurement',
                       'inputs_version': version}}
     empty = row('a').sound
@@ -57,7 +56,7 @@ def test_measured_only_recording_retrieves_a_measured_peer_in_a_larger_catalog()
     peer = next(index for index in range(1, len(unmeasured))
                 if index not in initial.candidates(0))
     fit = {'cruise': {'score': .7, 'support': 1., 'source': 'audio_measurement',
-                      'inputs_version': serving_prefix() + 'measured-test'}}
+                      'inputs_version': 'ignored-old-fixture-stamp'}}
     measured = list(unmeasured)
     for index in (0, peer):
         measured[index] = group_similarity.likeness_recording(
@@ -158,11 +157,11 @@ def test_remeasurement_keeps_last_link_until_queued_audio_work_settles():
         conn.executescript('''
             CREATE TABLE recordings(id INTEGER PRIMARY KEY,identity_key TEXT,
                                      content_pending_position INTEGER);
-            CREATE TABLE vibe_recording_fits(recording_id INTEGER,source TEXT,inputs_version TEXT);
+            CREATE TABLE recording_vibes(recording_id INTEGER,source TEXT);
             CREATE TABLE sample_attributes(recording_id INTEGER,file_status TEXT);
             INSERT INTO recordings VALUES(1,'a',1),(2,'b',NULL),(3,'c',NULL);
-            INSERT INTO vibe_recording_fits VALUES(1,'audio_measurement','old'),
-                                                   (3,'audio_measurement','old');
+            INSERT INTO recording_vibes VALUES(1,'audio_measurement'),
+                                                   (3,'audio_measurement');
             INSERT INTO sample_attributes VALUES(1,'ready');
         ''')
         neighbor_schema.install(conn, None)

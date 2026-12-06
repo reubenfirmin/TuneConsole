@@ -267,7 +267,6 @@ def create_app(store, client_provider, *, now_fn=time.time,
     asset_version = _AssetVersion()
     templates.env.globals['home_shell_scripts'] = ' '.join(HOME_SHELL_SCRIPTS)
     templates.env.globals["asset_v"] = asset_version
-    templates.env.globals['recording_rating_status'] = store.tracks.recording_rating_status
     templates.context_processors.append(lambda request: {"asset_v": str(asset_version)})
     from yt_playlist.core.features import listening_charts_enabled
     templates.env.globals['listening_charts_enabled'] = listening_charts_enabled()
@@ -383,8 +382,8 @@ def create_app(store, client_provider, *, now_fn=time.time,
         updater = FlatpakUpdater()
     ctx.updater = updater
     ctx.storage_maintenance = StorageMaintenance(store)
-    def maintenance_notice(reader=store):
-        status = ctx.storage_maintenance.status()
+    def maintenance_notice(reader=store, *, include_pending=False):
+        status = ctx.storage_maintenance.status(include_pending=include_pending)
         if not status['banner_message'] and not status['warning'] and (
                 ctx.rec_worker.preparing or ctx.enrich_worker.busy) and not any(
                     reader.rec_proposals.has_proposals(surface) for surface in
@@ -397,7 +396,7 @@ def create_app(store, client_provider, *, now_fn=time.time,
 
     @app.get('/storage-maintenance/status')
     def storage_maintenance_status():
-        status = maintenance_notice()
+        status = maintenance_notice(include_pending=True)
         return {**status, 'auth_labels': [] if status['active'] else list(ctx.auth_expired.values())}
 
     from yt_playlist.web.commands import include_commands

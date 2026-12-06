@@ -12,10 +12,10 @@ work preserves the last usable output.
 | Content fitting | `content_model`: genre/audio vocabulary, normalization and model identity |
 | Committed vector reads | `embedding_vectors`: ordered `VectorSpace` values and guarded discovery re-encoding |
 | Neighbors and graph expansion | `embed`; shared normalization/blending in `vector_math` |
-| Taste | `scoring`, `transient`, `layers`; [listening-choice contract](../../../LISTENING_CHOICES_DESIGN.md) |
+| Taste | `scoring`, `transient`, `layers`; [listening choices](../../../docs/listening-choices.md) |
 | Home cards | `home_cards.HomeCards`: lanes, pools, offers, impressions and audits |
 | Home | `library.home_board_composition` assembles Mix Tape cards live from published ranks and current groups. `home_prepared` prepares only discovery and revisit collections; shared display publications use `controllers.home_outputs` and `repos.home_cache`. |
-| Group mixes | `group_home`, `group_serving`, `group_learning`, `group_viz`; [group contract](../../../ADAPTIVE_TASTE_GROUPS.md) |
+| Group mixes | `group_home`, `group_serving`, `group_learning`, `group_viz`; [music groups](../../../docs/music-groups.md) |
 | Recaps | `trend_statistics`, `recap_metrics`, `recap_details`, `trend_rollups`; composition in `library/trend_composition` |
 | Response metrics | `scorecard`: detached ledger inputs, clustered intervals and experiment eligibility |
 | Model publication | `model_refresh` through persistence owners in one guarded transaction |
@@ -45,7 +45,7 @@ Missing evidence keeps support low, even when the available score is high.
 `group_neighbors` uses this scored-pair interface for the current sparse graph;
 `live_group_worker` uses it for bounded grooming and supported membership changes.
 The initial discovery cut only seeds the flat groups. See the
-[group contract](../../../ADAPTIVE_TASTE_GROUPS.md) for the current workflow.
+[music groups](../../../docs/music-groups.md) for the current workflow.
 The score is a relative engineering prior, not a probability of enjoyment.
 
 ## Radio
@@ -119,7 +119,7 @@ rescoring without audio extraction.
 | Relation | Purpose |
 | --- | --- |
 | `sample_attributes` | Immutable sample-file references |
-| `measurements`, `measurement_samples` | Original scores, exact versions and sampled inputs |
+| `measurements`, `measurement_samples` | Original scores and exact sampled inputs |
 | `predictions`, `provenance_file_writes` | Predictions and verified files identifying original contributors |
 | `recording_vibes` | Selected direct measurements and artist evidence predictions |
 | `rec_musical_links.acousticbrainz_classifiers`, `acousticbrainz_vibe_estimates` | Verified classifier inputs and fitted estimates |
@@ -143,7 +143,7 @@ source mapping and artifact contract. Controllers capture models once, then run
 detached inference independently. Retired correction formats remain available
 only in the historical research tools.
 
-`audio_vibe_arc` owns the ordered-excerpt scoring rules and their version. Each
+`audio_vibe_arc` owns the ordered-excerpt scoring rules. Each
 eligible specialist scores every compatible MusiCNN excerpt embedding, then
 combines the scores in actual song-position order. Independent model sources
 may be combined within one excerpt. Each specialist keeps its native evidence
@@ -157,8 +157,8 @@ Energize and Uplift use the greater of the upper median and final fit, minus a
 quarter of any first-to-last decline, with a lower bound of zero.
 These are adjustable product rules, not validated musical truth or probabilities.
 They describe sampled passages and never interpolate the unheard gaps. Changing
-the policy version queues existing bounded recording preparation and downstream
-prediction refresh while compatible installed scores remain readable.
+these rules takes effect through cyclic recording preparation and downstream
+prediction refresh while installed scores remain readable.
 
 Capture timing remains a heuristic at 30 seconds, halfway and two-thirds, using
 ten-second excerpts. This does not establish a preferred 20/30-second cutoff or
@@ -252,4 +252,4 @@ not current latency guarantees.
 
 See [test commands](../../../tests/README.md),
 [database maintenance](../core/README.md) and the
-[Charts contract](../../../LISTENING_ANALYTICS_DESIGN.md).
+[Charts and listening analytics](../../../docs/listening-analytics.md).

@@ -112,7 +112,7 @@ def test_actual_library_local_track_navigation(page, monkeypatch):
 
 
 def test_actual_library_local_table_legibility(page, monkeypatch):
-    """Independently inspect all actual rows and reach the secondary columns."""
+    """Inspect all actual rows with every column fitting without horizontal scrolling."""
     from yt_playlist.library.local_music import LocalMusic
 
     monkeypatch.setattr(updatecheck, '_raw_version', lambda: '0.0.0.dev0')
@@ -130,7 +130,7 @@ def test_actual_library_local_table_legibility(page, monkeypatch):
             server = uvicorn.Server(uvicorn.Config(app, port=port, log_level='warning'))
             with LiveServer(server, sockets=[sock]):
                 observations = []
-                for width in (1440, 1024):
+                for width in (1440, 1024, 1040, 1200, 1920):
                     page.set_viewport_size({'width': width, 'height': 900})
                     assert page.goto(f'http://127.0.0.1:{port}/playlists').ok
                     toggle = page.get_by_role('button', name='Navigation menu', exact=True)
@@ -143,6 +143,15 @@ def test_actual_library_local_table_legibility(page, monkeypatch):
                     expect(page.get_by_role('heading', name='Local music', exact=True)).to_be_visible()
                     page.wait_for_function('!navigation.transition')
                     table = page.get_by_role('table', name='All local tracks')
+                    card = page.get_by_role('region', name='Track table')
+                    page.evaluate('document.fonts.ready')
+                    assert card.evaluate('element => element.scrollWidth <= element.clientWidth + 1')
+                    assert table.locator('tbody td').evaluate_all('''cells => cells.every(cell => {
+                      const bounds = cell.closest('.local-track-card').getBoundingClientRect();
+                      const rect = cell.getBoundingClientRect();
+                      return rect.left >= bounds.left && rect.right <= bounds.right + 1
+                        && cell.scrollWidth <= cell.clientWidth + 1;
+                    })''')
                     rows = table.locator('tbody tr')
                     assert rows.count() > 1
                     headers = table.locator('thead th').all_text_contents()
@@ -173,6 +182,8 @@ def test_actual_library_local_table_legibility(page, monkeypatch):
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
                     expect(page.locator('main')).to_have_css('opacity', '1')
                     page.screenshot(path=report_file(f'local-legibility-{width}.png'), full_page=True)
+                    rows.last.scroll_into_view_if_needed()
+                    page.screenshot(path=report_file(f'local-legibility-{width}-bottom.png'))
                     row = rows.first
                     row.locator('.col-length').scroll_into_view_if_needed()
                     card = page.get_by_role('region', name='Track table')

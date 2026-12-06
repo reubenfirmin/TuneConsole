@@ -1,4 +1,5 @@
 """Actions used by the single, shared song menu on every regular song surface."""
+import asyncio
 from urllib.parse import urlencode
 
 from yt_playlist.core.activity import activity_for
@@ -130,9 +131,14 @@ def build(ctx):
 
     @router.post("/songs/create-playlist")
     async def create_playlist(body: CreatePlaylist):
+        intent = ctx.bridge.current_playback_intent()
         try:
-            result = await activity_for(ctx).to_thread(ctx.library_actions().create_song,
-                                             body.name, body.song.track())
+            # Source selection and acquisition may be slow. The reader owns
+            # that work; repository finalizers publish short ordered edits.
+            future = activity_for(ctx).start_worker(ctx.library_actions().create_song,
+                args=(body.name, body.song.track()), kwargs={'playback_intent': intent},
+                name='create song playlist')
+            result = await asyncio.shield(asyncio.wrap_future(future))
         except PlaylistAddUncertain as exc:
             return unconfirmed_result(exc, created=True)
         except ActionInputError as exc:
@@ -148,8 +154,9 @@ def build(ctx):
     async def add_song(body: AddSong):
         try:
             options = {'allow_version_conflict': True} if body.allow_version_conflict else {}
-            result = await activity_for(ctx).to_thread(ctx.library_actions().add_song,
-                                             body.playlist_id, body.song.track(), **options)
+            future = activity_for(ctx).start_worker(ctx.library_actions().add_song,
+                args=(body.playlist_id, body.song.track()), kwargs=options, name='add song to playlist')
+            result = await asyncio.shield(asyncio.wrap_future(future))
             if not result.get("already_present") and not result["added"]:
                 raise ActionInputError('song_add_rejected')
         except PlaylistAddUncertain as exc:

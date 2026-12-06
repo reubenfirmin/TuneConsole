@@ -306,9 +306,14 @@ def capture_paths(tmp_path):
     return source, target
 
 
+def playback_inbox_files(queue):
+    paths = [queue.file.sequence, queue.file.version, *queue.file.records.glob('*.json')]
+    return {path.relative_to(queue.path.parent): path.read_bytes() for path in paths}
+
+
 def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
     from tests.library_image.capture import capture
-    from yt_playlist.core import fao, playback_inbox_file, wiki_cache
+    from yt_playlist.core import playback_inbox_file, wiki_cache
     from yt_playlist.library.playback_inbox_composition import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
@@ -326,7 +331,7 @@ def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
         connection.executemany('INSERT INTO notes VALUES (?)', [(str(note),), (str(missing),)])
         connection.execute("CREATE TRIGGER immutable_note BEFORE UPDATE ON notes "
                            "BEGIN SELECT RAISE(ABORT,'immutable'); END")
-    before = source.read_bytes(), queue.path.read_bytes()
+    before = source.read_bytes(), playback_inbox_files(queue)
     with ExitStack() as stack:
         for lock in (notes / '.readers.lock', evidence / '.budget', queue.path.with_suffix('.lock')):
             handle = stack.enter_context(lock.open('a+b'))
@@ -341,13 +346,50 @@ def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
     copied = inbox_for_database(target / 'state.db', 'controlled')
     assert copied.next()['capture_id'] == identity
     assert copied.next()['body'] == {'videoId': 'original'}
-    assert fao.read(copied.path).bytes == fao.read(queue.path).bytes
-    assert before == (source.read_bytes(), queue.path.read_bytes())
+    assert playback_inbox_files(copied) == before[1]
+    assert before == (source.read_bytes(), playback_inbox_files(queue))
     assert copied.path == playback_inbox_file.inbox_path(target / 'state.db')
     assert not wiki_cache.path_for(target / 'state.db').exists()
     assert not list(target.glob('*.sqlite3*'))
     assert report['playback_inbox_rows'] == 1
-    assert report['skipped_files'] == 1
+    assert report['skipped_files'] == 2  # Missing note and onboarding progress.
+
+
+@pytest.mark.parametrize('state', ['complete', 'partial', 'absent'])
+def test_capture_preserves_onboarding_progress(file_backed_store, tmp_path, state):
+    from threading import RLock
+
+    from tests.library_image.capture import capture
+    from yt_playlist.core.onboarding_progress import MAIN_PATH, OnboardingProgress
+
+    progress = file_backed_store.onboarding_progress
+    progress.path.unlink(missing_ok=True)
+    if state == 'complete':
+        progress.record(1000., facts={'total': 37}, unlocked=MAIN_PATH,
+                        setup_complete=True, complete_at=900.)
+    elif state == 'partial':
+        progress.record(1000., facts={'total': 37, 'first_ready': True},
+                        usable=('foundation',), used=('first',))
+    expected = progress.read()
+    source = Path(file_backed_store.conn.execute('PRAGMA database_list').fetchone()[2])
+    before_sql = source.read_bytes()
+    before_progress = progress.path.read_bytes() if progress.path.exists() else None
+    destination = tmp_path / 'captured'
+    destination.mkdir()
+
+    capture(source, destination)
+
+    root = destination / 'state.db.onboarding'
+    assert OnboardingProgress(root, RLock()).read() == expected
+    copied = root / 'progress'
+    if before_progress is None:
+        assert not copied.exists()
+        assert not progress.path.exists()
+    else:
+        assert copied.read_bytes() == before_progress
+        assert progress.path.read_bytes() == before_progress
+    assert source.read_bytes() == before_sql
+    assert progress.read() == expected
 
 
 def test_capture_keeps_wikipedia_cards_for_offline_story_preparation(file_backed_store, tmp_path, monkeypatch):
@@ -539,7 +581,7 @@ def test_capture_expires_superseded_model_provenance(capture_paths):
         before = connection.execute(states).fetchall()
     report = capture(source, target)
     assert report['expired_vibe_predictions'] == 1
-    assert report['skipped_files'] == 0
+    assert report['skipped_files'] == 1  # No saved onboarding progress.
     with closing(sqlite3.connect(source)) as connection:
         assert connection.execute(states).fetchall() == before
     with closing(sqlite3.connect(target / 'state.db')) as connection:
@@ -635,19 +677,33 @@ def test_playback_inbox_snapshot_reads_the_last_published_generation(capture_pat
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)
+    original = playback_inbox_files(queue)
+    publish = fao._PreparedFile.publish
+    interrupted_records = []
 
-    def interrupted(*args):
-        raise OSError('interrupted capture')
+    def interrupted(prepared):
+        if prepared.path.parent == queue.file.records:
+            interrupted_records.append(prepared.path)
+            assert prepared.pending.is_file()
+            raise OSError('interrupted capture')
+        return publish(prepared)
 
     with monkeypatch.context() as patch:
         patch.setattr(fao._PreparedFile, 'publish', interrupted)
         with pytest.raises(OSError, match='interrupted capture'):
             queue.capture('player', 1, {'videoId': 'interrupted'}, 2)
-    before = queue.path.read_bytes()
+    assert len(interrupted_records) == 1
+    assert fao.read(queue.file.sequence).bytes == b'2'
+    before = source.read_bytes(), playback_inbox_files(queue)
+    assert {name: data for name, data in before[1].items() if name != Path('sequence')} == {
+        name: data for name, data in original.items() if name != Path('sequence')}
     report = capture(source, target)
     copied = inbox_for_database(target / 'state.db', 'controlled')
     assert report['playback_inbox_rows'] == copied.pending() == 1
     assert copied.next()['capture_id'] == identity
     assert copied.next()['body'] == {'videoId': 'original'}
+    assert playback_inbox_files(copied) == before[1]
     copied.acknowledge(identity)
-    assert queue.path.read_bytes() == before
+    assert copied.pending() == 0
+    assert copied.next() is None
+    assert before == (source.read_bytes(), playback_inbox_files(queue))

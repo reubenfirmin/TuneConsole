@@ -1,6 +1,4 @@
 """Current fitted estimates on recordings, independent of their selected Vibe fits."""
-import json
-
 from . import acousticbrainz_vibe_schema as schema
 from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE
 
@@ -14,23 +12,24 @@ DECLARATION = (
     f"AND json_remove({COLUMN},{','.join(repr('$.' + vibe) for vibe in VIBES)})='{{}}')"
 )
 VERIFIED_MATCH = schema._verified_match(f' INDEXED BY {schema.MATCH_INDEX}')
+SCORE = "CASE e.type WHEN 'array' THEN e.value->>0 ELSE e.value END"
 VIEW = f"""CREATE VIEW {schema.SERVED} AS
-    SELECT {schema.FIT_COLUMNS} FROM vibe_recording_fits WHERE source NOT IN ('provider_measurement','heuristic')
+    SELECT {schema.FIT_COLUMNS} FROM recording_vibes WHERE source NOT IN ('provider_measurement','heuristic')
     UNION ALL
-    SELECT r.id AS recording_id,e.key,e.value->>0,1.0,'{ACOUSTICBRAINZ_ESTIMATE}',NULL,NULL,
-           e.value->>1,NULL,NULL,NULL,NULL
+    SELECT r.id AS recording_id,e.key,{SCORE},1.0,'{ACOUSTICBRAINZ_ESTIMATE}',NULL,NULL,
+           NULL,NULL,NULL,NULL
     FROM ({schema.LINKED_CLASSIFIERS}) i JOIN recordings r ON r.id=i.recording_id
     JOIN json_each(r.{COLUMN}) e
     WHERE r.{PRESENT} AND {VERIFIED_MATCH}"""
 
 
-def put(conn, recording, vibe, score, version, *, existing=False):
-    if vibe not in VIBES or not 0 <= score <= 1 or not isinstance(version, str):
+def put(conn, recording, vibe, score, *, existing=False):
+    if vibe not in VIBES or not 0 <= score <= 1:
         raise ValueError('Invalid AcousticBrainz estimate')
     path = '$.' + vibe
     clause = f' AND json_type({COLUMN},?) IS NOT NULL' if existing else ''
-    parameters = (path, json.dumps((score, version)), recording, *((path,) if existing else ()))
-    result = conn.execute(f'UPDATE recordings SET {COLUMN}=json_set({COLUMN},?,json(?)) WHERE id=?' + clause,
+    parameters = (path, score, recording, *((path,) if existing else ()))
+    result = conn.execute(f'UPDATE recordings SET {COLUMN}=json_set({COLUMN},?,?) WHERE id=?' + clause,
                           parameters)
     if not existing and result.rowcount != 1:
         raise ValueError('AcousticBrainz estimate has no recording')

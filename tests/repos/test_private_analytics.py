@@ -132,9 +132,11 @@ def test_slow_analytics_do_not_block_foreground_writes(library, monkeypatch, rep
             release.set()
         assert isinstance(pending.result(5), (dict, list, tuple, set))
     assert not timed_out
-    assert len(connections) == 1
-    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-        connections[0].execute('SELECT 1')
+    # Presentation may read once more after the query; no reader outlives its call.
+    assert 1 <= len(connections) <= 2
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connection.execute('SELECT 1')
     assert store.settings.get_setting('foreground') == 'saved'
 
 
@@ -175,9 +177,15 @@ def test_chart_sections_allow_commits_between_queries(library, monkeypatch, char
         result = original(reader, dimension, periods, playlist_sessions)
         if not changed:
             changed.append(True)
-            store.tracks.upsert_track('late', 'Later', 'Later artist', None, 180)
-            store.history.record_history_plays(account, 86400,
-                [identity_key('Later', 'Later artist')], source_timezone='UTC')
+
+            def commit():
+                store.tracks.upsert_track('late', 'Later', 'Later artist', None, 180)
+                store.history.record_history_plays(account, 86400,
+                    [identity_key('Later', 'Later artist')], source_timezone='UTC')
+
+            # The request thread holds the read role; another writer commits.
+            with ThreadPoolExecutor(1) as writer:
+                writer.submit(commit).result(5)
         return result
 
     monkeypatch.setattr(AnalyticsQueries, 'ticker', staticmethod(ticker))
@@ -202,7 +210,8 @@ def test_artist_report_reads_current_saved_flags_after_song_query(library, monke
         result = original(reader, *args, **kwargs)
         if not changed:
             changed.append(True)
-            store.collection.remove_saved_album('B')
+            with ThreadPoolExecutor(1) as writer:
+                writer.submit(store.collection.remove_saved_album, 'B').result(5)
         return result
 
     monkeypatch.setattr(ChartsRepo, 'artist_songs', songs)

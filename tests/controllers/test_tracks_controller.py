@@ -89,7 +89,7 @@ def test_known_duration_requires_exact_text_and_uses_longest_video(tracks):
     ('sync', 10, 'DISLIKE', None, False),
     ('sync', 11, 'LIKE', ('LIKE', 'api', 10), False),
     ('sync', 11, 'INDIFFERENT', ('INDIFFERENT', 'sync', 11), False),
-    ('action', 10, 'DISLIKE', ('DISLIKE', 'action', 10), False),
+    ('action', 10, 'DISLIKE', ('DISLIKE', 'action', 10), True),
     ('api', 9, 'DISLIKE', None, False),
     ('api', 10, 'DISLIKE', ('DISLIKE', 'api', 10), True),
     ('api', 11, 'LIKE', ('LIKE', 'api', 11), False),
@@ -144,7 +144,7 @@ def test_combined_ratings_keep_dislike_precedence_and_earliest_action(tracks):
 
 
 @pytest.mark.parametrize(('source', 'at', 'unban_at', 'expected'), [
-    ('sync', 30, 10, 'INDIFFERENT'), ('action', 30, 10, 'INDIFFERENT'),
+    ('sync', 30, 10, 'INDIFFERENT'), ('action', 30, 10, 'DISLIKE'), ('action', 10, 10, 'INDIFFERENT'),
     ('api', 10, 10, 'INDIFFERENT'), ('api', 11, 10, 'DISLIKE'),
     ('api', 10, None, 'DISLIKE'), ('sync', 10, None, 'INDIFFERENT'),
 ])

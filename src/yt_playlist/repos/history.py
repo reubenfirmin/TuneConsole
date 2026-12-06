@@ -272,9 +272,9 @@ class HistoryRepo(Repo):
         return bool(self.conn.execute(
             "SELECT EXISTS(SELECT 1 FROM quarantined_playlists q "
             "JOIN playlist_scopes s ON s.id=q.playlist_scope_id WHERE q.name=? "
-            "AND (s.provider_playlist_id=? OR 'RDAMPL' || s.provider_playlist_id=?) "
+            "AND (s.provider_playlist_id=? OR 'RDAMPL' || s.provider_playlist_id=? OR s.id=?) "
             "AND (s.account_id IS NULL OR s.account_id=?))",
-            (group, playlist_ytm_id, playlist_ytm_id, account_id)).fetchone()[0])
+            (group, playlist_ytm_id, playlist_ytm_id, playlist_ytm_id, account_id)).fetchone()[0])
 
     @snapshot_read
     def subject_facts(self, key, video):

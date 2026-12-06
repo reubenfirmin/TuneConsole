@@ -97,6 +97,18 @@ def test_delete_then_action_log_undo_keeps_local_source_choice(
     from tests.test_playlist_mirroring import _local
     from tests.test_playlist_delete_undo import _choices
 
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    destination = Path(pytestconfig.getoption('--output'))
+    destination.mkdir(parents=True, exist_ok=True)
+    page.clock.install()
+
+    def settled_capture(name):
+        page.clock.fast_forward(1000)
+        page.wait_for_function('''() => document.getAnimations().every(animation =>
+            animation.effect.getComputedTiming().iterations === Infinity ||
+            animation.playState === 'finished' || animation.playState === 'idle')''')
+        _capture(page, destination / name)
+
     local = _local(store, tmp_path)
     if mirrored:
         playlist = next(item for item in store.playlists.get_playlists() if item.title == 'Beta')
@@ -107,7 +119,13 @@ def test_delete_then_action_log_undo_keeps_local_source_choice(
         pid = store.playlists.create_device_playlist('Local saved songs', [(*local, 'local', local[0])])
         playlist = store.playlists.get_playlist(pid)
     expected = _choices(store, playlist.id)
-    page.goto(f'{live_pl_app}/playlists')
+    page.goto(live_pl_app)
+    welcome = page.get_by_role('dialog', name='A better way to listen to music.')
+    expect(welcome).to_be_visible()
+    welcome.get_by_role('button', name='Explore my festival', exact=True).click()
+    expect(welcome).not_to_be_visible()
+    page.get_by_role('navigation').get_by_role('link', name='Playlists', exact=True).click()
+    expect(page.get_by_role('heading', name='Playlists', exact=True)).to_be_visible()
     _select(page, playlist.title)
     page.get_by_role('button', name='Delete', exact=True).click()
     expect(page.get_by_role('link', name=playlist.title, exact=True)).to_have_count(0)
@@ -122,9 +140,14 @@ def test_delete_then_action_log_undo_keeps_local_source_choice(
     assert len(actions) == 1
     action = actions[0]
     assert store.playlists.get_playlist(playlist.id) is None
-    page.goto(f'{live_pl_app}/actions')
+    page.get_by_role('button', name='Tools', exact=True).click()
+    expect(page.get_by_role('link', name='Audit', exact=True)).to_be_visible()
+    settled_capture(f'delete-undo-tools-{mirrored}.png')
+    page.get_by_role('link', name='Audit', exact=True).click()
+    page.get_by_role('link', name='Action Log', exact=True).click()
     undo = page.locator(f'form[action="/undo/{action.id}"]').get_by_role('button', name='Undo', exact=True)
     expect(undo).to_be_visible()
+    settled_capture(f'delete-undo-action-log-{mirrored}.png')
     with page.expect_response(lambda response: response.url.endswith(f'/undo/{action.id}')
                               and response.request.method == 'POST'):
         undo.click()
@@ -135,9 +158,7 @@ def test_delete_then_action_log_undo_keeps_local_source_choice(
     page.goto(f'{live_pl_app}/playlist/{restored.id}')
     expect(page.get_by_role('heading', name=playlist.title, exact=True)).to_be_visible()
     expect(page.get_by_role('link', name='local-only', exact=True).first).to_be_visible()
-    destination = Path(pytestconfig.getoption('--output'))
-    destination.mkdir(parents=True, exist_ok=True)
-    page.screenshot(path=destination / f'delete-undo-mirrored-{mirrored}.png', full_page=True)
+    settled_capture(f'delete-undo-mirrored-{mirrored}.png')
 
 
 def test_failed_youtube_delete_card_retries_from_home(live_pl_app, page, store, monkeypatch, action_evidence):

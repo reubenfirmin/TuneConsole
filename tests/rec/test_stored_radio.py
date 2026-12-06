@@ -614,7 +614,7 @@ def test_empty_radio_offer_can_become_a_single_real_measured_choice(radio):
     from yt_playlist.web.radio_listening import RadioListening
 
     store, _, _, _ = radio
-    listening = RadioListening(store, None, None, None, lambda: 10)
+    listening = RadioListening(store, None, None, lambda: 10)
     for index in range(260):
         mark_video_unavailable(store, f'fresh-video-{index}', now=10)
     empty = RadioCandidates(store, 10)

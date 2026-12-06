@@ -35,11 +35,8 @@ function playerStatus() {
     resumeMode: null,
     timing: {position: null, duration: null},
     metadataOverrides: {},
-    pendingRating: null,
-    ratingSequence: 0,
     ratingTail: null,
     ratingRead: null,
-    confirmedRatings: {},
     skipping: false,
     toggling: false,
     albumArtworkAvailable: false,
@@ -85,13 +82,13 @@ function playerStatus() {
     refreshLike() {
       if (this.statusPending || !this.nowPlaying) return;
       const recordingId = this.mixedEntry?.recordingId;
-      const key = recordingId ? 'recording:' + recordingId : this.nowPlaying.video_id;
       // Either the incoming HTML or the persistent player can predate a saved
       // rating. Read it again after navigation rather than broadcasting a cache
       // over fresh HTML or losing a confirmed click made while that HTML loaded.
       // A local pending choice stays visible until its existing write settles.
-      if (this.pendingRating?.key === key) this.publishLike();
-      else if (recordingId) this.loadQueueRating(recordingId, key);
+      if (window.tcRatings.pending({recordingId: this.nowPlaying.recording_id,
+          videoId: this.nowPlaying.video_id})) this.publishLike();
+      else if (recordingId) this.loadQueueRating(recordingId);
       else window.playbackStatus.refresh();
     },
     updateMetadata(detail) {
@@ -130,24 +127,14 @@ function playerStatus() {
       this.statusPending = !live && !!lastKnown;
       this.resumeMode = live || lastKnown ? null : paused ? 'player' : player ? 'radio' : null;
       const next = player ? { ...player } : null;
-      if (next) next.likeStatus = window.tcRatings.pending({recordingId: next.recording_id,
-        videoId: next.video_id}) || next.likeStatus;
+      if (next) {
+        const subject = {recordingId: next.recording_id, videoId: next.video_id};
+        if (!this.statusPending) window.tcRatings.observe(subject, next.likeStatus, d.ratingVersion ?? 0);
+        next.likeStatus = window.tcRatings.current(subject) || next.likeStatus;
+      }
       if (next?.resume_unverified) next.paused = true;
       if (next) Object.assign(next, this.metadataOverrides['recording:' + next.recording_id] ||
         this.metadataOverrides[next.video_id]);
-      if (next && !this.statusPending && !this.pendingRating) this.confirmedRatings[next.video_id] = next.likeStatus;
-      const pending = this.pendingRating;
-      if (pending) {
-        if (!this.connected || !next || next.video_id !== pending.videoId ||
-            (!this.statusPending && pending.settled &&
-             (next.likeStatus === pending.likeStatus || Date.now() >= pending.expires))) {
-          this.pendingRating = null;
-        } else {
-          // A status request can finish before the rating API write. Keep both hearts on the
-          // requested state until the backend confirms it, with a bounded wait.
-          next.likeStatus = pending.likeStatus;
-        }
-      }
       this.nowPlaying = next;
       this.applyProgress(window.playbackStatus.progress());
       this.setFavicon(live?.paused === false && !!live.video_id);
@@ -178,18 +165,15 @@ function playerStatus() {
       } else if (paused && Number.isFinite(position) && this.timing.position !== position) {
         this.timing = {...this.timing, position};
       }
-      const ratingKey = entry.recordingId ? 'recording:' + entry.recordingId : entry.videoId;
-      const pendingRating = this.pendingRating;
       this.nowPlaying = {title: entry.title, artist: entry.artist, thumbnail: entry.thumbnail,
         recording_id: entry.recordingId, video_id: entry.videoId, paused: paused ?? !!failed,
         source: entry.radio ? {kind: 'radio', title: 'On Air', url: '/#radio'} : entry.playbackContext || null,
-        likeStatus: pendingRating && pendingRating.key === ratingKey ? pendingRating.likeStatus :
-          (ratingKey && this.confirmedRatings[ratingKey]) || 'INDIFFERENT'};
+        likeStatus: window.tcRatings.current(entry) || 'INDIFFERENT'};
       if (entry.videoId) this.applyProgress(window.playbackStatus.progress());
-      if (changedTrack && entry.recordingId) this.loadQueueRating(entry.recordingId, ratingKey);
+      if (changedTrack && entry.recordingId) this.loadQueueRating(entry.recordingId);
     },
-    async loadQueueRating(recordingId, key) {
-      const sequence = this.ratingSequence;
+    async loadQueueRating(recordingId) {
+      const version = window.tcRatings.version();
       this.ratingRead?.abort();
       const request = this.ratingRead = new AbortController();
       try {
@@ -199,11 +183,10 @@ function playerStatus() {
         if (!response.ok) return;
         const result = await response.json();
         if (request.signal.aborted || this.ratingRead !== request ||
-            this.mixedEntry?.recordingId !== recordingId || this.pendingRating?.key === key ||
-            this.ratingSequence !== sequence) return;
-        this.confirmedRatings[key] = result.status;
-        this.nowPlaying.likeStatus = result.status;
-        this.publishLike();
+            this.mixedEntry?.recordingId !== recordingId) return;
+        const subject = {recordingId, videoId: this.nowPlaying.video_id};
+        window.tcRatings.observe(subject, result.status, version);
+        this.nowPlaying.likeStatus = window.tcRatings.current(subject) || this.nowPlaying.likeStatus;
       } catch (error) {
         if (!request.signal.aborted) console.debug('Track rating unavailable', error);
       } finally {
@@ -211,8 +194,9 @@ function playerStatus() {
       }
     },
     ratingChanged(detail) {
-      if (this.nowPlaying && (detail.recordingId && detail.recordingId === this.nowPlaying.recording_id ||
-          detail.videoId && detail.videoId === this.nowPlaying.video_id)) {
+      if (this.nowPlaying && (detail.recordingId && this.nowPlaying.recording_id
+          ? detail.recordingId === this.nowPlaying.recording_id
+          : detail.videoId && detail.videoId === this.nowPlaying.video_id)) {
         this.nowPlaying.likeStatus = detail.likeStatus;
       }
     },
@@ -225,22 +209,17 @@ function playerStatus() {
       const entry = this.mixedEntry || (queued?.source === 'youtube' && queued.videoId === videoId &&
         queued.recordingId && queued.recordingId === this.nowPlaying.recording_id ? queued : null);
       const recordingId = entry?.recordingId || this.nowPlaying.recording_id;
-      const key = recordingId ? 'recording:' + recordingId : videoId;
-      if (!(key in this.confirmedRatings)) this.confirmedRatings[key] = previous;
-      const sequence = ++this.ratingSequence;
       this.nowPlaying.likeStatus = desiredStatus || (previous === want ? 'INDIFFERENT' : want);
       const likeStatus = this.nowPlaying.likeStatus;
       const advancing = likeStatus === 'DISLIKE';
       if (advancing) this.skipping = true;
-      this.pendingRating = { sequence, key, videoId, likeStatus: this.nowPlaying.likeStatus,
-                             settled: false, expires: Date.now() + 10000 };
-      this.publishLike();
       const task = window.tcRatings.enqueue({recordingId, videoId, likeStatus,
           advance: !entry, listeningChoice: entry?.listeningChoice || ''})
         .then(ok => {
           if (ok) {
-            this.confirmedRatings[key] = likeStatus;
-            if (this.mixedEntry && this.pendingRating?.sequence === sequence) this.pendingRating = null;
+            if (this.nowPlaying && (recordingId ? this.nowPlaying.recording_id === recordingId :
+                this.nowPlaying.video_id === videoId))
+              this.nowPlaying.likeStatus = window.tcRatings.current({recordingId, videoId}) || likeStatus;
             if (entry && advancing &&
                 (this.mixedEntry === entry || window.playbackController?.state?.()?.entry === entry) &&
                 this.nowPlaying?.video_id === videoId)
@@ -248,10 +227,6 @@ function playerStatus() {
             if (window.tvPlaybackControls?.active()) window.tvPlaybackControls.rated(videoId, likeStatus);
           }
         }).finally(() => {
-          if (this.pendingRating?.sequence === sequence) {
-            this.pendingRating.settled = true;
-            this.pendingRating.expires = Date.now() + 10000;
-          }
           if (advancing) this.skipping = false;
           window.playbackStatus.refresh();
           if (this.ratingTail === task) this.ratingTail = null;

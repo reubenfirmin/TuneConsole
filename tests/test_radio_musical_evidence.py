@@ -5,9 +5,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tests.radio_session_support import poc  # noqa: F401 - shared fixture
+from tests.radio_session_support import poc, wait_for_preparation  # noqa: F401 - shared fixture
 from yt_playlist.rec import musical_character, musical_profiles
-from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 
 @pytest.mark.parametrize('profile', [None, {}, {'vibes': {'fits': {'energize': {}}}}])
@@ -41,7 +40,6 @@ def test_seed_and_direction_measurement_preserve_profile_provenance_and_unknowns
     from yt_playlist.web import radio_session
     controller, _remote, _frames, _workers, pool = poc
     profile = musical_character.compact({**musical_profiles.resolve([]), 'vibes': {
-        'inputs_version': serving_prefix() + 'radio-test',
         'intensity_fits': {'energize': {'score': .9, 'support': .8, 'source': 'audio_measurement'}},
     }})
     for track in pool[::2]:
@@ -58,6 +56,7 @@ def test_seed_and_direction_measurement_preserve_profile_provenance_and_unknowns
     controller.listening.seed_offer(candidates)
     assert menus[-1]['radio']['tuning']['energy'] == .9
     assert controller.start()['ok']
+    wait_for_preparation(controller)
     session = controller.session
     controller.listening.seen(session, session.directions.menu_id)
     assert menus[-1]['radio']['musical_policy'] == musical_character.VERSION

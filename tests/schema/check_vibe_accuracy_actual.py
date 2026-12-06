@@ -48,12 +48,11 @@ def test_accuracy_finishes_and_ignores_unrelated_writes():
             "SELECT r.id FROM recordings r WHERE NOT EXISTS (SELECT 1 FROM measurements m "
             "WHERE m.recording_id=r.id AND m.vibe='relax' AND m.source='audio_measurement') "
             'ORDER BY r.id LIMIT 1').fetchone()[0]
-        version = store.conn.execute('SELECT id FROM vibe_versions ORDER BY id LIMIT 1').fetchone()[0]
         with sqlite3.connect(path) as other:
             other.execute('INSERT INTO measurements '
-                          '(recording_id,vibe,score,support,source,model_version_id,input_digest,measured_at) '
-                          "VALUES (?,'relax',.5,1,'audio_measurement',?,?,?)",
-                          (recording, version, 'review-1771-new-audio', time()))
+                          '(recording_id,vibe,score,support,source,input_digest,measured_at) '
+                          "VALUES (?,'relax',.5,1,'audio_measurement',?,?)",
+                          (recording, 'review-1771-new-audio', time()))
         assert store.vibe_predictions.repository.accuracy_revision() != settled_revision
         start, cpu = perf_counter(), thread_time()
         changed = vibe_accuracy.prepare(store, state)

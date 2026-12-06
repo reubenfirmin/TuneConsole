@@ -364,6 +364,14 @@ def _add(conn, recording, kind, target, value, status, evidence, change, now, *,
         if source != 'user' and (previous['source'] == 'user' or
                                  (previous['status'] != 'candidate' and previous['source'] != source)):
             return False
+        if (refreshed_youtube_evidence and kind == 'version_group'
+                and previous['source'] == 'youtube_album_track' and previous['status'] == status):
+            conn.execute('''
+                UPDATE recording_relationships
+                SET evidence=?, matcher_version=?, observed_at=?, change_id=?
+                WHERE id=?
+            ''', (serialized_evidence, matcher_version, now, change, previous['id']))
+            return status == 'accepted'
     conn.execute(f'''
         INSERT INTO recording_relationships(recording_id,kind,{target},status,source,evidence,
                                             matcher_version,observed_at,change_id,previous_id)
@@ -375,6 +383,51 @@ def _add(conn, recording, kind, target, value, status, evidence, change, now, *,
                               removed_source=previous['source'] if previous else source, added_source=source)
     affects_groups = kind in ('version_group', 'component_of', *WHOLE_RECORDING_KINDS)
     return affects_groups and (status == 'accepted' or bool(previous and previous['status'] == 'accepted'))
+
+
+def prune_superseded_youtube_version_groups(conn):
+    """Remove superseded automated youtube_album_track version-group revisions.
+
+    Preserves all current rows, all user edits and their immediate undo
+    predecessors, and all MusicBrainz relationship chains.
+    """
+    rows = conn.execute('''
+        SELECT id, kind, source, previous_id
+        FROM recording_relationships
+    ''').fetchall()
+    by_id = {row['id']: row for row in rows}
+    child_of = {row['previous_id']: row for row in rows if row['previous_id'] is not None}
+    prune_ids = {
+        row['id'] for row in rows
+        if row['kind'] == 'version_group' and row['source'] == 'youtube_album_track'
+        and (child := child_of.get(row['id'])) is not None
+        and child['kind'] == 'version_group' and child['source'] == 'youtube_album_track'
+    }
+    if not prune_ids:
+        return 0
+    relink = []
+    for row in rows:
+        if row['id'] in prune_ids or row['previous_id'] not in prune_ids:
+            continue
+        ancestor = row['previous_id']
+        while ancestor in prune_ids:
+            ancestor = by_id[ancestor]['previous_id']
+        relink.append((ancestor, row['id']))
+    deferred = conn.execute('PRAGMA defer_foreign_keys').fetchone()[0]
+    conn.execute('PRAGMA defer_foreign_keys=ON')
+    try:
+        ordered = sorted(prune_ids)
+        for start in range(0, len(ordered), 500):
+            batch = ordered[start:start + 500]
+            marks = ','.join('?' for _ in batch)
+            conn.execute(f'DELETE FROM recording_relationships WHERE id IN ({marks})', batch)
+        if relink:
+            conn.executemany('UPDATE recording_relationships SET previous_id=? WHERE id=?', relink)
+        if conn.execute('PRAGMA foreign_key_check(recording_relationships)').fetchone():
+            raise RuntimeError('Foreign-key check failed after pruning superseded youtube_album_track rows')
+    finally:
+        conn.execute('PRAGMA defer_foreign_keys=' + str(int(deferred)))
+    return len(prune_ids)
 
 
 def _groups(conn, recording):
@@ -752,7 +805,7 @@ def accept_confirmed_musicbrainz_work(conn, recording, now):
 
 
 def accept_supported_work(conn, recording, candidate, now):
-    """Accept a song-level work corroborated by official source metadata.
+    """Accept a song-level work corroborated by attributable source metadata.
 
     The candidate MusicBrainz recording IDs remain candidates. This operation
     never authorizes exact-source substitution or recording reassociation.
@@ -793,7 +846,7 @@ def accept_supported_work(conn, recording, candidate, now):
             and (membership['source'] != 'musicbrainz'
                  or membership['matcher_version'] not in SUPPORTED_WORK_MATCHERS)):
         return False
-    evidence = {**candidate, 'binding': 'Official source metadata corroborates the composition',
+    evidence = {**candidate, 'binding': 'Source metadata corroborates the composition',
                 'exact_recording': 'unresolved'}
     change = uuid4().hex
     changed = _add(conn, recording, 'performance_of', 'work_id', work, 'accepted', evidence,

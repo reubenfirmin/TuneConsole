@@ -264,7 +264,9 @@ def test_midnight_sample_is_split_and_radio_context_is_durable(store):
 def test_confirmed_action_history_survives_clear_and_native_or_sync_state_is_not_an_action(store):
     iid=seed(store)
     ratings.record_observations(store,iid,{'va':'LIKE'},source='sync',now=NOW-500)
-    ratings.record_observations(store,iid,{'vb':'LIKE'},source='action',now=NOW-400)
+    assert live_plays.handle_play_event(SimpleNamespace(store=store),
+        {'videoId': 'vb', 'title': 'B', 'artist': 'A', 'likeStatus': 'LIKE'}, NOW-400)
+    assert drain(store)
     ratings.record_confirmed(store,iid,'va','DISLIKE',NOW-300)
     ratings.record_confirmed(store,iid,'va','INDIFFERENT',NOW-200)
     ratings.record_confirmed(store,iid,'va','LIKE',NOW-100)

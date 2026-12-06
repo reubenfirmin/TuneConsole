@@ -5,7 +5,8 @@ from fastapi.testclient import TestClient
 
 from tests.quiet_validation_support import DIAGNOSTIC, prepare_quiet_actions
 from tests.test_song_actions import SONG
-from tests.test_playlist_mirroring import MirrorClient
+from tests.test_playlist_mirroring import MirrorClient, settle_mirror
+from yt_playlist.library import rating_actions
 
 
 def _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, caplog):
@@ -14,7 +15,7 @@ def _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, cap
 
     store, mirror = case['store'], MirrorClient()
     case['clients'][case['main_id']] = mirror
-    create, reconcile = mirror.create_playlist, store.playlists.reconcile_mirror
+    create = mirror.create_playlist
     calls = []
 
     def fail_create(*args, **kwargs):
@@ -44,7 +45,7 @@ def _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, cap
     assert calls == ['create_playlist'] and mirror.creations == int(after)
     # A marked playlist can be adopted after a lost response. An unobserved
     # outcome remains pending; absence of a result does not authorize replay.
-    assert reconcile(playlist, case['clients']) == ('confirmed' if after else 'pending_create')
+    assert settle_mirror(store.playlists, playlist, case['clients']) == ('confirmed' if after else 'pending_create')
     assert mirror.creations == int(after)
     if after:
         assert len(mirror.playlists) == 1
@@ -59,23 +60,30 @@ def quiet_actions(store, monkeypatch):
 
 
 @pytest.mark.parametrize('kind,after', [('value', False), ('json', True)])
-def test_rating_provider_error_is_quiet_without_local_confirmation(quiet_actions, kind, after, caplog):
-    case, provider = quiet_actions, quiet_actions['main']
+def test_rating_provider_error_keeps_the_local_rating_and_retries_delivery_quietly(quiet_actions, kind, after, caplog):
+    case, provider, store = quiet_actions, quiet_actions['main'], quiet_actions['store']
     provider.fault, provider.kind, provider.after = 'rate_song', kind, after
-    before = case['store'].tracks.item_rating(case['main_id'], 'owned-song')
     response = case['http'].post('/track/like', data={'video_id': 'owned-song', 'on': '1'})
-    assert response.status_code == 503 and response.content == b''
-    assert response.headers['hx-reswap'] == 'none'
+    # The click is saved locally and answered without waiting for the provider.
+    assert response.status_code == 200 and response.json()['status'] == 'LIKE'
+    assert DIAGNOSTIC not in response.text
+    assert store.tracks.item_rating(case['main_id'], 'owned-song')['status'] == 'LIKE'
+    assert provider.calls == []
+    # A delivery turn logs the provider fault and retains the rating for the next turn.
+    assert rating_actions.deliver(store, case['clients']) == 0
     assert DIAGNOSTIC in caplog.text
-    assert case['store'].tracks.item_rating(case['main_id'], 'owned-song') == before
-    assert provider.calls == ['rate_song'] * 3  # Existing bounded backend attempts, no UI replay.
-    assert provider.rated == ([('owned-song', 'LIKE')] * 3 if after else [])
+    attempted = len(provider.calls)
+    assert attempted and set(provider.calls) == {'rate_song'}
+    assert bool(provider.rated) == after
+    assert store.tracks.item_rating(case['main_id'], 'owned-song')['status'] == 'LIKE'
     assert case['http'].get(f"/playlist/{case['source']}").status_code == 200
-    assert provider.calls == ['rate_song'] * 3
+    assert len(provider.calls) == attempted
     provider.fault = None
-    assert case['http'].post('/track/like', data={'video_id': 'owned-song', 'on': '1'}).status_code == 200
-    assert case['store'].tracks.item_rating(case['main_id'], 'owned-song')['status'] == 'LIKE'
-    assert provider.calls == ['rate_song'] * 4
+    assert rating_actions.deliver(store, case['clients']) == 1
+    delivered = len(provider.calls)
+    assert delivered > attempted
+    assert rating_actions.deliver(store, case['clients']) == 0
+    assert len(provider.calls) == delivered
 
 
 @pytest.mark.parametrize('operation,boundary,kind,after', [
@@ -135,15 +143,15 @@ def test_create_error_preserves_local_save_and_unknown_mirror_without_replay(
     _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, caplog)
 
 
-@pytest.mark.parametrize('boundary', ['accounts', 'playlist'])
+@pytest.mark.parametrize('boundary', ['recording', 'playlist'])
 def test_storage_value_error_is_logged_instead_of_reclassified_as_validation(quiet_actions, monkeypatch, boundary, caplog):
     case = quiet_actions
     def fail(*args, **kwargs):
         raise ValueError(DIAGNOSTIC)
-    if boundary == 'accounts':
-        monkeypatch.setattr(case['store'].accounts, 'get_accounts', fail)
+    if boundary == 'recording':
+        monkeypatch.setattr(case['store'].tracks, 'recording_for_source', fail)
         response = case['http'].post('/track/like', data={'video_id': 'owned-song', 'on': '1'})
-        assert response.status_code == 503 and response.content == b''
+        assert response.status_code == 200 and response.json() == {'ok': False}
     else:
         monkeypatch.setattr(case['store'].playlists, 'get_playlist', fail)
         response = case['http'].post('/songs/add-to-playlist', json={

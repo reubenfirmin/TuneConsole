@@ -29,7 +29,7 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core import schema_inspection
 from yt_playlist.core.store import Store
-from yt_playlist.library import playlist_generated, playlist_navigation, recording_playlists
+from yt_playlist.library import playlist_generated, recording_playlists
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')

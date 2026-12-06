@@ -10,6 +10,7 @@ import pytest
 
 from yt_playlist.core.activity import Activity, cancellable_work, WorkClosing
 from yt_playlist.core.read_role import background_reads
+from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.repos import provider_frontiers
 from yt_playlist.core import db_writes
 from yt_playlist.rec import group_roots
@@ -45,19 +46,20 @@ def operation(store, kind, stack):
         snapshot.store.settings.get_setting('input')
         return lambda: publish_result(snapshot, 'published')
     if kind == 'recommendation-retirement':
-        from yt_playlist.repos.recommendation_publication import cleanup_pools
-        return lambda: cleanup_pools(store.recommendations.repository)
+        return store.recommendations.cleanup_pools
     def write():
         with group_roots.writer(store) as conn:
             if kind == 'recommendation-write':
                 conn.execute("INSERT INTO settings VALUES ('result','published')")
-    return write
+    return lambda: finalize(write)
 
 
 @pytest.mark.parametrize('kind', OPERATIONS)
 def test_contended_background_entry_point_leaves_foreground_available(database, kind, record_property):
     store = database
     attempted = threading.Event()
+    completed = threading.Event()
+    results = []
     store.conn.set_trace_callback(lambda sql: attempted.set() if sql == 'BEGIN IMMEDIATE' else None)
     original_timeout = store.conn.execute('PRAGMA busy_timeout').fetchone()[0]
     with ExitStack() as stack:
@@ -66,23 +68,35 @@ def test_contended_background_entry_point_leaves_foreground_available(database, 
         blocker.execute('BEGIN IMMEDIATE')
         def background():
             with background_reads():
-                return run()
+                result = run()
+            results.append(result)
+            work.coordinator.cancel('contended publication')
+            completed.set()
+            return result
         work = Activity()
         work.coordinator.writer = store
         with ExitStack() as runner:
             runner.callback(work.coordinator.join, 5)
             runner.callback(work.coordinator.shutdown)
-            pending = work.start_worker(background)
+            # A failed finalizer releases the writer promptly. The existing
+            # periodic scheduler owns the next attempt, not the SQL callback.
+            pending = work.schedule('contended publication', background, interval=.05)
             deadline = time.monotonic() + 2
             while not attempted.is_set() and not pending.done() and time.monotonic() < deadline:
                 time.sleep(.001)
             latencies = []
             try:
                 assert attempted.is_set() or pending.done()
-                if kind == 'snapshot':
-                    assert attempted.is_set() and not pending.done()
-                    with store.read_view() as reader:
-                        assert reader.settings.get_setting('result') is None
+                if kind == 'provider-unchanged':
+                    pending.result(timeout=3)
+                else:
+                    with pytest.raises(sqlite3.OperationalError) as failure:
+                        pending.result(timeout=3)
+                    assert failure.value.sqlite_errorcode & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    assert attempted.is_set() and not completed.is_set()
+                with store.read_view() as reader:
+                    assert reader.settings.get_setting('result') is None
+                    assert reader.conn.execute('SELECT fingerprint FROM enrichment_provider_config').fetchone()[0] == 'original'
                 for _ in range(8):
                     started = time.monotonic()
                     with store.read_view() as reader:
@@ -92,7 +106,9 @@ def test_contended_background_entry_point_leaves_foreground_available(database, 
                 assert max(latencies) < 1
             finally:
                 blocker.rollback()
-            result = pending.result(timeout=3)
+            assert completed.wait(3), 'The periodic worker did not publish after the writer was released'
+            assert len(results) == 1
+            result = results[0]
         if kind == 'snapshot':
             assert result is True
     assert not store.conn.in_transaction

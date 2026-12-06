@@ -44,6 +44,5 @@ def assert_only_playback_annotations(statements):
 
 
 def scored_fits(values, *, exclude=()):
-    """Compare scores and lineage while ignoring the shared preparation stamp."""
-    return {vibe: {name: value for name, value in fit.items() if name != 'inputs_version'}
-            for vibe, fit in values.items() if vibe not in exclude}
+    """Compare complete scores and lineage for the requested channels."""
+    return {vibe: fit for vibe, fit in values.items() if vibe not in exclude}

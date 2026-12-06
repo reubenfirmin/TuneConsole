@@ -22,13 +22,17 @@ def record_observations(store, account_id, statuses, *, source, now):
     """
     if source == 'sync':
         # A stale/incomplete remote snapshot must not overtake locally retained
-        # confirmations. Retry the sync after the bounded playback prefix drains.
+        # confirmations. Drain a bounded playback prefix first, then protect any
+        # queued ratings for this account without blocking on unrelated backlog.
         playback_feedback.drain(store)
-        if store.playback_feedback.next_observation() is not None:
-            raise RuntimeError('Playback feedback is awaiting local replay; retry this sync')
-        statuses = {video: status for video, status in statuses.items()
-                    if (queued := store.playback_feedback.queued_rating(account_id, video)) is None
-                    or queued['source'] != 'action' or queued['status'] == status}
+        if statuses:
+            skip_videos, action_statuses = store.playback_feedback.sync_rating_protections(account_id)
+            if skip_videos or action_statuses:
+                statuses = {
+                    video: status for video, status in statuses.items()
+                    if video not in skip_videos
+                    and (video not in action_statuses or action_statuses[video] == status)
+                }
     rating_projection.record_observations(store, account_id, statuses, source=source, now=now)
 
 
@@ -124,11 +128,8 @@ def main_rating(store, video_id):
     except ValueError:
         identity = None
     if identity is not None:
-        queued = store.playback_feedback.queued_rating(identity.id, video_id)
-        retained = store.tracks.item_rating(identity.id, video_id)
-        if queued is not None and (retained is None or queued['observed_at'] >= retained['observed_at']):
-            return queued
-    return main_item_rating(store, identity.id, video_id) if identity is not None else None
+        return store.tracks.item_rating(identity.id, video_id)
+    return None
 
 
 def main_item_rating(store, identity, video):

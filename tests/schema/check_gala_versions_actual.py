@@ -48,6 +48,10 @@ def test_gala_writer_evidence_reaches_versions_preview_and_saved_mix(monkeypatch
         store.init_schema()
         now = time()
         recordings = (1429, 2091)
+        # The baseline may already retain these credits from an earlier pass.
+        # Begin a bounded local pass at the family, independently of acquisition.
+        with store.conn.atomic():
+            worker_settings.save(store.conn, catalog_grooming.STATE, json.dumps({'version_cursor': 1428}))
         sources, original_credits = catalog_grooming._official_album_track_inputs(store.conn, recordings)
         assert [row['recording_id'] for row in sources] == list(recordings)
         assert [len(original_credits[row['source_id']]) for row in sources] == [3, 1]
@@ -68,6 +72,7 @@ def test_gala_writer_evidence_reaches_versions_preview_and_saved_mix(monkeypatch
             raise IntegrationUnavailable('musicbrainz', 'Controlled MusicBrainz HTTP 503', now + 3600)
 
         monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_candidates', unavailable)
+        monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_details', unavailable)
         batches = []
         for recording in recordings:
             with store.conn.atomic():
@@ -82,7 +87,7 @@ def test_gala_writer_evidence_reaches_versions_preview_and_saved_mix(monkeypatch
             batches.append({'recording': recording, 'seconds': perf_counter() - started, 'proof': proof})
         # New proof makes the existing local sweep due, including the older peer.
         state = catalog_grooming._state(store.conn)
-        assert not state['song_versions_done'] and state['version_cursor'] <= 1428
+        assert not state.get('song_versions_done') and state['version_cursor'] <= 1428
         for _ in range(10):
             store.tracks.groom_catalog_batch(now)
             policy = store.tracks.version_policy()
@@ -102,7 +107,8 @@ def test_gala_writer_evidence_reaches_versions_preview_and_saved_mix(monkeypatch
         card = home_cards._carded(store, 'comfort', 'Comfort listening', items, now=now, version_policy=policy)
         assert len(card['tracks']) == 1
         saved = create_generated_playlist(store, 'Gala writer regression',
-            [{**asdict(item), 'duration': 213} for item in items], None, now=now)
+            [{**asdict(item), 'duration': next(row['duration_s'] for row in sources
+                                              if row['video_id'] == item.video_id)} for item in items], None, now=now)
         assert len(saved['tracks']) == 1 and saved['excluded_versions'] == 1
         persisted = [dict(row) for row in store.conn.execute('''
             SELECT pi.recording_id,pi.track_source_id FROM playlist_items pi

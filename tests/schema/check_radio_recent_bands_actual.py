@@ -72,7 +72,7 @@ def test_recent_singleton_bands_in_four_actual_streams(monkeypatch, rest_policy)
                 'launch_id': 'recent-band-replay'})
             episode = started['episode_id']
             current, = started['entries']
-            post('/radio/playing', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
+            post('/radio/rotate', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
             _wait_for_menu(client, radio, report, 'initial menu', filename='recent-bands-http.json')
             report['initial_menu'] = [[track['key'] for track in slot['tracks']]
                                       for slot in radio.session.directions.slots]
@@ -110,11 +110,12 @@ def test_recent_singleton_bands_in_four_actual_streams(monkeypatch, rest_policy)
                     reply = post('/radio/continue', {'episode_id': episode,
                                                    'occurrence_id': current['occurrenceId']})
                     current, = reply['entries']
-                    acknowledged = post('/radio/playing', {'episode_id': episode,
+                    post('/radio/rotate', {'episode_id': episode,
                         'occurrence_id': current['occurrenceId']})
                     _wait_for_menu(client, radio, report, f'continued {index}', filename='recent-bands-http.json')
                     track = radio.session.tracks[radio.session.position]
-                    assert track['key'] == acknowledged['tracks'][acknowledged['position']]['key']
+                    visible = client.get('/radio/status').json()
+                    assert track['key'] == visible['tracks'][visible['position']]['key']
                     saved = store.playlists.device_playlist(radio.session.local_id)
                     occurrence = next(entry for entry in saved['entries']
                                       if entry['id'] == current['occurrenceId'])

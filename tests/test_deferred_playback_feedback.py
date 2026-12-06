@@ -1,6 +1,7 @@
 """Confirmed playback controls retain local evidence while maintenance owns SQLite."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
+import asyncio
 import json
 import sqlite3
 import threading
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient
 from tests.home_fixture_support import without_metadata_providers
 from tests.playback_feedback_support import paused_recording
+from tests.test_rating_capture import eventually
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, initialize_consumer, without_query_timing
 from yt_playlist.core import fao, playback_feedback
 from yt_playlist.core.store import Store
@@ -90,12 +92,13 @@ def test_late_confirmed_like_uses_the_original_verified_choice(library):
     bridge.request_control = confirm_native
     bridge.now_playing = playing()
     bridge.now_playing_seen_at = time.monotonic()
-    client = TestClient(app, base_url='http://127.0.0.1')
-    response = client.post('/now-playing/rate', json={'action': 'like', 'videoId': 'known', 'likeStatus': 'LIKE'})
-    assert response.json() == {'ok': True, 'error': ''}
-    assert remote.rated == [('known', 'LIKE')]
-    app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
-    assert store.tracks.item_rating(main, 'known') == {'status': 'LIKE', 'source': 'api', 'observed_at': 1000}
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        response = client.post('/now-playing/rate', json={'action': 'like', 'videoId': 'known', 'likeStatus': 'LIKE'})
+        assert response.json() == {'ok': True,
+            'recording_id': store.tracks.recording_for_source('known'), 'status': 'LIKE'}
+        eventually(lambda: remote.rated == [('known', 'LIKE')])
+        eventually(lambda: not store.playback_feedback.pending())
+        assert store.tracks.item_rating(main, 'known') == {'status': 'LIKE', 'source': 'action', 'observed_at': 1000}
     event, = store.player_events.player_events_since(0, 'confirmed_rating')
     assert (event['account_id'], event['video_id'], event['playlist_ytm_id'], event['at']) == (
         main, 'known', 'PLplaying', 1000)
@@ -189,26 +192,26 @@ def test_library_like_toggle_remains_available_while_a_worker_reads(library):
         while not release.wait(.025):
             app.state.ctx.work.checkpoint()
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with TestClient(app, base_url='http://127.0.0.1') as client, ThreadPoolExecutor(max_workers=2) as executor:
         worker = app.state.ctx.work.coordinator.submit(read_worker)
         try:
             assert held.wait(5)
-            client = TestClient(app, base_url='http://127.0.0.1')
-            for value, pressed in (('1', 'true'), ('', 'false')):
+            for value, status in (('1', 'LIKE'), ('', 'INDIFFERENT')):
                 response = executor.submit(client.post, '/track/like',
                     data={'video_id': 'known', 'on': value}).result(timeout=3)
-                assert response.status_code == 200 and f'aria-pressed="{pressed}"' in response.text
-            assert remote.rated == [('known', 'LIKE'), ('known', 'INDIFFERENT')]
-            assert not wrong_account.rated and playback_feedback.inbox(store).pending() == 2
+                assert response.status_code == 200 and response.json() == {'ok': True,
+                    'recording_id': store.tracks.recording_for_source('known'), 'status': status}
+                assert client.get(f'/track/recording/{store.tracks.recording_for_source("known")}/rating').json()['status'] == status
+                eventually(lambda: (store.tracks.item_rating(main, 'known') or {}).get('status') == status)
+            assert not wrong_account.rated
         finally:
             release.set()
         worker.result(timeout=5)
     store._evidence_recovery_pending = False
-    app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
     assert playback_feedback.drain(store) == 0
     assert store.tracks.item_rating(main, 'known')['status'] == 'INDIFFERENT'
     assert store.playlists.get_playlist_track_ids(lm) == []
-    assert store.conn.execute('SELECT count(*) FROM playback_feedback_receipts').fetchone()[0] == 2
+    assert len(store.player_events.player_events_since(0, 'confirmed_rating')) == 2
 
 
 @pytest.mark.parametrize('account_changed_during_rating', [False, True])
@@ -226,18 +229,21 @@ def test_skull_does_not_advance_another_accounts_matching_video(library, monkeyp
         ctx.bridge.now_playing['brand_id'] = 'other'
     store._evidence_recovery_pending = True
 
-    async def control(frame, timeout=10):
+    def control(frame):
+        # Native dispatch is one-way; the extension checks its own player account.
         commands.append(frame)
         ctx.bridge.now_playing['brand_id'] = 'other'
-        return 200, '{"ok":false,"error":"Player account is unavailable or different"}'
 
-    monkeypatch.setattr(ctx.bridge, 'request_control', control)
-    client = TestClient(app, base_url='http://127.0.0.1')
-    response = client.post('/now-playing/rate', json={
-        'action': 'dislike', 'videoId': 'known', 'likeStatus': 'DISLIKE'})
-    assert response.status_code == 200 and response.json()['ok']
-    assert response.json()['player_error'] == 'Rating saved. Some updates are not confirmed; check it in YouTube Music.'
-    assert remote.rated == [('known', 'DISLIKE')] and not wrong_account.rated
+    monkeypatch.setattr(ctx.bridge, 'send_control', control)
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        ctx.bridge._loop = client.portal.call(asyncio.get_running_loop)
+        response = client.post('/now-playing/rate', json={
+            'action': 'dislike', 'videoId': 'known', 'likeStatus': 'DISLIKE'})
+        assert response.status_code == 200 and response.json() == {'ok': True,
+            'recording_id': store.tracks.recording_for_source('known'), 'status': 'DISLIKE'}
+        eventually(lambda: remote.rated == [('known', 'DISLIKE')])
+        eventually(lambda: not store.playback_feedback.pending())
+    assert not wrong_account.rated
     assert [frame['type'] for frame in commands] == ['rate']
     assert commands[0]['brandId'] == ''
     assert ratings.main_item_rating(store, main, 'known')['status'] == 'DISLIKE'
@@ -291,85 +297,92 @@ def test_inbox_reopen_preserves_replay_and_continuing_writes(tmp_path, _pristine
             capture, later}
 
 
-def test_rating_skull_and_next_acknowledge_while_writer_is_held_and_survive_restart(library, monkeypatch):
+def test_rating_skull_and_next_save_during_retirement_and_survive_restart(library, monkeypatch):
+    from yt_playlist.library import rating_actions
+
     store, main, other, entry, lm = library
     remote, wrong_account = FakeClient(), FakeClient()
     app = create_app(store, lambda: {main: remote, other: wrong_account}, now_fn=lambda: 1000,
                      background_work=False)
     ctx, commands = app.state.ctx, []
-    ctx.bridge._send = lambda _: None
     ctx.bridge.account_bound_next = True
     ctx.bridge.now_playing = playing()
     ctx.bridge.now_playing_seen_at = time.monotonic()
     radio_calls = []
 
-    def forbidden_radio_skip(video_id, *, brand_id=None):
-        radio_calls.append((video_id, brand_id))
+    def forbidden_radio_prepare(*args, **kwargs):
+        radio_calls.append((args, kwargs))
         pytest.fail('Maintenance must not join Radio preparation')
 
-    monkeypatch.setattr(ctx.radio, 'skip', forbidden_radio_skip)
+    monkeypatch.setattr(ctx.radio, 'prepare', forbidden_radio_prepare)
 
-    async def control(frame, timeout=10):
+    async def control(frame):
         commands.append(frame)
         if frame['type'] == 'next':
+            assert player_events.handle_player_event(SimpleNamespace(store=store), {
+                **frame, 'kind': 'next', 'brandKnown': True, 'brandId': '',
+                'position': 15, 'duration': 180}, 1000)
             ctx.bridge.now_playing = playing('successor')
-        return 200, '{"ok":true}'
 
-    monkeypatch.setattr(ctx.bridge, 'request_control', control)
-    with paused_recording(store):
-        client = TestClient(app, base_url='http://127.0.0.1')
+    monkeypatch.setattr(ctx.bridge, '_send', control)
+    with paused_recording(store), TestClient(app, base_url='http://127.0.0.1') as client:
+        ctx.bridge._loop = client.portal.call(asyncio.get_running_loop)
         started = time.monotonic()
         detail = client.get('/track/known')
         assert detail.status_code == 200 and 'Song' in detail.text
         assert time.monotonic() - started < 2
         for action, desired, pending in (('like', 'LIKE', 1), ('like', 'INDIFFERENT', 2),
-                                         ('dislike', 'DISLIKE', 4), ('dislike', 'INDIFFERENT', 5)):
+                                         ('dislike', 'DISLIKE', 3), ('dislike', 'INDIFFERENT', 4)):
             ctx.bridge.now_playing = playing()
             started = time.monotonic()
             response = client.post('/now-playing/rate', json={
                 'action': action, 'videoId': 'known', 'likeStatus': desired})
-            assert response.status_code == 200 and response.json() == {'ok': True, 'error': ''}
+            assert response.status_code == 200 and response.json() == {
+                'ok': True, 'recording_id': store.tracks.recording_for_source('known'), 'status': desired}
+            assert store.tracks.item_rating(main, 'known')['status'] == desired
             assert time.monotonic() - started < 2
             assert playback_feedback.inbox(store).pending() == pending
         ctx.bridge.now_playing = playing()
         started = time.monotonic()
         assert client.post('/now-playing/next', json={'videoId': 'known'}).json() == {'ok': True}
         assert time.monotonic() - started < 2
-        assert playback_feedback.inbox(store).pending() == 6
+        eventually(lambda: playback_feedback.inbox(store).pending() == 5)
         # Exact feedback outside every catalog/playlist context is retained too.
         assert client.post('/now-playing/rate', json={
             'action': 'dislike', 'videoId': 'unseen', 'likeStatus': 'DISLIKE'}).json()['ok']
         status = client.get('/storage-maintenance/status').json()
-        assert status['active'] and status['pending_feedback'] == 7
+        assert status['active'] and status['pending_feedback'] == 6
         assert status['capturing_feedback']
         assert client.post('/sync').status_code == 503
         assert ratings.main_rating(store, 'known')['status'] == 'INDIFFERENT'
         assert playback_feedback.drain(store) == 0
         assert not store.conn.execute('SELECT 1 FROM playback_feedback_receipts').fetchone()
     assert radio_calls == []
-    assert remote.rated == [('known', status) for status in ('LIKE', 'INDIFFERENT', 'DISLIKE', 'INDIFFERENT')] + [
-        ('unseen', 'DISLIKE')]
+    assert remote.rated == []
     assert wrong_account.rated == []
     assert [(frame['videoId'], frame.get('ratingAdvance', False))
-            for frame in commands if frame['type'] == 'next'] == [('known', True), ('known', False)]
-    for account in (main, other):
-        for video in ('known', 'unseen'):
-            assert store.tracks.item_rating(account, video) is None
+            for frame in commands if frame['type'] == 'next'] == [('known', False)]
+    assert store.tracks.item_rating(main, 'known')['status'] == 'INDIFFERENT'
+    assert store.tracks.item_rating(main, 'unseen')['status'] == 'DISLIKE'
+    for video in ('known', 'unseen'):
+        assert store.tracks.item_rating(other, video) is None
     path = store._db_path
     store.conn.close()
     resumed = Store(path)
     try:
         resumed.conn.execute('PRAGMA synchronous=OFF')
         resumed.init_schema()
-        assert playback_feedback.drain(resumed) == 7
+        assert playback_feedback.drain(resumed) == 1
+        assert rating_actions.deliver(resumed, {main: remote}) == 5
+        assert remote.rated == [('known', 'INDIFFERENT'), ('unseen', 'DISLIKE')]
         assert not playback_feedback.inbox(resumed).pending()
         assert resumed.tracks.item_rating(main, 'known')['status'] == 'INDIFFERENT'
         assert resumed.tracks.item_rating(main, 'unseen')['status'] == 'DISLIKE'
         assert resumed.playlists.get_playlist_track_ids(lm) == []
         next_events = resumed.player_events.player_events_since(0, kind='next')
         assert [(event['account_id'], event['video_id'], event['position'], event['duration'], event['at'])
-                for event in next_events] == [(main, 'known', 15, 180, 1000)] * 2
-        assert [json.loads(event['payload']).get('rating_advance', False) for event in next_events] == [True, False]
+                for event in next_events] == [(main, 'known', 15, 180, 1000)]
+        assert not json.loads(next_events[0]['payload']).get('rating_advance', False)
         with resumed.read_snapshot() as snapshot:
             assert sum(map(len, snapshot.store.listening_analytics.rating_actions(float('inf')))) == 5
         # An older complete sync cannot resurrect the old rating, including an
@@ -381,8 +394,8 @@ def test_rating_skull_and_next_acknowledge_while_writer_is_held_and_survive_rest
             'videoDetails': {'videoId': video, 'title': 'Unseen', 'author': 'Artist'}}))
         assert resumed.rec_model.disliked_identity_keys() == {'unseen|artist'}
         assert not resumed.conn.execute('PRAGMA foreign_key_check').fetchone()
-        # Replay did not send a third remote Next or another remote rating.
-        assert len(commands) == 6
+        # Superseded ratings cannot send a delayed Skip after the clear.
+        assert len(commands) == 1
     finally:
         resumed.conn.close()
 
@@ -396,7 +409,7 @@ def test_replay_receipt_survives_crash_after_main_commit_before_inbox_ack(librar
     def interrupted(_):
         raise RuntimeError('interrupted after main commit')
 
-    monkeypatch.setattr(queue, 'acknowledge', interrupted)
+    monkeypatch.setattr(queue, 'discard', interrupted)
     with pytest.raises(RuntimeError, match='after main commit'):
         playback_feedback.drain(store)
     assert store.conn.execute('SELECT count(*) FROM player_events').fetchone()[0] == 1
@@ -441,7 +454,7 @@ def test_exit_attribution_resumes_after_receipt_commit(library, monkeypatch):
         raise RuntimeError('interrupted after exit attribution')
 
     with monkeypatch.context() as failure:
-        failure.setattr(queue, 'acknowledge', before_acknowledgement)
+        failure.setattr(queue, 'discard', before_acknowledgement)
         with pytest.raises(RuntimeError, match='after exit attribution'):
             playback_feedback.drain(store)
 
@@ -499,7 +512,8 @@ def test_replay_keeps_capture_while_choice_publication_is_busy(library, kind):
                 playback_feedback.drain(store)
             assert queue.pending() == 2 and queue.next()['capture_id'] == capture
             assert store.conn.execute(f'SELECT count(*) FROM {relation}').fetchone()[0] == 1
-            assert store.conn.execute('SELECT capture_id FROM playback_feedback_receipts').fetchone()[0] == capture
+            receipts = {row[0] for row in store.conn.execute('SELECT capture_id FROM playback_feedback_receipts')}
+            assert receipts == {capture}
             assert not store.rec_ledger.evidence().records('response')
         finally:
             release.set()
@@ -629,7 +643,7 @@ def test_discovery_heart_and_later_unlike_survive_maintenance_and_restart(librar
             entered.set()
             assert release.wait(10)
 
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    with paused_recording(store), TestClient(app, base_url='http://127.0.0.1'), ThreadPoolExecutor(max_workers=1) as executor:
         writer = executor.submit(hold_writer)
         try:
             assert entered.wait(5)
@@ -661,12 +675,15 @@ def test_discovery_heart_and_later_unlike_survive_maintenance_and_restart(librar
         resumed.conn.close()
 
 
-def test_local_capture_failure_does_not_report_a_confirmed_remote_action_as_rejected(library, monkeypatch):
+def test_local_capture_failure_never_claims_success_or_sends_a_remote_rating(library, monkeypatch):
     store, main, _, _, _ = library
     remote = FakeClient()
     app = create_app(store, lambda: {main: remote}, now_fn=lambda: 1000, background_work=False)
     ctx, commands = app.state.ctx, []
-    ctx.bridge._send = lambda _: None
+    async def send(frame):
+        commands.append(frame)
+
+    ctx.bridge._send = send
     ctx.bridge.account_bound_next = True
     ctx.bridge.now_playing = playing()
     ctx.bridge.now_playing_seen_at = time.monotonic()
@@ -675,18 +692,172 @@ def test_local_capture_failure_does_not_report_a_confirmed_remote_action_as_reje
     def failed_capture(*args, **kwargs):
         raise OSError('controlled local storage failure')
 
-    async def control(frame, timeout=10):
-        commands.append(frame)
-        return 200, '{"ok":true}'
+    monkeypatch.setattr(playback_feedback.inbox(store).file, 'append', failed_capture)
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        ctx.bridge._loop = client.portal.call(asyncio.get_running_loop)
+        result = client.post('/now-playing/rate', json={
+            'action': 'like', 'videoId': 'known', 'likeStatus': 'LIKE'}).json()
+        assert result == {'ok': False}
+        assert not store.playback_feedback.pending()
+        assert store.tracks.item_rating(main, 'known') is None
+        assert client.post('/now-playing/next', json={'videoId': 'known'}).json() == {'ok': True}
+        eventually(lambda: len(commands) == 1)
+    assert remote.rated == []
+    assert [frame['type'] for frame in commands] == ['next']
 
-    monkeypatch.setattr(playback_feedback.inbox(store), 'capture', failed_capture)
-    monkeypatch.setattr(ctx.bridge, 'request_control', control)
-    client = TestClient(app, base_url='http://127.0.0.1')
-    result = client.post('/now-playing/rate', json={
-        'action': 'like', 'videoId': 'known', 'likeStatus': 'LIKE'}).json()
-    assert result['ok'] and not result['error']
-    assert result['player_error'] == 'Rating saved. Some updates are not confirmed; check it in YouTube Music.'
-    result = client.post('/now-playing/next', json={'videoId': 'known'}).json()
-    assert result['ok'] and 'Playback advanced' in result['player_error']
-    assert remote.rated == [('known', 'LIKE')]
-    assert [frame['type'] for frame in commands] == ['rate', 'next']
+
+def test_sync_completes_during_unrelated_playback_backlog_and_concurrent_replay(library):
+    from tests.conftest import _track
+    from yt_playlist.library.sync import sync_identity
+
+    store, main, _, _, _ = library
+    queue = playback_feedback.inbox(store)
+    for index in range(15):
+        kind = ('live', 'player', 'duration', 'album_notes', 'choice_offer')[index % 5]
+        body = ({'videoId': 'known', 'title': 'Song', 'artist': 'Artist'} if kind == 'live' else
+                {'kind': 'listening', 'videoId': 'known', 'audibleSeconds': 5., 'audibleInterval': True} if kind == 'player' else
+                {'data': {'video_id': 'known', 'duration': 180}} if kind == 'duration' else
+                {'data': {'albums': [], 'visible': False}} if kind == 'album_notes' else
+                {'data': {'record': {'id': f'offer-{index}'}, 'context': {}}})
+        queue.capture(kind, main if kind in ('live', 'player') else None, body, float(100 + index))
+
+    client = FakeClient(
+        playlists=[{'playlistId': 'PL1', 'title': 'Mix', 'count': 2}],
+        tracks={'PL1': [
+            {**_track('synced-liked', 'Liked', 'Artist'), 'likeStatus': 'LIKE'},
+            {**_track('synced-neutral', 'Neutral', 'Artist'), 'likeStatus': 'INDIFFERENT'},
+        ]},
+    )
+    with queue.replaying:
+        result = sync_identity(store, main, client, now=1200.)
+
+    assert result['status'] == 'complete'
+    assert result['resources']['playlist_listing']['status'] == 'complete'
+    assert result['resources']['playlists']['status'] == 'complete'
+    assert result['resources']['ratings']['status'] == 'complete'
+    assert store.tracks.item_rating(main, 'synced-liked')['status'] == 'LIKE'
+    assert store.tracks.item_rating(main, 'synced-neutral')['status'] == 'INDIFFERENT'
+    assert any(p.provider_playlist_id == 'PL1' for p in store.playlists.get_playlists())
+
+
+def test_sync_protects_queued_native_rate_and_unprojected_ratings_without_blocking_other_tracks(library):
+    from tests.conftest import _track
+    from yt_playlist.library import rating_actions
+    from yt_playlist.library.sync import sync_identity
+
+    store, main, _, _, _ = library
+    store.tracks.upsert_track('song-action', 'Action', 'Artist', duration_s=180)
+    store.tracks.upsert_track('song-api', 'Api', 'Artist', duration_s=180)
+    store.tracks.upsert_track('song-native', 'Native', 'Artist', duration_s=180)
+    action_rec = store.tracks.recording_for_source('song-action')
+    assert rating_actions.save(store, action_rec, 'LIKE', 1150.)['ok']
+
+    queue = playback_feedback.inbox(store)
+    queue.capture('rating', main, {'video_id': 'song-api', 'status': 'DISLIKE'}, 1150.)
+    queue.capture('player', main, {
+        'kind': 'rate',
+        'url': 'https://music.youtube.com/youtubei/v1/like/dislike',
+        'body': json.dumps({'target': {'videoId': 'song-native'}}),
+        'phase': 'settled', 'success': True, 'httpStatus': 200,
+    }, 1150.)
+    queue.capture('duration', None, {'data': {'video_id': 'song-normal', 'duration': 180}}, 1151.)
+
+    client = FakeClient(
+        playlists=[{'playlistId': 'PL1', 'title': 'Mix', 'count': 4}],
+        tracks={'PL1': [
+            {**_track('song-action', 'Action', 'Artist'), 'likeStatus': 'INDIFFERENT'},
+            {**_track('song-api', 'Api', 'Artist'), 'likeStatus': 'LIKE'},
+            {**_track('song-native', 'Native', 'Artist'), 'likeStatus': 'LIKE'},
+            {**_track('song-normal', 'Normal', 'Artist'), 'likeStatus': 'LIKE'},
+        ]},
+    )
+    with queue.replaying, queue.frontend_replaying:
+        result = sync_identity(store, main, client, now=1200.)
+
+    assert result['status'] == 'complete'
+    assert result['resources']['playlists']['status'] == 'complete'
+    assert result['resources']['ratings']['status'] == 'complete'
+    assert store.tracks.item_rating(main, 'song-normal') == {
+        'status': 'LIKE', 'source': 'sync', 'observed_at': 1200.}
+    assert store.tracks.item_rating(main, 'song-action')['status'] == 'LIKE'
+    assert store.tracks.item_rating(main, 'song-action')['source'] == 'action'
+    assert store.tracks.item_rating(main, 'song-api') is None
+    assert store.tracks.item_rating(main, 'song-native') is None
+
+    assert playback_feedback.drain(store) == 3
+    assert store.tracks.item_rating(main, 'song-api') == {
+        'status': 'DISLIKE', 'source': 'api', 'observed_at': 1150.}
+    assert store.tracks.item_rating(main, 'song-native') == {
+        'status': 'DISLIKE', 'source': 'api', 'observed_at': 1150.}
+    confirmed = store.player_events.player_events_since(0, 'confirmed_rating')
+    assert {(row['video_id'], row['at']) for row in confirmed} >= {
+        ('song-api', 1150.), ('song-native', 1150.)}
+
+
+def test_sync_large_player_backlog_defers_only_ratings_and_preserves_playlists(library):
+    from tests.conftest import _track
+    from yt_playlist.library.sync import sync_identity
+
+    store, main, _, _, _ = library
+    queue = playback_feedback.inbox(store)
+    for index in range(70):
+        queue.capture('player', main, {
+            'kind': 'listening', 'videoId': 'known',
+            'audibleSeconds': 1., 'audibleInterval': True,
+        }, float(100 + index))
+
+    client = FakeClient(
+        playlists=[
+            {'playlistId': 'PL1', 'title': 'First', 'count': 1},
+            {'playlistId': 'PL2', 'title': 'Second', 'count': 1},
+        ],
+        tracks={
+            'PL1': [{**_track('v1', 'One', 'Artist'), 'likeStatus': 'LIKE'}],
+            'PL2': [{**_track('v2', 'Two', 'Artist'), 'likeStatus': 'INDIFFERENT'}],
+        },
+    )
+    with queue.replaying:
+        result = sync_identity(store, main, client, now=1200.)
+
+    assert result['resources']['playlist_listing']['status'] == 'complete'
+    assert result['resources']['playlists']['status'] == 'complete'
+    assert result['resources']['playlists']['items']['PL1']['status'] == 'complete'
+    assert result['resources']['playlists']['items']['PL2']['status'] == 'complete'
+    assert result['resources']['ratings']['status'] == 'skipped'
+    assert 'playback feedback' in result['resources']['ratings']['message'].lower()
+    assert result['status'] == 'partial'
+    saved = {p.provider_playlist_id for p in store.playlists.get_playlists()}
+    assert {'PL1', 'PL2'} <= saved
+    assert store.tracks.item_rating(main, 'v1') is None
+
+
+def test_sync_record_observations_lists_inbox_once_across_many_videos(library, monkeypatch):
+    import os
+    from pathlib import Path
+
+    store, main, _, _, _ = library
+    queue = playback_feedback.inbox(store)
+    for index in range(5):
+        queue.capture('album_notes', None, {'data': {'albums': [], 'visible': False}}, float(index))
+    monkeypatch.setattr(playback_feedback, 'drain', lambda *args, **kwargs: 0)
+
+    listings, reads = [], []
+    original_listdir, original_read = os.listdir, fao.read
+
+    def observed_listdir(path, *args, **kwargs):
+        if Path(path) == queue.file.records:
+            listings.append(path)
+        return original_listdir(path, *args, **kwargs)
+
+    def observed_read(path, *args, **kwargs):
+        if Path(path).parent == queue.file.records:
+            reads.append(Path(path).name)
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'listdir', observed_listdir)
+    monkeypatch.setattr(fao, 'read', observed_read)
+    statuses = {f'v-{index}': 'LIKE' for index in range(100)}
+    ratings.record_observations(store, main, statuses, source='sync', now=1200.)
+    assert len(listings) == 1
+    assert reads == []
+    assert store.tracks.item_rating(main, 'v-99')['status'] == 'LIKE'

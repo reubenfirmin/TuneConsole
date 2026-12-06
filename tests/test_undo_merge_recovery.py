@@ -9,6 +9,7 @@ from tests.conftest import _track
 from tests.test_undo_recovery import RecoveryClient, _journal
 from yt_playlist.core import fao
 from yt_playlist.library import executor, playlist_undo, playlist_backups
+from yt_playlist.library.undo_conflicts import playlist_state
 from yt_playlist.util.action_kinds import APPLY_MERGE
 
 
@@ -102,6 +103,30 @@ def test_completed_source_is_rechecked_before_retrying_keeper_and_later_edits_su
     assert len(client.created) == 1
     assert [t["videoId"] for t in client._tracks["PL_NEW_0"]] == ["b", "later"]
     assert [t["videoId"] for t in client._tracks["KEEP"]] == ["a"]
+
+
+def test_retry_reconciles_changed_sources_without_recreating_the_restored_source(store, merged, monkeypatch):
+    client, iid, aid, undo = merged
+    undo['restored'][0]['post_state'] = playlist_state(client.get_playlist('KEEP'))
+    store.actions.update_action(aid, 'executed', 2, json.dumps(undo))
+    client._tracks['KEEP'][1]['videoId'] = 'saved-b'
+    with monkeypatch.context() as failure:
+        failure.setattr(client, 'remove_playlist_items', lambda *args: 'STATUS_FAILED')
+        with pytest.raises(ValueError, match='Undo incomplete'):
+            playlist_undo.undo_action(store, aid, {iid: client}, 3)
+    steps = _journal(store, aid)['steps']
+    assert steps[0]['phase'] == 'complete'
+    assert steps[1]['target'] == ['a']
+    assert [track['videoId'] for track in client._tracks['KEEP']] == ['a', 'saved-b']
+    client._tracks['KEEP'][0]['videoId'] = 'saved-a'
+    client._tracks['KEEP'][1]['videoId'] = 'new-saved-b'
+    client._tracks['KEEP'].append(_track('later', 'Later', 'Artist', set_video_id='later'))
+
+    playlist_undo.undo_action(store, aid, {iid: client}, 4)
+    assert [track['videoId'] for track in client._tracks['KEEP']] == ['saved-a', 'later']
+    assert len(client.created) == 1
+    assert [track['videoId'] for track in client._tracks['PL_NEW_0']] == ['b']
+    assert store.actions.get_action(aid).status == 'undone'
 
 
 def test_legacy_partial_journal_retains_created_id_and_conflict_baselines(store, merged):

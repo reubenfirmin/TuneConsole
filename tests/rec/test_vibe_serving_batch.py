@@ -352,7 +352,9 @@ def test_authorization_is_limited_to_the_guarded_operation_and_store(store, monk
         assert home_vibe.current(store, 1000) == 'relax'
         with home_vibe.natural():
             assert home_vibe.current(store, 1000) == ''
-        other = SimpleNamespace(settings=store.settings, _read_only=True)
+        other = SimpleNamespace(settings=store.settings, _read_only=True,
+                                memoized_read=store.memoized_read, history=store.history,
+                                player_events=store.player_events)
         assert home_vibe.current(other, 1000) == ''
     assert home_vibe.current(store, 1000) == ''
 
@@ -374,21 +376,20 @@ def test_cached_readiness_document_is_immutable_and_rechecks_current_profiles(st
         current['tracks'][0]['order']['relax'] = (0, 0, 0)
 
 
-def test_retained_menu_keeps_scores_when_estimate_label_changes(file_backed_store, vibe_menu_template):
+def test_republishing_provider_scores_preserves_retained_menu(file_backed_store, vibe_menu_template):
     from yt_playlist.rec import vibe_readiness
 
     store = file_backed_store
     vibe_menu_template.restore(store)
     head = store.recommendations.head('home')['id']
     estimates = store.vibe_predictions.acousticbrainz_estimate_page(0, store.tracks.repository.source_count())
-    original = [(row['score'], row['inputs_version'], row['recording_id'], row['vibe'])
+    original = [(row['score'], row['recording_id'], row['vibe'])
                 for row in estimates if row['vibe'] == 'release']
     assert original
     with store.read_view(pinned=True) as before:
         assert vibe_readiness.ready(before, 1000, 0)
         saved = vibe_readiness.load(before, (), ())
-        store.vibe_predictions.publish_acousticbrainz_page(
-            [(score, 'obsolete-fit-policy', recording, vibe) for score, _, recording, vibe in original], None)
+        store.vibe_predictions.publish_acousticbrainz_page(original, None)
         with store.read_view(pinned=True) as obsolete:
             value = vibe_readiness.load(obsolete, (), ())
             assert value is not None
@@ -419,7 +420,10 @@ def test_explicit_selection_overrides_only_its_own_pinned_reader(store, monkeypa
         assert reader.settings.get_setting(home_vibe.SETTING) == 'relax'
         with home_vibe.authorized(store, 'concentrate'):
             assert home_vibe.current(reader, 1000) == 'concentrate'
-            assert home_vibe.current(SimpleNamespace(settings=reader.settings, _read_only=True), 1000) == ''
+            other = SimpleNamespace(settings=reader.settings, _read_only=True,
+                                    memoized_read=reader.memoized_read, history=reader.history,
+                                    player_events=reader.player_events)
+            assert home_vibe.current(other, 1000) == ''
             with home_vibe.natural():
                 assert home_vibe.current(reader, 1000) == ''
         assert home_vibe.current(reader, 1000) == ''

@@ -1,5 +1,5 @@
 """Audit frozen local prediction lineage before selecting an audio training pool."""
-from collections import Counter, defaultdict
+from collections import defaultdict
 import json
 
 from ..studies.external_checkpoint import RUN
@@ -38,8 +38,6 @@ def audit():
         gold_recordings.update(ids)
         if name := identity(row['artist']):
             gold_artists.add(name)
-    teacher_models = Counter(row['model_version'] for row in library['measurements']
-                             if row['source'] == 'audio_measurement')
     by_kind = {}
     for kind in sorted({row['kind'] for row in library['predictions']}):
         rows = [row for row in library['predictions'] if row['kind'] == kind]
@@ -74,11 +72,11 @@ def audit():
             identity(recordings[key]['artist']) in gold_artists for key in candidate_ids),
         'ambiguous_human_recording_joins': ambiguous,
         'measurement_recordings_by_source': {key: len(value) for key, value in measured.items()},
-        'audio_teacher_model_versions': dict(teacher_models), 'propagation_by_kind': by_kind,
+        'propagation_by_kind': by_kind,
         'gold_prediction_lineage_checks': heldout_contamination,
         'new_labels_previously_in_historical_silver': human['new_labels_previously_in_silver'],
         'policy': ['Only actual compatible captured embeddings can enter audio representation learning or distillation.',
-                   'Use source predictions as soft teacher outputs with model/version and direct/propagated provenance.',
+                   'Use source predictions as soft teacher outputs with original calculation and sample provenance.',
                    'Collapse repeated captures and propagated descendants to their underlying recording evidence.',
                    'Recompute propagation inside each training fold after excluding held-out artists and contributors.',
                    'Exclude incomplete/missing lineage from the primary propagation experiment.',

@@ -1,4 +1,5 @@
 """Album HTTP validation and presentation over complete application commands."""
+import asyncio
 import json
 import re
 import uuid
@@ -7,6 +8,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, PositiveInt
+from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.activity import activity_for
@@ -24,6 +26,15 @@ def build(ctx):
     router = APIRouter()
     commands = Ctx.album_commands(ctx)
     templates = ctx.templates
+
+    async def context(browse, opportunity, **kwargs):
+        if (not commands.paused() and commands.catalog(browse) is None
+                and not commands.collection.has_published_album_tracklist(browse)):
+            prepared = activity_for(ctx).start_worker(commands.context,
+                args=(browse, opportunity), kwargs={**kwargs, 'publish': True},
+                name='prepare album page')
+            return await asyncio.shield(asyncio.wrap_future(prepared))
+        return await run_in_threadpool(commands.context, browse, opportunity, **kwargs)
 
     def toast(request, message):
         return templates.TemplateResponse(request, '_partials/error_toast.html', dict(message=message),
@@ -45,14 +56,14 @@ def build(ctx):
                             headers={'Cache-Control': 'no-store'})
 
     @router.get('/album/inline')
-    def album_inline(request: Request, browse: str, opportunity: str = ''):
+    async def album_inline(request: Request, browse: str, opportunity: str = ''):
         return templates.TemplateResponse(request, '_partials/album_expansion.html',
-            commands.context(browse, opportunity, inline=True))
+            await context(browse, opportunity, inline=True))
 
     @router.get('/album')
-    def album_page(request: Request):
+    async def album_page(request: Request):
         browse = (request.query_params.get('browse') or '').strip()
-        return templates.TemplateResponse(request, 'album.html', commands.context(
+        return templates.TemplateResponse(request, 'album.html', await context(
             browse, request.query_params.get('opportunity'), opened=True))
 
     @router.post('/album/feedback')

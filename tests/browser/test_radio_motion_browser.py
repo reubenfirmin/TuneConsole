@@ -498,7 +498,6 @@ def test_record_cover_changes_immediately_when_replaying_history(page, observed_
         'entry': entries[int(route.request.url.split('?')[0].rsplit('/', 1)[1]) - 1]}))
     page.route('**/bridge/track-end', lambda route: route.fulfill(json={'connected': False}))
     page.route('**/commands/local-playback', lambda route: route.fulfill(json={'ok': True}))
-    page.route('**/radio/playing', lambda route: route.fulfill(json={'ok': True, **api.state}))
     page.route('**/local-audio/radio-0', lambda route: pending_audio.append(route))
     audio = audio_fixture(30)
     page.route('**/local-audio/radio-1', lambda route: route.fulfill(content_type='audio/wav', body=audio))

@@ -33,7 +33,7 @@ def _firestarter(store):
     target = dict(store.conn.execute('''SELECT r.* FROM recordings r JOIN track_sources s
         ON s.recording_id=r.id WHERE s.video_id='jqBSCRPkUow' ''').fetchone())
     fits = []
-    for row in store.conn.execute('SELECT * FROM vibe_recording_fits WHERE recording_id=?', (target['id'],)):
+    for row in store.conn.execute('SELECT * FROM recording_vibes WHERE recording_id=?', (target['id'],)):
         fit = dict(row)
         if fit['prediction_id']:
             fit['receipt'] = vibe_provenance.read(store.conn, fit['prediction_id'])
@@ -51,7 +51,7 @@ def _verify_mean(store, firestarter):
         assert identities
         sources = [dict(store.conn.execute('''SELECT m.*,r.genre_key,v.artist_key,v.subgenre_key
             FROM measurements m JOIN recordings r ON r.id=m.recording_id
-            JOIN vibe_recording_fits v ON v.recording_id=r.id AND v.vibe=m.vibe
+            JOIN recording_vibes v ON v.recording_id=r.id AND v.vibe=m.vibe
             WHERE m.id=? AND v.measurement_id=m.id''', (identity,)).fetchone()) for identity in identities]
         albums = album_facts(store.conn, [firestarter['recording'], *(row['recording_id'] for row in sources)])
         target_album, target_count = albums.get(firestarter['recording'], (None, 0))
@@ -119,7 +119,7 @@ def test_automatic_refresh_and_served_chill_workflow_actual_library(monkeypatch,
     from tests.audio_model_support import enable_models
     from yt_playlist.library.vibe_composition import prediction
 
-    report = {'entry_points': ['/radio/seeds', '/radio/start', '/radio/playing', '/radio/tune',
+    report = {'entry_points': ['/radio/seeds', '/radio/start', '/radio/rotate', '/radio/tune',
                                '/radio/select', '/radio/continue'], 'cases': []}
     path = managed_database(report=report)
     if path is None:
@@ -129,8 +129,9 @@ def test_automatic_refresh_and_served_chill_workflow_actual_library(monkeypatch,
     # network background work disabled in its private library.
     enable_models(monkeypatch)
     selected_models = prediction().capture()
-    assert len(selected_models.specialists) == 6, selected_models.input_identity()
-    report['model_identity'] = selected_models.input_identity()
+    assert len(selected_models.specialists) == 6
+    report['models'] = [{'vibe': vibe, 'mode': mode, 'artifact': model['sha256']}
+                        for vibe, mode, model, _ in selected_models.specialists]
     monkeypatch.setattr('yt_playlist.core.updatecheck._raw_version', lambda: '0.0.0.dev0')
     store = Store(path)
     worker = None
@@ -219,7 +220,7 @@ def test_automatic_refresh_and_served_chill_workflow_actual_library(monkeypatch,
                                            'menu_id': offer['menu_id'], 'launch_id': 'review-current-chill'})
             episode = started['episode_id']
             current, = started['entries']
-            post('/radio/playing', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
+            post('/radio/rotate', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
             _wait_for_menu(client, radio, report, 'initial menu')
             assert radio.session.app_owned
             for share in (.1, .5, .85):
@@ -255,16 +256,17 @@ def test_automatic_refresh_and_served_chill_workflow_actual_library(monkeypatch,
                     _wait_for_menu(client, radio, report, f'selected {share}/{index}')
                     stream = {'index': index, 'served': []}
                     case['streams'].append(stream)
-                    # Six acknowledgements cover the complete visible preview, not an invented repeat gate.
+                    # Six rotations cover the complete visible preview, not an invented repeat gate.
                     for _ in range(6):
                         reply = post('/radio/continue', {'episode_id': episode,
                                                         'occurrence_id': current['occurrenceId']})
                         current, = reply['entries']
-                        acknowledged = post('/radio/playing', {'episode_id': episode,
+                        post('/radio/rotate', {'episode_id': episode,
                                                               'occurrence_id': current['occurrenceId']})
                         _wait_for_menu(client, radio, report, f'continued {share}/{index}')
                         track = radio.session.tracks[radio.session.position]
-                        assert track['key'] == acknowledged['tracks'][acknowledged['position']]['key']
+                        visible = client.get('/radio/status').json()
+                        assert track['key'] == visible['tracks'][visible['position']]['key']
                         persisted = store.playlists.device_playlist(radio.session.local_id)
                         occurrence = next(entry for entry in persisted['entries']
                                           if entry['id'] == current['occurrenceId'])

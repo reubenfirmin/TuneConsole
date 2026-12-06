@@ -17,7 +17,7 @@ class PendingCommands:
         return getattr(self.store, '_recommendation_retirement_pending', False)
 
     def observations_pending(self):
-        return bool(self.store.choice_capture.opportunities())
+        return self.store.choice_capture.has_choice_captures()
 
     def cleanup(self, batch):
         from yt_playlist.rec import candidate_refresh, recommendation_retirement

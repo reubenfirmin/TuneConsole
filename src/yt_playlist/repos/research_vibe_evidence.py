@@ -6,8 +6,7 @@ from .schema_catalog import catalog_rows
 def contributor_measurements(conn, inputs, limit):
     marks = ','.join('?' for _ in inputs)
     return [dict(row) for row in conn.execute(f'''
-        SELECT m.id,m.recording_id,m.source,v.value AS model_version,m.input_digest
-        FROM measurements m JOIN vibe_versions v ON v.id=m.model_version_id
+        SELECT m.id,m.recording_id,m.source,m.input_digest FROM measurements m
         WHERE m.id IN ({marks}) ORDER BY m.recording_id,m.id LIMIT ?''', (*inputs, limit))]
 
 
@@ -24,11 +23,10 @@ def recording_profile_sources(conn, recording_id):
 
 def current_fit_lineage(conn, key):
     return [dict(row) for row in conn.execute('''
-        SELECT v.*,version.value AS model_version,m.input_digest,p.policy_version,p.lineage_complete
-        FROM vibe_recording_fits v JOIN recordings r ON r.id=v.recording_id
+        SELECT v.*,m.input_digest,p.lineage_complete
+        FROM recording_vibes v JOIN recordings r ON r.id=v.recording_id
         LEFT JOIN measurements m ON m.id=v.measurement_id
-        LEFT JOIN vibe_versions version ON version.id=m.model_version_id
-        LEFT JOIN vibe_predictions p ON p.id=v.prediction_id WHERE r.identity_key=? ORDER BY v.vibe''', (key,))]
+        LEFT JOIN predictions p ON p.id=v.prediction_id WHERE r.identity_key=? ORDER BY v.vibe''', (key,))]
 
 
 def measurement_samples(conn, measurement_id):
@@ -52,9 +50,8 @@ def lineage_counts(conn):
 
 def predictions_with_lineage(conn):
     return conn.execute('''
-        SELECT p.id AS prediction_id,p.recording_id,p.vibe,p.kind,p.policy_version,p.lineage_complete
-        FROM predictions state JOIN vibe_predictions p ON p.id=state.id
-        WHERE state.provenance_state='ready' ORDER BY p.id DESC''')
+        SELECT p.id AS prediction_id,p.recording_id,p.vibe,p.kind,p.lineage_complete
+        FROM predictions p WHERE p.provenance_state='ready' ORDER BY p.id DESC''')
 
 
 def recording_provider_sources(conn, recording_id):

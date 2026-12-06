@@ -48,7 +48,7 @@ def test_named_chill_streams_work_during_automatic_refresh(monkeypatch, seed_id)
             episode = started['episode_id']
             current, = started['entries']
             assert current['recordingId'] == seed_id
-            post('/radio/playing', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
+            post('/radio/rotate', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
             _wait_for_menu(client, radio, report, 'initial menu', filename='pending-chill-http.json')
             before = client.get('/radio/status').json()
             current_key = before['tracks'][before['position']]['key']
@@ -98,11 +98,12 @@ def test_named_chill_streams_work_during_automatic_refresh(monkeypatch, seed_id)
                     reply = post('/radio/continue', {'episode_id': episode,
                                                     'occurrence_id': current['occurrenceId']})
                     current, = reply['entries']
-                    acknowledged = post('/radio/playing', {'episode_id': episode,
+                    post('/radio/rotate', {'episode_id': episode,
                                                           'occurrence_id': current['occurrenceId']})
                     _wait_for_menu(client, radio, report, f'continued {index}', filename='pending-chill-http.json')
                     track = radio.session.tracks[radio.session.position]
-                    assert track['key'] == acknowledged['tracks'][acknowledged['position']]['key']
+                    visible = client.get('/radio/status').json()
+                    assert track['key'] == visible['tracks'][visible['position']]['key']
                     persisted = store.playlists.device_playlist(radio.session.local_id)
                     occurrence = next(entry for entry in persisted['entries']
                                       if entry['id'] == current['occurrenceId'])

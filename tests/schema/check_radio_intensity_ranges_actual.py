@@ -55,7 +55,7 @@ def test_intensity_ranges_on_published_library(request, tmp_path, monkeypatch, a
         seed, queued = candidates._initial_track_group_pool(group)[:2]
         report['recordings'] = store.conn.execute('SELECT count(*) FROM recordings').fetchone()[0]
         report['generation'] = candidates.prepared.generation
-        controller = RadioListening(store, None, None, RLock(), lambda: at)
+        controller = RadioListening(store, None, RLock(), lambda: at)
         policy = RadioPolicy(store, lambda: at)
         # The real library can select local recordings. Give the isolated
         # playlist writer their catalog entries; this check measures selection

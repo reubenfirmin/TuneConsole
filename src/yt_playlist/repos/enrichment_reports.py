@@ -3,7 +3,6 @@ import json
 
 from yt_playlist.repos import metadata_writes as metadata, metadata_runtime
 from yt_playlist.repos import recording_library, catalog_query
-from yt_playlist.repos.album_queries import TRACK_LINKS
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
 from yt_playlist.repos.enrichment_sql import TRACKS_CTE, pending_coverage
 from yt_playlist.repos import metadata_file_writes
@@ -12,6 +11,45 @@ from yt_playlist.core.metadata_file_contract import revision_key
 
 
 class EnrichmentReportsRepo(Repo):
+    @snapshot_read
+    def track_metadata_facts(self, recording_id):
+        """Detach one recording's exact selections and retained evidence receipts."""
+        recording = self.conn.execute('SELECT metadata_provider_history,metadata_corrections '
+            'FROM recordings WHERE id=?', (recording_id,)).fetchone()
+        if recording is None:
+            return None
+        tracks = {row['id']: dict(row) for row in self.conn.execute('''
+            SELECT t.*,s.local_id,s.source_type,s.local_details,s.local_path,s.metadata_corrected_fields
+            FROM catalog_tracks t JOIN track_sources s ON s.id=t.id WHERE t.recording_id=?
+        ''', (recording_id,))}
+        sources = {entry: metadata.selected_sources(self.conn, entry,
+            (*metadata.ITEM_FIELDS, *metadata.RECORDING_FIELDS)) for entry in tracks}
+        choices = [dict(row) for row in self.conn.execute('''
+            SELECT c.*,p.provider FROM current_runtime_choices c
+            JOIN track_sources s ON s.id=c.entry_id
+            LEFT JOIN enrichment_provider_config p ON p.metadata_provider_id=c.provider_id
+            WHERE s.recording_id=? AND c.kind<>0
+        ''', (recording_id,))]
+        providers = [dict(row) for row in self.conn.execute('''
+            SELECT s.provider,s.at,p.metadata_provider_id provider_id FROM enrichment_provider_state s
+            JOIN enrichment_provider_config p ON p.provider=s.provider
+            WHERE s.recording_id=? AND p.metadata_provider_id IS NOT NULL
+        ''', (recording_id,))]
+        native = [dict(row) for row in self.conn.execute('''
+            SELECT s.source_key,s.provider,s.scope,s.entity_id,s.revision FROM rec_musical_sources s
+            JOIN rec_musical_links l ON l.source_key=s.source_key WHERE l.recording_id=?
+        ''', (recording_id,))]
+        for kind, rows in (('choices', choices), ('alternatives', providers), ('native', native)):
+            for row in rows:
+                owner = ((row['id'],) if kind == 'choices' else
+                         (recording_id, row['provider_id']) if kind == 'alternatives' else (row['source_key'],))
+                revision = float(row['at']) if kind == 'alternatives' else row['revision']
+                row['document'] = (kind, owner, revision)
+                row['file'] = metadata_file_writes.reference(self.conn, kind, owner, revision)
+        return dict(tracks=tracks, sources=sources, choices=choices, providers=providers, native=native,
+                    selections=json.loads(recording['metadata_provider_history']),
+                    corrections=json.loads(recording['metadata_corrections']))
+
     @snapshot_read
     def provider_outcome_facts(self):
         """Current Library checks, their retained answers, and selected genre owners.
@@ -117,15 +155,6 @@ class EnrichmentReportsRepo(Repo):
             "WHERE pt.playlist_id=? AND c.resolved=0 AND c.field<>'energy'", (playlist_id,)).fetchone()
         return row["n"]
 
-    @synchronized
-    def conflict_count_for_album(self, album_browse_id) -> int:
-        row = self.conn.execute(
-            "SELECT COUNT(*) n FROM enrichment_conflict c "
-            "JOIN catalog_tracks t ON t.id=c.track_id "
-            f"WHERE EXISTS(SELECT 1 FROM {TRACK_LINKS} a WHERE a.entry_id=t.id AND a.browse_id=?) "
-            "AND c.resolved=0 AND c.field<>'energy'", (album_browse_id,)).fetchone()
-        return row["n"]
-
     def _conflicts(self, rows) -> list:
         return [{"track_id": r["track_id"], "title": r["title"], "artist": r["artist"],
                  "video_id": r["video_id"], "mb_recording_id": r["mb_recording_id"], "field": r["field"],
@@ -140,16 +169,6 @@ class EnrichmentReportsRepo(Repo):
             "JOIN catalog_tracks t ON t.id=c.track_id "
             "WHERE pt.playlist_id=? AND c.resolved=0 AND c.field<>'energy' ORDER BY t.title, c.field",
             (playlist_id,)).fetchall()
-        return self._conflicts(rows)
-
-    @synchronized
-    def unresolved_conflicts_for_album(self, album_browse_id) -> list:
-        rows = self.conn.execute(
-            "SELECT c.track_id, c.field, c.candidates, t.title, t.artist, t.video_id, t.mb_recording_id "
-            "FROM enrichment_conflict c JOIN catalog_tracks t ON t.id=c.track_id "
-            f"WHERE EXISTS(SELECT 1 FROM {TRACK_LINKS} a WHERE a.entry_id=t.id AND a.browse_id=?) "
-            "AND c.resolved=0 AND c.field<>'energy' ORDER BY t.title, c.field",
-            (album_browse_id,)).fetchall()
         return self._conflicts(rows)
 
     @synchronized

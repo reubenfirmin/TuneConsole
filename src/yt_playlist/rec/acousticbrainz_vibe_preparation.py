@@ -62,17 +62,16 @@ def rescore(store, limit):
             return False
         raw = reader.vibe_predictions.acousticbrainz_model()
         coefficients = model.coefficients(model.saved_model(raw))
-        version = model.estimate_version(coefficients)
-        model_identity = model.fingerprint(coefficients)
         rows = reader.vibe_predictions.acousticbrainz_estimate_page(pending['cursor'], limit)
         updates, count, last = [], 0, None
         for (recording, classifiers), fits in groupby(rows, key=lambda row: (row[0], row[1])):
             count += 1
             last = recording
-            stale = {fit['vibe']: coefficients[fit['vibe']] for fit in fits
-                     if not fit['inputs_version'].endswith('/' + model_identity)}
-            if stale:
-                scores = model.score(json.loads(classifiers), stale)
-                updates.extend((score, version, recording, vibe) for vibe, score in scores.items())
+            fits = list(fits)
+            saved = {fit['vibe']: fit['score'] for fit in fits}
+            labeled = {fit['vibe'] for fit in fits if fit['labeled']}
+            scores = model.score(json.loads(classifiers), {vibe: coefficients[vibe] for vibe in saved})
+            updates.extend((score, recording, vibe) for vibe, score in scores.items()
+                           if score != saved[vibe] or vibe in labeled)
         cursor = last if count == limit else None
         return captured.publish(lambda: store.vibe_predictions.publish_acousticbrainz_page(updates, cursor))

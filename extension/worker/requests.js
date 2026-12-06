@@ -34,6 +34,7 @@ function createRequestForwarder({origin, tabs, sensors}) {
         outcome = "uncertain";
         return chrome.tabs.sendMessage(tab.id, {
           type: "fetch", url: frame.url, method: frame.method, body: frame.body, auth,
+          ...(frame.timeoutMs ? {timeoutMs: frame.timeoutMs} : {}),
         });
       };
       const failed = error => {

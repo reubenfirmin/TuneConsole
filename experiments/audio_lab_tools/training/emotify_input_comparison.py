@@ -262,7 +262,6 @@ def summarize(db):
             all_shared += all(present)
             any_shared += any(present)
         counts = research_audio.library_source_counts(conn)
-        version_counts = research_audio.library_source_counts(conn, model_hash=model_hash)
         runs = research_audio.latest_complete_library_runs(conn)
         compatible = matched = stale = invalid = 0
         maximum_error = 0.
@@ -278,16 +277,15 @@ def summarize(db):
             current = research_audio.recording_fits(conn, run['recording_id'])
             current = [row for row in current if row['vibe'] in model['labels']]
             if {row['vibe'] for row in current} == set(model['labels']) and all(
-                                         row['source'] == 'audio_measurement' and row['inputs_version'].endswith('/' + model_hash)
-                                         for row in current):
+                    row['source'] == 'audio_measurement' for row in current):
                 error = max(abs(row['score'] - expected[row['vibe']]) for row in current)
                 maximum_error = max(maximum_error, error)
                 matched += int(error < 1e-12)
+                stale += int(error >= 1e-12)
             else: stale += 1
         report['actual_library'] = {'observed_at': stamp(), 'library_recordings_with_video': len(library),
             'provider_shared_field_counts': availability, 'all_shared_fields': all_shared, 'any_shared_field': any_shared,
             'prepared_source_counts': {row['source']: row['n'] for row in counts},
-            'current_model_version_source_counts': {row['source']: row['n'] for row in version_counts},
             'complete_capture_recordings': len(runs), 'compatible_capture_recordings': compatible,
             'incompatible_capture_recordings': invalid, 'prepared_current_model_matches': matched,
             'prepared_stale_or_missing': stale, 'maximum_current_model_score_error': maximum_error,

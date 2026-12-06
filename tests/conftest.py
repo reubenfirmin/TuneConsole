@@ -646,6 +646,11 @@ class FakeClient:
                 if t.get("setVideoId"):
                     results.append({"videoId": vid, "setVideoId": t["setVideoId"]})
         return {"status": "STATUS_SUCCEEDED", "playlistEditResults": results}
+    def ensure_playlist_items(self, playlistId, items):
+        present = {track['videoId'] for track in self._tracks.get(playlistId, [])}
+        missing = [item['videoId'] for item in items if not present.intersection(item['videoIds'])]
+        for start in range(0, len(missing), 100):
+            self.add_playlist_items(playlistId, missing[start:start + 100])
     def remove_playlist_items(self, playlistId, videos):
         self.removed.append((playlistId, list(videos)))
         handles = {v["setVideoId"] for v in videos if v.get("setVideoId")}

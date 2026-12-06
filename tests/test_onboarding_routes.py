@@ -69,7 +69,7 @@ def test_saved_album_starter_arrives_without_tracks_or_training(store):
     html = client.get('/home/onboard/start').text
     assert 'First record' in html
     assert 'Here’s an album to listen to while we find more music for you.' in html
-    assert "x-data='albumPlayback(" in html
+    assert 'data-album-play="MPRE_first"' in html
     assert 'data-onboarding-album="MPRE_first"' in html
     assert 'Play album' in html and 'Play mix' not in html
     assert 'every 3s' not in html
@@ -162,7 +162,7 @@ def test_generated_starter_hides_radio_until_setup_is_complete(store):
     assert store.settings.get_setting('onboard_listening_format') is None
 
 @pytest.mark.parametrize('first_sounds', [False, True])
-def test_only_first_sounds_generation_attaches_continuation_to_the_confirmed_playlist(store, first_sounds):
+def test_only_first_sounds_generation_attaches_continuation_to_the_saved_playlist(store, first_sounds):
     from tests.conftest import _track
 
     remote, client = _client(store)
@@ -176,12 +176,16 @@ def test_only_first_sounds_generation_attaches_continuation_to_the_confirmed_pla
     response = client.post('/home/generate', headers={'HX-Request': 'true'}, data={
         'name': 'First sounds', 'tracks': json.dumps(tracks), 'first_sounds': '1' if first_sounds else '0'})
     assert response.status_code == 200
-    assert response.headers['HX-Redirect'].startswith('/playlist/')
-    playlist = json.loads(response.headers['HX-Trigger'])['generated-playlist-saved']['playlist']
+    playlist_id = response.context['pid']
+    assert f'data-generated-playlist="{playlist_id}"' in response.text
+    assert f'window.location.assign("/playlist/{playlist_id}")' in response.text
+    assert not remote.created
+    assert [track['video_id'] for track in store.charts.playlist_tracks_detail(playlist_id)] == [
+        track['video_id'] for track in tracks]
     state = client.app.state.ctx.first_sounds.state
     if first_sounds:
-        assert state['local_id'] == int(response.headers['HX-Redirect'].rsplit('/', 1)[1])
-        assert state['playlist'] == playlist
+        assert state['local_id'] == playlist_id
+        assert state['playlist'] is None
         assert [track['video_id'] for track in state['tracks']] == [track['video_id'] for track in tracks]
     else:
         assert state is None
@@ -378,7 +382,7 @@ def test_established_home_keeps_retry_diagnostics_out_of_the_dashboard(store, ou
     store.settings.set_setting("last_sync_at", "1000")
     store.settings.set_setting("last_sync_outcome", outcome)
     html = client.get("/").text
-    assert 'id="home-feed"' in html
+    assert 'class="dash-nav section-nav"' in html
     assert 'data-setup-pending="false"' in html
     assert 'id="library-import-details"' not in html
     assert "Some items need a retry" not in html
@@ -485,7 +489,7 @@ def test_live_offer_readiness_agrees_between_home_and_setup_without_modes(store)
 
     # A sparse account already has a usable personal mix on a direct Home visit.
     html = client.get("/").text
-    assert 'id="home-feed"' in html
+    assert 'class="dash-nav section-nav"' in html
     assert 'id="onboarding-feed"' not in html
     assert 'data-setup-pending="false"' in html
     assert not onboarding.initial_setup_pending(store, 1000)

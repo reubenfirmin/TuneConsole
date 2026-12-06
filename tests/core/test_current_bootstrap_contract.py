@@ -76,7 +76,7 @@ def _assert_fresh_schema(conn):
     for name, kind in (('accounts', 'table'), ('listening_days', 'view'), ('playlists_scope_insert', 'trigger')):
         assert expected[name][0] == objects[name] == kind
     assert objects['ix_genre_catalog_name'] == 'index'
-    assert 'model_version_id' in {row[1] for row in conn.execute('PRAGMA table_info(measurements)')}
+    assert {row[1]: row[3] for row in conn.execute('PRAGMA table_info(measurements)')}['model_version_id'] == 0
     assert not conn.execute('PRAGMA foreign_key_check').fetchall()
     assert 'schema_migrations' not in objects
     assert list(map(tuple, conn.execute('SELECT version,name FROM schema_changes ORDER BY version'))) == [

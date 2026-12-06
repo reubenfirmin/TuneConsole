@@ -10,7 +10,6 @@ from statistics import mean
 from yt_playlist.rec import audio_vibe_runtime as bounded
 
 FORMAT = 'audio-vibe-uplift-1'
-VERSION = 'uplift-routing-2'
 MAX_BYTES = 256 * 1024
 DEFAULT_PATH = Path(__file__).with_name('data') / 'uplift-vibes.json'
 ENVIRONMENT_KEY = 'YT_PLAYLIST_AUDIO_VIBE_UPLIFT_MODEL'
@@ -27,10 +26,6 @@ def configured_path():
 
 def mode():
     return 'active' if bounded.configured(MODE_KEY, 'active') == 'active' else 'off'
-
-
-def identity():
-    return bounded.identity(VERSION, mode(), configured_path(), load)
 
 
 def validate(artifact):

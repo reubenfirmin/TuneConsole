@@ -300,10 +300,10 @@ def _write(path, chunks, *, max_bytes, age=None, expected=None, expected_digest=
             now = time.time_ns()
             modified, changed = (age.mtime_ns, age.ctime_ns) if age is not None else (now, now)
             output.write(TRAILER.pack(MAGIC, size, modified, changed, digest.digest()))
-            os.utime(pending, ns=(modified, modified))
+            output.flush()
             if durable:
-                output.flush()
                 os.fsync(output.fileno())
+        os.utime(pending, ns=(modified, modified))
         result = _PreparedFile(path, pending, expected, durable)
         pending = None
         return result

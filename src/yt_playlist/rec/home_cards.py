@@ -46,6 +46,7 @@ class PoolJob(Protocol):
     exclude_keys: list[str]
     done: bool
     error: str | None
+    result: dict | None
     events: Any
 
 
@@ -544,12 +545,12 @@ class HomeCards:
         for lane in ("wheelhouse", "explore", "fresh", fourth):
             proto = next((p for p in protos if p["lane"] == lane), None)
             scoped = parameters if lane == "fresh" else {**parameters, "lane": lane, "epoch": epoch}
-            if proto is None and lane != "fresh":
+            job = pool_job if lane == "fresh" else self.jobs.latest("library_pool", scoped)
+            if proto is None and lane != "fresh" and not self._empty_library_job(job):
                 excluded = [ordering._field(t, "key") for p in protos for t in p["tracks"]]
                 proto = self.built_library(scoped, now, excluded, card_builder=card_builder)
                 if proto:
                     protos.append(proto)
-            job = pool_job if lane == "fresh" else self.jobs.latest("library_pool", scoped)
             slots.append({"proto": proto, "pool": None if proto else self.pool_view(
                 scoped, job, genre_options=genre_options)})
         notice = request.genre_notice
@@ -583,6 +584,11 @@ class HomeCards:
             self.logger.warning("mode-impression log failed", exc_info=True)
 
     @staticmethod
+    def _empty_library_job(job):
+        return (job is not None and job.kind == 'library_pool' and job.done and not job.error
+                and bool((job.result or {}).get('empty')))
+
+    @staticmethod
     def pool_label(parameters):
         lane = parameters.get("lane", "fresh")
         return (_CARD_LABELS[lane] if lane != "temporal"
@@ -592,10 +598,9 @@ class HomeCards:
         lane = parameters.get("lane", "fresh")
         fresh = lane == "fresh"
         if done is None:
-            # A prepared Home menu can predate this job's output. Successful
-            # completion alone cannot establish an empty pool: retain its poll
-            # until pool() checks current output, including after a board refresh.
-            done = job is not None and job.done and bool(job.error)
+            # An explicit empty result is terminal. Other successful jobs still
+            # need pool() to check their output; a prepared menu can predate it.
+            done = job is not None and job.done and (bool(job.error) or self._empty_library_job(job))
         building = job is not None and not done
         message = job.events[-1]["text"] if building and job.events else "Finding matching songs…"
         if job and done:
@@ -681,7 +686,7 @@ class HomeCards:
         # observation. A job finishing between them still needs another poll.
         done = job.done
         waiting = getattr(job, 'outcome', None) == 'waiting'
-        if (done or waiting) and not job.error:
+        if (done or waiting) and not job.error and not self._empty_library_job(job):
             proto = (self.built_fresh(job.parameters, now) if job.kind == "fresh_pool"
                      else self.built_library(job.parameters, now, job.exclude_keys))
             if waiting:

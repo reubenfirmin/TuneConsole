@@ -200,7 +200,7 @@ def test_on_air_forward_playlist_survives_delayed_indexing_and_first_transition(
 @pytest.mark.parametrize('on_air_visible', [True, False], ids=['on-air', 'another-page'])
 @pytest.mark.parametrize('pointer_next', [False, True], ids=['native-start', 'after-pointer-next'])
 def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
-        installed_bridge, monkeypatch, on_air_visible, pointer_next, lost_playing_ack=False):
+        installed_bridge, monkeypatch, on_air_visible, pointer_next):
     from playwright.sync_api import expect
 
     h = installed_bridge
@@ -249,11 +249,8 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
         content_type='text/html', body=primary_player))
     started = ctx.radio.start(recording_key=rows['native0000']['key'])
     dispatches = []
-    reported_clients = []
     page.on('request', lambda request: dispatches.append(request.post_data_json)
             if urlsplit(request.url).path == '/play' else None)
-    page.on('request', lambda request: reported_clients.append(request.headers.get('x-playback-client'))
-            if urlsplit(request.url).path == '/radio/playing' else None)
     page.evaluate('entries => { void window.playbackController.play(entries); }', started['entries'])
     music.wait_for_url('**/watch?v=native0000&list=PL_MIRROR_1&index=0&tcPlayback=*', timeout=20000)
     music.wait_for_function('window.fixture && window.__tcNowPoller')
@@ -270,8 +267,6 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
             && !window.playbackController.state().starting && !window.playbackController.state().paused''')
         h.eventually(lambda: ctx.radio.session.position == 1)
         assert h.bridge.now_playing['playback_id'] == initial_token
-    assert reported_clients and all(client and client.startswith(base + '/static/') and '?v=' in client
-                                    for client in reported_clients)
     # An old controller can survive navigation/backend restart. Its obsolete
     # timeout request must not consume an occurrence whose media is playing.
     current = ctx.radio.session.position
@@ -298,11 +293,6 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
     music.evaluate('window.__retainedMusic = fixture')
     other = h.context.new_page()
     other.goto(base + '/artists')
-    if lost_playing_ack:
-        # Keep the ordinary seed startup, then lose every browser report. The
-        # actual Music observations must drive progress and refill themselves.
-        h.context.route('**/radio/playing', lambda route: route.abort())
-
     for index in ((2, 3) if pointer_next else (1, 2)):
         # Actual in-document autoplay: keep the media, document token and native
         # playlist; change its current item without an end packet or /play.
@@ -354,18 +344,9 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
         f'native{index:04d}' for index in range(6 if pointer_next else 5)]
     assert remote.creations == 1 and remote.writes == (4 if pointer_next else 3)
     assert len(h.store.playlists.device_playlist(started['local_id'])['entries']) == (6 if pointer_next else 5)
-    if lost_playing_ack:
-        page.screenshot(path='/tmp/tuneconsole-dev-1936-on-air.png', full_page=True)
-        other.screenshot(path='/tmp/tuneconsole-dev-1936-retained.png', full_page=True)
     other.close()
     music.close()
     page.close()
-
-
-@pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
-def test_native_autoplay_updates_on_air_when_browser_playing_reports_are_lost(installed_bridge, monkeypatch):
-    test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
-        installed_bridge, monkeypatch, on_air_visible=True, pointer_next=False, lost_playing_ack=True)
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)

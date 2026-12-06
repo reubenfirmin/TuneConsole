@@ -309,6 +309,7 @@ def test_empty_and_failed_library_builds_stop_polling_and_offer_retry(store, mon
     def prepare(*args, **kwargs):
         if failed:
             raise RuntimeError("provider internals")
+        return {'empty': True}
     from yt_playlist.library import pool_composition
     monkeypatch.setattr(pool_composition, 'library', lambda database: SimpleNamespace(prepare=prepare))
     # An explicit empty-lane job needs neither candidate generation nor an
@@ -324,6 +325,9 @@ def test_empty_and_failed_library_builds_stop_polling_and_offer_retry(store, mon
     assert 'aria-label="Build comfort listening"' in response.text
     assert 'hx-trigger="every 2s"' not in response.text
     assert "provider internals" not in response.text
+    message = ('Mix not completed. You can try again.' if failed
+               else 'Not enough matching songs in your library.')
+    assert message in response.text
 
 
 def test_library_pool_rejects_invalid_requests(store, monkeypatch):

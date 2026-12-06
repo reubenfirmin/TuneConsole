@@ -1,310 +1,138 @@
-"""Radio startup with old playback reports and partially accepted YouTube writes."""
+"""Saved app queues remain authoritative across startup and playback supersession."""
+from copy import deepcopy
 import json
 import time
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import pytest
 
 from tests.radio_session_support import (
-    completed_poc as poc, completed_radio_schema, completed_radio_store, play,
-    controlled_radio_checkpoints,
+    completed_poc as poc, completed_radio_schema, completed_radio_store,
 )
-from tests.test_radio_start_overlap import poc as owned_poc, radio_schema
-from tests.store_fixture_support import reuse_reporting_reader, use_native_sql_calls, without_query_timing
-from yt_playlist.web.radio_playlist_io import PlaylistChanged, PlaylistPending
+from tests.test_radio_session import saved, settled, rotate
 from yt_playlist.web.radio_session import PlaylistRadio
-from yt_playlist.library import generated_acquisition
-
-
-pytestmark = pytest.mark.usefixtures('without_query_timing', 'controlled_radio_checkpoints')
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These controllers and route-only apps have no periodic application jobs."""
-
-
-@pytest.fixture
-def owned_playback(owned_poc, monkeypatch):
-    from yt_playlist.core.bridge import Bridge
-
-    controller, remote, frames, *_ = owned_poc
-    # These three playback-intent consumers are synchronous; checkpoint storage
-    # is supplied below them, so they need no optimistic snapshot guards.
-    use_native_sql_calls(monkeypatch)
-    bridge = Bridge()
-    bridge._send = frames.append
-    monkeypatch.setattr('yt_playlist.core.bridge.asyncio.run_coroutine_threadsafe', lambda frame, loop: None)
-    controller.ctx.bridge = controller.playback.bridge = bridge
-    with reuse_reporting_reader(controller.ctx.store, monkeypatch):
-        yield controller, remote, frames, bridge
+from yt_playlist.web.routes import radio_session
 
 
 def test_clustered_saved_seed_grid_is_rebuilt_after_upgrade(poc):
-    controller, *_ = poc
-    store = controller.ctx.store
+    c, *_ = poc
     tracks = [{'key': f'tycho-{i}', 'video_id': f'tycho-{i}', 'artist': 'Tycho'} for i in range(4)] + [
         {'key': f'artist-{i}', 'video_id': f'artist-{i}', 'artist': f'Artist {i}'} for i in range(12)]
-    store.settings.set_setting('radio_seed_offer', json.dumps({'menu_id': 'old-grid', 'tracks': tracks}))
-    assert controller._seed_offer(store) == (None, ())
-    store.settings.set_setting('radio_seed_offer', json.dumps({
+    c.ctx.store.settings.set_setting('radio_seed_offer', json.dumps({'menu_id': 'old-grid', 'tracks': tracks}))
+    assert c._seed_offer(c.ctx.store) == (None, ())
+    c.ctx.store.settings.set_setting('radio_seed_offer', json.dumps({
         'menu_id': 'new-grid', 'tracks': tracks, 'artist_diversity': 1}))
-    assert controller._seed_offer(store) == ('new-grid', tracks)
+    assert c._seed_offer(c.ctx.store) == ('new-grid', tracks)
 
 
-def test_newer_direct_play_survives_older_radio_creation(owned_playback, monkeypatch):
-    controller, remote, frames, bridge = owned_playback
-    create = generated_acquisition.create_generated_playlist
+def test_newer_direct_play_survives_older_radio_preparation(poc, monkeypatch):
+    c, _, frames, *_ = poc
+    prepare, saved_ids = c.recordings.start, []
     direct = {'type': 'navigate', 'url': 'https://music.youtube.com/watch?v=newer'}
 
-    def create_after_direct(*args, **kwargs):
-        result = create(*args, **kwargs)
-        assert bridge.send_control(direct, intent=bridge.begin_playback_intent())
+    def prepared_after_direct(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        saved_ids.append(result.local_id)
+        assert c.ctx.bridge.send_control(direct, intent=c.ctx.bridge.begin_playback_intent())
         return result
 
-    monkeypatch.setattr(generated_acquisition, 'create_generated_playlist', create_after_direct)
-    assert controller.start()['ok']
-    assert remote.ids
-    assert controller.ctx.store.playlists.get_playlist(controller.session.local_id)
-    assert controller.persistence.load()['playlist'] == 'PLSESSION'
-    assert frames == [direct]
+    monkeypatch.setattr(c.recordings, 'start', prepared_after_direct)
+    assert not c.start()['ok']
+    assert c.session is None and frames == [direct]
+    assert c.ctx.store.playlists.device_playlist(saved_ids[0])['entries']
 
 
-def test_newer_direct_play_survives_radio_readiness_retry(owned_playback, monkeypatch):
-    controller, remote, frames, bridge = owned_playback
-    read = remote.get_playlist
-    monkeypatch.setattr(remote, 'get_playlist', lambda *args, **kwargs: {'tracks': [{'videoId': 'v1'}], 'trackCount': 1})
-    assert controller.start()['starting']
-    assert not frames
+def test_newer_direct_play_survives_saved_queue_maintenance(poc):
+    c, _, frames, *_ = poc
+    assert c.start()['ok']
+    settled(c)
+    queue = deepcopy(saved(c)['entries'])
     direct = {'type': 'navigate', 'url': 'https://music.youtube.com/watch?v=newer'}
-    bridge.send_control(direct, intent=bridge.begin_playback_intent())
-    monkeypatch.setattr(remote, 'get_playlist', read)
-    controller._complete_start(controller.session)
-    assert controller.session.tracks and not controller.session.initial_tracks
-    assert frames == [direct]
+    assert c.ctx.bridge.send_control(direct, intent=c.ctx.bridge.begin_playback_intent())
+    before = len(frames)
+    c.session.queue_command = None  # A changed desired projection still lacks playback ownership.
+    c.work.coordinator.submit(lambda: c._sync_recording_queue(c.session)).result(10)
+    assert frames[before:] == [] and saved(c)['entries'] == queue
 
 
-def test_radio_route_reserves_playback_before_its_worker_starts(owned_playback, monkeypatch):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    from yt_playlist.controllers.radio_commands import RadioCommands
-    from yt_playlist.web.routes import radio_session
-
-    controller, remote, frames, bridge = owned_playback
-    # Use the real, current starter offer; a locked empty request never reaches
-    # worker dispatch and therefore cannot test playback-intent ownership.
-    controller.ctx.store.settings.set_setting('onboard_listening_format', 'radio')
-    offer = controller.seeds()
-    chosen = offer['tracks'][0]['video_id']
+def test_radio_route_reserves_playback_before_its_worker_starts(poc, monkeypatch):
+    c, _, frames, *_ = poc
+    c.ctx.store.settings.set_setting('onboard_listening_format', 'radio')
+    offer = c.seeds()
     direct = {'type': 'navigate', 'url': 'https://music.youtube.com/watch?v=newer'}
-    dispatched = []
-    starts = []
-    start = controller.start
+    dispatch, starts = c.work.start_worker, []
 
-    def captured_start(*args, intent, **kwargs):
-        starts.append(intent)
-        assert not bridge.playback_intent_current(intent)
-        return start(*args, intent=intent, **kwargs)
+    def delayed(target, **kwargs):
+        if kwargs.get('worker') == 'radio_launch':
+            intent = kwargs['args'][1]
+            assert c.ctx.bridge.playback_intent_current(intent)
+            assert c.ctx.bridge.send_control(direct, intent=c.ctx.bridge.begin_playback_intent())
+            starts.append(intent)
+        return dispatch(target, **kwargs)
 
-    async def delayed(target, *args, **kwargs):
-        dispatched.append(target)
-        if getattr(target, '__func__', None) is RadioCommands.start:
-            bridge.send_control(direct, intent=bridge.begin_playback_intent())
-        return target(*args, **kwargs)
-
-    monkeypatch.setattr(controller.work, 'to_thread', delayed)
-    monkeypatch.setattr(controller, 'start', captured_start)
+    monkeypatch.setattr(c.work, 'start_worker', delayed)
     app = FastAPI()
-    app.include_router(radio_session.build(controller.ctx))
+    app.include_router(radio_session.build(c.ctx))
     with TestClient(app) as client:
-        response = client.post('/radio/start', json={'video_id': chosen, 'menu_id': offer['menu_id']})
-        assert response.status_code == 200, response.text
-        assert response.json()['ok'], response.text
-    assert len(starts) == 1
-    assert len([fn for fn in dispatched if getattr(fn, '__func__', None) is RadioCommands.start]) == 1
-    assert controller.session.local_id is not None
-    assert remote.ids == [chosen] and frames == [direct]
+        response = client.post('/radio/start', json={'recording_key': offer['tracks'][0]['key'],
+            'menu_id': offer['menu_id'], 'seed_playback_id': 'f' * 32})
+    assert response.status_code == 200 and not response.json()['ok']
+    assert len(starts) == 1 and c.session is None and frames == [direct]
 
 
-@pytest.mark.parametrize("presence", ["missing", "stale", "disconnected", "paused", "other_playlist"])
-def test_old_checkpoint_does_not_replace_song_choices_with_a_restore_loader(poc, presence):
+@pytest.mark.parametrize('presence', ['missing', 'stale', 'disconnected', 'paused', 'other_playlist'])
+def test_restored_app_queue_never_replays_audio_from_player_presentation(poc, presence):
     c, _, frames, *_ = poc
     c.start()
-    play(c, "v1")
-    c.suspend()
+    settled(c)
+    rotate(c, 0)
+    rows, episode = deepcopy(saved(c)['entries']), c.session.episode_id
+    c.stop_workers()
+    c.session.stop.set()
+    assert c.work.wait(5)
     bridge = c.ctx.bridge
-    if presence == "missing":
+    bridge.now_playing = {'video_id': 'v1', 'playlist_ytm_id': 'PLSESSION', 'paused': False}
+    bridge.now_playing_seen_at = time.monotonic()
+    if presence == 'missing':
         bridge.now_playing = None
-        bridge.now_playing_seen_at = None
-    elif presence == "stale":
-        bridge.now_playing_seen_at = time.monotonic() - 20
-    elif presence == "disconnected":
-        bridge.connected = False
-    elif presence == "paused":
-        bridge.now_playing["paused"] = True
+    elif presence == 'stale':
+        bridge.now_playing_seen_at -= 20
+    elif presence == 'disconnected':
+        bridge.disconnect()
+    elif presence == 'paused':
+        bridge.now_playing['paused'] = True
     else:
-        bridge.now_playing["playlist_ytm_id"] = "MIXTAPE"
-    restarted = PlaylistRadio(c.ctx)
+        bridge.now_playing['playlist_ytm_id'] = 'MIXTAPE'
+    restored = PlaylistRadio(c.ctx)
+    c.ctx.radio = restored
     before = len(frames)
-    for _ in range(3):
-        state = restarted.bootstrap()["state"]
-        assert not state["active"]
-        assert not state.get("resolving")
-        restarted.join()
-    assert len(frames) == before
+    bootstrap = restored.bootstrap()['state']
+    assert not bootstrap.get('resolving')
+    assert restored.join()['episode_id'] == episode
+    assert saved(restored)['entries'] == rows
+    assert not any(frame['type'] == 'navigate' for frame in frames[before:])
 
 
-@pytest.mark.parametrize("accepted", [["v1", "v3"], ["v2", "v3"], ["v1", "v2"], ["v3"]])
-def test_unselected_launch_uses_a_settled_complete_subset_without_repeating_the_write(poc, monkeypatch, accepted):
-    c, remote, frames, workers, _ = poc
-    read = remote.get_playlist
-
-    def saved(*args, **kwargs):
-        return {**read(*args, **kwargs), "tracks": [
-            {"videoId": video, "setVideoId": "set-" + video} for video in accepted],
-            "trackCount": len(accepted)}
-
-    monkeypatch.setattr(remote, "get_playlist", saved)
-    assert c.start()["starting"]
-    s = c.session
-    assert frames == []
-    with pytest.raises(PlaylistPending):
-        c._complete_start(s)
-    s.preparation_seen_at = time.monotonic() - 10
-    c._complete_start(s)
-    assert [t["video_id"] for t in s.tracks] == accepted
-    assert [t["video_id"] for t in c.ctx.store.charts.playlist_tracks_detail(s.local_id)] == accepted
-    assert frames == [{"type": "navigate", "url":
-                       f"https://music.youtube.com/watch?v={accepted[0]}&list=PLSESSION"}]
-    assert len(workers) == 1
-    assert not remote.adds and not remote.removes
-    assert not s.initial_tracks
-    assert s.directions.seed["video_id"] == accepted[0]
-    assert set(s.choices) == {accepted[0]}
-    assert s.rejected == {"v1", "v2", "v3"} - set(accepted)
-    assert not s.rejected.intersection(t["video_id"] for b in c.status()["directions"] for t in b["tracks"])
-    # The durable checkpoint contains only the rows YouTube actually saved.
-    assert [t["video_id"] for t in c.persistence.load()["tracks"]] == accepted
-
-
-def test_initial_partial_read_can_catch_up_before_the_settling_window(poc, monkeypatch):
-    c, remote, frames, *_ = poc
-    read = remote.get_playlist
-    monkeypatch.setattr(remote, "get_playlist", lambda *args, **kwargs: {
-        "tracks": [{"videoId": "v1"}], "trackCount": 1})
-    assert c.start()["starting"] and not frames
-    monkeypatch.setattr(remote, "get_playlist", read)
-    c._complete_start(c.session)
-    assert [t["video_id"] for t in c.session.tracks] == ["v1", "v2", "v3"]
-    assert not c.session.rejected
-    assert len(frames) == 1
-
-
-def test_an_incomplete_read_restarts_the_initial_settling_window(poc, monkeypatch):
-    c, remote, frames, *_ = poc
-    detail = {"tracks": [{"videoId": "v1"}], "trackCount": 1}
-    monkeypatch.setattr(remote, "get_playlist", lambda *args, **kwargs: dict(detail))
-    c.start()
-    c.session.preparation_seen_at = time.monotonic() - 10
-    detail["continuation"] = "next"
-    with pytest.raises(PlaylistPending):
-        c._complete_start(c.session)
-    detail.pop("continuation")
-    with pytest.raises(PlaylistPending):
-        c._complete_start(c.session)
-    assert not frames
-    c.session.preparation_seen_at = time.monotonic() - 10
-    c._complete_start(c.session)
-    assert len(frames) == 1
-
-
-def test_an_empty_settled_playlist_fails_without_navigating_or_retrying_writes(poc, monkeypatch):
-    c, remote, frames, *_ = poc
-    monkeypatch.setattr(remote, "get_playlist", lambda *args, **kwargs: {"tracks": [], "trackCount": 0})
-    c.start()
-    c.session.preparation_seen_at = time.monotonic() - 10
-    with pytest.raises(PlaylistChanged, match="did not save any playable songs"):
-        c._complete_start(c.session)
-    assert not frames and not remote.adds and not remote.removes
-
-
-@pytest.mark.parametrize("detail", [
-    {"tracks": [{"videoId": "v1"}, {"videoId": "v2"}], "trackCount": 3},
-    {"tracks": [{"videoId": "v1"}, {"videoId": "v2"}]},
-    {"tracks": [{"videoId": "v1"}], "trackCount": 1, "continuation": "next"},
-    {"tracks": [{"videoId": "v1"}], "trackCount": 1, "_readAudit": {"exhausted": True, "omitted": 1}},
-    {"tracks": [{"videoId": "v2"}, {"videoId": "v1"}], "trackCount": 2},
-    {"tracks": [{"videoId": "unrelated"}], "trackCount": 1},
+@pytest.mark.parametrize('detail', [
+    {'tracks': [], 'trackCount': 0},
+    {'tracks': [{'videoId': 'v1'}], 'trackCount': 1},
+    {'tracks': [{'videoId': 'v1'}], 'trackCount': 3, 'continuation': 'next'},
+    {'tracks': [{'videoId': 'unrelated'}], 'trackCount': 1},
+    {'tracks': [{'videoId': 'v2'}, {'videoId': 'v1'}], 'trackCount': 2},
 ])
-def test_settling_never_accepts_incomplete_or_unowned_initial_contents(poc, monkeypatch, detail):
+def test_incomplete_or_different_provider_snapshot_cannot_replace_the_app_queue(poc, monkeypatch, detail):
     c, remote, frames, *_ = poc
-    monkeypatch.setattr(remote, "get_playlist", lambda *args, **kwargs: detail)
-    c.start()
-    c.session.preparation_seen_at = time.monotonic() - 10
-    with pytest.raises(PlaylistPending):
-        c._complete_start(c.session)
-    assert frames == []
-    assert c.session.initial_tracks
-    assert not c.session.tracks
-
-
-@pytest.mark.parametrize('proof', ['receipt', 'saved_identity'])
-@pytest.mark.parametrize('replace_seed', [False, True])
-def test_launch_adopts_proven_playback_video_and_skips_an_omitted_song(poc, monkeypatch, proof, replace_seed):
-    c, remote, frames, _, pool = poc
-    for track in pool:
-        track.update(_radio_rotation='unplayed', _radio_rotation_slot='unplayed')
-    pool[30].update(_radio_rotation='familiar', _radio_rotation_slot='new')
-    c.ctx.store.rec_ledger.record_recommendation_outcomes('prior-listen', 'start', [pool[30]['key']], 1)
-    requested = pool[0 if replace_seed else 2]
-    requested.update(title='Ride (Vince Clarke Remix)', artist='Dubfire & Miss Kittin', duration=326)
-    c.ctx.store.tracks.upsert_track(requested['video_id'], requested['title'], requested['artist'], '', 326)
-    c.ctx.store.tracks.update_metadata(requested['video_id'],
-        {'title': requested['title'], 'artist': requested['artist']}, observation={})
-    create = generated_acquisition.create_generated_playlist
-
-    def create_with_receipts(*args, **kwargs):
-        result = create(*args, **kwargs)
-        return {**result, 'added_handles': {requested['video_id']: 'owned-occurrence'}}
-
-    monkeypatch.setattr(generated_acquisition, 'create_generated_playlist', create_with_receipts)
-    substitute = {'videoId': 'v31', 'setVideoId': 'owned-occurrence',
-                  'title': requested['title'], 'artists': [{'name': 'Dubfire'}], 'duration_seconds': 326}
-    if proof == 'saved_identity':
-        substitute['playlistVideoId'] = requested['video_id']
-        monkeypatch.setattr(generated_acquisition, 'create_generated_playlist', create)
-    rows = [substitute, {'videoId': 'v3'}] if replace_seed else [{'videoId': 'v1'}, substitute]
-    monkeypatch.setattr(remote, 'get_playlist', lambda *args, **kwargs: {'tracks': rows, 'trackCount': 2})
-    assert c.start()['starting'] and not frames
-    s = c.session
-    s.preparation_seen_at = time.monotonic() - 10
-    c._complete_start(s)
-    ids = [row['videoId'] for row in rows]
-    assert [t['video_id'] for t in s.tracks] == ids
-    actual = next(t for t in s.tracks if t['video_id'] == 'v31')
-    assert s.directions.seed['video_id'] == ids[0]
-    assert set(s.choices) == {ids[0]}
-    assert s.rejected == {requested['video_id'], 'v2'}
-    assert len(frames) == 1 and f'watch?v={ids[0]}&list=' in frames[0]['url']
-    assert not remote.adds and not remote.removes
-    assert not s.initial_handles
-    preferred = c.ctx.store.tracks.preferred_playback_sources([requested['video_id']])[requested['video_id']]
-    assert preferred['video_id'] == 'v31'
-    assert preferred['key'] == actual['key'] == requested['key']
-    assert [t['video_id'] for t in c.ctx.store.charts.playlist_tracks_detail(s.local_id)] == ids
-    assert [t['video_id'] for t in c.persistence.load()['tracks']] == ids
-    # A later launch reuses the proven video instead of requesting the bad ID again.
-    c.stop()
-    assert c.start(requested['video_id'])['ok']
-    assert 'v31' in remote.ids and requested['video_id'] not in remote.ids
-
-
-def test_launch_skips_unplayable_saved_rows_instead_of_navigating_to_them(poc, monkeypatch):
-    c, remote, frames, *_ = poc
-    rows = [{'videoId': 'v1', 'isAvailable': False}, {'videoId': 'v2'}, {'videoId': 'v3'}]
-    monkeypatch.setattr(remote, 'get_playlist', lambda *args, **kwargs: {'tracks': rows, 'trackCount': 3})
-    assert c.start()['starting'] and not frames
-    c.session.preparation_seen_at = time.monotonic() - 10
-    c._complete_start(c.session)
-    assert [t['video_id'] for t in c.session.tracks] == ['v2', 'v3']
-    assert 'watch?v=v2&list=' in frames[0]['url']
-    assert c.session.rejected == {'v1'}
+    read = remote.get_playlist
+    monkeypatch.setattr(remote, 'get_playlist', lambda *args, **kwargs: deepcopy(detail))
+    assert c.start()['ok']
+    settled(c)
+    rows = deepcopy(saved(c)['entries'])
+    assert len(rows) == 3 and len({row['identity_key'] for row in rows}) == 3
+    assert c.session.position == -1 and c.session.heard == []
+    assert c.persistence.load()['tracks'] == c.session.tracks
+    assert not any(frame['type'] == 'navigate' for frame in frames)
+    monkeypatch.setattr(remote, 'get_playlist', read)
+    c.work.coordinator.submit(lambda: c._sync_recording_queue(c.session)).result(10)
+    assert saved(c)['entries'] == rows
+    assert not c.ctx.store.history.play_events_since(0)

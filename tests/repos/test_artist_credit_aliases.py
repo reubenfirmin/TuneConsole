@@ -31,6 +31,9 @@ def test_provider_aliases_preserve_each_ordered_credit_once(store, collaborator)
                 for identity, credit in zip(identities, credits)]
     assert store.artists.navigation(video='bullet') == expected
     assert store.artists.navigation(album='oto') == expected
+    batch = store.artists.album_navigation_credits(['oto', 'unknown'])
+    assert store.artists.navigation(album='oto', stored=batch['oto']) == expected
+    assert batch['unknown'] == []
 
 
 def test_unidentified_credit_remains_visible_without_provider_ids(store):

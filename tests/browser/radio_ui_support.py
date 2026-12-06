@@ -33,6 +33,7 @@ def radio_ui(home_pages_only, live_app, store, page):
       seen: ['listening', 'radio', 'vibes'], later: true,
     }))''')
     api = SimpleNamespace(state={"active": False}, starts=[], seeds=[], plays=[], playlists=[], stops=[],
+                          launches={}, launch_reads=[], controls=[],
                           hold_seed=False, hold_playlist=False, playing=None, errors=[], tracks=tracks)
 
     def entry(track):
@@ -89,7 +90,7 @@ def radio_ui(home_pages_only, live_app, store, page):
     def play(route):
         request = route.request.post_data_json
         api.plays.append(request)
-        token = f'fixture-playback-{len(api.plays)}'
+        token = request.get('playbackId') or f'fixture-playback-{len(api.plays)}'
         api.playing = {'video_id': parse_qs(urlsplit(request['url']).query)['v'][0],
                        'playback_id': token, 'paused': False, 'output_ready': True}
         route.fulfill(json={'ok': True, 'playback_id': token})
@@ -98,6 +99,23 @@ def radio_ui(home_pages_only, live_app, store, page):
         if api.playing:
             api.playing = {**api.playing, 'paused': True}
         route.fulfill(json={'ok': True})
+
+    def control(route):
+        params = parse_qs(urlsplit(route.request.url).query)
+        assert params['action'][0] in ('pause', 'play')
+        assert params['videoId'][0]
+        api.controls.append(params)
+        if api.playing and params['videoId'][0] == api.playing['video_id']:
+            api.playing = {**api.playing, 'paused': params['action'][0] == 'pause'}
+        # Ordinary controls receive a dispatch receipt, without any extension
+        # acknowledgement or completion observation.
+        route.fulfill(json={'ok': True})
+
+    def launch(route):
+        identity = urlsplit(route.request.url).path.rsplit('/', 1)[-1]
+        api.launch_reads.append(identity)
+        route.fulfill(json=api.launches.get(identity,
+            {'launch_id': identity, 'pending': True, 'ok': False}))
 
     def art(route):
         index = int(route.request.url.rsplit("/", 1)[1].split(".")[0])
@@ -113,14 +131,15 @@ def radio_ui(home_pages_only, live_app, store, page):
     page.route("**/radio/seed", seed)
     page.route("**/radio/status", lambda route: route.fulfill(json=api.state))
     page.route("**/radio/start", lambda route: api.starts.append(route))
+    page.route('**/radio/launch/*', launch)
     page.route("**/radio/playlist", playlist)
     page.route("**/radio/stop", stop)
     page.route("**/radio/seen", lambda route: route.fulfill(json={"ok": True}))
-    page.route("**/radio/playing", lambda route: route.fulfill(json={"ok": True, **api.state}))
-    # UI tests retain the real shared controller and its source/confirmation
+    # UI tests retain the real shared controller and its source handoff/dispatch
     # ordering. Only the extension transport is controlled here; real local and
     # installed-extension media are exercised in the playback browser tests.
     page.route("**/play", play)
+    page.route('**/now-playing/toggle?*', control)
     page.route("**/home/tv/takeover", takeover)
     page.route("**/bridge/track-end", lambda route: route.fulfill(json={
         "connected": True, "playing": api.playing, "seen_at": len(api.plays) + 1}))

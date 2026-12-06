@@ -65,7 +65,7 @@ def test_normal_startup_worker_saves_useful_vibe_results(monkeypatch, caplog):
                 for recording, vibe, score, support, source, measurement, prediction in plan['publications']:
                     row = store.conn.execute('''
                         SELECT score,support,source,measurement_id,prediction_id
-                        FROM vibe_recording_fits WHERE recording_id=? AND vibe=?
+                        FROM recording_vibes WHERE recording_id=? AND vibe=?
                     ''', (recording, vibe)).fetchone()
                     expected = (score, support, source, measurement, prediction)
                     actual = tuple(row) if row else None
@@ -114,7 +114,7 @@ def test_normal_startup_worker_saves_useful_vibe_results(monkeypatch, caplog):
         for fit in observed['saved_fits']:
             row = store.conn.execute('''
                 SELECT score,support,source,measurement_id,prediction_id
-                FROM vibe_recording_fits WHERE recording_id=? AND vibe=?
+                FROM recording_vibes WHERE recording_id=? AND vibe=?
             ''', (fit['recording'], fit['vibe'])).fetchone()
             report['retained_fits'].append({'recording': fit['recording'], 'vibe': fit['vibe'],
                                           'saved': list(row) if row else None})

@@ -10,14 +10,14 @@ class StorageMaintenance:
     def __init__(self, store):
         self.store = store
 
-    def status(self):
+    def status(self, *, include_pending=True):
         store = self.store
         running = bool(getattr(store, '_evidence_maintenance', 0))
         evidence = running or bool(getattr(store, '_evidence_recovery_pending', False))
         retrying = evidence and getattr(store, '_evidence_recovery_failed', False)
         active = bool(getattr(store, '_recommendation_retirement_pending', False)
                       or getattr(store, 'activity_paused', False))
-        pending = store.playback_feedback.pending()
+        pending = store.playback_feedback.pending() if include_pending else 0
         if active:
             phase = 'recommendation_retirement'
             message = RETIREMENT_MESSAGE

@@ -121,10 +121,6 @@ def test_actual_library_on_air_hands_off_to_player(page, monkeypatch, tokened, a
             server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning'))
             with LiveServer(server, sockets=[sock]):
                 page.set_viewport_size({'width': 1440, 'height': 900})
-                if not acknowledge:
-                    # Audio can start while its first occurrence report is lost.
-                    # The accepted seed still has to populate all four streams.
-                    page.route('**/radio/playing', lambda route: route.fulfill(json={'ok': True}))
                 grid_started = time.perf_counter()
                 response = page.goto(f'http://127.0.0.1:{port}/?panel=radio', timeout=90000)
                 assert response.ok

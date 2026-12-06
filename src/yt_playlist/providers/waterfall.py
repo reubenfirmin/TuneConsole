@@ -507,15 +507,15 @@ def start_or_rejoin_enrichment(jobs, store, logger, start_worker, *, playlist_id
     """
     if (playlist_id is None) == (album_browse is None):
         raise ValueError("Give exactly one of playlist_id or album_browse")
+    if album_browse is not None and album_entries is None:
+        raise ValueError("Album enrichment requires its displayed entries")
     if playlist_id is not None:
         job, created = jobs.create_or_rejoin_playlist(playlist_id)
         load_tracks = lambda: store.tracks.tracks_for_waterfall(playlist_id)
     else:
         job, created = jobs.create_or_rejoin_album(album_browse)
         def load_tracks():
-            entries = album_entries(album_browse) if album_entries else None
-            return (store.tracks.entries_for_waterfall(entries) if entries is not None
-                    else store.tracks.album_tracks_for_waterfall(album_browse))
+            return store.tracks.entries_for_waterfall(album_entries(album_browse))
     return start_enrichment_job(store, logger, start_worker, job, created, load_tracks)
 
 

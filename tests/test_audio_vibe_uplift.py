@@ -160,15 +160,12 @@ def test_default_active_local_rollback_and_identity(monkeypatch):
     monkeypatch.delenv(uplift.ENVIRONMENT_KEY)
     assert uplift.mode() == 'active'
     assert uplift.configured_path() == str(uplift.DEFAULT_PATH)
-    active = vibe_preparation.version()
     features.LOCAL_ENV.write_text(uplift.MODE_KEY + '=off\n')
     assert uplift.mode() == 'off'
-    assert vibe_preparation.version() != active
     monkeypatch.setenv(uplift.MODE_KEY, 'active')
-    assert vibe_preparation.version() == active
+    assert uplift.mode() == 'active'
     features.LOCAL_ENV.write_text(uplift.ENVIRONMENT_KEY + '=\n')
     assert uplift.configured_path() is None
-    assert vibe_preparation.version() != active
 
 
 def test_missing_metadata_still_uses_uplift(store):
@@ -204,6 +201,7 @@ def test_bounded_rollout_updates_one_vote_preserves_history_feedback_and_rolls_b
     monkeypatch.setenv(uplift.ENVIRONMENT_KEY, str(controlled(tmp_path)))
     monkeypatch.setenv(uplift.MODE_KEY, 'active')
     statements = []
+    store._next_vibe_groom_at = 0
     store.conn.set_trace_callback(statements.append)
     drain(store, batch=1).close()
     active = musical_character.load(store, keys)
@@ -221,9 +219,8 @@ def test_bounded_rollout_updates_one_vote_preserves_history_feedback_and_rolls_b
             {'musical': old_profiles[key]})
         expected = {own: .9, neighbour: .5 + (.9 - .5) / 3, unrelated: None}[key]
         assert home_vibe.affinity({'key': key}, 'uplift', active) == pytest.approx(expected)
-    active_stamp = vibe_preparation.version()
     controlled(tmp_path, .3)
-    assert vibe_preparation.version() != active_stamp
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert fits(store, own)['uplift']['score'] == pytest.approx(.3)
     assert fits(store, neighbour)['uplift']['score'] < estimate['score']
@@ -234,6 +231,8 @@ def test_bounded_rollout_updates_one_vote_preserves_history_feedback_and_rolls_b
     assert 'uplift' not in fits(store, unrelated)
     history = {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     monkeypatch.setenv(uplift.MODE_KEY, 'off')
+    store._next_vibe_groom_at = 0
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert history <= {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     restored = musical_character.load(store, keys)

@@ -1,5 +1,6 @@
 """One synchronization attempt, independent of HTTP jobs and progress framing."""
 from dataclasses import dataclass
+import inspect
 from yt_playlist.core.activity import WorkClosing
 
 from yt_playlist.library.sync_outcomes import resource
@@ -18,12 +19,14 @@ class SyncExecution:
         self.begin, self.synchronize, self.clients = begin, synchronize, clients
         self.accounts, self.finish, self.now, self.wake = accounts, finish, now, wake
 
-    def run(self, progress, *, automatic=False, retry_now=False, max_age_s=86400):
+    def steps(self, progress, *, automatic=False, retry_now=False, max_age_s=86400):
         now = self.now()
         try:
             self.begin(now)
             result = self.synchronize(self.clients() or {}, now, on_progress=progress,
                 automatic=automatic, retry_now=retry_now, max_age_s=max_age_s)
+            if inspect.isgenerator(result):
+                result = yield from result
             outcome = result['status']
             error = (f'Sync {outcome}; some library resources could not be refreshed.'
                      if outcome != 'complete' else None)
@@ -42,3 +45,11 @@ class SyncExecution:
             return SyncOutcome(result, 'failed', detail)
         finally:
             self.wake()
+
+    def run(self, progress, *, automatic=False, retry_now=False, max_age_s=86400):
+        steps = self.steps(progress, automatic=automatic, retry_now=retry_now, max_age_s=max_age_s)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as finished:
+                return finished.value

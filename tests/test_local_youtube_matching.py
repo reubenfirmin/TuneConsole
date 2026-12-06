@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core import local_source_policy
+from yt_playlist.core.activity import Activity
 from yt_playlist.library.local_music import LocalMusic, file_revision
 from yt_playlist.providers import musicbrainz
 from tests.test_playlist_mirroring import MirrorClient
@@ -101,7 +102,9 @@ def test_saved_download_work_is_never_scheduled_again(store, registered, monkeyp
         'uploads': {VIDEO: {'reason': 'no_recording', 'complete': False}}}}
     store.tracks.publish_local_music(registered.snapshot, 2)
     monkeypatch.setattr(acoustid, 'configured', lambda settings: True)
-    music = LocalMusic(store, SimpleNamespace(accepting=False), lambda: False)
+    work = Activity()
+    work.close_admission()
+    music = LocalMusic(store, work, lambda: False)
     monkeypatch.setattr(music, '_schedule_retry', lambda: None)
     if identified:
         # Post-identification metadata search is allowed; retired remote-audio
@@ -160,7 +163,9 @@ def test_existing_source_confirmation_remains_readable_and_reversible(store, reg
         assert store.tracks.recording_for_source('local-file') != registered.youtube_source['recording_id']
         return
     assert store.tracks.recording_for_source('local-file') == registered.youtube_source['recording_id']
-    music = LocalMusic(store, SimpleNamespace(accepting=False), lambda: False)
+    work = Activity()
+    work.close_admission()
+    music = LocalMusic(store, work, lambda: False)
     review = music.identity_review('local-file')
     assert music.review_identity('local-file', review['token'], 'unlink_source', VIDEO)
     assert store.tracks.recording_for_source('local-file') == original
@@ -198,6 +203,7 @@ def test_explicit_youtube_recording_review_preserves_mirror_source_choice(store,
     saved = store.playlists.device_playlist(playlist)['entries'][0]
     assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'local_only'
     confirm_youtube_source(store, registered)
+    assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'pending_update'
     assert store.playlists.reconcile_mirror(playlist, {account: client}) == 'confirmed'
     assert [row['videoId'] for row in client.playlists['PL_MIRROR_1']['tracks']] == [VIDEO]
     assert store.playlists.playback_plan(playlist) == {'kind': 'local'}

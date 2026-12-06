@@ -8,7 +8,6 @@ development collection/inspection and model training/evaluation paths.
 """
 
 TAXONOMY_VERSION = 'audio-session-targets-1'
-PREDICTION_VERSION = 'measured-vibes-3/specialists-1/subgenres-only-1'
 ACOUSTICBRAINZ_ESTIMATE = 'acousticbrainz_estimate'
 POOLED_SOURCES = ('artist_genre', 'artist', 'genre')
 JOINT_AUDIO_POLICY = 'sampled-audio-only-1'
@@ -23,9 +22,3 @@ METADATA_NUMERIC = ('bpm', 'danceability', 'mood_happy', 'mood_sad', 'mood_relax
 INTENSITY_RELEASE = 'specialist_force'
 INTENSITY_ENERGIZE = 'specialist_activation'
 INTENSITY_CHANNELS = {INTENSITY_RELEASE: 'release', INTENSITY_ENERGIZE: 'energize'}
-
-
-def fit_family_prefix():
-    return 'recording-vibes-1/' + PREDICTION_VERSION + '/'
-
-

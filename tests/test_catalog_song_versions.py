@@ -110,11 +110,11 @@ def test_unchanged_grooming_preserves_history_but_real_source_change_refreshes_i
         store.conn.execute('UPDATE track_sources SET duration_s=201 WHERE id=?', (first['id'],))
     assert store.tracks.groom_catalog_batch(now + catalog_grooming.REVISIT_SECONDS)
     refreshed = history()
-    assert len(refreshed) == len(initial) + 2
-    assert {row['previous_id'] for row in refreshed[len(initial):]} == {row['id'] for row in initial}
+    assert len(refreshed) == len(initial)
+    assert [row['id'] for row in refreshed] == [row['id'] for row in initial]
     assert {row['version_group_id'] for row in refreshed} == {row['version_group_id'] for row in initial}
     assert grouped(store, first, second)
-    for row in refreshed[len(initial):]:
+    for row in refreshed:
         evidence = json.loads(row['evidence'])
         assert next(source for source in evidence['sources'] if source['video_id'] == 'version')['duration_s'] == 201
     assert worker_settings.read(store.conn, recording_relationships.REVISION) != revision

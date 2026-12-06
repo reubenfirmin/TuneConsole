@@ -1,6 +1,7 @@
 """Resolve recording matches, rating transitions and catalog operations."""
 import re
 import json
+from dataclasses import dataclass
 from uuid import uuid4
 
 from yt_playlist.core import track_policy
@@ -16,9 +17,15 @@ from yt_playlist.core.local_source_policy import metadata_conflicts, verified_id
 from yt_playlist.library import local_catalog_matching, local_filename_formats
 
 
+@dataclass
+class _SourceScan:
+    cursor: int = 0
+    next_at: float = 0
+
+
 class Tracks:
     def __init__(self, repository, metadata_choices, artists, albums, keys, associate_item, *, record_metadata, settings=None,
-                 library_changed=None, first_sounds=None, pending_rating=lambda recording: None):
+                 library_changed=None, first_sounds=None):
         self.repository, self.metadata_choices = repository, metadata_choices
         self.artists = artists
         self.albums, self.keys = albums, keys
@@ -27,7 +34,9 @@ class Tracks:
         self.settings = settings
         self.library_changed = library_changed
         self.first_sounds = first_sounds
-        self.pending_rating = pending_rating
+        # Worker scan positions last for this runtime only. Completed source
+        # repairs and exact-release year facts persist independently.
+        self._catalog_source_scans = {}
 
     def remember_playback_source(self, requested, accepted, *, evidence, now):
         original, actual = requested['video_id'], accepted['video_id']
@@ -83,7 +92,7 @@ class Tracks:
         return self.repository.recording_rating_statuses(recording_id, account_id)
 
     def recording_rating_status(self, recording_id):
-        return self.pending_rating(recording_id) or self.repository.recording_rating_status(recording_id)
+        return self.repository.recording_rating_status(recording_id)
 
     def pending_action_ratings(self, account_id):
         rows = self.repository.action_rating_rows(account_id)
@@ -99,6 +108,9 @@ class Tracks:
 
     def recording_for_source(self, identity):
         return self.repository.recording_for_source(identity)
+
+    def playback_context_recordings(self, recording_id):
+        return self.repository.playback_context_recordings(recording_id)
 
     def resolve_recording(self, recording_id):
         return self.repository.resolve_recording(recording_id)
@@ -148,6 +160,9 @@ class Tracks:
     def next_catalog_work_subject(self, now):
         return self.repository.next_catalog_work_subject(now)
 
+    def catalog_work_recordings(self, recording):
+        return self.repository.catalog_work_recordings(recording)
+
     def catalog_song_performers(self, video):
         return self.repository.catalog_song_performers(video)
 
@@ -156,21 +171,36 @@ class Tracks:
         return self.repository.revisit_catalog_song(recording, title)
 
     def next_catalog_source_subject(self, now, *, retained_only=False, year_only=False):
-        return self.repository.next_catalog_source_subject(now, retained_only=retained_only, year_only=year_only)
+        from yt_playlist.repos.catalog_grooming import REVISIT_SECONDS
+        scan = self._catalog_source_scan(retained_only, year_only)
+        if now < scan.next_at:
+            return None
+        subject = self.repository.next_catalog_source_subject(scan.cursor, retained_only=retained_only,
+                                                              year_only=year_only)
+        if subject is None:
+            scan.cursor, scan.next_at = 0, now + REVISIT_SECONDS
+        return subject
+
+    def _catalog_source_scan(self, retained_only, year_only):
+        # Disconnected repairs cannot consume or postpone a connected lookup.
+        mode = 'year' if year_only else 'retained' if retained_only else 'connected'
+        return self._catalog_source_scans.setdefault(mode, _SourceScan())
 
     def catalog_source_subject(self, entry):
         return self.repository.catalog_source_subject(entry)
 
     def finish_catalog_source_subject(self, subject, fields, evidence, now, *, advance=True, retained_only=False,
-                                      year_only=False):
-        accepted = self._finish_catalog_source_subject(subject, fields, evidence, now,
-            advance=advance, retained_only=retained_only, year_only=year_only)
+                                      year_only=False, checked=False):
+        accepted = self._finish_catalog_source_subject(subject, fields, evidence, now, checked)
         if accepted:
+            if advance:
+                scan = self._catalog_source_scan(retained_only, year_only)
+                scan.cursor, scan.next_at = subject['id'], 0
             self.associate_local_metadata(now, video=subject.get('video_id'))
         return accepted
 
     @finalizer
-    def _finish_catalog_source_subject(self, subject, fields, evidence, now, **options):
+    def _finish_catalog_source_subject(self, subject, fields, evidence, now, checked):
         with self.repository.catalog_transaction():
             if self.repository.catalog_source_subject(subject['id']) != subject:
                 return False
@@ -178,7 +208,8 @@ class Tracks:
             if repaired_credit:
                 repaired_credit = self.artists.recover_recording_credit(subject['id'], repaired_credit, now=now)
             self.metadata_choices.select_fields(subject['id'], fields, 'youtube', now=now, evidence=evidence)
-            self.repository.finish_catalog_source_subject(subject, now, changed=bool(fields or repaired_credit), **options)
+            self.repository.finish_catalog_source_subject(subject, changed=bool(fields or repaired_credit),
+                                                          checked_at=now if checked else None)
         return True
 
     @finalizer
@@ -509,9 +540,6 @@ class Tracks:
 
     def entries_for_waterfall(self, entries):
         return self.repository.entries_for_waterfall(entries)
-
-    def album_tracks_for_waterfall(self, album_browse_id):
-        return self.repository.album_tracks_for_waterfall(album_browse_id)
 
     def set_track_art(self, track_id, url, *, source='provider', now=None, observation_id=None):
         current = self.repository.artwork_inputs(track_id)

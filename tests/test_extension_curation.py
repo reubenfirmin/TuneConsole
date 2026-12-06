@@ -18,8 +18,8 @@ def run_node(script, *args):
 def test_worker_rejects_unknown_and_legacy_curation_and_preserves_request_identity():
     run_node(r"""
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const context=vm.createContext({console,URL,setTimeout,clearTimeout});
-for(const file of ['ratings','playback'])
+const context=vm.createContext({console,URL,setTimeout,clearTimeout,chrome:{}});
+for(const file of ['ratings','intents','playback'])
   vm.runInContext(fs.readFileSync(`extension/worker/${file}.js`,'utf8'),context);
 const frames=[], relay=vm.runInContext('createPlayback',context)({
   musicTabs:{list:async()=>[]},sensors:{},send:message=>frames.push(message),

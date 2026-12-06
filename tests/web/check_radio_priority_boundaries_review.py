@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from tests.home_fixture_support import returning_listener
 from tests.test_playlist_mirroring import MirrorClient, _playlist
 from yt_playlist.web.app import create_app
+from yt_playlist.core.worker_coordinator import URGENT
 
 
 @pytest.mark.parametrize('boundary', ['stop', 'replacement'])
@@ -31,9 +32,9 @@ def test_old_http_occurrences_cannot_change_stopped_or_replaced_session(
             result = response.json()
             assert result['ok'], result
             first = result['entries'][0]['occurrenceId']
-            acknowledged = client.post('/radio/playing', json={
+            rotated = client.post('/radio/rotate', json={
                 'episode_id': result['episode_id'], 'occurrence_id': first})
-            assert acknowledged.status_code == 200 and acknowledged.json()['ok']
+            assert rotated.status_code == 200 and rotated.json()['ok']
             assert radio.work.wait(10)
             return result
 
@@ -48,7 +49,9 @@ def test_old_http_occurrences_cannot_change_stopped_or_replaced_session(
             entered.set()
             assert release.wait(15), 'Review failed to release preparation'
 
-        pending = radio.work.coordinator.submit(held_preparation)
+        # The saved checkpoint must lag only while its actual writer is held;
+        # a background reader no longer blocks foreground publications.
+        pending = radio.work.coordinator.submit(held_preparation, priority=URGENT)
         assert entered.wait(5)
         stop_request = None
         try:
@@ -57,7 +60,7 @@ def test_old_http_occurrences_cannot_change_stopped_or_replaced_session(
             assert continuation.status_code == 200
             assert continuation.json()['entries'] == [second]
             assert radio.session.position == 0 and len(radio.session.heard) == 1
-            accepted = client.post('/radio/playing', json={
+            accepted = client.post('/radio/rotate', json={
                 'episode_id': active['episode_id'], 'occurrence_id': second['occurrenceId']})
             assert accepted.status_code == 200 and accepted.json()['ok']
             assert radio.session.position == 1 and len(radio.session.heard) == 2
@@ -81,7 +84,7 @@ def test_old_http_occurrences_cannot_change_stopped_or_replaced_session(
                 assert not pending.done(), 'Stop waited for preparation to finish'
             stale = {'episode_id': original['episode_id'],
                      'occurrence_id': original['entries'][0]['occurrenceId']}
-            for route in ('/radio/continue', '/radio/playing'):
+            for route in ('/radio/continue', '/radio/rotate'):
                 for _ in range(2):
                     rejected = client.post(route, json=stale)
                     assert rejected.status_code == 200 and not rejected.json()['ok']

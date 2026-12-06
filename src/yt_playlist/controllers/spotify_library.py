@@ -530,15 +530,20 @@ def _transfer_playlist(store, client, account_id, playlist, fingerprint, now, pr
         # current source slots must all be considered for local completion.
         newly_resolved.update(slot for slot, _ in selected)
     existing_local = transfer.get('local_playlist_id') or existing_id
+    prior_local_count = 0
     if existing_local:
         # Bring in destination edits before adding newly resolved source slots.
         # Once both sides have changed, the ordinary mirror cannot distinguish
         # imported songs from independent additions without this ordered read.
         store.playlists.reconcile_mirror(existing_local, {account_id: client}, observe_only=True)
+        prior_state = store.playlists.repository.mirror_state(existing_local)
+        if prior_state is not None:
+            prior_local_count = len(store.playlists._mirror_projection(prior_state))
     local_id = store.playlists.save_import_selection(
         playlist['name'], selected, new_slots=newly_resolved,
         account_id=account_id, creation_key=creation_key, now=now, existing_id=existing_id,
         library_origin='spotify_import')
+    had_remote = bool(transfer.get('ytm_playlist_id') or prior_remote)
     transfer.update(local_playlist_id=local_id, source_video_ids=positions,
                     complete=False, order_verified=False, last_run_added=0, updated_at=now)
     save()
@@ -552,9 +557,19 @@ def _transfer_playlist(store, client, account_id, playlist, fingerprint, now, pr
     state = store.playlists.repository.mirror_state(local_id)
     baseline = json.loads(state['mirror_baseline']) if state['mirror_baseline'] else None
     remote_id = state['provider_playlist_id']
-    if outcome != 'confirmed' or baseline is None or remote_id is None:
+    if outcome == 'pending_create' and remote_id is not None:
+        if not store.playlists.publish_membership(local_id, {account_id: client}):
+            raise ValueError(f'Spotify playlist mirror is pending: {outcome}')
+    elif outcome not in ('confirmed', 'pending_update') or remote_id is None:
         raise ValueError(f'Spotify playlist mirror is pending: {outcome}')
-    added = max(0, len(baseline['items']) - prior_count) if prior_count is not None else 0
+    if outcome == 'confirmed' and baseline is not None:
+        added = max(0, len(baseline['items']) - prior_count) if prior_count is not None else 0
+    else:
+        projected_count = len(store.playlists._mirror_projection(state))
+        if had_remote:
+            added = max(0, projected_count - max(prior_local_count, prior_count or 0))
+        else:
+            added = max(0, projected_count - prior_count) if prior_count is not None else 0
     transfer['last_run_added'] = added
     transfer.update(complete=all(positions), order_verified=True, updated_at=now,
                     source={'name': playlist['name'], 'tracks': playlist['tracks']})

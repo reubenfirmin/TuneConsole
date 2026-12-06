@@ -295,6 +295,9 @@ class Artists:
     def album_credits(self, browse_id):
         return self.repository.album_credits(browse_id)
 
+    def album_navigation_credits(self, browse_ids):
+        return self.repository.album_navigation_credits(browse_ids)
+
     def track_credits(self, entry_id):
         return self.repository.track_credits(entry_id)
 
@@ -312,13 +315,14 @@ class Artists:
     def provider_identity(self, browse):
         return self.repository.provider_id('youtube', browse)
 
-    def navigation(self, *, name='', identity=None, browse=None, video=None, album=None, credits=()):
+    def navigation(self, *, name='', identity=None, browse=None, video=None, album=None, credits=(), stored=None):
         """Use the credited subject, never a provider search for a display name."""
         if identity is not None:
             artist = self.get_artist(f'@artist:{identity}')
             return [{'name': name or artist['name'], 'artist_id': artist['id']}] if artist else []
-        stored = (self.album_credits(album) if album else
-                  self.repository.video_credits(video) if video else [])
+        if stored is None:
+            stored = (self.album_credits(album) if album else
+                      self.repository.video_credits(video) if video else [])
         if stored:
             return [{'name': name if len(stored) == 1 and name else row['credit'] or row['name'],
                      'artist_id': row['artist_id']} for row in stored]

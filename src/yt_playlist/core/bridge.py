@@ -90,8 +90,6 @@ class Bridge:
         self._mixed_playback_requires_token = False
         self._track_end_sequence = itertools.count(1)
         self.sensor_health = None  # latest extension probe of YTM tab/content-script health
-        self.playback_confirmation: bool | None = None  # unknown until this worker reports its capability
-        self.account_bound_next: bool | None = None  # worker preserves and enforces the requested account
         self.source_timezone = None  # browser timezone for YouTube's local-day history shelves
 
     @property
@@ -99,7 +97,12 @@ class Bridge:
         return self._send is not None
 
     def observe_player(self, snapshot):
-        """Keep dispatch confirmation when the final heartbeat precedes its end event."""
+        """Publish presentation, retaining end correlation for local handoffs only.
+
+        Ordinary extension commands are one-way. This sensor state cannot
+        complete, retry or prepare a song/playlist command. A YouTube/local
+        source transition alone may use it to coordinate audio ownership.
+        """
         with self._lock:
             self.now_playing = snapshot
             self.now_playing_seen_at = time.monotonic()
@@ -111,14 +114,6 @@ class Bridge:
                          or (snapshot.get('video_id') == self._mixed_playback[0]
                              and snapshot.get('playback_id') is None))):
                 self._mixed_output_observed = True
-
-    def verify_resume(self, video_id, playback_id, *, confirmed):
-        """A media clock alone cannot confirm a requested resume."""
-        with self._lock:
-            for name in ('now_playing', 'resumable_player'):
-                player = getattr(self, name)
-                if player and player.get('video_id') == video_id and player.get('playback_id') == playback_id:
-                    setattr(self, name, {**player, 'resume_unverified': not confirmed})
 
     def track_ended(self, video_id: str, playback_id):
         with self._lock:
@@ -169,8 +164,6 @@ class Bridge:
             self._loop = loop
             self.source_timezone = None
             self.sensor_health = None
-            self.playback_confirmation = None
-            self.account_bound_next = None
             return self._conn_id
 
     def disconnect(self, conn_id: int | None = None) -> bool:
@@ -193,8 +186,6 @@ class Bridge:
             self.last_uncertain_end = None
             self._mixed_output_observed = False
             self.sensor_health = None
-            self.playback_confirmation = None
-            self.account_bound_next = None
             pending, self._pending = self._pending, {}
         for fut in pending.values():
             if not fut.done():
@@ -317,12 +308,14 @@ class Bridge:
         """Fire-and-forget: push an unsolicited control frame to the extension (e.g. a navigate
         request). No response is expected, so nothing is registered in _pending."""
         with self._lock:
+            # Every retained command belongs to the explicit action that
+            # created it. A late queue publication cannot overtake newer Play.
+            if intent is not None and intent != self._playback_intent:
+                return False
             if payload.get("type") == "navigate":
                 if intent is None:
                     self._playback_intent += 1
                     intent = self._playback_intent
-                elif intent != self._playback_intent:
-                    return False
             if self._send is None:
                 raise BridgeError("no extension connected", outcome='not-dispatched')
             if not isinstance(payload, PreparedNavigation):

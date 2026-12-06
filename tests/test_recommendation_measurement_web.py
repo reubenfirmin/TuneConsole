@@ -50,6 +50,10 @@ def test_final_recommendations_preserve_scores_order_context_and_policy(measured
     response = http.get("/track/seed/similar")
     assert response.status_code == 200 and "Near" in response.text
     ring = http.post("/clusters/expand", json={"pos_keys": ["seed|artist"], "k": 2}).json()["ring"]
+    # Served offers are journaled with the response and projected by the observation worker.
+    from yt_playlist.core import playback_feedback
+    while playback_feedback.drain(store):
+        pass
     rows, _ = store.rec_ledger.scorecard_inputs(90, 105)
     cluster_rows = sorted((row for row in rows if row['surface'] == 'clusters'), key=lambda row: row['rank'])
     assert [(r["identity_key"], r["rank"], r["score"]) for r in cluster_rows] == [

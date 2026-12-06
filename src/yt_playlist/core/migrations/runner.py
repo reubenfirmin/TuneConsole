@@ -129,6 +129,8 @@ def migrate(conn, *, registry=None, clock=time.time, prepare_change=None):
                     regular.migrate(conn, clock=clock, prepare_change=prepare_change)
                 return False
             conn.rollback()
+            from yt_playlist.repos.sqlite_lifecycle import enable_incremental_auto_vacuum
+            enable_incremental_auto_vacuum(conn)
             conn.execute('BEGIN IMMEDIATE')
             inspections.refresh()
             # Recheck under the write reservation in case another startup won.

@@ -1,5 +1,5 @@
 """Bounded collection of disposable superseded predictions, never originals."""
-RETAIN_SECONDS = 180 * 86400
+RETAIN_SECONDS = 7 * 86400
 
 
 def maintain(store, now, limit=128):

@@ -77,7 +77,8 @@ def work_observation(payload):
     relations = payload.get('relations', [])
     if not isinstance(relations, list):
         return None
-    value = {key: payload[key] for key in ('id', 'title', 'artist-credit', 'disambiguation') if key in payload}
+    value = {key: payload[key] for key in
+             ('id', 'title', 'artist-credit', 'disambiguation', 'length', 'releases') if key in payload}
     value['relations'] = []
     for relation in relations:
         if not isinstance(relation, dict) or relation.get('type-id') != PERFORMANCE_RELATION:
@@ -134,7 +135,7 @@ def work_candidate(recording_id, payload):
 
 
 def album_recording_source(payload, sources):
-    """Find official source metadata corroborating a provider search result."""
+    """Corroborate a composition lead against this source's recording metadata."""
     length = payload.get('length')
     releases = {release['title'].strip().casefold()
                 for release in payload.get('releases') or ()
@@ -142,9 +143,7 @@ def album_recording_source(payload, sources):
     if type(length) is not int or length <= 0 or not releases:
         return None
     for source in sources:
-        if (source.get('video_type') != 'MUSIC_VIDEO_TYPE_ATV'
-                or not source.get('artist_browse_id') or not source.get('album_browse_id')
-                or not source.get('album') or not source.get('duration_s')
+        if (not source.get('album') or not source.get('duration_s')
                 or source['album'].strip().casefold() not in releases
                 or abs(length / 1000 - source['duration_s']) > 3
                 or not matches_recording(payload, source.get('orig_title'), source.get('orig_artist'))):
@@ -157,7 +156,8 @@ def album_work_candidate(recording_id, payload, sources):
     """Corroborate a work without claiming that a YouTube video is this recording.
 
     A search-selected recording ID is only a lead. MusicBrainz must agree with
-    an official YouTube album track on title, artist, release and duration.
+    the source on title, artist, release and duration. Uploaded tracks can supply
+    these facts without having a public YouTube artist or release identity.
     """
     candidate = work_candidate(recording_id, payload)
     source = album_recording_source(payload, sources)
@@ -233,7 +233,15 @@ def work_details(reference, *, store=None):
         return _get('work/' + str(UUID(reference)), {'fmt': 'json', 'inc': 'artist-rels+aliases'})
 
 
-def writer_work_candidate(reference, payload, title, writers):
+def matches_work_title(payload, title):
+    names = {row['name'].strip().casefold() for row in payload.get('aliases') or ()
+             if isinstance(row, dict) and isinstance(row.get('name'), str)}
+    if isinstance(payload.get('title'), str):
+        names.add(payload['title'].strip().casefold())
+    return title.strip().casefold() in names
+
+
+def writer_work_candidate(reference, payload, title, writers, *, artist_names=None):
     """Corroborate the whole title and every writer supplied by YouTube.
 
     Credits need not list every contributor in MusicBrainz. A provider may name
@@ -246,10 +254,7 @@ def writer_work_candidate(reference, payload, title, writers):
         reference = str(UUID(reference))
     except (TypeError, ValueError, AttributeError):
         return None
-    names = {row['name'].strip().casefold() for row in payload.get('aliases') or ()
-             if isinstance(row, dict) and isinstance(row.get('name'), str)}
-    names.add(payload.get('title', '').strip().casefold())
-    if title.strip().casefold() not in names:
+    if not matches_work_title(payload, title):
         return None
     credits = [row for row in payload.get('relations') or ()
                if row.get('type') in ('writer', 'composer', 'lyricist')
@@ -258,6 +263,8 @@ def writer_work_candidate(reference, payload, title, writers):
                and not set(row.get('attributes') or ()) & {'partial', 'additional'}]
     given = {normalize(writer) for writer in writers}
     found = {normalize(row['artist'].get('name')) for row in credits}
+    for row in credits:
+        found.update(normalize(name) for name in (artist_names or {}).get(row['artist']['id'], ()))
     if not given or '' in given or not given <= found:
         return None
     return dict(scheme='musicbrainz', work_reference=str(UUID(reference)), title=payload['title'],

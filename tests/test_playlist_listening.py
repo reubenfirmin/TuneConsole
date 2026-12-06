@@ -3,6 +3,7 @@ import json
 import re
 from pathlib import Path
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient
 from yt_playlist.library import live_plays, player_events
 from yt_playlist.web.app import create_app
+from yt_playlist.core import playback_feedback
 
 
 def seed(store, created=1_000_000):
@@ -23,15 +25,19 @@ def seed(store, created=1_000_000):
 
 
 def observe(store, at, context='PLphase09', *, kind='state', state='playing', position=12, brand=''):
-    return player_events.handle_player_event(SimpleNamespace(store=store), {
+    accepted = player_events.handle_player_event(SimpleNamespace(store=store), {
         'kind': kind, 'videoId': 'song', 'playlist': context, 'position': position,
         'duration': 300, 'state': state, 'brandId': brand}, at)
+    playback_feedback.drain(store)
+    return accepted
 
 
 def play(store, at, context='PLphase09', **fields):
-    return live_plays.handle_play_event(SimpleNamespace(store=store), {
+    accepted = live_plays.handle_play_event(SimpleNamespace(store=store), {
         'title': 'Sombrero', 'artist': 'Phase 09', 'videoId': 'song',
         'playlist': context, 'brandId': '', **fields}, at)
+    playback_feedback.drain(store)
+    return accepted
 
 
 def test_member_history_and_playing_elsewhere_do_not_become_playlist_listens(store):
@@ -50,15 +56,19 @@ def test_member_history_and_playing_elsewhere_do_not_become_playlist_listens(sto
 def test_partial_listening_counts_once_across_duplicates_ticks_and_track_changes(store):
     _, playlist, _ = seed(store)
     assert play(store, 1_000_000)
-    assert not play(store, 1_000_001, likeStatus='LIKE')
+    assert play(store, 1_000_001, likeStatus='LIKE')  # Capture accepts duplicate observations; projection deduplicates plays.
     for _ in range(2):
         observe(store, 1_000_001)
         observe(store, 1_000_015, kind='tick')
     observe(store, 1_000_020, state='paused')
     assert store.charts.get_playlist_playback_stats()[playlist] == (1_000_015, 1)
     # The next track belongs to the same listening session; neither track needs to finish.
+    track = store.tracks.upsert_track('next-song', 'Next song', 'Phase 09', None, 300)
+    song = store.conn.execute('SELECT id FROM track_sources WHERE video_id=?', ('song',)).fetchone()[0]
+    store.playlists.set_playlist_tracks(playlist, [song, track])
     player_events.handle_player_event(SimpleNamespace(store=store), {
         'kind': 'state', 'state': 'playing', 'videoId': 'next-song', 'playlist': 'PLphase09'}, 1_000_050)
+    playback_feedback.drain(store)
     assert store.charts.get_playlist_playback_stats()[playlist] == (1_000_050, 1)
     assert len(store.history.play_events_since(0)) == 1
 
@@ -77,7 +87,7 @@ def test_context_changes_and_thirty_minute_gaps_start_new_sessions(store):
 def test_native_context_observations_survive_same_song_play_report_deduplication(store):
     _, playlist, _ = seed(store)
     assert play(store, 1_000_000, 'OLAKalbum')
-    assert not play(store, 1_000_005)
+    assert play(store, 1_000_005)
     # The track-history deduper keeps one song play, while native player events
     # independently establish the new playlist context and its partial listen.
     observe(store, 1_000_006, kind='tick')
@@ -90,6 +100,8 @@ def test_account_ownership_normalized_ids_and_known_creation_boundaries(store):
     other = store.accounts.upsert_account('Other', 'other-brand', False)
     other_playlist = store.playlists.upsert_playlist(other, 'PLphase09', 'Other account', 1, '', 0,
                                                     created_at=1_000_000)
+    song = store.conn.execute('SELECT id FROM track_sources WHERE video_id=?', ('song',)).fetchone()[0]
+    store.playlists.set_playlist_tracks(other_playlist, [song])
     assert play(store, 999_999)
     observe(store, 999_999, kind='tick')
     assert store.charts.get_playlist_playback_stats() == {}
@@ -108,7 +120,10 @@ def test_paused_cued_muted_and_unverified_reports_do_not_invent_a_listen(store):
     observe(store, 1_000_002, kind='tick', position=0)
     for index, fields in enumerate(({'paused': True}, {'muted': True}, {'volume': 0},
                                     {'brandKnown': False}, {'metadataVerified': False})):
-        assert not play(store, 1_000_010 + index, **fields)
+        accepted = play(store, 1_000_010 + index, **fields)
+        # An unverified metadata observation is retained, then its projection
+        # rejects it as a listen. Silent/unknown-account frames are not admitted.
+        assert accepted is (fields.get('metadataVerified') is False)
     assert store.charts.get_playlist_playback_stats() == {}
 
 
@@ -119,6 +134,7 @@ def test_silent_native_observations_do_not_invent_a_listen(store, kind, fields):
     assert player_events.handle_player_event(SimpleNamespace(store=store), {
         'kind': kind, 'state': 'playing', 'videoId': 'song', 'playlist': 'PLphase09',
         'position': 12, **fields}, 1_000_001)
+    playback_feedback.drain(store)
     assert store.charts.get_playlist_playback_stats() == {}
 
 
@@ -131,8 +147,9 @@ const fs = require('node:fs'), vm = require('node:vm');
 const [mute, sole] = process.argv.slice(1), frames = [];
 const tabs = [{id: 2, audible: false, active: true, mutedInfo: {muted: mute === 'tab'}}];
 if (sole === 'False') tabs.unshift({id: 1, audible: true, active: false});
-const context = vm.createContext({URL, setTimeout, clearTimeout,
+const context = vm.createContext({URL, setTimeout, clearTimeout, chrome:{},
   createNativeRatings: () => ({observe() {}, removed() {}})});
+vm.runInContext(fs.readFileSync('extension/worker/intents.js', 'utf8'), context);
 vm.runInContext(fs.readFileSync('extension/worker/playback.js', 'utf8'), context);
 context.options = {origin: 'https://music.youtube.com', appOrigin: 'http://127.0.0.1:8765',
   musicTabs: {list: async () => tabs}, sensors: {},
@@ -174,6 +191,7 @@ async function report(id, frame) {
     observations = [frame for frame in output['frames'] if frame['type'] == 'pevent']
     for index, frame in enumerate(observations):
         player_events.handle_player_event(SimpleNamespace(store=store), frame, 1_000_001 + index)
+    playback_feedback.drain(store, limit=32)
     # Only genuinely audible owner events count, including partial listening
     # after changing context. A later qualifying context starts a new session.
     assert store.charts.get_playlist_playback_stats() == {
@@ -195,6 +213,13 @@ def test_playlist_page_exposes_creation_separately_from_actual_partial_listening
         assert initial['is_new'] and initial['created'] == 1_000_000
         assert initial['last'] is None and initial['listens'] == 0
         observe(store, 1_086_390, kind='tick')
+        # The running application may already own the journal worker. Wait for
+        # this observation's saved result before checking its rendered row.
+        deadline = time.monotonic() + 3
+        while store.charts.get_playlist_playback_stats().get(playlist) != (1_086_390, 1):
+            assert time.monotonic() < deadline, 'playlist listening observation was not projected'
+            playback_feedback.drain(store)
+            time.sleep(.01)
         partial = row()
         assert partial['created'] == 1_000_000
         assert partial['last'] == 1_086_390 and partial['listens'] == 1

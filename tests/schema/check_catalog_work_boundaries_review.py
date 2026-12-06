@@ -29,33 +29,18 @@ def _observed(store):
 
 
 def _poll_catalog(store, clients, clock, turns):
-    """Run the real recurring loop with controlled waits, without other jobs."""
+    """Run scheduled catalog turns with controlled time, without other jobs."""
     waits = []
-
-    class PollBoundary:
-        stopped = False
-        admitted = 0
-
-        def is_set(self):
-            return self.stopped
-
-        def wait(self, seconds):
-            waits.append(seconds)
-            clock[0] += seconds
-            if seconds == 2:
-                if self.admitted == turns:
-                    self.stopped = True
-                    return True
-                self.admitted += 1
-            return False
-
     context = SimpleNamespace(store=store, client_provider=clients, now_fn=lambda: clock[0],
                               logger=logging.getLogger('catalog-boundary-review'))
     worker = rec_worker.RecWorker(context)
-    worker._stop = PollBoundary()
     try:
-        worker._catalog_work_loop()
-        return {'turns': worker._stop.admitted, 'requested_waits': waits, **_observed(store)}
+        for _ in range(turns):
+            again = worker._catalog_work_turn()
+            assert again is not None
+            waits.append(again.after)
+            clock[0] += again.after
+        return {'turns': turns, 'requested_waits': waits, **_observed(store)}
     finally:
         worker.preparation.close()
 
@@ -110,7 +95,7 @@ def test_later_musicbrainz_work_is_not_blocked_by_disconnected_early_credits(
         reconnected['metadata_searches'] = list(searches)
     report = {
         'initial_connection': initial_connection,
-        'entry_point': 'RecWorker._catalog_work_loop with ordinary catalog_work_grooming.run_one',
+        'entry_point': 'RecWorker._catalog_work_turn with ordinary catalog_work_grooming.run_one',
         'transport': 'controlled MusicBrainz metadata and YouTube credits; accelerated poll waits',
         'records': [early, *later], 'prior_proof': prior,
         'before_restart': before_restart, 'after_restart': after_restart,

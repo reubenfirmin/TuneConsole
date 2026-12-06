@@ -2,7 +2,6 @@
 from itertools import batched
 
 from yt_playlist.core.activity import check_stopping
-from yt_playlist.repos import vibe_versions
 from yt_playlist.core.schema_contract import tokens
 from yt_playlist.core.schema_inspection import definitions
 
@@ -28,9 +27,8 @@ def album_facts(conn, recordings):
 def training_rows(conn, vibe, limit):
     """Return at most limit plus one original rows so callers detect overflow."""
     return [dict(row) for row in conn.execute('SELECT v.recording_id,v.measurement_id,v.artist_key,v.subgenre_key,'
-        'm.score,m.support,m.source,m.input_digest,version.value AS exact_version '
-        'FROM vibe_recording_fits v JOIN measurements m ON m.id=v.measurement_id '
-        'JOIN vibe_versions version ON version.id=m.model_version_id '
+        'm.score,m.support,m.source,m.input_digest '
+        'FROM recording_vibes v JOIN measurements m ON m.id=v.measurement_id '
         "WHERE v.vibe=? AND m.source='audio_measurement' AND v.source='audio_measurement' "
         'AND m.support>0 ORDER BY v.recording_id LIMIT ?', (vibe, limit + 1))]
 
@@ -52,11 +50,9 @@ def receipt_marker(conn, prediction):
 
 
 def insert_measurements(conn, rows):
-    versions = {value: vibe_versions.intern(conn, value) for value in dict.fromkeys(row[6] for row in rows)}
     conn.executemany('INSERT INTO measurements '
-                     '(id,recording_id,vibe,score,support,source,model_version_id,input_digest,measured_at) '
-                     'VALUES (?,?,?,?,?,?,?,?,?)',
-                     ((*row[:6], versions[row[6]], *row[7:]) for row in rows))
+                     '(id,recording_id,vibe,score,support,source,input_digest,measured_at) '
+                     'VALUES (?,?,?,?,?,?,?,?)', rows)
 
 
 def retain_measurements(conn, identities):
@@ -75,16 +71,18 @@ def referenced(conn, generation, *, inline_heads=True):
             if inline_heads else conn.execute('SELECT 1 FROM settings WHERE key GLOB ? AND value=? LIMIT 1',
                                                (HEAD_PREFIX + '*', generation)).fetchone())
     return (head
-            or conn.execute("SELECT 1 FROM predictions WHERE model_generation=? AND provenance_state='ready' LIMIT 1",
-                            (bytes.fromhex(generation),)).fetchone())
+            or conn.execute(
+                'SELECT 1 FROM predictions p JOIN recording_vibes rv '
+                'ON rv.recording_id=p.recording_id AND rv.vibe=p.vibe AND rv.prediction_id=p.id '
+                "WHERE p.model_generation=? AND p.provenance_state='ready' LIMIT 1",
+                (bytes.fromhex(generation),)).fetchone())
 
 
 def measurement_rows(conn, identities):
     if not 0 < len(identities) <= 128:
         raise ValueError('Shared model measurements require a bounded batch')
     return [dict(row) for row in conn.execute(
-        'SELECT m.id,m.recording_id,m.vibe,m.score,m.support,m.source,m.input_digest,'
-        'version.value AS exact_version FROM measurements m JOIN vibe_versions version ON version.id=m.model_version_id '
+        'SELECT m.id,m.recording_id,m.vibe,m.score,m.support,m.source,m.input_digest FROM measurements m '
         'WHERE m.id IN (' + ','.join('?' for _ in identities) + ')', identities)]
 
 
@@ -155,10 +153,14 @@ def referenced_generations(conn, *, inline_heads):
     # until bounded prediction-history retirement removes that calculation.
     if definitions(conn, ('prediction_model_generations',)):
         sql = ("SELECT DISTINCT g.generation FROM prediction_model_generations g "
-               "JOIN prediction_provenance p ON p.prediction_id=g.prediction_id WHERE p.state='ready'")
+               "JOIN prediction_provenance p ON p.prediction_id=g.prediction_id "
+               "JOIN predictions pred ON pred.id=g.prediction_id "
+               "JOIN recording_vibes rv ON rv.recording_id=pred.recording_id AND rv.vibe=pred.vibe AND rv.prediction_id=pred.id "
+               "WHERE p.state='ready'")
     else:
-        sql = ("SELECT DISTINCT model_generation FROM predictions "
-               "WHERE model_generation IS NOT NULL AND provenance_state='ready'")
+        sql = ("SELECT DISTINCT p.model_generation FROM predictions p "
+               "JOIN recording_vibes rv ON rv.recording_id=p.recording_id AND rv.vibe=p.vibe AND rv.prediction_id=p.id "
+               "WHERE p.model_generation IS NOT NULL AND p.provenance_state='ready'")
     for generation, in conn.execute(sql):
         seen.add(generation.hex())
         yield generation.hex()

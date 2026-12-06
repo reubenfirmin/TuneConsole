@@ -3,11 +3,10 @@ import json
 import hashlib
 
 from yt_playlist.core import audio_vibe_metadata
-from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS, PREDICTION_VERSION
+from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.rec import acousticbrainz_vibes
 from yt_playlist.rec import musical_profiles as profiles
-from yt_playlist.rec.vibe_score_versions import measurement_version as version
 
 
 def measured(inputs, sources, overrides, *, prediction=None):
@@ -35,9 +34,8 @@ def _measured(inputs, sources, overrides, *, prediction):
     return None
 
 
-def recording_values(rows, inputs, source_inputs, axes, predictor, stamp, *, matches, model):
+def recording_values(rows, inputs, source_inputs, axes, predictor, *, matches, model):
     tracks = {}
-    estimate_version = acousticbrainz_vibes.estimate_version(model) if model is not None else None
     for key, _revision, raw, _digest, _different in rows:
         check_stopping()
         features = json.loads(raw)
@@ -54,7 +52,7 @@ def recording_values(rows, inputs, source_inputs, axes, predictor, stamp, *, mat
             genre = overrides.get('genre') if 'genre' in overrides else features.get('genre')
             evidence = measured(inputs[key], sources, overrides, prediction=predictor)
             track = {'artist': inputs[key]['artist'], 'genre': audio_vibe_metadata.subgenre({'genre': genre}, genre_axes=axes),
-                     'evidence': evidence, 'version': stamp}
+                     'evidence': evidence}
             if key in matches:
                 source_key, mbid = matches[key]
                 classifiers = acousticbrainz_vibes.input_values(native, mbid)
@@ -64,8 +62,7 @@ def recording_values(rows, inputs, source_inputs, axes, predictor, stamp, *, mat
                     missing = {vibe: row for vibe, row in (model or {}).items() if vibe not in measured_fits}
                     if missing:
                         track['acousticbrainz'] = {
-                            vibe: {'score': score, 'support': 1., 'source': acousticbrainz_vibes.SOURCE,
-                                   'inputs_version': estimate_version}
+                            vibe: {'score': score, 'support': 1., 'source': acousticbrainz_vibes.SOURCE}
                             for vibe, score in acousticbrainz_vibes.score(classifiers, missing).items()}
         tracks[key] = track
     return tracks
@@ -83,7 +80,7 @@ def heuristic_values(index, eligible, recording_ids, tracks, albums):
     return estimates
 
 
-def resolved_values(musical, tracks, pooled, stamp):
+def resolved_values(musical, tracks, pooled):
     """Attach transient fits for encoding and return their SQL publication input.
 
     MusicalProfiles.publish_recordings strips this projection before writing
@@ -101,13 +98,12 @@ def resolved_values(musical, tracks, pooled, stamp):
             resolved[key] = fits
             continue
         profile = json.loads(payload)
-        profile['vibes'] = {'version': PREDICTION_VERSION, 'fits': fits}
+        profile['vibes'] = {'fits': fits}
         for vibe, prepared in pooled.items():
-            if vibe in fits or track is None:
+            if track is None or vibe in (evidence['fits'] if evidence else {}):
                 continue
             if estimate := prepared.get(key):
                 profile['vibes']['fits'][vibe] = estimate
-        profile['vibes']['inputs_version'] = stamp
         resolved[key] = dict(profile['vibes']['fits'])
         profile['vibes']['intensity_fits'] = {
             vibe: profile['vibes']['fits'].pop(channel) for channel, vibe in INTENSITY_CHANNELS.items()

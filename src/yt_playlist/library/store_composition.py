@@ -177,11 +177,9 @@ def bind(self):
         self.listening_calendar = ListeningCalendar(ListeningCalendarRepo(self))
         self.recording_keys = RecordingKeys(RecordingKeysRepo(self), self.playlist_recipes,
             self.road_trip, self.listening_calendar)
-        from yt_playlist.library import rating_actions
         tracks = TrackRepo(self)
         self.tracks = Tracks(tracks, self.metadata_choices, self.artists, self.albums, self.recording_keys,
             lambda *args, **kwargs: self.recording_associations.associate(*args, **kwargs), settings=self.settings,
-            pending_rating=lambda recording: rating_actions.pending_status(self, recording),
             record_metadata=lambda *args, **kwargs: self.enrichment_state.record_metadata_observations(*args, **kwargs),
             library_changed=lambda now: onboarding_evidence.library_changed(self, now),
             first_sounds=lambda now: onboarding_evidence.first_sounds(self, now))

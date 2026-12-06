@@ -36,7 +36,8 @@ def detach(conn, generation, limit):
     if not ids:
         return 0
     marks = ','.join('?' for _ in ids)
-    conn.execute(f"DELETE FROM {RECEIPTS} WHERE id IN ({marks}) AND kind=?", (*ids, LEGACY_FILE_KIND))
+    conn.execute(f"DELETE FROM {RECEIPTS} WHERE id IN ({marks}) AND kind IN (?,?) AND display_key IS NULL",
+                 (*ids, LEGACY_FILE_KIND, FILE_KIND))
     conn.execute(f'UPDATE {RECEIPTS} SET ' + ','.join(f'{column}=NULL' for column in ATTACHMENT)
                  + f' WHERE id IN ({marks})', ids)
     return len(ids)

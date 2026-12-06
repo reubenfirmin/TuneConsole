@@ -1,15 +1,14 @@
 """Shared generated-playlist command boundary."""
 from contextlib import nullcontext
 import logging
-import time
 
 from yt_playlist.core.action_errors import ActionInputError
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library.playlist_writes import PlaylistAddUncertain
 from yt_playlist.util.navigation import playlist_url
 
 
 logger = logging.getLogger(__name__)
-MIRROR_LAUNCH_WAIT_S = 6
 
 
 class GeneratedPlaylists:
@@ -86,9 +85,13 @@ class GeneratedPlaylists:
                 self.enrich(pid)
             if recipe.get('mode_id') is not None:
                 try:
-                    self.modes.log_pick(pid, int(recipe['mode_id']), self.now(), ranker=recipe.get('ranker'))
+                    self._log_pick(pid, int(recipe['mode_id']), recipe.get('ranker'))
                 except Exception:
                     pass  # A mode-pick logging failure must preserve the creation receipt.
+
+    @finalizer
+    def _log_pick(self, pid, mode_id, ranker):
+        self.modes.log_pick(pid, mode_id, self.now(), ranker=ranker)
 
     def saved_selection(self, pid, tracks, recipe):
         """Record the same save evidence for every ordinary recording playlist."""
@@ -98,7 +101,7 @@ class GeneratedPlaylists:
         self._confirmed_effects(result, recipe)
         return result
 
-    def home(self, name, tracks, recipe, *, intent=None, navigate=True):
+    def home(self, name, tracks, recipe):
         if not tracks:
             raise ValueError('Keep at least one track to create a playlist.')
         recordings = [track['recording_id'] for track in tracks if isinstance(track, dict)
@@ -120,52 +123,17 @@ class GeneratedPlaylists:
         preview = recipe.get('version_policy') if isinstance(recipe, dict) else None
         preview = preview if isinstance(preview, dict) else {}
         try:
-            account_id, client = self.access.resolve()
+            account_id, _ = self.access.resolve()
         except ActionInputError as exc:
             if exc.code not in ('main_account_required', 'account_disconnected'):
                 raise
             account_id = (next((account.id for account in self.access.accounts.get_accounts()
                                 if account.is_master), None)
                           if exc.code == 'account_disconnected' else None)
-            client = None
         pid = self.save_playlist(name, tracks, membership_revision=preview.get('membership_revision'),
                                  recipe=recipe, account_id=account_id, now=self.now())
         result = self.saved_selection(pid, tracks, recipe)
-        state = self.access.playlists.repository.mirror_state(pid)
-        # An account-owned YouTube queue must retain the complete native mirror.
-        # Without a cloud account, the ordinary saved recording queue is already
-        # playable; waiting for a mirror would leave First sounds pending forever.
-        native_selection = bool(account_id is not None and state and state['entries'] and all(
-            item['source_type'] == 'youtube' and item['video_id']
-            and item['source_pin_id'] is None and item['playback_source_policy'] != 'local'
-            for item in state['entries']))
-        if native_selection:
-            result['mirror_pending'] = True
-        if client is not None:
-            outcome = None
-            try:
-                # The saved local order owns this launch. Native playback starts
-                # only after the complete projection is confirmed by readback.
-                outcome = self.access.playlists.reconcile_mirror(pid, {account_id: client})
-                if native_selection and outcome in ('pending_create', 'pending_update'):
-                    deadline = time.monotonic() + MIRROR_LAUNCH_WAIT_S
-                    while outcome in ('pending_create', 'pending_update') and time.monotonic() < deadline:
-                        time.sleep(0.2)
-                        outcome = self.access.playlists.reconcile_mirror(pid, {account_id: client})
-                plan = self.access.playlists.playback_plan(pid)
-                if plan['kind'] == 'provider' and plan.get('first_video_id'):
-                    remote = plan['provider_id']
-                    result['new_ytm'] = remote
-                    result['first_video_id'] = plan['first_video_id']
-                    result.pop('mirror_pending', None)
-                    if navigate:
-                        self.navigate(client, remote, intent, plan['first_video_id'])
-                elif native_selection:
-                    result['mirror_pending'] = True
-                    logger.info('Mix Tape native launch pending for playlist %s: mirror=%s, plan=%s',
-                                pid, outcome, plan['kind'])
-            except Exception:
-                if native_selection:
-                    result['mirror_pending'] = True
-                logger.warning('Mix Tape mirror failed for playlist %s', pid, exc_info=True)
+        # The saved complete order is usable immediately. Playback admission
+        # schedules its native mirror independently; no provider read belongs
+        # in the local save or its receipt.
         return result

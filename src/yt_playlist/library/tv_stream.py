@@ -1,10 +1,29 @@
 """Checkpointed, bounded TV continuations through the generated-playlist writer."""
 from hashlib import sha224
+import json
 
 from yt_playlist.library.tv_launch import PendingTV, rollover
 from yt_playlist.library.playlist_snapshot import validate_playlist
 from yt_playlist.library.playlist_policy import tv_continuation
 from yt_playlist.rec import tv
+
+
+def _ordered_subsequence(candidate, sequence):
+    positions = iter(sequence)
+    return all(video in positions for video in candidate)
+
+
+def _remote_matches_expected(store, playlist_id, remote_videos, before):
+    if remote_videos == before:
+        return True
+    mirror = store.playlists.mirror_state(playlist_id)
+    baseline = json.loads(mirror['mirror_baseline']) if mirror and mirror['mirror_baseline'] else None
+    if baseline is not None and baseline.get('local_revision') == mirror['local_revision']:
+        return False
+    confirmed = [item['video_id'] for item in baseline.get('items', ())] if baseline else []
+    if confirmed and remote_videos[:len(confirmed)] != confirmed:
+        return False
+    return _ordered_subsequence(remote_videos, before)
 
 
 def refill(store, client, account_id, playlist, recipe, token, request_id, items, now, *,
@@ -50,7 +69,7 @@ def _refill(store, client, account_id, playlist, recipe, token, request_id, item
         return rollover(store, client, account_id, rollover_id, items, now)
     before = [t['video_id'] for t in store.charts.playlist_tracks_detail(playlist.id)]
     remote = validate_playlist(client.get_playlist(playlist.provider_playlist_id, limit=None))['tracks']
-    if [t['videoId'] for t in remote] != before:
+    if not _remote_matches_expected(store, playlist.id, [t['videoId'] for t in remote], before):
         raise ValueError('This TV playlist changed elsewhere. Reset TV to continue without changing that playlist.')
     checkpoint = {'request_id': request_id, 'state': 'pending', 'items': items,
                   'additions': additions, 'before': before, 'at': now,
@@ -68,7 +87,7 @@ def _confirm(store, client, account_id, playlist, recipe, checkpoint, now):
         outcome = store.playlists.reconcile_mirror(playlist.id, {account_id: client})
     except Exception:
         raise PendingTV() from None
-    if outcome != 'confirmed':
+    if outcome not in ('confirmed', 'pending_update'):
         raise PendingTV()
     recipe = {**recipe, 'tv_refill': {
         'request_id': checkpoint['request_id'], 'state': 'complete', 'items': checkpoint['items']}}

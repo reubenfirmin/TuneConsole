@@ -10,7 +10,7 @@ def _union(intervals):
 
 
 def hourly_phases(observations, *, now):
-    """Global bars count wall time once; each job counts its own work."""
+    """Partition wall time, with finalize first; each job counts its own work."""
     cutoff = now - 3600
     coverage, intervals, jobs = [], {'read': [], 'finalize': []}, {}
     # An interrupted append may have succeeded before reporting a file error.
@@ -34,8 +34,10 @@ def hourly_phases(observations, *, now):
         total = job['read'] + job['finalize']
         job['finalize_percent'] = job['finalize'] / total * 100
         job['read_percent'] = 100 - job['finalize_percent']
-    totals = dict(idle=max(0., _union(coverage) - _union(intervals['read'] + intervals['finalize'])),
-                  read=_union(intervals['read']), finalize=_union(intervals['finalize']))
+    busy = _union(intervals['read'] + intervals['finalize'])
+    finalizing = _union(intervals['finalize'])
+    totals = dict(idle=max(0., _union(coverage) - busy),
+                  read=busy - finalizing, finalize=finalizing)
     bars = [dict(key=key, label=key.capitalize(), seconds=seconds, percent=seconds / 36)
             for key, seconds in totals.items()]
     return bars, jobs

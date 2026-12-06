@@ -9,7 +9,7 @@ from tests.conftest import FakeClient
 from yt_playlist.controllers.discovery_catalog import DiscoveryCatalog
 from yt_playlist.core import discovery_policy
 from yt_playlist.core.store import Store
-from yt_playlist.core.worker_coordinator import require_compute_phase
+from yt_playlist.core.worker_coordinator import BACKGROUND, require_compute_phase
 from yt_playlist.rec.rec_worker import RecWorker
 
 
@@ -100,7 +100,7 @@ def test_scheduled_discovery_recovers_failed_attempts_after_existing_scan_window
         try:
             worker.start_ticker()
             assert finished.wait(10), 'The ordinary discovery turn did not finish'
-            work.coordinator.call(lambda: None, priority=2)
+            work.coordinator.call(lambda: None, priority=BACKGROUND)
         finally:
             worker.shutdown()
             worker.join(5)

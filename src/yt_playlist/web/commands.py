@@ -30,7 +30,11 @@ def bind_commands(router, work):
         def bind(target):
             @wraps(target)
             def command(*args, **kwargs):
-                return work.command(target, *args, **kwargs)
+                @wraps(target)
+                def invoke():
+                    return target(*args, **kwargs)
+
+                return work.command(invoke)
             return command
 
         # Inclusion builds a fresh dependant. Async handlers submit their

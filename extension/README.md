@@ -27,7 +27,8 @@ music tabs without reloading playing or partially played media.
 - Site access is limited to YouTube Music, TuneConsole and local app hosts. There is
   no broad `tabs` or `history` permission.
 - `cookies` supplies signed-in auth; `alarms` checks reconnection; `scripting` installs
-  controls; `storage` retains pending audio metadata, never raw audio.
+  controls; `storage` retains pending control/playlist intents and audio metadata,
+  never raw audio.
 - The backend accepts the pinned extension origins. Only allowlisted `youtubei/v1/`
   requests can cross the fetch bridge; worker and receiver both validate them.
 - Playback and curation observations go to the local app. The public website receives
@@ -58,18 +59,29 @@ and share intent without altering the page's original promise. Ratings include s
 success/status; other curation observations report intent rather than confirmed success.
 The app's isolated-world API calls are excluded from observation.
 
-Uncertain delivered edits are never replayed. Only a proven missing receiver permits
+Uncertain rating clicks are never replayed. Only a proven missing receiver permits
 one safe retry. Desired-rating recovery stays on its original tab for at most 30 seconds,
 rechecking song, account, expiry and cancellation before any click. A lost reply or
 unconfirmed click ends recovery. Dislike-and-skip confirms the thumb before advancing
 and avoids a second skip after uncertain delivery. API rating success remains independent
 of native control reconciliation.
 
-Play and Next commands dispatch without waiting for a playback acknowledgement.
-The extension validates the current account and exact playlist occurrence before
-Next. Its independent playback observations update Now Playing and the saved
-queues. The extension also owns a native playlist boundary held during a stream
-edit; the app must never start a second Play because that observation is delayed.
+Play, pause/resume, seek, Next, ratings and queue changes dispatch without waiting for a
+playback acknowledgement. The extension retains the latest intent, retries as
+the tab becomes ready and cancels superseded requests. Seek and Next use a
+document-owned one-shot identity so a lost reply cannot repeat a jump or click.
+Account and occurrence guards prevent a stale command affecting newer playback.
+Independent observations update Now Playing and applicable queue presentation.
+They never confirm a command, trigger preparation or authorize its retry. A loose song
+match can retain a playlist's occurrence while preserving the actual recording;
+an unrelated song pauses that queue. Switching to local audio still confirms
+that every Music tab is paused before the shared player acquires local output.
+
+Playlist additions are positive membership requirements sent without an acknowledgement.
+The extension retains unfinished requirements in Chrome storage, checks every playlist
+page and all known YouTube sources for the recording, and adds only absent recordings.
+Adds keep YouTube's duplicate rejection enabled. Lost replies and browser restarts
+resume this work in the extension; the app stores no accepted-append receipts.
 
 ## Audio collection
 
@@ -168,17 +180,22 @@ access/nonzero capture rather than model quality.
 
 ## Radio inspection
 
-On air uses a saved YouTube playlist. The on-demand `radio_session.js` companion
-disables native Autoplay and asks Music to refetch confirmed playlist changes without
-seeking or replacing the player. Start with three songs and keep one saved ahead;
-directions replace only the unplayed suffix. Reopening reattaches to the session.
+On Air dispatches the known song and starts session preparation independently.
+Neither waits for playback observations or an extension response. The saved
+playlist and Music's loaded Up Next grow to the current song plus
+two upcoming songs. The `radio_session.js` companion disables automix and fetches
+the desired saved queue without seeking or replacing the sounding song. Its seed
+token belongs to the original document navigation, surviving Music's URL rewrites.
+Stream changes replace only the unplayed suffix; reopening reattaches to the session.
 
-Confirm adoption against native upcoming tracks, independently of the browse page.
-An unconfirmed change gets at most three refresh attempts eight seconds apart. After
-adoption, refresh visible rows once; routine polls do not repeatedly navigate. Explicit
-song Play dispatches after its saved occurrence is confirmed, before removing old
-upcoming songs. Checkpoints preserve cleanup history without replaying playback commands.
-When a confirmed stream change has not reached the loaded queue, the companion
+The companion checks native upcoming tracks and retries execution privately;
+it sends no adoption or completion state to TuneConsole. Inspect those tracks
+in Music when validating the loaded queue, independently of the browse page.
+The shared app queue publishes its playing-occurrence changes. A separate On Air
+adapter schedules saved/YouTube queue growth, refills the supplying stream and
+replaces alternatives at their existing song-count deadlines. Now Playing only
+updates presentation; it does not call these domain operations directly.
+When a stream change has not reached the loaded queue, the companion
 selects its saved successor through Music's normal watch endpoint at the current
 media's end. It retains the same player and playlist; local successors remain
 with the shared app player.
@@ -203,7 +220,8 @@ and request headers; routine activity stays quiet.
 | `worker/ratings.js`, `worker/sensors.js` | Bounded desired-rating recovery and isolated/MAIN repair |
 | `worker/setup.js`, `music_setup.js`, `setup.*` | Connection/setup panel and music-tab reminder |
 | `worker/site.js`, `site_player.*` | Connection-only public-site status and app activation |
-| `worker/radio.js`, `radio_session.js` | Saved-playlist companion and native adoption |
+| `worker/intents.js`, `worker/radio.js`, `radio_session.js` | Retained control intents, saved-playlist companion and native adoption |
+| `worker/playlists.js` | Retained positive playlist membership requirements |
 | `content.js`, sensor modules | In-page fetch, MAIN observations and isolated forwarding |
 
 | Boundary | Contract |
@@ -213,9 +231,9 @@ and request headers; routine activity stays quiet.
 | Worker to isolated | `sensor-ping` reports receiver/MAIN revisions and bounded diagnostics; `main: false` checks fetch readiness. `fetch` returns status/body/timezone. |
 | Isolated to worker | `play`, `now-heartbeat` and `pevent`; resolve tab ownership before forwarding. |
 | Local bridge | `/bridge/ws`, authenticated extension origin. Requests `{id,url,method,body}` return `{id,status,body,timeZone?}`. `{ping:1}` is keepalive. |
-| Controls | Dispatch-only `navigate`, `next`, and selected-stream `radio-session`; maintenance reads use acknowledged `radio-session`. Also acknowledged: `rate`, `playpause`, `pause`, `ensure-playing`; deferred: `refresh-view` and `resync-now`. |
-| Native reconciliation | `ratingId`/absolute `expiresAt`, `cancel-rating`, then one pending and one terminal `rating-reconciliation` frame. Revalidate player/account immediately before a click. |
-| Radio companion | `__tcRadioSession.update({playlist,videoIds,refresh})` reports native/page adoption and borrows the existing playback tab owner. |
+| Controls | One-way `navigate`, `next`, `playpause`, `rate` and `radio-session`. Execution checks and retries remain inside Chrome. Only a YouTube/local source crossing uses acknowledged `pause-for-tv` and state monitoring. Deferred: `refresh-view` and `resync-now`. |
+| Native rating execution | `ratingId`/absolute `expiresAt` and `cancel-rating` remain private execution guards. Revalidate player/account immediately before a click. |
+| Radio companion | `__tcRadioSession.update({playlist,videoIds,refresh})` inspects native/page adoption inside Chrome and borrows the existing playback tab owner. No completion report goes to the app. |
 | Public site | Exact-origin `local-player-status` and `open-local-player` only. |
 
 Protocol versions describe compatibility; revisions identify installed implementations.
@@ -225,9 +243,9 @@ page reload while playback remains connected. `/bridge/status` exposes up to eig
 tab revision/capture snapshots without song/account values. A responding receiver alone
 does not prove MAIN health or current code.
 
-Confirmed Now Playing controls retain displayed state while pending and verify the
-displayed video/action. Play checks progress and audio from the selected native media
-before confirming a resume or recording a new live listen. Manual Pause cancels delayed
+Now Playing controls retain useful state while pending and target the displayed
+video/action. Actual media observations establish position, pause state and
+listening evidence independently of command receipts. Manual Pause cancels delayed
 startup rescue. Missing bindings, blocked playback and uncertain delivery
 stay within the action's controls, following the [UI error policy](../AGENTS.md).
 

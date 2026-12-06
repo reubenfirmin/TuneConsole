@@ -186,36 +186,18 @@ def test_tv_append_intent_preserves_order_and_completion_across_reload(store):
     assert store.playlist_recipes.get_recipe('TV')==complete
 
 
-def test_radio_pending_and_replacement_have_typed_receipts_and_revision_fence(store):
-    from yt_playlist.repos import radio_storage
-    account = store.accounts.upsert_account('Owner',None,True)
-    state = {'version':2,'episode_id':'episode','identity':account,'phase':'appending','playlist':'RADIO',
-             'tracks':[{'video_id':'one'}],'pending':{'video_id':'two'},'pending_sent':True,
-             'pending_started_at':3,'pending_result':{'status':'STATUS_SUCCEEDED','videoId':'two','setVideoId':'handle'},'position':0}
-    with store.conn:
-        token = radio_storage.save(store.conn,state,expected=None,now=3)
-    assert radio_storage.load_published(store.conn)==(state,token)
-    projected, loaded_token = radio_storage.load(store.conn)
-    assert loaded_token == token
-    assert projected['tracks'][0]['recording_id'] > 0
-    assert projected['pending']['recording_id'] > 0
-    assert projected['pending_result'] == state['pending_result']
-    replacement = {'allowed':[[],['one','one']],'confirmed':['one','one'],'waiting':['one','two'],
-        'waiting_at':4,'receipt':None,'adding':{'video_id':'two'},'proposed':[{'video_id':'two','title':'Two'}],
-        'play_prefix':[],'slot':0,'choice_id':'choice','excluded':['three']}
-    newer = {**state,'phase':'replacing','pending':None,'pending_sent':False,'pending_result':None,
-             'pending_started_at':None,'replacement':replacement}
-    with store.conn:
-        current_token = radio_storage.save(store.conn,newer,expected=token,now=4)
-    assert radio_storage.load_published(store.conn)==(newer,current_token)
-    projected, loaded_token = radio_storage.load(store.conn)
-    assert loaded_token == current_token
-    assert projected['tracks'][0]['recording_id'] > 0
-    assert projected['replacement'] == replacement
-    with pytest.raises(ValueError,match='changed'),store.conn:
-        radio_storage.save(store.conn,state,expected=token,now=5)
-    with pytest.raises(sqlite3.IntegrityError,match='revision'),store.conn:
-        store.conn.execute("UPDATE radio_sessions SET operation_json=json_set(operation_json,'$.session_revision',1)")
+def test_radio_checkpoint_retains_revision_fence_without_provider_receipt_storage(store):
+    from tests.core.test_radio_choice_persistence import seed
+    state = seed(store)
+    _, token = store.radio_checkpoints.load()
+    newer = {**state, 'choices': {'choice-song': {'id': 'branch', 'menu_id': 'offered-menu'}}}
+    current_token = store.radio_checkpoints.save(json.dumps(newer), expected=token)
+    assert store.radio_checkpoints.load() == (newer, current_token)
+    with pytest.raises(ValueError, match='changed'):
+        store.radio_checkpoints.save(json.dumps(state), expected=token)
+    assert store.radio_checkpoints.load() == (newer, current_token)
+    columns = {row[1] for row in store.conn.execute('PRAGMA table_info(radio_sessions)')}
+    assert not {'operation_json', 'seeded_recovery'} & columns
 
 
 def test_terminal_action_and_frozen_review_are_guarded_in_sql(store):

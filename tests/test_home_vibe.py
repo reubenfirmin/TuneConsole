@@ -60,10 +60,8 @@ def established_vibe_access(monkeypatch):
 
 def sound_inputs(*, by_mode=False):
     """Detached lower inputs for real selection, without unrelated producers."""
-    from yt_playlist.rec.vibe_recording_rules import version
 
     genres = ('Jazz', 'Techno', 'Trance', 'Indie Rock', 'Ambient', 'Classical')
-    stamp = version()
     profiles, pools = {}, {}
     for lane in mode_surfaces.CARD_SURFACES:
         items = []
@@ -73,7 +71,7 @@ def sound_inputs(*, by_mode=False):
                 if energy not in profiles:
                     profile = musical_profiles.resolve([])
                     activation = {'score': energy, 'support': 1., 'source': 'audio_measurement'}
-                    profile['vibes'] = {'inputs_version': stamp,
+                    profile['vibes'] = {
                         'fits': {'relax': {**activation, 'score': 1 - energy}, 'energize': activation},
                         'intensity_fits': {'energize': activation}}
                     profiles[energy] = musical_character.compact(profile)

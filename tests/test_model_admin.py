@@ -297,6 +297,10 @@ def test_recommendation_consumers_trace_preparation_and_serving_boundaries():
     assert edges['discovered-artists', 'discovered-albums']['feedback']
     assert nodes['revisit']['title'] == 'Revisit'
     assert nodes['artist-discovery']['app_area'] == nodes['track-discovery']['app_area'] == 'Discovery & exploration'
+    version_notes = nodes['version-groups']['technical_notes']
+    assert 'non-HTTP server errors and gated access' in version_notes
+    assert 'HTTP failures other than 404, provider unavailability and transport failures retain the pending provider lookup.' in version_notes
+    assert 'Other server errors, gated access and transport failures retain the pending provider lookup.' not in version_notes
 
 
 def test_resource_renders_inventory_and_navigation_without_preparation(store, monkeypatch):

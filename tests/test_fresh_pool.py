@@ -281,7 +281,7 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
         calls.append(params)
         params["on_progress"]("Finding fresh jazz songs…")
         started.set()
-        release.wait(5)
+        release.wait()
     stub_acquisition(monkeypatch, populate)
     tracks, rankings = [], []
     monkeypatch.setattr(surfaces, "cold_candidates", lambda *a, **k: rankings.append(True) or tracks)
@@ -289,13 +289,16 @@ def test_fresh_slot_starts_once_rejoins_on_refresh_and_becomes_a_scoped_mix(fres
     assert 'class="fresh-pool-art"' in preview.text
     assert not calls  # merely rendering the slot does not start discovery
     assert not rankings  # it must not score thousands of existing discoveries either
-    response = client.post("/home/fresh-pool", data={"include_genres": ["jazz", "techno"]})
-    assert started.wait(1)
-    job_id = _job_id(response)
     try:
+        response = client.post("/home/fresh-pool", data={"include_genres": ["jazz", "techno"]})
+        assert started.wait(1)
+        job_id = _job_id(response)
+        job = client.app.state.ctx.jobs.get(int(job_id))
+        assert not job.done
         assert f'/home/fresh-pool/{job_id}' in client.get("/home/cards").text
         second = client.post("/home/fresh-pool", data={"include_genres": ["jazz", "techno"]})
         assert _job_id(second) == job_id and len(calls) == 1
+        assert not job.done
         assert calls[0]["include_genres"] == ["jazz", "techno"]
         assert 'aria-busy="true"' in response.text
         assert 'hx-trigger="every 2s"' in response.text

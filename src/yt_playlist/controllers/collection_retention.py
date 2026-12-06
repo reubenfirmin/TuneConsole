@@ -8,8 +8,8 @@ from yt_playlist.repos.collection_retention import OwnershipScan
 
 
 class CollectionCollector:
-    LIMIT = 32
-    BUDGET_S = .05
+    LIMIT = 128
+    BUDGET_S = .25
     OWNER_PAGE = 2048
 
     def __init__(self, root):
@@ -29,6 +29,7 @@ class CollectionCollector:
 
     @finalizer
     def _collect(self, repository):
+        removed = 0
         with repository.reservation() as active:
             if not active:
                 return 0
@@ -36,7 +37,11 @@ class CollectionCollector:
                 if not admitted:
                     return 0
                 owned = repository.required(self.owners, [str(path) for path in self.files.batch], self.OWNER_PAGE)
-                return self.files.remove(owned)
+                removed = self.files.remove(owned)
+        removed_ids = getattr(self.files, 'removed_ids', ())
+        if isinstance(removed_ids, (list, tuple)) and removed_ids:
+            repository.delete_receipts(removed_ids)
+        return removed
 
     def close(self):
         self.files.close()

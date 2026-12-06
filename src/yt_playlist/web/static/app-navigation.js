@@ -229,12 +229,27 @@
       // Dispose page scopes while their full subtree is still intact. HTMX
       // clears descendants before Alpine's removal observer can walk them;
       // teleported panels and page timers would otherwise survive the swap.
+      // Server-rendered index rows marked x-ignore hold no scopes or listeners
+      // of their own. Drop them first so neither teardown visits every cell.
+      main.querySelectorAll('[x-ignore]').forEach(rows => rows.replaceChildren());
       Alpine.destroyTree(main);
       const assetMeta = document.querySelector('meta[name="app-asset-version"]');
       if (nextAssets && assetMeta) assetMeta.content = nextAssets;
+      // Move static x-ignore rows aside before htmx.swap so HTMX does not
+      // serialize, re-parse, or walk tens of thousands of static table cells.
+      const staticContainers = root => [...(root?.querySelectorAll('[x-ignore]') || [])]
+        .filter(container => !container.parentElement?.closest('[x-ignore]'));
+      const deferred = staticContainers(next).map(container => {
+        const fragment = document.createDocumentFragment();
+        fragment.append(...container.childNodes);
+        return fragment;
+      });
       await new Promise(resolve => htmx.swap(main, next.outerHTML,
         {swapStyle: 'outerHTML', settleDelay: 0},
         {afterSettleCallback: () => Alpine.nextTick(resolve)}));
+      staticContainers(document.getElementById('app-page')).forEach((container, index) => {
+        if (deferred[index]) container.append(deferred[index]);
+      });
       swapped = true;
       // A newly opened page starts at the top as soon as its content appears.
       // CSS smooth scrolling must not animate it up from the previous page.

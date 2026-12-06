@@ -41,16 +41,23 @@ class Retention:
         accuracy = self.progress.setdefault('Vibe prediction accuracy', Progress())
         self._step('Vibe prediction accuracy', vibe_accuracy.prepare, self.store, accuracy.result,
                    pending=lambda result: result.pending)
-        self._step('managed file lifecycle', repository.maintain_managed_files, now)
-        self._step('prediction provenance retirement', repository.maintain_prediction_provenance, now)
-        self._step('musical profile file collection', repository.collect_musical_profiles, now)
-        self._step('embedding file collection', repository.collect_embeddings, now)
+        self._step('managed file lifecycle', repository.maintain_managed_files, now,
+                   pending=lambda _result: getattr(repository, 'managed_pending', lambda: False)())
+        self._step('prediction provenance retirement', repository.maintain_prediction_provenance, now,
+                   pending=lambda _result: getattr(repository, 'provenance_pending', lambda: False)())
+        self._step('musical profile file collection', repository.collect_musical_profiles, now,
+                   pending=lambda _result: getattr(repository, 'profiles_pending', lambda: False)())
+        self._step('embedding file collection', repository.collect_embeddings, now,
+                   pending=lambda _result: getattr(repository, 'embeddings_pending', lambda: False)())
         self._step('runtime history retirement', repository.maintain_runtime_history, now,
                    pending=lambda result: bool(result and any(result.values())))
         self._step('derived history retirement', group_roots.maintain_retention, self.store,
                    pending=lambda result: bool(result and result['pending']))
         self._step('served evidence retention', measurement.maintain_storage, self.store, now,
                    progress=True, pending=lambda result: result['pending'])
+        if hasattr(repository, 'reclaim_database_pages'):
+            self._step('database page reclamation', repository.reclaim_database_pages,
+                       pending=lambda result: bool(result and result['pending']))
         return min(state.retry_at for state in self.progress.values())
 
     def _step(self, name, target, *args, pending=None, **kwargs):

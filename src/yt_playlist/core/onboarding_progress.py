@@ -16,9 +16,7 @@ def available(conn):
 
 
 def references(conn):
-    path = directory(conn) / 'progress'
-    if path.is_file():
-        yield path
+    yield directory(conn) / 'progress'
 
 
 class OnboardingProgress:

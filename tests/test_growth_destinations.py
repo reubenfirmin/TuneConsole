@@ -13,9 +13,15 @@ from tests.store_fixture_support import (
 from tests.store_fixture_support import file_consumer_store as store
 from tests.onboarding_support import publish_live_mix_inputs, publish_personal_album, publish_personal_mix
 from tests.test_tv_stream import video
+from yt_playlist.core import playback_feedback
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.rec import account_growth, choice_evidence, home_prepared, into_recently, tv
 from yt_playlist.library import vibes_access_composition, onboarding_evidence
+
+
+def project_observations(store):
+    while store.playback_feedback.pending():
+        assert playback_feedback.drain(store) > 0
 
 
 @pytest.fixture(scope='module')
@@ -387,23 +393,24 @@ def test_direct_recent_links_follow_vibe_progression(recent_growth_store, monkey
     from tests.test_onboarding_routes import _client
 
     store = recent_growth_store
+    store.settings.set_setting('last_sync_at', '1')
+    # Reuse musical inputs, with a fresh progress file whose ordinary Mix
+    # producer has or has not completed. No status read can fill that gap.
+    store.onboarding_progress.path.unlink(missing_ok=True)
+    store.onboarding_progress.record(1000, usable=('first', 'foundation', 'albums', 'vibes'),
+                                    facts={'mixes': mixes_ready})
+    publish_destinations(store)
+    complete_journey(store)
+    if prior_vibe:
+        option = {'id': 'chosen', 'label': 'A Jazz mix', 'intent': 'energy_arc', 'genres': ['Jazz']}
+        offer = choice_evidence.issue(store, 'mixes', [option], 997, context={}, vibe='relax')
+        for action, at in (('choice', 998), ('start', 999)):
+            assert choice_evidence.respond(store, offer, action, at, option_id='chosen')
+        project_observations(store)
+        assert choice_evidence.compile_report(store, 1000)['home_format']['vibe_episodes'] == 1
+        assert account_growth.retained_access(store, 'vibes')
     _, client = _client(store)
     with client:
-        store.settings.set_setting('last_sync_at', '1')
-        # Reuse musical inputs, with a fresh progress file whose ordinary Mix
-        # producer has or has not completed. No status read can fill that gap.
-        store.onboarding_progress.path.unlink(missing_ok=True)
-        store.onboarding_progress.record(1000, usable=('first', 'foundation', 'albums', 'vibes'),
-                                        facts={'mixes': mixes_ready})
-        publish_destinations(store)
-        complete_journey(store)
-        if prior_vibe:
-            option = {'id': 'chosen', 'label': 'A Jazz mix', 'intent': 'energy_arc', 'genres': ['Jazz']}
-            offer = choice_evidence.issue(store, 'mixes', [option], 997, context={}, vibe='relax')
-            for action, at in (('choice', 998), ('start', 999)):
-                assert choice_evidence.respond(store, offer, action, at, option_id='chosen', synchronous=True)
-            assert choice_evidence.compile_report(store, 1000)['home_format']['vibe_episodes'] == 1
-            assert account_growth.retained_access(store, 'vibes')
         assert vibes_access_composition.allowed(store, 1000) is expected
         for query in ('', '?navigation=true'):
             assert client.get('/home/growth' + query).json()['ready_areas']['recent'] is expected
@@ -422,18 +429,22 @@ def test_real_vibe_choice_start_and_withdrawal_control_earned_access(vibe_journe
     ordinary = choice_evidence.issue(store, 'mixes', [option], 1000, context={})
     assert 'vibe' not in choice_evidence.opportunity(store, ordinary)
     for action in ('choice', 'start'):
-        assert choice_evidence.respond(store, ordinary, action, 1001, option_id='chosen', synchronous=True)
+        assert choice_evidence.respond(store, ordinary, action, 1001, option_id='chosen')
+    project_observations(store)
     usage = choice_evidence.compile_report(store, 1001)['home_format']
     assert usage['episodes']['mixes'] == 1 and usage['vibe_episodes'] == 0
     identity = choice_evidence.issue(store, 'mixes', [option], 1002, context={}, vibe='relax')
     assert identity != ordinary
+    project_observations(store)
     offer = choice_evidence.opportunity(store, identity)
     assert offer['vibe'] == 'relax'
     assert all('descriptor_id' in row and not {'recipe', 'tracks', 'keys'} & row.keys() for row in offer['options'])
-    assert choice_evidence.respond(store, identity, 'choice', 1002, option_id='chosen', synchronous=True)
+    assert choice_evidence.respond(store, identity, 'choice', 1002, option_id='chosen')
+    project_observations(store)
     assert not choice_evidence.compile_report(store, 1002)['home_format']['vibe_episodes']
     assert_vibe_access_agrees(store, monkeypatch, False, now=1003)
-    assert choice_evidence.respond(store, identity, 'start', 1004, option_id='chosen', synchronous=True)
+    assert choice_evidence.respond(store, identity, 'start', 1004, option_id='chosen')
+    project_observations(store)
     assert choice_evidence.compile_report(store, 1004)['home_format']['vibe_episodes'] == 1
     assert account_growth.retained_access(store, 'vibes')
     assert_vibe_access_agrees(store, monkeypatch, True, now=1004)
@@ -441,7 +452,8 @@ def test_real_vibe_choice_start_and_withdrawal_control_earned_access(vibe_journe
     vibe = next(node for node in state['nodes'] if node['id'] == 'vibes')
     assert not state['vibes_ready'] and vibe['used'] and vibe['unlocked']
     assert choice_evidence.respond(store, identity, 'withdraw', 1005,
-        details={'action_id': f'{identity}:choice:chosen'}, synchronous=True)
+        details={'action_id': f'{identity}:choice:chosen'})
+    project_observations(store)
     assert not choice_evidence.compile_report(store, 1005)['home_format']['vibe_episodes']
     assert account_growth.retained_access(store, 'vibes')
     assert_vibe_access_agrees(store, monkeypatch, True, now=1005)

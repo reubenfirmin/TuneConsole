@@ -41,7 +41,7 @@ def test_chill_rotation_through_apply_and_all_four_streams(request, tmp_path, mo
         session = Session(None, candidates, store.accounts.get_master_account().id, 'Chill rotation',
                           phase=Phase.PLAYING, tracks=[seed], selected=[seed], heard=[seed],
                           position=0, furthest=0, directions=RadioDirections(candidates, seed))
-        controller = RadioListening(store, None, None, RLock(), lambda: at)
+        controller = RadioListening(store, None, RLock(), lambda: at)
         tuned = candidates.for_tuning({'comfort': .5, 'energy': .1, 'theme': .5})
         started = time.perf_counter()
         assert controller.tune(session, tuned)

@@ -33,7 +33,7 @@ def test_skip_starts_saved_successor_while_further_planning_is_blocked(
     following = iter(rows[f'skip{i:04d}'] for i in range(1, 6))
     monkeypatch.setattr(radio.policy, 'next_track', lambda _: next(following, None))
     started = radio.start(recording_key=rows['skip0000']['key'])
-    assert radio.recording_transition(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
+    assert radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
     h.eventually(lambda: not radio.session.directions_worker_active and len(radio.session.tracks) >= 3)
     base = h.worker.evaluate('TC_CONFIG.appOrigin')
     page = h.context.new_page()
@@ -93,7 +93,6 @@ def test_skip_starts_saved_successor_while_further_planning_is_blocked(
             raise TimeoutError('Test did not release background planning')
         return fill(session, position)
 
-    monkeypatch.setattr(radio.listening, 'update', lambda *args, **kwargs: True)
     monkeypatch.setattr(radio, '_fill_recording_forward', blocked_fill)
     radio._schedule_recording_directions(radio.session)
     assert entered.wait(10)
@@ -171,5 +170,7 @@ def test_skip_starts_saved_successor_while_further_planning_is_blocked(
     h.eventually(lambda: len(h.store.player_events.player_events_since(0, kind='next')) == expected_position)
     skips = h.store.player_events.player_events_since(0, kind='next')
     assert [event['video_id'] for event in skips] == [f'skip{i:04d}' for i in range(expected_position)]
-    assert all(event['account_id'] == h.main and event['playlist_ytm_id'] == 'PL_MIRROR_1'
-               for event in skips)
+    # Listening attribution names the saved app playlist (its scope), not the
+    # raw provider list, once validated playback context matches the song.
+    scope = h.store.playlists.get_playlist(started['local_id']).playlist_scope_id
+    assert all(event['account_id'] == h.main and event['playlist_ytm_id'] == scope for event in skips)

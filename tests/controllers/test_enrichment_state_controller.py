@@ -327,7 +327,7 @@ def test_alternative_collection_keeps_advancing_while_the_recording_scan_is_defe
 def test_an_exhausted_recording_scan_restarts_after_one_hour(expiry_state):
     state = expiry_state
     assert state.expire_provider_alternatives(100) == 2
-    state.repository.expiry_page.assert_called_once_with(20, limit=16)
+    state.repository.expiry_page.assert_called_once_with(20, limit=128)
     state.repository.store_expiry_cursor.assert_called_once_with(0, 3700)
 
 

@@ -15,7 +15,7 @@ import tempfile
 
 from .evidence_ledger import canonical
 from .activity import check_cancellable_work, WorkBudgetExceeded
-from yt_playlist.core import fao
+from yt_playlist.core import fao, file_collection
 from yt_playlist.core.file_collection import retained_reader
 from yt_playlist.repos import metadata_runtime_revisions
 from yt_playlist.repos.connection import database_filename
@@ -137,6 +137,35 @@ class RuntimeMetadataFiles:
     def delete_reserved(self, identities):
         return sum(fao.delete(contract.record_path(self.root, identity), missing_ok=True) for identity in identities)
 
+    def delete_expired_or_missing_reserved(self, identities, cutoff):
+        deleted = 0
+        removable = []
+        for identity in identities:
+            path = contract.record_path(self.root, identity)
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                removable.append(identity)
+                continue
+            if st.st_mtime > cutoff:
+                continue
+            try:
+                info = fao.read(path).info
+            except FileNotFoundError:
+                removable.append(identity)
+                continue
+            if info.mtime_ns / 1e9 > cutoff:
+                continue
+            try:
+                if fao.delete(path, expected=info.identity, missing_ok=True):
+                    deleted += 1
+                    removable.append(identity)
+                elif not path.exists():
+                    removable.append(identity)
+            except fao.FileChanged:
+                continue
+        return deleted, removable
+
     def close(self):
         if self._alternatives_gc is not None:
             self._alternatives_gc[1].close()
@@ -163,7 +192,12 @@ class RuntimeMetadataFiles:
                 continue
             # A recent orphan can still belong to a writer whose SQL commit has
             # not finished. The grace period does not expire committed evidence.
-            if at <= now - 7 * 86400 and not owns_file(conn, entry.path):
+            cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if st.st_mtime <= cutoff and not owns_file(conn, entry.path):
                 removed += fao.delete(entry.path, missing_ok=True)
         return removed, shard
 

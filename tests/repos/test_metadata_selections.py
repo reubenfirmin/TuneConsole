@@ -40,7 +40,7 @@ def test_catalog_stores_effective_genre_and_audits_edit_refresh_and_reset(store)
     history = conn.execute("SELECT operation,source,value,genre_key,changed_at FROM recording_metadata_history "
                            "WHERE entry_id=? AND field='genre' ORDER BY id", (track,)).fetchall()
     assert list(map(tuple, history)) == [
-        ('select', 'lastfm', 'Rock', 'rock', 100), ('edit', 'user', 'Indie Rock', 'indie rock', 101),
+        ('edit', 'user', 'Indie Rock', 'indie rock', 101),
         ('select', 'lastfm', 'Jazz', 'jazz', 102), ('reset', 'user', 'Jazz', 'jazz', 103),
     ]
     with pytest.raises(sqlite3.OperationalError, match='view'), conn:

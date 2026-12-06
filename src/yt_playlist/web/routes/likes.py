@@ -26,6 +26,6 @@ def build(ctx) -> APIRouter:
         except Exception:  # noqa: BLE001
             logger.exception("like toggle failed")
             return {'ok': False}
-        return {'ok': bool(result.get('ok'))}
+        return result
 
     return router

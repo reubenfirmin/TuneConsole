@@ -103,3 +103,21 @@ class CollectionRetentionRepo(Repo):
     @synchronized
     def required(self, scan, names, page_size):
         return scan.required(self.conn, names, page_size)
+
+    @synchronized
+    def delete_receipts(self, identities):
+        ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+        if not ids:
+            return 0
+        removed = 0
+        with self.conn.atomic():
+            for start in range(0, len(ids), 128):
+                batch = ids[start:start + 128]
+                marks = ','.join('?' for _ in batch)
+                removed += self.conn.execute(
+                    f'DELETE FROM collection_file_writes WHERE id IN ({marks}) '
+                    "AND id>0 AND display_key IS NULL AND chunk_id IS NULL AND selected=0 "
+                    "AND kind NOT IN ('playlist-backup','runtime-metadata','listening-evidence',"
+                    "'profile','prediction-provenance','vibe-model','recommendation-output')",
+                    batch).rowcount
+        return removed

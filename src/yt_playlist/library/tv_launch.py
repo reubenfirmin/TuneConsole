@@ -66,10 +66,19 @@ def _recover(store, client, account_id, state, now):
     except Exception:
         log.debug('TV playlist mirror pending: %s', state['request_id'], exc_info=True)
         raise PendingTV() from None
-    if outcome != 'confirmed':
-        raise PendingTV()
     remote = store.playlists.get_playlist(local_id).provider_playlist_id
-    if not remote:
+    if outcome == 'pending_create' and remote:
+        # Newly created YouTube playlists can briefly 404 before indexing.
+        # Hand membership off one-way to the extension without stalling launch.
+        try:
+            if not store.playlists.publish_membership(local_id, {account_id: client}):
+                raise PendingTV()
+        except PendingTV:
+            raise
+        except Exception:
+            log.debug('TV playlist membership dispatch pending: %s', state['request_id'], exc_info=True)
+            raise PendingTV() from None
+    elif outcome not in ('confirmed', 'pending_update') or not remote:
         raise PendingTV()
     store.tv.save_launch(state['request_id'], destination=(remote, state['title']))
     return _finish(store, store.tv.launch(state['request_id']), state['items'], now)

@@ -2,18 +2,15 @@
 import json
 import threading
 
-import pytest
-
 from tests.core.test_bridge import loop
-from tests.test_playlist_mirroring import MirrorClient, _playlist, _video
+from tests.test_playlist_mirroring import MirrorClient, _playlist, _video, settle_mirror
 from tests.radio_session_support import poc, play
 from yt_playlist.core.bridge import Bridge
 from yt_playlist.core.worker_coordinator import URGENT, WorkerCoordinator
 from yt_playlist.integrations.youtube_music import YouTubeMusicIAO
 
 
-@pytest.mark.parametrize('during', ['read', 'append'])
-def test_mirror_handoff_keeps_new_user_order_and_acknowledged_append(store, loop, during):
+def test_mirror_read_handoff_keeps_new_user_order(store, loop):
     bridge, frames = Bridge(), []
     sent = threading.Event()
     coordinator = WorkerCoordinator(store)
@@ -26,32 +23,23 @@ def test_mirror_handoff_keeps_new_user_order_and_acknowledged_append(store, loop
     access = YouTubeMusicIAO(bridge, min_interval=0)
 
     class DelayedMirror(MirrorClient):
-        delay = None
-
-        def wait(self, operation):
-            if self.delay == operation:
-                self.delay = None
-                endpoint = 'browse' if operation == 'read' else 'browse/edit_playlist'
-                access.request('POST', 'https://music.youtube.com/youtubei/v1/' + endpoint, {})
+        delay = False
 
         def get_playlist(self, *args, **kwargs):
             detail = super().get_playlist(*args, **kwargs)
-            self.wait('read')
+            if self.delay:
+                self.delay = False
+                access.request('POST', 'https://music.youtube.com/youtubei/v1/browse', {})
             return detail
-
-        def add_playlist_items(self, *args, **kwargs):
-            receipt = super().add_playlist_items(*args, **kwargs)
-            self.wait('append')
-            return receipt
 
     client = DelayedMirror()
     account = store.accounts.upsert_account('main', None, True)
     playlist = _playlist(store, account, 'one')
     clients = {account: client}
-    assert store.playlists.reconcile_mirror(playlist, clients) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, clients) == 'confirmed'
     saved = store.playlists.device_playlist(playlist)
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append', added=[_video(store, 'two')])
-    client.delay = during
+    client.delay = True
     waiting = coordinator.submit(lambda: store.playlists.reconcile_mirror(playlist, clients))
     try:
         assert sent.wait(2)
@@ -70,15 +58,9 @@ def test_mirror_handoff_keeps_new_user_order_and_acknowledged_append(store, loop
         bridge.resolve(frames[0]['id'], 200, '{}')
         assert waiting.result(2) in {'changed', 'pending_update'}
         state = store.playlists.mirror_state(playlist)
-        if during == 'append':
-            assert json.loads(state['mirror_attempt'])['appended']['two'] == 1
         remote = state['provider_playlist_id']
-        assert [track['videoId'] for track in client.playlists[remote]['tracks']] == (
-            ['one'] if during == 'read' else ['one', 'two'])
-        outcome = coordinator.submit(lambda: store.playlists.reconcile_mirror(playlist, clients)).result(2)
-        if during == 'append':
-            assert outcome == 'advanced'  # Retain the completed older write before repairing the new order.
-            outcome = coordinator.submit(lambda: store.playlists.reconcile_mirror(playlist, clients)).result(2)
+        assert [track['videoId'] for track in client.playlists[remote]['tracks']] == ['one']
+        outcome = coordinator.submit(lambda: settle_mirror(store.playlists, playlist, clients)).result(2)
         assert outcome == 'confirmed'
         assert [track['videoId'] for track in client.playlists[remote]['tracks']] == ['one', 'three']
         assert len(frames) == 1

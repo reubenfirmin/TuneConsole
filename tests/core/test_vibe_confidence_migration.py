@@ -11,7 +11,7 @@ def test_confidence_refresh_preserves_in_flight_cursor_and_saved_scores(store, c
     with conn:
         recording = conn.execute("INSERT INTO recordings(identity_key,title,artist) "
                                  "VALUES ('saved-score','Saved song','Artist')").lastrowid
-        save_measured_vibe(conn, recording, 'relax', .8, 'saved-calculation')
+        save_measured_vibe(conn, recording, 'relax', .8)
         conn.execute("UPDATE vibe_definitions SET joint_head=?,joint_outcome=? WHERE vibe='relax'",
                      ('a' * 64, '{"status":"fit"}'))
         conn.execute('DELETE FROM rec_vibe_pending')

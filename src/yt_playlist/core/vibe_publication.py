@@ -8,13 +8,13 @@ from .audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, POOLED_SOURCES
 from .evidence_ledger import canonical
 
 PUBLICATION_COLUMNS = ('recording_id', 'vibe', 'score', 'support', 'source', 'measurement_id',
-                       'prediction_id', 'inputs_version', 'artist_key', 'subgenre_key',
+                       'prediction_id', 'artist_key', 'subgenre_key',
                        'recordings', 'variance')
 
 
 def _same_publication(old, values):
-    return old is not None and all(old[name] == value for name, value in zip(PUBLICATION_COLUMNS, values)
-                                   if name != 'inputs_version')
+    return (old is not None and old.get('inputs_version_id') is None
+            and all(old[name] == value for name, value in zip(PUBLICATION_COLUMNS, values)))
 
 
 @dataclass
@@ -34,6 +34,8 @@ class PreparedVibes:
     deleted_inputs: list = field(default_factory=list)
     estimates: list = field(default_factory=list)
     deleted_estimates: list = field(default_factory=list)
+    measurement_labels: set = field(default_factory=set)
+    prediction_labels: set = field(default_factory=set)
 
     def close(self):
         for publication in self.staged:
@@ -59,7 +61,7 @@ def prepare(tracks, resolved, touched, now, facts, genre_axes):
             continue
         evidence, rid = track['evidence'], ids[key]
         for vibe, fit in evidence['fits'].items():
-            row = facts['measurements'].get((rid, vibe))
+            row = facts['measurements'].get((rid, vibe, fit['score'], fit['support'], evidence['source']))
             if row:
                 mid = row[0]
                 if tuple(row[1:]) != (fit['score'], fit['support'], evidence['source']):
@@ -67,40 +69,50 @@ def prepare(tracks, resolved, touched, now, facts, genre_axes):
             else:
                 mid, next_mid = next_mid, next_mid + 1
                 measurements.append((mid, rid, vibe, fit['score'], fit['support'], evidence['source'],
-                                     track['version'], evidence['input_digest'], now))
+                                     evidence['input_digest'], now))
             originals[mid] = vibe, rid
             mids[key, vibe] = mid
             samples.extend((mid, sid) for sid in evidence.get('sample_ids', []))
     plan = PreparedVibes(measurements, samples, [], [], [], set(touched))
+    plan.measurement_labels.update(mids.values())
     for key, track in tracks.items():
         rid = ids.get(key)
         if rid is None:
             continue
         previous = previous_rows.get(rid, {})
         previous_input = facts.get('classifier_inputs', {}).get(rid)
+        previous_estimates = facts.get('estimates', {}).get(rid, {})
         classifier_input = track.get('acousticbrainz_input') if track else None
         if classifier_input != previous_input:
             if classifier_input is None:
-                plan.deleted_inputs.append((rid,))
+                if not any(isinstance(value, list) for value in previous_estimates.values()):
+                    plan.deleted_inputs.append((rid,))
             else:
                 plan.classifier_inputs.append((rid, *classifier_input))
-        previous_estimates = facts.get('estimates', {}).get(rid, {})
         fits = resolved.get(key, {})
+        preserved = {vibe for vibe, old in previous.items() if old.get('retired_label') and (
+            vibe not in fits or old['source'] == 'audio_measurement' and (
+                not track or not track['evidence'] or vibe not in track['evidence']['fits']))}
         estimate_vibes = {vibe for vibe, fit in fits.items() if fit['source'] == ACOUSTICBRAINZ_ESTIMATE}
-        plan.deleted.extend((rid, vibe) for vibe in previous.keys() & estimate_vibes | (previous.keys() - fits.keys()))
-        plan.deleted_estimates.extend((rid, vibe) for vibe in previous_estimates.keys() - estimate_vibes)
+        plan.deleted.extend((rid, vibe) for vibe in
+                            (previous.keys() & estimate_vibes | (previous.keys() - fits.keys())) - preserved)
+        estimates = track.get('acousticbrainz', {}) if track else {}
+        plan.deleted_estimates.extend((rid, vibe) for vibe in previous_estimates.keys() - estimates.keys()
+                                      if not isinstance(previous_estimates[vibe], list))
+        for vibe, fit in estimates.items():
+            estimate = fit['score']
+            prior = previous_estimates.get(vibe)
+            if classifier_input != previous_input or prior != estimate:
+                plan.estimates.append((rid, vibe, estimate))
         if track is None:
             continue
         if track['genre'] and genre_axes.get(track['genre'], (None, None))[1] != track['genre']:
             raise ValueError('Prediction conditioning requires a canonical specific genre key')
         for vibe, fit in fits.items():
+            if vibe in preserved:
+                continue
             source, mid, pid = fit['source'], mids.get((key, vibe)), None
             if source == ACOUSTICBRAINZ_ESTIMATE:
-                estimate = fit['score'], fit['inputs_version']
-                prior = previous_estimates.get(vibe)
-                if (classifier_input != previous_input or prior is None or prior[0] != estimate[0]
-                        or not prior[1].endswith('/' + estimate[1].rsplit('/', 1)[-1])):
-                    plan.estimates.append((rid, vibe, *estimate))
                 continue
             if source in POOLED_SOURCES:
                 old = previous.get(vibe)
@@ -127,10 +139,11 @@ def prepare(tracks, resolved, touched, now, facts, genre_axes):
                         raise ValueError('Unknown conditioning artist')
                     pid, next_pid = next_pid, next_pid + 1
                     plan.predictions.append((pid, rid, vibe, fit['score'], fit['support'],
-                        track['genre'] if source != 'artist' else None, source, track['version'], now))
+                        track['genre'] if source != 'artist' else None, source, now))
                     plan.provenance.append((pid, inputs, artists))
                 mid = None
-            values = (rid, vibe, fit['score'], fit['support'], source, mid, pid, track['version'],
+                plan.prediction_labels.add(pid)
+            values = (rid, vibe, fit['score'], fit['support'], source, mid, pid,
                       track['artist'], track['genre'], fit.get('recordings'), fit.get('variance'))
             if not _same_publication(previous.get(vibe), values):
                 plan.publications.append(values)
@@ -146,8 +159,7 @@ def current(rows, sample_ids):
         evidence = {'source': own[0]['source'], 'input_digest': own[0]['input_digest'],
                     'sample_ids': sorted(set(sample_ids)),
                     'fits': {row['vibe']: {'score': row['score'], 'support': row['support']} for row in own}}
-    return {'artist': rows[0]['artist_key'], 'genre': rows[0]['subgenre_key'], 'evidence': evidence,
-            'version': rows[0]['inputs_version']}
+    return {'artist': rows[0]['artist_key'], 'genre': rows[0]['subgenre_key'], 'evidence': evidence}
 
 
 def add_cohort(stats, inputs, rows):

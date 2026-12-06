@@ -1,0 +1,7 @@
+{# The same six engraved contours fill an empty stream and a pending song row.
+   Keep this decorative: the stream heading already exposes its tuning state. #}
+<svg class="radio-pending-waves" viewBox="0 0 300 100" preserveAspectRatio="none" aria-hidden="true">
+  {% for i in range(6) %}
+  <path style="--wave: {{ i }}" d="M-30 {{ 18 + i * 9 }}C30 {{ -8 + i * 9 }} 70 {{ 68 + i * 9 }} 135 {{ 28 + i * 9 }}S230 {{ 2 + i * 9 }} 330 {{ 32 + i * 9 }}"/>
+  {% endfor %}
+</svg>

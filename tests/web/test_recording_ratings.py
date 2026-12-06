@@ -1,5 +1,6 @@
 """Recording actions change retained ratings across its confirmed sources."""
 from threading import Event
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +18,7 @@ def identified_local(store, tmp_path):
     path = tmp_path / 'song.mp3'
     path.write_bytes(b'local audio fixture')
     store.tracks.publish_local_music({
-        'folders': {str(tmp_path): {'available': True}},
+        'folders': {str(tmp_path): {'available': True, 'indexed': 1}},
         'files': {'local-song': {
             'root': str(tmp_path), 'file': path.name, 'revision': file_revision(path.stat()),
             'title': 'Song', 'artist': 'Artist', 'duration': 180, 'tagged': True,
@@ -33,6 +34,24 @@ def associate(store, video, recording):
     _video(store, video)
     store.tracks.associate_youtube_item(video, recording, source='review',
         evidence={'same_recording': True}, now=20, same_recording=True)
+
+
+@pytest.mark.parametrize(('account_name', 'at', 'expected'), [
+    ('Main', 101, 'INDIFFERENT'), ('Main', 99, 'LIKE'), ('Other', 101, 'LIKE')])
+def test_native_clear_replaces_only_an_older_main_device_action(store, account_name, at, expected):
+    main = store.accounts.upsert_account('Main', None, True)
+    other = store.accounts.upsert_account('Other', 'other', False)
+    store.tracks.upsert_track('same-song', 'Song', 'Artist', duration_s=180)
+    recording = store.tracks.recording_for_source('same-song')
+    ratings.record_observations(store, main, {'same-song': 'LIKE'}, source='action', now=100)
+    with store.tracks.repository.rating_transaction():
+        store.tracks.repository.rate_recording(recording, 'LIKE', 100)
+    ratings.record_observations(store, main if account_name == 'Main' else other,
+                               {'same-song': 'INDIFFERENT'}, source='api', now=at)
+    assert store.tracks.repository.recording_device_rating(recording)['status'] == expected
+    assert store.tracks.recording_rating_status(recording) == expected
+    if account_name == 'Other':
+        assert store.tracks.item_rating(main, 'same-song')['status'] == 'LIKE'
 
 
 def test_metadata_copies_project_the_same_heart_through_all_rating_routes(store, tmp_path):
@@ -173,7 +192,8 @@ def test_rejected_remote_rating_keeps_local_intent_and_pending_delivery(store, t
         reference = music.catalog['tracks']['local-song']['recordingReference']
         assert music.rate('local-song', reference, 'DISLIKE', 30)
         url = f'/track/recording/{recording}/rating'
-        assert client.post(url, data={'status': 'LIKE'}).json() == {'ok': True}
+        assert client.post(url, data={'status': 'LIKE'}).json() == {
+            'ok': True, 'recording_id': recording, 'status': 'LIKE'}
         assert client.get(url).json()['status'] == 'LIKE'
         eventually(lambda: store.tracks.repository.device_rating('local-song') == 'LIKE')
         assert store.tracks.item_rating(main, 'same-song')['status'] == 'LIKE'
@@ -217,7 +237,7 @@ def test_recording_action_keeps_the_matching_playback_context(store, tmp_path):
         assert event is not None and event['playlist_ytm_id'] == 'on-air-context'
 
 
-def test_concurrent_recording_actions_stay_ordered_through_device_publication(file_backed_store, tmp_path):
+def test_concurrent_recording_actions_stay_ordered_through_device_publication(file_backed_store, tmp_path, monkeypatch):
     store = file_backed_store
     main = store.accounts.upsert_account('Main', None, True)
     recording = identified_local(store, tmp_path)
@@ -225,8 +245,15 @@ def test_concurrent_recording_actions_stay_ordered_through_device_publication(fi
     ratings.record_observations(store, main, {'same-song': 'DISLIKE'}, source='sync', now=10)
     remote = FakeClient()
     app = create_app(store, lambda: {main: remote}, now_fn=lambda: 100, background_work=False)
-    with TestClient(app, base_url='http://localhost') as client:
+    with TestClient(app, base_url='http://localhost') as client, ThreadPoolExecutor() as requests:
         entered, release = Event(), Event()
+        submitted = []
+        submit = app.state.ctx.work.submit
+
+        def queued(*args, **kwargs):
+            future = submit(*args, **kwargs)
+            submitted.append(future)
+            return future
 
         def current_write():
             with store._lock:
@@ -236,14 +263,19 @@ def test_concurrent_recording_actions_stay_ordered_through_device_publication(fi
         writer = app.state.ctx.work.submit(current_write)
         try:
             assert entered.wait(5)
+            monkeypatch.setattr(app.state.ctx.work, 'submit', queued)
             url = f'/track/recording/{recording}/rating'
-            for status in ('LIKE', 'INDIFFERENT'):
-                assert client.post(url, data={'status': status}).json() == {'ok': True}
-                assert client.get(url).json()['status'] == status
-            assert len(list(store.choice_capture.file.rows(kind='recording_rating'))) == 2
+            responses = []
+            for count, status in enumerate(('LIKE', 'INDIFFERENT'), 1):
+                responses.append(requests.submit(client.post, url, data={'status': status}))
+                eventually(lambda: len(submitted) == count)
+                assert not responses[-1].done()
+            assert list(store.choice_capture.file.rows(kind='recording_rating')) == []
+            assert client.get(url).json()['status'] == 'DISLIKE'
         finally:
             release.set()
         writer.result(5)
+        assert [response.result(5).json()['status'] for response in responses] == ['LIKE', 'INDIFFERENT']
         eventually(lambda: store.tracks.repository.device_rating('local-song') == 'INDIFFERENT')
         eventually(lambda: remote.rated and remote.rated[-1] == ('same-song', 'INDIFFERENT'))
         assert store.tracks.item_rating(main, 'same-song')['status'] == 'INDIFFERENT'

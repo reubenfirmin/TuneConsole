@@ -19,16 +19,13 @@ from tests.store_fixture_support import (
 )
 from tests.test_audio_vibes import sample
 from yt_playlist.core import sample_files, profile_files, vibe_provenance
-from yt_playlist.repos import vibe_versions
 from yt_playlist.repos import prepared_inputs
 from yt_playlist.repos import content_work
 from yt_playlist.core.store import Store
 from yt_playlist.rec import vibe_preparation
-from yt_playlist.rec import vibe_score_versions
-from yt_playlist.rec import audio_vibe_specialists
 from yt_playlist.rec import home_vibe
 from yt_playlist.rec import vibe_recording_rules
-from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS, fit_family_prefix
+from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
 from yt_playlist.rec.audio_vibe_specialists import SPECIALISTS
 from yt_playlist.rec.progressive import Preparation
 from yt_playlist.rec.vibe_presets import PRESETS
@@ -92,7 +89,8 @@ def normalized_vibe_schema():
 
 def test_versioned_score_input_has_expected_storage_contract(versioned_store):
     conn = versioned_store.conn
-    assert 'model_version_id' in {row[1] for row in conn.execute('PRAGMA table_info(measurements)')}
+    assert {row[1]: row[3] for row in conn.execute('PRAGMA table_info(measurements)')}['model_version_id'] == 0
+    assert not conn.execute('SELECT 1 FROM vibe_versions').fetchone()
     assert 'used_by_model' in {row[1] for row in conn.execute('PRAGMA table_info(measurements)')}
     assert not conn.execute('PRAGMA foreign_key_check').fetchone()
 
@@ -105,24 +103,22 @@ def test_score_definitions_reject_unknown_names_and_keep_retired_lineage(version
     assert {vibe for vibe, kind in definitions.items() if kind == 'intensity'} == set(INTENSITY_CHANNELS)
     assert {vibe for vibe, kind in definitions.items() if kind == 'retired'} == {'shared_energize', 'shared_release'}
 
-    measurement = ('INSERT INTO measurements(id,recording_id,vibe,score,support,source,model_version_id,input_digest)'
-                   " VALUES (1,1,?,.5,1,'provider_measurement',"
-                   "(SELECT id FROM vibe_versions WHERE value='old-classifier'),'old-input')")
-    prediction = ('INSERT INTO vibe_predictions(id,recording_id,vibe,score,support,kind,lineage_complete,policy_version)'
-                  " VALUES (1,2,?,.5,1,'artist',0,'old-classifier')")
-    current = ("INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,inputs_version)"
-               " VALUES (1,?,.5,1,'heuristic','old-classifier')")
+    measurement = ('INSERT INTO measurements(id,recording_id,vibe,score,support,source,input_digest)'
+                   " VALUES (1,1,?,.5,1,'provider_measurement','old-input')")
+    prediction = ('INSERT INTO predictions(id,recording_id,vibe,score,support,kind,lineage_complete)'
+                  " VALUES (1,2,?,.5,1,'artist',0)")
+    current = ("INSERT INTO recording_vibes(recording_id,vibe,score,support,source)"
+               " VALUES (1,?,.5,1,'heuristic')")
     with conn:
-        vibe_versions.intern(conn, 'old-classifier')
         conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
                          [(1, 'one', 'One', 'Artist'), (2, 'two', 'Two', 'Artist')])
     for insert in (measurement, prediction, current):
         with pytest.raises(sqlite3.IntegrityError, match='FOREIGN KEY'), conn:
             conn.execute(insert, ('unknown',))
-    measured_fit = ("INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,measurement_id,inputs_version)"
-                    " VALUES (?,?,.5,1,'provider_measurement',1,'old-classifier')")
-    predicted_fit = ("INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,prediction_id,inputs_version)"
-                     " VALUES (?,?,.5,1,'artist',1,'old-classifier')")
+    measured_fit = ("INSERT INTO recording_vibes(recording_id,vibe,score,support,source,measurement_id)"
+                    " VALUES (?,?,.5,1,'provider_measurement',1)")
+    predicted_fit = ("INSERT INTO recording_vibes(recording_id,vibe,score,support,source,prediction_id)"
+                     " VALUES (?,?,.5,1,'artist',1)")
     with conn:
         conn.execute(measurement, ('shared_release',))
         conn.execute(prediction, ('shared_energize',))
@@ -157,22 +153,21 @@ def test_vibe_summary_uses_library_and_discovery_and_counts_all_plays(versioned_
     ids = {name: conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()[0]
            for name, key in keys.items()}
     with conn:
-        policy = vibe_versions.intern(conn, 'prediction-current')
         for vibe in PRESETS:
             sample_score = {'relax': .60, 'concentrate': .18}.get(vibe, .5)
             low_score = {'relax': .55, 'concentrate': .14}.get(vibe, .4)
-            save_measured_vibe(conn, ids['sampled'], vibe, sample_score, 'sample-current')
-            save_measured_vibe(conn, ids['reference'], vibe, low_score, 'sample-current')
+            save_measured_vibe(conn, ids['sampled'], vibe, sample_score)
+            save_measured_vibe(conn, ids['reference'], vibe, low_score)
         estimates = [('predicted', vibe, score) for vibe, score in
                      {'relax': .55, 'concentrate': .19, 'energize': .7, 'cruise': .5, 'uplift': .4}.items()]
         estimates.extend((name, 'relax', score) for name, score in
                          {'heard': .8, 'collection': .75, 'discovery': .4, 'cached': .99}.items())
         for name, vibe, score in estimates:
             prediction = conn.execute(
-                "INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete,policy_version_id)"
-                " VALUES (?,?,?,.5,'artist',0,?)", (ids[name], vibe, score, policy)).lastrowid
-            conn.execute("INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,"
-                         "prediction_id,inputs_version) VALUES (?,?,?,.5,'artist',?,'prediction-current')",
+                "INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete)"
+                " VALUES (?,?,?,.5,'artist',0)", (ids[name], vibe, score)).lastrowid
+            conn.execute("INSERT INTO recording_vibes(recording_id,vibe,score,support,source,"
+                         "prediction_id) VALUES (?,?,?,.5,'artist',?)",
                          (ids[name], vibe, score, prediction))
         # Unknown historical confidence is not zero confidence. Cached catalog
         # references are outside this page even when they have valid estimates.
@@ -217,18 +212,16 @@ def test_vibe_cards_count_scoped_scores_across_stamps(versioned_store):
     keys['outside'] = store.tracks.catalog_subject(outside)['identity_key']
     ids = {name: store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()[0]
            for name, key in keys.items()}
-    previous = fit_family_prefix() + 'previous-profile/previous-audio-model'
     with store.conn as conn:
         for name, score in (('low', .5), ('high', .8), ('outside', .99)):
-            save_measured_vibe(conn, ids[name], 'relax', score, previous)
-        policy = vibe_versions.intern(conn, previous)
+            save_measured_vibe(conn, ids[name], 'relax', score)
         prediction = conn.execute(
-                "INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete,policy_version_id) "
-                "VALUES (?,'relax',.7,.5,'artist',0,?)",
-            (ids['estimated'], policy)).lastrowid
-        conn.execute("INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,"
-                     "prediction_id,inputs_version) VALUES (?,'relax',.7,.5,'artist',?,?)",
-                     (ids['estimated'], prediction, previous))
+                "INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete) "
+                "VALUES (?,'relax',.7,.5,'artist',0)",
+            (ids['estimated'],)).lastrowid
+        conn.execute("INSERT INTO recording_vibes(recording_id,vibe,score,support,source,"
+                     "prediction_id) VALUES (?,'relax',.7,.5,'artist',?)",
+                     (ids['estimated'], prediction))
     account = store.accounts.upsert_account('main', None, True)
     for name, at in (('high', 100), ('estimated', 200), ('unscored', 300)):
         store.history.record_play_event(account, keys[name], name, at, source_timezone='UTC')
@@ -246,7 +239,7 @@ def test_vibe_cards_count_scoped_scores_across_stamps(versioned_store):
                and sum(row['predicted_distribution']) == row['predicted_total'] for row in rows.values())
     assert (relax['matching_plays'], relax['play_total']) == (2, 3)
     with store.conn as conn:
-        save_measured_vibe(conn, ids['low'], 'relax', .5, vibe_score_versions.measurement_version())
+        save_measured_vibe(conn, ids['low'], 'relax', .5)
     partial = {row['key']: row for row in store.vibe_predictions.training_coverage()}
     assert (partial['relax']['sampled_total'], partial['relax']['predicted_total']) == (2, 1)
     with store.conn:
@@ -274,7 +267,7 @@ def test_vibe_card_boundaries_reuse_one_response_and_refresh_after_scores_or_sco
         with store.conn:
             recording_id = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (keys[name],)).fetchone()[0]
             recordings[name] = recording_id
-            save_measured_vibe(store.conn, recording_id, 'relax', score, 'sample-current')
+            save_measured_vibe(store.conn, recording_id, 'relax', score)
 
     prediction = {'suitability': {'relax': .60}}
     with store.read_view(pinned=True) as reader:
@@ -284,11 +277,11 @@ def test_vibe_card_boundaries_reuse_one_response_and_refresh_after_scores_or_sco
     assert store.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
     assert calls == [2, 2]
     with store.conn:
-        save_measured_vibe(store.conn, recordings['high'], 'relax', .90, 'sample-updated')
+        save_measured_vibe(store.conn, recordings['high'], 'relax', .90)
     assert store.vibe_predictions.categorize(prediction)['vibes'] == []
     assert calls == [2, 2, 2]
     with store.conn:
-        save_measured_vibe(store.conn, recordings['high'], 'relax', .60, 'sample-restored')
+        save_measured_vibe(store.conn, recordings['high'], 'relax', .60)
     assert store.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
     assert calls == [2, 2, 2, 2]
     account = store.accounts.upsert_account('main', None, True)
@@ -328,7 +321,6 @@ def test_current_scores_have_exact_original_inputs_and_no_json_score_copy(versio
     drain(store)
     for table, rows in before.items():
         assert list(map(tuple, store.conn.execute(f'SELECT * FROM {table}'))) == rows
-    monkeypatch.setattr(audio_vibe_specialists, 'identity', lambda: 'new-model')
     relax = store.vibe_predictions.training_coverage()[0]
     assert (relax['sampled_total'], relax['predicted_total']) == (1, 1)
     drain(store)
@@ -341,15 +333,13 @@ def test_current_scores_have_exact_original_inputs_and_no_json_score_copy(versio
     assert store.conn.execute('SELECT 1 FROM predictions WHERE id=?',
                               (prediction['id'],)).fetchone() is not None
     rid = store.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (target,)).fetchone()[0]
-    assert store.vibe_predictions._current(rid)['version'] == store.vibe_predictions.overlay(
-        {target: {}})[target]['vibes']['inputs_version']
-    with pytest.raises(sqlite3.IntegrityError, match='immutable'), store.conn:
-        store.conn.execute("UPDATE vibe_versions SET value='changed' WHERE id=1")
+    assert 'version' not in store.vibe_predictions._current(rid)
+    assert 'inputs_version' not in store.vibe_predictions.overlay({target: {}})[target]['vibes']
     reopened = Store(store._db_path)
     try:
         reopened.conn.execute('PRAGMA synchronous=OFF')
         reopened.init_schema()
-        assert reopened.vibe_predictions._current(rid)['version'] == store.vibe_predictions._current(rid)['version']
+        assert reopened.vibe_predictions._current(rid) == store.vibe_predictions._current(rid)
     finally:
         reopened.conn.close()
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
@@ -358,23 +348,19 @@ def test_current_scores_have_exact_original_inputs_and_no_json_score_copy(versio
     assert 'idx_recording_vibe_rank' in plan and 'TEMP B-TREE' not in plan
 
 
-def test_old_scores_remain_served_without_remeasurement_when_only_stamp_changes(versioned_store, monkeypatch):
+def test_completed_scores_remain_served_without_remeasurement(versioned_store, monkeypatch):
     store = versioned_store
     _tid, original = track(store, 'original')
     _tid, target = track(store, 'target')
     samples = capture(store, 'original')
-    retired = 'recording-vibes-1/measured-vibes-2/subgenres-only-1/shared-classifier'
-    with monkeypatch.context() as patch:
-        patch.setattr(vibe_recording_rules, 'version', lambda: retired)
-        patch.setattr(vibe_preparation, 'version', lambda: retired)
-        drain(store, batch=1)
+    drain(store, batch=1)
     before = {row[0] for row in store.conn.execute('SELECT id FROM measurements')}
     receipts = store.audio_vibes.sample_receipts(samples[0]['run_id'])
     assert before
     assert store.vibe_predictions.fit_scores([original, target], 'relax').keys() == {original, target}
     assert store.vibe_predictions.ranked('relax')
     embedded = {original: {'dimensions': {'kept': True},
-        'vibes': {'inputs_version': retired, 'fits': {'relax': {'score': 1}}}}}
+        'vibes': {'fits': {'relax': {'score': 1}}}}}
     assert store.vibe_predictions.overlay(embedded)[original]['vibes']['fits']['relax']['source'] == 'audio_measurement'
     assert store.vibe_predictions.joint_inputs('relax', 32)
     artist = store.conn.execute('SELECT artist_key FROM recording_vibes WHERE recording_id=? AND vibe=?',
@@ -409,14 +395,13 @@ def test_old_scores_remain_served_without_remeasurement_when_only_stamp_changes(
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
 
 
-def test_old_maintenance_stamp_is_adopted_without_replaying_samples(versioned_store):
+def test_cyclic_grooming_reuses_unchanged_measurements(versioned_store):
     store = versioned_store
     track(store, 'original')
     capture(store, 'original')
     drain(store, batch=1)
     before = list(store.conn.execute('SELECT id,input_digest FROM measurements ORDER BY id'))
-    with store.conn:
-        store.conn.execute("UPDATE rec_vibe_pending SET cursor='old/code/labels' WHERE position=0")
+    store._next_vibe_groom_at = 0
     assert vibe_preparation.due(store)
     drain(store, batch=1)
     assert list(store.conn.execute('SELECT id,input_digest FROM measurements ORDER BY id')) == before
@@ -499,9 +484,6 @@ def dense_cohort_store(tmp_path, monkeypatch, native_sql_calls, _pristine_curren
     # clocks and handle admission do not establish cohort or lineage behavior.
     monkeypatch.setattr(DiagnosticCursor, '__next__', sqlite3.Cursor.__next__)
     bound_catalog(monkeypatch, entries=(('psybient', 'Psybient'),))
-    stamp = vibe_score_versions.serving_prefix() + 'completed-cohort-models'
-    monkeypatch.setattr(vibe_preparation, 'version', lambda: stamp)
-    monkeypatch.setattr(vibe_recording_rules, 'version', lambda: stamp)
     store = Store(tmp_path / 'dense-cohort.db')
     try:
         store.conn.execute('PRAGMA synchronous=OFF')
@@ -521,7 +503,6 @@ def test_dense_cohort_finishes_one_recording_with_exact_inputs(
     store = dense_cohort_store
     _tid, target = catalog_track(store, 'target')
     artist = store.vibe_predictions.inputs([target])[target]['artist']
-    stamp = vibe_preparation.version()
     # Controlled density fixture: 2,000 measured Relax inputs shared by all
     # three cohorts. The regression is dense evidence for one prediction.
     # The worker captures the target normally. Donors are controlled accepted
@@ -545,16 +526,15 @@ def test_dense_cohort_finishes_one_recording_with_exact_inputs(
             + ','.join('?' for _ in accepted) + ' FROM recordings WHERE id>=? AND id<?',
             (*accepted, first, end))
         store.conn.execute("INSERT OR IGNORE INTO genre_catalog(key,name,source) VALUES ('psybient','Psybient','custom')")
-        version = 'model_version_id'
-        stored_version = vibe_versions.intern(store.conn, stamp)
         first_measurement = store.conn.execute('SELECT coalesce(max(id),0)+1 FROM measurements').fetchone()[0]
         store.conn.execute(
-            f'INSERT INTO measurements(id,recording_id,vibe,score,support,source,{version},input_digest,measured_at) '
-            "SELECT ?+id-?,id,'relax',.8,1,'audio_measurement',?,'density',1 "
+            'INSERT INTO measurements(id,recording_id,vibe,score,support,source,input_digest,measured_at) '
+            "SELECT ?+id-?,id,'relax',.8,1,'audio_measurement','density',1 "
             'FROM recordings WHERE id>=? AND id<?',
-            (first_measurement, first, stored_version, first, end))
+            (first_measurement, first, first, end))
         store.conn.execute('INSERT INTO recording_vibes '
-            f"SELECT recording_id,vibe,score,support,source,id,NULL,{version},?,'psybient',NULL,NULL "
+            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance) '
+            "SELECT recording_id,vibe,score,support,source,id,NULL,?,'psybient',NULL,NULL "
             'FROM measurements WHERE recording_id>=? AND recording_id<?', (artist, first, end))
         store.conn.execute('UPDATE rec_musical_sources SET pending_position=NULL,pending_cursor=NULL')
         store.conn.execute('DELETE FROM rec_vibe_pending WHERE position>0')
@@ -585,24 +565,24 @@ def test_cohort_fanout_keeps_partial_evidence_and_model_refresh_visits_every_rec
     store = dense_cohort_store
     keys = ('a-measured', 'b-partial', 'c-fallback', 'd-unrelated', 'e-unprepared')
     channels = (*home_vibe.PRESETS, *INTENSITY_CHANNELS)
-    stamp = vibe_preparation.version()
     with store.conn:
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
                                [(index, key, key, 'Shared') for index, key in enumerate(keys, 1)])
-        version = 'model_version_id'
-        stored_version = vibe_versions.intern(store.conn, stamp)
         originals = [(index, 1, channel) for index, channel in enumerate(channels, 1)]
         originals.append((len(originals) + 1, 2, 'relax'))
-        store.conn.executemany(f'INSERT INTO measurements(id,recording_id,vibe,score,support,source,{version},'
-            "input_digest,measured_at) VALUES (?,?,?,.8,1,'provider_measurement',?,'fixture',1)",
-            [(*row, stored_version) for row in originals])
-        store.conn.executemany('INSERT INTO recording_vibes VALUES (?,?,.8,1,\'provider_measurement\',?,NULL,?, '
+        store.conn.executemany('INSERT INTO measurements(id,recording_id,vibe,score,support,source,'
+            "input_digest,measured_at) VALUES (?,?,?,.8,1,'provider_measurement','fixture',1)", originals)
+        store.conn.executemany('INSERT INTO recording_vibes '
+            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance) '
+            'VALUES (?,?,.8,1,\'provider_measurement\',?,NULL, '
             '\'[1]\',\'psybient\',NULL,NULL)',
-            [(rid, channel, mid, stored_version) for mid, rid, channel in originals])
-        store.conn.executemany('INSERT INTO recording_vibes VALUES (?,?,.5,0,\'heuristic\',NULL,NULL,?, '
-            '?,?,NULL,NULL)', [(2, 'energize', stored_version, '[1]', 'psybient'),
-                              (3, 'relax', stored_version, '[1]', 'psybient'),
-                              (4, 'relax', stored_version, '[2]', None)])
+            [(rid, channel, mid) for mid, rid, channel in originals])
+        store.conn.executemany('INSERT INTO recording_vibes '
+            '(recording_id,vibe,score,support,source,measurement_id,prediction_id,artist_key,subgenre_key,recordings,variance) '
+            'VALUES (?,?,.5,0,\'heuristic\',NULL,NULL, '
+            '?,?,NULL,NULL)', [(2, 'energize', '[1]', 'psybient'),
+                              (3, 'relax', '[1]', 'psybient'),
+                              (4, 'relax', '[2]', None)])
         content_work.acknowledge(store.conn, content_work.pending(store.conn, -1))
         store.conn.execute('DELETE FROM rec_vibe_pending WHERE position>0')
 
@@ -627,13 +607,14 @@ def test_cohort_fanout_keeps_partial_evidence_and_model_refresh_visits_every_rec
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
 
 
-def test_model_refreshes_coalesce_without_rewinding_an_active_sweep(dense_cohort_store):
+def test_cyclic_refreshes_coalesce_and_only_visit_library_and_discovery(dense_cohort_store):
     store = dense_cohort_store
     repo = store.vibe_predictions.repository
-    keys = ('a', 'b', 'c')
     with store.conn:
-        store.conn.executemany('INSERT INTO recordings(identity_key,title,artist) VALUES (?,?,?)',
-                               [(key, key, 'Shared') for key in keys])
+        keys = tuple(track(store, name)[1] for name in ('a', 'b', 'c'))
+        outside = store.conn.execute("INSERT INTO recordings(identity_key,title,artist) "
+                                      "VALUES ('outside','Outside','Shared')").lastrowid
+        save_measured_vibe(store.conn, outside, 'relax', .8)
         content_work.acknowledge(store.conn, content_work.pending(store.conn, -1))
     repo.queue(['*'])
     for cursor in keys:

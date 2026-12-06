@@ -48,9 +48,9 @@ def test_reservation_commits_before_files_and_completion_rolls_back_with_its_hea
     assert conn.execute("SELECT file_status FROM collection_file_writes WHERE kind='prediction-provenance'").fetchone()[0] == 'pending'
     with conn:
         writes.complete(conn, [record])
-        conn.execute("INSERT INTO predictions(id,recording_id,vibe,score,support,kind,policy_version_id,"
+        conn.execute("INSERT INTO predictions(id,recording_id,vibe,score,support,kind,"
                      "provenance_fingerprint,provenance_bytes,provenance_state,provenance_file_id) "
-                     "VALUES (1,1,'relax',.5,1,'artist',1,?,2,'ready',?)", (b'y' * 32, identity))
+                     "VALUES (1,1,'relax',.5,1,'artist',?,2,'ready',?)", (b'y' * 32, identity))
     assert repo.provenance_owners(identity, None) == (True, None)
     assert repo.provenance_owners(None, 0) == (set(), set())
     with pytest.raises(sqlite3.IntegrityError, match='immutable'), conn:

@@ -14,6 +14,43 @@ from yt_playlist.library.ops import PlaylistOps
 from yt_playlist.web.app import create_app
 
 
+def test_confirmed_ratings_keep_liked_music_counts_with_their_account_membership(store):
+    main = store.accounts.upsert_account('Main', None, True)
+    other = store.accounts.upsert_account('Other', 'other', False)
+    liked = store.playlists.upsert_playlist(main, 'LM', 'Liked Music', 2, 'h', 1)
+    other_liked = store.playlists.upsert_playlist(other, 'LM', 'Other likes', 1, 'h', 1)
+    ordinary = store.playlists.upsert_playlist(main, 'MIX', 'Mix', 2, 'h', 1)
+    original = store.tracks.upsert_track('original', 'Song', 'Artist', 'Album', 200)
+    live = store.tracks.upsert_track('live', 'Song (Live)', 'Artist', 'Live', 220)
+    store.playlists.set_playlist_tracks(liked, [original, live])
+    store.playlists.set_playlist_tracks(other_liked, [original])
+    store.playlists.set_playlist_tracks(ordinary, [original, live])
+    client = FakeClient()
+    actions = [
+        ('original', 'INDIFFERENT', [live]),
+        ('original', 'INDIFFERENT', [live]),
+        ('original', 'LIKE', [live, original]),
+        ('original', 'LIKE', [live, original]),
+        ('live', 'DISLIKE', [original]),
+        ('original', 'INDIFFERENT', []),
+    ]
+    for now, (video, status, expected) in enumerate(actions, 100):
+        ratings.set_rating(store, main, video, status, client, now)
+        playback_feedback.drain(store)
+        assert store.playlists.get_playlist_track_ids(liked) == expected
+        assert store.playlists.get_playlist(liked).track_count == len(expected)
+        assert store.playlists.get_playlist_track_ids(other_liked) == [original]
+        assert store.playlists.get_playlist(other_liked).track_count == 1
+        assert store.playlists.get_playlist_track_ids(ordinary) == [original, live]
+        assert store.playlists.get_playlist(ordinary).track_count == 2
+
+    ratings.record_observations(store, main, {'live': 'LIKE'}, source='sync', now=200)
+    assert store.playlists.get_playlist_track_ids(liked) == [live]
+    assert store.playlists.get_playlist(liked).track_count == 1
+    assert store.playlists.get_playlist_track_ids(other_liked) == [original]
+    assert store.playlists.get_playlist(other_liked).track_count == 1
+
+
 @pytest.mark.parametrize("outcome", ["success", "retry", "rejected", "lost_reply"])
 def test_operations_instances_order_same_video_and_allow_unrelated_work(store, monkeypatch, outcome):
     main = store.accounts.upsert_account("Main", None, True)
@@ -143,7 +180,8 @@ def test_rating_http_boundary_keeps_diagnostics_in_logs_and_reports_confirmation
         bridge._loop = client.portal.call(asyncio.get_running_loop)
         response = client.post('/now-playing/rate', json={
             'videoId': 'song', 'action': 'like', 'likeStatus': 'LIKE'})
-        assert response.status_code == 200 and response.json() == {'ok': True}
+        assert response.status_code == 200
+        assert response.json() == {'ok': True, 'recording_id': None, 'status': 'LIKE'}
         eventually(lambda: diagnostic in caplog.text)
         eventually(lambda: (store.tracks.item_rating(owner, 'song') or {}).get('status') == 'LIKE')
         assert remote.rated == ([('song', 'LIKE')] if failed_at == 'player' else [])
@@ -175,9 +213,11 @@ def test_held_native_control_cannot_block_http_or_newer_local_intent(store):
         bridge._loop = client.portal.call(asyncio.get_running_loop)
         payload = {'action': 'like', 'videoId': 'song', 'likeStatus': 'LIKE'}
         try:
-            assert client.post('/now-playing/rate', json=payload).json() == {'ok': True}
+            assert client.post('/now-playing/rate', json=payload).json() == {
+                'ok': True, 'recording_id': None, 'status': 'LIKE'}
             assert entered.wait(5)
-            assert client.post('/now-playing/rate', json={**payload, 'likeStatus': 'INDIFFERENT'}).json() == {'ok': True}
+            assert client.post('/now-playing/rate', json={**payload, 'likeStatus': 'INDIFFERENT'}).json() == {
+                'ok': True, 'recording_id': None, 'status': 'INDIFFERENT'}
             eventually(lambda: (store.tracks.item_rating(owner, 'song') or {}).get('status') == 'INDIFFERENT')
             assert remote.rated == [('song', 'LIKE')]
         finally:

@@ -11,17 +11,16 @@ log = logging.getLogger(__name__)
 
 
 class RecordingPreparation:
-    def __init__(self, predictions, sources, genres, *, prediction, version,
+    def __init__(self, predictions, sources, genres, *, prediction,
                  evidence, acousticbrainz_model):
         self.predictions, self.sources, self.genres = predictions, sources, genres
-        self.prediction, self.version = prediction, version
+        self.prediction = prediction
         self.evidence = evidence
         self.acousticbrainz_model = acousticbrainz_model
 
     def steps(self, rows, musical, *, source_inputs=None):
         input_started = time.monotonic()
         keys = [row[0] for row in rows]
-        stamp = self.version()
         predictor = cache(self.prediction)
         inputs = self.predictions.inputs(keys, usable_samples=lambda samples: predictor().usable_samples(samples))
         if source_inputs is None:
@@ -38,7 +37,7 @@ class RecordingPreparation:
         matches = self.predictions.acousticbrainz_matches(candidates) if candidates else {}
         model = self.acousticbrainz_model() if matches else None
         tracks = values.recording_values(rows, inputs, source_inputs, axes,
-                                         predictor() if any(value['samples'] for value in inputs.values()) else None, stamp,
+                                         predictor() if any(value['samples'] for value in inputs.values()) else None,
                                          matches=matches, model=model)
         albums = self.predictions.joint_albums(keys)
         usable = {key for key, payload, _version, _digest in musical if payload is not None and tracks[key]}
@@ -46,8 +45,8 @@ class RecordingPreparation:
         score_started = time.monotonic()
         pooled = {}
         for vibe in (*home_vibe.PRESETS, *INTENSITY_CHANNELS):
-            eligible = [key for key in usable if vibe not in tracks[key].get('acousticbrainz', {})
-                        and (not tracks[key]['evidence'] or vibe not in tracks[key]['evidence']['fits'])]
+            eligible = [key for key in usable
+                        if not tracks[key]['evidence'] or vibe not in tracks[key]['evidence']['fits']]
             pooled[vibe] = {}
             if not eligible:
                 continue
@@ -55,7 +54,7 @@ class RecordingPreparation:
             pooled[vibe] = values.heuristic_values(
                 index, eligible, recording_ids, tracks, albums)
             yield
-        updated, resolved = values.resolved_values(musical, tracks, pooled, stamp)
+        updated, resolved = values.resolved_values(musical, tracks, pooled)
         log.debug('Vibe recording batch recordings=%d input_seconds=%.6f score_seconds=%.6f measured=%d predictions=%d',
             len(keys), score_started - input_started, time.monotonic() - score_started,
             sum(bool(track and track['evidence']) for track in tracks.values()),

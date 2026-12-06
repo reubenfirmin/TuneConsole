@@ -1,6 +1,10 @@
 """Application access to the separately composed playback inbox."""
 
 
+class PlaybackFeedbackPending(RuntimeError):
+    """Raised when un-replayed playback feedback prevents safe rating sync."""
+
+
 def inbox(store):
     return getattr(store, '_evidence_source', store)._playback_feedback
 

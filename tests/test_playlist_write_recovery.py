@@ -304,10 +304,8 @@ def test_http_reconcile_returns_saved_receipt_without_replaying_an_uncertain_mir
     from fastapi.testclient import TestClient
     from tests.conftest import FakeClient, _track
     from yt_playlist.web.app import create_app
-    from yt_playlist.controllers import generated_playlists
 
     store = route_store
-    monkeypatch.setattr(generated_playlists, 'MIRROR_LAUNCH_WAIT_S', 0)
     install_routes(monkeypatch, 'home_generation')
     identity = store.accounts.upsert_account('Main', None, True)
     tracks = [_track('v1', 'One', 'Artist'), _track('v2', 'Two', 'Artist')]
@@ -321,59 +319,52 @@ def test_http_reconcile_returns_saved_receipt_without_replaying_an_uncertain_mir
         raise TimeoutError('response lost after the first remote item')
 
     monkeypatch.setattr(destination, 'add_playlist_items', partial)
-    app = create_app(store, lambda: {identity: destination}, now_fn=lambda: 10)
-    client = TestClient(app,
-                        base_url='http://127.0.0.1')
+    app = create_app(store, lambda: {identity: destination}, now_fn=lambda: 10, background_work=False)
     launch_id = 'lost-reply-1'
     selection = [{'video_id': track['videoId'], 'title': track['title'],
                   'artist': 'Artist', 'duration': 200} for track in tracks]
-    save = client.post('/home/generate', data={'name': 'Existing save', 'launch_id': launch_id,
-                       'tracks': json.dumps(selection), 'mix_card': '1'},
-                       headers={'HX-Request': 'true'})
-    assert save.status_code == 200
-    assert not save.json().get('rejected'), save.json()
-    assert calls == [['v1', 'v2']]
-    saved, = (playlist for playlist in store.playlists.get_playlists()
-              if playlist.title == 'Existing save')
-    assert [item['primary_video_id'] for item in store.playlists.device_playlist(saved.id)['entries']] == [
-        'v1', 'v2']
-    state = store.playlists.repository.mirror_state(saved.id)
-    assert state['mirror_attempt'] is not None
-    assert len(destination.created) == 1
-    remote_id = destination.created[0][0]
-    assert [track['videoId'] for track in destination._tracks[remote_id]] == ['v1']
-    receipt = app.state.ctx.jobs.latest('mix_save_receipt', launch_id)
-    assert receipt is not None and receipt.done
-    expected = receipt.result
-    assert expected['playlist_url'].endswith(f'/playlist/{saved.id}')
-    assert expected['playback_url'] is None
-    assert client.post('/home/generate/reconcile', data={'launch_id': 'unknown'}).json() is None
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        save = client.post('/home/generate', data={'name': 'Existing save', 'launch_id': launch_id,
+                           'tracks': json.dumps(selection), 'mix_card': '1'},
+                           headers={'HX-Request': 'true'})
+        assert save.status_code == 200
+        assert not save.json().get('rejected'), save.json()
+        assert calls == []  # The saved receipt does not wait for provider work.
+        saved, = (playlist for playlist in store.playlists.get_playlists()
+                  if playlist.title == 'Existing save')
+        assert [item['primary_video_id'] for item in store.playlists.device_playlist(saved.id)['entries']] == [
+            'v1', 'v2']
+        with pytest.raises(TimeoutError, match='response lost'):
+            app.state.ctx.work.start_worker(store.playlists.reconcile_mirror,
+                args=(saved.id, {identity: destination})).result(10)
+        state = store.playlists.repository.mirror_state(saved.id)
+        assert state['mirror_attempt'] is not None
+        assert len(destination.created) == 1
+        remote_id = destination.created[0][0]
+        assert [track['videoId'] for track in destination._tracks[remote_id]] == ['v1']
+        receipt = app.state.ctx.jobs.latest('mix_save_receipt', launch_id)
+        assert receipt is not None and receipt.done
+        expected = receipt.result
+        assert expected['playlist_url'].endswith(f'/playlist/{saved.id}')
+        assert [entry['videoId'] for entry in expected['entries']] == ['v1', 'v2']
+        assert client.post('/home/generate/reconcile', data={'launch_id': 'unknown'}).json() is None
 
-    original_get = destination.get_playlist
-    readbacks = []
+        def unexpected_provider_request(*args, **kwargs):
+            raise AssertionError('Receipt lookup must not read or replay the uncertain remote write')
 
-    def observed_readback(*args, **kwargs):
-        readbacks.append(args)
-        return original_get(*args, **kwargs)
-
-    def unexpected_provider_write(*args, **kwargs):
-        raise AssertionError('Receipt lookup must not replay the uncertain remote write')
-
-    monkeypatch.setattr(destination, 'get_playlist', observed_readback)
-    monkeypatch.setattr(destination, 'add_playlist_items', unexpected_provider_write)
-    monkeypatch.setattr(destination, 'create_playlist', unexpected_provider_write)
-    store.activity_paused = True
-    store.conn.execute('PRAGMA query_only=ON')
-    changes = store.conn.total_changes
-    try:
-        assert client.post('/home/generate/reconcile', data={'launch_id': launch_id}).json() == {
-            key: value for key, value in expected.items() if key != '_pid'}
-        assert store.conn.total_changes == changes
-    finally:
-        store.conn.execute('PRAGMA query_only=OFF')
-        store.activity_paused = False
-    assert calls == [['v1', 'v2']]
-    assert readbacks
-    assert len(destination.created) == 1
-    assert [track['videoId'] for track in destination._tracks[remote_id]] == ['v1']
-    assert store.playlists.repository.mirror_state(saved.id)['mirror_attempt'] == state['mirror_attempt']
+        monkeypatch.setattr(destination, 'get_playlist', unexpected_provider_request)
+        monkeypatch.setattr(destination, 'add_playlist_items', unexpected_provider_request)
+        monkeypatch.setattr(destination, 'create_playlist', unexpected_provider_request)
+        store.activity_paused = True
+        store.conn.execute('PRAGMA query_only=ON')
+        changes = store.conn.total_changes
+        try:
+            assert client.post('/home/generate/reconcile', data={'launch_id': launch_id}).json() == expected
+            assert store.conn.total_changes == changes
+        finally:
+            store.conn.execute('PRAGMA query_only=OFF')
+            store.activity_paused = False
+        assert calls == [['v1', 'v2']]
+        assert len(destination.created) == 1
+        assert [track['videoId'] for track in destination._tracks[remote_id]] == ['v1']
+        assert store.playlists.repository.mirror_state(saved.id)['mirror_attempt'] == state['mirror_attempt']

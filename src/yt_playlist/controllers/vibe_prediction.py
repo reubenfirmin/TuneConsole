@@ -40,11 +40,6 @@ class PredictionValues:
         self.signatures = {model['header']['embedding_signature']
                            for _, mode, model, _ in specialists if mode == 'active'}
 
-    def input_identity(self):
-        """Actual selected artifacts and modes, independent of code/provenance labels."""
-        return 'models/' + '/'.join(f'{vibe}:{mode}:{model["sha256"]}'
-                                   for vibe, mode, model, _ in sorted(self.specialists, key=lambda item: item[0]))
-
     def usable_samples(self, samples):
         """Choose the largest set that an active specialist can score together."""
         compatible = {}

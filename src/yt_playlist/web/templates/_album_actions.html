@@ -20,17 +20,13 @@
 {% endmacro %}
 
 {% macro album_play_control(browse_id, title, opportunity_id=none, playlist='', css='album-play btn-primary', fallback='', onboarding=false, artist='', thumbnail='') %}
-<button type="button" class="{{ css }}" x-data='albumPlayback({{ browse_id|tojson }}, {{ playlist|tojson }}, {{ fallback|tojson }})'
+<button type="button" class="{{ css }}" data-album-play="{{ browse_id }}" data-album-fallback="{{ fallback }}"
         data-album-listening='{{ dict(browse=browse_id, title=title, playlist=playlist, artist=artist, thumbnail=thumbnail)|tojson }}'
         {% if onboarding %}data-onboarding-album="{{ browse_id }}"{% endif %}
         {% if opportunity_id %}data-opportunity-id="{{ opportunity_id }}"{% endif %}
-        @bridge-status.window="apply()" @playback-state.window="apply()" @click="play($el)"
-        :disabled="busy"
-        aria-label="Play {{ title }}" title="Play {{ title }}"
-        :aria-label='(playing ? "Pause " : "Play ") + {{ title|tojson }}'
-        :title='(playing ? "Pause " : "Play ") + {{ title|tojson }}'>
-  <svg x-show="!playing" viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true"><path d="M7 3.5v17l14-8.5Z"/></svg>
-  <svg x-show="playing" x-cloak viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true"><path d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg>
-  {% if onboarding %}<span x-text="playing ? 'Pause album' : 'Play album'">Play album</span>{% endif %}
+        aria-label="Play {{ title }}" title="Play {{ title }}">
+  <svg data-album-play-icon viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true"><path d="M7 3.5v17l14-8.5Z"/></svg>
+  <svg data-album-pause-icon style="display: none" viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true"><path d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg>
+  {% if onboarding %}<span data-album-play-label>Play album</span>{% endif %}
 </button>
 {% endmacro %}

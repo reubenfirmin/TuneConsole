@@ -1,4 +1,5 @@
 """Artist identities and ordered source credits. Names are evidence, never provider identities."""
+import json
 import sqlite3
 import time
 
@@ -201,3 +202,20 @@ def public_keys(conn, artist_ids):
             aliases[name].add(redirects.get(row['artist_id'], row['artist_id']))
     return {aid: (names[target] if target in names and len(aliases[names[target]]) == 1
                   else token(target)) for aid, target in canonical.items()}
+
+
+def entry_credits(conn, table, entries):
+    """Ordered artist credits for many catalog entries in one read."""
+    entries = tuple(dict.fromkeys(entries))
+    found = {}
+    for offset in range(0, len(entries), 500):
+        page = entries[offset:offset + 500]
+        rows = conn.execute(
+            'SELECT ta.*,a.name,(SELECT json_group_array(provider_id) FROM artist_provider_ids '
+            "WHERE artist_id=a.id AND provider='youtube') browse_ids "
+            f'FROM {table} ta JOIN artists a ON a.id=ta.artist_id WHERE ta.entry_id IN ('
+            + ','.join('?' for _ in page) + ') ORDER BY ta.entry_id,ta.position', page)
+        for row in rows:
+            found.setdefault(row['entry_id'], []).append(
+                {**dict(row), 'browse_ids': sorted(json.loads(row['browse_ids']))})
+    return found

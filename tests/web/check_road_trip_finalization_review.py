@@ -9,7 +9,7 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from yt_playlist.core.store import Store
-from yt_playlist.core.worker_coordinator import require_compute_phase
+from yt_playlist.core.worker_coordinator import BACKGROUND, require_compute_phase
 from yt_playlist.rec import road_trip, road_trip_candidates
 from yt_playlist.web.app import create_app
 
@@ -117,7 +117,7 @@ def test_normal_road_trip_recipe_and_background_draft(
             return
         assert finished.wait(15), 'Normal Road Trip worker did not finish'
         assert work.wait(5), 'Road Trip activity did not drain'
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         state = store.road_trip.get_road_trip_draft(recipe_id)
         picked = road_trip.draft_tracks(state)
         progress = http.get(f'/road_trip/draft/{recipe_id}/progress')

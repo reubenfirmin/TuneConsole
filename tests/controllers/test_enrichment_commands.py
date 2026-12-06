@@ -213,15 +213,17 @@ def test_enrichment_query_captures_reports_and_live_worker_state():
 
 @pytest.mark.parametrize('source,expected', [('coverart', 'archive'), ('youtube', 'retained')])
 def test_artwork_retry_respects_artwork_ownership_and_records_completion(source, expected):
-    state = Mock(spec_set=['due_artwork_retries', 'record_artwork_result'])
+    state = Mock(spec_set=['due_artwork_retries', 'record_artwork_result', 'subject_guard'])
+    state.subject_guard.side_effect = lambda *args: nullcontext()
     state.due_artwork_retries.return_value = [{'entry_id': 7, 'release_ids': ['release']}]
     tracks = Mock(spec_set=['catalog_subject', 'artwork_source', 'set_track_art'])
-    tracks.catalog_subject.return_value = {'id': 7, 'title': 'Song', 'thumbnail': 'retained'}
+    tracks.catalog_subject.return_value = {'id': 7, 'recording_id': 17, 'title': 'Song', 'thumbnail': 'retained'}
     tracks.artwork_source.return_value = source
     lookup = Mock(return_value=CoverResult('found', 'archive'))
     assert Artwork(state, tracks, lookup, CoverResult, now=lambda: 100).retry_due() == 1
     outcome = state.record_artwork_result.call_args.args[2]
     assert outcome.url == expected
+    state.subject_guard.assert_called_once_with(7, 17)
     state.due_artwork_retries.assert_called_once_with(100, limit=1)
     if source == 'coverart':
         tracks.set_track_art.assert_called_once_with(7, 'archive', source='coverart')
@@ -290,8 +292,8 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
     job = SimpleNamespace(id='job', events=Mock(spec_set=['append']), done=False, error=None)
     jobs = Mock(spec_set=['create_or_rejoin_album'])
     jobs.create_or_rejoin_album.return_value = job, True
-    tracks = Mock(spec_set=['album_tracks_for_waterfall'])
-    tracks.album_tracks_for_waterfall.return_value = [{'id': 7}]
+    tracks = Mock(spec_set=['entries_for_waterfall'])
+    tracks.entries_for_waterfall.return_value = [{'id': 7}]
     settings = Mock(spec_set=['get_setting'])
     settings.get_setting.return_value = None
     store = SimpleNamespace(tracks=tracks, settings=settings, genres=None)
@@ -300,8 +302,11 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
         assert config[0]['name'] == 'musicbrainz'
         progress({'type': 'done', 'total': 1})
     monkeypatch.setattr(waterfall, 'run_waterfall', run)
-    assert waterfall.start_or_rejoin_enrichment(jobs, store, Mock(), lambda work: work(), album_browse='album') is job
-    tracks.album_tracks_for_waterfall.assert_called_once_with('album')
+    entries = Mock(return_value=[7])
+    assert waterfall.start_or_rejoin_enrichment(jobs, store, Mock(), lambda work: work(),
+        album_browse='album', album_entries=entries) is job
+    entries.assert_called_once_with('album')
+    tracks.entries_for_waterfall.assert_called_once_with([7])
     job.events.append.assert_called_once_with({'type': 'done', 'total': 1})
     assert job.done and job.error is None
 

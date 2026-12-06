@@ -73,7 +73,7 @@ class MusicAPI:
 
         def fitted(fit):
             return MusicValue(value=fit['score'], kind='measurement' if fit['source'] == 'audio_measurement' else 'estimate',
-                source=fit['source'], unit='fit', scale=[0, 1], model_version=fit['inputs_version'],
+                source=fit['source'], unit='fit', scale=[0, 1],
                 support=fit['support'], variance=fit['variance'], provenance={
                     k: fit[k] for k in ('measurement_id', 'prediction_id', 'artist_key', 'subgenre_key', 'recordings')})
 

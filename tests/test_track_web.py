@@ -336,7 +336,7 @@ def test_track_page_explains_older_saved_musical_profile(songs):
     store.musical_profiles.publish_recordings(
         [(key, raw, profile['version'], hashlib.sha256(raw.encode()).hexdigest())], 1000)
     with store.conn:
-        save_measured_vibe(store.conn, recording, 'relax', .7, 'previous-audio-model')
+        save_measured_vibe(store.conn, recording, 'relax', .7)
 
     body = songs['http'].get('/track/owned-song').text
     relaxed = body.split('data-musical-signal="relaxed"')[1].split('</dd>')[0]
@@ -370,8 +370,6 @@ def test_musical_evidence_distinguishes_genre_hints_corrections_and_unknowns(son
 def test_vibe_estimates_explain_audio_inheritance_and_unknowns_without_inference(songs, monkeypatch):
     import json
     from tests.musical_support import prepare_profiles
-    from yt_playlist.core.audio_vibe_contract import PREDICTION_VERSION
-    from yt_playlist.rec.vibe_score_versions import serving_prefix
     from yt_playlist.rec import musical_profiles
     store = songs['store']
     prepare_profiles(store)
@@ -386,12 +384,11 @@ def test_vibe_estimates_explain_audio_inheritance_and_unknowns_without_inference
     # Controlled scores travel through the real normalized serving repository,
     # including three distinct original contributors for the inherited estimate.
     def measured(vibe, score, source):
-        return {'version': serving_prefix() + 'audio-specialist-v2', 'artist': artist, 'genre': None,
+        return {'artist': artist, 'genre': None,
                 'evidence': {'input_digest': 'fixture-input', 'source': source,
                              'fits': {vibe: {'score': score, 'support': 1}}}}
     tracks = {k: measured('relax', .63, 'provider_measurement') for k in contributors}
     tracks[key] = measured('cruise', .72, 'audio_measurement')
-    tracks[key]['version'] += '/historical-calculation'
     resolved = {k: {'relax': {'score': .63, 'support': 1, 'source': 'provider_measurement'}} for k in contributors}
     resolved[key] = {'cruise': {'score': .72, 'support': 1, 'source': 'audio_measurement'},
                      'relax': {'score': .63, 'support': .2, 'source': 'artist', 'recordings': 3,
@@ -412,7 +409,7 @@ def test_vibe_estimates_explain_audio_inheritance_and_unknowns_without_inference
     assert '72/100' in cruise and 'Audio model estimate' in cruise
     assert '63/100' in inherited and 'Artist estimate' in inherited and '3 other recordings' in inherited
     assert 'Unknown' in unknown and '50/100' not in unknown
-    assert 'audio-specialist-v2' in body and PREDICTION_VERSION in body
+    assert 'Estimate versions' not in body and 'Prediction policy:' not in body
     assert 'not your ratings' in body and store.conn.total_changes == before
 
 
@@ -593,7 +590,9 @@ def test_history_chart_refresh_is_read_only_local_and_keeps_all_listens(songs, m
 
 def test_saved_album_and_song_titles_link_to_details(songs):
     store = songs['store']
-    store.tracks.upsert_track('album-song', 'Album song', 'Artist & Friends', 'New Album', 100,
+    # The provider album contains new-song. Give the link a known recording;
+    # opening a read-only album page does not synchronously publish new tracks.
+    store.tracks.upsert_track('new-song', SONG['title'], 'Artist & Friends', 'New Album', 225,
                              album_browse_id='MPRE_new')
     body = songs['http'].get('/album?browse=MPRE_new').text
     album_recording = store.tracks.track_detail('new-song')['recording_id']

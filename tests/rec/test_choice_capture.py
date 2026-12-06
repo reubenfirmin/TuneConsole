@@ -377,20 +377,19 @@ def test_ledger_retention_preserves_response_admitted_after_protection_inventory
         rows = scan(inventory, **kwargs)
         assert not any(path.parts[-3] == 'response' for path in rows)
         boundaries.append('inventory')
-        if phase == 'after-ledger-inventory':
-            assert boundaries == ['inventory']
+        if phase == 'after-ledger-inventory' and boundaries == ['inventory']:
             admit()
         return rows
 
     monkeypatch.setattr(Inventory, 'scan', after_inventory)
     if phase == 'before-maintenance':
         admit()
-    # Exercise the ledger's final deletion guard directly. The application
-    # maintenance wrapper now pauses new recording before taking inventory.
+    # The second inventory refresh includes publications completed while the
+    # collector released its file lock to admit durable feedback protection.
     result = ledger.maintain(now - rec_params.get_param(store, 'choice_retention_d') * 86400,
                             protected_opportunities=(), pending_protection=store.choice_capture.protection)
-    assert boundaries == (['admission', 'inventory'] if phase == 'before-maintenance'
-                          else ['inventory', 'admission'])
+    assert boundaries == (['admission', 'inventory', 'inventory'] if phase == 'before-maintenance'
+                          else ['inventory', 'admission', 'inventory'])
     assert ledger.get('opportunity', offer) == original
     assert choices.resolve_context(store, {'artifact': original['context']}) == context
     assert result['retired_unanswered'] == 0
@@ -437,7 +436,9 @@ def test_retained_mix_start_waits_for_queued_offer(capture):
 
     store, worker = capture
     account = store.accounts.upsert_account('Main', None, True)
+    source = store.tracks.upsert_track('mix-song', 'Mix song', 'Artist', available=True)
     playlist = store.playlists.upsert_playlist(account, 'PL-generated', 'Generated mix', 1, 'h', 1)
+    store.playlists.set_playlist_tracks(playlist, [source])
     offer = choices.issue(store, 'mixes', [{'id': 'comfort', 'tracks': []}], 90,
                           context={'at': 90}, opportunity_id='waiting-mix')
     store.playlist_recipes.set_recipe('PL-generated', {'opportunity_id': offer, 'option_id': 'comfort'}, now=91)

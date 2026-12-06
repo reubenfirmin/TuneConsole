@@ -21,12 +21,25 @@ from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, You
 from yt_playlist.library.album_catalog import remember_album
 from yt_playlist.library import executor
 from yt_playlist.rec import catalog_source_grooming, catalog_work_grooming, catalog_artist_grooming
-from yt_playlist.repos import catalog_source_grooming as source_repo, worker_settings
+from yt_playlist.repos import catalog_source_grooming as source_repo
+from yt_playlist.repos.catalog_grooming import REVISIT_SECONDS
 from yt_playlist.util.music_catalog import song, source_fields
 
 
 ARTIST = 'UCcgCr-JIQTaasUxUewAjheQ'
 ATV = 'MUSIC_VIDEO_TYPE_ATV'
+TURN_SECONDS = catalog_source_grooming.TURN_SECONDS
+
+
+@pytest.fixture(autouse=True)
+def single_source_turns(monkeypatch):
+    """Step one source at a time to observe resume points between sources."""
+    monkeypatch.setattr(catalog_source_grooming, 'TURN_SECONDS', 0)
+
+
+@pytest.fixture
+def timed_turns(monkeypatch):
+    monkeypatch.setattr(catalog_source_grooming, 'TURN_SECONDS', TURN_SECONDS)
 
 
 def youtube_video(video='original', **extra):
@@ -185,8 +198,6 @@ def test_source_repair_does_not_replace_sql_function_during_active_read(store, g
     repaired = store.tracks.catalog_source_subject(original['id'])
     assert repaired['video_type'] == ATV
     assert repaired['available'] == 1
-    state = json.loads(worker_settings.read(store.conn, source_repo.STATE, '{}'))
-    assert state['cursor'] == original['id']
 
 
 @pytest.mark.parametrize('row', [youtube_video('unrelated'), youtube_video(videoType=None), youtube_video(videoType='MUSIC_VIDEO_TYPE_UGC')])
@@ -280,7 +291,7 @@ def test_provider_failure_preserves_cursor_and_restart_can_retry(store):
         raise TimeoutError('Unavailable')
     with pytest.raises(TimeoutError):
         catalog_source_grooming.run_one(store, 100, {1: SimpleNamespace(get_watch_playlist=fail)})
-    assert worker_settings.read(store.conn, source_repo.STATE) is None
+    assert store.tracks.next_catalog_source_subject(101)['id'] == original['id']
     restarted = Store(store._db_path)
     with closing(restarted.conn):
         restarted.init_schema()
@@ -291,7 +302,7 @@ def test_provider_failure_preserves_cursor_and_restart_can_retry(store):
 def test_absent_catalog_client_keeps_unresolved_source_due_for_connection(store):
     original = incomplete(store)
     assert not catalog_source_grooming.run_one(store, 100, {})
-    assert json.loads(worker_settings.read(store.conn, source_repo.STATE)).get('cursor', 0) == 0
+    assert store.tracks.next_catalog_source_subject(101)['id'] == original['id']
     assert catalog_source_grooming.run_one(store, 101, provider())
     assert store.tracks.catalog_source_subject(original['id'])['video_type'] == ATV
 
@@ -304,7 +315,7 @@ def test_absent_catalog_client_keeps_partial_retained_repair_due(store):
     repaired = store.tracks.catalog_source_subject(original['id'])
     assert repaired['artist_browse_id'] == ARTIST
     assert repaired['video_type'] is None
-    assert json.loads(worker_settings.read(store.conn, source_repo.STATE)).get('cursor', 0) == 0
+    assert store.tracks.next_catalog_source_subject(101)['id'] == original['id']
     assert catalog_source_grooming.run_one(store, 101, provider())
     assert store.tracks.catalog_source_subject(original['id'])['video_type'] == ATV
 
@@ -372,7 +383,7 @@ def test_disconnected_source_scan_keeps_recurring_worker_moving_past_unrepairabl
     assert first_worked, 'The worker sleeps for 60 seconds despite a pending next source'
 
 
-def test_retained_scan_survives_restart_without_delaying_pending_provider_lookup(store):
+def test_retained_scan_restarts_without_delaying_pending_provider_lookup(store):
     first = incomplete(store)
     later = store.tracks.upsert_track('later', 'Later song', 'Artist', 'Album', 200, True,
         video_type=ATV, album_browse_id='release-later')
@@ -384,18 +395,17 @@ def test_retained_scan_survives_restart_without_delaying_pending_provider_lookup
     with closing(restarted.conn):
         restarted.init_schema()
         assert catalog_source_grooming.run_one(restarted, 101, {})
+        assert restarted.tracks.catalog_source_subject(later)['artist_browse_id'] is None
+        assert catalog_source_grooming.run_one(restarted, 102, {})
         assert restarted.tracks.catalog_source_subject(later)['artist_browse_id'] == ARTIST
-        assert not catalog_source_grooming.run_one(restarted, 102, {})
-        state = json.loads(worker_settings.read(restarted.conn, source_repo.STATE))
-        assert state['retained_next_at'] > 103
-        assert state.get('cursor', 0) == 0
+        assert not catalog_source_grooming.run_one(restarted, 103, {})
         calls = []
         client = {1: SimpleNamespace(get_watch_playlist=lambda **kwargs:
             calls.append(kwargs['videoId']) or {'tracks': [youtube_video()]})}
-        assert catalog_source_grooming.run_one(restarted, 103, client)
+        assert catalog_source_grooming.run_one(restarted, 104, client)
         assert calls == [first['video_id']]
         assert restarted.tracks.catalog_source_subject(first['id'])['video_type'] == ATV
-        assert json.loads(worker_settings.read(restarted.conn, source_repo.STATE))['retained_next_at'] == state['retained_next_at']
+        assert not catalog_source_grooming.run_one(restarted, 105, {})
 
 
 def test_release_outage_keeps_exact_watch_proof_for_restart(store):
@@ -415,7 +425,7 @@ def test_release_outage_keeps_exact_watch_proof_for_restart(store):
     repaired = store.tracks.catalog_source_subject(original['id'])
     assert repaired['video_type'] == ATV
     assert repaired['album'] is None
-    assert worker_settings.read(store.conn, source_repo.STATE) is None
+    assert store.tracks.next_catalog_source_subject(101)['id'] == original['id']
     assert store.tracks.catalog_groom_due(101)
     sweep(store)
     assert not grouped(store, original, version)
@@ -460,7 +470,7 @@ def test_malformed_album_does_not_starve_later_sources_or_artists_after_restart(
     assert catalog_work_grooming.run_one(store, 100, clients=lambda: {1: client})
     repaired = store.tracks.catalog_source_subject(broken)
     assert repaired['video_type'] == ATV and repaired['album'] is None
-    assert json.loads(worker_settings.read(store.conn, source_repo.STATE))['cursor'] == broken
+    assert store.tracks.next_catalog_source_subject(101)['id'] == later
     assert store.artists.repository.provider_id('youtube', 'artist-one') == \
         store.artists.repository.provider_id('youtube', 'artist-two')
     assert 'MPREbroken' in caplog.text and str(broken) in caplog.text
@@ -473,12 +483,12 @@ def test_malformed_album_does_not_starve_later_sources_or_artists_after_restart(
     with closing(restarted.conn):
         restarted.init_schema()
         assert catalog_work_grooming.run_one(restarted, 101, clients=lambda: {1: client})
+        assert restarted.tracks.catalog_source_subject(later)['album'] is None
+        assert catalog_work_grooming.run_one(restarted, 102, clients=lambda: {1: client})
         assert calls == ['broken', 'later']
         assert restarted.tracks.catalog_source_subject(later)['album'] == 'Later album'
-        state = json.loads(worker_settings.read(restarted.conn, source_repo.STATE))
-        assert state['cursor'] == later
-        assert not catalog_work_grooming.run_one(restarted, 102, clients=lambda: {1: client})
-        deadline = json.loads(worker_settings.read(restarted.conn, source_repo.STATE))['next_at']
+        assert not catalog_work_grooming.run_one(restarted, 103, clients=lambda: {1: client})
+        deadline = 103 + REVISIT_SECONDS
         assert not catalog_work_grooming.run_one(restarted, deadline - 1, clients=lambda: {1: client})
         # A completed but unparseable response remains eligible next sweep;
         # the good watch proof survived restart and is not requested again.
@@ -515,7 +525,7 @@ def test_empty_watch_does_not_starve_later_sources_or_artists_after_restart(stor
     assert catalog_work_grooming.run_one(store, 100, clients=lambda: {1: client})
     unchanged = store.tracks.catalog_source_subject(broken)
     assert unchanged['album'] is None and unchanged['video_type'] is None
-    assert json.loads(worker_settings.read(store.conn, source_repo.STATE))['cursor'] == broken
+    assert store.tracks.next_catalog_source_subject(101)['id'] == later
     assert 'get_watch_playlist' in caplog.text and str(broken) in caplog.text
     diagnostic, = [record for record in caplog.records
                    if record.name == catalog_source_grooming.__name__]
@@ -528,12 +538,13 @@ def test_empty_watch_does_not_starve_later_sources_or_artists_after_restart(stor
     with closing(restarted.conn):
         restarted.init_schema()
         assert catalog_work_grooming.run_one(restarted, 101, clients=lambda: {1: client})
-        assert calls == ['broken', 'later']
+        assert restarted.tracks.catalog_source_subject(later)['album'] is None
+        assert catalog_work_grooming.run_one(restarted, 102, clients=lambda: {1: client})
+        assert calls == ['broken', 'broken', 'later']
         repaired = restarted.tracks.catalog_source_subject(later)
         assert repaired['album'] == 'Later album' and repaired['video_type'] == ATV
-        assert json.loads(worker_settings.read(restarted.conn, source_repo.STATE))['cursor'] == later
-        assert not catalog_work_grooming.run_one(restarted, 102, clients=lambda: {1: client})
-        deadline = json.loads(worker_settings.read(restarted.conn, source_repo.STATE))['next_at']
+        assert not catalog_work_grooming.run_one(restarted, 103, clients=lambda: {1: client})
+        deadline = 103 + REVISIT_SECONDS
         client.get_watch_playlist = lambda videoId, **kwargs: {'tracks': [youtube_video(videoId,
             artists=[{'name': 'Artist', 'id': 'artist-one'}],
             album={'id': 'MPREbroken', 'name': 'Recovered album'})]}
@@ -544,7 +555,6 @@ def test_empty_watch_does_not_starve_later_sources_or_artists_after_restart(stor
 
 @pytest.mark.parametrize('error,expected', [
     (YTMusicServerError('Server returned HTTP 503: Service Unavailable'), HTTPError),
-    (YTMusicGatedError('No content returned by the server.'), YouTubeMusicError),
     (TimeoutError('Timed out'), TimeoutError)])
 def test_unrelated_provider_failures_keep_the_pending_source_and_completed_evidence(store, error, expected):
     original = incomplete(store, artist=None)
@@ -557,8 +567,6 @@ def test_unrelated_provider_failures_keep_the_pending_source_and_completed_evide
         catalog_source_grooming.run_one(store, 100, {1: SimpleNamespace(get_watch_playlist=fail)})
     # An HTTP outage can finish an independent retained-evidence scan. It must
     # still leave the failed provider lookup pending, rather than advance it.
-    state = json.loads(worker_settings.read(store.conn, source_repo.STATE) or '{}')
-    assert 'cursor' not in state and 'next_at' not in state
     source = store.tracks.catalog_source_subject(original['id'])
     assert source['artist_browse_id'] == ARTIST
     assert source['video_type'] is None
@@ -574,7 +582,7 @@ def test_invalid_source_response_advances_without_inventing_metadata(store, endp
     assert catalog_source_grooming.run_one(store, 100, {1: client})
     unchanged = store.tracks.catalog_source_subject(source['id'])
     assert unchanged['album'] is None and unchanged['video_type'] is None
-    assert json.loads(worker_settings.read(store.conn, source_repo.STATE))['cursor'] == source['id']
+    assert store.tracks.next_catalog_source_subject(101) is None
 
 
 @pytest.mark.parametrize('error', [KeyError('contents'), IndexError('missing row'),
@@ -604,8 +612,11 @@ def test_confirmed_provider_miss_is_revisited_when_evidence_arrives_later(store)
     restarted = Store(store._db_path)
     with closing(restarted.conn):
         restarted.init_schema()
-        assert not catalog_source_grooming.run_one(restarted, 101, provider())
-        assert catalog_source_grooming.run_one(restarted, 3701, provider())
+        # The provider already answered. Ordinary ingestion can still supply
+        # the field later, without the source job asking again.
+        catalog_source_grooming.run_one(restarted, 101, {1: SimpleNamespace(
+            get_watch_playlist=lambda **kwargs: pytest.fail('The source was already answered'))})
+        restarted.tracks.upsert_track('original', 'Song', 'Artist', 'Album', 200, True, video_type=ATV)
         assert restarted.tracks.repository.catalog_source_subject(original['id'])['video_type'] == ATV
         sweep(restarted, now=3702)
         assert grouped(restarted, original, version)
@@ -619,11 +630,11 @@ def test_provider_outage_does_not_discard_retained_credit_repair(store):
     with pytest.raises(TimeoutError):
         catalog_source_grooming.run_one(store, 100, {1: SimpleNamespace(get_watch_playlist=fail)})
     assert store.tracks.catalog_source_subject(original['id'])['artist_browse_id'] == ARTIST
-    assert worker_settings.read(store.conn, source_repo.STATE) is None
+    assert store.tracks.next_catalog_source_subject(101)['id'] == original['id']
 
 
 @pytest.mark.parametrize('error', [RuntimeError('Interrupted'), sqlite3.OperationalError('disk I/O error')])
-def test_failed_cursor_commit_rolls_back_repair_and_history(store, monkeypatch, error):
+def test_failed_repair_commit_keeps_source_pending_and_rolls_back_history(store, monkeypatch, error):
     original = incomplete(store)
     before = store.conn.execute('SELECT metadata_provider_history FROM recordings WHERE id=?',
                                (original['recording_id'],)).fetchone()[0]
@@ -633,7 +644,7 @@ def test_failed_cursor_commit_rolls_back_repair_and_history(store, monkeypatch, 
     with pytest.raises(type(error), match=str(error)):
         catalog_source_grooming.run_one(store, 100, provider())
     assert store.tracks.repository.catalog_source_subject(original['id'])['video_type'] is None
-    assert worker_settings.read(store.conn, source_repo.STATE) is None
+    assert store.tracks.next_catalog_source_subject(101)['id'] == original['id']
     assert store.conn.execute('SELECT metadata_provider_history FROM recordings WHERE id=?',
                              (original['recording_id'],)).fetchone()[0] == before
 
@@ -644,7 +655,6 @@ def test_changed_source_is_reexamined_instead_of_overwriting_a_new_correction(st
         store.metadata_choices.choose(original['id'], 'video_type', 'MUSIC_VIDEO_TYPE_UGC')
         return {'tracks': [youtube_video()]}
     assert not catalog_source_grooming.run_one(store, 100, {1: SimpleNamespace(get_watch_playlist=lookup)})
-    assert worker_settings.read(store.conn, source_repo.STATE) is None
     assert store.conn.execute('SELECT effective_video_type FROM track_sources WHERE id=?',
                              (original['id'],)).fetchone()[0] == 'MUSIC_VIDEO_TYPE_UGC'
 
@@ -755,3 +765,172 @@ def test_retained_repair_does_not_fetch_for_remaining_unknown_availability(store
     repaired = store.tracks.catalog_source_subject(source)
     assert repaired['artist_browse_id'] == ARTIST
     assert repaired['available'] is None
+
+
+def counted(watch, album=lambda browse: {}):
+    calls = []
+
+    def lookup(videoId, **kwargs):
+        calls.append(videoId)
+        return watch(videoId, **kwargs)
+
+    return calls, {1: SimpleNamespace(get_watch_playlist=lookup, get_album=album)}
+
+
+def not_found(videoId, **kwargs):
+    raise HTTPError('https://music.youtube.com', 404, 'missing', None, None)
+
+
+@pytest.mark.parametrize('answer', [
+    lambda videoId, **_: {'tracks': [youtube_video(videoType=None)]},
+    lambda videoId, **_: {'tracks': [youtube_video('another')]},
+    lambda videoId, **_: {},
+    lambda videoId, **_: None,
+    not_found,
+], ids=['field-not-supplied', 'video-not-included', 'empty', 'none', 'not-found'])
+def test_complete_answer_is_not_requested_again_after_the_next_sweep_or_restart(store, answer):
+    original = incomplete(store)
+    # Isolate the source's own gaps from the separately recorded release year.
+    store.tracks.retain_youtube_year(original['id'], 'original', '2001',
+                                     album_browse_id='release-original', now=99)
+    calls, client = counted(answer)
+    assert catalog_source_grooming.run_one(store, 100, client)
+    for now in (101, 3701, 7302):
+        catalog_source_grooming.run_one(store, now, client)
+    restarted = Store(store._db_path)
+    with closing(restarted.conn):
+        restarted.init_schema()
+        catalog_source_grooming.run_one(restarted, 10902, client)
+    assert calls == [original['video_id']]
+
+
+@pytest.mark.parametrize('failure', [
+    missing_watch_contents,
+    lambda videoId, **_: {'tracks': 'unreadable'},
+    lambda videoId, **_: {'tracks': ['unreadable']},
+], ids=['unparseable', 'invalid-response', 'invalid-rows'])
+def test_unreadable_answer_is_requested_again(store, failure):
+    original = incomplete(store)
+    calls, client = counted(failure)
+    catalog_source_grooming.run_one(store, 100, client)
+    for now in (101, 3701, 7302):
+        catalog_source_grooming.run_one(store, now, client)
+    assert calls.count(original['video_id']) > 1
+
+
+def test_unfinished_release_lookup_does_not_mark_the_source_checked(store):
+    original = incomplete(store, album=None)
+
+    def unavailable(browse):
+        raise IntegrationUnavailable('youtube_music', 'unavailable', 1000)
+
+    calls, client = counted(lambda videoId, **_: {'tracks': [youtube_video(album=None)]}, unavailable)
+    with pytest.raises(IntegrationUnavailable):
+        catalog_source_grooming.run_one(store, 100, client)
+    assert store.tracks.next_catalog_source_subject(101)['id'] == original['id']
+
+
+def test_saved_proof_arriving_after_a_complete_answer_still_repairs_without_a_request(store):
+    original = incomplete(store, artist=None)
+    store.tracks.retain_youtube_year(original['id'], 'original', '2001',
+                                     album_browse_id='release-original', now=99)
+    calls, client = counted(lambda videoId, **_: {})
+    catalog_source_grooming.run_one(store, 100, client)
+    store.artists.observe(original['id'], 'Artist', [{'name': 'Artist', 'id': ARTIST}],
+                          source='youtube', now=101)
+    for now in (3701, 3702, 3703):
+        catalog_source_grooming.run_one(store, now, client)
+    assert store.tracks.catalog_source_subject(original['id'])['artist_browse_id'] == ARTIST
+    assert calls == [original['video_id']]
+
+
+def several_incomplete(store, *videos):
+    for video in videos:
+        entry = store.tracks.upsert_track(video, video, 'Artist', 'Album', 200, True,
+            artist_browse_id=ARTIST, album_browse_id='release-original')
+        store.tracks.retain_youtube_year(entry, video, '2001', album_browse_id='release-original', now=99)
+
+
+def answer_for(videoId, **_):
+    return {'tracks': [youtube_video(videoId)]}
+
+
+def test_one_turn_repairs_several_sources_in_order(store, timed_turns):
+    several_incomplete(store, 'first', 'second', 'third')
+    calls, client = counted(answer_for)
+    assert catalog_source_grooming.run_one(store, 100, client)
+    assert calls == ['first', 'second', 'third']
+
+
+def test_turn_starts_no_further_source_after_its_time_limit(store, timed_turns, monkeypatch):
+    several_incomplete(store, 'first', 'second', 'third')
+    clock = [0.0]
+    monkeypatch.setattr(catalog_source_grooming, 'monotonic', lambda: clock[0])
+
+    def slow(videoId, **_):
+        clock[0] += catalog_source_grooming.TURN_SECONDS * .6
+        return answer_for(videoId)
+
+    calls, client = counted(slow)
+    assert catalog_source_grooming.run_one(store, 100, client)
+    assert calls == ['first', 'second']
+    assert catalog_source_grooming.run_one(store, 101, client)
+    assert calls == ['first', 'second', 'third']
+
+
+def test_outage_ends_the_turn_after_completed_sources(store, timed_turns):
+    several_incomplete(store, 'first', 'second', 'third')
+
+    def watch(videoId, **_):
+        if videoId != 'first':
+            raise IntegrationUnavailable('youtube_music', 'unavailable', 1000)
+        return answer_for(videoId)
+
+    calls, client = counted(watch)
+    assert catalog_source_grooming.run_one(store, 100, client)
+    assert calls == ['first', 'second']
+    assert store.tracks.next_catalog_source_subject(101)['video_id'] == 'second'
+
+
+def release_failing_for_first(store):
+    for video, release in (('first', 'release-bad'), ('second', 'release-ok')):
+        entry = store.tracks.upsert_track(video, video, 'Artist', None, 200, True,
+            artist_browse_id=ARTIST, album_browse_id=release)
+        store.tracks.retain_youtube_year(entry, video, '2001', album_browse_id=release, now=99)
+    calls = []
+
+    def album(browse):
+        calls.append(browse)
+        if browse == 'release-bad':
+            raise YTMusicServerError('Server returned something unexpected')
+        return {'title': 'Album', 'tracks': [youtube_video('second')]}
+
+    def watch(videoId, **_):
+        release = 'release-bad' if videoId == 'first' else 'release-ok'
+        return {'tracks': [youtube_video(videoId, album={'name': None, 'id': release})]}
+
+    return calls, {1: SimpleNamespace(get_watch_playlist=watch, get_album=album)}
+
+
+def checked(store, video):
+    return store.conn.execute('SELECT metadata_checked_at FROM track_sources WHERE video_id=?',
+                              (video,)).fetchone()[0]
+
+
+def test_release_that_keeps_failing_does_not_hold_back_later_sources(store):
+    calls, client = release_failing_for_first(store)
+    for now in (100, 160):
+        assert catalog_source_grooming.run_one(store, now, client)
+    assert not catalog_source_grooming.run_one(store, 220, client)
+    assert calls == ['release-bad', 'release-ok']
+    assert store.tracks.catalog_source_subject(
+        store.conn.execute("SELECT id FROM track_sources WHERE video_id='second'").fetchone()[0])['album'] == 'Album'
+    assert checked(store, 'first') is None and checked(store, 'second') is not None
+
+
+def test_failed_lookup_ends_the_turn_and_the_next_turn_continues(store, timed_turns):
+    calls, client = release_failing_for_first(store)
+    assert catalog_source_grooming.run_one(store, 100, client)
+    assert calls == ['release-bad']
+    assert catalog_source_grooming.run_one(store, 160, client)
+    assert calls == ['release-bad', 'release-ok']

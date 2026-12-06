@@ -5,12 +5,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from uuid import uuid4
 
-from yt_playlist.library.radio_launch_publication import RadioLaunchPublication
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_policy import CandidateView, FeedbackContext, FeedbackUpdate, PlaybackHistory
 from yt_playlist.web.radio_edits import RadioEdits
-from yt_playlist.web.radio_playlist_tail import TailView
 
 logger = logging.getLogger(__name__)
 
@@ -43,17 +41,11 @@ class LaunchAdmission:
     cancelled: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
     replay: bool = False
-    recover_seeded: bool = False
-    recover_navigation: bool = False
     trace: bool = False
-
-
-@dataclass
-class PlaybackRecovery:
-    video: str
-    ready_at: float
-    retried: bool = False
-    successors: set[str] = field(default_factory=set)
+    # HTTP recovery follows this application job, never extension output or
+    # now-playing reports. Retain its outcome until launch lookup can serve it.
+    result: dict | None = None
+    error: str | None = None
 
 
 @dataclass
@@ -62,7 +54,7 @@ class Session:
     candidates: RadioCandidates
     identity: object
     title: str
-    phase: Phase = Phase.PREPARING
+    phase: Phase = Phase.PLAYING
     stop: threading.Event = field(default_factory=threading.Event)
     wake: threading.Event = field(default_factory=threading.Event)
     selected: list = field(default_factory=list)
@@ -73,20 +65,9 @@ class Session:
     position: int = -1
     furthest: int = -1
     edits: RadioEdits = field(default_factory=RadioEdits)
-    initial_tracks: list = field(default_factory=list)
-    initial_handles: dict = field(default_factory=dict)
-    initial_readback: dict | None = None
-    initial_queue_maximum: float | None = None
-    seeded_launch: bool = False
-    initial_publication: RadioLaunchPublication | None = None
-    trace_launch_id: str | None = None
-    save_effects: tuple[str, ...] = ()
     error: str | None = None
     selection_error: str | None = None
     exhausted: bool = False
-    browser: dict | None = None
-    browser_seen_at: float | None = None
-    refresh_needed: bool = False
     directions: RadioDirections | None = None
     directions_initial_requested: bool = False
     directions_pending: bool = False
@@ -94,57 +75,56 @@ class Session:
     episode_id: str = field(default_factory=lambda: uuid4().hex)
     started_at: float = 0
     transition: int = 0
+    # Canonical recording in the app's playing slot. Provider reports do not
+    # set this value or advance the session.
     observed_video: str | None = None
     starts: dict = field(default_factory=dict)
     feedback_seen: set = field(default_factory=set)
     seen_menus: set = field(default_factory=set)
     choices: dict = field(default_factory=dict)
+    # An explicit app choice can precede delivery of its playing-slot event.
+    # Keep the exact saved occurrence through tuning; provider output never
+    # confirms or clears this intent. The app's rotation consumes it.
+    selected_occurrence_id: int | None = None
     heard: list = field(default_factory=list)
     rejected: set = field(default_factory=set)
     monitoring: bool = False
     feedback_dirty: bool = False
-    observer_error: str | None = None
-    observer_report: tuple | None = None
-    launch_deadline: float = 0
-    preparation_deadline: float = 0
-    preparation_snapshot: tuple[str, ...] | None = None
-    preparation_seen_at: float = 0
-    playback_confirmed: bool = False
+    # Last command published by this job; never extension completion evidence.
+    queue_command: object | None = None
     playback_intent: int | None = None
     seed_playback_id: str | None = None
-    playback_recovery: PlaybackRecovery | None = None
-    launch_sent: bool = False
+    # Exact source from explicit app Play, independent of card observations.
+    seed_video_id: str | None = None
     launch_id: str | None = None
     metadata_checked_at: float = 0
     metadata_revision: int = 0
     metadata_rejected: set = field(default_factory=set)
     candidates_checked_at: float = 0
+    feedback_checked_at: float = 0
     preparation_requested: bool = False
     now_refreshing: bool = False
     now_requested_at: float | None = None
 
-    @property
-    def pending(self):
-        return self.edits.append.track if self.edits.append else None
-
-    @property
-    def replacement(self):
-        return self.edits.replacement
-
-    @property
-    def requested_direction(self):
-        return self.edits.requested
-
     def candidate_view(self):
         return CandidateView(self.candidates, self.directions, tuple(self.selected),
-                             frozenset(self.rejected), frozenset(self.metadata_rejected), self.local_id)
+                             frozenset(self.rejected), frozenset(self.metadata_rejected), self.local_id,
+                             self.history_view().current)
 
     def history_view(self):
         return PlaybackHistory(tuple(self.tracks), tuple(self.heard), self.position, self.furthest, self.transition)
 
     def feedback_context(self):
-        return FeedbackContext(self.playlist, self.identity, self.started_at, dict(self.starts),
-                               self.observed_video, tuple(tuple(window) for window in self.edits.windows),
+        # Starts belong to app recording slots. Listening evidence identifies
+        # its actual audio source; map those identities without observing the
+        # player or letting a report rotate this session. The reader supplies
+        # the ordinary playlist's account and mirror solely for attribution.
+        starts = {track['video_id']: self.starts[track['key']]
+                  for track in (*self.tracks, *self.heard)
+                  if track.get('video_id') and track['key'] in self.starts}
+        current = self.history_view().current
+        return FeedbackContext(None, None, self.started_at, starts,
+                               current.get('video_id') if current else None, (),
                                frozenset(self.feedback_seen))
 
     def accept_feedback(self, update: FeedbackUpdate):
@@ -171,28 +151,6 @@ class Session:
         self.tracks = list(tracks)
         self.selected = list(tracks)
 
-    def accept_mutation(self, result, now):
-        """Apply transaction results and transfer choice credit to an accepted video."""
-        for substitution in result.substitutions:
-            requested, accepted = substitution.requested, substitution.accepted
-            self.candidates.retain([accepted])
-            self.rejected.add(requested['video_id'])
-            if self.directions:
-                self.directions.blocked.add(requested['video_id'])
-            choice = self.choices.pop(requested['video_id'], None)
-            if choice:
-                self.choices[accepted['video_id']] = choice
-        if result.tracks is not None:
-            self.accept_tracks(result.tracks, now)
-
-    def playlist_view(self, now):
-        self.edits.recent_states = [state for state in self.edits.recent_states if now - state['at'] < 60]
-        return TailView(tuple(self.tracks), self.position, self.furthest,
-                        frozenset(self.directions.blocked) if self.directions else frozenset(),
-                        self.candidates.by_video,
-                        tuple(tuple(state['ids']) for state in self.edits.recent_states),
-                        frozenset(t['video_id'] for t in self.heard))
-
     @property
     def starting(self):
         return self.phase == Phase.PREPARING
@@ -213,14 +171,8 @@ class Session:
         self.phase = phase
 
     def running_phase(self):
-        """The outstanding transaction takes precedence over a queued choice."""
-        if self.initial_tracks:
-            return Phase.PREPARING
-        if self.pending:
-            return Phase.APPENDING
-        if self.replacement or self.requested_direction:
-            return Phase.REPLACING
-        return Phase.PLAYING if self.playback_confirmed else Phase.AWAITING_PLAYBACK
+        """Application queue state has no provider-completion phase."""
+        return Phase.PLAYING
 
     def settle(self):
         if not self.halted and not self.stopped_by_user:
@@ -236,8 +188,4 @@ class Session:
 
 
 def selected_slot(s: Session):
-    if s.requested_direction:
-        return s.requested_direction["slot"]
-    if s.replacement:
-        return s.replacement.slot
     return s.directions.active if s.directions else None

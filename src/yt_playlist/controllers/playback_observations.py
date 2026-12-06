@@ -61,7 +61,8 @@ def player_snapshot(msg, previous=None):
     snapshot['duration'] = verified_duration(msg)
     snapshot['duration_verified'] = snapshot['duration'] is not None
     for field, key in (('brandId', 'brand_id'), ('brandKnown', 'brand_known'),
-                       ('playlist', 'playlist_ytm_id'), ('albumBrowseId', 'album_browse_id')):
+                       ('playlist', 'playlist_ytm_id'), ('albumBrowseId', 'album_browse_id'),
+                       ('playlistContext', 'playlist_context'), ('albumContext', 'album_context')):
         if field in msg:
             snapshot[key] = (msg.get(field) or '') if field in ('playlist', 'albumBrowseId') else msg[field]
         elif previous and previous.get('video_id') == snapshot['video_id'] and key in previous:
@@ -135,7 +136,7 @@ class PlaybackObservations:
                  album_context, record_playback, capture_start, observe_exit,
                  rating_observations, confirmed_rating, observe_like, reconcile_ratings,
                  attributed=None, command_started=lambda **context: None, command_exit=lambda **context: None,
-                 command_state=lambda **context: None):
+                 command_state=lambda **context: None, context_body=lambda body, account: body):
         self.accounts, self.tracks, self.history, self.settings, self.events = accounts, tracks, history, settings, events
         self.capture = capture
         self.album_context, self.record_playback, self.capture_start = album_context, record_playback, capture_start
@@ -145,18 +146,27 @@ class PlaybackObservations:
         self.attributed = attributed or (lambda body, now, account, album: bool(album))
         self.command_started, self.command_exit = command_started, command_exit
         self.command_state = command_state
+        self.context_body = context_body
 
     def observe(self, kind, body, now):
         observation = admit(kind, self.accounts.get_accounts(), body, now)
         if observation is None:
             return False
+        # A later album selection must not replace the choice that was active
+        # when this play was captured. Matching and attribution still run on
+        # the worker, against the actual song in this observation.
+        observation.body.pop('_album_choice', None)
+        if kind == 'live':
+            observation.body['_album_choice'] = self.album_context(
+                observation.body, now, account_id=observation.account_id)
         self.capture(kind, observation.account_id, observation.body, now)
         return True
 
     def project(self, observation, *, inline_analytics=False, capture_id=None, attribute=True):
         if observation.kind == 'live':
             key = self.live_subject(observation.body, observation.at)
-            return self.project_live(observation, key, inline_analytics=inline_analytics, attribute=attribute)
+            context = self.live_context(observation)
+            return self.project_live(observation, key, context, inline_analytics=inline_analytics, attribute=attribute)
         return self._player(observation, capture_id, attribute=attribute)
 
     def live_subject(self, body, now):
@@ -168,18 +178,27 @@ class PlaybackObservations:
         if title:
             return self.tracks.observe_track(video, title, artist, now=now) if video else identity_key(title, artist)
 
-    def project_live(self, observation, key, *, inline_analytics=False, attribute=True):
+    def live_context(self, observation):
+        """Read choice files on the worker before acquiring the SQL writer."""
+        account, now = observation.account_id, observation.at
+        body = self.context_body(observation.body, account)
+        context = self.album_context(body, now, account_id=account)
+        return context, self.attributed(body, now, account, context), body
+
+    def project_live(self, observation, key, prepared_context, *, inline_analytics=False, attribute=True):
         if not key:
             return False
-        body, account, now = observation.body, observation.account_id, observation.at
+        account, now = observation.account_id, observation.at
+        context, attributed, body = prepared_context
         verified, video = body.get('metadataVerified') is not False, body.get('videoId')
         status = (body.get('likeStatus') or '').strip() if verified else ''
         rating = self.tracks.item_rating(account, video)
-        confirmed = rating is not None and rating['source'] == 'api'
+        if rating is not None and rating['observed_at'] > now:
+            rating = None  # Later clicks cannot change the captured playback start.
+        confirmed = rating is not None and rating['source'] in {'api', 'action'}
         if confirmed:
             status = rating['status']
-        context = self.album_context(body, now, account_id=account)
-        playlist = body.get('playlistContext') or body.get('playlist') or None
+        playlist = body.get('playlist') or None
         verified_album = context if (context and body.get('videoVerified') is True
                                      and not body.get('bindingConflict')
                                      and (not playlist or playlist == context['playlist'])) else None
@@ -192,8 +211,8 @@ class PlaybackObservations:
             new_queue_start=body.get('newQueueStart') is True,
             browser_listen_id=browser_listen_id(body),
             context_choice=(generated_selection or body.get('nativeRadioStart') is True
-                            or self.attributed(body, now, account, context)),
-            report_observation=True)
+                            or attributed),
+            report_observation=True, publish_progress=attribute)
         if first_live and attribute:
             self.record_playback(body, now, account_id=account)
         if attribute:
@@ -209,11 +228,12 @@ class PlaybackObservations:
             if confirmed:
                 self.reconcile_ratings({key})
             else:
-                self.rating_observations(account, {video: status}, source='action', now=now)
+                self.rating_observations(account, {video: status}, source='sync', now=now)
         return new if attribute else first_live
 
     def _player(self, observation, capture_id, *, attribute):
-        body, account, now = observation.body, observation.account_id, observation.at
+        account, now = observation.account_id, observation.at
+        body = self.context_body(observation.body, account)
         if body.get('kind') == 'listening':
             listen_id, seconds = browser_listen_id(body), body.get('audibleSeconds')
             if (not listen_id or not body.get('videoId') or type(seconds) not in (int, float)
@@ -223,8 +243,6 @@ class PlaybackObservations:
                 audible=body.get('audibleInterval') is True)
         projected = player_projection(body)
         kind, video, playlist = projected['kind'], projected['video'], projected['playlist']
-        if kind in PLAYBACK_KINDS:
-            playlist = body.get('playlistContext') or playlist
         position, duration, payload = projected['position'], projected['duration'], projected['payload']
         if capture_id is not None:
             payload['capture_id'] = capture_id

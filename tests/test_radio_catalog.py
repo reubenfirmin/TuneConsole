@@ -17,7 +17,7 @@ from yt_playlist.util.matching import identity_key
 from tests.radio_candidate_support import catalog_inputs, intensity_inputs
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.group_support import publish_current, publish_keyed, recordings
-from tests.radio_session_support import control_radio_checkpoints, radio_controller
+from tests.radio_session_support import control_radio_checkpoints, radio_controller, wait_for_preparation
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 
@@ -73,6 +73,25 @@ def catalog_track(store, video, label="Downtempo", *, artist=None, duration=200,
     return dict(key=key, video_id=video, title=video, artist=artist, genre=label), tid
 
 
+def saved_app_session(controller, model, tracks, position):
+    """Supply the heard prefix through the ordinary recording playlist storage."""
+    from yt_playlist.library.recording_playlists import save_generated
+    from yt_playlist.web.radio_state import Phase, Session
+
+    details = controller.ctx.store.radio_catalog.details([track['video_id'] for track in tracks])
+    tracks = [{**track, **details[track['video_id']]} for track in tracks]
+    model.retain(tracks)
+    playlist = save_generated(controller.ctx.store, controller.recordings.music(),
+                              'Radio Session', tracks, now=controller.ctx.now_fn())
+    directions = RadioDirections(model, tracks[0])
+    session = Session(None, model, None, 'Radio Session', local_id=playlist, app_owned=True,
+                      phase=Phase.PLAYING, directions=directions, tracks=tracks.copy(),
+                      selected=tracks.copy(), heard=tracks[:position + 1], position=position,
+                      furthest=position, observed_video=tracks[position]['key'])
+    controller.session = session
+    return session
+
+
 def seed_catalog(store):
     track, entry = catalog_track(store, "seed")
     account = store.accounts.upsert_account('Main',None,True)
@@ -103,11 +122,11 @@ def test_current_rank_confidence_belongs_to_the_selected_intensity_axis(store, e
             publish_measured_vibes(store, vibe, {track['key']: value}, now=2)
     if energize is not None:
         with store.conn as conn:
-            recording, version = conn.execute("SELECT recording_id,inputs_version_id FROM recording_vibes "
+            recording, = conn.execute("SELECT recording_id FROM recording_vibes "
                 "WHERE vibe=?", (INTENSITY_ENERGIZE,)).fetchone()
             prediction = conn.execute('INSERT INTO predictions(recording_id,vibe,score,support,kind,'
-                "lineage_complete,policy_version_id) VALUES (?,?,?,.2,'artist',0,?)",
-                (recording, INTENSITY_ENERGIZE, energize, version)).lastrowid
+                "lineage_complete) VALUES (?,?,?,.2,'artist',0)",
+                (recording, INTENSITY_ENERGIZE, energize)).lastrowid
             conn.execute("UPDATE recording_vibes SET source='artist',support=.2,variance=.1,recordings=3,"
                 "prediction_id=?,measurement_id=NULL WHERE recording_id=? AND vibe=?",
                 (prediction, recording, INTENSITY_ENERGIZE))
@@ -161,11 +180,11 @@ def test_live_chill_query_does_not_promote_uncertain_low_scores(store, variance,
     if relax is not None:
         publish_measured_vibes(store, 'relax', {track['key']: relax}, now=2)
     with store.conn as conn:
-        recording, version = conn.execute('SELECT recording_id,inputs_version_id FROM recording_vibes '
+        recording, = conn.execute('SELECT recording_id FROM recording_vibes '
                                           'WHERE vibe=?', (INTENSITY_ENERGIZE,)).fetchone()
         prediction = conn.execute('INSERT INTO predictions(recording_id,vibe,score,support,kind,'
-            "lineage_complete,policy_version_id) VALUES (?,?,.1,.2,'artist',0,?)",
-            (recording, INTENSITY_ENERGIZE, version)).lastrowid
+            "lineage_complete) VALUES (?,?,.1,.2,'artist',0)",
+            (recording, INTENSITY_ENERGIZE)).lastrowid
         conn.execute("UPDATE recording_vibes SET source='artist',support=.2,variance=?,recordings=1,"
                      'prediction_id=?,measurement_id=NULL WHERE recording_id=? AND vibe=?',
                      (variance, prediction, recording, INTENSITY_ENERGIZE))
@@ -509,7 +528,6 @@ def test_discovery_without_metadata_can_receive_a_sample_through_on_air(store, s
 @pytest.mark.parametrize('neighbours', [True, False])
 def test_midpoint_preview_and_append_space_artists_across_prepared_groups(store, monkeypatch, neighbours):
     from yt_playlist.rec.radio_policy import RadioPolicy
-    from yt_playlist.web.radio_state import Phase, Session
 
     local = [catalog_track(store, f'local-{i}', artist='One Band')[0]
              for i in range(48 if neighbours else 12)]
@@ -532,17 +550,9 @@ def test_midpoint_preview_and_append_space_artists_across_prepared_groups(store,
     assert model.prepared_streams
     history = local[:2]
     control_radio_checkpoints(monkeypatch)
-    with radio_controller(monkeypatch, store, tracks) as (controller, remote, *_):
-        remote.ids = [track['video_id'] for track in history]
-        identity = store.accounts.get_master_account().id
-        playlist = store.playlists.upsert_playlist(identity, 'PLSESSION', 'Radio Session', 2, '', 1234)
-        entries = store.tracks.track_ids_for_videos(remote.ids)
-        store.playlists.set_playlist_tracks(playlist, [entries[video] for video in remote.ids])
-        directions = RadioDirections(model, history[0])
-        session = Session(remote, model, identity, 'Radio Session', playlist='PLSESSION', local_id=playlist,
-                          phase=Phase.PLAYING, directions=directions, tracks=history.copy(),
-                          selected=history.copy(), heard=history.copy(), position=1, furthest=1)
-        controller.session = session
+    with radio_controller(monkeypatch, store, tracks) as (controller, *_):
+        session = saved_app_session(controller, model, history, 1)
+        directions = session.directions
         RadioPolicy.update_directions(session.candidate_view(), session.history_view())
         preview = directions.slots[directions.active]['tracks']
         assert len(preview) == DEPTH
@@ -552,19 +562,20 @@ def test_midpoint_preview_and_append_space_artists_across_prepared_groups(store,
             assert all(track['artist'] != 'One Band' for track in preview)
         else:
             assert all(track['artist'] == 'One Band' for track in preview)
-        assert controller._append(session)
-        assert remote.adds == [[preview[0]['video_id']]]
-        assert session.tracks[-1]['video_id'] == preview[0]['video_id']
+        controller.work.start_worker(lambda: controller.recordings.fill_forward(session, session.position),
+                                     worker='radio_session').result(timeout=5)
+        assert [track['key'] for track in session.tracks[2:]] == [track['key'] for track in preview[:2]]
+        assert [entry['recordingKey'] for entry in controller.recordings.entries(session)] == [
+            track['key'] for track in session.tracks]
 
 
 @pytest.mark.parametrize('restored, advancing', [
-    (False, None), (True, None), (False, 'before replace'),
-    (False, 'during readback'), (False, 'explicit song during readback'),
+    (False, None), (True, None), (False, 'before choice'),
+    (False, 'after choice'), (False, 'explicit song'),
 ])
 def test_midpoint_alternative_uses_nearby_artists_before_repeating(store, monkeypatch, restored, advancing):
     from yt_playlist.rec import radio_rotation
     from yt_playlist.rec.radio_policy import RadioPolicy
-    from yt_playlist.web.radio_state import Phase, Session
 
     history = [catalog_track(store, 'heard', 'Downtempo', artist='One Band')[0]]
     next_song = catalog_track(store, 'next', 'Downtempo', artist='Two Bands')[0]
@@ -585,30 +596,20 @@ def test_midpoint_alternative_uses_nearby_artists_before_repeating(store, monkey
     # Only steer which adjacent group the slot starts from. Pool hydration,
     # continuation ranking and playlist writes still run in production code.
     scheduled = [next_song] if advancing else []
-    model.retain(history + scheduled + (narrow[:DEPTH] if restored else []))
+    retained = store.radio_catalog.details([track['video_id'] for track in history + scheduled + narrow[:DEPTH]])
+    model.retain(list(retained.values()))
     monkeypatch.setattr(model, '_track_group_priority',
                         lambda _context, group, _direction: group != membership[narrow[0]['key']])
     monkeypatch.setattr(RadioDirections, '_alternate_roles', lambda _, slots: dict.fromkeys(slots, 'adjacent'))
     control_radio_checkpoints(monkeypatch)
-    with radio_controller(monkeypatch, store, tracks) as (controller, remote, *_):
-        remote.ids = [track['video_id'] for track in history + scheduled]
-        identity = store.accounts.get_master_account().id
-        playlist = store.playlists.upsert_playlist(identity, 'PLSESSION', 'Radio Session', len(remote.ids), '', 1234)
-        store.playlists.set_playlist_tracks(playlist, list(store.tracks.track_ids_for_videos(remote.ids).values()))
-        directions = RadioDirections(model, history[0])
+    with radio_controller(monkeypatch, store, tracks) as (controller, *_):
+        session = saved_app_session(controller, model, history + scheduled, 0)
+        directions = session.directions
         if restored:
-            directions.slots[1] = directions._proposal(narrow[0], narrow[:DEPTH])
+            restored_preview = [retained[track['video_id']] for track in narrow[:DEPTH]]
+            directions.slots[1] = directions._proposal(restored_preview[0], restored_preview)
             directions.decay = {1: 5, 2: 4, 3: 3}
-        session = Session(remote, model, identity, 'Radio Session', playlist='PLSESSION', local_id=playlist,
-                          phase=Phase.PLAYING, directions=directions, tracks=history + scheduled,
-                          selected=history + scheduled, heard=history.copy(), position=0, furthest=0)
-        controller.session = session
-        controller.ctx.bridge.now_playing = {'playlist_ytm_id': 'PLSESSION', 'video_id': 'heard',
-                                             'paused': False, 'duration': 200, 'position': 30}
-        controller.ctx.bridge.now_playing_seen_at = time.monotonic()
-        controller.ctx.bridge.native_ids = remote.ids.copy()
         RadioPolicy.update_directions(session.candidate_view(), session.history_view())
-        controller.listening.observe(session)
         branch = directions.slots[1]
         preview = branch['tracks']
         assert len(preview) == DEPTH
@@ -617,32 +618,26 @@ def test_midpoint_alternative_uses_nearby_artists_before_repeating(store, monkey
         assert preview[0]['artist'] == 'Two Bands'
         assert all(radio_rotation.artist_gap(track, history + preview[:i]) > radio_rotation.ARTIST_GAP
                    for i, track in enumerate(preview))
-        chosen = preview[0]['video_id'] if advancing == 'explicit song during readback' else None
-        assert controller.select(branch['id'], directions.menu_id, chosen)['ok']
-        if advancing == 'before replace':
-            controller.ctx.bridge.now_playing.update(video_id='next')
-            controller.listening.observe(session)
-        elif advancing:
-            read_playlist = remote.get_playlist
-
-            def read_after_transition(playlist, limit=None):
-                monkeypatch.setattr(remote, 'get_playlist', read_playlist)
-                controller.ctx.bridge.now_playing.update(video_id='next')
-                return read_playlist(playlist, limit)
-
-            monkeypatch.setattr(remote, 'get_playlist', read_after_transition)
-        controller.advance(session)
-        assert remote.adds == [[remote.ids[-1]]]
-        assert [track['video_id'] for track in session.tracks] == remote.ids
-        if advancing:
-            assert remote.ids[:2] == ['heard', 'next']
-            if chosen:
-                assert remote.ids[-1] == chosen
-                assert all(track['artist'] != 'Two Bands' for track in session.directions.slots[1]['tracks'][1:])
-            else:
-                assert session.tracks[-1]['artist'] != 'Two Bands'
-        else:
-            assert remote.ids == ['heard', preview[0]['video_id']]
+        if advancing == 'before choice':
+            entry = controller.recordings.entries(session, position=1, count=1)[0]
+            assert controller.rotate_recording(session.episode_id, entry['occurrenceId'])['ok']
+            wait_for_preparation(controller)
+            branch = session.directions.slots[1]
+            assert branch['tracks'][0]['artist'] != 'Two Bands'
+        chosen = branch['tracks'][0]['video_id'] if advancing == 'explicit song' else None
+        result = controller.select(branch['id'], session.directions.menu_id, chosen)
+        assert result['ok']
+        wait_for_preparation(controller)
+        future = session.tracks[session.position + 1:]
+        assert future and future[0]['video_id'] == branch['tracks'][0]['video_id']
+        if advancing == 'after choice':
+            entry = controller.recordings.entries(session, position=session.position + 1, count=1)[0]
+            assert controller.rotate_recording(session.episode_id, entry['occurrenceId'])['ok']
+            wait_for_preparation(controller)
+            future = session.tracks[session.position + 1:]
+        if advancing in ('before choice', 'after choice'):
+            assert all(track['artist'] != 'Two Bands' for track in future)
+        assert controller.ctx.bridge.now_playing is None
 
 
 @pytest.mark.parametrize('energy', [.5, .2])
@@ -735,34 +730,27 @@ def test_midpoint_resume_repairs_uncommitted_fallback_preview(store, monkeypatch
     from yt_playlist.rec.radio_policy import RadioPolicy
     from yt_playlist.rec.radio_restored import RestoredCandidates
     from yt_playlist.web.radio_persistence import encode, restore
-    from yt_playlist.web.radio_state import Phase, Session
 
     local = [catalog_track(store, f'local-{i}', artist='One Band')[0] for i in range(12)]
     others = [catalog_track(store, f'other-{i}')[0] for i in range(12)] if alternatives else []
     publish_bundles(store, {'all': {'wheelhouse': local + others}})
     control_radio_checkpoints(monkeypatch)
-    with radio_controller(monkeypatch, store, local + others) as (controller, remote, *_):
+    with radio_controller(monkeypatch, store, local + others) as (controller, *_):
         committed = local[:3]
         committed_ids = [track['video_id'] for track in committed]
-        remote.ids = committed_ids.copy()
-        identity = store.accounts.get_master_account().id
-        playlist = store.playlists.upsert_playlist(identity, 'PLSESSION', 'Radio Session', 3, '', 1234)
-        entries = store.tracks.track_ids_for_videos(remote.ids)
-        store.playlists.set_playlist_tracks(playlist, [entries[video] for video in remote.ids])
         model = candidates(store, theme=.5)
         try:
-            directions = RadioDirections(model, local[0])
-            directions.slots[0] = directions._proposal(local[0], local[2:2 + DEPTH])
-            session = Session(remote, model, identity, 'Radio Session', playlist='PLSESSION', local_id=playlist,
-                              phase=Phase.PLAYING, directions=directions, tracks=committed.copy(),
-                              selected=committed.copy(), heard=committed[:2], position=1, furthest=1)
+            session = saved_app_session(controller, model, committed, 1)
+            directions = session.directions
+            saved_preview = store.radio_catalog.details([track['video_id'] for track in local[2:2 + DEPTH]])
+            directions.slots[0] = directions._proposal(session.tracks[0], list(saved_preview.values()))
             checkpoint = json.loads(encode(session))
         finally:
             model.close()
 
         restored = RestoredCandidates(store, lambda: 100_000, checkpoint, RadioCandidates)
         try:
-            session = restore(checkpoint, remote, identity, restored)
+            session = restore(checkpoint, None, None, restored)
             controller.session = session
             RadioPolicy.update_directions(session.candidate_view(), session.history_view())
             assert not restored.prepared_streams
@@ -773,10 +761,9 @@ def test_midpoint_resume_repairs_uncommitted_fallback_preview(store, monkeypatch
                 assert len({track['artist'] for track in preview}) == DEPTH
             else:
                 assert {track['artist'] for track in preview} == {'One Band'}
-            assert controller._append(session)
-            assert remote.adds == [[preview[1]['video_id']]]
+            controller.work.start_worker(lambda: controller.recordings.fill_forward(session, session.position),
+                                         worker='radio_session').result(timeout=5)
             assert [track['video_id'] for track in session.tracks[:3]] == committed_ids
-            assert remote.ids[:3] == committed_ids
             assert session.tracks[-1]['video_id'] == preview[1]['video_id']
         finally:
             restored.close()
@@ -799,12 +786,13 @@ def test_tuning_finds_latest_live_radio_offer_by_recording_identity(store):
                  (50, 'home', other['key'], 'live'),
              ]])
     statements = []
-    store.conn.set_trace_callback(statements.append)
-    try:
-        ranks = store.radio_catalog.tuning_ranks(1, 'radio', 'membership', fresh_surface='home',
-                                                pinned_genre='downtempo')
-    finally:
-        store.conn.set_trace_callback(None)
+    with store.read_view() as reader:
+        reader.conn.set_trace_callback(statements.append)
+        try:
+            ranks = reader.radio_catalog.tuning_ranks(1, 'radio', 'membership', fresh_surface='home',
+                                                     pinned_genre='downtempo')
+        finally:
+            reader.conn.set_trace_callback(None)
     assert {row['key']: row['last_offered'] for row in ranks} == {offered['key']: 20, other['key']: None}
     query, = (sql for sql in statements if 'offered AS' in sql)
     plan = [row[3] for row in store.conn.execute('EXPLAIN QUERY PLAN ' + query)]

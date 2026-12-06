@@ -80,7 +80,7 @@ def audit(database, *, limit=1024):
         'all_six_available': complete, 'failures': dict(failures),
         'unavailable': dict(unavailable), 'scores': distributions,
         'intensity': {'count': len(intense), 'median': median(intense) if intense else None},
-        'artifacts': {vibe: module.identity() for vibe, module in audio_vibe_specialists.SPECIALISTS},
+        'artifacts': {vibe: model['sha256'] for vibe, _mode, model, _score in captured.specialists},
         'examples': examples,
         'scope': 'Read-only captured excerpts; compatibility and coverage, not taste or calibration.'}
 

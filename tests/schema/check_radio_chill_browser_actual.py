@@ -169,7 +169,7 @@ def test_actual_chill_tuning_and_visible_song_selection(page, monkeypatch):
                     for slot in radio.session.directions.slots:
                         for track in slot['tracks']:
                             scores = [dict(r) for r in store.conn.execute('''
-                                SELECT v.vibe,v.score,v.source,v.support FROM vibe_recording_fits v
+                                SELECT v.vibe,v.score,v.source,v.support FROM recording_vibes v
                                 JOIN recordings r ON r.id=v.recording_id
                                 WHERE r.identity_key=? AND v.vibe IN ('energize','release')''', (track['key'],))]
                             observed['raw_scores'].append({'key': track['key'], 'scores': scores})

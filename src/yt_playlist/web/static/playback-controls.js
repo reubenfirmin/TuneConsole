@@ -133,7 +133,7 @@ async function tcPlayMusic(request, album = null, endpoint = '/api/music/play') 
     body: JSON.stringify(request),
   });
   const result = await response.json();
-  if (!response.ok || result.status !== 'playing') throw new Error('Playback was not confirmed');
+  if (!response.ok || !['playing', 'dispatched'].includes(result.status)) throw new Error('Playback dispatch failed');
   if (listening && requestId === window.tcPlaybackRequestSequence) {
     window.dispatchEvent(new CustomEvent('album-play-started', {detail: listening}));
   }

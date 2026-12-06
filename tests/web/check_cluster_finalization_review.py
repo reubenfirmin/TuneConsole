@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from yt_playlist.core.store import Store
-from yt_playlist.core.worker_coordinator import require_compute_phase
+from yt_playlist.core.worker_coordinator import BACKGROUND, require_compute_phase
 from yt_playlist.library import cluster_composition
 from yt_playlist.web.app import create_app
 
@@ -92,7 +92,7 @@ def test_normal_cluster_scans_retain_served_results_with_scope_and_missing_evide
             assert result['key'] == keys[label] and result['title'] == label
             assert result['artist'] == f'{label} artist'
         assert work.wait(5), 'Cluster scans and their capture projection did not drain'
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         facts, _ = store.rec_ledger.scorecard_inputs(999., 1001.)
         cluster_facts = [row for row in facts if row['surface'] == 'clusters']
         errors = [(row.getMessage(), ''.join(traceback.format_exception(*row.exc_info)))

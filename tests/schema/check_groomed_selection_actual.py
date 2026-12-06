@@ -130,7 +130,7 @@ def test_actual_on_air_previews_append_and_resume_use_groomed_groups(groomed_cat
     from tests.schema.check_radio_chill_review_actual import _wait_for_menu
 
     store, keys, memberships, report = groomed_catalog
-    report['entry_points'] = ['/radio/start', '/radio/playing', '/radio/select',
+    report['entry_points'] = ['/radio/start', '/radio/rotate', '/radio/select',
         '/radio/continue', '/radio/resume']
     at = report['managed_library']['created_at']
     assert set(keys.values()).issubset(row['key'] for row in store.rec_query.library_songs())
@@ -152,7 +152,7 @@ def test_actual_on_air_previews_append_and_resume_use_groomed_groups(groomed_cat
         current, = started['entries']
         assert current['recordingId'] == 558
         episode, playlist_id = started['episode_id'], started['local_id']
-        post('/radio/playing', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
+        post('/radio/rotate', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
         menu = _wait_for_menu(client, radio, report, 'groomed start', filename='groomed-served-selection.json')
         report['initial_menu'] = menu
         for branch in menu['directions']:
@@ -165,7 +165,7 @@ def test_actual_on_air_previews_append_and_resume_use_groomed_groups(groomed_cat
         for _ in selected['tracks']:
             reply = post('/radio/continue', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
             current, = reply['entries']
-            post('/radio/playing', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
+            post('/radio/rotate', {'episode_id': episode, 'occurrence_id': current['occurrenceId']})
             _wait_for_menu(client, radio, report, 'groomed continuation', filename='groomed-served-selection.json')
             report['served'].append(current)
             _unique_songs(radio.session.heard, memberships)
@@ -192,9 +192,9 @@ def test_actual_on_air_previews_append_and_resume_use_groomed_groups(groomed_cat
             following = client.post('/radio/continue', json={
                 'episode_id': episode, 'occurrence_id': current['occurrenceId']})
             assert following.status_code == 200 and following.json().get('ok'), following.text
-            acknowledged = client.post('/radio/playing', json={
+            rotated = client.post('/radio/rotate', json={
                 'episode_id': episode, 'occurrence_id': following.json()['entries'][0]['occurrenceId']})
-            assert acknowledged.status_code == 200 and acknowledged.json().get('ok'), acknowledged.text
+            assert rotated.status_code == 200 and rotated.json().get('ok'), rotated.text
             _unique_songs(app.state.ctx.radio.session.heard, memberships)
             report['resumed'] = resumed.json()
             report['after_reopen_continuation'] = following.json()

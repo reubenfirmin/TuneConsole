@@ -1,9 +1,12 @@
-"""Seed playback must precede recommendation preparation and tail publication."""
+"""Known seeds dispatch without preparation or provider feedback gates."""
 from fastapi.testclient import TestClient
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import pytest
 import shutil
 import subprocess
+from threading import Event
+import time
 from types import SimpleNamespace
 
 from tests.test_playlist_mirroring import MirrorClient
@@ -46,8 +49,8 @@ def test_seed_source_endpoint_cannot_prepare_a_session_or_mirror(store, monkeypa
         assert store.playlists.repository.list_device_playlists() == before
 
 
-@pytest.mark.parametrize('seed_started', [False, True])
-def test_the_seeds_new_listen_cannot_invalidate_its_session_setup(store, seed_started):
+@pytest.mark.parametrize('seed_dispatched', [False, True])
+def test_the_seeds_new_listen_cannot_invalidate_its_session_setup(store, seed_dispatched):
     from tests.home_fixture_support import returning_listener
 
     returning_listener(store, 'radio')
@@ -62,20 +65,21 @@ def test_the_seeds_new_listen_cannot_invalidate_its_session_setup(store, seed_st
                                         source_timezone='UTC', context_choice=True)
         request = {'recording_key': seed['key'], 'menu_id': 'clicked-offer'}
         assert client.post('/radio/seed', json=request).json()['ok']
-        # Actual output is deliberately first. Its listen may be saved before
-        # session setup finishes, taking this offer past the suggestion limit.
+        # A concurrent listen can arrive after explicit seed selection and
+        # before setup. The app request ID preserves that admitted selection;
+        # it does not claim actual output or wait for a provider response.
         store.history.record_play_event(account, seed['key'], seed['video_id'], now - 1,
                                         source_timezone='UTC', context_choice=True)
-        if seed_started:
+        if seed_dispatched:
             request['seed_playback_id'] = 'a' * 32
         result = client.post('/radio/start', json=request).json()
-        assert result['ok'] is seed_started
-        assert (radio.session is not None) is seed_started
+        assert result['ok'] is seed_dispatched
+        assert (radio.session is not None) is seed_dispatched
 
 
 @pytest.mark.parametrize('source', ['youtube', 'local'])
-@pytest.mark.parametrize('interruption', ['none', 'source_lookup', 'session_save', 'failed_output'])
-def test_shared_player_requires_real_seed_output_before_session_work_and_never_replays_it(source, interruption):
+@pytest.mark.parametrize('interruption', ['none', 'source_lookup', 'session_save', 'failed_dispatch', 'lost_response'])
+def test_shared_player_dispatches_before_independent_session_work_and_never_replays_it(source, interruption):
     node = shutil.which('node')
     if not node:
         pytest.skip('Node.js is required to exercise the shared player')
@@ -89,8 +93,9 @@ class CustomEvent extends Event { constructor(type, options) {super(type); this.
 const seed = {source, recordingId: 7, recordingKey: 'recording:7', title: 'Known seed',
   ...(source === 'youtube' ? {videoId: 'known-video'} : {mediaUrl: '/local-audio/known-file'})};
 const saved = {...seed, playlistId: 42, occurrenceId: 17, radio: {episode_id: 'episode'}};
-let confirmOutput, finishSession, finishLookup, starts = 0, stops = 0, work = 0, reports = 0,
-  sessionStops = 0, playing = false;
+let finishSession, finishLookup, starts = 0, stops = 0, work = 0, reads = 0,
+  sessionStops = 0, playing = false, prepared = false;
+const completed = () => ({ok: true, active: true, episode_id: 'episode', local_id: 42, entries: [saved]});
 const reply = value => ({ok: true, json: async () => value});
 const fetch = async (path, options) => {
   if (path === '/radio/seed') return interruption === 'source_lookup'
@@ -98,14 +103,18 @@ const fetch = async (path, options) => {
     : reply({ok: true, entry: seed});
   if (path === '/radio/status') return reply({active: false});
   if (path === '/radio/start') {
-    assert(playing, 'session/version/provider preparation started before actual audio');
+    assert.equal(starts, 1, 'session preparation must follow source dispatch');
+    assert.equal(playing, source === 'local', 'YouTube has supplied no playback observations');
     assert.equal(JSON.parse(options.body).recording_key, seed.recordingKey);
     assert.equal(typeof JSON.parse(options.body).seed_playback_id, 'string');
     work++;
-    return new Promise(resolve => {finishSession = () => resolve(reply({ok: true, episode_id: 'episode',
-      local_id: 42, entries: [saved]}));});
+    if (interruption === 'lost_response') throw Error('Lost start response');
+    return new Promise(resolve => {finishSession = () => {prepared = true; resolve(reply(completed()));};});
   }
-  if (path === '/radio/playing') {reports++; return reply({ok: true});}
+  if (path === '/radio/launch/launch') {
+    reads++;
+    return reply(prepared ? {launch_id: 'launch', pending: false, ...completed()} : {launch_id: 'launch', pending: true});
+  }
   if (path === '/radio/stop') {sessionStops++; return reply({ok: true});}
   if (path === '/commands/local-playback') return reply({ok: true});
   throw Error('Unexpected pre-playback work: ' + path);
@@ -116,9 +125,9 @@ vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.
 const adapter = {
   async start() {
     starts++;
-    if (interruption === 'failed_output') throw Error('Output never started');
-    await new Promise(resolve => {confirmOutput = () => {playing = true; resolve();};});
-    return {playbackId: source === 'youtube' ? 'a'.repeat(32) : undefined};
+    if (interruption === 'failed_dispatch') throw Error('Dispatch was rejected');
+    playing = source === 'local';
+    return {playbackId: source === 'youtube' ? 'a'.repeat(32) : undefined, pending: source === 'youtube'};
   },
   async stop() {stops++; playing = false;},
   async pauseIfPlaying() {},
@@ -129,8 +138,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   const launch = controller.startRadio({recording_key: seed.recordingKey, launch_id: 'launch'});
   await flush();
   const chooseNewer = async () => {
-    const newer = controller.play([{...seed, recordingId: 8, title: 'Newer choice'}]);
-    await flush(); confirmOutput(); await newer;
+    await controller.play([{...seed, recordingId: 8, title: 'Newer choice'}]);
   };
   if (interruption === 'source_lookup') {
     await chooseNewer();
@@ -141,38 +149,40 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
     return;
   }
   assert.equal(starts, 1);
-  assert.equal(work, 0, 'navigation/start dispatch alone is not a playing acknowledgement');
-  assert.equal(reports, 0);
-  if (interruption === 'failed_output') {
+  if (interruption === 'failed_dispatch') {
     assert.equal((await launch).ok, false);
     assert.equal(work, 0, 'a failed dispatch must never start session preparation');
     return;
   }
-  confirmOutput(); await flush();
-  assert(playing && work === 1);
+  assert.equal(work, 1, 'preparation cannot wait for YouTube output or a command completion');
+  if (interruption === 'lost_response') {
+    assert.equal((await launch).pending, true);
+    assert.equal(controller.state().entry.occurrenceId, undefined);
+    prepared = true;
+    assert.equal((await controller.reconcileRadioLaunch('launch')).ok, true);
+  } else {
   assert.equal(controller.state().entry.occurrenceId, undefined);
-  assert.equal(controller.state().paused, false, 'slow session setup cannot hold audio');
+  assert.equal(controller.state().paused, source === 'youtube');
   if (interruption === 'session_save') {
     await chooseNewer(); finishSession();
     assert.equal((await launch).ok, false);
     assert.equal(sessionStops, 1, 'the superseded session must be stopped without touching newer audio');
     assert.equal(controller.state().entry.recordingId, 8);
-    assert.equal(reports, 0, 'a late setup response must not attach to the newer recording');
     return;
   }
   finishSession();
   assert.equal((await launch).ok, true);
+  }
   assert.equal(starts, 1, 'attaching the saved occurrence must not replay the seed');
   assert.equal(stops, 0);
   assert.equal(controller.state().entry.occurrenceId, 17);
   assert.equal(controller.state().entry.radio.episode_id, 'episode');
-  assert.equal(reports, 1);
-  // A lost setup response is retried against the same sounding request.
-  const retry = controller.startRadio({recording_key: seed.recordingKey, launch_id: 'launch'});
-  await flush(); finishSession(); await retry;
+  // A repeated request reconciles its existing application job read-only.
+  assert.equal((await controller.startRadio({recording_key: seed.recordingKey, launch_id: 'launch'})).ok, true);
   assert.equal(starts, 1);
   assert.equal(stops, 0);
-  assert.equal(reports, 1, 'the same output cannot acquire a second listening/report identity');
+  assert.equal(work, 1);
+  assert(reads > 0);
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """
     result = subprocess.run([node, '-e', script, source, interruption], cwd=Path(__file__).resolve().parents[1],
@@ -180,7 +190,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_seed_does_not_load_or_rank_recommendations_before_playback(store, monkeypatch):
+def test_seed_preparation_runs_independently_without_any_playing_report(store, monkeypatch):
     from yt_playlist.web import radio_recording_playback
 
     for index in range(8):
@@ -192,23 +202,92 @@ def test_seed_does_not_load_or_rank_recommendations_before_playback(store, monke
         seed = store.radio_catalog.starter_library_tracks(600)[0]
         load = radio_recording_playback.RadioCandidates
         positions = []
+        loaded, release = Event(), Event()
 
         def observed_load(*args, **kwargs):
             positions.append(radio.session.position if radio.session else -1)
+            loaded.set()
+            assert release.wait(5), 'Test did not release recommendation preparation'
             return load(*args, **kwargs)
 
         monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', observed_load)
-        started = radio.start(recording_key=seed['key'])
-        assert started['ok'] and radio.work.wait(10)
-        assert positions == [], 'recommendation inputs loaded before the seed played'
-        assert len(store.playlists.device_playlist(started['local_id'])['entries']) == 1
-        assert radio.session.heard == []
-        first, = started['entries']
-        assert radio.recording_transition(started['episode_id'], first['occurrenceId'])['ok']
-        assert radio.work.wait(10)
-        assert positions == [0]
+        try:
+            started = radio.start(recording_key=seed['key'], seed_playback_id='b' * 32)
+            assert started['ok']
+            assert loaded.wait(5), 'Initial preparation waited for a playing report'
+            assert positions == [-1]
+            assert len(store.playlists.device_playlist(started['local_id'])['entries']) == 1
+            assert radio.session.heard == []
+            assert radio.ctx.bridge.now_playing is None
+        finally:
+            release.set()
+        # Inspect actual completed outputs, not a provider report or an idle
+        # snapshot taken before the independent jobs have published their work.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if (len(store.playlists.device_playlist(started['local_id'])['entries']) == 3
+                    and all(branch['tracks'] for branch in radio.status()['directions'])):
+                break
+            time.sleep(.01)
+        assert positions == [-1]
         assert len(store.playlists.device_playlist(started['local_id'])['entries']) == 3
         assert all(branch['tracks'] for branch in radio.status()['directions'])
+
+
+def test_shutdown_unwinds_running_radio_iterator_before_store_closure(store, monkeypatch):
+    from yt_playlist.core.activity import check_stopping, WorkClosing
+
+    entered, release, cancelled, closed = Event(), Event(), Event(), Event()
+    app = create_app(store, dict, background_work=False)
+    client = TestClient(app, base_url='http://localhost')
+    client.__enter__()
+    ctx = app.state.ctx
+    radio = ctx.radio
+    stop_workers = radio.stop_workers
+
+    def observe_stop():
+        stop_workers()
+        cancelled.set()
+
+    def steps():
+        try:
+            entered.set()
+            assert release.wait(5), 'Test did not release the running iterator'
+            try:
+                check_stopping()
+            except WorkClosing:
+                return
+            pytest.fail('Shutdown did not cancel the admitted radio turn')
+            yield 0
+        finally:
+            # This cleanup still needs its admitted reader. Shutdown must join
+            # it before the caller is allowed to release the Store.
+            assert store.conn.execute('SELECT 1').fetchone()[0] == 1
+            closed.set()
+
+    monkeypatch.setattr(radio, 'stop_workers', observe_stop)
+    iterator = steps()
+    radio._schedule_steps('radio-shutdown-test', iterator)
+    try:
+        assert entered.wait(3)
+        with ThreadPoolExecutor(1) as pool:
+            shutting_down = pool.submit(client.__exit__, None, None, None)
+            try:
+                assert cancelled.wait(3), 'Shutdown waited for the blocked reader before cancellation'
+                assert not shutting_down.done()
+                assert not closed.is_set()
+            finally:
+                release.set()
+            shutting_down.result(5)
+        assert closed.is_set() and iterator.gi_frame is None
+        assert not radio._background_steps and not ctx.work.active
+        assert ctx.work.coordinator.join(1)
+        assert store.conn.execute('SELECT 1').fetchone()[0] == 1
+    finally:
+        release.set()
+        if ctx.work.closing_reason != 'shutdown':
+            client.__exit__(None, None, None)
+        client.close()
 
 
 def test_new_seed_mirror_creates_its_song_and_reads_back_once(store, monkeypatch):

@@ -82,6 +82,63 @@ def test_collection_albums_aggregates_plays_and_playlists(store):
     assert alb["artist"] == "Artist" and alb["songs"] == 1 and alb["n_pls"] == 2 and alb["plays"] == 1
 
 
+def test_collection_albums_counts_every_song_on_the_album(store):
+    from yt_playlist.library.album_catalog import remember_album
+
+    iid = store.accounts.upsert_account('main', None, True)
+    playlist = store.playlists.upsert_playlist(iid, 'P1', 'One', 0, 'h', 0)
+    kept = store.tracks.upsert_track('a', 'A', 'Artist', 'Album', 100, album_browse_id='release')
+    remember_album(store, 'release', {'title': 'Album', 'artists': [{'name': 'Artist'}], 'trackCount': 3,
+        'tracks': [{'videoId': video, 'title': video.upper()} for video in ('a', 'b', 'c')]})
+    store.playlists.set_playlist_tracks(playlist, [kept])
+    store.history.record_history_plays(iid, 1.0, ['b|artist'], source_timezone='UTC')
+
+    for playable_only in (False, True):
+        [album] = store.collection.collection_albums(playable_only=playable_only)
+        assert (album['songs'], album['plays'], album['n_pls']) == (3, 1, 1)
+
+
+def test_collection_albums_local_file_list_does_not_replace_the_albums_songs(store):
+    owned = store.tracks.upsert_track('a', 'A', 'Artist', 'Album', 100, album_browse_id='release')
+    for video in ('b', 'c'):
+        store.tracks.upsert_track(video, video.upper(), 'Artist', 'Album', 100, album_browse_id='release')
+    album = store.collection.album_id('release')
+    with store.conn:
+        store.conn.execute("INSERT INTO album_provider_ids(album_id,provider,provider_id,is_primary) "
+                           "VALUES (?,'local','local-album',1)", (album,))
+    from yt_playlist.repos import album_tracklists
+
+    with store.conn:
+        listing = album_tracklists.begin(store.conn, album, 'local-album', provider='local',
+                                         expected_count=1, fetched_at=1.0)
+        album_tracklists.occurrence(store.conn, listing, entry_id=owned, position=0)
+        album_tracklists.finish(store.conn, listing, complete=True)
+    with store.conn:
+        assert store.conn.execute('SELECT current_tracklist_id FROM albums WHERE id=?', (album,)).fetchone()[0]
+
+    [row] = store.collection.collection_albums()
+    assert (row['album'], row['songs']) == ('Album', 3)
+
+
+def test_collection_albums_composes_artwork_unique_playlists_credits_and_listening_order(store):
+    iid = store.accounts.upsert_account('main', None, True)
+    first = store.playlists.upsert_playlist(iid, 'P1', 'One', 0, 'h', 0)
+    second = store.playlists.upsert_playlist(iid, 'P2', 'Two', 0, 'h', 0)
+    quiet = store.tracks.upsert_track('a', 'A', 'Artist', 'Quiet', 100, album_browse_id='B1')
+    cover = store.tracks.upsert_track('b', 'B', 'Artist', 'Quiet', 100, album_browse_id='B1',
+                                      thumbnail='/cover')
+    heard = store.tracks.upsert_track('c', 'C', 'Artist', 'Heard', 100, album_browse_id='B2')
+    store.playlists.set_playlist_tracks(first, [quiet, cover, heard])
+    store.playlists.set_playlist_tracks(second, [cover])
+    store.history.record_history_plays(iid, 1.0, ['c|artist'], source_timezone='UTC')
+
+    albums = store.collection.collection_albums()
+    assert [(a['browse'], a['songs'], a['plays'], a['n_pls'], a['thumb']) for a in albums] == [
+        ('B2', 1, 1, 1, None), ('B1', 2, 0, 2, '/cover')]
+    artist = store.artists.resolve('Artist')
+    assert all([credit['artist_id'] for credit in a['artist_credits']] == [artist] for a in albums)
+
+
 def test_legacy_album_label_is_not_counted_as_another_release(store):
     from yt_playlist.repos import album_tracklists
 
@@ -91,11 +148,11 @@ def test_legacy_album_label_is_not_counted_as_another_release(store):
     store.playlists.set_playlist_tracks(playlist, [entry])
     # Reproduce a historical refresh that created a second title-only album for
     # an exact video already attached to the identified release.
+    artist_id = store.artists.resolve('Artist')
     with store.conn:
         legacy = store.conn.execute(
             'INSERT INTO albums(title,artist,metadata_rank) VALUES (?,?,0)', ('Release', 'Artist')).lastrowid
-        store.conn.execute('INSERT INTO album_artists VALUES (?,0,?,?)',
-                           (legacy, store.artists.resolve('Artist'), 'Artist'))
+        store.conn.execute('INSERT INTO album_artists VALUES (?,0,?,?)', (legacy, artist_id, 'Artist'))
         album_tracklists.associate(store.conn, legacy, entry, 'youtube')
     album, = store.collection.artist_albums('Artist')
     assert (album['browse'], album['songs'], album['n_pls'], album['saved']) == ('B1', 1, 1, False)

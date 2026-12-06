@@ -51,6 +51,7 @@ class CollectionProgress:
     byte_size: int = 0
     pending: bool = False
     blocked: bool = False
+    removed_ids: tuple[int, ...] = ()
 
 
 class OrphanCollector:
@@ -68,8 +69,9 @@ class OrphanCollector:
         self.batch = None
         self._batch_entries = 0
         self.removed = self.byte_size = 0
+        self.removed_ids = []
         self._collecting = False
-        self._batch_limit = 128
+        self._batch_limit = 256
 
     def close(self):
         self.paths.close()
@@ -77,8 +79,8 @@ class OrphanCollector:
         self._batch_entries = 0
 
     @contextmanager
-    def candidates(self, *, limit=128):
-        if not 1 <= limit <= 128:
+    def candidates(self, *, limit=256):
+        if not 1 <= limit <= 512:
             raise ValueError('Invalid prepared output collection batch')
         self._batch_limit = limit
         if self.batch is None:
@@ -100,29 +102,35 @@ class OrphanCollector:
                 self._collecting = False
                 unlock()
 
-    def remove_unowned(self, owned):
+    def remove_unowned(self, owned, *, now=None):
         if not self._batch_entries:
             self.close()
             return CollectionProgress()
         if not self._collecting:
             raise RuntimeError('Prepared output collection requires its file protection')
+        cutoff = (time.time() if now is None else now) - file_collection.ORPHAN_GRACE_SECONDS
         changed = set()
         try:
             for path in self.batch:
                 check_cancellable_work()
                 if str(path) not in owned:
                     try:
+                        identity = record_id(path)
+                        if identity is not None and path.stat().st_mtime > cutoff:
+                            continue
                         info = fao.read(path).info
-                        if record_id(path) is not None and info.ctime_ns / 1e9 > time.time() - 30 * 86400:
+                        if identity is not None and info.mtime_ns / 1e9 > cutoff:
                             continue
                         length = info.compressed_bytes
-                        if not fao.delete(path, missing_ok=True):
+                        if not fao.delete(path, expected=info.identity, missing_ok=True):
                             continue
-                    except FileNotFoundError:
+                    except (FileNotFoundError, fao.FileChanged):
                         continue
                     changed.add(path.parent)
                     self.removed += 1
                     self.byte_size += length
+                    if identity is not None:
+                        self.removed_ids.append(identity)
         finally:
             for parent in changed:
                 _sync_directory(parent)
@@ -132,8 +140,10 @@ class OrphanCollector:
         pending = checked == self._batch_limit
         if not pending:
             self.close()
-        progress = CollectionProgress(checked, self.removed, self.byte_size, pending)
+        removed_ids = tuple(self.removed_ids)
+        progress = CollectionProgress(checked, self.removed, self.byte_size, pending, removed_ids=removed_ids)
         self.removed = self.byte_size = 0
+        self.removed_ids = []
         return progress
 
     def step(self, conn, *, limit=128):

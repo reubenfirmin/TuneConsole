@@ -12,13 +12,10 @@ from yt_playlist.core.worker_coordinator import finalizer
 def apply(store, row):
     if row['kind'] == 'album_catalog':
         return _album_catalog(store, row['body']['data'])
-    return _apply(store, row)
-
-
-@finalizer
-def _apply(store, row):
     kind, now = row['kind'], row['observed_at']
     data = row['body']['data']
+    if kind == 'album_notes':
+        return store.album_notes.request(data['albums'], now, visible=data['visible'])
     if kind == 'choice_offer':
         from yt_playlist.core.evidence_ledger import EvidenceBudgetExceeded
         from yt_playlist.rec.choice_evidence import _issue, maintain_storage
@@ -32,8 +29,7 @@ def _apply(store, row):
             maintain_storage(store, now, required_bytes=exc.required_bytes)
             result = _issue(store, record, data['context'], reuse=data['reuse'])
         if data.get('window') is not None:
-            store.rec_proposals.put_proposals('choice_window:' + record['format'],
-                {'opportunity_id': record['id'], 'window': data['window']}, now)
+            _record_window(store, record, data['window'], now)
         return result
     if kind == 'choice_response':
         from yt_playlist.library.choice_composition import responses
@@ -41,6 +37,19 @@ def _apply(store, row):
         if result is None:
             raise RuntimeError('Listening response awaits its opportunity')
         return result
+    return _apply(store, row)
+
+
+@finalizer
+def _record_window(store, record, window, now):
+    store.rec_proposals.put_proposals('choice_window:' + record['format'],
+        {'opportunity_id': record['id'], 'window': window}, now)
+
+
+@finalizer
+def _apply(store, row):
+    kind, now = row['kind'], row['observed_at']
+    data = row['body']['data']
     if kind == 'editorial':
         return store.listening_analytics.record_impressions(data['signatures'], now)
     if kind == 'story':
@@ -62,8 +71,6 @@ def _apply(store, row):
         return store.player_events.record_player_event(*args, capture_id=row['capture_id'])
     if kind == 'duration':
         return store.tracks.learn_youtube_duration(data['video_id'], data['duration'], now=now)
-    if kind == 'album_notes':
-        return store.album_notes.request(data['albums'], now, visible=data['visible'])
     if kind == 'local_listen':
         captured = dict(data)
         recording = captured.pop('recording_id')
@@ -71,7 +78,7 @@ def _apply(store, row):
         # reinterpret it after a file was removed or reassociated in the UI.
         if store.tracks.recording_for_source(data['media_id']) != store.tracks.resolve_recording(recording):
             return False
-        return store.history.record_local_listen(played_at=now, **captured)
+        return store.history.record_local_listen(played_at=now, publish_progress=False, **captured)
     if kind == 'local_rating':
         from yt_playlist.library import command_hooks, rating_projection
         repository = store.tracks.repository

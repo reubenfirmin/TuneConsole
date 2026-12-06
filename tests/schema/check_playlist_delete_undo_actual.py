@@ -11,7 +11,7 @@ from yt_playlist.core.store import Store
 from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
 
 
-def test_actual_mixed_and_unmirrored_delete_undo(monkeypatch):
+def test_actual_mixed_and_unmirrored_delete_undo(monkeypatch, tmp_path):
     path = managed_database()
     assert path is not None
     monkeypatch.setattr(updatecheck, '_raw_version', lambda: '0.1.21.dev0')
@@ -19,7 +19,18 @@ def test_actual_mixed_and_unmirrored_delete_undo(monkeypatch):
     store = Store(path)
     with closing(store.conn):
         store.init_schema()
-        recordings, sources = recording_cases(store)
+        controlled_audio = False
+        try:
+            recordings, sources = recording_cases(store)
+        except AssertionError as exc:
+            if str(exc) != 'Actual-library check requires playable local-only and YouTube-only recordings':
+                raise
+            # A valid library need not contain a playable local file. Register
+            # explicit test audio only in this disposable library snapshot.
+            from tests.test_local_source_storage import snapshot
+            store.tracks.publish_local_music(snapshot(tmp_path), 1)
+            controlled_audio = True
+            recordings, sources = recording_cases(store)
         local, dual, youtube = recordings
         account = store.accounts.get_accounts()[0].id
         for mirrored in (False, True):
@@ -54,6 +65,7 @@ def test_actual_mixed_and_unmirrored_delete_undo(monkeypatch):
             assert choices(restored) == expected
             restored_ids.append((restored, expected))
             evidence.append({'mirrored': mirrored, 'playlist': restored, 'choices': expected,
+                             'controlled_local_audio': controlled_audio,
                              'controlled_remote_creates': provider.creations})
         assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 

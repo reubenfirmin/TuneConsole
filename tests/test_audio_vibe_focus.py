@@ -162,18 +162,17 @@ def test_provenance_input_bounds_and_disabled_shared(monkeypatch):
     assert set(predictor.predict(rows)['suitability']) == set(shared.LABELS)
 
 
-def test_default_active_local_override_and_identity(monkeypatch):
+def test_default_active_and_local_override(monkeypatch):
     monkeypatch.delenv(focus.MODE_KEY)
     monkeypatch.delenv(focus.ENVIRONMENT_KEY)
     assert focus.mode() == 'active'
     assert focus.configured_path() == str(focus.DEFAULT_PATH)
-    active = vibe_preparation.version()
     features.LOCAL_ENV.write_text(focus.MODE_KEY + '=off\n')
-    assert focus.mode() == 'off' and vibe_preparation.version() != active
+    assert focus.mode() == 'off'
     monkeypatch.setenv(focus.MODE_KEY, 'active')
-    assert vibe_preparation.version() == active
+    assert focus.mode() == 'active'
     features.LOCAL_ENV.write_text(focus.ENVIRONMENT_KEY + '=\n')
-    assert focus.configured_path() is None and vibe_preparation.version() != active
+    assert focus.configured_path() is None
 
 
 def test_missing_metadata_uses_direct_measured_focus(store):
@@ -208,11 +207,11 @@ def test_refresh_partial_captures_propagation_continuing_updates_and_rollback(sp
     profiles = musical_character.load(store, keys)
     monkeypatch.setenv(focus.ENVIRONMENT_KEY, str(controlled(tmp_path)))
     monkeypatch.setenv(focus.MODE_KEY, 'active')
+    store._next_vibe_groom_at = 0
     statements = []
     store.conn.set_trace_callback(statements.append)
     drain(store, batch=1).close()
     active = musical_character.load(store, keys)
-    active_stamp = vibe_preparation.version()
     assert fits(store, own)[focus.VIBE]['score'] == pytest.approx(.9)
     assert fits(store, own)[focus.VIBE]['source'] == 'audio_measurement'
     assert fits(store, own)[focus.VIBE]['support'] == 1
@@ -220,23 +219,16 @@ def test_refresh_partial_captures_propagation_continuing_updates_and_rollback(sp
     assert estimate['source'] == 'artist_genre' and estimate['recordings'] == 1
     assert estimate['score'] > .5
     assert focus.VIBE not in fits(store, unrelated)
-    assert active[own]['vibes']['inputs_version'] == active_stamp
-    assert active_stamp != profiles[own]['vibes']['inputs_version']
     for key in keys:
         after = fits(store, key)
         assert scored_fits(after, exclude=(focus.VIBE,)) == scored_fits(before[key])
         current = active[key].get('vibes', {}).get('intensity_fits', {})
         previous = profiles[key].get('vibes', {}).get('intensity_fits', {})
-        # Focus changes the preparation identity while leaving both intensity
-        # channels' evidence unchanged.
-        assert current.keys() == previous.keys()
-        for channel, fit in current.items():
-            assert {k: v for k, v in fit.items() if k != 'inputs_version'} == {
-                k: v for k, v in previous[channel].items() if k != 'inputs_version'}
+        assert current == previous
         expected = {own: .9, neighbour: .5 + (.9 - .5) / 3, unrelated: None}[key]
         assert home_vibe.affinity({'key': key}, focus.VIBE, active) == pytest.approx(expected)
     controlled(tmp_path, (.2, .4))
-    assert vibe_preparation.version() != active_stamp
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert fits(store, own)[focus.VIBE]['score'] == pytest.approx(.3)
     assert fits(store, neighbour)[focus.VIBE]['score'] < estimate['score']
@@ -247,6 +239,8 @@ def test_refresh_partial_captures_propagation_continuing_updates_and_rollback(sp
     assert focus.VIBE not in fits(store, unrelated)
     history = {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     monkeypatch.setenv(focus.MODE_KEY, 'off')
+    store._next_vibe_groom_at = 0
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert history <= {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     restored = musical_character.load(store, keys)

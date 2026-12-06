@@ -6,7 +6,7 @@ import threading
 import pytest
 
 from yt_playlist.core.worker_coordinator import (
-    Again, EVIDENCE, URGENT, WorkerCoordinator, dispatch_finalizer, finalize,
+    Again, EVIDENCE, INTERACTIVE, URGENT, WorkerCoordinator, dispatch_finalizer, finalize,
 )
 
 
@@ -97,6 +97,122 @@ def test_named_wake_coalesces_and_advances_due_time(coordinator):
     assert seen == ['run']
 
 
+def test_finalizer_repeat_returns_to_reader_without_replaying_publication(coordinator):
+    calculations, publications = [], []
+    completed = threading.Event()
+
+    def publish(number):
+        publications.append(number)
+        return Again(0) if number == 1 and publications.count(1) == 1 else None
+
+    def calculate():
+        number = len(calculations) + 1
+        calculations.append(number)
+        result = finalize(publish, number)
+        if number == 2:
+            completed.set()
+        return result
+
+    coordinator.submit(calculate, key='iterative calculation').result(5)
+    assert completed.wait(5)
+    assert calculations == [1, 2]
+    assert publications == [1, 2]
+
+
+def test_named_parallel_wake_waits_for_its_running_turn(coordinator):
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def step():
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+            return Again(0)
+
+    first = coordinator.submit(step, key='parallel monitor', parallel=True)
+    assert entered.wait(5)
+    second = coordinator.submit(step, key='parallel monitor', parallel=True)
+    try:
+        # Another independent calculation can use the second reader. The older
+        # queued wake must wait for its own generator, not consume that slot.
+        coordinator.submit(lambda: 'independent', parallel=True).result(5)
+        assert calls == [1]
+        assert not second.running()
+    finally:
+        release.set()
+    first.result(5)
+    second.result(5)
+    assert calls == [1, 2]
+
+
+def test_explicit_independent_calculations_keep_evidence_and_frontend_capacity(coordinator):
+    entered = [threading.Event(), threading.Event()]
+    release = threading.Event()
+
+    def held(index):
+        entered[index].set()
+        assert release.wait(5)
+
+    first = coordinator.submit(lambda: held(0), parallel=True)
+    second = coordinator.submit(lambda: held(1), parallel=True)
+    try:
+        assert all(event.wait(5) for event in entered)
+        assert coordinator.submit(lambda: finalize(lambda: 'evidence'),
+                                  priority=EVIDENCE).result(5) == 'evidence'
+        assert coordinator.call(lambda: 'frontend') == 'frontend'
+        assert not first.done() and not second.done()
+    finally:
+        release.set()
+    first.result(5)
+    second.result(5)
+
+
+def test_explicit_user_calculation_reads_with_all_background_capacity_held(coordinator, file_backed_store):
+    from yt_playlist.core.db_reads import read_sql_snapshot
+    from yt_playlist.core.read_role import is_background_read
+
+    coordinator.writer = file_backed_store
+    entered = [threading.Event() for _ in range(4)]
+    release = threading.Event()
+    threads, written = [], []
+
+    def held(index, background):
+        assert is_background_read() is background
+        # Exercise connection admission, not just executor availability. The
+        # two stream jobs and evidence drain retain all three background reads.
+        with read_sql_snapshot(file_backed_store) as reader:
+            assert reader.execute('SELECT 1').fetchone()[0] == 1
+            assert file_backed_store.conn.execute('PRAGMA query_only').fetchone()[0] == 1
+            threads.append(threading.get_ident())
+            entered[index].set()
+            assert release.wait(10)
+
+    workers = [coordinator.submit(lambda index=index: held(index, True), parallel=True)
+               for index in range(2)]
+    workers.append(coordinator.submit(lambda: held(2, True), priority=EVIDENCE))
+    try:
+        assert all(event.wait(5) for event in entered[:3])
+        user = coordinator.submit(lambda: held(3, False), priority=INTERACTIVE)
+        assert entered[3].wait(5)
+        # The user lane remains bounded at one. Foreground mutations still
+        # run on the original sole writer, in their arrival order.
+        following = coordinator.submit(lambda: 'next calculation', priority=INTERACTIVE)
+        writes = [coordinator.submit(lambda number=number: written.append(
+            (number, threading.get_ident())), priority=URGENT) for number in range(3)]
+        for write in writes:
+            write.result(5)
+        assert [number for number, _ in written] == [0, 1, 2]
+        assert not set(threads).intersection(thread for _, thread in written)
+        assert not following.running()
+        assert all(not worker.done() for worker in workers)
+    finally:
+        release.set()
+    for worker in [*workers, user]:
+        worker.result(5)
+    assert following.result(5) == 'next calculation'
+
+
 def test_handoff_rejects_connection_lock_even_without_a_transaction(coordinator, store):
     coordinator.writer = store
     lock = store._connection_lock
@@ -148,6 +264,31 @@ def test_finalize_rolls_back_unfinished_writes_and_releases_capability(coordinat
     coordinator.submit(background).result(5)
     assert store.settings.get_setting('unfinished') is None
     assert store.settings.get_setting('finished') == 'value'
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_frontend_domain_saves_share_the_actions_atomic_transaction(coordinator, file_backed_store, fail):
+    from yt_playlist.core.db_writes import atomic_write
+
+    store = file_backed_store
+    coordinator.writer = store
+
+    def save():
+        with atomic_write(store):
+            store.settings.set_setting('first-save', 'first')
+            store.settings.set_setting('second-save', 'second')
+            if fail:
+                raise ValueError('Cancel whole action')
+
+    result = coordinator.submit(save, priority=URGENT)
+    if fail:
+        with pytest.raises(ValueError, match='whole action'):
+            result.result(5)
+    else:
+        result.result(5)
+    assert not store.conn.in_transaction
+    assert store.settings.get_setting('first-save') == (None if fail else 'first')
+    assert store.settings.get_setting('second-save') == (None if fail else 'second')
 
 
 def test_dispatched_publication_returns_while_writer_busy_and_drains_on_shutdown(

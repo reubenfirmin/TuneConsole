@@ -27,6 +27,8 @@ def library(_pristine_current_schema, tmp_path):
             seed_catalog_track(store, key, key, 'Artist', video_id=key, genre='House')
         choice_evidence.issue(store, 'mixes', [{'id': 'one'}, {'id': 'two'}], 10,
                               context={'at': 10, 'musical_groups': []})
+        while store.playback_feedback.pending():
+            assert playback_feedback.drain(store)
         yield store
 
 
@@ -115,6 +117,8 @@ def test_publication_contention_cannot_outlast_the_workers_slice(tmp_path):
 def test_checkpoint_stage_uses_multiple_prefixes_then_resumes_after_restart(library, monkeypatch):
     for index in range(3):
         choice_evidence.issue(library, 'mixes', [{'id': 'one'}], 20 + index, context={'at': 20 + index})
+    while library.playback_feedback.pending():
+        assert playback_feedback.drain(library)
     monkeypatch.setattr(choice_retention, 'BATCH', 1)
     acknowledge, calls = choice_retention.acknowledge, []
 
@@ -193,7 +197,7 @@ def test_expired_slice_returns_to_next_queued_worker_job(library, monkeypatch):
     worker._running = True
     try:
         with ThreadPoolExecutor(1) as executor:
-            turn = executor.submit(worker._run_pending)
+            turn = executor.submit(lambda: list(worker._run_pending()))
             try:
                 assert entered.wait(5)
                 status = app.state.ctx.storage_maintenance.status()
@@ -207,7 +211,11 @@ def test_expired_slice_returns_to_next_queued_worker_job(library, monkeypatch):
         assert not worker._running and not worker.jobs
         assert worker.jobs.retry[Job.EVIDENCE_STORAGE].retry_at > 0
     finally:
+        release.set()
         worker.shutdown()
+        worker.work.close_admission()
+        worker.work.coordinator.shutdown()
+        assert worker.work.coordinator.join(5)
 
 
 def test_real_recovery_still_fences_writes(library):

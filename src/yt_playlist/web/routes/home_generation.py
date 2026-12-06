@@ -1,9 +1,12 @@
-"""Materialize Home mixes and navigate the connected player after confirmation."""
+"""Start chosen audio first; save complete Home mixes on a worker."""
+import asyncio
 import json
-from urllib.parse import urlencode
+import time
+from concurrent.futures import Future
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.activity import activity_for
@@ -11,42 +14,114 @@ from yt_playlist.library import playlist_generated
 from yt_playlist.web.context import request_form
 from yt_playlist.core.music_api_contract import PlayMusic
 from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.web.first_song_playlist import create_provisional_playlist
 
 
 def build(ctx):
     router = APIRouter()
     templates = ctx.templates
+    # Provisional provider playlists by launch ID, retained only until the
+    # same launch's local save adopts them. Losing this on restart just means
+    # the ordinary mirror pass creates its own copy.
+    provisional = {}
+    # The seed and the save are issued together. The save adopts the seed's
+    # provisional playlist, so it waits (bounded) for that one create to settle.
+    seeding = {}
+
+    @router.post('/home/generate/seed')
+    async def generated_seed(request: Request):
+        from yt_playlist.core.db_context import RequestRead
+        from yt_playlist.library.generated_playback import first_entry
+        data = await request.json()
+        tracks = data.get('tracks') if isinstance(data, dict) else None
+        if not isinstance(tracks, list) or not tracks:
+            return {'ok': False}
+
+        launch_id, name = data.get('launch_id'), data.get('name')
+        launch_id = launch_id if isinstance(launch_id, str) and 1 <= len(launch_id) <= 64 else None
+        title = name.strip()[:150] if isinstance(name, str) and name.strip() else 'Mix Tape'
+
+        pending = None
+        if launch_id:
+            while len(seeding) >= 16:
+                seeding.pop(next(iter(seeding)))
+            pending = seeding[launch_id] = Future()
+
+        def resolve():
+            try:
+                return resolve_entry()
+            finally:
+                if pending is not None and not pending.done():
+                    pending.set_result(provisional.get(launch_id))
+
+        def resolve_entry():
+            with RequestRead(ctx.store).entered():
+                entry = first_entry(ctx.store, music_api(ctx), tracks)
+            if launch_id and entry.get('source') == 'youtube' and entry.get('videoId'):
+                # The mix plays from its own playlist, not a one-song Mix: one
+                # bounded create holding the first song, then no further wait.
+                # The later save adopts it; a slow create plays the bare song.
+                created = create_provisional_playlist(
+                    activity_for(ctx), ctx.store.playlists,
+                    lambda: ctx.client_provider() or {}, title, entry['videoId'])
+                if created:
+                    while len(provisional) >= 16:
+                        provisional.pop(next(iter(provisional)))
+                    provisional[launch_id] = created
+                    entry = {**entry, 'nativePlaylist': created['provider_id'], 'nativeIndex': 0}
+            return entry
+        try:
+            return {'ok': True, 'entry': await run_in_threadpool(resolve)}
+        except (ValueError, ActionInputError):
+            return {'ok': False}
 
     @router.post('/home/generate/reconcile')
-    def reconcile_generated(form=Depends(request_form)):
+    async def reconcile_generated(form=Depends(request_form)):
         """Look up the local save receipt after a lost browser response."""
         if launch_id := form.get('launch_id'):
             receipt = ctx.jobs.latest('mix_save_receipt', launch_id)
-            if receipt and receipt.result.get('pending'):
-                saved = receipt.result
-                playlist = ctx.store.playlists.get_playlist(saved['_pid'])
-                try:
-                    clients = ctx.clients()
-                    client = clients.get(playlist.account_id) if playlist else None
-                    if client is not None:
-                        ctx.store.playlists.reconcile_mirror(saved['_pid'], {playlist.account_id: client})
-                        plan = ctx.store.playlists.playback_plan(saved['_pid'])
-                        if plan['kind'] == 'provider' and plan.get('first_video_id'):
-                            saved['playback_url'] = 'https://music.youtube.com/watch?' + urlencode(
-                                {'v': plan['first_video_id'], 'list': plan['provider_id']})
-                            saved['pending'] = False
-                except Exception:
-                    ctx.logger.warning('Mix Tape mirror readback pending for playlist %s',
-                                       saved['_pid'], exc_info=True)
-            return JSONResponse({key: value for key, value in receipt.result.items() if key != '_pid'}
-                                if receipt else None)
+            if receipt and not receipt.done:
+                return JSONResponse({'pending': True})
+            return JSONResponse(receipt.result if receipt else None)
         return JSONResponse(None)
 
     @router.post("/home/generate")
-    def home_generate(request: Request, form=Depends(request_form)):
-        """Save the surviving mix rows and hand off to the appropriate player."""
+    async def home_generate(request: Request, form=Depends(request_form)):
+        # Seed playback has already been dispatched by the shared player.
+        # Creation may load metadata or version evidence; keep it off the
+        # frontend writer queue even though this request awaits its save result.
+        receipt = None
+        arrived = time.perf_counter()
+        ctx.logger.info('Mix save received: launch=%s', form.get('launch_id'))
+        if (request.headers.get('HX-Request') == 'true' and form.get('mix_card') == '1'
+                and (launch_id := form.get('launch_id'))):
+            receipt = ctx.jobs.latest('mix_save_receipt', launch_id)
+            if receipt is not None:
+                return await asyncio.shield(asyncio.wrap_future(receipt.future))
+            receipt = ctx.jobs.create(kind='mix_save_receipt')
+            receipt.parameters = launch_id
         commands = ctx.generated_playlists()
-        intent = commands.admit()
+        intent = ctx.bridge.current_playback_intent()
+
+        def run():
+            try:
+                started = time.perf_counter()
+                try:
+                    return generate(request, form, commands, intent, receipt)
+                finally:
+                    ctx.logger.info('Mix save timing: queued=%.2fs ran=%.2fs',
+                                    started - arrived, time.perf_counter() - started)
+            finally:
+                if receipt is not None:
+                    receipt.done = True
+
+        future = activity_for(ctx).start_worker(run, worker='create generated playlist')
+        if receipt is not None:
+            receipt.future = future
+        return await asyncio.shield(asyncio.wrap_future(future))
+
+    def generate(request, form, commands, intent, receipt):
+        """Save the surviving mix rows and hand off to the appropriate player."""
         name = (form.get("name") or "").strip()
         try:
             tracks = json.loads(form.get("tracks") or "[]")
@@ -60,7 +135,6 @@ def build(ctx):
             recipe = None
         result = {"name": name, "launch_id": form.get('launch_id') or ''}
         mix_card = request.headers.get('HX-Request') == 'true' and form.get('mix_card') == '1'
-        redirect_response = request.headers.get('HX-Request') == 'true' and form.get('artist_start') != '1'
         if getattr(ctx.store, 'activity_paused', False):
             # A save cannot start from a read-only library: a remote playlist
             # would have no durable local owner. Keep the offered mix in place.
@@ -73,16 +147,34 @@ def build(ctx):
             result["error"] = "Keep at least one track to create a playlist."
         else:
             try:
+                began = time.perf_counter()
                 res = activity_for(ctx).wrap('create generated playlist', commands.home,
-                    name, tracks, recipe, intent=intent, navigate=redirect_response and not mix_card)()
+                    name, tracks, recipe)()
+                ctx.logger.info('Mix save timing: local save=%.2fs', time.perf_counter() - began)
                 result.update(ytm=res.get("new_ytm"), pid=res["pid"], added=res["added"])
+                adopted = None
+                if res.get('pid') and (waiting := seeding.pop(form.get('launch_id') or '', None)):
+                    try:
+                        adopted = waiting.result(timeout=4)
+                    except Exception:
+                        adopted = None
+                    provisional.pop(form.get('launch_id') or '', None)
+                if res.get('pid') and adopted:
+                    # The first song already plays from this provider playlist.
+                    # Adopt it as this save's mirror; the ordinary pass appends
+                    # the rest. A mismatch leaves the normal create path.
+                    try:
+                        activity_for(ctx).run_worker('playlist_mirror', ctx.store.playlists.adopt_provisional_mirror,
+                                                     res['pid'], adopted)
+                    except Exception:
+                        ctx.logger.info('Provisional Mix playlist not adopted', exc_info=True)
                 result['destination_url'] = res['playlist_url']
-                result['mirror_pending'] = res.get('mirror_pending', False)
-                if res.get('new_ytm') and res.get('first_video_id'):
-                    result['playback_url'] = 'https://music.youtube.com/watch?' + urlencode(
-                        {'v': res['first_video_id'], 'list': res['new_ytm']})
-                elif res.get('pid') and not result['mirror_pending']:
+                if res.get('pid'):
                     result['playback_queue'] = music_api(ctx).queue(PlayMusic(kind='playlist', id=res['pid']))
+                if result.get('playback_queue'):
+                    first = result['playback_queue'][0]
+                    if first.get('source') == 'youtube' and form.get('seed_playback_id'):
+                        ctx.background_jobs.playback(res['pid'], first['videoId'], form['seed_playback_id'], intent)
                 if form.get('first_sounds') == '1' and res.get('added'):
                     try:
                         ctx.first_sounds.begin(res)
@@ -100,37 +192,16 @@ def build(ctx):
                               selected_tracks=[track for track in tracks if isinstance(track, dict)]
                               if isinstance(tracks, list) else [])
         if mix_card:
-            if result['launch_id']:
-                saved = None
-                if not result.get('error') and (result.get('pid') or result.get('ytm')):
-                    saved = {'added': result['added'], 'playlist_url': result['destination_url'],
-                             'playback_url': result.get('playback_url'), 'entries': result.get('playback_queue'),
-                             'pending': result['mirror_pending'], '_pid': result['pid']}
-                if saved:
-                    receipt = ctx.jobs.create(kind='mix_save_receipt')
-                    receipt.parameters = result['launch_id']
-                    receipt.result, receipt.done = saved, True
-            if result.get('mirror_pending'):
-                return JSONResponse({'pending': True, 'playlist_url': result['destination_url'],
-                                     'added': result['added']},
-                                    headers={'HX-Reswap': 'none', 'X-Mix-Pending': '1'})
-            if not result.get('error') and (result.get('playback_queue') or result.get('playback_url')):
-                return JSONResponse({'entries': result.get('playback_queue'), 'playback_url': result.get('playback_url'),
-                                     'playlist_url': result['destination_url'],
-                                     'added': result['added']},
+            if not result.get('error') and result.get('playback_queue'):
+                saved = {'entries': result['playback_queue'], 'playlist_url': result['destination_url'],
+                         'added': result['added']}
+                if receipt is not None:
+                    receipt.result = saved
+                return JSONResponse(saved,
                                     headers={'HX-Reswap': 'none', 'X-Mix-Playback': '1'})
             # A Mix Tape offer never becomes a separate result/playback screen.
             return JSONResponse({'rejected': True},
                                 headers={'HX-Reswap': 'none', 'X-Mix-Rejected': '1'})
-        if redirect_response and result.get('playback_url') and not result.get('error'):
-            # The server launches the confirmed mirror before this redirect.
-            # Script responses instead let the common browser player launch once;
-            # local/incomplete mirrors need that player to preserve the full order.
-            return Response(headers={
-                'HX-Redirect': result['destination_url'],
-                'HX-Trigger': json.dumps({'generated-playlist-saved': {
-                    'launch_id': result['launch_id'], 'playlist': result.get('ytm')}}),
-            })
         template = ('_partials/artist_playback.html' if form.get('artist_start') == '1'
                     else '_partials/generated_result.html')
         return templates.TemplateResponse(request, template, result)

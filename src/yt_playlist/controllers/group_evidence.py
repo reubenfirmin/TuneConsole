@@ -65,7 +65,10 @@ class GroupEvidence:
             if names is None:
                 return CollectionProgress(pending=True, blocked=True)
             owned = self.repository.protected_output_files(names, collector.owners)
-            return collector.remove_unowned(owned)
+            progress = collector.remove_unowned(owned)
+        if collector.owners and progress.removed_ids:
+            self.repository.delete_unowned_output_receipts(progress.removed_ids)
+        return progress
 
     def identities(self, kind, after, limit):
         return self.repository.identities(kind, after, limit)

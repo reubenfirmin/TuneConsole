@@ -9,18 +9,24 @@ logger = logging.getLogger(__name__)
 
 class PlaybackChoices:
     def __init__(self, ledger, *, paused, opportunity, respond, horizon,
-                 album_capture=None, source=None, recipe=None, browse_onset=None, propagate_errors=False):
+                 album_capture=None, source=None, recipe=None, browse_onset=None, propagate_errors=False,
+                 matches=None):
         self.ledger, self.paused = ledger, paused
         self.opportunity, self.respond, self.horizon = opportunity, respond, horizon
         self.album_capture, self.source, self.recipe = album_capture, source, recipe
         self.browse_onset = browse_onset
         self.propagate_errors = propagate_errors
+        self.matches = matches
 
     def album_context(self, message, now, *, account_id=None):
         from yt_playlist.core.playback_attribution import album_context
         try:
-            pending, horizon = self.album_capture()
-            return album_context(pending, message, now, account_id=account_id, horizon=horizon)
+            if '_album_choice' in message:
+                pending, horizon = message['_album_choice'], self.horizon()
+            else:
+                pending, horizon = self.album_capture()
+            return album_context(pending, message, now, account_id=account_id, horizon=horizon,
+                                 matches=self.matches)
         except (ValueError, TypeError, KeyError):
             logger.warning('Invalid pending album playback context', exc_info=True)
         return None

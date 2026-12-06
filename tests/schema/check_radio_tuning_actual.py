@@ -2,7 +2,8 @@
 import cProfile
 import ast
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from functools import wraps
 from threading import RLock
 import hashlib
@@ -12,7 +13,6 @@ import pstats
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -20,19 +20,77 @@ from fastapi.testclient import TestClient
 
 from tests.schema.actual_library import copy_readonly_library
 from tests.library_image.fixtures import report_file
-from yt_playlist.core import db_space
+from tests.radio_session_support import radio_controller, wait_for_preparation
 from yt_playlist.core.store import Store
 from yt_playlist.rec import measurement, mode_surfaces, musical_character
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.stored_radio import PreparedRadio
 from yt_playlist.controllers.recommendation_publications import RecommendationPublications
-from yt_playlist.repos import policies
 from yt_playlist.repos.radio_catalog import RadioCatalogRepo
-from yt_playlist.web.radio_listening import RadioListening
 from yt_playlist.web.radio_session import PlaylistRadio
-from yt_playlist.web.radio_state import Phase, Session
 from yt_playlist.web.routes import radio_session
+
+
+@contextmanager
+def _actual_controller(monkeypatch, store, now):
+    """Keep real selection and saved queues beneath a silent extension.
+
+    The shared app fixture controls the provider and periodic clock. Restore
+    both candidate factories here so this opt-in profile never substitutes its
+    deterministic catalog for the captured Library's musical evidence.
+    """
+    from yt_playlist.web import radio_recording_playback, radio_session as sessions
+
+    with monkeypatch.context() as controlled, radio_controller(controlled, store, []) as state:
+        controlled.setattr(sessions, 'RadioCandidates', RadioCandidates)
+        controlled.setattr(radio_recording_playback, 'RadioCandidates', RadioCandidates)
+        controller = state[0]
+        controller.ctx.now_fn = lambda: now
+        yield controller
+
+
+def _prepared(controller):
+    # This bounds a disposable profile run, not the user's response-time target.
+    # It waits for app reader jobs and publications, never provider observations.
+    wait_for_preparation(controller, timeout=150)
+
+
+def _history(controller):
+    return [tuple(track.get(field) for field in (
+        'recording_id', 'key', 'video_id', 'radio_position', 'title', 'artist', 'duration', 'year'))
+        for track in controller.status()['history']]
+
+
+def _retained_state(controller):
+    """Capture the exact current/explicitly selected prefix, including sources."""
+    session = controller.session
+    rows = controller.ctx.store.playlists.device_playlist(session.local_id)['entries']
+    end = max(0, session.position)
+    if session.selected_occurrence_id is not None:
+        end = max(end, next(i for i, row in enumerate(rows) if row['id'] == session.selected_occurrence_id))
+    sources = controller.recordings.entries(session, count=end + 1)
+    return {'prefix': deepcopy(rows[:end + 1]), 'history': _history(controller),
+        'position': session.position, 'furthest': session.furthest, 'transition': session.transition,
+        'selected_occurrence_id': session.selected_occurrence_id,
+        'sources': [{key: entry.get(key) for key in (
+            'recordingId', 'recordingKey', 'playlistId', 'occurrenceId', 'source', 'videoId', 'localId')}
+            for entry in sources]}
+
+
+def _assert_retained(controller, before):
+    after = _retained_state(controller)
+    assert after == before, (before, after)
+
+
+def _full_streams(controller):
+    streams = controller.status()['directions']
+    assert len(streams) == 4
+    assert [len(branch['tracks']) for branch in streams] == [6] * 4
+    assert len({branch['tracks'][0]['key'] for branch in streams}) == 4
+    assert all(len({track['key'] for track in branch['tracks']}) == 6 for branch in streams)
+    assert all(not branch['filling'] for branch in streams)
+    return streams
 
 
 def test_prepared_chill_fill_actual_library(request, tmp_path, monkeypatch):
@@ -49,13 +107,7 @@ def test_prepared_chill_fill_actual_library(request, tmp_path, monkeypatch):
     try:
         store.init_schema()
 
-        def check_private_space(conn, growth=0):
-            assert Path(conn.execute('PRAGMA database_list').fetchone()[2]) == database
-            db_space.require_space(database.parent, growth, reserve=96 * 1024**2)
-
-        with monkeypatch.context() as prepare:
-            prepare.setattr(policies, 'require_database_space', check_private_space)
-            mode_surfaces.prepare_bundles(store, at)
+        mode_surfaces.prepare_bundles(store, at)
         read_ranks = RadioCatalogRepo.tuning_ranks
 
         def timed_ranks(repo, *args, **kwargs):
@@ -71,26 +123,32 @@ def test_prepared_chill_fill_actual_library(request, tmp_path, monkeypatch):
         candidates = RadioCandidates(store, at)
         group = max(candidates.cluster_members, key=candidates.cluster_members.get)
         seed = candidates._initial_track_group_pool(group)[0]
-        session = Session(None, candidates, store.accounts.get_master_account().id, 'Private On Air',
-                          phase=Phase.PLAYING, tracks=[seed], selected=[seed], heard=[seed],
-                          position=0, furthest=0, directions=RadioDirections(candidates, seed))
-        controller = RadioListening(store, None, None, RLock(), lambda: at)
-        tuned = candidates.for_tuning({**candidates.tuning, 'energy': 0.})
-        start = time.perf_counter()
-        assert controller.tune(session, tuned)
-        report['apply_seconds'] = time.perf_counter() - start
-        assert session.directions.filling
-        heads = [slot['tracks'][0]['video_id'] for slot in session.directions.slots]
-        assert len(set(heads)) == 4
-        start = time.perf_counter()
-        controller.fill_tuned_streams(session, cancelled=lambda: False)
-        report['fill_seconds'] = time.perf_counter() - start
-        assert not session.directions.filling
-        report['stream_lengths'] = [len(slot['tracks']) for slot in session.directions.slots]
-        assert report['stream_lengths'] == [6, 6, 6, 6]
-        assert heads == [slot['tracks'][0]['video_id'] for slot in session.directions.slots]
-        assert session.tracks == session.heard == [seed] and session.position == 0
-        assert any(read['includes_offers'] and read['rows'] for read in report['rank_reads'])
+        with _actual_controller(monkeypatch, store, at) as controller:
+            result = controller.start(recording_key=seed['key'])
+            assert result['ok'] and result['app_owned'], result
+            _prepared(controller)
+            entry, = result['entries']
+            assert controller.rotate_recording(result['episode_id'], entry['occurrenceId'])['ok']
+            _prepared(controller)
+            before = _retained_state(controller)
+            values = {**controller.session.candidates.tuning, 'energy': 0.}
+            start = time.perf_counter()
+            applied = controller.tune(values)
+            report['apply_seconds'] = time.perf_counter() - start
+            assert applied['ok'] and applied['tuning'] == values
+            # Apply preserves useful previews. Independent reader jobs publish
+            # complete streams; there is no synchronous head/fill handoff.
+            start = time.perf_counter()
+            _prepared(controller)
+            report['fill_seconds'] = time.perf_counter() - start
+            streams = _full_streams(controller)
+            report['stream_lengths'] = [len(branch['tracks']) for branch in streams]
+            report['directions'] = [[track['key'] for track in branch['tracks']] for branch in streams]
+            _assert_retained(controller, before)
+            assert controller.session.position == 0
+            assert controller.persistence.load()['tuning'] == values
+            assert controller.ctx.bridge.now_playing is None
+            assert any(read['includes_offers'] and read['rows'] for read in report['rank_reads'])
     finally:
         if candidates is not None:
             candidates.close()
@@ -107,13 +165,14 @@ def test_actual_library_tuning(request, tmp_path, monkeypatch):
     report_path = report_file(output).resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report = {'python': sys.version, 'source': source, 'source_access': 'read-only copy',
-              'provider': 'forbidden; fresh playback presence controlled', 'sources': {}}
+              'provider': 'controlled in-memory transport; extension is silent', 'sources': {}}
     for name in ('rec/radio_candidates.py', 'rec/radio_rotation.py', 'rec/stored_radio.py',
                  'rec/radio_directions.py', 'repos/radio_catalog.py',
                  'repos/recommendation_publications.py', 'controllers/recommendation_publications.py',
                  'core/db_reads.py', 'core/store.py',
-                 'core/listening_views.py', 'web/radio_listening.py',
-                 'web/radio_session.py', 'web/radio_launch.py', 'web/radio_state.py', 'web/static/radio.js'):
+                 'repos/listening_views.py', 'web/radio_listening.py',
+                 'web/radio_session.py', 'web/radio_recording_playback.py', 'web/radio_direction_jobs.py',
+                 'web/radio_persistence.py', 'web/radio_state.py', 'web/static/radio.js'):
         report['sources'][name] = hashlib.sha256((Path('src/yt_playlist') / name).read_bytes()).hexdigest()
     destination = tmp_path / 'radio-tuning.db'
     started = time.perf_counter()
@@ -136,6 +195,15 @@ def test_actual_library_tuning(request, tmp_path, monkeypatch):
         if baseline:
             report['baseline_revision'] = baseline
         captured_now = time.time()
+        # Normalize any captured pre-cutover data through ordinary restoration
+        # once, before the comparison. Every timed case then restores an app
+        # checkpoint rather than repeatedly importing a native session.
+        with _actual_controller(monkeypatch, store, captured_now) as controller:
+            assert controller.join()['active'], 'Profile requires a saved ongoing Radio session'
+            _prepared(controller)
+            saved, _ = store.radio_checkpoints.load()
+            assert saved and saved['app_owned'] and not saved['stopped']
+        report['app_checkpoint_sha256'] = hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest()
         variants = ('baseline', 'optimized') if baseline else ('optimized',)
         representative = {'comfort': .17, 'theme': .5, 'energy': .31}
         cases = [('comfort_energy', representative)]
@@ -153,8 +221,9 @@ def test_actual_library_tuning(request, tmp_path, monkeypatch):
         for case, values, profiled in [(name, values, False) for name, values in cases] + [
                 ('comfort_energy', representative, True)]:
             for variant in variants:
-                # Every measurement starts with the exact same checkpoint,
-                # clock, library and random seed. Only private output changes.
+                # Restore the same controls/history, clock and random seed.
+                # Apply owns replacement of the ordinary playlist's unplayed
+                # tail; useful private publications may persist between cases.
                 _, revision = store.radio_checkpoints.load()
                 store.radio_checkpoints.save(json.dumps(saved), expected=revision)
                 name = variant + ('_profile' if profiled else '')
@@ -172,7 +241,8 @@ def test_actual_library_tuning(request, tmp_path, monkeypatch):
                 if baseline and variant == 'optimized':
                     counterpart = 'baseline' + ('_profile' if profiled else '')
                     report[name]['matching_first_songs'] = sum(
-                        old == new for old, new in zip(report[counterpart]['directions'], report[name]['directions'], strict=True))
+                        old[0] == new[0] for old, new in zip(
+                            report[counterpart]['directions'], report[name]['directions'], strict=True))
         report['phase'] = 'complete'
     finally:
         report_path.write_text(json.dumps(report, indent=2, default=str) + '\n')
@@ -291,68 +361,68 @@ def _rotation(store, report, destination, monkeypatch):
 
 
 def _launch_rotation(store, report, monkeypatch, now):
-    """Keep creation/readback and generated starts in the real launch workflow."""
-    from tests.radio_session_support import radio_controller, play
-    from yt_playlist.library import generated_acquisition
-    from yt_playlist.web import radio_session as session_module
-
-    create = generated_acquisition.create_generated_playlist
+    """Exercise saved occurrence rotation; listening inputs remain independent."""
     evidence = report['launch'] = {'issued': [], 'branches': {}}
-    with monkeypatch.context() as controlled, radio_controller(controlled, store, []) as (c, remote, _, _, _):
-        controlled.setattr(session_module, 'RadioCandidates', RadioCandidates)
-        remote.get_song = lambda video: {'videoDetails': {'lengthSeconds': '200'}}
-        c.ctx.now_fn = lambda: now
+    with _actual_controller(monkeypatch, store, now) as c:
+        issued = set()
 
-        def issued(store, title, tracks, client, at, account, **options):
-            facts = store.radio_catalog.rotation_facts(t['key'] for t in tracks)
-            for track in tracks:
-                fact = facts[track['key']]
+        def saved_queue():
+            saved = store.playlists.device_playlist(c.session.local_id)['entries']
+            assert [row['identity_key'] for row in saved] == [track['key'] for track in c.session.tracks]
+            facts = store.radio_catalog.rotation_facts(row['identity_key'] for row in saved if row['id'] not in issued)
+            for row, track in zip(saved, c.session.tracks, strict=True):
+                if row['id'] in issued:
+                    continue
+                fact = facts[row['identity_key']]
                 expected = 'familiar' if fact['heard'] else 'unplayed' if fact['owned'] else 'new'
                 assert track['_radio_rotation_slot'] == expected
-                evidence['issued'].append({'key': track['key'], 'kind': expected})
-            result = create(store, title, tracks, client, at, account, **options)
-            evidence['readback'] = [row['videoId'] for row in result['initial_snapshot']['tracks']]
-            return result
+                issued.add(row['id'])
+                evidence['issued'].append({'key': row['identity_key'], 'kind': expected,
+                    'occurrence_id': row['id'], 'recording_id': row['recording_id']})
+            return deepcopy(saved)
 
-        controlled.setattr(generated_acquisition, 'create_generated_playlist', issued)
         result = c.start()
-        assert result['ok'], result
-        assert [t['_radio_rotation_slot'] for t in c.session.tracks] == [t['kind'] for t in evidence['issued']]
-        assert [t['video_id'] for t in c.session.tracks] == evidence['readback']
-        initial = list(c.session.tracks)
-
-        def listen(video):
-            key = store.tracks.identity_key_for_video(video)
-            store.rec_ledger.record_recommendation_outcomes(f'launch:{video}', 'start', [key], now, generated=True)
-            play(c, video)
-
-        for track in initial:
-            listen(track['video_id'])
-        while len(c.session.heard) < 7:
-            heard = len(c.session.heard)
-            listen(remote.ids[-1])
-            assert len(c.session.heard) > heard, 'Observed playback did not advance generated Radio'
+        assert result['ok'] and result['app_owned'], result
+        _prepared(c)
+        for position in range(7):
+            before = saved_queue()
+            entry, = c.recordings.entries(c.session, position=position, count=1)
+            # Explicit input for the musical-history experiment. App queue
+            # rotation itself must never fabricate listening evidence.
+            store.rec_ledger.record_recommendation_outcomes(
+                f"launch:{entry['occurrenceId']}", 'start', [entry['recordingKey']], now, generated=True)
+            assert c.rotate_recording(c.session.episode_id, entry['occurrenceId'])['ok']
+            _prepared(c)
+            after = saved_queue()
+            assert after[:len(before)] == before
+            assert len(c.session.heard) == position + 1
+        evidence['saved'] = saved_queue()
         state = c.persistence.load()
         evidence['history'] = [{'key': t['key'], 'kind': t.get('_radio_rotation_slot')} for t in state['heard']]
-        c.suspend()
+        assert c.ctx.bridge.now_playing is None
+        c.work.command(c.stop_workers)
+        c.session.stop.set()
+        assert c.work.wait(5)
         restored = PlaylistRadio(c.ctx)
-        controlled.setattr(restored, '_start_monitor', lambda *args, **kwargs: None)
         try:
             assert restored.join()['active']
+            _prepared(restored)
             for legacy, theme in ((False, .51), (True, .52)):
                 if legacy:
+                    # Older saved musical metadata lacks the issued-category
+                    # annotation. This is a data-upgrade case, not a native
+                    # playback path or provider acknowledgement.
                     for tracks in (restored.session.tracks, restored.session.heard):
                         for track in tracks[:3]:
                             track.pop('_radio_rotation_slot', None)
                             track['_radio_rotation'] = 'familiar'
+                before = _retained_state(restored)
                 result = restored.tune({**restored.session.candidates.tuning, 'theme': theme})
                 assert result['ok'], result
-                # The fixture suppresses the observer that fills the published heads.
-                with restored.operation:
-                    restored.listening.fill_tuned_streams(restored.session, cancelled=lambda: False)
-                assert not restored.session.directions.filling
+                _prepared(restored)
+                _assert_retained(restored, before)
                 branches = []
-                for branch in restored.session.directions.slots:
+                for branch in _full_streams(restored):
                     facts = store.radio_catalog.rotation_facts(t['key'] for t in branch['tracks'])
                     counts = Counter('familiar' if facts[t['key']]['heard'] else
                                      'unplayed' if facts[t['key']]['owned'] else 'new' for t in branch['tracks'])
@@ -360,8 +430,7 @@ def _launch_rotation(store, report, monkeypatch, now):
                     evidence['branches']['legacy' if legacy else 'preserved'] = branches
                     assert all(counts[kind] >= 1 for kind in ('familiar', 'unplayed', 'new')), counts
         finally:
-            restored.suspend()
-            restored.work.coordinator.call(restored.stop_workers)
+            restored.work.command(restored.stop_workers)
 
 
 def _baseline(monkeypatch, revision, report):
@@ -406,111 +475,100 @@ def _baseline(monkeypatch, revision, report):
 
 
 def _measure(store, report, monkeypatch, report_path, captured_now, values, *, profiled, warm):
-    controller = None
     try:
         saved, _ = store.radio_checkpoints.load()
         assert saved and not saved['stopped'], 'Profile requires a saved ongoing Radio session'
-        tracks = saved['tracks']
-        video = tracks[min(saved['position'], len(tracks) - 1)]['video_id']
+        with _actual_controller(monkeypatch, store, captured_now) as controller:
+            assert controller.join()['active']
+            if warm:
+                _prepared(controller)
+                controller.work.start_worker(
+                    lambda: controller.session.candidates.planning_model().rng.seed(1105),
+                    worker='radio_tuning').result()
+            report['model_ready_at_apply'] = controller.session.candidates.model_ready
+            before = _retained_state(controller)
+            timing_lock = RLock()
 
-        class Bridge:
-            connected = True
-            now_playing = {'video_id': video, 'playlist_ytm_id': saved['playlist'], 'paused': False}
+            def timed(name, operation):
+                @wraps(operation)
+                def call(*args, **kwargs):
+                    wall, cpu = time.perf_counter(), time.thread_time()
+                    try:
+                        return operation(*args, **kwargs)
+                    finally:
+                        with timing_lock:
+                            timings = report['timings'].setdefault(name, dict(calls=0, wall_s=0., cpu_s=0.))
+                            timings['calls'] += 1
+                            timings['wall_s'] += time.perf_counter() - wall
+                            timings['cpu_s'] += time.thread_time() - cpu
+                return call
 
-            @property
-            def now_playing_seen_at(self):
-                return time.monotonic()
+            for owner, name in ((RadioCandidates, '__init__'), (RadioCandidates, '_stored_intensity_candidates'),
+                                (RadioCandidates, '_score'), (RadioCandidates, '_energy'), (RadioCandidates, '_genre_modes'),
+                                (RadioCandidates, 'refresh_exclusions'), (PreparedRadio, 'intensity_pool'),
+                                (RecommendationPublications, 'candidate_pages'),
+                                (RecommendationPublications, '_hydrate_pages'), (musical_character, 'load')):
+                monkeypatch.setattr(owner, name, timed(owner.__name__ + '.' + name, getattr(owner, name)))
+            initialize = RadioCandidates.__init__
 
-        controller = PlaylistRadio(SimpleNamespace(store=store, bridge=Bridge(), now_fn=lambda: captured_now,
-            client_provider=lambda: {saved['identity']: object()}))
-        monkeypatch.setattr(controller, '_start_monitor', lambda *args, **kwargs: None)
-        assert controller.join()['active']
-        controller.ctx.radio = controller
-        if warm:
-            controller.session.candidates.planning_model().rng.seed(1105)
-        report['model_ready_at_apply'] = controller.session.candidates.model_ready
-        before = {'tracks': list(controller.session.tracks), 'heard': list(controller.session.heard)}
+            def seeded(self, *args, **kwargs):
+                initialize(self, *args, **kwargs)
+                self.rng.seed(1105)
 
-        def timed(name, operation):
-            @wraps(operation)
-            def call(*args, **kwargs):
-                wall, cpu = time.perf_counter(), time.thread_time()
-                try:
-                    return operation(*args, **kwargs)
-                finally:
-                    values = report['timings'].setdefault(name, dict(calls=0, wall_s=0., cpu_s=0.))
-                    values['calls'] += 1
-                    values['wall_s'] += time.perf_counter() - wall
-                    values['cpu_s'] += time.thread_time() - cpu
-            return call
+            monkeypatch.setattr(RadioCandidates, '__init__', seeded)
+            app = FastAPI()
+            app.include_router(radio_session.build(controller.ctx))
+            profile = cProfile.Profile()
+            with TestClient(app) as client:
+                # cProfile observes this Apply worker. Timed collaborators
+                # above also account for the independent stream readers.
+                report['profile_scope'] = 'Apply worker; independent stream work counted separately'
+                tune = controller.tune
 
-        for owner, name in ((RadioCandidates, '__init__'), (RadioCandidates, '_stored_intensity_candidates'),
-                            (RadioCandidates, '_score'), (RadioCandidates, '_energy'), (RadioCandidates, '_genre_modes'),
-                            (RadioCandidates, 'refresh_exclusions'), (PreparedRadio, 'intensity_pool'),
-                            (RecommendationPublications, 'candidate_pages'),
-                            (RecommendationPublications, '_hydrate_pages'), (musical_character, 'load')):
-            monkeypatch.setattr(owner, name, timed(owner.__name__ + '.' + name, getattr(owner, name)))
-        initialize = RadioCandidates.__init__
+                def measure_tune(*args, **kwargs):
+                    wall, cpu = time.perf_counter(), time.thread_time()
+                    try:
+                        with profile if profiled else nullcontext():
+                            return tune(*args, **kwargs)
+                    finally:
+                        report['worker_seconds'] = time.perf_counter() - wall
+                        report['worker_cpu_seconds'] = time.thread_time() - cpu
 
-        def seeded(self, *args, **kwargs):
-            initialize(self, *args, **kwargs)
-            self.rng.seed(1105)
+                monkeypatch.setattr(controller, 'tune', measure_tune)
+                started = time.perf_counter()
+                response = client.post('/radio/tune', json=values)
+                report['apply_seconds'] = time.perf_counter() - started
+                report['http_status'] = response.status_code
+                result = response.json()
+                report['result'] = result
+                assert response.status_code == 200 and result['ok'], result
+                assert result['tuning'] == values
+                with timing_lock:
+                    report['apply_work'] = deepcopy(report['timings'])
+                _assert_retained(controller, before)
+                started = time.perf_counter()
+                _prepared(controller)
+                report['fill_seconds'] = time.perf_counter() - started
 
-        monkeypatch.setattr(RadioCandidates, '__init__', seeded)
-        app = FastAPI()
-        app.include_router(radio_session.build(controller.ctx))
-        profile = cProfile.Profile()
-        with TestClient(app) as client:
-            started = time.perf_counter()
-            # The endpoint's work executes on its worker, so profile that same
-            # controller entry rather than only profiling the HTTP client.
-            tune = controller.tune
-
-            def measure_tune(*args, **kwargs):
-                wall, cpu = time.perf_counter(), time.thread_time()
-                try:
-                    with profile if profiled else nullcontext():
-                        return tune(*args, **kwargs)
-                finally:
-                    report['worker_seconds'] = time.perf_counter() - wall
-                    report['worker_cpu_seconds'] = time.thread_time() - cpu
-
-            monkeypatch.setattr(controller, 'tune', measure_tune)
-            response = client.post('/radio/tune', json=values)
-            report['apply_seconds'] = time.perf_counter() - started
-            report['http_status'] = response.status_code
-            result = response.json()
-            report['result'] = result
-        report['saved_tuning'] = store.radio_checkpoints.load()[0]['tuning']
-        report['mode_count'] = len(controller.session.candidates.pools)
-        report['history_unchanged'] = controller.session.heard == before['heard']
-        report['tracks_unchanged'] = controller.session.tracks == before['tracks']
-        report['directions'] = [[track['video_id'] for track in branch['tracks']]
-                                for branch in result.get('directions', [])]
-        if report['profiled']:
-            profile.dump_stats(str(report_path.with_suffix('.pstats')))
-            stats = pstats.Stats(profile)
-            report['profile_top'] = [{'file': key[0], 'line': key[1], 'function': key[2],
-                                     'calls': value[1], 'own_seconds': value[2], 'cumulative_seconds': value[3]}
-                                    for key, value in sorted(stats.stats.items(), key=lambda item: item[1][3], reverse=True)[:35]]
-        assert result['ok'] and result['tuning'] == report['saved_tuning'] == values
-        assert report['history_unchanged'] and report['tracks_unchanged']
-        assert len(report['directions']) == 4 and all(len(branch) == 1 for branch in report['directions'])
-        assert len({branch[0] for branch in report['directions']}) == 4
-        assert all(branch['filling'] for branch in result['directions'])
-        report['apply_work'] = {name: dict(times) for name, times in report['timings'].items()}
-        started = time.perf_counter()
-        with controller.operation:
-            controller.listening.fill_tuned_streams(controller.session, cancelled=lambda: False)
-        report['fill_seconds'] = time.perf_counter() - started
-        final = controller.status()
-        assert final['menu_id'] == result['menu_id']
-        for first, filled in zip(result['directions'], final['directions'], strict=True):
-            assert not filled['filling'] and filled['id'] == first['id']
-            assert filled['tracks'][0]['video_id'] == first['tracks'][0]['video_id']
-            assert len({track['key'] for track in filled['tracks']}) == len(filled['tracks'])
+            final = controller.status()
+            streams = _full_streams(controller)
+            report['saved_tuning'] = store.radio_checkpoints.load()[0]['tuning']
+            report['mode_count'] = len(controller.session.candidates.pools)
+            report['history_unchanged'] = _history(controller) == before['history']
+            report['retained_queue_unchanged'] = _retained_state(controller) == before
+            # Canonical keys keep local songs and alternate YouTube sources in
+            # the same musical comparison. Source identity is checked above on
+            # the saved occurrences that must survive Apply.
+            report['directions'] = [[track['key'] for track in branch['tracks']] for branch in streams]
+            report['final_result'] = final
+            assert final['tuning'] == report['saved_tuning'] == values
+            assert report['history_unchanged'] and report['retained_queue_unchanged']
+            assert controller.ctx.bridge.now_playing is None
+            if profiled:
+                profile.dump_stats(str(report_path.with_suffix('.pstats')))
+                stats = pstats.Stats(profile)
+                report['profile_top'] = [{'file': key[0], 'line': key[1], 'function': key[2],
+                                         'calls': value[1], 'own_seconds': value[2], 'cumulative_seconds': value[3]}
+                                        for key, value in sorted(stats.stats.items(), key=lambda item: item[1][3], reverse=True)[:35]]
     finally:
         report_path.write_text(json.dumps(report, indent=2, default=str) + '\n')
-        if controller:
-            controller.suspend()
-            controller.work.coordinator.call(controller.stop_workers)

@@ -74,16 +74,22 @@ ON_DEMAND_JOBS = (
      "When a Road Trip draft is requested."),
     ("radio_prepare", "On Air preparation", "Restores a saved On Air session if one is available. Otherwise uses suggested songs, related kinds of music and your recent listening to save starting-song choices for On Air.",
      "When On Air needs a new session or starting songs."),
+    ("radio_launch", "On Air playlist creation", "Saves the clicked song as its own playlist and creates it in YouTube Music before the first song plays, then publishes the current session.",
+     "When an On Air session starts."),
+    ("radio_tuning", "On Air tuning", "Prepares the selected tuning controls while playback continues, then requests independent stream updates.",
+     "When On Air tuning changes."),
     ("radio_session", "On Air session", "Follows playback and the stream you selected, adding one song at a time while that stream stays active. Updates the other stream choices in turn and saves the session so you can resume it.",
      "While an On Air session is active."),
     ("radio_now", "On Air listening refresh", "Reads what you have just listened to and updates how well suggested songs fit that listening. Saves the updated song order and listening summary for later On Air choices while the selected stream continues.",
      "During an On Air session when recent listening changes."),
-    ("radio_directions", "Track radio choices", "Uses the song you started radio from, related music and your listening preferences to choose possible streams. Saves those stream choices in the On Air session so they can be shown after playback starts.",
-     "After playback starts radio from a song."),
+    ("radio_preview_refill", "On Air stream refill", "Prepares more songs for the selected stream and saves each completed preview while playback continues.",
+     "After playback or the saved On Air queue changes."),
+    ("radio_stream_replacement", "On Air stream choices", "Replaces expired or invalidated alternative streams one at a time, independently of the selected stream.",
+     "After an On Air stream needs replacement."),
+    ("radio_queue_refill", "On Air saved queue", "Chooses and saves the next songs in the current playlist, retaining the current song and heard history.",
+     "After playback advances or the selected stream changes."),
     ("first_sounds", "First sounds", "Uses the starter playlist, what is playing and available song suggestions to find more music for your first listening session. Adds songs when needed and saves how far the playlist has progressed.",
      "While the starter playlist needs songs."),
-    ("playlist_navigation", "Open new playlist", "Checks when a playlist you just started is ready to play, then opens it in YouTube Music. Its result is the page change in YouTube Music; the playlist's songs have already been chosen.",
-     "After a new playlist is launched."),
     ("local_scan", "Local music scan", "Checks registered music folders for changed audio files and reads their song details and length. Saves where each playable file is and which song it belongs to, then sends files needing identification to Identify local songs.",
      "On request and when the minute-based folder check finds changed files."),
     ("local_identification", "Identify local songs", "Uses the audio and saved details of files found in your music folder to look up possible song matches. Saves the matches and the information supporting them; a confirmed match lets the file play as that song through the usual controls.",
@@ -122,8 +128,8 @@ FREQUENCY_GROUPS = (
     )),
     ('On request or occasionally', (
         'mix_selection', 'manual_sync', 'playlist_enrichment', 'fresh_pool',
-        'library_pool', 'road_trip', 'radio_prepare', 'radio_session',
-        'radio_now', 'radio_directions', 'first_sounds', 'playlist_navigation',
+        'library_pool', 'road_trip', 'radio_prepare', 'radio_launch', 'radio_tuning', 'radio_session',
+        'radio_now', 'radio_preview_refill', 'radio_stream_replacement', 'radio_queue_refill', 'first_sounds',
         'local_identification', 'spotify_transfer', 'custom_command',
         'cluster_scan', 'history_import', 'home_followup',
     )),
@@ -170,11 +176,14 @@ PURPOSE_SUMMARIES = {
     'library_pool': 'Rank saved songs for mixes',
     'road_trip': 'Choose music for a trip',
     'radio_prepare': 'Choose On Air starting songs',
+    'radio_launch': 'Save the new On Air session',
+    'radio_tuning': 'Apply On Air tuning',
     'radio_session': 'Continue the active stream',
     'radio_now': 'Update On Air song rankings',
-    'radio_directions': 'Choose related radio streams',
+    'radio_preview_refill': 'Refill the selected stream',
+    'radio_stream_replacement': 'Prepare alternative streams',
+    'radio_queue_refill': 'Continue the saved On Air queue',
     'first_sounds': 'Extend the starter playlist',
-    'playlist_navigation': 'Open the playlist to play',
     'local_scan': 'Find music files',
     'local_identification': 'Match files to known songs',
     'spotify_transfer': 'Match your Spotify music',
@@ -192,16 +201,27 @@ def _row(key, title, purpose, schedule):
                 read_percent=None, finalize_percent=None, max_finalize=None, max_finalize_seconds=None)
 
 
-def inventory(runs, *, now, phases=()):
+def inventory(runs, *, now, timing=None):
     """Every job uses actual execution records from the same ledger."""
     recommendation = [_row(job.value, *RECOMMENDATION_JOBS[job]) for job in Job]
     other = [_row(*entry) for entry in OTHER_JOBS]
     on_demand = [_row(*entry) for entry in ON_DEMAND_JOBS]
     rows = {row['key']: row for row in (*recommendation, *other, *on_demand)}
-    for run in sorted(runs, key=lambda run: run['finished_at']):
+    latest = {}
+    for run in runs:
         row = rows.get(run['job'])
         if row is None:
             continue
+        previous = latest.get(run['job'])
+        if previous is None or run['finished_at'] >= previous['finished_at']:
+            latest[run['job']] = run
+        if row['runs_24h'] is None:
+            row['runs_24h'], row['runtime_24h'] = 0, 0.
+        if now - 86400 <= run['finished_at'] <= now:
+            row['runs_24h'] += 1
+            row['runtime_24h'] += run['duration']
+    for key, run in latest.items():
+        row = rows[key]
         timestamp = datetime.fromtimestamp(run['started_at']).astimezone()
         row['last_ran'] = dict(text=timestamp.strftime('%Y-%m-%d %H:%M:%S'),
                                iso=timestamp.isoformat(), timestamp=run['started_at'])
@@ -210,18 +230,11 @@ def inventory(runs, *, now, phases=()):
         row['result'] = run['status'].replace('_', ' ').capitalize()
         if run.get('result'):
             row['result'] += ': ' + run['result']
-        if row['runs_24h'] is None:
-            row['runs_24h'], row['runtime_24h'] = 0, 0.
-        if now - 86400 <= run['finished_at'] <= now:
-            row['runs_24h'] += 1
-            row['runtime_24h'] += run['duration']
     for row in rows.values():
         if row['runtime_24h'] is not None:
             row['runtime_24h_seconds'] = row['runtime_24h']
             row['runtime_24h'] = _duration(row['runtime_24h'])
-    from yt_playlist.controllers.worker_timing import hourly_phases
-    _, timing = hourly_phases(phases, now=now)
-    for key, measured in timing.items():
+    for key, measured in (timing or {}).items():
         if key in rows:
             row = rows[key]
             row['read_percent'] = measured['read_percent']
@@ -232,10 +245,11 @@ def inventory(runs, *, now, phases=()):
     return tuple((name, [rows[key] for key in keys]) for name, keys in FREQUENCY_GROUPS)
 
 
-def phase_chart(phases, *, now):
+def page(runs, phases, *, now):
     from yt_playlist.controllers.worker_timing import hourly_phases
-    bars, _ = hourly_phases(phases, now=now)
-    return [dict(bar, duration=_duration(bar['seconds'])) for bar in bars]
+    bars, timing = hourly_phases(phases, now=now)
+    return dict(groups=inventory(runs, now=now, timing=timing),
+                phase_chart=[dict(bar, duration=_duration(bar['seconds'])) for bar in bars])
 
 
 def _duration(seconds):

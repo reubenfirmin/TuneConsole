@@ -1,4 +1,5 @@
 """Local music API used by the stdio MCP companion and command integrations."""
+import asyncio
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 from urllib.parse import urlsplit
@@ -6,6 +7,7 @@ from uuid import uuid4
 
 from yt_playlist.core.music_api_contract import AppendMusicPlaylist, CreateMusicPlaylist, PlayMusic, SearchMusic, StartRadio
 from yt_playlist.core.metadata_values import DEFAULT_UNIT
+from yt_playlist.core.activity import activity_for
 from yt_playlist.repos.music_api import METRICS
 from yt_playlist.library.music_api_composition import music_api
 from yt_playlist.web.music_player import MusicPlayer
@@ -19,7 +21,14 @@ async def play_music(ctx, request, *, intent=None):
     if intent is None:
         intent = ctx.bridge.begin_playback_intent()
     try:
-        queue = await run_in_threadpool(music_api(ctx).queue, request)
+        if request.kind == 'album':
+            # Acquisition reads on the worker executor; prepared tracklist
+            # writes use its short finalizers before resolving the queue.
+            prepared = activity_for(ctx).start_worker(music_api(ctx).queue,
+                args=(request,), name='prepare album playback')
+            queue = await asyncio.shield(asyncio.wrap_future(prepared))
+        else:
+            queue = await run_in_threadpool(music_api(ctx).queue, request)
         queue = queue[request.start_index:]
         if not queue:
             raise ValueError('The requested playlist position is unavailable')
@@ -119,7 +128,7 @@ def build(ctx):
                     player.visible(socket, message.get('visible') is True)
                 elif message.get('type') == 'playback':
                     player.playback(socket, message.get('playlist'))
-                elif message.get('status') in ('playing', 'unavailable', 'busy', 'superseded'):
+                elif message.get('status') in ('playing', 'dispatched', 'unavailable', 'busy', 'superseded'):
                     player.acknowledge(socket, message.get('id'), {
                         'status': message['status'], 'source': message.get('source'),
                         'source_id': message.get('source_id'), 'video_id': message.get('video_id'),

@@ -201,7 +201,7 @@ def test_clicked_pool_plan_releases_capture_before_publishing():
     command = LibraryPoolPreparation(recommendations, vibe=lambda now: '',
         scheduled=Mock(), snapshot=lambda: nullcontext(capture))
     parameters = {'lane': 'comfort'}
-    assert command.prepare(1000, parameters)
+    assert command.prepare(1000, parameters) == {'empty': False}
     assert events == ['release', 'publish']
     assert 'pending_policies' not in recommendations.prepare_clicked_pool.call_args.kwargs
     assert recommendations.prepare_clicked_pool.call_args.kwargs['input_revision'] == 42

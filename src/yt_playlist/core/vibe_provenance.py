@@ -87,19 +87,24 @@ class ProvenanceFiles:
         return _chunk_at(self.root, pid, content=fao.Content(raw), file_id=file_id)
 
     @contextmanager
-    def garbage(self, *, limit=16):
-        if type(limit) is not int or not 1 <= limit <= 128:
-            raise ValueError('Provenance collection limit must be 1 to 128')
+    def garbage(self, *, limit=256, state=None):
+        if type(limit) is not int or not 1 <= limit <= 512:
+            raise ValueError('Provenance collection limit must be 1 to 512')
         with file_collection.collector(self.root) as admitted:
             if not admitted:
+                if state is not None:
+                    state['blocked'] = True
                 yield iter(())
                 return
             with file_collection.collection(self, self.root, name='.record-collection.json',
                     valid_shard=lambda name: _shard(name) or len(name) == 2 and all(c in '0123456789abcdef' for c in name),
                     prefixes=('', 'by-id')) as work:
+                work.finished = False
                 def candidates():
                     for _ in range(limit):
                         path = work.next()
+                        if work.finished:
+                            return
                         if path is None or path.suffix != '.json' or not _shard(path.stem):
                             continue
                         identity = int(path.stem)
@@ -111,6 +116,8 @@ class ProvenanceFiles:
                         except FileNotFoundError:
                             continue
                         yield path, content, identity if native else None, identity if not native else None
+                    if state is not None and not work.finished:
+                        state['more'] = True
                 try:
                     yield candidates()
                 finally:
@@ -119,21 +126,23 @@ class ProvenanceFiles:
     @staticmethod
     def prune(path, content, *, file_id, ready, owned, before):
         if file_id is not None:
-            if not ready and content.info.ctime_ns / 1e9 <= before:
-                fao.delete(path, expected=content.info.identity, missing_ok=True)
-            return
+            if not ready and content.info.mtime_ns / 1e9 <= before:
+                return bool(fao.delete(path, expected=content.info.identity, missing_ok=True))
+            return False
         records = _calculations(json.loads(content.bytes))
         if any(int(key) // CHUNK_ROWS != int(path.stem) for key in records):
             raise fao.CorruptFile('Prediction provenance differs from its chunk owner')
-        if not ready and records.keys() - owned and content.info.ctime_ns / 1e9 > before:
-            return
+        if not ready and records.keys() - owned and content.info.mtime_ns / 1e9 > before:
+            return False
         retained = {key: value for key, value in records.items() if key in ready}
         if ready - retained.keys():
             raise fao.CorruptFile('Required calculation provenance is missing')
         if retained and retained != records:
             fao.write(path, content.replacing(canonical({'format': 1, 'calculations': retained})))
+            return False
         elif not retained:
-            fao.delete(path, expected=content.info.identity, missing_ok=True)
+            return bool(fao.delete(path, expected=content.info.identity, missing_ok=True))
+        return False
 
     @contextmanager
     def history(self):

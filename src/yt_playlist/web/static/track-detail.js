@@ -6,8 +6,8 @@ function trackDetails(videoId, status, recordingId = null) {
     },
     destroy() { this.destroyed = true; },
     ratingChanged(detail) {
-      if (((this.recordingId && detail.recordingId === this.recordingId) ||
-           (this.videoId && detail.videoId === this.videoId))) {
+      if (this.recordingId && detail.recordingId ? detail.recordingId === this.recordingId :
+          this.videoId && detail.videoId === this.videoId) {
         this.status = detail.likeStatus || (detail.liked ? 'LIKE' :
           this.status === 'LIKE' ? 'INDIFFERENT' : this.status);
       }

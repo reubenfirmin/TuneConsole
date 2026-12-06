@@ -1,13 +1,13 @@
 """FAO observation records. Publishing one event never rewrites the backlog.
 
-Frontend capture stores data, never executable callbacks or SQL. The single
-coordinator projects it later. Do not add a direct-write fast path when the
-writer happens to be idle: capture and attribution must behave the same during
-worker activity, shutdown and restart.
+Observation capture stores data, never executable callbacks or SQL. The single
+coordinator projects it later. Frontend rating commands use its priority writer
+directly and retain already-applied records here for background follow-up.
 """
 from contextlib import contextmanager
 import json
 import math
+import os
 import re
 import time
 
@@ -94,10 +94,12 @@ class InboxFile:
         with fence(self.path.with_suffix('.lock')):
             yield
 
+    def _record(self, row):
+        return self.records / f"{row['sequence']:020d}-{row['kind']}-{row['capture_id']}.json"
+
     def _publish(self, row):
         validate_capture(row)
-        target = self.records / f"{row['sequence']:020d}-{row['kind']}-{row['capture_id']}.json"
-        fao.write(target, fao.Content(json.dumps(row, allow_nan=False,
+        fao.write(self._record(row), fao.Content(json.dumps(row, allow_nan=False,
             separators=(',', ':')).encode(), durable=True))
 
     def _upgrade(self):
@@ -152,29 +154,81 @@ class InboxFile:
             self._save_sequence(row['sequence'])
             self._publish(row)
 
-    def rows(self, *, kind=None):
-        pattern = '*.json' if kind is None else f'*-{kind}-*.json'
-        for path in sorted(self.records.glob(pattern)):
+    def names(self):
+        """Published record names in arrival order, from one directory read.
+
+        Names carry sequence and kind, so one listing can serve a whole worker
+        turn. Plain strings keep that affordable with a long backlog.
+        """
+        try:
+            found = os.listdir(self.records)
+        except FileNotFoundError:
+            return []
+        return sorted(name for name in found if name.endswith('.json'))
+
+    def rows(self, *, kind=None, kinds=None, ordered=False, after=0, through=None, names=None):
+        for name in self.names() if names is None else names:
+            sequence = int(name[:20])
+            if sequence <= after:
+                continue
+            if through is not None and sequence > through:
+                break
+            named = name[21:].split('-', 1)[0]
+            if kind is not None and named != kind or kinds is not None and named not in kinds:
+                continue
+            path = self.records / name
             try:
                 row = json.loads(fao.read(path).bytes)
-            except (FileNotFoundError, fao.FileChanged):
+            except FileNotFoundError:
                 continue  # A committed projection may be acknowledging it now.
+            except fao.FileChanged:
+                if ordered:
+                    raise  # A busy earlier entry cannot be passed by a later update.
+                continue
             validate_capture(row)
             yield row
+
+    def pending(self):
+        """Count published captures without opening their payloads."""
+        try:
+            return sum(1 for name in os.listdir(self.records) if name.endswith('.json'))
+        except FileNotFoundError:
+            return 0
+
+    def has_kinds(self, kinds):
+        """Check whether any queued capture matches kinds without opening payloads."""
+        try:
+            found = os.listdir(self.records)
+        except FileNotFoundError:
+            return False
+        return any(name.endswith('.json') and name[21:].split('-', 1)[0] in kinds for name in found)
 
     def acknowledge(self, capture):
         with self.admission():
             for path in self.records.glob(f'*-{capture}.json'):
-                # A foreground lookup can briefly hold a shared FAO reader.
-                # Delete declines that lease; silently treating it as an ack
-                # would deliver the rating and its native Skip again.
-                deadline = time.monotonic() + 5
-                while not fao.delete(path) and path.exists():
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError('Playback feedback acknowledgement is busy')
-                    time.sleep(.01)
+                self._delete(path)
+
+    def discard(self, row):
+        """Acknowledge a record already in hand, without searching for it."""
+        with self.admission():
+            self._delete(self._record(row))
+
+    def _delete(self, path):
+        # A foreground lookup can briefly hold a shared FAO reader. Delete
+        # declines that lease; silently treating it as an ack would deliver
+        # the rating and its native Skip again.
+        deadline = time.monotonic() + 5
+        while not fao.delete(path) and path.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Playback feedback acknowledgement is busy')
+            time.sleep(.01)
 
     def mark_projected(self, row):
         """Retain delivery work only after its local transaction committed."""
         with self.admission():
             self._publish({**row, 'projected': True})
+
+    def mark_frontend_applied(self, row):
+        """Keep the remaining worker job durable after its quick local update."""
+        with self.admission():
+            self._publish({**row, 'frontend_applied': True})

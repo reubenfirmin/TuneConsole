@@ -1,6 +1,7 @@
 {# Shared recording action. Heart: Feather/Lucide (MIT). #}
-{% if recording_id|default(none) %}{% set liked = recording_rating_status(recording_id) == 'LIKE' %}{% endif %}
-<td class="liked-col" x-data='trackDetails({{ video_id|default(none)|tojson }}, {{ ("LIKE" if liked else "INDIFFERENT")|tojson }}, {{ recording_id|default(none)|tojson }})'
+{% if rating_status is defined %}{% set liked = rating_status == 'LIKE' %}
+{% endif %}
+<td class="liked-col" x-data='trackDetails({{ video_id|default(none)|tojson }}, {{ rating_status|default("LIKE" if liked else "INDIFFERENT")|tojson }}, {{ recording_id|default(none)|tojson }})'
     @track-like-changed.window="ratingChanged($event.detail)">
   <div class="track-cell">
   <button type="button" class="like-btn{{ ' on' if liked }}" :class="{ on: status === 'LIKE' }"

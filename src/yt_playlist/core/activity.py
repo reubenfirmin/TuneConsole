@@ -36,6 +36,7 @@ class _CancellationState:
 
 class Activity:
     def command(self, target, *args, **kwargs):
+        """Run a short mutation on the frontend work queue (the coordinator's writer)."""
         if self.coordinator.writing:
             return target(*args, **kwargs)
         return self.submit(target, *args, **kwargs).result()
@@ -50,13 +51,17 @@ class Activity:
 
     def run_worker(self, job, target, *args, outcome=None, skip_empty=False, **kwargs):
         def execute():
-            if self.executions is None:
-                return target(*args, **kwargs)
-            return self.executions.run(job, target, *args, outcome=outcome, skip_empty=skip_empty, **kwargs)
+            with self.coordinator.worker(job):
+                if self.executions is None:
+                    return target(*args, **kwargs)
+                return self.executions.run(job, target, *args, outcome=outcome, skip_empty=skip_empty, **kwargs)
         return self.coordinator.call(execute, name=str(getattr(job, 'value', job)), priority=BACKGROUND)
 
+    @contextmanager
     def worker_run(self, job):
-        return self.executions.track(job) if self.executions is not None else nullcontext()
+        with self.coordinator.worker(job):
+            with self.executions.track(job) if self.executions is not None else nullcontext() as execution:
+                yield execution
 
     def worker(self, job, target, *args, outcome=None, skip_empty=False, **kwargs):
         """Admit a worker run; accounting happens when execution actually begins."""
@@ -138,18 +143,19 @@ class Activity:
         run.release = release
         return run
 
-    def start_worker(self, target, *, args=(), kwargs=None, name=None, worker=None, outcome=None):
+    def start_worker(self, target, *, args=(), kwargs=None, name=None, worker=None, outcome=None,
+                     priority=BACKGROUND):
         run = (self.worker(worker, target, *args, outcome=outcome, **(kwargs or {}))
                if worker is not None else self.wrap(name or target.__name__, target, *args, **(kwargs or {})))
         try:
-            future = self.coordinator.submit(run, name=name or worker or target.__name__)
+            future = self.coordinator.submit(run, name=name or worker or target.__name__, priority=priority)
         except BaseException:
             run.release()
             raise
         future.add_done_callback(lambda f: run.release() if f.cancelled() else None)
         return future
 
-    def schedule(self, name, target, *, delay=0, interval=None, priority=BACKGROUND):
+    def schedule(self, name, target, *, delay=0, interval=None, priority=BACKGROUND, parallel=False):
         """Schedule a bounded turn. Waiting for its due time is not active work."""
         def turn():
             try:
@@ -161,7 +167,7 @@ class Activity:
             return run()
 
         return self.coordinator.submit(turn, name=name,
-            key=name, delay=delay, interval=interval, priority=priority)
+            key=name, delay=delay, interval=interval, priority=priority, parallel=parallel)
 
     def checkpoint(self):
         self.coordinator.checkpoint()

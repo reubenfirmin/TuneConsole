@@ -19,6 +19,9 @@ def build(ctx) -> APIRouter:
         else:
             with store.read_view(pinned=True) as reader:
                 data = Ctx.collection_commands(ctx, reader=reader).albums("saved")
+        if view == 'saved':
+            request.state.album_artist_credits = store.artists.album_navigation_credits(
+                row.get('browse') for row in data.get('saved') or ())
         return templates.TemplateResponse(request, "albums.html", data)
 
     @router.get("/artists")

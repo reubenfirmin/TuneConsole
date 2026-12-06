@@ -1,26 +1,19 @@
 """Generated playlist creation, quarantine, recipe materialization and unattended collection."""
 import json
 import logging
-from contextlib import nullcontext
 from types import SimpleNamespace
-from uuid import uuid4
 
 from yt_playlist.core.activity import WorkClosing
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.library.playlist_backups import backup_playlist
 from yt_playlist.library.playlist_catalog import fetch_song_duration
 from yt_playlist.library.playlist_deletion import delete_backed_up, resume_gc_deletion
 from yt_playlist.library import playlist_gc_retry
 from yt_playlist.library.playlist_policy import collection_targets, generated_memberships
-from yt_playlist.library.playlist_metadata import GENERATED_DESCRIPTION, versioned_title
-from yt_playlist.library.playlist_writes import (
-    account_additions, add_items as _add_items)
-from yt_playlist.library.playlist_snapshot import http_status
-from yt_playlist.library.undo_conflicts import playlist_state
+from yt_playlist.library.playlist_metadata import versioned_title
 from yt_playlist.repos.base import GENERATED_GROUP
-from yt_playlist.util.action_kinds import COPY_PLAYLIST, GC_GENERATED
+from yt_playlist.util.action_kinds import GC_GENERATED
 
 logger = logging.getLogger(__name__)
 
@@ -182,13 +175,11 @@ def gc_generated_playlists(store, clients, now, grace_days=None, *, retry_only=F
 
 def create_generated_playlist(store, title, tracks, client, now, account_id=None, group=None,
                               recipe=None, *, max_duration_s=None, on_created=None,
-                              destination=(), policy='source', radio_readback=None, defer_radio_publication=False,
-                              episode_id=None) -> dict:
+                              destination=(), policy='source') -> dict:
     """Save selected recommendations locally before publishing a YouTube mirror.
 
-    Radio keeps its session publication flow; other generated playlists use the
-    ordinary playlist controller so unavailable accounts and interrupted writes
-    cannot discard selected occurrences.
+    All callers use the ordinary playlist controller. Unavailable accounts and
+    interrupted provider writes cannot discard the selected occurrences.
     """
     from yt_playlist.rec import rec_params
     from yt_playlist.core.action_errors import ActionInputError
@@ -211,8 +202,7 @@ def create_generated_playlist(store, title, tracks, client, now, account_id=None
             dur = store.tracks.known_duration(t.get("title") or "", t.get("artist") or "")
         if dur is None:
             if client is not None:
-                with (work_span('radio: provider duration', announce=True) if radio_readback else nullcontext()):
-                    dur = fetch_song_duration(client, t["video_id"])
+                dur = fetch_song_duration(client, t["video_id"])
             if dur is not None and recording:
                 # Retain newly learned lengths even when every song is rejected,
                 # so the next preview does not offer the same unusable DJ mix.
@@ -258,115 +248,24 @@ def create_generated_playlist(store, title, tracks, client, now, account_id=None
     if not recording or getattr(store, 'activity_paused', False):
         # The local row must exist before a provider write can be offered.
         raise WorkClosing('Playlist save paused while the library is read-only')
-    if radio_readback is None:
-        local_id = store.playlists.create_video_playlist(
-            title, uniq, account_id=account_id, generated=True, now=now)
-        scope = store.playlists.get_playlist(local_id).playlist_scope_id
-        if group != GENERATED_GROUP:
-            store.playlists.set_playlist_group(scope, group)
-        if recipe is not None:
-            store.playlist_recipes.set_recipe(scope, recipe, now)
-        remote = None
-        if client is not None and account_id is not None:
-            try:
-                store.playlists.reconcile_mirror(local_id, {account_id: client})
-                remote = store.playlists.get_playlist(local_id).provider_playlist_id
-            except Exception:
-                # The authoritative playlist and durable attempt remain available
-                # while the mirror worker waits for the provider or account.
-                logger.warning('Generated playlist mirror is pending for %s', local_id, exc_info=True)
-        if remote is not None and on_created is not None:
-            on_created(remote, title)
-        return {'new_ytm': remote, 'pid': local_id, 'title': title, 'added': len(uniq),
-                'skipped': excluded + excluded_versions, 'excluded_versions': excluded_versions,
-                'tracks': uniq}
-    radio_local, radio_marker = store.playlists.create_radio_playlist(
-        title, uniq, account_id=account_id, episode_id=episode_id or uuid4().hex, now=now)
+    local_id = store.playlists.create_video_playlist(
+        title, uniq, account_id=account_id, generated=True, now=now)
+    scope = store.playlists.get_playlist(local_id).playlist_scope_id
+    if group != GENERATED_GROUP:
+        store.playlists.set_playlist_group(scope, group)
     if recipe is not None:
-        scope = store.playlists.get_playlist(radio_local).playlist_scope_id
         store.playlist_recipes.set_recipe(scope, recipe, now)
-    description = GENERATED_DESCRIPTION + '\n' + radio_marker
-    publication = None
-    keep_radio_launch = False
-    try:
-        with (work_span('radio: provider create', announce=True) if radio_readback else nullcontext()):
-            try:
-                new_pid = client.create_playlist(title, description)
-            except Exception as exc:
-                if radio_local is not None and (http_status(exc) in (400, 401, 403)
-                        or getattr(exc, 'outcome', None) == 'not-dispatched'):
-                    # This attempt definitely made no playlist. Let the local
-                    # playlist retry mirroring when account access returns.
-                    store.playlists.repository.clear_rejected_mirror_create(radio_local, radio_marker)
-                raise
-        if on_created is not None:
-            on_created(new_pid, title)
-        recording = recording and not getattr(store, 'activity_paused', False)
-        handles = {}
-        with (work_span('radio: provider add', announce=True) if radio_readback else nullcontext()):
-            addition = account_additions(_add_items, client, new_pid, [t["video_id"] for t in uniq],
-                                        prior_tracks=[], set_video_ids=handles)
-        added, skipped = addition.added, addition.skipped
-        confirmed = set(addition.confirmed)
-        confirmed_tracks = [t for t in uniq if t['video_id'] in confirmed]
-        snapshot = (radio_readback(client, new_pid, list(addition.confirmed))
-                    if radio_readback is not None and not addition.failure else None)
-        if recording:
-            undo = _radio_undo(new_pid, account_id, title, confirmed_tracks, addition, snapshot, description)
-            if (defer_radio_publication and confirmed_tracks and not addition.failure and undo['post']
-                    and all(row.get('isAvailable') is not False for row in snapshot['tracks'])):
-                from yt_playlist.library.radio_launch_publication import RadioLaunchPublication
-                publication = RadioLaunchPublication(_generated_copy_params(title, group, addition, handles, excluded),
-                                                      json.dumps(undo), group, radio_local, radio_marker)
-                db_pid = radio_local
-            else:
-                with work_span('radio: publish recovery copy', announce=True):
-                    with atomic_write(store):
-                        db_pid = _publish_generated_radio(store, new_pid, account_id, group, now,
-                                                          radio_local, radio_marker, undo['post'])
-                    _record_generated_copy(store, title, group, addition, handles, excluded, undo, now)
-        else:
-            # A shutdown after remote create leaves the selected local row and
-            # marker available for the mirror worker to attach on restart.
-            db_pid = radio_local
-        addition.finish()
-        keep_radio_launch = radio_local is not None
-        return {"new_ytm": new_pid, "pid": db_pid, "title": title, "added": added,
-                "skipped": len(skipped) + excluded + excluded_versions, "excluded_versions": excluded_versions,
-                "added_handles": handles, "tracks": confirmed_tracks,
-                **({'initial_snapshot': snapshot, 'launch_publication': publication} if radio_readback is not None else {})}
-    finally:
-        if radio_local is not None and not keep_radio_launch:
-            store.playlists.release_radio_launch(radio_local)
-
-
-def _publish_generated_radio(store, new_pid, account, group, now, local_id, marker, post):
-    pid, scope = store.playlists.repository.attach_radio_launch(
-        local_id, account, new_pid, group, marker, post, now)
-    store.radio_checkpoints.repository.remember_scope(scope)
-    return pid
-
-
-def _radio_undo(new_pid, account, title, tracks, addition, snapshot, description=GENERATED_DESCRIPTION):
-    snapshot = addition.failure.snapshot if addition.failure else snapshot
-    post = playlist_state(snapshot) if snapshot is not None and not snapshot.get('_radio_count_adjusted') else None
-    if post and (post['videos'] != [track['video_id'] for track in tracks] or post['title'] not in (None, title)
-                 or post['description'] not in (None, description)):
-        post = None
-    undo = {'new_ytm': new_pid, 'target_identity': account, 'post': post}
-    if addition.failure:
-        undo['addition'] = addition.diagnostics()
-    return undo
-
-
-def _generated_copy_params(title, group, addition, handles, excluded):
-    return json.dumps({'title': title, 'source': 'recommendations', 'group': group, 'added': addition.added,
-                       'skipped': len(addition.skipped) + excluded, 'addition': addition.diagnostics(),
-                       'added_handles': handles, 'partial': bool(addition.failure)})
-
-
-def _record_generated_copy(store, title, group, addition, handles, excluded, undo, now):
-    store.actions.record_action(COPY_PLAYLIST, _generated_copy_params(title, group, addition, handles, excluded),
-                                '{}', 'executed', json.dumps(undo), now)
-
-
+    remote = None
+    if client is not None and account_id is not None:
+        try:
+            store.playlists.reconcile_mirror(local_id, {account_id: client})
+            remote = store.playlists.get_playlist(local_id).provider_playlist_id
+        except Exception:
+            # The authoritative playlist and durable attempt remain available
+            # while the mirror worker waits for the provider or account.
+            logger.warning('Generated playlist mirror is pending for %s', local_id, exc_info=True)
+    if remote is not None and on_created is not None:
+        on_created(remote, title)
+    return {'new_ytm': remote, 'pid': local_id, 'title': title, 'added': len(uniq),
+            'skipped': excluded + excluded_versions, 'excluded_versions': excluded_versions,
+            'tracks': uniq}

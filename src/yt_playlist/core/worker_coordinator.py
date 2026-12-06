@@ -3,12 +3,14 @@
 Worker calculations run on a bounded executor with query-only connections.
 They submit synchronous finalizers to the coordinator and may wait for those
 results; the coordinator never waits for a calculation. Frontend writes take
-priority over queued finalizers. One calculation and one evidence drain may
-run concurrently so a long calculation cannot delay foreground evidence.
+priority over queued finalizers. Explicitly independent calculations may share
+two bounded reader slots; evidence and explicit user calculations each retain
+one independent reader slot. All local publications still use the sole writer.
 """
 from concurrent.futures import Future, ThreadPoolExecutor
+from collections import Counter
 from contextvars import Context, ContextVar
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import count
 from functools import wraps
@@ -22,10 +24,13 @@ from yt_playlist.core.domain_lock import require_unlocked
 
 URGENT = 0
 EVIDENCE = 1
-BACKGROUND = 2
+INTERACTIVE = 2
+BACKGROUND = 3
 _CURRENT = ContextVar('tuneconsole_worker_coordinator', default=None)
 _FINALIZER = ContextVar('tuneconsole_worker_finalizer', default=None)
 _PRIORITY = ContextVar('tuneconsole_worker_priority', default=BACKGROUND)
+_WORKERS = ContextVar('tuneconsole_worker_types', default=())
+_SCHEDULED = ContextVar('tuneconsole_worker_scheduled', default=False)
 logger = logging.getLogger(__name__)
 
 
@@ -121,6 +126,8 @@ class _Turn:
     order: int
     interval: float | None = None
     publication: bool = False
+    workers: tuple = ()
+    parallel: bool = False
 
 
 class WorkerCoordinator:
@@ -133,12 +140,19 @@ class WorkerCoordinator:
         self._order = count()
         self._thread = None
         self._executor = None
-        self._reading = set()
+        self._reading = Counter()
+        self._running = set()
+        self._worker_readers = Counter()
+        self._worker_writers = set()
         self._stopping = False
 
     @property
     def current(self):
         return _CURRENT.get() is self
+
+    @property
+    def scheduled(self):
+        return self.current and _SCHEDULED.get()
 
     @property
     def writing(self):
@@ -149,12 +163,15 @@ class WorkerCoordinator:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stopping = False
-            self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='worker-reader')
+            # Two independent maintenance calculations, one evidence drain and
+            # one explicit user calculation. A long sync or stream replacement
+            # must not keep Start/Apply waiting for maintenance to finish.
+            self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='worker-reader')
             self._thread = threading.Thread(target=self._run, name='worker-coordinator', daemon=True)
             self._thread.start()
 
     def submit(self, target, *, name='worker', priority=BACKGROUND, delay=0,
-               key=None, interval=None):
+               key=None, interval=None, parallel=False):
         """Coalesce named scheduled work; one-shot commands keep their own result."""
         with self._condition:
             if self._stopping:
@@ -168,7 +185,7 @@ class WorkerCoordinator:
                 return existing.future
             future = Future()
             self._turns[key] = _Turn(name, target, future, self.clock() + delay,
-                                     priority, next(self._order), interval)
+                                     priority, next(self._order), interval, parallel=parallel)
             self.start()
             self._condition.notify_all()
             return future
@@ -186,16 +203,72 @@ class WorkerCoordinator:
             return target()
         return self.submit(target, name=name, priority=priority).result()
 
+    @contextmanager
+    def worker(self, job):
+        """Keep each worker type out of the reader and writer simultaneously."""
+        job = str(getattr(job, 'value', job))
+        workers = _WORKERS.get()
+        if job in workers:
+            yield
+            return
+        writing = self.writing
+        with self._condition:
+            if writing:
+                # The sole writer must never wait for a reader that may need it.
+                if self._worker_readers[job]:
+                    raise RuntimeError(f'Worker {job} is still reading; schedule its calculation')
+                self._worker_writers.add(job)
+            else:
+                self._condition.wait_for(lambda: job not in self._worker_writers)
+                self._worker_readers[job] += 1
+        token = _WORKERS.set((*workers, job))
+        try:
+            yield
+        finally:
+            _WORKERS.reset(token)
+            with self._condition:
+                if writing:
+                    self._worker_writers.remove(job)
+                else:
+                    self._worker_readers[job] -= 1
+                self._condition.notify_all()
+
+    @contextmanager
+    def _yield_workers(self):
+        """A synchronous finalizer pauses every enclosing worker's reader."""
+        workers = _WORKERS.get()
+        with self._condition:
+            self._worker_readers.subtract(workers)
+            self._condition.notify_all()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._condition.wait_for(lambda: not self._worker_writers.intersection(workers))
+                self._worker_readers.update(workers)
+
+    def _ready(self, key, turn):
+        if key in self._running:
+            return False
+        if turn.publication:
+            return not any(self._worker_readers[job] for job in turn.workers)
+        # Ordinary maintenance remains serial. Stream work opts into one extra
+        # calculation slot, so a held replacement cannot stop the active refill.
+        limit = 2 if turn.priority == BACKGROUND and turn.parallel else 1
+        return turn.priority == URGENT or self._reading[turn.priority] < limit
+
     def _take(self, *, urgent_only=False):
         now = self.clock()
         eligible = [(key, turn) for key, turn in self._turns.items()
                     if turn.due <= now and (not urgent_only or turn.priority == URGENT)
-                    and (turn.publication or turn.priority == URGENT
-                         or turn.priority not in self._reading)]
+                    and self._ready(key, turn)]
         if not eligible:
             return None
         key, turn = min(eligible, key=lambda item: (item[1].priority, item[1].order))
         del self._turns[key]
+        self._running.add(key)
+        if turn.publication:
+            self._worker_writers.update(turn.workers)
         return key, turn
 
     def checkpoint(self):
@@ -230,7 +303,8 @@ class WorkerCoordinator:
         publish = worker_publication(lambda: self.finalize(target, *args, **kwargs))
         with self._condition:
             self._turns[object()] = _Turn('worker finalize', publish, future,
-                self.clock(), _PRIORITY.get(), next(self._order), publication=True)
+                self.clock(), _PRIORITY.get(), next(self._order), publication=True,
+                workers=_WORKERS.get())
             self._condition.notify_all()
         return future
 
@@ -246,7 +320,7 @@ class WorkerCoordinator:
             raise RuntimeError('Only an admitted worker may finalize output')
         if not self.writing:
             from yt_playlist.controllers.worker_executions import waiting_for_publication
-            with waiting_for_publication():
+            with waiting_for_publication(), self._yield_workers():
                 return self.dispatch_finalizer(target, *args, **kwargs).result()
         if _FINALIZER.get() is self:
             return _invoke_finalizer(target, *args, **kwargs)
@@ -261,6 +335,17 @@ class WorkerCoordinator:
         from yt_playlist.core.db_context import _finalizer_writer
         with _finalizer_writer(), self.writer._connection_lock:
             connection = self.writer._connection
+            # A frontend command already owns this writer. Its explicit atomic
+            # unit keeps commit/rollback ownership across nested domain saves.
+            # Background publications still require an idle writer on entry.
+            joined = (_PRIORITY.get() == URGENT and getattr(connection, '_atomic_unit', False))
+            if joined:
+                with worker_phase('finalize'):
+                    token = _FINALIZER.set(self)
+                    try:
+                        return _invoke_finalizer(target, *args, **kwargs)
+                    finally:
+                        _FINALIZER.reset(token)
             if connection.in_transaction:
                 raise RuntimeError('Worker finalize requires an idle writer')
             with worker_phase('finalize'):
@@ -283,18 +368,27 @@ class WorkerCoordinator:
     def _execute_turn(self, key, turn):
         if not turn.future.set_running_or_notify_cancel():
             with self._condition:
-                if turn.priority != URGENT and not turn.publication:
-                    self._reading.discard(turn.priority)
+                self._running.discard(key)
+                if turn.publication:
+                    self._worker_writers.difference_update(turn.workers)
+                elif turn.priority != URGENT:
+                    self._reading[turn.priority] -= 1
                 self._condition.notify_all()
             return
         token = _CURRENT.set(self)
         priority_token = _PRIORITY.set(turn.priority)
+        workers_token = _WORKERS.set(turn.workers)
+        scheduled_token = _SCHEDULED.set(isinstance(key, str))
         try:
             with ExitStack() as phase:
                 if turn.priority != URGENT and not turn.publication and self.writer is not None:
                     from yt_playlist.core.db_context import RequestRead
                     from yt_playlist.core.read_role import background_reads
-                    phase.enter_context(background_reads())
+                    # Explicit user calculations use ordinary request reader
+                    # capacity. Giving them a thread but charging the three
+                    # background DB readers would recreate the same starvation.
+                    if turn.priority != INTERACTIVE:
+                        phase.enter_context(background_reads())
                     phase.enter_context(RequestRead(self.writer).entered())
                 result = turn.target()
         except BaseException as exc:
@@ -304,19 +398,28 @@ class WorkerCoordinator:
             repeat = turn.interval
         else:
             turn.future.set_result(result)
-            repeat = result.after if isinstance(result, Again) else turn.interval
+            # A finalizer returns the calculation's scheduling decision to its
+            # waiting reader. Replaying the publication itself would apply the
+            # same result again while the reader starts its next calculation.
+            repeat = result.after if isinstance(result, Again) and not turn.publication else turn.interval
         finally:
+            _SCHEDULED.reset(scheduled_token)
+            _WORKERS.reset(workers_token)
             _PRIORITY.reset(priority_token)
             _CURRENT.reset(token)
         with self._condition:
-            if turn.priority != URGENT and not turn.publication:
-                self._reading.discard(turn.priority)
+            self._running.discard(key)
+            if turn.publication:
+                self._worker_writers.difference_update(turn.workers)
+            elif turn.priority != URGENT:
+                self._reading[turn.priority] -= 1
             if repeat is not None:
                 # A trigger during execution may already have queued the next
                 # turn. Keep its earlier due time and its completion handle.
                 if not self._stopping and key not in self._turns and key not in self._cancelled:
                     self._turns[key] = _Turn(turn.name, turn.target, Future(),
-                        self.clock() + max(0, repeat), turn.priority, next(self._order), turn.interval)
+                        self.clock() + max(0, repeat), turn.priority, next(self._order), turn.interval,
+                        parallel=turn.parallel)
             self._condition.notify_all()
 
     def _run(self):
@@ -329,18 +432,17 @@ class WorkerCoordinator:
             with self._condition:
                 selected = self._take()
                 if selected is None:
-                    if self._stopping and not self._reading:
+                    if self._stopping and not any(self._reading.values()):
                         self._executor.shutdown(wait=False)
                         return
-                    due = min((turn.due for turn in self._turns.values()
-                               if turn.publication or turn.priority == URGENT
-                               or turn.priority not in self._reading), default=None)
+                    due = min((turn.due for key, turn in self._turns.items()
+                               if self._ready(key, turn)), default=None)
                     self._condition.wait(None if due is None else max(0, due - self.clock()))
                     continue
                 _, turn = selected
                 reading = turn.priority != URGENT and not turn.publication
                 if reading:
-                    self._reading.add(turn.priority)
+                    self._reading[turn.priority] += 1
                     self._executor.submit(self._execute, *selected)
             if not reading:
                 self._execute(*selected)

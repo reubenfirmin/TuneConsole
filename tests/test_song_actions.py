@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from tests.metadata_provenance_support import metadata_provenance
-from tests.test_playlist_mirroring import MirrorClient
+from tests.test_playlist_mirroring import MirrorClient, settle_mirror
 from yt_playlist.web import app as webapp
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes import app_update, playlists as playlist_routes, songs as song_routes
@@ -119,7 +119,7 @@ def test_create_saves_an_ordinary_playlist_before_mirroring_on_main_account(song
     assert not songs["other"].created and not songs["other"].added
     main, other = MirrorClient(), MirrorClient()
     other_id = songs["store"].playlists.get_playlist(songs["destination"]).account_id
-    assert songs["store"].playlists.reconcile_mirror(playlist.id, {
+    assert settle_mirror(songs["store"].playlists, playlist.id, {
         songs["main_id"]: main, other_id: other}) == 'confirmed'
     mirrored = songs["store"].playlists.get_playlist(playlist.id)
     assert [t['videoId'] for t in main.playlists[mirrored.provider_playlist_id]['tracks']] == [SONG['video_id']]
@@ -135,7 +135,7 @@ def test_add_uses_destination_account_and_preserves_existing_order(songs, cover)
     main, other = MirrorClient(), MirrorClient()
     other.playlists['DEST'] = {'title': 'Evening mix', 'description': '', 'tracks': []}
     clients = {songs['main_id']: main, store.playlists.get_playlist(destination).account_id: other}
-    assert store.playlists.reconcile_mirror(destination, clients) == 'confirmed'
+    assert settle_mirror(store.playlists, destination, clients) == 'confirmed'
     writes = other.writes
     response = http.post("/songs/add-to-playlist", json={"playlist_id": destination, "song": SONG})
     assert response.status_code == 200 and response.json()["message"] == "Song added."
@@ -146,11 +146,11 @@ def test_add_uses_destination_account_and_preserves_existing_order(songs, cover)
     assert store.playlists.get_playlist(destination).thumbnail == (cover or SONG["thumbnail"])
     again = http.post("/songs/add-to-playlist", json={"playlist_id": destination, "song": SONG})
     assert "already" in again.json()["message"]
-    assert store.playlists.reconcile_mirror(destination, clients) == 'confirmed'
+    assert settle_mirror(store.playlists, destination, clients) == 'confirmed'
     assert [t['videoId'] for t in other.playlists['DEST']['tracks']] == ['owned-song', SONG['video_id']]
     assert other.writes == writes + 1
     assert main.creations == main.writes == 0
-    assert store.playlists.reconcile_mirror(destination, clients) == 'confirmed'
+    assert settle_mirror(store.playlists, destination, clients) == 'confirmed'
     assert other.writes == writes + 1
 
 
@@ -183,7 +183,7 @@ def test_disconnected_main_creates_locally_and_mirrors_when_its_account_returns(
     assert store.playlists.playback_plan(pid)['kind'] == 'local'
     main, other = MirrorClient(), MirrorClient()
     other_id = store.playlists.get_playlist(songs['destination']).account_id
-    assert store.playlists.reconcile_mirror(pid, {songs['main_id']: main, other_id: other}) == 'confirmed'
+    assert settle_mirror(store.playlists, pid, {songs['main_id']: main, other_id: other}) == 'confirmed'
     assert main.creations == 1 and other.creations == 0
     assert [t['videoId'] for t in main.playlists['PL_MIRROR_1']['tracks']] == [SONG['video_id']]
 
@@ -197,7 +197,7 @@ def test_offline_destination_accepts_song_before_its_account_returns(songs):
     assert not songs['main'].added and not songs['other'].added
     offline = MirrorClient()
     offline.playlists['OFFLINE'] = {'title': 'Offline mix', 'description': '', 'tracks': []}
-    assert store.playlists.reconcile_mirror(pid, {
+    assert settle_mirror(store.playlists, pid, {
         store.playlists.get_playlist(pid).account_id: offline}) == 'confirmed'
     assert [t['videoId'] for t in offline.playlists['OFFLINE']['tracks']] == [SONG['video_id']]
     assert offline.creations == 0
@@ -215,7 +215,7 @@ def test_remote_create_failure_preserves_local_playlist_and_recovers_without_dup
     assert store.playlists.get_playlist(pid).title == 'Mix'
     assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [SONG['video_id']]
     assert store.playlists.playback_plan(pid)['kind'] == 'local'
-    assert store.playlists.reconcile_mirror(pid, clients) == 'confirmed'
+    assert settle_mirror(store.playlists, pid, clients) == 'confirmed'
     assert mirror.creations == 1
     assert [t['videoId'] for t in mirror.playlists['PL_MIRROR_1']['tracks']] == [SONG['video_id']]
 
@@ -256,9 +256,9 @@ def test_new_song_playlist_survives_incomplete_first_page_and_lost_add_reply(son
     assert store.playlists.playback_plan(playlist.id)['kind'] == 'local'
     monkeypatch.setattr(client, 'get_playlist', readable)
     client.fail_after_add = unknown
-    assert store.playlists.reconcile_mirror(playlist.id, clients) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist.id, clients) == 'confirmed'
     writes = client.writes
-    assert store.playlists.reconcile_mirror(playlist.id, clients) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist.id, clients) == 'confirmed'
     assert client.creations == 1 and client.writes == writes == 1
     assert [t['videoId'] for t in client.playlists['PL_MIRROR_1']['tracks']] == [SONG['video_id']]
 
@@ -289,7 +289,7 @@ def test_song_creation_and_add_keep_local_order_through_rejected_or_lost_remote_
     clients = {songs['main_id']: main, store.playlists.get_playlist(songs['destination']).account_id: other}
     store.playlists.set_playlist_tracks(songs['destination'],
         store.playlists.get_playlist_track_ids(songs['source']))
-    assert store.playlists.reconcile_mirror(songs['destination'], clients) == 'confirmed'
+    assert settle_mirror(store.playlists, songs['destination'], clients) == 'confirmed'
     response = songs["http"].post("/songs/create-playlist", json={"name": "Mix", "song": SONG})
     assert response.status_code == 200
     data = response.json()
@@ -310,7 +310,9 @@ def test_song_creation_and_add_keep_local_order_through_rejected_or_lost_remote_
             if unknown:
                 unseen[identity] = read(identity)
                 add(identity, videos, **options)
-                raise RuntimeError('Song response lost after commit')
+                # The fixture extension owns provider transport failures;
+                # the backend receives no execution acknowledgement.
+                raise OSError('Song response lost after commit')
             return {'status': 'STATUS_FAILED'}
 
         def readback(identity, **options):
@@ -333,12 +335,12 @@ def test_song_creation_and_add_keep_local_order_through_rejected_or_lost_remote_
             assert store.playlists.reconcile_mirror(pid, clients) == 'pending_update'
             assert mirror.writes == writes
             clock[0] += playlists.MIRROR_READBACK_WAIT_S
-            assert store.playlists.reconcile_mirror(pid, clients) == 'confirmed'
+            assert settle_mirror(store.playlists, pid, clients) == 'confirmed'
             assert mirror.writes == writes + int(not unknown)
         remote_id = store.playlists.get_playlist(pid).provider_playlist_id
         assert [t['videoId'] for t in mirror.playlists[remote_id]['tracks']] == expected
         writes = mirror.writes
-        assert store.playlists.reconcile_mirror(pid, clients) == 'confirmed'
+        assert settle_mirror(store.playlists, pid, clients) == 'confirmed'
         assert mirror.writes == writes
     assert main.creations == 1 and other.creations == 0
 

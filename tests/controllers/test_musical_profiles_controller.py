@@ -221,8 +221,8 @@ def test_empty_provenance_does_not_open_sql_or_files(profiles):
 
 def test_readiness_preserves_explicit_page_hash_and_missing_profile_fits(profiles):
 
-    rows = [('song', 'v', 'digest', 'relax', .8, .5, 'provider', 'stamp'),
-            ('unprepared', None, None, 'relax', .9, .9, 'provider', 'stamp')]
+    rows = [('song', 'v', 'digest', 'relax', .8, .5, 'provider'),
+            ('unprepared', None, None, 'relax', .9, .9, 'provider')]
     profiles.repository.readiness_rows.return_value = rows
     fingerprint, values = profiles.readiness_state(['song', 'unprepared', 'song'])
     assert fingerprint == hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode()).hexdigest()

@@ -71,8 +71,8 @@ def membership_reference(conn,account_id,playlist_ytm_id):
         return None
     memberships = conn.execute('SELECT p.id,p.is_current FROM playlists p '
         'JOIN playlist_scopes s ON s.id=p.playlist_scope_id WHERE p.account_id=? '
-        'AND s.provider_playlist_id IN (?,?) ORDER BY p.is_current DESC LIMIT 2',
-        (account_id,playlist_ytm_id,playlist_ytm_id.removeprefix('RDAMPL'))).fetchall()
+        'AND (s.provider_playlist_id IN (?,?) OR s.id=?) ORDER BY p.is_current DESC LIMIT 2',
+        (account_id,playlist_ytm_id,playlist_ytm_id.removeprefix('RDAMPL'),playlist_ytm_id)).fetchall()
     if len(memberships) == 1 or (len(memberships) == 2 and memberships[0][1] > memberships[1][1]):
         return memberships[0][0]
     return None

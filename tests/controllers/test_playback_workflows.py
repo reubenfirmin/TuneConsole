@@ -4,7 +4,7 @@ from copy import deepcopy
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 import json
-from threading import Event
+from threading import Event, RLock
 
 import pytest
 
@@ -43,12 +43,11 @@ def test_admitted_observation_uses_durable_capture_before_projection():
     ports = [Mock() for _ in range(5)]
     accounts, tracks, history, settings, events = ports
     accounts.get_accounts.return_value = [NS(id=3, brand_account_id='')]
-    capture, confirmed, refresh, exit = [Mock() for _ in range(4)]
-    deferred = Mock(return_value=True)
-    command = PlaybackObservations(*ports, deferred=deferred, capture=capture,
+    capture, confirmed, exit = [Mock() for _ in range(3)]
+    command = PlaybackObservations(*ports, capture=capture,
         album_context=Mock(), record_playback=Mock(), capture_start=Mock(), observe_exit=exit,
         rating_observations=Mock(), confirmed_rating=confirmed, observe_like=Mock(),
-        reconcile_ratings=Mock(), refresh_ratings=refresh)
+        reconcile_ratings=Mock())
     frame = dict(kind='ended', brandId='', videoId='video', position=100, duration=100)
     assert command.observe('player', frame, 20)
     capture.assert_called_once_with('player', 3, frame, 20)
@@ -67,7 +66,9 @@ def test_status_joins_captured_player_state_with_explicit_library_ports():
     tracks.thumbnail_for_video.return_value = 'art'
     collection = Mock()
     collection.playback_source.return_value = dict(kind='playlist', id=4, title='Saved')
-    command = PlaybackCommands(player, Mock(), tracks, Mock(), Mock(), collection,
+    playlists = Mock()
+    playlists.playback_context_entries.return_value = [{'id': 1, 'video_id': 'video'}]
+    command = PlaybackCommands(player, Mock(), tracks, playlists, Mock(), collection,
         radio=None, work=Mock(), now=lambda: 20, ops=Mock(), rating=lambda video: {'status': 'LIKE'},
         identity=Mock(), duration=Mock(), record_next=Mock(), paused=lambda: False,
         measure=Mock(), logger=Mock(), monotonic=lambda: 100)
@@ -211,7 +212,9 @@ def test_tv_preparation_preserves_output_when_source_changes_and_retains_refresh
 
 
 def test_radio_admits_intent_before_worker_and_cancellation_prevents_start():
-    radio = Mock(spec_set=['launch_request', 'active', 'starter_seed', 'bootstrap', 'start', 'seed_menu_is_stale'])
+    radio = Mock(spec_set=['launch_request', 'active', 'starter_seed', 'bootstrap', 'start', 'seed_menu_is_stale', 'lock'])
+    radio.lock = RLock()
+    radio.start.return_value = {'ok': True}
     cancelled = Event()
     from yt_playlist.web.radio_state import LaunchAdmission
 
@@ -248,16 +251,57 @@ def test_radio_admits_intent_before_worker_and_cancellation_prevents_start():
     radio.start.assert_not_called()
 
 
-def test_radio_admission_defers_reading_the_panel_until_access_requires_it():
+@pytest.mark.parametrize('operation', ['seed', 'start'])
+@pytest.mark.parametrize('earned,starter,valid_starter,allowed', [
+    (True, False, False, True),
+    (False, False, False, False),
+    (False, True, True, True),
+    (False, True, False, False),
+])
+def test_radio_admission_uses_retained_access_without_panel_preparation(
+        tmp_path, operation, earned, starter, valid_starter, allowed):
+    from yt_playlist.core.onboarding_progress import OnboardingProgress
+    from yt_playlist.rec import access
     from yt_playlist.web.radio_state import LaunchAdmission
 
+    progress = OnboardingProgress(tmp_path, RLock())
+    if earned:
+        progress.record(10, unlocked=['radio'])
+    store = NS(onboarding_progress=progress)
     radio = Mock(active=False)
+    radio.lock = RLock()
+    radio.start.return_value = {'ok': True}
     radio.seed_menu_is_stale.return_value = False
-    command = RadioCommands(radio, Mock(), Mock(), completed=lambda: True, require=Mock(), logger=Mock())
-    command.start({'video_id': 'chosen-song', 'menu_id': 'shown-menu'}, 17, LaunchAdmission('request'))
-    command.require.assert_called_once_with('radio', load_radio=radio.bootstrap)
+    radio.starter_seed.return_value = valid_starter
+    settings = Mock()
+    settings.get_setting.return_value = 'radio'
+    require = Mock(side_effect=lambda area: access.require(store, area, now=20))
+    command = RadioCommands(radio, Mock(), settings, completed=lambda: not starter,
+                            require=require, logger=Mock())
+    data = {'video_id': 'chosen-song', 'menu_id': 'shown-menu'}
+    launch = lambda: (command.seed(data) if operation == 'seed' else
+                     command.start(data, 17, LaunchAdmission('request')))
+    if allowed:
+        launch()
+        if operation == 'seed':
+            radio.recordings.seed_entry.assert_called_once_with(
+                None, video_id='chosen-song', menu_id='shown-menu')
+        else:
+            radio.start.assert_called_once()
+    else:
+        with pytest.raises(access.AccessDenied):
+            launch()
+        radio.start.assert_not_called()
+        radio.recordings.seed_entry.assert_not_called()
+    if starter and valid_starter:
+        require.assert_not_called()
+    else:
+        require.assert_called_once_with('radio')
     radio.bootstrap.assert_not_called()
-    radio.starter_seed.assert_not_called()
+    if starter:
+        radio.starter_seed.assert_called_once_with('shown-menu', 'chosen-song', automatic=True)
+    else:
+        radio.starter_seed.assert_not_called()
 
 
 def test_loaded_audio_model_merge_preserves_other_evidence_without_file_access(monkeypatch):

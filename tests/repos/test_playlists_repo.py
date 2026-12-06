@@ -65,10 +65,13 @@ def test_set_song_liked_toggles_lm_membership(store):
     store.tracks.upsert_track("v1", "Song", "Artist", "Al", 100)
     store.playlists.set_song_liked(iid, "v1", True)
     assert len(store.playlists.get_playlist_track_ids(lm)) == 1
+    assert store.playlists.get_playlist(lm).track_count == 1
     store.playlists.set_song_liked(iid, "v1", True)                               # idempotent, no dup
     assert len(store.playlists.get_playlist_track_ids(lm)) == 1
+    assert store.playlists.get_playlist(lm).track_count == 1
     store.playlists.set_song_liked(iid, "v1", False)
     assert store.playlists.get_playlist_track_ids(lm) == []
+    assert store.playlists.get_playlist(lm).track_count == 0
 
 
 def test_remove_playlist_prunes_links_keeps_group(store):

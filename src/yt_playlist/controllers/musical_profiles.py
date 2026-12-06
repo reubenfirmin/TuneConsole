@@ -1,8 +1,10 @@
 """Musical-profile file access, conflict policy and ordered publication."""
 import hashlib
 import json
+import time
 
-from yt_playlist.core.activity import check_cancellable_work
+from yt_playlist.core import file_collection
+from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
 from yt_playlist.core.worker_coordinator import finalizer
 
 
@@ -10,6 +12,7 @@ class MusicalProfiles:
     def __init__(self, repository, files, metadata, predictions, refresh):
         self.repository, self.files, self.metadata = repository, files, metadata
         self.predictions, self.refresh = predictions, refresh
+        self.pending_collection = False
 
     def _write(self, kind, values):
         if not values:
@@ -19,13 +22,48 @@ class MusicalProfiles:
         return self.files.write_reserved([record | {'file_id': identity}
             for record, identity in zip(records, identities, strict=True)])
 
-    def collect(self, now, *, limit=16):
+    def collect(self, now, *, limit=None, slice_limit=256, max_seconds=1.0):
+        cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
         removed = 0
-        with self.files.garbage(now - 30*86400, limit=limit) as candidates:
-            for kind, reference, path, info in candidates:
-                if not self.repository.file_required(kind, reference):
-                    removed += self.files.remove(path, info)
-        return removed
+        if limit is not None:
+            removed_ids = []
+            with self.files.garbage(cutoff, limit=limit) as candidates:
+                for kind, reference, path, info in candidates:
+                    if not self.repository.file_required(kind, reference):
+                        if self.files.remove(path, info):
+                            removed += 1
+                            if type(reference) is int:
+                                removed_ids.append(reference)
+            if removed_ids:
+                self.repository.delete_unreferenced_receipts(removed_ids)
+            return removed
+        deadline = time.monotonic() + max_seconds
+        self.pending_collection = False
+        while True:
+            state = {'more': False, 'blocked': False}
+            removed_ids = []
+            try:
+                with self.files.garbage(cutoff, limit=slice_limit, state=state) as candidates:
+                    for kind, reference, path, info in candidates:
+                        check_cancellable_work()
+                        if not self.repository.file_required(kind, reference):
+                            if self.files.remove(path, info):
+                                removed += 1
+                                if type(reference) is int:
+                                    removed_ids.append(reference)
+            except WorkBudgetExceeded:
+                if removed_ids:
+                    self.repository.delete_unreferenced_receipts(removed_ids)
+                self.pending_collection = True
+                return removed
+            if removed_ids:
+                self.repository.delete_unreferenced_receipts(removed_ids)
+            if not state['more'] or state['blocked']:
+                self.pending_collection = False
+                return removed
+            if time.monotonic() >= deadline:
+                self.pending_collection = True
+                return removed
 
     def stale(self, version, limit=32):
         return self.repository.stale(version, limit)
@@ -126,13 +164,12 @@ class MusicalProfiles:
         group_by_key = {key: index // group_size for index, key in enumerate(keys)}
         rows = self.repository.readiness_rows(keys)
         for row in rows:
-            key, policy, _digest, vibe, score, support, source, stamp = row
+            key, policy, _digest, vibe, score, support, source = row
             groups[group_by_key[key]].append(row)
-            profile = profiles.setdefault(key, {'version': policy, 'vibes': {
-                'inputs_version': stamp, 'fits': {}}})
+            profile = profiles.setdefault(key, {'version': policy, 'vibes': {'fits': {}}})
             if vibe is not None and policy is not None:
                 profile['vibes']['fits'][vibe] = {
-                    'score': score, 'support': support, 'source': source, 'inputs_version': stamp}
+                    'score': score, 'support': support, 'source': source}
         for group in groups:
             digest.update(json.dumps(group, separators=(',', ':')).encode())
         return digest.hexdigest(), profiles

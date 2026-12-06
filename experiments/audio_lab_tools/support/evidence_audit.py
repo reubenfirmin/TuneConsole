@@ -25,7 +25,7 @@ CHECKS = [
     'tests/rec/test_choice_evidence.py::test_mix_playback_resolves_recipe_from_exact_external_queue',
     'tests/rec/test_vibe_prediction.py::test_replays_are_one_recording_partial_runs_do_not_replace_complete_and_annotations_never_seed',
     'tests/rec/test_vibe_prediction.py::test_changed_measurement_and_subgenre_retract_old_cohort_and_notify_without_content_refit',
-    'tests/rec/test_vibe_prediction.py::test_model_version_change_recomputes_all_evidence_in_pages',
+    'tests/repos/test_recording_vibes.py::test_cyclic_grooming_reuses_unchanged_measurements',
     'tests/rec/test_vibe_prediction.py::test_artist_tags_never_become_recording_measurements_or_propagation_seeds',
 ]
 FOLLOWUP_CHECKS = [
@@ -47,7 +47,6 @@ def contributors(conn, prediction_id, *, limit):
 def snapshot(db, output):
     from yt_playlist.repos.vibe_predictions import VibePredictionsRepo
     from yt_playlist.controllers.vibe_predictions import overlay_profiles
-    from yt_playlist.rec.vibe_score_policy import score_patterns
 
     counts, versions, cases = Counter(), Counter(), {}
     with closing(connect(db)) as conn:
@@ -56,10 +55,9 @@ def snapshot(db, output):
         # pinned, query-only connection. This facade cannot initialize a Store
         # or run migrations against the account.
         overlay = VibePredictionsRepo(SimpleNamespace(conn=conn, _lock=RLock()))
-        patterns = score_patterns()
         for row in queries.profiled_recordings(conn):
             profile = json.loads(profile_files.read(conn, 'recording', row['identity_key']))
-            overlay_profiles({row['identity_key']: profile}, overlay.overlay_rows([row['identity_key']], patterns=patterns))
+            overlay_profiles({row['identity_key']: profile}, overlay.overlay_rows([row['identity_key']]))
             counts['profiles'] += 1
             versions[profile['version']] += 1
             flags = {f"vibe:{fit['source']}" for fit in profile.get('vibes', {}).get('fits', {}).values()}

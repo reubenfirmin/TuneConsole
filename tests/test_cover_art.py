@@ -102,7 +102,7 @@ def _run(store, track_id, providers, monkeypatch, caa=None):
     monkeypatch.setattr(waterfall.coverart, "front_cover", fake_front_cover)
     registry = {p.name: p for p in providers}
     config = [{"name": p.name, "enabled": True} for p in providers]
-    tracks = store.tracks.album_tracks_for_waterfall("MPREb_x")
+    tracks = store.tracks.entries_for_waterfall([track_id])
     waterfall.run_waterfall(store, tracks, config, on_progress=lambda e: None, registry=registry)
     return seen
 
@@ -197,7 +197,7 @@ def test_waterfall_pending_includes_a_fully_enriched_track_with_placeholder_art(
                              thumbnail=_YT_TRACK_PH)
     seed_enrichment(store, tid, "Trance", "2000")
     seed_audio(store, tid, bpm=138.0, danceability=0.7)
-    pending = store.tracks.album_tracks_for_waterfall("MPREb_x")
+    pending = store.tracks.entries_for_waterfall([tid])
     assert [p["id"] for p in pending] == [tid]
 
 
@@ -205,4 +205,4 @@ def test_waterfall_pending_skips_a_fully_enriched_track_with_real_art(store):
     tid = store.tracks.upsert_track("v1", "T", "A", "Alb", 100, album_browse_id="MPREb_x", thumbnail=_REAL)
     seed_enrichment(store, tid, "Trance", "2000")
     seed_audio(store, tid, bpm=138.0, danceability=0.7)
-    assert store.tracks.album_tracks_for_waterfall("MPREb_x") == []
+    assert store.tracks.entries_for_waterfall([tid]) == []

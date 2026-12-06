@@ -88,6 +88,7 @@ def test_profile_review_with_current_library(page, monkeypatch):
                     measured = [(a, b, score) for a, b, score, support in graph['edges']
                                 if a in likes and b in likes and a != b and support > 0]
                     palette_samples = {}
+                    heat_coverage = {}
                     if width == 1440:
                         ordered = json.loads(heatmap.get_attribute('data-group-ids'))
                         positions = {group: index for index, group in enumerate(ordered)}
@@ -117,6 +118,38 @@ def test_profile_review_with_current_library(page, monkeypatch):
                           });
                         }''', [edge for edge in graph['edges']
                                if edge[0] in likes and edge[1] in likes])
+                        heat_coverage = heatmap.evaluate('''(el, edges) => {
+                          const order = JSON.parse(el.dataset.groupIds), n = order.length;
+                          const positions = new Map(order.map((id, i) => [id, i]));
+                          const weights = new Float64Array(n * n);
+                          const pairs = edges.filter(([a, b, , support]) => a !== b && support > 0
+                            && positions.has(a) && positions.has(b));
+                          for (const [a, b, likeness, support] of pairs) {
+                            const row = positions.get(a), col = positions.get(b);
+                            weights[row * n + col] = weights[col * n + row] = likeness * support;
+                          }
+                          const heat = tasteLikedClusterHeat(weights, n);
+                          return {measured_pairs: pairs.length,
+                            heated_pairs: pairs.filter(([a, b]) =>
+                              heat[positions.get(a) * n + positions.get(b)] > 0).length};
+                        }''', graph['edges'])
+                        # Measure the delivered pixels as well as heat activation;
+                        # tiny blends alone must not satisfy the visual correction.
+                        heat_coverage['orange_pairs'] = sum(
+                            red > 1.3 * green and green > blue
+                            for sample in samples
+                            for red, green, blue, _ in [sample['rgba']])
+                        heat_coverage['heated_fraction'] = (
+                            heat_coverage['heated_pairs'] / heat_coverage['measured_pairs'])
+                        heat_coverage['orange_fraction'] = (
+                            heat_coverage['orange_pairs'] / heat_coverage['measured_pairs'])
+                        Path(report_file('heat-coverage.json')).write_text(json.dumps(heat_coverage, indent=2))
+                        assert .1 <= heat_coverage['heated_fraction'] <= .2, heat_coverage
+                        assert .1 <= heat_coverage['orange_fraction'] <= .2, heat_coverage
+                        diagonal = canvas_pair_color(heatmap, ordered[0], ordered[0])
+                        assert diagonal == [86, 166, 245, 255]
+                        assert liked.locator('.taste-liked-heatmap-same-key').evaluate(
+                            "el => getComputedStyle(el, '::before').backgroundColor") == 'rgb(86, 166, 245)'
                         hot = max(samples, key=lambda sample: sample['rgba'][0] - sample['rgba'][2])
                         gray = min((sample for sample in samples
                                     if sample['rgba'][2] >= sample['rgba'][0]
@@ -215,6 +248,7 @@ def test_profile_review_with_current_library(page, monkeypatch):
                         "heatmap_measured_pairs": len(measured),
                         "heatmap_unknown_pairs": count * (count - 1) // 2 - len(measured),
                         "palette_samples": palette_samples,
+                        "heat_coverage": heat_coverage,
                     }
                     Path(report_file(f'heatmap-data-{width}.json')).write_text(json.dumps(graph))
                     for selector, name in (("#taste-genre-portrait", "genres"),

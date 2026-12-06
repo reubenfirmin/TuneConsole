@@ -17,24 +17,31 @@ class PlaybackFeedback:
     def queued_rating(self, identity, video):
         return self.queue.rating(identity, video)
 
-    def next_observation(self):
-        # Locally projected ratings remain durable until provider delivery.
-        # They must never obstruct later playback or rating observations.
-        return next((row for row in self.queue.file.rows()
-                     if row['kind'] != 'recording_rating'
-                     or not row.get('projected')), None)
+    def sync_rating_protections(self, identity, **options):
+        return self.queue.sync_rating_protections(identity, **options)
 
-    def acknowledge_observation(self, capture):
-        self.queue.acknowledge(capture)
+    def observations(self, names=None):
+        # Ratings own their independent attribution/delivery worker. An older
+        # unrelated observation cannot hold them, nor can provider failure hold
+        # playback processing.
+        return (row for row in self.queue.file.rows(names=names)
+                if row['kind'] != 'recording_rating')
+
+    def next_observation(self):
+        return next(self.observations(), None)
+
+    def acknowledge_observation(self, row):
+        self.queue.discard(row)
 
     @contextmanager
-    def replaying(self):
-        admitted = not self.store.activity_paused and self.queue.replaying.acquire(blocking=False)
+    def replaying(self, *, frontend=False):
+        lock = self.queue.frontend_replaying if frontend else self.queue.replaying
+        admitted = not self.store.activity_paused and lock.acquire(blocking=False)
         try:
             yield admitted
         finally:
             if admitted:
-                self.queue.replaying.release()
+                lock.release()
 
     def apply_observation(self, row, prepare, project):
         if self.store.activity_paused:

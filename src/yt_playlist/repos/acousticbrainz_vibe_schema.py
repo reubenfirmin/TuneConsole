@@ -25,7 +25,7 @@ def _verified_match(index=''):
         index=index, identifier_match='identifier.value COLLATE NOCASE=i.mbid')
 
 FIT_COLUMNS = (
-    'recording_id,vibe,score,support,source,measurement_id,prediction_id,inputs_version,'
+    'recording_id,vibe,score,support,source,measurement_id,prediction_id,'
     'artist_key,subgenre_key,recordings,variance')
 VERIFIED_MATCH = _verified_match()
 

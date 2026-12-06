@@ -188,7 +188,6 @@ def test_space_after_pointer_skip_pauses_new_song_instead_of_skipping_again(live
     page.route('**/playback/playlist/**', resolve)
     page.route('**/play', launch)
     page.route('**/radio/continue', continuation)
-    page.route('**/radio/playing', lambda route: route.fulfill(json={'ok': True}))
     page.route('**/now-playing/toggle?*', toggle)
     page.route('**/home/tv/takeover', release_source)
     page.goto(live_app + '/artists')

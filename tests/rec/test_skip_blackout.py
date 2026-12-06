@@ -118,6 +118,9 @@ def test_thumbs_down_advance_is_retained_without_learning_a_skip(store, listener
     track, _ = catalog_track(store, 'rating-advance')
     playback_feedback.record_next(store, listener, track['video_id'], 20, 200, 'PL', 100,
                                   rating_advance=True)
+    # The command captures user intent immediately; its history/taste evidence
+    # is projected by the worker, independently of any extension completion.
+    assert playback_feedback.drain(store) == 1
     automatic = exit_event(store, listener, track, 102, position=22)
     exit_event(store, listener, track, 103, kind='bye', position=22)
     assert len(store.player_events.player_events_since(0)) == 3
@@ -147,6 +150,9 @@ def test_explicit_next_is_retained_without_a_skip_shaped_exit(store, listener, p
     msg = {'kind': 'next', 'videoId': track['video_id'], 'brandKnown': True,
            'brandId': '', 'position': position, 'duration': duration, 'playlist': 'PL'}
     assert player_events.handle_player_event(SimpleNamespace(store=store), msg, 100)
+    # An admitted event is retained first. Read the policy after its ordinary
+    # worker projection, without inventing a command acknowledgement.
+    assert playback_feedback.drain(store) == 1
     assert store.player_events.skip_blackouts(100) == {track['key']: 100 + DAY}
     assert store.player_events.recent_skips_with_ts(0) == []
     assert not store.rec_model.disliked_identity_keys()

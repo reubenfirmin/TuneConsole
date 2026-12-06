@@ -1,4 +1,4 @@
-"""Actual Music output owns the card and drives the queue without a browser ACK."""
+"""Song reports own presentation; app queue rotation alone advances On Air."""
 import shutil
 import subprocess
 import time
@@ -8,9 +8,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.home_fixture_support import returning_listener
-from tests.test_playlist_mirroring import MirrorClient, _playlist
+from tests.radio_session_support import wait_for_preparation
+from tests.test_playlist_mirroring import MirrorClient, _playlist, settle_mirror
 from yt_playlist.web.app import create_app
-from yt_playlist.web.radio_playback import PlaybackObservation
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
 
@@ -116,7 +116,8 @@ window.playbackStatus = {progress:()=>null,refresh:()=>{}};
 const context = vm.createContext({window, URL, URLSearchParams, CustomEvent, AbortSignal, console,
   crypto:require('node:crypto').webcrypto,
   location:new URL('http://localhost/'),document:{querySelector:()=>null},
-  fetch:async(url,options)=>{writes.push({url,body:options.body});return{ok:true,json:async()=>({ok:true})};}});
+  fetch:async(url,options)=>{writes.push({url,body:options.body});
+    return{ok:true,json:async()=>({ok:true,status:options.body.get('status')})};}});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/rating-actions.js','utf8'),context);
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/player-card.js','utf8'),context);
 const card = vm.runInContext('playerStatus()',context);
@@ -139,7 +140,7 @@ const actual = () => ({connected:true,now_playing:{video_id:'actual',recording_i
 
 
 @pytest.mark.parametrize('repeated', [False, True])
-def test_native_song_events_update_the_session_without_frontend_ack(store, monkeypatch, repeated):
+def test_song_reports_present_exact_occurrences_and_only_app_rotation_advances_on_air(store, monkeypatch, repeated):
     returning_listener(store, 'radio')
     account = store.accounts.upsert_account('main', None, True)
     videos = ['a1234567890', 'a1234567890' if repeated else 'b1234567890',
@@ -150,14 +151,21 @@ def test_native_song_events_update_the_session_without_frontend_ack(store, monke
     with TestClient(app, base_url='http://localhost') as client:
         radio, bridge = app.state.ctx.radio, app.state.ctx.bridge
         monkeypatch.setattr(radio.policy, 'next_track', lambda _: None)
-        monkeypatch.setattr(radio.playback, 'observe', lambda request:
-                            PlaybackObservation({'playback_synced': True}, time.monotonic()))
         started = client.post('/radio/start', json={'playlist_id': original}).json()
         assert started['ok'], started
+        wait_for_preparation(radio)
         saved = store.playlists.device_playlist(started['local_id'])
-        assert store.playlists.reconcile_mirror(started['local_id'], {account: remote}) == 'confirmed'
-        assert radio.recording_transition(started['episode_id'], saved['entries'][0]['id'])['ok']
-        assert radio.work.wait(10)
+        assert settle_mirror(store.playlists, started['local_id'], {account: remote}) == 'confirmed'
+        episode = started['episode_id']
+
+        def rotate(index):
+            result = client.post('/radio/rotate', json={'episode_id': episode,
+                'occurrence_id': saved['entries'][index]['id']}).json()
+            assert result['ok'], result
+            wait_for_preparation(radio)
+            return result
+
+        assert rotate(0)['changed']
         provider = store.playlists.mirror_state(started['local_id'])['provider_playlist_id']
         token = 'a' * 32
 
@@ -170,34 +178,52 @@ def test_native_song_events_update_the_session_without_frontend_ack(store, monke
                                   'index': index if queue_index is None else queue_index}}
 
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
-            # No /radio/playing request and no app page owns the transition.
-            # A unique source works even while Music's selected slot lags.
+            # The report may identify a different occurrence while the app's
+            # generic queue is still on its previous slot. This drives only
+            # the card/highlight presentation, including repeated sources.
             first = frame(1, queue_index=1 if repeated else 0)
             if not repeated:
                 first.pop('title')
             ws.send_json(first)
-            _wait(lambda: radio.session.position == 1)
+            _wait(lambda: (bridge.now_playing or {}).get('queue_item', {}).get('index') == first['queueItem']['index'])
+            current = client.get('/bridge/status').json()['now_playing']
+            assert current['queue_entry']['occurrenceId'] == saved['entries'][1]['id']
             if not repeated:
                 assert bridge.now_playing['title'] is None
+            assert radio.session.position == 0 and len(radio.session.heard) == 1
+            assert radio.session.transition == 0
+
+            assert rotate(1)['changed']
+            assert radio.session.position == 1
             assert len(radio.session.heard) == 2
             assert radio.session.transition == 1
-            # Repeated observations are ordinary events, not duplicate listens.
+            # Repeated presentation and repeated app slot publication do not
+            # manufacture another session timeline event.
             for _ in range(3):
                 ws.send_json(frame(1))
-            # Miss an entire intermediate observation, then keep following output.
+            assert not rotate(1)['changed']
+            assert len(radio.session.heard) == 2
+            # Miss a whole intermediate report. The later report still cannot
+            # adopt that song or invent the intervening occurrence as heard.
             ws.send_json(frame(3, kind='play'))
-            _wait(lambda: radio.session.position == 3)
+            _wait(lambda: (bridge.now_playing or {}).get('video_id') == videos[3])
+            current = client.get('/bridge/status').json()['now_playing']
+            assert current['title'] == 'Actual song 3'
+            assert current['queue_entry']['occurrenceId'] == saved['entries'][3]['id']
+            assert radio.session.position == 1 and len(radio.session.heard) == 2
+            assert rotate(3)['changed']
+            assert radio.session.position == 3
             assert len(radio.session.heard) == 3
             assert radio.session.transition == 2
             assert radio.session.heard[-1]['key'] == saved['entries'][3]['identity_key']
             assert saved['entries'][2]['identity_key'] not in [row['key'] for row in radio.session.heard]
-            stale = {**bridge.now_playing, 'video_id': videos[1], 'queue_item': {'index': 1}}
-            assert not radio.observe_playback(stale)['ok']
+            # A delayed provider sample can update presentation again, but has
+            # no path back into queue progress or saved history.
+            ws.send_json(frame(1))
+            _wait(lambda: (bridge.now_playing or {}).get('title') == 'Actual song 1')
             assert radio.session.position == 3 and len(radio.session.heard) == 3
-            # A late browser ACK cannot overwrite the observed current song.
-            result = client.post('/radio/playing', json={'episode_id': started['episode_id'],
-                'occurrence_id': saved['entries'][1]['id']}).json()
-            assert result['ok'] and radio.session.position == 3
+            ws.send_json(frame(3))
+            _wait(lambda: (bridge.now_playing or {}).get('title') == 'Actual song 3')
             current = client.get('/bridge/status').json()['now_playing']
             assert current['title'] == 'Actual song 3'
             assert current['queue_entry']['occurrenceId'] == saved['entries'][3]['id']

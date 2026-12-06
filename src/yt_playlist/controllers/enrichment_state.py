@@ -1,7 +1,7 @@
 """Coordinate provider evidence, retries and restartable configuration refreshes."""
 from contextlib import nullcontext
 
-from yt_playlist.core import enrichment_state_policy as policy
+from yt_playlist.core import enrichment_state_policy as policy, file_collection
 from yt_playlist.core import enrichment_selection_policy as selections, metadata_values
 from yt_playlist.core import native_metadata_policy as native
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded
@@ -21,6 +21,7 @@ class EnrichmentState:
         self.repository, self.choices = repository, choices
         self.files = files
         self.enrichment, self.provider_order = enrichment, provider_order
+        self.pending_expiry = False
 
     def subject_guard(self, entry_id, recording_id):
         return self.repository.subject_guard(entry_id, recording_id)
@@ -248,6 +249,7 @@ class EnrichmentState:
     @finalizer
     def expire_provider_alternatives(self, now=None):
         now = clock(now)
+        self.pending_expiry = False
         if self.repository.expiry_state() is None:
             return 0
         # Provider publication can pin these files while owning the writer.
@@ -260,9 +262,18 @@ class EnrichmentState:
             removed, shard = self.repository.collect_orphan_alternatives(
                 self.files, state['gc_shard'], now)
             self.repository.store_expiry_shard(shard)
+            unselected = self.repository.unselected_metadata_receipts(limit=256)
+            if isinstance(unselected, (list, tuple)) and unselected:
+                deleted_files, removable_ids = self.files.delete_expired_or_missing_reserved(
+                    unselected, now - file_collection.ORPHAN_GRACE_SECONDS)
+                removed += deleted_files
+                if removable_ids:
+                    self.repository.delete_metadata_receipts(removable_ids)
+                if len(unselected) == 256 and removable_ids:
+                    self.pending_expiry = True
             if state['gc_after'] > now:
                 return removed
-            rows = self.repository.expiry_page(state['gc_cursor'], limit=16)
+            rows = self.repository.expiry_page(state['gc_cursor'], limit=128)
             for row in rows:
                 for conflict in row['conflicts']:
                     removed += self._prune_conflict_revisions(conflict)
@@ -270,7 +281,15 @@ class EnrichmentState:
                     owner, keep = (source['source_key'],), (source['revision'],)
                     identities = self.repository.retire_file_revisions('native', owner, keep)
                     removed += self.files.delete_reserved(identities)
+                    self.repository.delete_metadata_receipts(identities)
                     removed += self.files.prune_revisions('native', owner, keep)
+                alt_ids = self.repository.retire_recording_alternatives(
+                    row['recording_id'], row.get('alternatives', ()))
+                if isinstance(alt_ids, (list, tuple)) and alt_ids:
+                    removed += self.files.delete_reserved(alt_ids)
+                    self.repository.delete_metadata_receipts(alt_ids)
+            if rows:
+                self.pending_expiry = True
             self.repository.store_expiry_cursor(rows[-1]['recording_id'] if rows else 0, 0 if rows else now + 3600)
             return removed
 
@@ -278,7 +297,9 @@ class EnrichmentState:
         identity, revision = row['id'], row['revision']
         keep = (revision,)
         identities = self.repository.retire_file_revisions('conflicts', (identity,), keep)
-        return self.files.delete_reserved(identities) + self.files.prune_revisions('conflicts', (identity,), keep)
+        removed = self.files.delete_reserved(identities)
+        self.repository.delete_metadata_receipts(identities)
+        return removed + self.files.prune_revisions('conflicts', (identity,), keep)
 
     def enrichment_cooldowns(self):
         return self.repository.enrichment_cooldowns()

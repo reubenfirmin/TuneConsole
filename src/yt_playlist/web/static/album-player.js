@@ -84,3 +84,50 @@ function albumPlayback(browse, playlist = '', fallback = '') {
     },
   };
 }
+
+// One document listener serves album controls, including rows that have no
+// Alpine state. Keeping a scope and two window listeners per album made large
+// library lists expensive to enter and leave.
+if (typeof document !== 'undefined') (() => {
+  const controls = new WeakMap();
+  function control(button) {
+    if (!controls.has(button)) {
+      const album = JSON.parse(button.dataset.albumListening);
+      controls.set(button, {album, state: albumPlayback(album.browse, album.playlist,
+        button.dataset.albumFallback)});
+    }
+    return controls.get(button);
+  }
+  function render(button) {
+    const {album, state} = control(button);
+    const label = (state.playing ? 'Pause ' : 'Play ') + album.title;
+    if (button.title !== label) {
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.querySelector('[data-album-play-icon]').style.display = state.playing ? 'none' : '';
+      button.querySelector('[data-album-pause-icon]').style.display = state.playing ? '' : 'none';
+      const text = button.querySelector('[data-album-play-label]');
+      if (text) text.textContent = state.playing ? 'Pause album' : 'Play album';
+    }
+    button.disabled = state.busy;
+  }
+  function refresh() {
+    for (const button of document.querySelectorAll('[data-album-play]')) {
+      control(button).state.apply();
+      render(button);
+    }
+  }
+  document.addEventListener('click', async event => {
+    const button = event.target.closest('[data-album-play]');
+    if (!button || button.disabled) return;
+    const task = control(button).state.play(button);
+    render(button);
+    try { await task; }
+    catch (error) { window.tcPlaybackError(error); }
+    finally { render(button); }
+  });
+  document.addEventListener('DOMContentLoaded', refresh);
+  document.addEventListener('htmx:load', refresh);
+  window.addEventListener('bridge-status', refresh);
+  window.addEventListener('playback-state', refresh);
+})();

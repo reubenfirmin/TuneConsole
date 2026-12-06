@@ -11,14 +11,21 @@
 <section class="wa-phases" aria-labelledby="wa-phase-heading">
   <h2 class="section section-flush" id="wa-phase-heading">Past 60 minutes</h2>
   <div class="wa-phase-chart">
-    <div class="wa-phase-row" aria-hidden="true"><span></span><span class="wa-phase-scale"><span>0 min</span><span>60 min</span></span><span></span></div>
-    {% for phase in phase_chart %}
-    <div class="wa-phase-row" data-phase="{{ phase.key }}" data-seconds="{{ phase.seconds }}">
-      <span class="wa-phase-label">{{ phase.label }}</span>
-      <span class="wa-phase-track" aria-hidden="true"><span class="wa-phase-fill wa-phase-{{ phase.key }}" style="width: {{ phase.percent }}%"></span></span>
-      <span class="wa-phase-duration">{{ phase.duration }}</span>
+    <div class="wa-phase-scale" aria-hidden="true"><span>0 min</span><span>60 min</span></div>
+    <div class="wa-phase-track" aria-hidden="true">
+      {% for phase in phase_chart %}
+      <span class="wa-phase-fill wa-phase-{{ phase.key }}" style="width: {{ phase.percent }}%"></span>
+      {% endfor %}
     </div>
-    {% endfor %}
+    <div class="wa-phase-legend">
+      {% for phase in phase_chart %}
+      <div class="wa-phase-item" data-phase="{{ phase.key }}" data-seconds="{{ phase.seconds }}">
+        <span class="wa-phase-swatch wa-phase-{{ phase.key }}" aria-hidden="true"></span>
+        <span class="wa-phase-label">{{ phase.label }}</span>
+        <span class="wa-phase-duration">{{ phase.duration }}</span>
+      </div>
+      {% endfor %}
+    </div>
   </div>
 </section>
 <p class="section-note wa-note">Blank fields mean no run has been recorded. Hover over a purpose to read its full description.</p>

@@ -1,12 +1,13 @@
 """Complete library actions over explicit repositories and existing mutation owners.
 
 Mutation owners retain their durable claims, backups and uncertain-write receipts.
-Only confirmed membership is allowed to drive downstream evidence and player effects.
+Saved local membership drives queue delivery independently of provider mirroring.
 """
 import json
 
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library.analysis import SYSTEM_PLAYLIST_IDS
 from yt_playlist.library.playlist_metadata import PROMOTED_DESCRIPTION
 from yt_playlist.library.playlist_writes import PlaylistAddUncertain
@@ -25,7 +26,8 @@ def destinations(playlists, labels, connected, containing):
 class LibraryActions:
     def __init__(self, playlists, accounts, charts, tracks, recipes, events, queue, *,
                  ops, clients, now, measure, respond, refresh_player, refresh_cleanup,
-                 refresh_content, wake_enrichment, identity, logger, music=None):
+                 refresh_content, wake_enrichment, identity, logger, music=None,
+                 playlist_created=lambda pid, track, **options: None, playlist_changed=lambda pid: None):
         self.playlists, self.accounts, self.charts, self.tracks = playlists, accounts, charts, tracks
         self.recipes, self.events, self.queue = recipes, events, queue
         self.ops, self.clients, self.now = ops, clients, now
@@ -33,6 +35,7 @@ class LibraryActions:
         self.refresh_cleanup, self.refresh_content = refresh_cleanup, refresh_content
         self.wake_enrichment, self.identity, self.logger = wake_enrichment, identity, logger
         self.music = music
+        self.playlist_created, self.playlist_changed = playlist_created, playlist_changed
 
     def destinations(self, video_id=None, *, recording_id=None):
         if recording_id is not None:
@@ -77,6 +80,10 @@ class LibraryActions:
             self.refresh_content(video_ids=[video_id])
 
     def _refresh(self, pid):
+        # Queue changes follow the saved edit and its retained explicit Play
+        # intent. Now-playing observations and extension replies are display
+        # evidence only; neither is permission to deliver this ordered edit.
+        self.playlist_changed(pid)
         playlist = self.playlists.get_playlist(pid)
         if playlist:
             self.refresh_player(playlist.provider_playlist_id)
@@ -88,7 +95,7 @@ class LibraryActions:
                      track.get('videoId') and track['videoId'] == item['primary_video_id'])
         self.tracks.add_library_membership(entry['track_source_id'], self.now())
 
-    def create_song(self, name, track):
+    def create_song(self, name, track, *, playback_intent=None):
         if recording := track.get('recording_id'):
             result = self.music().create_playlist(CreateMusicPlaylist(name=name,
                 tracks=[TrackSelection(track_id=recording)]))
@@ -98,6 +105,7 @@ class LibraryActions:
             detail = self.tracks.recording_detail(recording)
             self.measure('save', self.now(), keys=[detail['identity_key']],
                          event_id=f"song-create:{result['playlist_id']}")
+            self.playlist_created(result['playlist_id'], track, intent=playback_intent)
             return {'db_pid': result['playlist_id'], 'title': name, 'added': bool(result['added'])}
         try:
             result = self.ops.create_playlist_from_song(name, track)
@@ -109,6 +117,7 @@ class LibraryActions:
         if result['added']:
             self._save_song_membership(result['db_pid'], track)
             self.measure('save', self.now(), video_id=track['videoId'], event_id=f"song-create:{result['db_pid']}")
+            self.playlist_created(result['db_pid'], track, intent=playback_intent)
         return result
 
     def add_song(self, pid, track, **options):
@@ -122,6 +131,7 @@ class LibraryActions:
                 self._save_song_membership(pid, track)
                 detail = self.tracks.recording_detail(recording)
                 self.measure('save', self.now(), keys=[detail['identity_key']])
+            self._refresh(pid)
             return {**result, 'playlist': playlist}
         try:
             result = self.ops.add_song_to_playlist(pid, track, **options)
@@ -167,11 +177,11 @@ class LibraryActions:
                 identity = self.identity()
                 playlist = self.playlists.get_playlist(pid)
                 if identity is not None and playlist:
-                    for track in tracks:
-                        if track.get('videoId') in added:
-                            self.events.record_player_event(identity, 'alt_version', track['videoId'], None,
-                                None, playlist.provider_playlist_id,
+                    choices = [(track['videoId'],
                                 json.dumps({'old': after_video_id, 'new': track['videoId']}), self.now())
+                               for track in tracks if track.get('videoId') in added]
+                    if choices:
+                        self._record_alternate_choices(identity, playlist.provider_playlist_id, choices)
             except Exception:
                 self.logger.debug('alternate choice evidence unavailable', exc_info=True)
         row = next((t for t in reversed(details) if t['video_id'] == tracks[0].get('videoId')), None) if suggestion else None
@@ -179,6 +189,12 @@ class LibraryActions:
             self.queue.requeue_enrichment([row['track_id']])
             self.wake_enrichment()
         return dict(result=result, added=row, details=details)
+
+    @finalizer
+    def _record_alternate_choices(self, identity, playlist_id, choices):
+        for video_id, payload, at in choices:
+            self.events.record_player_event(identity, 'alt_version', video_id, None, None,
+                                            playlist_id, payload, at)
 
     def mutate(self, command, pid, *args, occurrence=None, before_occurrence=None):
         if command == 'retry_track_placement':

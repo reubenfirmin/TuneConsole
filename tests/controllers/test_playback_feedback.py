@@ -56,9 +56,14 @@ def test_busy_or_paused_replay_defers_without_projecting_or_writing(feedback, pa
         feedback.repository.try_access.return_value.__enter__.return_value = False
     prepare, project = Mock(), Mock()
     assert feedback.apply_observation({'capture_id': 'capture'}, prepare, project) is None
-    prepare.assert_not_called()
+    if paused:
+        prepare.assert_not_called()
+        feedback.repository.receipt_result.assert_not_called()
+    else:
+        # Independent worker preparation need not reserve the writer. Its
+        # publication must still defer when the write connection is occupied.
+        prepare.assert_called_once()
     project.assert_not_called()
-    feedback.repository.receipt_result.assert_not_called()
     feedback.repository.record_receipt.assert_not_called()
 
 

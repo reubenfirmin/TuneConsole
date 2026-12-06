@@ -464,26 +464,29 @@ def test_transfer_failure_keeps_other_results_and_failed_names(store, spotify_cl
 @pytest.mark.parametrize('missing', [False, True])
 def test_report_tracks_confirmed_background_transfer_without_replaying_writes(
         store, spotify_clients, missing):
+    from tests.test_playlist_mirroring import settle_mirror
     from tests.test_spotify_library_import import _playlists_zip
 
-    class DelayedRead(FakeClient):
-        lag = True
+    class LostCreate(FakeClient):
+        fail_create = True
 
-        def get_playlist(self, *args, **kwargs):
-            detail = super().get_playlist(*args, **kwargs)
-            return {**detail, 'tracks': [], 'trackCount': 0} if self.lag else detail
+        def create_playlist(self, title, description):
+            pid = super().create_playlist(title, description)
+            if self.fail_create:
+                self.fail_create = False
+                raise TimeoutError('create receipt lost')
+            return pid
 
     iid = store.accounts.upsert_account('Main', None, True)
     song = _track('yt-One', 'One', 'Artist')
-    remote = DelayedRead(search_results=[song], catalog={'yt-One': song})
+    remote = LostCreate(search_results=[song], catalog={'yt-One': song})
     web = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
     titles = ['One', 'One'] + (['Missing'] if missing else [])
     job = _import_library(web, store, iid, payload=_playlists_zip(('Lagged', titles)), albums=False)
     assert job['report']['tracks_unmatched'] == len(titles)
     assert 'Lagged' in web.get('/import/spotify-library/unimported.csv').text
-    remote.lag = False
     playlist, = store.playlists.get_playlists()
-    assert store.playlists.reconcile_mirror(playlist.id, {iid: remote}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist.id, {iid: remote}) == 'confirmed'
     writes = list(remote.created), list(remote.added)
     # A new application reads the saved attempt and the ordinary worker's proof.
     reopened = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))

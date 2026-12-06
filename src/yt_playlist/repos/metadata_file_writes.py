@@ -24,10 +24,29 @@ def complete(conn, record, *, kind, owner, revision):
         (record['file_id'], kind, owner, revision, record['digest'], record['size'])).rowcount
     if changed != 1:
         raise ValueError('Runtime metadata file reservation changed before completion')
-    conn.execute("UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata' "
-                 'AND owner_id->>0=? AND metadata_owner_key=? AND owner_id->>2=? AND selected=1', (kind, owner, revision))
+    if kind == 'alternatives':
+        conn.execute("UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata' "
+                     "AND owner_id->>0='alternatives' AND metadata_owner_key=? AND selected=1 "
+                     'AND file_address<>?', (owner, record['file_id']))
+    else:
+        conn.execute("UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata' "
+                     'AND owner_id->>0=? AND metadata_owner_key=? AND owner_id->>2=? AND selected=1', (kind, owner, revision))
     conn.execute("UPDATE collection_file_writes SET selected=1 WHERE kind='runtime-metadata' AND file_address=?",
                  (record['file_id'],))
+
+
+def delete_unselected(conn, identities):
+    ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+    if not ids:
+        return 0
+    removed = 0
+    for start in range(0, len(ids), 128):
+        batch = ids[start:start + 128]
+        marks = ','.join('?' for _ in batch)
+        removed += conn.execute(
+            f"DELETE FROM collection_file_writes WHERE kind='runtime-metadata' "
+            f'AND file_address IN ({marks}) AND selected=0', batch).rowcount
+    return removed
 
 
 def reference(conn, kind, owner, revision, *, store=None):

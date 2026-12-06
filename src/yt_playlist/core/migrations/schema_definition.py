@@ -231,6 +231,7 @@ def _metadata_predecessor_statements():
 
 
 def validate(conn, *, foreign_keys=True, data=True):
+    from . import radio_command_retirement, source_metadata_checked, vibe_source_priority, vibe_version_removal
     from . import artist_provider_reconciliation
     from . import provider_outcomes
     from . import radio_recording_queues, vibe_accuracy_revision, vibe_heuristic_cutover, vibe_prediction_intervals
@@ -250,6 +251,16 @@ def validate(conn, *, foreign_keys=True, data=True):
         raise MigrationError('This database predates the v0.1.21 schema baseline')
     statements = (tuple(destination_schema.statements()) if 'retire_metadata_evidence' in applied
                   else _metadata_predecessor_statements())
+    if vibe_version_removal.NAME not in applied:
+        statements = vibe_version_removal.predecessor(statements)
+    elif conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='vibe_versions'").fetchone():
+        statements = vibe_version_removal.grooming(statements)
+    else:
+        statements = vibe_version_removal.without_labels(statements)
+    if radio_command_retirement.NAME not in applied:
+        statements = radio_command_retirement.predecessor(statements)
+    if source_metadata_checked.NAME not in applied:
+        statements = source_metadata_checked.predecessor(statements)
     expected = _schema_contract(statements)
     if local_listening_playlist.NAME not in applied:
         sql = next(sql for sql in statements if sql.startswith('CREATE TABLE "collection_file_writes" ('))
@@ -345,6 +356,9 @@ def validate(conn, *, foreign_keys=True, data=True):
         baseline = _schema_contract(destination_schema.release_definition()['statements'])
         for name in (*radio_recording_queues.GUARDS, *radio_recording_queues.QUEUE_GUARDS):
             expected[name] = baseline[name]
+    if vibe_source_priority.NAME not in applied:
+        sql = next(sql for sql in statements if sql.startswith('CREATE VIEW served_vibe_fits AS'))
+        expected['served_vibe_fits'] = ('view', _tokens(vibe_source_priority.predecessor(sql)))
     if vibe_score_storage.NAME not in applied:
         baseline = _schema_contract(destination_schema.release_definition()['statements'])
         expected['rec_vibe_pending'] = baseline['rec_vibe_pending']

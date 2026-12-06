@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from tests.test_spotify_library_import import SongClient, _playlists_zip
 from yt_playlist.controllers import spotify_library
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.library.spotify_transfer_composition import commands
 from yt_playlist.repos import spotify_job_state
 from yt_playlist.web.app import create_app
@@ -111,7 +112,7 @@ def test_http_retry_after_app_restart_preserves_completed_transfer_occurrences(
     with TestClient(second, base_url='http://localhost') as http:
         # Activity.wait covers admitted executions, not an as-yet pending
         # scheduled startup callback. Drain the existing background queue first.
-        second.state.ctx.work.coordinator.call(lambda: None, priority=2)
+        second.state.ctx.work.coordinator.call(lambda: None, priority=BACKGROUND)
         assert second.state.ctx.work.wait(10)
         before_poll = store.settings.spotify_import_job()
         record_property('startup_saved_job', before_poll)

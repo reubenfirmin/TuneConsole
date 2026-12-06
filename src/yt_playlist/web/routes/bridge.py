@@ -1,7 +1,7 @@
 """Extension transport, browser-origin authentication, and playback HTTP endpoints.
 
-The browser stamps extension origins; web pages cannot forge them. Saved-playlist
-radio observes playback separately, so its writes never block this response pump.
+The browser stamps extension origins; web pages cannot forge them. Observations
+update presentation and listening history without scheduling playlist work.
 """
 import asyncio
 import json
@@ -14,6 +14,7 @@ from uuid import uuid4
 from anyio import CancelScope
 from contextlib import nullcontext
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketState
 from starlette.concurrency import run_in_threadpool
 
@@ -27,6 +28,13 @@ EXTENSION_ID = "opmmbolbdgdkphfocffpjpgmelkkjkcn"  # Chrome Web Store build
 DEV_EXTENSION_ID = "edhplcadobipneepllhkkajckoammpnk"  # unpacked extension/ manifest key
 EXTENSION_ORIGIN = f"chrome-extension://{EXTENSION_ID}"
 EXTENSION_ORIGINS = {EXTENSION_ORIGIN, f"chrome-extension://{DEV_EXTENSION_ID}"}
+
+
+class PlaylistPlayingSlot(BaseModel):
+    """Application queue identity, deliberately without provider observations."""
+    model_config = ConfigDict(extra='forbid')
+    playlist_id: int = Field(strict=True, gt=0)
+    occurrence_id: int = Field(strict=True, gt=0)
 
 
 def _capture_diagnostics(value):
@@ -69,8 +77,8 @@ def build(ctx, *, observations=None) -> APIRouter:
     bridge = ctx.bridge
     if observations is None:
         observations = Ctx.bridge_observations(ctx, connected=lambda: _record_connection(ctx))
-    # Suspension runs in a worker. A new socket must not take ownership while
-    # the previous owner's suspension is still changing the Radio controller.
+    # Drain the previous socket's admitted observations before replacement.
+    # Transport lifecycle never owns the application's playlist/session.
     lifecycle_lock = asyncio.Lock()
 
     @router.get("/bridge/status")
@@ -90,8 +98,19 @@ def build(ctx, *, observations=None) -> APIRouter:
             url = ""
         if not url.startswith("https://music.youtube.com/"):
             return {"ok": False, "error": "url must be a music.youtube.com link"}
+        playback_id = payload.get('playbackId')
+        if playback_id is not None and (not isinstance(playback_id, str)
+                                       or re.fullmatch(r'[0-9a-f]{32}', playback_id) is None):
+            return {'ok': False}
+        # An app-generated occurrence token is known before HTTP dispatch.
+        # Launch preparation can therefore start after source handoff without
+        # waiting for this request's receipt or querying provider output.
+        if payload.get('mixed') is True:
+            playback_id = playback_id or uuid4().hex
+        else:
+            playback_id = None
         commands = Ctx.playback_commands(ctx)
-        intent = commands.admit()
+        intent = commands.admit(url, playback_id=playback_id, playlist_id=payload.get('playlistId'))
         def dispatch():
             store = getattr(ctx, 'store', None)
             with RequestRead(store).entered() if store is not None else nullcontext():
@@ -100,10 +119,19 @@ def build(ctx, *, observations=None) -> APIRouter:
                 return commands.play(url, intent,
                     continuation=payload.get('continuation') is True,
                     generated=payload.get('generated') is True,
-                    playback_id=uuid4().hex if payload.get('mixed') is True else None,
+                    playback_id=playback_id,
                     playlist_id=payload.get('playlistId'), occurrence_id=payload.get('occurrenceId'),
+                    album_id=payload.get('albumId'),
                     radio_launch_id=payload.get('radioLaunchId'))
         return await run_in_threadpool(dispatch)
+
+    @router.post('/playlists/playing-slot')
+    def playlist_playing_slot(data: PlaylistPlayingSlot):
+        # The ordinary queue adapter owns this app event, including local
+        # playback. It only admits a reader task for the retained First Sounds
+        # playlist; the worker validates the saved occurrence and tail again.
+        first_sounds = getattr(ctx, 'first_sounds', None)
+        return {'ok': first_sounds is not None and first_sounds.played(data.playlist_id, data.occurrence_id)}
 
     @router.get("/bridge/track-end")
     def track_end():
@@ -122,9 +150,13 @@ def build(ctx, *, observations=None) -> APIRouter:
                   "resume_unverified", "playlist_ytm_id", "playback_failure")
         sample = {field: playing.get(field) for field in fields} if playing else None
         if sample is not None:
-            native_entry = Ctx.playback_commands(ctx).native_playlist_entry(playing)
+            commands = Ctx.playback_commands(ctx)
+            native_entry = commands.native_playlist_entry(playing)
             if native_entry is not None:
                 sample['queue_entry'] = native_entry
+            album_entry = commands.native_album_entry(playing)
+            if album_entry is not None:
+                sample['album_entry'] = album_entry
         return {"connected": bridge.connected, "last_end": bridge.last_track_end,
                 "uncertain_end": bridge.last_uncertain_end, "seen_at": seen,
                 "playing": sample}
@@ -173,7 +205,7 @@ def build(ctx, *, observations=None) -> APIRouter:
         except Exception:
             logger.warning("rating failed: video=%s desired=%s", video_id, like_status, exc_info=True)
             return {"ok": False}
-        return {"ok": True}
+        return result
 
     @router.post("/now-playing/next")
     async def now_playing_next(request: Request):
@@ -196,9 +228,9 @@ def build(ctx, *, observations=None) -> APIRouter:
 
     @router.post("/now-playing/toggle")
     async def now_playing_toggle(action: str = "toggle", resume: bool = False, videoId: str = "",
-                                 confirm: bool = False, playlist: str | None = None, queueIndex: int | None = None):
+                                 playlist: str | None = None, queueIndex: int | None = None):
         return await Ctx.playback_commands(ctx, monotonic=time.monotonic).toggle(
-            action, resume, videoId, confirm, playlist=playlist, queue_index=queueIndex)
+            action, resume, videoId, playlist=playlist, queue_index=queueIndex)
 
     @router.websocket("/bridge/ws")
     async def bridge_ws(ws: WebSocket):
@@ -290,6 +322,12 @@ def build(ctx, *, observations=None) -> APIRouter:
                                         'received_at_ms=%s lock_at_ms=%s tab_at_ms=%s dispatch_returned_at_ms=%s',
                                         radio_launch[0], msg['method'], *stamps)
                     continue
+                if kind == 'queue-report':
+                    # Log-only extension diagnostic. No application decision,
+                    # retry or completion reads this.
+                    logger.info('Extension queue report: %s', {key: (str(value)[:200] if not isinstance(value, bool) else value)
+                        for key, value in msg.items() if key != 'type'})
+                    continue
                 if kind == 'radio-launch-recovery':
                     action = msg.get('action')
                     if radio_launch and msg.get('launchId') == radio_launch[0] and action in (
@@ -330,18 +368,6 @@ def build(ctx, *, observations=None) -> APIRouter:
                         except Exception:
                             logger.warning('failed to persist native Radio start', exc_info=True)
                     continue
-                if kind == "rating-reconciliation":
-                    state = msg.get("state")
-                    if state not in ("pending", "recovered", "cancelled", "failed"):
-                        continue
-                    # One pending frame and one terminal frame per deferred command. API success
-                    # remains independent; preserve versions and first/last binding evidence here.
-                    log = logger.warning if state == "failed" else logger.info
-                    log("native rating reconciliation %s: %s", state,
-                        json.dumps({key: msg.get(key) for key in (
-                            "ratingId", "videoId", "desiredStatus", "attempts", "elapsedMs", "error", "first", "last")},
-                            ensure_ascii=True)[:8000])
-                    continue
                 if kind == "sensor-health":
                     try:
                         counts = {key: max(0, int(msg.get(field) or 0)) for key, field in (
@@ -350,8 +376,6 @@ def build(ctx, *, observations=None) -> APIRouter:
                     except (TypeError, ValueError):
                         logger.warning("malformed sensor-health frame, ignoring: %r", msg)
                         continue
-                    bridge.playback_confirmation = msg.get("playbackConfirmation") is True
-                    bridge.account_bound_next = msg.get('accountBoundNext') is True
                     bridge.sensor_health = {**counts, "healthy": bool(msg.get("healthy")),
                         "recovering": bool(msg.get("recovering")), "error": str(msg.get("error") or "")[:500]}
                     if counts["ytm_tabs"] == 0:
@@ -377,20 +401,15 @@ def build(ctx, *, observations=None) -> APIRouter:
                     if bridge.now_playing is not None:
                         bridge.now_playing_seen_at = time.monotonic()
                     if msg.get("videoId") or msg.get("title"):
-                        observations.now_playing(bridge.now_playing)
-                        if msg.get('title'):
-                            observations.prepare_radio(bridge.now_playing or {}, msg)
                         if (bridge.now_playing or {}).get('duration_verified') and store is not None:
                             observations.receive('duration', msg, getattr(ctx, 'now_fn', time.time)())
                     continue
                 if kind == "play":
                     bridge.observe_player(_now_playing_snapshot(msg))
                     bridge.now_playing_seen_at = time.monotonic()
-                    observations.now_playing(bridge.now_playing)
                     if (msg.get("paused") or msg.get("muted") or msg.get("tabMuted")
                             or msg.get("volume") == 0):
                         continue
-                    observations.prepare_radio(bridge.now_playing or {}, msg)
                     now = getattr(ctx, "now_fn", time.time)()
                     if store is not None:
                         try:
@@ -446,8 +465,7 @@ def build(ctx, *, observations=None) -> APIRouter:
             pass
         finally:
             ping_task.cancel()
-            # Socket cancellation must not skip suspension or release ownership
-            # while a replacement is waiting to use the Radio controller.
+            # Socket cancellation must not skip its admitted observations.
             with CancelScope(shield=True):
                 await asyncio.gather(ping_task, return_exceptions=True)
                 async with lifecycle_lock:
@@ -455,7 +473,7 @@ def build(ctx, *, observations=None) -> APIRouter:
                         try:
                             await run_in_threadpool(observations.retire)
                         except Exception:
-                            logger.warning("failed to stop Radio Session on disconnect", exc_info=True)
+                            logger.warning("failed to drain bridge observations on disconnect", exc_info=True)
                         logger.info("extension bridge disconnected")
 
     return router

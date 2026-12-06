@@ -8,8 +8,10 @@ from fastapi.testclient import TestClient
 
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
-from tests.home_fixture_support import home_page_bytecode, without_metadata_providers
+from tests.home_fixture_support import home_page_bytecode, publish_album_pool, without_metadata_providers
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
+from tests.test_music_search import wait_for_projection
+from yt_playlist.core.onboarding_progress import MAIN_PATH
 from yt_playlist.rec import choice_evidence
 
 
@@ -57,13 +59,19 @@ def returning_album_listener(store):
     from yt_playlist.repos import album_catalog as albums
     # These consumers serve an earned destination even while its output is
     # unavailable. Fresh-user progression tests retain the real readiness gates.
-    store.rec_proposals.put_proposals('listening_choices', {
-        'home_format': {'episodes': {'albums': 1}}}, 1)
+    store.onboarding_progress.record(1, usable=MAIN_PATH, setup_complete=True)
     with store.conn:
         for item in [*records(),
                      {'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X'}]:
             albums.observe(store.conn,item['browse_id'],title=item['title'],artist=item['artist'],
                            genre=item.get('genre'),year=item.get('year'))
+
+
+def album_choices_page(client, store):
+    response = client.get('/home/album-choices')
+    assert response.status_code == 200, response.text
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
+    return response
 
 
 def test_unsaved_album_reads_plays_without_album_membership_and_refreshes_locally(store):
@@ -75,6 +83,7 @@ def test_unsaved_album_reads_plays_without_album_membership_and_refreshes_locall
     message = {'type': 'play', 'videoId': 'v1', 'title': 'One', 'artist': 'Artist X',
                'playlist': '', 'brandId': '', 'metadataVerified': True}
     assert live_plays.handle_play_event(SimpleNamespace(store=store), message, 1000)
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     html = client.get('/album?browse=MPREb_x').text
     assert re.search(r'<tr[^>]*data-vid="v1"[^>]*data-plays="1"', html)
     assert not store.collection.saved_album_ids()
@@ -98,17 +107,15 @@ def test_album_choices_serve_independently_of_missing_mix_preparation(store, mon
     from yt_playlist.rec import album_choices, home_prepared
     c, _fc, _iid = _client(store)
     assert store.rec_proposals.get_proposals('home_prepared') is None
-    store.rec_proposals.put_proposals(album_choices.SURFACE, {
-        'built_at': 1, 'context': {'at': 1},
-        'items': [{'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X',
-                   'year': '2021', 'genre': 'Jazz', 'score': .9}]}, 1)
+    publish_album_pool(store, [{'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X',
+                               'year': '2021', 'genre': 'Jazz', 'score': .9}], 1, context={'at': 1})
 
     def forbidden(*args, **kwargs):
         raise AssertionError('Album serving must not rank or wait for Mix tapes')
 
     monkeypatch.setattr(album_choices, 'prepare', forbidden)
     assert not hasattr(home_prepared, 'load')
-    response = c.get('/home/album-choices')
+    response = album_choices_page(c, store)
     assert response.status_code == 200
     assert 'aria-label="Play The Album"' in response.text
     assert 'class="gtag" title="Jazz"' in response.text
@@ -119,15 +126,12 @@ def test_album_choices_serve_independently_of_missing_mix_preparation(store, mon
 
 
 def test_album_choices_waiting_fragment_refreshes_until_worker_publishes(store, returning_album_listener):
-    from yt_playlist.rec import album_choices
     c, _fc, _iid = _client(store)
-    waiting = c.get('/home/album-choices')
+    waiting = album_choices_page(c, store)
     assert waiting.status_code == 200
     assert 'hx-get="/home/album-choices" hx-trigger="every 3s"' in waiting.text
-    store.rec_proposals.put_proposals(album_choices.SURFACE, {
-        'built_at': 1, 'context': {},
-        'items': [{'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X'}]}, 1)
-    ready = c.get('/home/album-choices')
+    publish_album_pool(store, [{'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X'}], 1)
+    ready = album_choices_page(c, store)
     assert 'The Album' in ready.text
     assert 'hx-get="/home/album-choices" hx-trigger="every 3s"' not in ready.text
 
@@ -135,16 +139,17 @@ def test_album_choices_waiting_fragment_refreshes_until_worker_publishes(store, 
 def test_refresh_excludes_the_held_four_without_editing_their_ledger(store, returning_album_listener):
     from tests.rec.test_album_menu import records
     c, _fc, _iid = _client(store)
-    store.rec_proposals.put_proposals('album_prepared', {'built_at': 1, 'context': {}, 'items': records()}, 1)
-    c.get('/home/album-choices')
+    publish_album_pool(store, records(), 1)
+    album_choices_page(c, store)
     original, = store.rec_ledger.evidence().records('opportunity')
     response = c.post('/home/album-choices/refresh', data={'opportunity_id': original['id']})
     assert response.status_code == 200
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     newer = [row for row in store.rec_ledger.evidence().records('opportunity') if row['id'] != original['id']]
     assert len(newer) == 1 and len(newer[0]['options']) == 4
     assert not {row['browse_id'] for row in original['options']} & {row['browse_id'] for row in newer[0]['options']}
     assert store.rec_ledger.evidence().get('opportunity', original['id']) == original
-    c.get('/home/album-choices')
+    album_choices_page(c, store)
     assert len(store.rec_ledger.evidence().records('opportunity')) == 2
 
 
@@ -152,12 +157,11 @@ def test_refresh_excludes_the_held_four_without_editing_their_ledger(store, retu
 def test_album_refresh_closes_only_the_requesting_tabs_offer(store, endpoint, returning_album_listener):
     from tests.rec.test_album_menu import records
     c, _fc, _iid = _client(store)
-    payload = {'built_at': 1, 'context': {'revision': 'a'}, 'items': records()}
-    store.rec_proposals.put_proposals('album_prepared', payload, 1)
-    assert c.get('/home/album-choices').status_code == 200
+    publish_album_pool(store, records(), 1, context={'revision': 'a'})
+    assert album_choices_page(c, store).status_code == 200
     first, = store.rec_ledger.evidence().records('opportunity')
-    store.rec_proposals.put_proposals('album_prepared', {**payload, 'context': {'revision': 'b'}}, 1)
-    assert c.get('/home/album-choices').status_code == 200
+    publish_album_pool(store, records(), 1, context={'revision': 'b'})
+    assert album_choices_page(c, store).status_code == 200
     second, = [row for row in store.rec_ledger.evidence().records('opportunity') if row['id'] != first['id']]
     assert store.rec_proposals.get_proposals('choice_window:albums')['opportunity_id'] == second['id']
     for held in (first, second):
@@ -166,9 +170,11 @@ def test_album_refresh_closes_only_the_requesting_tabs_offer(store, endpoint, re
     if endpoint == 'tune':
         form['novelty'] = '50'
     assert c.post('/home/album-choices/' + endpoint, data=form).status_code == 200
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     # Retrying this tab's request must neither close the other tab nor duplicate
     # the close, even after the response has rendered a third offer.
     assert c.post('/home/album-choices/' + endpoint, data=form).status_code == 200
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     closed = [row for row in store.rec_ledger.evidence().records('response') if row['kind'] == 'close']
     assert [row['opportunity_id'] for row in closed] == [first['id']]
     assert store.rec_ledger.evidence().get('opportunity', first['id']) == first
@@ -179,10 +185,11 @@ def test_album_refresh_closes_only_the_requesting_tabs_offer(store, endpoint, re
 def test_album_refresh_without_a_valid_held_offer_does_not_close_latest(store, previous, returning_album_listener):
     from tests.rec.test_album_menu import records
     c, _fc, _iid = _client(store)
-    store.rec_proposals.put_proposals('album_prepared', {'built_at': 1, 'context': {}, 'items': records()}, 1)
-    assert c.get('/home/album-choices').status_code == 200
+    publish_album_pool(store, records(), 1)
+    assert album_choices_page(c, store).status_code == 200
     choice_evidence.issue(store, 'mixes', [{'id': 'mix'}], 1, context={}, opportunity_id='wrong-format')
     assert c.post('/home/album-choices/refresh', data={'opportunity_id': previous}).status_code == 200
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     assert not store.rec_ledger.evidence().records('response')
 
 
@@ -192,9 +199,8 @@ def test_album_controls_capture_policy_and_surface_effective_values_in_taste(sto
     c, _fc, _iid = _client(store)
     for album in records()[:6]:
         store.collection.add_saved_album({**album, 'browse': album['browse_id']})
-    store.rec_proposals.put_proposals('album_prepared', {'built_at': 1, 'context': {'at': 1},
-                                                       'items': records()}, 1)
-    before = c.get('/home/album-choices')
+    publish_album_pool(store, records(), 1, context={'at': 1})
+    before = album_choices_page(c, store)
     assert 'Four albums. Take one' not in before.text
     assert 'Refresh selection' in before.text
     assert 'Use these settings for 4 hours.' in before.text
@@ -202,18 +208,19 @@ def test_album_controls_capture_policy_and_surface_effective_values_in_taste(sto
     response = c.post('/home/album-choices/tune', data={
         'novelty': '100', 'genre': 'jazz'})
     assert response.status_code == 200
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     assert album_tuning.state(store, 1)['genres'] == ['jazz']
     offers = store.rec_ledger.evidence().records('opportunity')
     offer = next(row for row in offers if all(item['genre'] == 'Jazz' for item in row['options']))
-    context = choice_evidence.resolve_context(store, {'artifact': offer['context']})
-    assert context['album_menu']['controls'] == {'novelty': 1}
-    assert context['album_menu']['presentation'] == 'equal_album_stories_v2'
-    assert context['album_menu']['artist_cap'] == 1
-    assert context['album_menu']['discovery_requested'] == 4
-    assert context['album_menu']['discovery_offered'] == 3
-    assert context['album_menu']['coverage_gap'] == 1
+    policy = offer['album_menu']
+    assert policy['controls'] == {'novelty': 1}
+    assert policy['presentation'] == 'equal_album_stories_v2'
+    assert policy['artist_cap'] == 1
+    assert policy['discovery_requested'] == 4
+    assert policy['discovery_offered'] == 3
+    assert policy['coverage_gap'] == 1
     count = len(offers)
-    c.get('/home/album-choices')
+    album_choices_page(c, store)
     assert len(store.rec_ledger.evidence().records('opportunity')) == count
     taste = c.get('/taste/panels/settings')
     assert 'Effective in Albums: 100% · temporary' in taste.text
@@ -232,27 +239,27 @@ def test_new_album_state_issues_current_policy_without_rewriting_held_offers(sto
     c, _fc, _iid = _client(store)
     prepared = records()[6:10]
     target = prepared[0]
-    store.rec_proposals.put_proposals('album_prepared', {'built_at': 1, 'context': {}, 'items': prepared}, 1)
-    assert c.get('/home/album-choices').status_code == 200
+    payload = publish_album_pool(store, prepared, 1)
+    assert album_choices_page(c, store).status_code == 200
     original, = store.rec_ledger.evidence().records('opportunity')
     assert all(item['classification'] == 'discovery' for item in original['options'])
     album_choices.set_feedback(store, target['browse_id'], 'known', 2)
-    assert c.get('/home/album-choices').status_code == 200
+    assert album_choices_page(c, store).status_code == 200
     changed = next(row for row in store.rec_ledger.evidence().records('opportunity') if row['id'] != original['id'])
     item = next(item for item in changed['options'] if item['browse_id'] == target['browse_id'])
     assert item['classification'] == 'known'
-    context = choice_evidence.resolve_context(store, {'artifact': changed['context']})
-    assert context['album_menu']['discovery_offered'] == 3
+    assert changed['album_menu']['discovery_offered'] == 3
     held = store.rec_ledger.evidence().get('opportunity', original['id'])
     assert held == original
-    assert store.rec_proposals.get_proposals('album_prepared')['items'] == prepared
+    assert store.rec_proposals.get_proposals('album_prepared') == payload
+    assert store.rec_ledger.evidence().get('artifact', payload['album_pool']) == prepared
 
 
 def test_album_notes_use_cached_sources_without_request_network_and_keep_held_identity(store, monkeypatch, returning_album_listener):
     from yt_playlist.providers import release_notes
     c, _fc, _iid = _client(store)
     album = {'browse_id': 'record', 'artist': 'Artist X', 'title': 'Record', 'score': .8}
-    store.rec_proposals.put_proposals('album_prepared', {'built_at': 1, 'context': {}, 'items': [album]}, 1)
+    publish_album_pool(store, [album], 1)
     store.wiki.put('artist:artist x', 'artist', 'Artist X', {
         'title': 'Artist X', 'extract': 'An artist with a distinctive sound.',
         'url': 'https://en.wikipedia.org/wiki/Artist_X'}, 1)
@@ -262,9 +269,9 @@ def test_album_notes_use_cached_sources_without_request_network_and_keep_held_id
     def forbidden(*args):
         raise AssertionError('Requests must never fetch editorial providers')
     monkeypatch.setattr(release_notes, 'fetch', forbidden)
-    assert '4.2' in c.get('/home/album-choices').text
+    assert '4.2' in album_choices_page(c, store).text
     oid = store.rec_ledger.evidence().records('opportunity')[0]['id']
-    store.rec_proposals.put_proposals('album_prepared', {'built_at': 1, 'context': {}, 'items': []}, 1)
+    publish_album_pool(store, [], 1)
     notes = c.get('/home/album-notes', params={'browse': 'record', 'opportunity': oid})
     assert notes.status_code == 200
     assert 'distinctive sound' not in notes.text
@@ -285,10 +292,10 @@ def test_album_familiarity_uses_track_plays_without_counts_or_changing_held_expe
     store.history.record_history_plays(iid, 86400, [('one|artist x', 'today'), ('unrelated|artist x', 'today')],
                                       source_timezone='UTC')
     store.history.record_history_plays(iid, 2 * 86400, [('one|artist x', 'today')], source_timezone='UTC')
-    store.rec_proposals.put_proposals('album_prepared', {'built_at': 1, 'context': {}, 'items': [
+    publish_album_pool(store, [
         {'browse_id': 'MPREb_x', 'title': 'The Album', 'artist': 'Artist X', 'genre': 'Jazz'},
-        {'browse_id': 'unknown', 'title': 'Unheard', 'artist': 'Other Artist'}]}, 1)
-    response = c.get('/home/album-choices')
+        {'browse_id': 'unknown', 'title': 'Unheard', 'artist': 'Other Artist'}], 1)
+    response = album_choices_page(c, store)
     assert 'Listening familiarity for The Album: Familiar.' in response.text
     assert 'Listening familiarity for Unheard: Listening history unavailable' in response.text
     assert 'album-listening-meter' not in response.text and 'role="meter"' not in response.text
@@ -300,7 +307,7 @@ def test_album_familiarity_uses_track_plays_without_counts_or_changing_held_expe
     store.history.record_play_event(iid, 'one|artist x', 'v1', 3 * 86400 + 3600,
                                     source_timezone='UTC', context_choice=True)
     assert store.collection.album_listening_counts(['MPREb_x', 'unknown']) == {'MPREb_x': 4, 'unknown': 0}
-    assert 'Listening familiarity for The Album: Frequently played.' in c.get('/home/album-choices').text
+    assert 'Listening familiarity for The Album: Frequently played.' in album_choices_page(c, store).text
     assert store.rec_ledger.evidence().records('opportunity') == [original]
 
 
@@ -351,13 +358,15 @@ def test_album_page_renders_table_and_create_form(store):
     assert 'More like this album' not in r.text
     assert "/album/MPREb_x/share.txt" in r.text
     assert 'aria-label="Enrich"' in r.text
+
+
+def test_album_page_retains_prepared_companion_outside_the_catalog(store):
+    c, _fc, _iid = _client(store)
     # The worker's companion is authoritative even when its tracks are absent
     # from the serving catalog. Preserve the full sequence in the save form.
     companion = [{'key': f'prepared-{i}', 'video_id': f'prepared-v{i}',
                   'title': f'Prepared companion {i}', 'artist': 'Worker artist'} for i in range(12)]
-    store.rec_proposals.put_proposals('album_prepared', {
-        'built_at': 1, 'context': {},
-        'items': [{'browse_id': 'MPREb_x', 'companion': companion}]}, 1)
+    publish_album_pool(store, [{'browse_id': 'MPREb_x', 'companion': companion}], 1)
     r = c.get('/album?browse=MPREb_x')
     assert r.status_code == 200
     assert r.context['companion'] == companion
@@ -513,12 +522,14 @@ def test_album_play_requires_connection_and_confirms_exact_queue_separately(stor
         'browse': 'MPREb_x', 'playlist': 'OLAK5uy_album', 'title': 'The Album',
         'artist': 'Artist X', 'thumbnail': 'http://t/1.jpg'}}
     assert sent[0]['url'] == 'https://music.youtube.com/watch?v=v1&list=OLAK5uy_album'
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     row = choice_evidence.compile_report(store, 2)['formats']['albums']
     assert row['choices'] == 1 and row['starts'] == 0
     choice_evidence.record_playback(store, {'videoId': 'unrelated', 'playlist': 'other'}, 2)
     assert choice_evidence.compile_report(store, 3)['formats']['albums']['starts'] == 0
     choice_evidence.record_playback(store, {'videoId': 'v1', 'playlist': 'OLAK5uy_album'}, 3)
     choice_evidence.record_playback(store, {'videoId': 'v1', 'playlist': 'OLAK5uy_album'}, 4)
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     row = choice_evidence.compile_report(store, 5)['formats']['albums']
     assert row['starts'] == 1 and row['experience'] == 1
 
@@ -538,6 +549,7 @@ def test_successive_deliberate_album_selections_from_one_menu_are_retained(store
             assert c.post('/album/play', data={'browse_id': browse, 'opportunity_id': oid,
                                               'action_id': action}).status_code == 204
         choice_evidence.record_playback(store, {'videoId': 'v1', 'playlist': queue}, 2)
+        wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     report = choice_evidence.compile_report(store, 3)['formats']['albums']
     assert report['choices'] == 3 and report['independent_episodes'] == 1
     contexts = store.rec_proposals.get_proposals('choice_interests')['contexts']
@@ -603,20 +615,44 @@ def test_like_credits_the_verified_album_queue_even_when_the_video_repeats(
         assert report(album, queue if second_report == 'exact' else '', second_start)
         expected.append((album, second_start))
     at = second_start or 10
-    assert not report(album, queue, at + .25)
-    assert not report(album, queue, at + 5)
+    assert report(album, queue, at + .25)
+    assert report(album, queue, at + 5)
     frame = {'kind': 'rate', 'brandKnown': True, 'brandId': '', 'requestedAt': (at + 10) * 1000,
         'href': (f'https://music.youtube.com/watch?v=v1&list={queue}' if second_report == 'exact'
                  else f'https://music.youtube.com/browse/{album}'),
         'url': 'https://music.youtube.com/youtubei/v1/like/like', 'phase': 'settled', 'success': True,
         'httpStatus': 200, 'body': json.dumps({'target': {'videoId': 'v1'}})}
     assert player_events.handle_player_event(ctx, frame, at + 11)
-    playback_feedback.drain(store)
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     assert store.tracks.item_rating(account, 'v1')['status'] == 'LIKE'
     responses = store.rec_ledger.evidence().records('response')
     assert [(row['option_id'], row['at']) for row in responses if row['kind'] == 'start'] == expected
     assert [(row['details']['choice_action_id'], row['option_id'])
             for row in responses if row['kind'] == 'save'] == [(action, album)]
+
+
+def test_later_album_selection_cannot_claim_an_earlier_unattributed_play(store):
+    from yt_playlist.library import live_plays
+
+    client, remote, _ = _client(store)
+    remote._albums['MPREb_x']['audioPlaylistId'] = 'OLAK5uy_album'
+    opportunity = choice_evidence.issue(store, 'albums', [{'id': 'MPREb_x', 'score': 1}], 0, context={})
+    ctx = client.app.state.ctx
+    ctx.now_fn = lambda: 11
+    ctx.bridge = _album_bridge([])
+    # Native observations cannot supply an application choice. A play captured
+    # before the click remains ordinary listening when processed after it.
+    queue = store.playback_feedback.queue
+    with queue.replaying:
+        assert live_plays.handle_play_event(ctx, {'videoId': 'v1', 'title': 'One', 'artist': 'Artist X',
+            'playlist': 'OLAK5uy_album', 'brandKnown': True, 'brandId': '', 'videoVerified': True,
+            '_album_choice': {'opportunity_id': opportunity, 'browse': 'MPREb_x',
+                              'playlist': 'OLAK5uy_album', 'at': 1}}, 10)
+        assert client.post('/album/play', data={'browse_id': 'MPREb_x', 'opportunity_id': opportunity}).status_code == 204
+    queue.wake()
+    wait_for_projection(lambda: store.playback_feedback.pending(), 0)
+    responses = store.rec_ledger.evidence().records('response')
+    assert not any(row['kind'] in {'start', 'experience'} for row in responses)
 
 
 def test_album_share_uses_full_live_album_not_incidental_library_track(store):
@@ -655,12 +691,44 @@ def test_saved_album_folds_in_durations_and_renders_liked_and_plays(store):
     assert ">Plays<" in r.text                             # the Plays column header
     assert 'aria-label="Remove album from library" aria-pressed="true"' in r.text
     assert '/collection/save-album' not in r.text
-    # Legacy saved membership has no confirmed owner. Its single bookmark opens
-    # the ownership explanation without issuing a destructive account request.
-    assert 'aria-label="Unsave album"' in r.text and 'Sync accounts to confirm ownership' in r.text
     assert 'hx-post="/collection/unsave-album"' not in r.text
     assert f'<a class="ptitle" href="/track/recording/{store.tracks.track_detail("v1")["recording_id"]}"' in r.text
     assert f'class="alink" href="/artist?artist_id={store.artists.resolve("Artist X")}"' in r.text
     # the folded-in tracks actually carry the parsed duration (seconds), not None
     assert {t["title"]: t["duration"] for t in store.charts.album_tracks_detail("MPREb_x")} \
         == {"One": 181, "Two": 160}
+
+
+@pytest.mark.parametrize('connected', [True, False])
+def test_owning_one_file_does_not_shorten_a_youtube_album(store, connected):
+    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.core.music_api_contract import PlayMusic
+    from yt_playlist.repos import album_tracklists
+
+    release = {'title': 'Whole Album', 'artists': [{'name': 'Artist Y'}], 'trackCount': 3,
+               'audioPlaylistId': 'OLAK', 'tracks': [
+                   {'videoId': video, 'title': title, 'artists': [{'name': 'Artist Y'}]}
+                   for video, title in (('w1', 'First Song'), ('w2', 'Second Song'), ('w3', 'Third Song'))]}
+    client, remote, _ = _client(store)
+    owned = store.tracks.upsert_track('w1', 'First Song', 'Artist Y', 'Whole Album', 100,
+                                      album_browse_id='MPREb_whole')
+    for video, title in (('w2', 'Second Song'), ('w3', 'Third Song')):
+        store.tracks.upsert_track(video, title, 'Artist Y', 'Whole Album', 100, album_browse_id='MPREb_whole')
+    album = store.collection.album_id('MPREb_whole')
+    # What a local-library scan left behind when the YouTube list was never fetched.
+    with store.conn:
+        store.conn.execute("INSERT INTO album_provider_ids(album_id,provider,provider_id,is_primary) "
+                           "VALUES (?,'local','local-whole',1)", (album,))
+        listing = album_tracklists.begin(store.conn, album, 'local-whole', provider='local',
+                                         expected_count=1, fetched_at=1.0)
+        album_tracklists.occurrence(store.conn, listing, entry_id=owned, position=0)
+        album_tracklists.finish(store.conn, listing, complete=True)
+    remote._albums = {'MPREb_whole': release} if connected else {}
+
+    assert not store.collection.has_published_album_tracklist('MPREb_whole')
+    html = client.get('/album?browse=MPREb_whole').text
+
+    assert all(title in html for title in ('First Song', 'Second Song', 'Third Song'))
+    assert store.collection.has_published_album_tracklist('MPREb_whole') == connected
+    queue = music_api(client.app.state.ctx).queue(PlayMusic(kind='album', id=album))
+    assert len(queue) == (3 if connected else 1)

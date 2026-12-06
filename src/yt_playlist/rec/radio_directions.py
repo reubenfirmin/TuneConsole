@@ -51,6 +51,9 @@ class RadioDirections:
         self.context = None
         self.decay = {}
         self.filling = False
+        # Transient work belongs to the stream it prepares. A replacement keeps
+        # the previous offer visible; a refill keeps its choice identity.
+        self.pending = {}
         self.energy_start = None
         self.version_occupied = set()
         self.offer_time = None
@@ -184,14 +187,14 @@ class RadioDirections:
         with prepared.planning_read() if prepared is not None else nullcontext():
             return self._update(history, scheduled, transition, force=force, depth=depth)
 
-    def _update(self, history, scheduled, transition, *, force=False, depth=DEPTH):
+    def _update(self, history, scheduled, transition, *, force=False, depth=DEPTH, only=None):
         catalog, versions = self._version_policy()
         context = (tuple(t["key"] for t in history[-8:]),
                    tuple(t["key"] for t in scheduled), transition, self.active,
                    frozenset(self.blocked), frozenset(self.retired), genre(history[-1]) if history else "",
                    frozenset(self.continuation_excluded), freshness_key(versions),
                    frozenset(self.feedback.items()))
-        if not force and context == self.context:
+        if only is None and not force and context == self.context:
             return False
         fit = getattr(self.candidates, 'recurring_now', None)
         captured, recurring = (fit('radio_switch', self.offer_time, history, self.session_started_at,
@@ -199,29 +202,14 @@ class RadioDirections:
                                if self.offer_time is not None and callable(fit) else (None, None))
         recurring_applied = None
         scored_heads = {}
-        if not self.decay:
-            unused = [slot for slot in range(4) if slot != self.active]
-            self.decay = {slot: transition + takes
-                          for slot, takes in zip(unused, INITIAL_DECAY_TRANSITIONS)}
-        vacant = self.decay.pop(self.active, None)
-        # Preserve the other deadlines when switching streams. A demoted active
-        # stream takes the vacant beat; it does not reset all three timers.
-        occupied = set(self.decay.values())
-        for slot in range(4):
-            if slot == self.active or slot in self.decay:
-                continue
-            deadline = vacant if vacant is not None and vacant > transition else transition + 1
-            while deadline in occupied:
-                deadline += 1
-            self.decay[slot] = deadline
-            occupied.add(deadline)
-        expired = [slot for slot, deadline in self.decay.items() if deadline <= transition]
-        refresh_slot = min(expired, key=lambda slot: self.decay[slot]) if expired else None
+        refresh_slot = self._expiry(transition)
         changed = False
         played = {t["key"] for t in history}
         active = self.slots[self.active]
         anchor = active["anchor"] if active else self.seed
-        genres = self._genres(history)
+        genres = (GenrePolicy(self.candidates.tuning.get('theme', .5), history)
+                  if isinstance(self.candidates, RestoredCandidates) and not self.candidates.model_ready
+                  else self._genres(history))
         if genres.pinned and history:
             anchor = history[-1]
         old = active["tracks"] if active else []
@@ -232,7 +220,7 @@ class RadioDirections:
             visible = [track for branch in self.slots if branch for track in branch['tracks']]
             credits([*history[-radio_rotation.ARTIST_GAP:], *scheduled, *visible], refresh=True)
         position = self.mix_position(history)
-        if depth == 1 and hasattr(self.candidates, 'tuned_heads'):
+        if only is None and depth == 1 and hasattr(self.candidates, 'tuned_heads'):
             excluded = played | self.blocked | self.retired | self.continuation_excluded
             if versions and versions['confirmed_memberships']:
                 excluded |= catalog.version_exclusion_videos(
@@ -254,35 +242,24 @@ class RadioDirections:
                 self.recurring_offer = (self.menu_id, captured, None, scored_heads) if captured else None
                 self.filling = True
                 return True
-        scheduled_ids = {t["key"] for t in scheduled}
-        # The scheduled prefix comes from the confirmed playback queue. Old
-        # preview songs are tentative and only carried into ordinary updates.
-        prefix = list(scheduled)
         prepared = position is None and getattr(self.candidates, 'prepared_streams', False)
-        if not force:
-            unavailable = played | scheduled_ids | self.retired | self.continuation_excluded
-            for track in old:
-                if track_excluded(track, unavailable) or not self._allowed(track):
-                    continue
-                # Reconsider saved suggestions against the heard and committed queue,
-                # even if the resume had to load catalog candidates without groups.
-                if radio_rotation.artist_gap(track, history + prefix) <= radio_rotation.ARTIST_GAP:
-                    break
-                prefix.append(track)
-        reserved = {t["key"] for slot, branch in enumerate(self.slots)
-                    if slot != self.active and branch and not force for t in branch["tracks"]}
-        excluded = self.continuation_excluded | reserved if position is None else self.continuation_excluded
-        proposal = self.continue_sequence(history, prefix[:depth], anchor, excluded, depth=depth, prepared=prepared,
-                                          reserved=reserved if position is not None else ())
-        if position is None and len(proposal) < depth:
-            proposal = self.continue_sequence(history, proposal, anchor, self.continuation_excluded,
-                                              depth=depth, prepared=prepared)
-        if active is None or [t["key"] for t in old] != [t["key"] for t in proposal] or force:
-            self.slots[self.active] = self._proposal(anchor, proposal)
-            changed = True
+        proposal = old
+        if only is None or only == self.active:
+            proposal = self._active_tracks(history, scheduled, anchor, force=force, depth=depth,
+                                           prepared=prepared)
+            if active is None or [t["key"] for t in old] != [t["key"] for t in proposal] or force:
+                self.slots[self.active] = self._proposal(anchor, proposal)
+                changed = True
         used = played | self.retired | {t["key"] for t in proposal}
-        anchors = [self.slots[self.active]['anchor']]
+        anchors = [self.slots[self.active]['anchor'] if self.slots[self.active] else anchor]
         heads = {proposal[0]['key']} if proposal else set()
+        if only is not None:
+            # A one-stream replacement keeps the other issued offers. Even a
+            # forced retune must reserve their heads; the old all-stream pass
+            # accumulated these as it visited each alternative in order.
+            heads.update(branch['tracks'][0]['key'] for slot, branch in enumerate(self.slots)
+                         if slot != only and branch and branch['tracks'])
+            used.update(heads)
 
         def stale(slot, branch):
             return (branch is None or force or slot == refresh_slot
@@ -291,12 +268,13 @@ class RadioDirections:
                     or any(track_excluded(t, played | self.retired) or not self._allowed(t) for t in branch['tracks'])
                     or changed and any(track_excluded(t, used) for t in branch['tracks']))
 
-        alternatives = [slot for slot in range(4) if slot != self.active]
+        alternatives = [slot for slot in range(4) if slot != self.active and (only is None or slot == only)]
         refill = [slot for slot in alternatives if stale(slot, self.slots[slot])]
         roles = self._alternate_roles(refill) if depth == DEPTH else {}
         pools, retained_anchors = {}, []
         if prepared:
-            retained = [self.slots[slot] for slot in alternatives if slot not in refill]
+            retained = [branch for slot, branch in enumerate(self.slots)
+                        if slot != self.active and slot not in refill and branch]
             retained_anchors = [branch['anchor'] for branch in retained]
             adjacent = [slot for slot in refill if roles.get(slot, 'adjacent') == 'adjacent']
             if adjacent:
@@ -360,12 +338,16 @@ class RadioDirections:
                 # Keep its anchor, valid songs and original deadline.
                 tracks = old['tracks']
                 prefix = radio_rotation.spaced_prefix(tracks, history)
-                if len(prefix) < len(tracks):
+                if len(prefix) < len(tracks) or only == slot:
                     reserved = {t['key'] for other, branch in enumerate(self.slots)
                                 if other not in (slot, self.active) and branch for t in branch['tracks']}
                     repaired = self.continue_sequence(history, prefix, old['anchor'], used | reserved,
                                                       depth=depth, prepared=prepared)
-                    if len(repaired) < depth:
+                    if not repaired:
+                        repaired = self.continue_sequence(history, prefix, old['anchor'],
+                                                          played | self.retired | heads,
+                                                          depth=depth, prepared=prepared)
+                    if repaired and len(repaired) < depth:
                         repaired = self.continue_sequence(history, repaired, old['anchor'], (),
                                                           depth=depth, prepared=prepared)
                     if len(radio_rotation.spaced_prefix(repaired, history)) > len(prefix):
@@ -383,6 +365,97 @@ class RadioDirections:
         self.context = context
         self.filling = depth < DEPTH
         return changed
+
+    def _expiry(self, transition):
+        """Maintain the ordinary staggered rotation without doing any picking."""
+        if not self.decay:
+            unused = [slot for slot in range(4) if slot != self.active]
+            self.decay = {slot: transition + takes
+                          for slot, takes in zip(unused, INITIAL_DECAY_TRANSITIONS)}
+        vacant = self.decay.pop(self.active, None)
+        # Preserve the other deadlines when switching streams. A demoted active
+        # stream takes the vacant beat; it does not reset all three timers.
+        occupied = set(self.decay.values())
+        for slot in range(4):
+            if slot == self.active or slot in self.decay:
+                continue
+            deadline = vacant if vacant is not None and vacant > transition else transition + 1
+            while deadline in occupied:
+                deadline += 1
+            self.decay[slot] = deadline
+            occupied.add(deadline)
+        expired = [slot for slot, deadline in self.decay.items() if deadline <= transition]
+        return min(expired, key=lambda slot: self.decay[slot]) if expired else None
+
+    def _active_tracks(self, history, scheduled, anchor, *, force, depth, prepared):
+        active = self.slots[self.active]
+        old = active['tracks'] if active else []
+        played = {t['key'] for t in history}
+        position = self.mix_position(history)
+        scheduled_ids = {t["key"] for t in scheduled}
+        # The scheduled prefix comes from the confirmed playback queue. Old
+        # preview songs are tentative and only carried into ordinary updates.
+        prefix = list(scheduled)
+        if not force:
+            unavailable = played | scheduled_ids | self.retired | self.continuation_excluded
+            for track in old:
+                if track_excluded(track, unavailable) or not self._allowed(track):
+                    continue
+                # Reconsider saved suggestions against the heard and committed queue,
+                # even if the resume had to load catalog candidates without groups.
+                if radio_rotation.artist_gap(track, history + prefix) <= radio_rotation.ARTIST_GAP:
+                    break
+                prefix.append(track)
+        reserved = {t["key"] for slot, branch in enumerate(self.slots)
+                    if slot != self.active and branch and not force for t in branch["tracks"]}
+        excluded = self.continuation_excluded | reserved if position is None else self.continuation_excluded
+        proposal = self.continue_sequence(history, prefix[:depth], anchor, excluded, depth=depth, prepared=prepared,
+                                          reserved=reserved if position is not None else ())
+        if position is None and len(proposal) < depth:
+            proposal = self.continue_sequence(history, proposal, anchor, self.continuation_excluded,
+                                              depth=depth, prepared=prepared)
+        return proposal
+
+    def work_slots(self, history, transition, *, force=False):
+        """Route an ordinary playback/tuning event to its independent stream work.
+
+        This is the same expiry and eligibility policy used by update(), not a
+        poller looking for short previews. Queue growth requests the active
+        continuation again through its normal event chain.
+        """
+        expired = self._expiry(transition)
+        played = {track['key'] for track in history} | self.retired
+        genres = (GenrePolicy(self.candidates.tuning.get('theme', .5), history)
+                  if isinstance(self.candidates, RestoredCandidates) and not self.candidates.model_ready
+                  else self._genres(history))
+        slots = [self.active]
+        for slot, branch in enumerate(self.slots):
+            if slot == self.active:
+                continue
+            if (force or branch is None or slot == expired or self.filling
+                    or any(track_excluded(track, played) or not self._allowed(track)
+                           for track in branch['tracks'])
+                    or genres.pinned and (not genres.allows(branch['anchor'])
+                        or any(not genres.allows(track) for track in branch['tracks']))
+                    or radio_rotation.spaced_prefix(branch['tracks'], history) != branch['tracks']):
+                slots.append(slot)
+        return slots
+
+    @work_span('radio: plan one stream')
+    def update_slot(self, slot, history, scheduled, transition, *, force=False):
+        """Use the ordinary planner, calculating only the named stream.
+
+        Active continuations preserve their visible choice ID. Stale alternatives
+        become new offers; repairs retain useful songs through the ordinary
+        continuation picker, independently of the active refill.
+        """
+        prepared = getattr(self.candidates, 'prepared', None)
+        previous = self.slots[slot]
+        with prepared.planning_read() if prepared is not None else nullcontext():
+            self._update(history, scheduled, transition,
+                         force=force, only=slot)
+        if slot == self.active and previous is not None:
+            self.slots[slot]['id'] = previous['id']
 
     def _renew_expired(self, slot, transition):
         # Repairs and retuning keep their place in the rotation. Only an
@@ -461,9 +534,13 @@ class RadioDirections:
     def public(self, scheduled, *, transition):
         """Display expiry against the session's playback count, even during planning."""
         saved = {t["key"] for t in scheduled}
+        branches = [(slot, branch or {'id': f'pending-{slot}', 'label': '', 'artists': '', 'tracks': []})
+                    for slot, branch in enumerate(self.slots) if branch or slot in self.pending]
         return [{"id": branch["id"], "slot": slot, "active": slot == self.active,
                  "cluster_id": branch.get("cluster_id"),
                  **decay_progress(self.decay.get(slot), transition),
                  "label": branch["label"], "artists": branch["artists"], "filling": self.filling,
+                 "preparing": self.pending.get(slot) == 'replacement',
+                 "more_pending": self.pending.get(slot) == 'refill',
                  "tracks": [{**t, "saved": t["key"] in saved} for t in branch["tracks"]]}
-                for slot, branch in enumerate(self.slots) if branch]
+                for slot, branch in branches]

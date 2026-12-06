@@ -1,9 +1,11 @@
 """Time the visible seed click through real browser output before planning."""
+from collections import Counter
 from contextlib import closing
 import json
 from pathlib import Path
 from threading import Event
 import time
+from urllib.parse import urlsplit
 
 import pytest
 from playwright.sync_api import expect
@@ -42,6 +44,7 @@ def test_visible_seed_plays_before_recommendation_inputs_load(
     ctx, provider = h.app.state.ctx, MirrorClient()
     monkeypatch.setattr(ctx, 'client_provider', lambda: {h.main: provider})
     returning_listener(h.store, 'radio')
+    prior_plays = Counter(row['video_id'] for row in h.store.history.play_events_since(0))
     actual = managed_database() is not None
     if not actual:
         for index in range(8):
@@ -70,9 +73,9 @@ def test_visible_seed_plays_before_recommendation_inputs_load(
     save = radio_recording_playback.save_generated
 
     def blocked_session(*args, **kwargs):
+        # The seed's one-song playlist is saved before the first navigation;
+        # only recommendation inputs stay blocked below.
         save_entered.set()
-        if not release_save.wait(30):
-            raise TimeoutError('Test did not release session creation')
         return save(*args, **kwargs)
 
     monkeypatch.setattr(radio_recording_playback, 'save_generated', blocked_session)
@@ -97,6 +100,15 @@ def test_visible_seed_plays_before_recommendation_inputs_load(
         return primary + '<script>const names = ' + json.dumps(names) + ''';
           fixture.title = names[fixture.videoId] || fixture.title;
           fixture.setBar(); fixture.setMedia();
+          fixture.naturalEnds = [];
+          window.addEventListener('ended', event => {
+            if (event.isTrusted) {
+              fixture.naturalEnds.push(fixture.videoId);
+              // Each next song starts at the ordinary rate while assertions
+              // inspect the newly replenished queue and persisted history.
+              event.target.playbackRate = 1;
+            }
+          }, true);
           document.querySelector('video').addEventListener('playing', () => {
             fixture.audioAt ??= Date.now();
           });
@@ -110,7 +122,12 @@ def test_visible_seed_plays_before_recommendation_inputs_load(
     page = h.context.new_page()
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto(h.worker.evaluate('TC_CONFIG.appOrigin') + '/#radio')
-    responses = []
+    responses, dispatches, launch_requests = [], [], []
+    page.on('request', lambda request: launch_requests.append({
+        'path': urlsplit(request.url).path, 'at': time.time() * 1000,
+    }) if urlsplit(request.url).path in ('/radio/start', '/radio/seed') else None)
+    page.on('request', lambda request: dispatches.append(request.post_data_json)
+            if urlsplit(request.url).path == '/play' else None)
     page.on('response', lambda response: responses.append({
         'path': response.url.rsplit('/', 1)[-1], 'at': time.time() * 1000,
         'body': response.json(),
@@ -128,17 +145,52 @@ def test_visible_seed_plays_before_recommendation_inputs_load(
                                 timeout=15000)
         audio_at = music.evaluate('fixture.audioAt')
         clicked_at = page.evaluate('seedClickAt')
-        assert save_entered.wait(5)
-        assert ctx.radio.session is None, 'saved session creation is still deliberately blocked'
-        assert provider.creations == 0 and provider.writes == 0
-        assert 'list=' not in music.url, 'a known seed must not wait for a native playlist'
-        assert not release_save.is_set(), 'audio must start before any session/version/mirror work'
+        save_seen = save_entered.wait(5)
+        if not save_seen:
+            diagnostic = Path(pytestconfig.getoption('--output'))
+            diagnostic.mkdir(parents=True, exist_ok=True)
+            snapshot = page.evaluate('''() => ({
+                controller: window.playbackController.state(),
+                status: window.playbackStatus?.snapshot,
+                radioText: document.querySelector('#radio-section')?.innerText,
+            })''')
+            (diagnostic / 'seed-before-session-failure.json').write_text(json.dumps({
+                'save_seen_before_capture': save_seen,
+                'save_seen_after_browser_pump': save_entered.is_set(),
+                'session_exists': ctx.radio.session is not None,
+                'click_to_media_playing_ms': audio_at - clicked_at,
+                'launch_requests': launch_requests, 'responses': responses,
+                'snapshot': snapshot,
+            }, indent=2, default=str))
+            page.screenshot(path=diagnostic / 'seed-before-session-failure.png', full_page=True)
+        assert save_seen
+        # One create holding only the seed, with no readback or append, ran
+        # before the first navigation, which opens that playlist.
+        assert provider.creations == 1 and provider.writes == 0
+        assert 'list=' in music.url and 'index=0' in music.url, 'the seed must open its own playlist'
         seed_token = music.evaluate("new URL(location.href).searchParams.get('tcPlayback')")
+        assert seed_token
+        navigation_url = music.evaluate("performance.getEntriesByType('navigation')[0].name")
+        # Music's ordinary SPA cleanup may remove the launch token before the
+        # saved playlist exists. Only the immutable navigation entry may prove
+        # this is the document that started the seed; no queue worker is kicked
+        # from the test after releasing preparation.
+        music.evaluate('''() => {
+          window.__seedDocument = fixture;
+          window.__seedMedia = document.querySelector('video');
+          const url = new URL(location.href);
+          url.searchParams.delete('tcPlayback');
+          history.replaceState({}, '', url);
+          fixture.sample();
+        }''')
+        assert music.evaluate("new URL(location.href).searchParams.get('tcPlayback')") is None
+        assert music.evaluate("new URL(performance.getEntriesByType('navigation')[0].name).searchParams.get('tcPlayback')") == seed_token
         release_save.set()
-        h.eventually(lambda: ctx.radio.session is not None and ctx.radio.session.position == 0, timeout=15)
-        assert entered.wait(5) and planning_positions == [0]
+        h.eventually(lambda: ctx.radio.session is not None, timeout=15)
+        # Preparation starts from the launch itself, before any slot rotation.
+        assert entered.wait(5) and planning_positions == [-1]
         assert len(h.store.playlists.device_playlist(ctx.radio.session.local_id)['entries']) == 1
-        assert provider.creations == 0 and provider.writes == 0
+        assert provider.creations == 1 and provider.writes == 0, 'launch created a second playlist'
         assert not release.is_set(), 'audio must start while recommendation preparation is blocked'
         page.wait_for_function('''() => {
           const state = window.playbackController.state();
@@ -154,6 +206,7 @@ def test_visible_seed_plays_before_recommendation_inputs_load(
             'stages_before_audio': [{**row, 'after_click_ms': row['at'] - clicked_at}
                                    for row in stages if clicked_at <= row['at'] <= audio_at],
             'planning_positions': planning_positions, 'music_url': music.url,
+            'navigation_url': navigation_url, 'seed_token': seed_token,
             'radio_position': ctx.radio.session.position,
         }
         artifacts = (report_file('seed-click-to-playback.json').parent if actual
@@ -162,17 +215,108 @@ def test_visible_seed_plays_before_recommendation_inputs_load(
         (artifacts / 'seed-click-to-playback.json').write_text(json.dumps(report, indent=2) + '\n')
         page.screenshot(path=artifacts / 'seed-playing-before-planning.png', full_page=True)
         release.set()
-        h.eventually(lambda: len(h.store.playlists.device_playlist(ctx.radio.session.local_id)['entries']) == 3,
-                     timeout=30)
-        h.eventually(lambda: all(branch['tracks'] for branch in ctx.radio.status()['directions']),
-                     timeout=30)
-        h.eventually(lambda: provider.creations == 1, timeout=15)
-        ctx.radio.work.start_worker(ctx.radio._sync_recording_queue, args=(ctx.radio.session,),
-                                    name='test-radio-native-seed-attachment')
-        h.eventually(lambda: music.evaluate("fixture.playlist === 'PL_MIRROR_1'"), timeout=15)
-        assert music.evaluate("new URL(location.href).searchParams.get('tcPlayback')") == seed_token
-        assert music.evaluate('fixture.audioAt') == audio_at, 'queue attachment restarted seed media'
-        assert music.evaluate('fixture.watchCommands.length') == 0, 'attaching Up Next must not Play again'
+        snapshots = []
+
+        def queue_evidence():
+            session = ctx.radio.session
+            saved = h.store.playlists.device_playlist(session.local_id)
+            return {
+                'position': session.position,
+                'saved': [{'id': row['id'], 'key': row['identity_key'],
+                           'video_id': row['primary_video_id']} for row in saved['entries']],
+                'provider': {identity: [row['videoId'] for row in remote['tracks']]
+                             for identity, remote in provider.playlists.items()},
+                'heard': [row['key'] for row in session.heard],
+                'bridge': h.bridge.now_playing,
+                'controller': page.evaluate('window.playbackController.state()'),
+                'companion': music.evaluate('window.__tcRadioSession.inspect()'),
+                'music': music.evaluate('''() => ({url: location.href,
+                  navigation: performance.getEntriesByType('navigation')[0].name,
+                  video: fixture.videoId, nativeIds: fixture.nativeIds,
+                  naturalEnds: fixture.naturalEnds, watchCommands: fixture.watchCommands,
+                  refreshCommands: fixture.refreshCommands,
+                  sameDocument: window.__seedDocument === fixture,
+                  sameMedia: window.__seedMedia === document.querySelector('video'),
+                  paused: document.querySelector('video').paused,
+                  ended: document.querySelector('video').ended})'''),
+                'play_requests': list(dispatches),
+            }
+
+        try:
+            h.eventually(lambda: len(h.store.playlists.device_playlist(ctx.radio.session.local_id)['entries']) == 3,
+                         timeout=30)
+            h.eventually(lambda: all(branch['tracks'] for branch in ctx.radio.status()['directions']),
+                         timeout=30)
+            h.eventually(lambda: provider.creations == 1, timeout=15)
+            h.eventually(lambda: music.evaluate("fixture.playlist === 'PL_MIRROR_1'"), timeout=15)
+            assert music.evaluate("new URL(location.href).searchParams.get('tcPlayback')") is None
+            assert music.evaluate('fixture.audioAt') == audio_at, 'queue attachment restarted seed media'
+            assert music.evaluate('fixture.watchCommands.length') == 0, 'attaching Up Next must not Play again'
+            assert len(dispatches) == 1, 'the seed starts through one ordinary Play request'
+            for position in range(3):
+                h.eventually(lambda: ctx.radio.session.position == position and
+                    len(h.store.playlists.device_playlist(ctx.radio.session.local_id)['entries']) == position + 3
+                    and len(provider.playlists['PL_MIRROR_1']['tracks']) == position + 3,
+                    timeout=30, message=lambda: json.dumps(queue_evidence(), indent=2))
+                saved = h.store.playlists.device_playlist(ctx.radio.session.local_id)['entries']
+                videos = [row['primary_video_id'] for row in saved]
+                keys = [row['identity_key'] for row in saved]
+                assert len({row['id'] for row in saved}) == len(saved)
+                assert [track['key'] for track in ctx.radio.session.tracks] == keys
+                assert [row['videoId'] for row in provider.playlists['PL_MIRROR_1']['tracks']] == videos
+                music.wait_for_function('''ids => {
+                  const state = document.querySelector('ytmusic-player-queue').queue.store.store.getState().queue;
+                  return JSON.stringify(state.items.map(item => item.playlistPanelVideoRenderer.videoId)) === JSON.stringify(ids)
+                    && state.selectedItemIndex === ids.indexOf(fixture.videoId)
+                    && !document.querySelector('video').paused && !document.querySelector('video').ended;
+                }''', arg=videos, timeout=15000)
+                page.wait_for_function('''video => {
+                  const state = window.playbackController.state();
+                  return state?.entry.videoId === video && !state.starting && !state.paused;
+                }''', arg=videos[position], timeout=15000)
+                expect(page.locator('.radio-history tr[data-recording-key]')).to_have_count(position + 1)
+                expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', keys[position])
+                h.eventually(lambda: [row['key'] for row in ctx.radio.session.heard] == keys[:position + 1])
+
+                def recorded_once():
+                    counts = Counter(row['video_id'] for row in h.store.history.play_events_since(0))
+                    return all(counts[video] == prior_plays[video] + int(index <= position)
+                               for index, video in enumerate(videos))
+
+                h.eventually(recorded_once)
+                assert ctx.radio.session.transition == position
+                assert provider.creations == 1 and len(provider.playlists) == 1
+                assert h.bridge.now_playing['playback_id'] == seed_token
+                assert music.evaluate('window.__seedDocument === fixture && window.__seedMedia === document.querySelector("video")')
+                assert music.evaluate('fixture.watchCommands') == []
+                assert music.evaluate("performance.getEntriesByType('navigation')[0].name") == navigation_url
+                assert music.evaluate("new URL(location.href).searchParams.get('tcPlayback')") is None
+                assert len(dispatches) == 1, 'native endings must not dispatch another Play'
+                snapshots.append(queue_evidence())
+                (artifacts / 'seed-native-continuation.json').write_text(json.dumps({
+                    'startup': report, 'snapshots': snapshots,
+                }, indent=2) + '\n')
+                page.screenshot(path=artifacts / f'seed-native-current-plus-two-{position}.png', full_page=True)
+                if position < 2:
+                    # Let the real media produce its trusted ended event. The
+                    # fixture's native target listener chooses the loaded next
+                    # item; neither the test nor companion sends a watch command.
+                    music.evaluate('''() => {
+                      const media = document.querySelector('video');
+                      media.loop = false;
+                      // Run the original clip to completion. The TLS WAV
+                      // fixture does not support range seeking; speeding its
+                      // real output preserves this source and media element.
+                      media.playbackRate = 16;
+                    }''')
+                    music.wait_for_function('video => fixture.videoId === video && !document.querySelector("video").paused',
+                                            arg=videos[position + 1], timeout=15000)
+            assert music.evaluate('fixture.naturalEnds') == [row['music']['video'] for row in snapshots[:2]]
+        except Exception:
+            (artifacts / 'seed-native-continuation-failure.json').write_text(json.dumps(
+                queue_evidence(), indent=2) + '\n')
+            page.screenshot(path=artifacts / 'seed-native-continuation-failure.png', full_page=True)
+            raise
     finally:
         release_save.set()
         release.set()

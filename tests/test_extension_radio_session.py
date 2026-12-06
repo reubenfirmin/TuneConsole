@@ -14,12 +14,12 @@ import pytest
     "removed_current", "missing_row", "missing_row_repeat", "missing_row_wrong_playlist",
     "malformed_automix", "malformed_counterpart", "playability_identity",
     "advance_saved", "advance_synced", "advance_other_account", "advance_other_playlist",
-    "advance_wrong_index", "advance_local_next", "advance_still_playing", "advance_other_media",
+    "advance_wrong_index", "advance_local_next", "advance_local_handoff", "advance_cancelled", "advance_still_playing", "advance_other_media",
     "advance_ad", "advance_ad_interrupting", "advance_repeat", "advance_latest_choice",
-    "advance_pending_publication", "advance_pending_latest_choice", "advance_pending_context_change",
-    "advance_pending_synced", "advance_pending_local_next",
-    "seed_attach", "seed_wrong_token", "seed_other_song", "seed_paused", "seed_no_request",
-    "manual_saved", "manual_synced", "manual_pending", "manual_other_account", "manual_repeat",
+    "seed_attach", "seed_playlist_omitted", "seed_playlist_null", "seed_playlist_empty",
+    "seed_bare_wrong_token", "seed_bare_other_song", "seed_bare_no_request", "seed_bare_endpoint_other_song",
+    "seed_spa_rewrite", "seed_other_document", "seed_later", "seed_repeat", "seed_wrong_token", "seed_other_song", "seed_paused", "seed_no_request", "advance_queue",
+    "manual_saved", "manual_synced", "manual_other_account", "manual_repeat",
     "trimmed_row_index", "trimmed_row_index_repeat", "trimmed_row_index_other_playlist",
 ])
 def test_radio_native_refresh_and_playlist_view(scenario):
@@ -78,6 +78,8 @@ if (scenario.startsWith('seed_')) {
   playlist = nativePlaylist = 'RDAMVMv2';
   expected = ['v2', 'v3', 'v4'];
   nativeIds = ['v2', 'unwanted-automix'];
+  if (scenario === 'seed_later') expected = ['v1', ...expected];
+  if (scenario === 'seed_repeat') expected = [...expected, 'v2'];
 }
 const initialVideo = current;
 const commands = [], listeners = [], navigations = [];
@@ -88,6 +90,13 @@ const endpoint = {clickTrackingParams: 'tracking', watchEndpoint: {
   watchEndpointMusicSupportedConfigs: {watchEndpointMusicConfig: {musicVideoType: 'ATV'}},
 }};
 if (scenario === 'counterpart_stale_endpoint') endpoint.watchEndpoint.videoId = 'v2';
+if (scenario.startsWith('seed_playlist_') || scenario.startsWith('seed_bare_')) {
+  playlist = nativePlaylist = '';
+  delete endpoint.watchEndpoint.playlistId;
+  if (scenario === 'seed_playlist_null') endpoint.watchEndpoint.playlistId = null;
+  if (scenario === 'seed_playlist_empty') endpoint.watchEndpoint.playlistId = '';
+  if (scenario === 'seed_bare_endpoint_other_song') endpoint.watchEndpoint.videoId = 'v1';
+}
 const forbidden = () => { throw Error('unexpected playback mutation'); };
 const api = {
   getVideoData: () => ({video_id: current}), getPlaylistId: () => playlist,
@@ -190,8 +199,7 @@ if (scenario.startsWith('manual_')) {
     expected = ['v1', 'v2', 'v2', 'v4']; nativeIds = ['v1', 'v2', 'wrong']; selected = savedIndex = 1;
   }
   const frame = {playlist: 'PLSESSION', videoIds: expected, advanceFrom: {
-    index: 1, brandId: scenario === 'manual_other_account' ? 'OTHER' : '',
-    pending: scenario === 'manual_pending',
+    indices: [1], brandId: scenario === 'manual_other_account' ? 'OTHER' : '',
   }};
   observer.update(frame);
   let cancelled = false;
@@ -199,11 +207,6 @@ if (scenario.startsWith('manual_')) {
   skip({preventDefault() { cancelled = true; }, stopImmediatePropagation() {}});
   assert.equal(cancelled, !['manual_synced', 'manual_other_account'].includes(scenario));
   assert.equal(navigations.length, ['manual_saved', 'manual_repeat'].includes(scenario) ? 1 : 0);
-  if (scenario === 'manual_pending') {
-    frame.advanceFrom.pending = false;
-    observer.update(frame);
-    assert.equal(navigations.length, 1, 'publication completes the accepted Skip inside the extension');
-  }
   if (navigations.length) {
     assert.deepEqual(navigations[0].watchEndpoint,
       {videoId: expected[2], playlistId: 'PLSESSION', index: 2});
@@ -217,18 +220,27 @@ if (scenario.startsWith('manual_')) {
 if (scenario.startsWith('seed_')) {
   const token = 'a'.repeat(32);
   context.location.href = 'https://music.youtube.com/watch?v=v2&tcPlayback=' + token;
+  if (['seed_spa_rewrite', 'seed_other_document'].includes(scenario)) {
+    const original = context.location.href.replace(token,
+      scenario === 'seed_other_document' ? 'b'.repeat(32) : token);
+    window.performance = {getEntriesByType: () => [{name: original}]};
+    if (scenario === 'seed_spa_rewrite')
+      context.location.href = 'https://music.youtube.com/watch?v=v2';
+  }
   if (scenario === 'seed_paused') video.paused = true;
   const result = observer.update({playlist: 'PLSESSION', videoIds: expected, refresh: true,
-    ...(scenario === 'seed_no_request' ? {} : {seedPlayback: {
-      videoId: scenario === 'seed_other_song' ? 'v1' : 'v2',
-      playbackId: scenario === 'seed_wrong_token' ? 'b'.repeat(32) : token,
+    ...(['seed_no_request','seed_bare_no_request'].includes(scenario) ? {} : {seedPlayback: {
+      videoId: ['seed_other_song','seed_bare_other_song'].includes(scenario) ? 'v1' : 'v2',
+      playbackId: ['seed_wrong_token','seed_bare_wrong_token'].includes(scenario) ? 'b'.repeat(32) : token,
     }})});
-  assert.equal(commands.length, scenario === 'seed_attach' ? 1 : 0);
+  const attaches = ['seed_attach', 'seed_spa_rewrite', 'seed_later',
+    'seed_playlist_omitted','seed_playlist_null','seed_playlist_empty'].includes(scenario);
+  assert.equal(commands.length, attaches ? 1 : 0);
   assert.equal(navigations.length, 0, 'queue attachment must never restart the sounding seed');
   assert.equal(clicks, 0);
   assert.equal(video.currentTime, 30);
   assert.equal(current, initialVideo);
-  if (scenario === 'seed_attach') {
+  if (attaches) {
     assert.equal(result.refresh, 'requested');
     assert.deepEqual(commands[0], {queueUpdateCommand: {fetchContentsCommand: {
       watchEndpoint: {videoId: 'v2', playlistId: 'PLSESSION'},
@@ -239,46 +251,18 @@ if (scenario.startsWith('seed_')) {
     assert.equal(update().playback_synced, true);
     assert.equal(commands.length, 1, 'confirmed attachment must not be fetched again');
   }
-} else if (scenario.startsWith('advance_pending_')) {
-  let brand = 'main';
-  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : key === 'DELEGATED_SESSION_ID' ? brand : undefined};
-  const frame = {playlist, videoIds: [...nativeIds], refresh: false,
-    advanceFrom: {index: 1, brandId: brand, pending: true}};
-  observer.update(frame);
-  assert.equal(navigations.length, 0);
-  assert.equal(commands.length, 0, 'unconfirmed publication cannot refresh the native queue');
-  video.ended = true;
-  let stopped = 0;
-  const event = {target: video, stopImmediatePropagation() { stopped++; }};
-  const ended = listeners.find(listener => listener.type === 'ended');
-  ended.callback(event);
-  assert.equal(stopped, 1, 'the old native successor must not start while publication waits');
-  assert.equal(navigations.length, 0, 'a pending write cannot authorize successor playback');
-  observer.update(frame);
-  assert.equal(navigations.length, 0, 'repeated pending readback cannot release the media boundary');
-  if (scenario === 'advance_pending_latest_choice') expected = ['v1', 'v2', 'latest', 'v5'];
-  if (scenario === 'advance_pending_synced') nativeIds = [...expected];
-  if (scenario === 'advance_pending_context_change') brand = 'another-account';
-  const confirmed = {...frame, videoIds: expected, refresh: true,
-    advanceFrom: {index: 1, brandId: 'main'}};
-  if (scenario === 'advance_pending_local_next') delete confirmed.advanceFrom;
-  observer.update(confirmed);
-  const shouldAdvance = !['advance_pending_context_change', 'advance_pending_local_next'].includes(scenario);
-  assert.equal(navigations.length, Number(shouldAdvance));
-  if (shouldAdvance) {
-    assert.deepEqual(navigations[0].watchEndpoint, {videoId: expected[2], playlistId: 'PLSESSION', index: 2});
-    observer.update(confirmed);
-    assert.equal(navigations.length, 1, 'confirmed readback can release a held end only once');
-  }
 } else if (scenario.startsWith('advance_')) {
   let brand = 'main';
   window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : key === 'DELEGATED_SESSION_ID' ? brand : undefined};
   const frame = {playlist, videoIds: expected, refresh: true,
-    advanceFrom: {index: 1, brandId: brand}};
+    advanceFrom: {indices: [1], brandId: brand}};
+  if (scenario === 'advance_queue') frame.advanceFrom.indices = [1, 2];
+  if (scenario === 'advance_local_handoff') frame.advanceFrom = {indices: [], localAfter: [1], brandId: brand};
   if (scenario === 'advance_local_next') delete frame.advanceFrom;
-  if (scenario === 'advance_wrong_index') frame.advanceFrom.index = 2;
+  if (scenario === 'advance_wrong_index') frame.advanceFrom.indices = [2];
   if (scenario === 'advance_synced') nativeIds = [...expected];
   observer.update(frame);
+  if (scenario === 'advance_cancelled') observer.cancel();
   assert.equal(navigations.length, 0, 'selecting a stream cannot interrupt the current song');
   if (scenario === 'advance_latest_choice') {
     expected = ['v1', 'v2', 'latest', 'v5'];
@@ -292,13 +276,21 @@ if (scenario.startsWith('seed_')) {
     stopImmediatePropagation() { stopped++; }};
   const ended = listeners.find(listener => listener.type === 'ended');
   ended.callback(event);
-  const shouldAdvance = ['advance_saved', 'advance_repeat', 'advance_latest_choice'].includes(scenario);
-  assert.equal(stopped, Number(shouldAdvance));
+  const shouldAdvance = ['advance_saved', 'advance_repeat', 'advance_latest_choice', 'advance_queue'].includes(scenario);
+  assert.equal(stopped, Number(shouldAdvance || scenario === 'advance_local_handoff'));
   assert.equal(navigations.length, Number(shouldAdvance));
   if (shouldAdvance) {
     assert.deepEqual(navigations[0].watchEndpoint, {videoId: expected[2], playlistId: 'PLSESSION', index: 2});
     ended.callback(event);
     assert.equal(navigations.length, 1, 'a repeated end cannot dispatch twice');
+    if (scenario === 'advance_queue') {
+      current = expected[2]; nativeIds = [current, 'wrong-next'];
+      ended.callback(event);
+      assert.equal(navigations.length, 2, 'later saved successors do not need another provider reply');
+      assert.deepEqual(navigations[1].watchEndpoint,
+        {videoId: expected[3], playlistId: 'PLSESSION', index: 3});
+      current = initialVideo;
+    }
   }
   playlist = 'PLSESSION';
 } else if (scenario === 'removed_current') {
@@ -389,7 +381,7 @@ if (scenario.startsWith('seed_')) {
   assert.equal(endpoint.watchEndpoint.index, 7, 'the original native endpoint is immutable');
   nativeIds = expected;
   pageIds = ['v1', 'v2', 'old-next'];
-  // Backend acknowledgement can stop refresh requests before the visible rows update.
+  // Queue execution and visible playlist rows can settle separately inside the extension.
   result = update(false);
   assert.equal(result.playback_synced, true);
   assert.equal(result.page_synced, false);
@@ -431,13 +423,13 @@ if (scenario.startsWith('seed_')) {
   now += 1; update();
   now += 8000; update();
   now += 8000;
-  assert.match(update().refresh, /not confirmed after 3 requests/);
-  assert.equal(commands.length, 3);
+  assert.equal(update().refresh, 'requested');
+  assert.equal(commands.length, 4, 'late provider readability must remain retryable inside the worker lifetime');
   nativeIds = expected;
   assert.equal(update().refresh, 'confirmed');
   nativeIds = ['v1', 'v2', 'late-stale-next'];
   assert.equal(update().refresh, 'requested');
-  assert.equal(commands.length, 4, 'confirmed adoption resets the drift repair budget');
+  assert.equal(commands.length, 5, 'confirmed adoption resets the private drift repair throttle');
 } else if (scenario === 'endpoint_guard') {
   endpoint.watchEndpoint.videoId = 'v1';
   assert.match(update().refresh, /waiting for current playback endpoint/);
@@ -478,7 +470,6 @@ if (scenario.startsWith('seed_')) {
 } else if (scenario === 'reinjection') {
   vm.runInContext(code, context);
   assert.equal(window.__tcRadioSession, observer);
-  assert.equal(window.__tcPlaylistPoc, observer);
   assert.equal(listeners.length, 4);
   const firstListeners = [...listeners];
   let disposed = 0;

@@ -27,7 +27,7 @@ def execution(ctx):
                     ctx.logger.warning('post-sync worker trigger failed', exc_info=True)
 
     return SyncExecution(begin=lambda now: sync_outcomes.begin_attempt(ctx.store, now),
-        synchronize=lambda clients, now, **options: synchronization(ctx.store).run(clients, now,
+        synchronize=lambda clients, now, **options: synchronization(ctx.store).steps(clients, now,
             on_auth_expired=ctx.flag_auth_expired, on_auth_ok=ctx.clear_auth_expired, **options),
         clients=ctx.client_provider, accounts=ctx.store.accounts.get_accounts,
         finish=lambda result, now: sync_outcomes.finish_attempt(ctx.store, result, now),

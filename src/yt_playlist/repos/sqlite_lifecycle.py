@@ -1,6 +1,9 @@
 """SQLite operations used to configure, pin and inspect database connections."""
 from contextlib import closing, contextmanager
+import logging
 import sqlite3
+
+logger = logging.getLogger(__name__)
 
 
 def enable_foreign_keys(conn):
@@ -9,6 +12,47 @@ def enable_foreign_keys(conn):
 
 def enable_wal(conn):
     return conn.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() == 'wal'
+
+
+def enable_incremental_auto_vacuum(conn):
+    """Enable incremental auto-vacuum on an empty database before tables exist."""
+    if conn.in_transaction:
+        return False
+    if conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2:
+        return True
+    conn.execute('PRAGMA auto_vacuum = INCREMENTAL')
+    return conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
+
+
+def ensure_incremental_auto_vacuum(conn):
+    """One-time in-place VACUUM to activate incremental auto-vacuum on legacy DBs."""
+    if conn.in_transaction or conn.execute('PRAGMA query_only').fetchone()[0]:
+        return False
+    if conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2:
+        return False
+    try:
+        conn.execute('PRAGMA auto_vacuum = INCREMENTAL')
+        conn.execute('VACUUM')
+    except sqlite3.OperationalError:
+        logger.warning('Skipped one-time VACUUM to enable incremental auto-vacuum', exc_info=True)
+        return False
+    return conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
+
+
+def incremental_vacuum(conn, *, pages=256):
+    """Reclaim up to `pages` free pages back to the OS in a bounded step."""
+    if conn.in_transaction or conn.execute('PRAGMA query_only').fetchone()[0]:
+        return {'reclaimed': 0, 'remaining': 0, 'pending': False}
+    if conn.execute('PRAGMA auto_vacuum').fetchone()[0] != 2:
+        return {'reclaimed': 0, 'remaining': 0, 'pending': False}
+    before = conn.execute('PRAGMA freelist_count').fetchone()[0]
+    if before <= 0:
+        return {'reclaimed': 0, 'remaining': 0, 'pending': False}
+    batch = max(1, int(pages))
+    conn.execute(f'PRAGMA incremental_vacuum({batch})')
+    after = conn.execute('PRAGMA freelist_count').fetchone()[0]
+    reclaimed = max(0, before - after)
+    return {'reclaimed': reclaimed, 'remaining': after, 'pending': reclaimed > 0 and after > 0}
 
 
 def enable_query_only(conn):

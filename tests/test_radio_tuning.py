@@ -1,7 +1,8 @@
 """Shared controls, bounded NOW evidence and staggered radio alternatives."""
 from types import SimpleNamespace
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import time
 from tests.enrichment_support import seed_enrichment
 
 import numpy as np
@@ -66,6 +67,16 @@ def set_release_years(store, tracks):
     return years
 
 
+def assert_saved_radio(controller, provider):
+    session = controller.session
+    saved = controller.ctx.store.playlists.device_playlist(session.local_id)['entries']
+    assert [row['identity_key'] for row in saved] == [track['key'] for track in session.tracks]
+    mirror = controller.ctx.store.playlists.mirror_state(session.local_id)
+    projected = provider.playlists[mirror['provider_playlist_id']]['tracks']
+    assert [row['videoId'] for row in projected] == [track['video_id'] for track in session.tracks]
+    return saved
+
+
 def test_prepared_tuning_copies_keep_owned_files_and_mutations_private(
         memory_store, file_backed_store, radio_tuning_template):
     store = memory_store
@@ -116,22 +127,19 @@ def test_controls_reject_invalid_input(bad):
 def test_stream_sequencing_changes_the_saved_future_and_survives_rejoin(store, prepared, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from tests.radio_session_support import play, radio_controller
-    from yt_playlist.library import generated_acquisition
-    from yt_playlist.web import radio_session
+    from tests.radio_session_support import play, radio_controller, wait_for_preparation
+    from yt_playlist.web import radio_recording_playback, radio_session
     from yt_playlist.web.routes import radio_session as routes
 
     years = set_release_years(store, prepared)
     controls = {**radio_tuning.DEFAULTS, 'theme': 1., 'comfort': 1.}
-    create = generated_acquisition.create_generated_playlist
     with radio_controller(monkeypatch, store, prepared) as (controller, remote, frames, _, _):
         monkeypatch.setattr(radio_session, 'RadioCandidates', RadioCandidates)
-        monkeypatch.setattr(generated_acquisition, 'create_generated_playlist', create)
+        monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', RadioCandidates)
         remote.get_song = lambda video: {'videoDetails': {'lengthSeconds': '200'}}
         controller.ctx.now_fn = lambda: 1_000_000.
         current = prepared[0]['video_id']
         assert controller.start(current)['ok']
-        assert len(controller.session.tracks) == 1
         play(controller, current)
         assert len(controller.session.tracks) == 3
         session = controller.session
@@ -143,6 +151,7 @@ def test_stream_sequencing_changes_the_saved_future_and_survives_rejoin(store, p
                     for t in radio.status()['history']]
         history = heard()
         assert history
+        head = assert_saved_radio(controller, remote)[0]
         app = FastAPI()
         app.include_router(routes.build(controller.ctx))
         with TestClient(app) as client:
@@ -150,18 +159,20 @@ def test_stream_sequencing_changes_the_saved_future_and_survives_rejoin(store, p
             for journey in ('time_machine', 'throwback'):
                 response = client.post('/radio/tune', json={**controls, 'journey': journey}).json()
                 assert response['ok'] and response['tuning']['journey'] == journey
-                controller.advance(session)
-                upcoming.append(remote.ids[1])
+                wait_for_preparation(controller)
+                upcoming.append(session.tracks[1]['video_id'])
                 assert controller.session is session
-                assert remote.ids[0] == current and heard() == history
-                assert controller.ctx.bridge.now_playing['video_id'] == current
-                assert len(frames) == 1
+                assert assert_saved_radio(controller, remote)[0] == head and heard() == history
+                assert controller.ctx.bridge.now_playing is None
+                assert not any(frame['type'] == 'navigate' for frame in frames)
             assert years[upcoming[0]] < years[upcoming[1]]
             assert controller.persistence.load()['tuning']['journey'] == 'throwback'
             energy_start = session.directions.energy_start
             assert energy_start == len(session.heard)
-        controller.suspend()
+        wait_for_preparation(controller)
+        controller.work.command(controller.stop_workers)
         rejoined = radio_session.PlaylistRadio(controller.ctx)
+        controller.ctx.radio = rejoined
         monkeypatch.setattr(rejoined, '_start_monitor', lambda *args, **kwargs: None)
         try:
             rejoined.join()
@@ -170,34 +181,27 @@ def test_stream_sequencing_changes_the_saved_future_and_survives_rejoin(store, p
             assert rejoined.session.directions.energy_start == energy_start
             restored = rejoined.tune({**controls, 'journey': None})
             assert restored['ok'] and restored['tuning'] == controls
+            wait_for_preparation(rejoined)
             assert heard(rejoined) == history
+            assert assert_saved_radio(rejoined, remote)[0] == head
         finally:
-            rejoined.suspend()
             rejoined.work.coordinator.call(rejoined.stop_workers)
 
 
-@pytest.mark.parametrize('handoff', ['queued', 'uncertain', 'restored', 'restored_play_before_fill',
-                                     'settled_before_admission', 'settled_during_admission',
-                                     'settled_between_applies', 'settled_after_first_apply', 'settled_then_restored',
-                                     'playing_during_admission', 'playing_during_first_apply'])
-def test_style_change_resequences_an_explicit_song_continuation(store, prepared, monkeypatch, handoff, request):
+@pytest.mark.parametrize('handoff', ['selected', 'rotated', 'during_apply', 'restored'])
+@pytest.mark.parametrize('repeated', [False, True])
+def test_style_change_resequences_an_explicit_song_continuation(store, prepared, monkeypatch, handoff, repeated):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from tests.radio_session_support import play, radio_controller
-    from yt_playlist.library import generated_acquisition
-    from yt_playlist.web import radio_session
+    from tests.radio_session_support import play, radio_controller, wait_for_preparation
+    from yt_playlist.web import radio_recording_playback, radio_session
     from yt_playlist.web.routes import radio_session as routes
 
-    years = set_release_years(store, prepared)
+    set_release_years(store, prepared)
     controls = {**radio_tuning.DEFAULTS, 'theme': 1., 'comfort': 1.}
-    playing = handoff.startswith('playing_')
-    recovered = handoff.startswith('restored')
-    settled = handoff.startswith('settled_') or playing
-    repeated = handoff in ('settled_between_applies', 'settled_after_first_apply', 'playing_during_first_apply')
-    create = generated_acquisition.create_generated_playlist
     with radio_controller(monkeypatch, store, prepared) as (controller, remote, frames, _, _):
         monkeypatch.setattr(radio_session, 'RadioCandidates', RadioCandidates)
-        monkeypatch.setattr(generated_acquisition, 'create_generated_playlist', create)
+        monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', RadioCandidates)
         remote.get_song = lambda video: {'videoDetails': {'lengthSeconds': '200'}}
         controller.ctx.now_fn = lambda: 1_000_000.
         current = prepared[0]['video_id']
@@ -205,18 +209,20 @@ def test_style_change_resequences_an_explicit_song_continuation(store, prepared,
         play(controller, current)
         session = controller.session
         history = controller.status()['history']
+        head = assert_saved_radio(controller, remote)[0]
 
         def restart(previous):
-            previous.suspend()
+            wait_for_preparation(previous)
+            previous.work.command(previous.stop_workers)
             reopened = type(previous)(previous.ctx)
             previous.ctx.radio = reopened
             monkeypatch.setattr(reopened, '_start_monitor', lambda session: None)
-            request.addfinalizer(lambda: reopened.work.coordinator.call(reopened.stop_workers))
-            request.addfinalizer(reopened.suspend)
+            # radio_controller owns every restored controller on this context
+            # and joins them before closing their shared coordinator.
             state = reopened.join()
             assert state['active'] and reopened.session
             assert reopened.session.episode_id == previous.session.episode_id
-            reopened.listening.observe(reopened.session)
+            wait_for_preparation(reopened)
             return reopened, reopened.session
 
         def displayed_history(rows):
@@ -226,114 +232,69 @@ def test_style_change_resequences_an_explicit_song_continuation(store, prepared,
         app.include_router(routes.build(controller.ctx))
         with TestClient(app) as client:
             assert client.post('/radio/tune', json={**controls, 'journey': 'throwback'}).json()['ok']
-            controller.advance(session)
-            controller.listening.fill_tuned_streams(session, cancelled=lambda: False)
+            wait_for_preparation(controller)
             state = controller.status()
             branch = next(direction for direction in state['directions'] if direction['active'])
             old_plan = [track['video_id'] for track in branch['tracks']]
             assert len(old_plan) == 6
-            skipped, target, old_next = old_plan[:3]
-            choice = {'proposal_id': branch['id'], 'menu_id': state['menu_id'], 'video_id': target}
-            removes_before_choice = len(remote.removes)
-            assert client.post('/radio/select', json=choice).json()['ok']
+            # The first two previews are already saved current+2 successors.
+            # Choose the third to exercise an explicit new continuation head.
+            skipped, target = old_plan[0], old_plan[2]
+            assert target not in {track['video_id'] for track in session.tracks}
+            chosen = next(track for track in branch['tracks'] if track['video_id'] == target)
+            choice = {'proposal_id': branch['id'], 'menu_id': state['menu_id'], 'recording_key': chosen['key']}
+            selected = client.post('/radio/select', json=choice).json()
+            assert selected['ok'] and len(selected['entries']) == 1
+            occurrence = selected['entries'][0]['occurrenceId']
+            wait_for_preparation(controller)
+            selected_row = next(row for row in assert_saved_radio(controller, remote) if row['id'] == occurrence)
 
-            if handoff == 'uncertain' or recovered:
-                remote.lose_response = True
-                remote.after_add = lambda: setattr(remote, 'fail_read', True)
-                with pytest.raises(RuntimeError, match='Read response lost'):
-                    controller.advance(session)
-                assert session.replacement.waiting and target in remote.ids
-                remote.lose_response = False
-                remote.after_add = lambda: None
+            def rotate():
+                assert controller.rotate_recording(session.episode_id, occurrence)['ok']
 
-            queued = list(remote.ids)
-
-            def settle_song():
-                with ThreadPoolExecutor(max_workers=1) as worker:
-                    worker.submit(controller.advance, session).result(timeout=5)
-                    if playing:
-                        worker.submit(play, controller, target).result(timeout=5)
-                assert session.requested_direction is session.replacement is None
-                assert remote.ids[:2] == [current, target] and len(frames) == 2
-                if playing:
-                    assert remote.ids[2] == old_next
+            if handoff in ('rotated', 'restored'):
+                rotate()
+                wait_for_preparation(controller)
+            if handoff == 'restored':
+                controller, session = restart(controller)
 
             with monkeypatch.context() as admission:
-                if handoff in ('settled_before_admission', 'settled_then_restored'):
-                    settle_song()
-                    if handoff == 'settled_then_restored':
-                        controller, session = restart(controller)
-                elif settled:
-                    reserve = controller.reserve_tuning
+                if handoff == 'during_apply':
+                    prepare = controller.recordings.prepare_tuning
 
-                    def reserve_then_settle():
-                        assert session.requested_direction['play']['video_id'] == target
-                        serial = reserve()
-                        settle_song()
-                        assert controller.tuning_serial == serial
-                        return serial
+                    def prepare_then_rotate(active, values):
+                        result = prepare(active, values)
+                        rotate()
+                        return result
 
-                    admission.setattr(controller, 'reserve_tuning', reserve_then_settle)
+                    admission.setattr(controller.recordings, 'prepare_tuning', prepare_then_rotate)
                 first_style = 'warm_up' if repeated else 'time_machine'
                 response = client.post('/radio/tune', json={**controls, 'journey': first_style}).json()
                 assert response['ok'] and response['tuning']['journey'] == first_style
+            wait_for_preparation(controller)
             if repeated:
-                if not playing:
-                    assert session.requested_direction['tracks'][0]['video_id'] == target
-                if handoff == 'settled_after_first_apply':
-                    controller.advance(session)
-                    assert session.requested_direction is session.replacement is None
-                    assert remote.ids[:2] == [current, target] and len(frames) == 2
                 response = client.post('/radio/tune', json={**controls, 'journey': 'time_machine'}).json()
-                assert skipped in session.requested_direction['excluded']
-            assert response['ok'] and response['tuning']['journey'] == 'time_machine'
-            if settled:
-                assert len(frames) == 2 and remote.ids[:2] == [current, target]
-            else:
-                assert len(frames) == 1 and remote.ids == queued
-            expected_history = [current, target] if playing else [current]
+                assert response['ok']
+                wait_for_preparation(controller)
+
+            # A song click has committed an exact occurrence for Play. Retuning
+            # must retain it even when its independent slot event arrives later.
+            rows = assert_saved_radio(controller, remote)
+            assert rows[:2] == [head, selected_row]
+            assert sum(row['identity_key'] == chosen['key'] for row in rows) == 1
             assert displayed_history(controller.status()['history'][:len(history)]) == displayed_history(history)
+            expected_history = [current] if handoff == 'selected' else [current, target]
             assert [track['video_id'] for track in controller.status()['history']] == expected_history
-            saved = controller.persistence.load()
-            assert saved['tuning']['journey'] == 'time_machine'
-            if not settled:
-                pending = saved['requested_direction'] if handoff == 'queued' else saved['replacement']
-                assert pending['resequence_after'] == target and 'play' not in pending
-
-        if recovered:
-            controller, session = restart(controller)
-
-        controller.advance(session)
-        assert session.requested_direction is session.replacement is None
-        if handoff == 'restored_play_before_fill':
-            play(controller, target)
-            playing = True
-            expected_history = [current, target]
-        controller.listening.fill_tuned_streams(session, cancelled=lambda: False)
-        assert controller.session is session
-        assert remote.ids[:2] == [current, target]
-        if recovered:
-            assert len(frames) == 1
-        else:
-            assert len(frames) == 2 and frames[-1]['url'].endswith(f'v={target}&list=PLSESSION')
-        assert remote.ids.count(target) == 1
-        assert [track['video_id'] for track in controller.status()['history']] == expected_history
-        active = next(direction for direction in controller.status()['directions'] if direction['active'])
-        offered = [track['video_id'] for track in active['tracks']]
-        assert skipped not in offered
-        if not playing:
-            assert remote.ids == [current, target]
-            assert offered[0] == target
-            play(controller, target)
-            assert remote.ids[2] == offered[1]
-        assert session.edits.handoff is None
-        assert len(frames) == (1 if recovered else 2)
-        assert target not in {video for batch in remote.removes[removes_before_choice:] for video in batch}
-        upcoming = remote.ids[2]
-        assert upcoming != skipped
-        active = next(direction for direction in controller.status()['directions'] if direction['active'])
-        assert [t['video_id'] for t in active['tracks']][:1] == [upcoming]
-        assert [t['video_id'] for t in controller.status()['history']] == [current, target]
+            assert controller.persistence.load()['tuning']['journey'] == 'time_machine'
+            if handoff == 'selected':
+                rotate()
+                wait_for_preparation(controller)
+            active = next(direction for direction in controller.status()['directions'] if direction['active'])
+            offered = [track['video_id'] for track in active['tracks']]
+            assert skipped not in offered and target not in offered
+            assert offered[:2] == [track['video_id'] for track in session.tracks[2:4]]
+            assert controller.ctx.bridge.now_playing is None
+            assert not any(frame['type'] == 'navigate' for frame in frames)
 
 
 def prepare_rotation(store):
@@ -367,22 +328,20 @@ def radio_rotation_template(_pristine_current_schema):
 
 
 @pytest.mark.parametrize('comfort,launch', [(0, None), (.5, None), (1, None),
-    (.5, 'direct'), (.5, 'playlist'), (.5, 'legacy-checkpoint')])
+    (.5, 'direct'), (.5, 'playlist'), (.5, 'missing-allocation')])
 def test_discovery_and_comfort_use_current_listening_and_ownership(
         store, radio_rotation_template, comfort, launch, record_property, monkeypatch):
     prepared = radio_rotation_template.restore(store)
     if launch:
-        from tests.radio_session_support import radio_controller, play
-        from yt_playlist.library import generated_acquisition
-        from yt_playlist.web import radio_session
+        from tests.radio_session_support import radio_controller, play, wait_for_preparation
+        from yt_playlist.web import radio_recording_playback, radio_session
         from yt_playlist.web.radio_session import PlaylistRadio
 
-        create = generated_acquisition.create_generated_playlist
         with radio_controller(monkeypatch, store, prepared) as (c, remote, _, _, _):
             # Only provider I/O is controlled. Keep real initial creation, SQL
             # readback, listening evidence, planning and checkpoint restoration.
             monkeypatch.setattr(radio_session, 'RadioCandidates', RadioCandidates)
-            monkeypatch.setattr(generated_acquisition, 'create_generated_playlist', create)
+            monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', RadioCandidates)
             remote.get_song = lambda video: {'videoDetails': {'lengthSeconds': '200'}}
             c.ctx.now_fn = lambda: 1_000_000.
             if launch == 'playlist':
@@ -395,11 +354,13 @@ def test_discovery_and_comfort_use_current_listening_and_ownership(
             else:
                 result = c.start(seed_video_id='unplayed-0')
             assert result['ok'], result
+            wait_for_preparation(c)
             if launch != 'playlist':
                 play(c, 'unplayed-0')
             initial = list(c.session.tracks)
             assert len(initial) == 3
-            assert {t['_radio_rotation_slot'] for t in initial} == {'familiar', 'unplayed', 'new'}
+            assert {t.get('_radio_rotation_slot') for t in initial} == {'familiar', 'unplayed', 'new'}, [
+                (track['key'], track.get('_radio_rotation_slot')) for track in initial]
 
             def listen(video):
                 key = store.tracks.identity_key_for_video(video)
@@ -411,16 +372,17 @@ def test_discovery_and_comfort_use_current_listening_and_ownership(
                 assert track['_radio_rotation_slot'] == track['key'].split('-')[0]
                 listen(track['video_id'])
             while len(c.session.heard) < 7:
-                listen(remote.ids[-1])
+                listen(c.session.tracks[c.session.position + 1]['video_id'])
             assert len(c.session.heard) == 7
             saved = c.persistence.load()
             assert all(t.get('_radio_rotation_slot') for t in saved['tracks'])
-            c.suspend()
+            c.work.command(c.stop_workers)
             restored = PlaylistRadio(c.ctx)
+            c.ctx.radio = restored
             monkeypatch.setattr(restored, '_start_monitor', lambda *args, **kwargs: None)
-            if launch == 'legacy-checkpoint':
-                # Reproduce the native checkpoint: initial allocations missing,
-                # and current facts now say familiar after generated starts.
+            if launch == 'missing-allocation':
+                # Missing allocation metadata must not relabel issued slots
+                # using newer facts after these generated starts were heard.
                 for tracks in (saved['tracks'], saved['heard']):
                     for track in tracks[:3]:
                         track.pop('_radio_rotation_slot', None)
@@ -430,16 +392,16 @@ def test_discovery_and_comfort_use_current_listening_and_ownership(
                 restored.join()
                 assert restored.session
                 assert restored.tune({**radio_tuning.DEFAULTS, 'theme': .51})['ok']
+                wait_for_preparation(restored)
                 directions = restored.session.directions
-                assert directions.filling
                 assert len(directions.slots) == 4
                 first_choices = []
                 for branch in directions.slots:
-                    track, = branch['tracks']
+                    assert len(branch['tracks']) == 6
+                    track = branch['tracks'][0]
                     first_choices.append(track['key'])
                 assert len(set(first_choices)) == 4
-                restored.listening.fill_tuned_streams(restored.session, cancelled=lambda: False)
-                assert not restored.session.directions.filling
+                assert not restored.session.directions.pending
                 assert [branch['tracks'][0]['key'] for branch in restored.session.directions.slots] == first_choices
                 for branch in restored.session.directions.slots:
                     counts = Counter(t['key'].split('-')[0] for t in branch['tracks'])
@@ -449,7 +411,6 @@ def test_discovery_and_comfort_use_current_listening_and_ownership(
                 facts = store.radio_catalog.rotation_facts(t['key'] for t in initial)
                 assert all(facts[t['key']]['heard'] for t in initial)
             finally:
-                restored.suspend()
                 restored.work.coordinator.call(restored.stop_workers)
         return
 
@@ -588,10 +549,11 @@ def test_cold_start_routes_offer_eligible_tracks_and_launch_without_prepared_out
                 assert started['ok']
                 assert started['app_owned'] and started['playlist_id']
                 assert [entry['videoId'] for entry in started['entries']] == [seed]
-                assert not provider.created and not provider.added
+                # Preparation may publish its saved/provider playlist at once.
+                # This route returns the app entry; it never dispatches audio.
+                assert not any(frame['type'] == 'navigate' for frame in frames)
                 assert client.post('/radio/stop', json={'launch_id': 'cold-prefix'}).json()['ok']
     finally:
-        ctx.radio.suspend()
         ctx.radio.work.coordinator.shutdown()
         assert ctx.radio.work.coordinator.join(5)
 
@@ -743,8 +705,36 @@ def directions():
     return RadioDirections(pool, tracks[0]), [tracks[0]]
 
 
+@contextmanager
+def stream_workers(session, listening):
+    """Exercise independent readers and their ordinary writer finalizers."""
+    from yt_playlist.core.activity import Activity
+    from yt_playlist.web.radio_direction_jobs import RadioDirectionJobs
+
+    work = Activity()
+    jobs = RadioDirectionJobs(work, listening, lambda current: current is session, lambda *_args: None)
+    try:
+        yield work, jobs
+    finally:
+        jobs.cancel(session)
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+
+
+def wait_for_streams(work, session):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        work.command(lambda: None)
+        if not session.directions_worker_active:
+            assert not session.directions.pending
+            return
+        work.wait(.01)
+    pytest.fail('Independent stream preparation did not finish')
+
+
 def test_partly_refreshed_stream_menu_keeps_choice_without_mixing_scores(memory_store, monkeypatch):
     from experiments.investigations.recurring_choice_live import audit
+    from yt_playlist.core import playback_feedback
     from yt_playlist.rec import choice_evidence, recurring_choices
     from yt_playlist.web.radio_listening import RadioListening
 
@@ -761,7 +751,7 @@ def test_partly_refreshed_stream_menu_keeps_choice_without_mixing_scores(memory_
     clock = [first]
     session = SimpleNamespace(directions=menu, candidates=candidates, episode_id='switch', heard=history,
                               transition=0)
-    listening = RadioListening(memory_store, None, None, None, lambda: clock[0])
+    listening = RadioListening(memory_store, None, None, lambda: clock[0])
 
     def fit(decision, now, *args, **kwargs):
         context = recurring_choices.context(now, 'UTC')
@@ -807,6 +797,10 @@ def test_partly_refreshed_stream_menu_keeps_choice_without_mixing_scores(memory_
     assert choice_evidence.opportunity(memory_store, original_id)['recurring'] == original
     choose(shown, refreshed)
 
+    # Capture is durable admission; this bare controller has no Ctx worker.
+    # Project the actual ordered journal before querying the persisted audit.
+    while memory_store.playback_feedback.pending():
+        assert playback_feedback.drain(memory_store) > 0
     report = audit(memory_store.rec_ledger.evidence(), clock[0] + 3, since=first,
                    horizon=3600, timezone='UTC')['radio_switch']
     assert report['comparable_choices'] == 2 and report['paired_choices'] == 1
@@ -821,8 +815,6 @@ def test_filling_a_recovered_selection_keeps_its_skipped_prefix():
     from yt_playlist.rec.radio_policy import RadioPolicy
     from yt_playlist.web import radio_persistence
     from yt_playlist.web.radio_listening import RadioListening
-    from yt_playlist.web.radio_playlist_tail import RadioPlaylistTail
-    from yt_playlist.web.radio_session import PlaylistRadio
     from yt_playlist.web.radio_state import Phase, Session
 
     menu, history = directions()
@@ -836,10 +828,11 @@ def test_filling_a_recovered_selection_keeps_its_skipped_prefix():
     skipped, chosen = branch['tracks'][:2]
     branch['tracks'] = [chosen]
     menu.filling = True
+    menu.continuation_excluded.add(skipped['key'])
     queue = [*history, chosen]
-    session = Session(None, candidates, 1, 'Test', phase=Phase.REPLACING, tracks=queue, selected=queue,
+    session = Session(None, candidates, 1, 'Test', phase=Phase.PLAYING, app_owned=True,
+                      tracks=queue, selected=queue,
                       heard=history, position=0, furthest=0, directions=menu)
-    session.edits.begin(RadioPlaylistTail(queue, [chosen], menu.active, excluded=[skipped['video_id']]))
 
     def restore(state):
         return radio_persistence.restore(json.loads(state), None, 1, candidates)
@@ -847,18 +840,20 @@ def test_filling_a_recovered_selection_keeps_its_skipped_prefix():
     session = restore(radio_persistence.encode(session))
     lock, now = RLock(), lambda: 10.
     policy = RadioPolicy(None, now)
-    controller = SimpleNamespace(lock=lock, policy=policy, session=session,
-                                 _is_current=lambda s: True, _persist=lambda s: None)
-    assert PlaylistRadio._replan_selection(controller, session, replacement=session.replacement)
-    assert session.replacement is None
-
-    # The monitor may resume filling a settled continuation from a later checkpoint.
+    listening = RadioListening(None, policy, lock, now)
+    with stream_workers(session, listening) as (work, jobs):
+        jobs.request(session)
+        wait_for_streams(work, session)
+    # Another checkpoint keeps both the saved chosen head and skipped prefix,
+    # without rebuilding a provider handoff or waiting for actual output.
     resumed = restore(radio_persistence.encode(session))
-    listening = RadioListening(None, None, policy, lock, now)
-    listening.fill_tuned_streams(resumed, cancelled=lambda: False)
+    with stream_workers(resumed, listening) as (work, jobs):
+        jobs.request(resumed)
+        wait_for_streams(work, resumed)
     tracks = resumed.directions.slots[resumed.directions.active]['tracks']
     assert tracks[0] == chosen
     assert skipped not in tracks
+    assert skipped['key'] in resumed.directions.continuation_excluded
     assert policy.next_track(resumed.candidate_view()) == tracks[1]
 
 
@@ -887,9 +882,9 @@ def test_decay_replaces_one_unused_stream_per_song_and_polls_are_stable():
 
 
 @pytest.mark.parametrize('changes', [1, 2, 3])
-def test_playback_decay_advances_during_fill_and_deferred_planning_catches_up(changes):
+def test_app_slot_decay_advances_during_preparation_and_jobs_catch_up(changes, monkeypatch):
     import json
-    from threading import RLock
+    from threading import Event, RLock
 
     from yt_playlist.rec.radio_policy import RadioPolicy
     from yt_playlist.web import radio_persistence
@@ -902,7 +897,7 @@ def test_playback_decay_advances_during_fill_and_deferred_planning_catches_up(ch
     candidates.tuning = radio_tuning.DEFAULTS
     candidates.retain = lambda tracks: None
     menu.update(history, [], 0)
-    original = [branch['id'] for branch in menu.slots]
+    original = [branch['tracks'][0]['key'] for branch in menu.slots]
     heard = history + menu.slots[menu.active]['tracks'][:changes]
     for branch in menu.slots:
         branch['tracks'] = branch['tracks'][:1]
@@ -910,34 +905,49 @@ def test_playback_decay_advances_during_fill_and_deferred_planning_catches_up(ch
     session = Session(None, candidates, None, 'Test', phase=Phase.PLAYING,
                       app_owned=True, tracks=heard, selected=heard, heard=heard,
                       position=changes, furthest=changes, transition=changes, directions=menu)
-    listening = RadioListening(None, None, RadioPolicy(None, lambda: 10.), RLock(), lambda: 10.)
+    listening = RadioListening(None, RadioPolicy(None, lambda: 10.), RLock(), lambda: 10.)
 
     def progress(state):
         return [(branch['decay_remaining'], branch['decay_total'])
                 for branch in state['directions'] if not branch['active']]
 
     expected = [(5 - changes, 5), (4 - changes, 5), (3 - changes, 5)]
-    # Planning must remain pending while the fill owns the previews. Status
-    # already reflects actual playback, without waiting for that work.
-    assert not listening.update(session)
-    assert progress(status_view(session, active=True, connected=True, now=10.)) == expected
-    checkpoint = json.loads(radio_persistence.encode(session))
-    assert progress(saved_view(checkpoint, active=True)) == expected
-    restored = radio_persistence.restore(checkpoint, None, None, candidates)
-    assert progress(status_view(restored, active=True, connected=True, now=10.)) == expected
-    assert 'transition' not in vars(menu)
-    assert 'transition' not in vars(restored.directions)
+    entered, release = Event(), Event()
+    prepare = listening.prepare_direction
 
-    listening.fill_tuned_streams(session, cancelled=lambda: False)
+    def held(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(listening, 'prepare_direction', held)
+    with stream_workers(session, listening) as (work, jobs):
+        try:
+            jobs.request(session)
+            assert entered.wait(5)
+            assert session.directions.pending
+            # The app has already rotated its slot. Visible and restored decay
+            # follow that timeline even while every preparation is held.
+            assert progress(status_view(session, active=True, connected=True, now=10.)) == expected
+            checkpoint = json.loads(radio_persistence.encode(session))
+            assert progress(saved_view(checkpoint, active=True)) == expected
+            restored = radio_persistence.restore(checkpoint, None, None, candidates)
+            assert progress(status_view(restored, active=True, connected=True, now=10.)) == expected
+            assert 'transition' not in vars(menu)
+            assert 'transition' not in vars(restored.directions)
+        finally:
+            release.set()
+        wait_for_streams(work, session)
     assert not session.directions.filling
     assert all(len(branch['tracks']) == 6 for branch in session.directions.slots)
-    assert progress(status_view(session, active=True, connected=True, now=10.)) == expected
-    # The recording planner retries the deferred update. The oldest expired
-    # alternative refreshes, while the other two keep their original deadlines.
-    assert listening.update(session)
+    # The oldest expired alternative refreshes on its independent job; the
+    # other two retain their original countdowns and visible song heads.
     assert session.transition == changes
-    assert [slot for slot in (1, 2, 3) if session.directions.slots[slot]['id'] != original[slot]] == (
-        [3] if changes == 3 else [])
+    changed_heads = {slot for slot in (1, 2, 3)
+                     if session.directions.slots[slot]['tracks'][0]['key'] != original[slot]}
+    # A newly calculated expired stream may still choose the same best head.
+    # It is the only slot permitted to replace its previously useful content.
+    assert changed_heads <= ({3} if changes == 3 else set())
     if changes == 3:
         expected[-1] = (3, 5)
     assert progress(status_view(session, active=True, connected=True, now=10.)) == expected
@@ -1037,19 +1047,22 @@ def test_feedback_preserves_countdowns_and_valid_previews_at_song_eight(kind):
     session = Session(None, candidates, None, 'Test', phase=Phase.PLAYING,
                       app_owned=True, tracks=history, selected=history, heard=history,
                       position=0, furthest=0, directions=menu)
-    listening = RadioListening(None, None, RadioPolicy(None, lambda: 10.), RLock(), lambda: 10.)
-    for transition in range(1, 8):
-        history.append(session.directions.slots[0]['tracks'][0])
-        session.position = session.furthest = session.transition = transition
-        assert listening.update(session)
+    listening = RadioListening(None, RadioPolicy(None, lambda: 10.), RLock(), lambda: 10.)
+    with stream_workers(session, listening) as (work, jobs):
+        for transition in range(1, 8):
+            history.append(session.directions.slots[0]['tracks'][0])
+            session.position = session.furthest = session.transition = transition
+            jobs.request(session)
+            wait_for_streams(work, session)
 
-    original = session.directions
-    deadlines = dict(original.decay)
-    choices = [branch['id'] for branch in original.slots]
-    excluded = original.slots[1]['tracks'][0]['key'] if kind == 'exclusion' else None
-    feedback = {history[-2]['key']: .45 if kind == 'like' else -.18} if not excluded else {}
-    session.accept_feedback(FeedbackUpdate(frozenset({excluded} if excluded else ()), frozenset(), feedback, True))
-    assert listening.update(session)
+        original = session.directions
+        deadlines = dict(original.decay)
+        choices = [branch['id'] for branch in original.slots]
+        excluded = original.slots[1]['tracks'][0]['key'] if kind == 'exclusion' else None
+        feedback = {history[-2]['key']: .45 if kind == 'like' else -.18} if not excluded else {}
+        session.accept_feedback(FeedbackUpdate(frozenset({excluded} if excluded else ()), frozenset(), feedback, True))
+        jobs.request(session)
+        wait_for_streams(work, session)
     assert not session.feedback_dirty
     assert session.directions.decay == deadlines
     assert session.directions.feedback == feedback

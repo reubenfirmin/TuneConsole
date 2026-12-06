@@ -1,5 +1,4 @@
 """Recurring catalog-source repair retains independent progress across worker restart."""
-import json
 import logging
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -8,9 +7,14 @@ import pytest
 
 from tests.test_catalog_source_grooming import ARTIST, ATV, incomplete, youtube_video
 from yt_playlist.integrations.base import IntegrationUnavailable
-from yt_playlist.rec import catalog_artist_grooming, catalog_work_grooming
+from yt_playlist.rec import catalog_artist_grooming, catalog_source_grooming, catalog_work_grooming
 from yt_playlist.rec.rec_worker import RecWorker
-from yt_playlist.repos import catalog_source_grooming as source_state, worker_settings
+
+
+@pytest.fixture(autouse=True)
+def single_source_turns(monkeypatch):
+    """Step one source at a time to observe resume points between sources."""
+    monkeypatch.setattr(catalog_source_grooming, 'TURN_SECONDS', 0)
 
 
 @pytest.mark.parametrize('initial_connection', ['disconnected', 'unavailable-provider'])
@@ -85,7 +89,7 @@ def test_recurring_source_repair_preserves_later_credit_and_resumes_pending_sour
         assert work.wait(5)
     finally:
         stop(worker, work)
-    initial = json.loads(worker_settings.read(store.conn, source_state.STATE, '{}'))
+    initial = store.tracks._catalog_source_scan(False, False).cursor
     repaired_later = store.tracks.catalog_source_subject(later)
     record_property('initial_cursor', initial)
     record_property('initial_later_source', repaired_later)
@@ -93,7 +97,7 @@ def test_recurring_source_repair_preserves_later_credit_and_resumes_pending_sour
     assert repaired_later['artist_browse_id'] == ARTIST
     assert repaired_later['recording_id'] == original_later['recording_id']
     assert store.tracks.catalog_source_subject(first['id'])['video_type'] is None
-    assert initial.get('cursor', 0) == 0
+    assert initial == 0
     calls_before_restart = list(acquired)
     connected[0] = True
     worker, work, useful = start(recovered=True)
@@ -104,7 +108,7 @@ def test_recurring_source_repair_preserves_later_credit_and_resumes_pending_sour
         stop(worker, work)
     final = store.tracks.catalog_source_subject(first['id'])
     record_property('final_first_source', final)
-    record_property('final_cursor', json.loads(worker_settings.read(store.conn, source_state.STATE, '{}')))
+    record_property('final_cursor', store.tracks._catalog_source_scan(False, False).cursor)
     record_property('provider_phases', acquired)
     record_property('publication_phases', publications)
     record_property('recurring_turns', turns)

@@ -1,7 +1,9 @@
 """Genre endpoints can reach beyond nearby track groups and remain reversible during playback."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
+from threading import Event
 
 import pytest
 
@@ -9,7 +11,7 @@ from tests.conftest import seed_catalog_track
 from tests.genre_catalog_support import bound_shipped_catalog
 from yt_playlist.repos import live_group_queries
 from tests.musical_support import publish_intensities
-from tests.radio_session_support import controlled_radio_checkpoints, poc, play
+from tests.radio_session_support import controlled_radio_checkpoints, poc, play, wait_for_preparation
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls, without_query_timing,
@@ -26,7 +28,7 @@ from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_genres import GenrePolicy, genre
 from yt_playlist.rec.stored_radio import PreparedRadio
 from yt_playlist.repos.radio_catalog import RadioCatalogRepo
-from yt_playlist.web import radio_session
+from yt_playlist.web import radio_recording_playback, radio_session
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
@@ -65,8 +67,8 @@ def store(tmp_path, genre_schema, monkeypatch, mixed, contrast_intensity, electr
         source.conn.execute('PRAGMA synchronous=OFF')
         initialize_consumer(source, genre_schema, snapshot_guards=False)
         source.conn.execute('PRAGMA wal_autocheckpoint=0')
-        # Playback races happen in the native playlist collaborator. Database
-        # publication is uncontended below these selection/pinning checks.
+        # Database publication is uncontended below these app queue and
+        # selection/pinning checks.
         with mock_snapshot_coordinator(source, monkeypatch):
             # Genre selection consumes completed policies. Keep all nine regions,
             # 108 subjects and their actual SQL/files without exporting and
@@ -129,9 +131,9 @@ def prepare_genre_controller(store, genre_evidence, monkeypatch):
     # Avoid reopening the same prepared axis lookup for every candidate score;
     # the real GenrePolicy and live feedback exclusions still decide eligibility.
     monkeypatch.setattr(PreparedRadio, 'genre_axes', lambda reader, label: axes.get(label, (None, None)))
-    # Metadata and musical evidence stay fixed during the native playback race.
+    # Metadata and musical evidence stay fixed during app slot changes.
     # Supply those completed reads below the real candidate and genre policy;
-    # listening, eligibility, scheduling and playlist reconciliation stay live.
+    # listening, eligibility, scheduling and saved playlist writes stay live.
     def fixed_details(controller, videos):
         return deepcopy({video: details[video] for video in videos if video in details})
 
@@ -653,18 +655,18 @@ def test_dj_can_alternate_genre_endpoints_without_restarting_or_rejecting_songs(
         poc, genre_pools, monkeypatch, prepared_genre_inputs):
     c, remote, frames, _, _ = poc
     monkeypatch.setattr(radio_session, "RadioCandidates", RadioCandidates)
+    monkeypatch.setattr(radio_recording_playback, "RadioCandidates", RadioCandidates)
     seed = first_track(genre_pools)
     assert c.start(seed["video_id"])["ok"]
-    play(c, remote.ids[0])
-    playlist = c.session.playlist
-    initial_frames = list(frames)
+    play(c, seed['video_id'])
+    playlist = c.session.local_id
+    navigations = [frame for frame in frames if frame.get('type') == 'navigate']
 
     def tune(theme):
         assert c.tune({**radio_tuning.DEFAULTS, "theme": theme})["ok"]
-        c.advance(c.session)
-        assert not c.status()["updating"]
-        assert c.session.playlist == playlist
-        assert frames == initial_frames
+        wait_for_preparation(c)
+        assert c.session.local_id == playlist
+        assert [frame for frame in frames if frame.get('type') == 'navigate'] == navigations
 
     tune(0)
     first = c.session.tracks[c.session.position + 1]
@@ -684,34 +686,44 @@ def test_dj_can_alternate_genre_endpoints_without_restarting_or_rejecting_songs(
         else:
             assert genre(future[0]) != genre(playing)
         assert c.session.heard == history
-        assert c.session.observed_video == playing["video_id"]
+        assert c.session.observed_video == playing['key']
     assert not c.session.rejected
 
 
-def test_pending_genre_pin_rebases_after_a_native_song_change(
+def test_pending_genre_pin_follows_an_app_occurrence_rotating_during_preparation(
         poc, genre_pools, monkeypatch, prepared_genre_inputs):
     c, remote, _, _, _ = poc
     monkeypatch.setattr(radio_session, "RadioCandidates", RadioCandidates)
-    assert c.start(first_track(genre_pools)["video_id"])["ok"]
-    play(c, remote.ids[0])
+    monkeypatch.setattr(radio_recording_playback, "RadioCandidates", RadioCandidates)
+    seed = first_track(genre_pools)
+    assert c.start(seed["video_id"])["ok"]
+    play(c, seed['video_id'])
     assert c.tune({**radio_tuning.DEFAULTS, "theme": 0})["ok"]
-    c.advance(c.session)
+    wait_for_preparation(c)
     next_song = c.session.tracks[c.session.position + 1]
     assert next_song["genre"] != "Electronic"
-    assert c.tune({**radio_tuning.DEFAULTS, "theme": 1})["ok"]
-    # Playback moves while the new future is being added. The transaction must
-    # keep the heard prefix and repin its unsent future to the new playing genre.
-    def transition():
-        c.ctx.bridge.now_playing = {"video_id": next_song["video_id"],
-            "playlist_ytm_id": c.session.playlist, "paused": False, "position": 30, "duration": 300}
+    entered, release = Event(), Event()
+    prepare = c.recordings.prepare_tuning
 
-    remote.after_add = transition
-    c.advance(c.session)
-    remote.after_add = lambda: None
-    c.advance(c.session)
-    assert not c.status()["updating"]
-    assert c.session.observed_video == next_song["video_id"]
+    def held(*args):
+        prepared = prepare(*args)
+        entered.set()
+        assert release.wait(5)
+        return prepared
+
+    monkeypatch.setattr(c.recordings, 'prepare_tuning', held)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        tuning = workers.submit(c.tune, {**radio_tuning.DEFAULTS, 'theme': 1})
+        try:
+            assert entered.wait(3)
+            entry = c.recordings.entries(c.session, position=c.session.position + 1, count=1)[0]
+            assert c.rotate_recording(c.session.episode_id, entry['occurrenceId'])['ok']
+        finally:
+            release.set()
+        assert tuning.result(timeout=5)['ok']
+    wait_for_preparation(c)
+    assert c.session.observed_video == next_song['key']
     assert next_song["video_id"] in [t["video_id"] for t in c.session.heard]
-    assert all(genre(t) == genre(next_song) for t in c.session.tracks[c.session.position + 1:])
+    assert {genre(track) for track in c.session.tracks[c.session.position + 1:]} == {genre(next_song)}
     assert all(genre(t) == genre(next_song) for b in c.session.directions.slots for t in b["tracks"])
     assert not c.session.rejected

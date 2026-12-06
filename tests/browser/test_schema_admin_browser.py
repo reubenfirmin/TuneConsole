@@ -155,7 +155,7 @@ def test_schema_map_shows_the_full_schema_with_relationships_in_place(live_app, 
     assert {'discovery_memberships', 'discovery_starter_tracks', 'discovery_artist_image_state'}.isdisjoint(tables)
     assert 'artist_listening_summary' in filter_members['play_events'] & filter_members['artists']
     assert {'measurements', 'measurement_samples', 'sample_attributes'} <= filter_members['measurements']
-    assert {'measurements', 'predictions', 'recording_vibes', 'vibe_versions'} <= (
+    assert {'measurements', 'predictions', 'recording_vibes'} <= (
         filter_members['vibe_definitions'])
     assert 'vibe_model_file_writes' not in tables
     assert 'profile_file_writes' not in tables

@@ -7,6 +7,7 @@ import pytest
 
 from tests.model_refresh_support import seed
 from yt_playlist.core.store import Store
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.rec import model_health
 from yt_playlist.web.app import create_app
 
@@ -51,7 +52,7 @@ def requested_report(store, monkeypatch, now):
             first = http.get('/taste/recall')
             assert first.status_code == 200, first.text
             assert finished.wait(20), 'Normal HTTP diagnostic request did not finish its scheduled work'
-            work.coordinator.call(lambda: None, priority=2)
+            work.coordinator.call(lambda: None, priority=BACKGROUND)
             saved = store.rec_proposals.get_proposals('model_health')
             second = http.get('/taste/recall')
             assert second.status_code == 200, second.text

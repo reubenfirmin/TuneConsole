@@ -210,10 +210,11 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
         else:
             from yt_playlist.controllers.enrichment import EnrichmentCommands
             from yt_playlist.web.routes import album
-            ctx.store.tracks.album_tracks_for_waterfall = pending_for
+            ctx.store.tracks.entries_for_waterfall = lambda entries: pending_for('BID')
             commands = EnrichmentCommands(None, None, None, None, ctx.store.tracks, None,
                 now=lambda: clock[0], start_enrichment=lambda **scope: jobs.waterfall.start_or_rejoin_enrichment(
-                    ctx.jobs, ctx.store, ctx.logger, ctx.work.start_worker, **scope))
+                    ctx.jobs, ctx.store, ctx.logger, ctx.work.start_worker,
+                    album_entries=lambda browse: [track['id'] for track in pending_for(browse)], **scope))
             # This resource only starts enrichment; album landing queries are unrelated.
             monkeypatch.setattr(album.Ctx, 'album_commands', lambda context: SimpleNamespace())
             monkeypatch.setattr(album.Ctx, 'enrichment_commands', lambda context: commands)

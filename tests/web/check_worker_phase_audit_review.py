@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from yt_playlist.core import updatecheck
 from yt_playlist.core.playback_feedback import drain
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.rec import choice_evidence
 from yt_playlist.web.app import create_app
 
@@ -57,7 +58,7 @@ def test_http_feedback_and_real_periodic_publication_reach_hourly_audit(
             'opportunity_id': 'review-album'}).status_code == 204
         worker.start_ticker()
         assert finished.wait(10)
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         assert not store.album_feedback.pending_responses(after=0, limit=128)
         response, = store.rec_ledger.evidence().records('response')
         assert (response['option_id'], response['details']) == ('review-album', {'kind': 'more'})
@@ -119,6 +120,17 @@ def test_installed_navigation_and_rendered_hourly_audit_read_only(page, request,
     from pathlib import Path
     from playwright.sync_api import expect
 
+    requests, errors = [], []
+
+    def completed(request):
+        if request.resource_type in ('document', 'fetch', 'xhr'):
+            response = request.response()
+            requests.append({'method': request.method, 'url': request.url,
+                             'status': response.status if response else None,
+                             'timing': request.timing})
+
+    page.on('requestfinished', completed)
+    page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': 1440, 'height': 900})
     page.goto('http://127.0.0.1:8765/playlists')
     page.get_by_role('button', name='Tools', exact=True).click()
@@ -137,6 +149,7 @@ def test_installed_navigation_and_rendered_hourly_audit_read_only(page, request,
     expect(page.locator('main')).to_have_css('opacity', '1')
     expect(page.locator('.wa-phase-label')).to_have_text(['Idle', 'Read', 'Finalize'])
     expect(page.get_by_role('table')).to_have_count(4)
+    ready_seconds = time.monotonic() - opened
     rows = page.locator('[data-worker-job]')
     measured = rows.evaluate_all("rows => rows.filter(row => row.dataset.finalize).map(row => ({...row.dataset}))")
     assert measured
@@ -146,5 +159,9 @@ def test_installed_navigation_and_rendered_hourly_audit_read_only(page, request,
         path=str(output / 'installed-worker-catalog-work-1440.png'))
     record_property('entry_point', 'installed Playlists > visible settled Tools menu > Audit > Worker jobs; no audio or library action')
     record_property('worker_audit_navigation_seconds', time.monotonic() - opened)
+    record_property('worker_audit_seconds_to_ready_before_captures', ready_seconds)
+    record_property('completed_requests', requests)
+    record_property('page_errors', errors)
+    record_property('browser_version', page.context.browser.version)
     record_property('measured_rows', measured)
     record_property('asset_stylesheets', page.locator('link[rel="stylesheet"]').evaluate_all('links => links.map(link => link.href)'))

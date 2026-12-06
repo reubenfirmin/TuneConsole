@@ -47,22 +47,22 @@ def facts():
 
 
 def track():
-    return {'evidence': None, 'artist': '[4]', 'genre': 'techno', 'version': 'v'}
+    return {'evidence': None, 'artist': '[4]', 'genre': 'techno'}
 
 
 def fit(**changes):
     return {'source': 'artist', 'score': .8, 'support': .6, 'inputs': {'one': 1, 'two': 2}, **changes}
 
 
-def previous(pid=9, version='v'):
+def previous(pid=9):
     return dict(recording_id=3, vibe='relax', score=.8, support=.6, source='artist', measurement_id=None,
-                prediction_id=pid, inputs_version=version, artist_key='[4]', subgenre_key='techno',
+                prediction_id=pid, artist_key='[4]', subgenre_key='techno',
                 recordings=None, variance=None, interval90=None)
 
 
 def test_prediction_admission_and_file_preparation_use_detached_sql_facts(predictions):
     plan = predictions.prepare_publication({'song': track()}, {'song': {'relax': fit()}}, {'cohort'}, 20)
-    assert plan.predictions == [(10, 3, 'relax', .8, .6, None, 'artist', 'v', 20)]
+    assert plan.predictions == [(10, 3, 'relax', .8, .6, None, 'artist', 20)]
     assert plan.provenance == [(10, {1, 2}, [4])]
     predictions.repository.publication_facts.assert_called_once_with(['song'], [], {1, 2}, {4})
     predictions.provenance.describe.assert_called_once_with(plan.provenance)
@@ -113,12 +113,14 @@ def test_failed_history_commit_preserves_cursor_and_skips_file_collection(predic
 
 
 def test_file_collection_checks_detached_sql_owners_before_pruning(predictions):
+    from yt_playlist.core.file_collection import ORPHAN_GRACE_SECONDS
+
     predictions.provenance.garbage.side_effect = lambda **kw: nullcontext(iter([('path', 'content', 41, None)]))
     predictions.repository.provenance_owners.return_value = True, None
     assert predictions.collect_provenance(50, 2) == 1
     predictions.repository.provenance_owners.assert_called_once_with(41, None)
     predictions.provenance.prune.assert_called_once_with('path', 'content', file_id=41, ready=True, owned=None,
-                                                        before=50 - 30 * 86400)
+                                                        before=50 - ORPHAN_GRACE_SECONDS)
 
 
 @pytest.mark.parametrize('originals', [{1: ('relax', 3), 2: ('relax', 2)},
@@ -155,14 +157,16 @@ def test_identical_prediction_reuses_calculation_without_reading_provenance_file
 @pytest.mark.parametrize('stored', [(.1, .6, 'provider_measurement'),
     (.8000000000000002, .6, 'provider_measurement'), (.8, .6000000000000001, 'provider_measurement'),
     (.8, .6, 'audio_measurement')])
-def test_original_measurement_identity_cannot_change_its_score(predictions, stored):
+def test_changed_measurement_gets_a_new_calculation(predictions, stored):
     saved = predictions.repository.publication_facts.return_value
-    saved['measurements'] = {(3, 'relax'): (7, *stored)}
+    saved['measurements'] = {(3, 'relax', *stored): (7, *stored)}
+    saved['next_measurement'] = 8
     value = {**track(), 'evidence': {'source': 'provider_measurement', 'input_digest': 'digest',
                                     'fits': {'relax': {'score': .8, 'support': .6}}}}
-    with pytest.raises(ValueError, match='changed its score'):
-        predictions.prepare_publication({'song': value}, {'song': {}}, [], 20)
-    predictions.provenance.describe.assert_not_called()
+    plan = predictions.prepare_publication({'song': value}, {'song': {}}, [], 20)
+    assert len(plan.measurements) == 1
+    assert plan.measurements[0][0] != 7
+    assert plan.measurements[0][3:6] == (.8, .6, 'provider_measurement')
 
 
 def test_file_publication_precedes_sql_and_notification(predictions):
@@ -219,7 +223,7 @@ def test_retained_profile_scores_are_replaced_or_removed_from_sql_rows(predictio
                   'intensity_fits': {'energize': {'score': .99}}}}}
     predictions.repository.overlay_rows.return_value = [] if channel is None else [('song', {
         'vibe': channel, 'score': 0., 'support': .7, 'source': 'artist',
-        'inputs_version': 'older-valid-score', 'recordings': 3,
+        'recordings': 3,
         'variance': .01, 'prediction_id': 42})]
 
     result = predictions.overlay(profiles)['song']
@@ -231,6 +235,6 @@ def test_retained_profile_scores_are_replaced_or_removed_from_sql_rows(predictio
     else:
         section, key = ('intensity_fits', 'energize') if channel == INTENSITY_ENERGIZE else ('fits', channel)
         assert result['vibes'][section][key]['score'] == 0.
-        assert result['vibes'][section][key]['inputs_version'] == 'older-valid-score'
+        assert 'inputs_version' not in result['vibes'][section][key]
         assert all(fit['score'] != .99 for section in ('fits', 'intensity_fits')
                    for fit in result['vibes'].get(section, {}).values())

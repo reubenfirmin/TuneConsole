@@ -2,7 +2,7 @@
 from fastapi.testclient import TestClient
 import pytest
 
-from yt_playlist.controllers.worker_audit import FREQUENCY_GROUPS, OTHER_JOBS, ON_DEMAND_JOBS, PURPOSE_SUMMARIES, RECOMMENDATION_JOBS, inventory, phase_chart
+from yt_playlist.controllers.worker_audit import FREQUENCY_GROUPS, OTHER_JOBS, ON_DEMAND_JOBS, PURPOSE_SUMMARIES, RECOMMENDATION_JOBS, inventory, page
 from yt_playlist.core import updatecheck
 from yt_playlist.rec.worker_queue import Job
 from yt_playlist.web.app import create_app
@@ -51,6 +51,27 @@ def test_jobs_use_the_same_execution_facts_and_24_hour_window():
     assert rows['radio_now']['runtime_24h'] == '125.0 ms'
 
 
+def test_latest_result_is_selected_before_formatting_history(monkeypatch):
+    from yt_playlist.controllers import worker_audit
+
+    runs = [dict(job='enrichment', started_at=n, finished_at=n + 1,
+                 duration=1, status='completed') for n in range(100)]
+    # File order need not be completion order, and the last tied result wins.
+    runs = [runs[-1], *runs[:-1], dict(runs[-1], status='failed')]
+    duration = worker_audit._duration
+    formatted = []
+    def format_duration(seconds):
+        formatted.append(seconds)
+        return duration(seconds)
+    monkeypatch.setattr(worker_audit, '_duration', format_duration)
+    rows = {row['key']: row for _, jobs in inventory(runs, now=100) for row in jobs}
+    assert rows['enrichment']['last_ran']['timestamp'] == 99
+    assert rows['enrichment']['result'] == 'Failed'
+    assert rows['enrichment']['runs_24h'] == 101
+    assert rows['enrichment']['runtime_24h_seconds'] == 101
+    assert formatted == [1, 101]
+
+
 def test_worker_audit_route_is_dev_only(store, monkeypatch):
     monkeypatch.setattr(updatecheck, '_raw_version', lambda: '1.0.0.dev1')
     with TestClient(create_app(store, lambda: {}, background_work=False),
@@ -72,7 +93,7 @@ def test_worker_audit_route_is_dev_only(store, monkeypatch):
 
 def test_phase_chart_duration_rounding_carries_into_minutes():
     phases = [dict(id='idle', started_at=0, finished_at=779.99, phases=[])]
-    idle, _, _ = phase_chart(phases, now=779.99)
+    idle, _, _ = page([], phases, now=779.99)['phase_chart']
     assert idle['duration'] == '13 min 0.0 s'
     assert idle['seconds'] == 779.99
 

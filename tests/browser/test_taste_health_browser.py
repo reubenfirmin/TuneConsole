@@ -10,9 +10,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.audio_model_support import save_measured_vibe
-from yt_playlist.core.audio_vibe_contract import fit_family_prefix
-from yt_playlist.repos import vibe_versions
-from yt_playlist.rec import autotune_run, eval_recs, scorecard, vibe_score_versions
+from yt_playlist.rec import autotune_run, eval_recs, scorecard
 
 
 @pytest.mark.parametrize('width', [1440])
@@ -47,9 +45,8 @@ def test_vibes_tab_counts_fits_within_score_coverage_and_playback(
         entry = store.tracks.upsert_track(name, name, 'Artist', library=name != 'cached')
         recordings[name] = store.tracks.catalog_subject(entry)['recording_id']
     with store.conn as conn:
-        policy = vibe_versions.intern(conn, 'prediction-current')
-        save_measured_vibe(conn, recordings['sampled'], 'relax', .60, 'sample-current')
-        save_measured_vibe(conn, recordings['reference'], 'relax', .49, 'sample-current')
+        save_measured_vibe(conn, recordings['sampled'], 'relax', .60)
+        save_measured_vibe(conn, recordings['reference'], 'relax', .49)
         for name, vibe, score in (
                 ('predicted', 'relax', .60),
                 ('neutral', 'relax', .5),
@@ -57,10 +54,10 @@ def test_vibes_tab_counts_fits_within_score_coverage_and_playback(
                 ('predicted', 'release', .4)):
             recording = recordings[name]
             prediction = conn.execute(
-                "INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete,policy_version_id) "
-                "VALUES (?,?,?,.5,'artist',0,?)", (recording, vibe, score, policy)).lastrowid
-            conn.execute("INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,"
-                         "prediction_id,inputs_version) VALUES (?,?,?,.5,'artist',?,'prediction-current')",
+                "INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete) "
+                "VALUES (?,?,?,.5,'artist',0)", (recording, vibe, score)).lastrowid
+            conn.execute("INSERT INTO recording_vibes(recording_id,vibe,score,support,source,"
+                         "prediction_id) VALUES (?,?,?,.5,'artist',?)",
                          (recording, vibe, score, prediction))
         for name, variance in [('predicted', .05), ('neutral', .25), ('cached', .01)]:
             conn.execute("UPDATE recording_vibes SET variance=? WHERE recording_id=? AND vibe='relax'",
@@ -145,17 +142,15 @@ def test_vibes_tab_serves_stored_scores_without_version_refresh(store, live_app,
     for name in ('low', 'high', 'estimated'):
         entry = store.tracks.upsert_track(name, name, 'Artist', library=True)
         recordings[name] = store.tracks.catalog_subject(entry)['recording_id']
-    previous = fit_family_prefix() + 'previous-profile/previous-audio-model'
     with store.conn as conn:
-        save_measured_vibe(conn, recordings['low'], 'relax', .5, previous)
-        save_measured_vibe(conn, recordings['high'], 'relax', .8, previous)
-        policy = vibe_versions.intern(conn, previous)
+        save_measured_vibe(conn, recordings['low'], 'relax', .5)
+        save_measured_vibe(conn, recordings['high'], 'relax', .8)
         prediction = conn.execute(
-            "INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete,policy_version_id) "
-            "VALUES (?,'relax',.7,.5,'artist',0,?)", (recordings['estimated'], policy)).lastrowid
-        conn.execute("INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,"
-                     "prediction_id,inputs_version) VALUES (?,'relax',.7,.5,'artist',?,?)",
-                     (recordings['estimated'], prediction, previous))
+            "INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete) "
+            "VALUES (?,'relax',.7,.5,'artist',0)", (recordings['estimated'],)).lastrowid
+        conn.execute("INSERT INTO recording_vibes(recording_id,vibe,score,support,source,"
+                     "prediction_id) VALUES (?,'relax',.7,.5,'artist',?)",
+                     (recordings['estimated'], prediction))
     account = store.accounts.upsert_account('main', None, True)
     store.history.record_play_event(account, store.tracks.identity_key_for_video('high'), 'high', 100,
                                     source_timezone='UTC')
@@ -176,7 +171,7 @@ def test_vibes_tab_serves_stored_scores_without_version_refresh(store, live_app,
     page.screenshot(path=str(Path(request.config.getoption('output')) / 'taste-vibes-stored.png'), full_page=True)
     with store.conn as conn:
         for name, score in (('low', .5), ('high', .8)):
-            save_measured_vibe(conn, recordings[name], 'relax', score, vibe_score_versions.measurement_version())
+            save_measured_vibe(conn, recordings[name], 'relax', score)
         conn.execute('DELETE FROM recording_vibes WHERE recording_id=?', (recordings['estimated'],))
     page.reload()
     panel = page.locator('.taste-vibes')

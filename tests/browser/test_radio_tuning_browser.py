@@ -1,5 +1,7 @@
 """Radio tuning streams, axis edits, decay and metadata refresh."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from threading import Event
 
 import pytest
 from playwright.sync_api import Error as PlaywrightError, expect
@@ -255,7 +257,9 @@ def test_stream_feedback_after_backend_restart(page, radio_ui, uncontended_poc, 
     assert controller.start()["ok"]
     with ThreadPoolExecutor(max_workers=1) as worker:
         worker.submit(play, controller, "v2").result(timeout=5)
-    controller.suspend()
+    controller.stop_workers()
+    controller.session.stop.set()
+    assert controller.work.wait(5)
     directions = controller.session.directions
     complete = directions.slots[-1]["tracks"]
     assert [len(branch["tracks"]) for branch in directions.slots] == [6] * 4
@@ -263,11 +267,12 @@ def test_stream_feedback_after_backend_restart(page, radio_ui, uncontended_poc, 
     if partial:
         directions.slots[-1]["tracks"] = complete[:1]
     controller._persist(controller.session)
-    previous = list(provider.ids), list(provider.creations), list(provider.adds), list(provider.removes), list(frames)
+    previous = deepcopy(provider.playlists), provider.creations, provider.writes, list(frames)
 
     restarted = type(controller)(controller.ctx)
     controller.ctx.radio = restarted
-    monkeypatch.setattr(restarted, "_start_monitor", lambda session: None)
+    # Keep recurring app maintenance held while checking the restored cards.
+    monkeypatch.setattr(restarted, '_start_monitor', lambda session: None)
     bootstrap = type(controller).bootstrap
 
     def home_bootstrap(radio, *, reader=None):
@@ -276,6 +281,18 @@ def test_stream_feedback_after_backend_restart(page, radio_ui, uncontended_poc, 
         return bootstrap(radio, reader=reader)
 
     monkeypatch.setattr(type(controller), "bootstrap", home_bootstrap)
+    release = Event()
+    entered = Event()
+    pending_slot = 3 if partial else 0
+    prepare = restarted.listening.prepare_direction
+
+    def hold_preparation(*args, **kwargs):
+        if args[1] == pending_slot:
+            entered.set()
+            assert release.wait(30), 'The private stream preparation was not released'
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(restarted.listening, 'prepare_direction', hold_preparation)
     # Hold the live status response to check the server-rendered checkpoint first.
     statuses = []
     page.route("**/radio/status", lambda route: statuses.append(route))
@@ -289,35 +306,52 @@ def test_stream_feedback_after_backend_restart(page, radio_ui, uncontended_poc, 
         expect(session.locator(".radio-proposed-art:enabled")).to_have_count(19 if partial else 24)
         expect(session.locator(".radio-direction.is-active .radio-queue-status")).to_have_text("Up next")
         fill = session.locator(".radio-direction-fill:visible")
-        expect(fill).to_have_count(int(partial))
-        if partial:
-            expect(session.locator('[data-slot="3"] .radio-direction-fill')).to_be_visible()
+        # A checkpoint retains songs, not running jobs. A short restored card
+        # must not claim work is pending just because an old blanket flag was
+        # saved alongside it.
+        expect(fill).to_have_count(0)
         expect(session.locator(".radio-tune.is-applying")).to_have_count(0)
         expect(page.get_by_text("Finding more songs…", exact=True)).to_have_count(0)
 
         # A live poll still carries the generic refill flag. An unrelated
         # tuning status must not put this tab's Tune streams control in progress.
         live = restarted.join()
-        assert live["active"] and live["position"] == 1 and live["playlist_id"] == "PLSESSION"
-        assert all(branch["filling"] for branch in live["directions"])
+        assert live['active'] and live['app_owned'] and live['position'] == 1
+        assert live['local_id'] == controller.session.local_id
+        # Hold one real restoration job while the other readers publish useful
+        # work. Card state follows those actual jobs, rather than queue length
+        # or the checkpoint's blanket filling flag.
+        assert entered.wait(5)
+        live = restarted.status()
         page.unroute("**/radio/status")
-        radio_ui.state = {**live, "tuning_pending": {"comfort": .1, "theme": .5, "energy": .5}}
-        page.route("**/radio/status", lambda route: route.fulfill(json=radio_ui.state))
+        radio_ui.state = live
+        page.route("**/radio/status", lambda route: route.fulfill(json=restarted.status()))
         if statuses:
             statuses.pop().fulfill(json=radio_ui.state)
-        page.wait_for_function('Alpine.$data(document.querySelector(".radio-home")).state.tuning_pending?.comfort === .1')
-        expect(fill).to_have_count(int(partial))
+        page.wait_for_function('''slot => Alpine.$data(document.querySelector('.radio-home')).state
+            .directions.some(branch => branch.slot === slot && (branch.preparing || branch.more_pending))''',
+            arg=pending_slot)
+        pending_card = session.locator(f'[data-slot="{pending_slot}"]')
+        if partial:
+            expect(pending_card.locator('.radio-direction-heading')).to_be_disabled()
+        else:
+            expect(pending_card.locator('.radio-direction-fill')).to_be_visible()
+        for slot in (1, 2):
+            expect(session.locator(f'[data-slot="{slot}"] .radio-direction-heading')).to_be_enabled()
+            expect(session.locator(f'[data-slot="{slot}"] .radio-direction-fill')).to_be_hidden()
         expect(session.locator(".radio-tune.is-applying")).to_have_count(0)
         capture(page, path=f"/tmp/tuneconsole-1356-restored-{'partial' if partial else 'full'}.png")
 
-        # Even before the plan-wide flag clears, a completed card is usable.
-        with restarted.lock:
-            restarted.session.directions.slots[-1]["tracks"] = complete
+        # A completed calculation publishes through the real writer and makes
+        # its card usable without another Start, Stop, or provider mutation.
+        release.set()
+        assert restarted.work.wait(10)
         radio_ui.state = restarted.status()
         expect(session.locator(".radio-proposed-art:enabled")).to_have_count(24)
         expect(fill).to_have_count(0)
         expect(session.locator('tr[data-vid="v2"]')).to_be_visible()
-        assert (provider.ids, provider.creations, provider.adds, provider.removes, frames) == previous
+        assert (provider.playlists, provider.creations, provider.writes, frames) == previous
         assert not radio_ui.starts and not radio_ui.stops
     finally:
+        release.set()
         restarted.work.coordinator.call(restarted.stop_workers)

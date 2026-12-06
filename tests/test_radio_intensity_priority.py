@@ -5,14 +5,14 @@ from unittest.mock import Mock
 import pytest
 
 from tests.radio_candidate_support import intensity_inputs
-from tests.radio_session_support import radio_controller, play
+from tests.radio_session_support import radio_controller, play, wait_for_preparation
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
 from yt_playlist.repos import catalog_writes as catalog
-from yt_playlist.rec import embedding_vectors, musical_character, radio_tuning
+from yt_playlist.rec import embedding_vectors, musical_character, radio_intensity, radio_tuning
 from yt_playlist.rec.radio_candidates import CLUSTER_POOL_LIMIT, GENRE_POOL_LIMIT, RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.rec.radio_policy import RadioPolicy
-from yt_playlist.web import radio_session
+from yt_playlist.web import radio_recording_playback, radio_session
 from yt_playlist.web.database_reads import DatabaseReadMiddleware
 from yt_playlist.web.routes import radio_session as radio_routes
 from fastapi import FastAPI
@@ -38,6 +38,8 @@ def intensity_controller(store, intensity_inputs, monkeypatch):
     # Keep the original nine track groups and 110-track quiet tail. Prepared inputs
     # are controlled below RadioCandidates; controller SQL and playback are real.
     tracks = [track for rows in intensity_inputs.pools.values() for track in rows]
+    for recording_id, track in enumerate(tracks, 1):
+        track['recording_id'] = recording_id
     with store.conn:
         store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist,unresolved_genre) VALUES (?,?,?,?,?)',
             [(i, t['key'], t['title'], t['artist'], t['genre']) for i, t in enumerate(tracks, 1)])
@@ -67,6 +69,8 @@ def intensity_controller(store, intensity_inputs, monkeypatch):
             else:
                 offered = [track for track in tracks
                            if track['genre'] == 'Electronic']
+            offered = [track for track in offered
+                       if radio_intensity.allows(track, result.tuning['energy'])]
 
             def next_track(history, *, excluded=(), **kwargs):
                 used = {track['video_id'] for track in history} | set(excluded)
@@ -82,6 +86,7 @@ def intensity_controller(store, intensity_inputs, monkeypatch):
             return result
 
         monkeypatch.setattr(radio_session, 'RadioCandidates', candidates)
+        monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', candidates)
         yield state
 
 
@@ -425,19 +430,20 @@ def test_live_retune_respects_genre_without_restarting_current_playback(intensit
     controller, remote, frames, _, _ = intensity_controller
     pools = intensity_inputs.pools
     assert controller.start(pools['1'][0]['video_id'])['ok']
-    play(controller, remote.ids[0])
-    playlist, before_frames = controller.session.playlist, list(frames)
+    play(controller, pools['1'][0]['video_id'])
+    playlist = controller.session.local_id
+    navigations = [frame for frame in frames if frame.get('type') == 'navigate']
     heard, playing = list(controller.session.heard), controller.session.observed_video
-    assert controller.tune({**radio_tuning.DEFAULTS, 'theme': theme, 'energy': 0})['ok']
-    # The disabled monitor normally refreshes playback before each advance.
-    controller.listening.observe(controller.session)
-    controller.advance(controller.session)
-    assert not controller.status()['updating']
-    assert controller.session.browser['playback_synced']
-    assert controller.session.playlist == playlist
+    # Fully themed keeps Electronic, whose controlled pool contains Full On
+    # songs only. Test that genre pin at Both; the real-candidate Chill cases
+    # below separately require calm evidence within the pinned genre.
+    energy = .5 if theme == 1 else 0
+    assert controller.tune({**radio_tuning.DEFAULTS, 'theme': theme, 'energy': energy})['ok']
+    wait_for_preparation(controller)
+    assert controller.session.local_id == playlist
     assert controller.session.heard == heard
     assert controller.session.observed_video == playing
-    assert frames == before_frames
+    assert [frame for frame in frames if frame.get('type') == 'navigate'] == navigations
     future = controller.session.tracks[controller.session.position + 1:]
     assert future and all(musical_character.intensity(t) == (.96 if theme == 1 else .04) for t in future)
     if theme == 1:
@@ -445,7 +451,7 @@ def test_live_retune_respects_genre_without_restarting_current_playback(intensit
     else:
         assert all(b['cluster_id'] == '9' for b in controller.session.directions.slots)
     play(controller, future[0]['video_id'])
-    assert controller.session.observed_video == future[0]['video_id']
+    assert controller.session.observed_video == future[0]['key']
     assert not controller.session.rejected
 
 
@@ -468,18 +474,18 @@ def test_chill_retune_keeps_the_range_with_real_genre_pinned_candidates(
         return result
 
     monkeypatch.setattr(radio_session, 'RadioCandidates', candidates)
+    monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', candidates)
     assert controller.start(intensity_inputs.pools['1'][0]['video_id'])['ok']
-    play(controller, remote.ids[0])
-    before_frames = list(frames)
+    play(controller, intensity_inputs.pools['1'][0]['video_id'])
+    navigations = [frame for frame in frames if frame.get('type') == 'navigate']
     heard, playing = list(controller.session.heard), controller.session.observed_video
 
     controller.tune({**radio_tuning.DEFAULTS, 'theme': 1, 'energy': 0})
-    controller.listening.observe(controller.session)
-    controller.advance(controller.session)
+    wait_for_preparation(controller)
 
     assert controller.session.heard == heard
     assert controller.session.observed_video == playing
-    assert frames == before_frames
+    assert [frame for frame in frames if frame.get('type') == 'navigate'] == navigations
     future = controller.session.tracks[controller.session.position + 1:]
     previews = [track for branch in controller.session.directions.slots for track in branch['tracks']]
     if calm_in_genre:
@@ -494,18 +500,17 @@ def test_real_tuning_route_replans_measured_candidates_and_persists_controls(int
     controller, remote, frames, *_ = intensity_controller
     pools = intensity_inputs.pools
     # Controlled earned access, with the production access guard and route.
-    controller.ctx.store.rec_proposals.put_proposals(
-        'listening_choices', {'home_format': {'vibe_episodes': 1}}, 1234)
+    controller.ctx.store.onboarding_progress.record(1234, used=('vibes',))
     assert controller.start(pools['1'][0]['video_id'])['ok']
-    play(controller, remote.ids[0])
+    play(controller, pools['1'][0]['video_id'])
     if restored:
-        controller.suspend()
+        controller.stop_workers()
         controller._persist(controller.session)
         controller = radio_session.PlaylistRadio(controller.ctx)
         controller.ctx.radio = controller
         assert controller.join()['active']
-    history, playing = list(controller.session.heard), dict(controller.ctx.bridge.now_playing)
-    navigations = list(frames)
+    history, playing = list(controller.session.heard), controller.session.observed_video
+    navigations = [frame for frame in frames if frame.get('type') == 'navigate']
     store = controller.ctx.store
     taste = (store.rec_model.recent_liked_with_ts(limit=200), store.rec_model.disliked_with_ts(),
              store.rec_model.get_weights(now=1234))
@@ -513,13 +518,13 @@ def test_real_tuning_route_replans_measured_candidates_and_persists_controls(int
     app.include_router(radio_routes.build(controller.ctx))
     app.add_middleware(DatabaseReadMiddleware, store=store)
     planning_owners = []
-    update = RadioDirections.update
+    update = RadioDirections.update_slot
 
     def update_with_writer_ownership(*args, **kwargs):
-        planning_owners.append(controller.work.coordinator.current)
+        planning_owners.append(controller.work.coordinator.writing)
         return update(*args, **kwargs)
 
-    monkeypatch.setattr(RadioDirections, 'update', update_with_writer_ownership)
+    monkeypatch.setattr(RadioDirections, 'update_slot', update_with_writer_ownership)
     menus = []
     with TestClient(app) as client:
         for energy in (0., 1.):
@@ -528,21 +533,20 @@ def test_real_tuning_route_replans_measured_candidates_and_persists_controls(int
             assert result.status_code == 200, result.text
             result = result.json()
             assert result['ok'] and result['tuning'] == values
-            future = [track for branch in result['directions'] for track in branch['tracks']]
+            # Apply publishes controls; independent workers publish each stream.
+            # No extension receipt or Now Playing event participates.
+            wait_for_preparation(controller)
+            future = [track for branch in controller.status()['directions'] for track in branch['tracks']]
             assert future and all(musical_character.intensity(t) == (.04 if energy == 0 else .96)
                                   for t in future)
             menus.append({t['video_id'] for t in future})
             assert client.get('/radio/status').json()['tuning'] == values
             assert not controller.work.coordinator.current
             assert controller.persistence.load()['tuning'] == values
-            controller.listening.observe(controller.session)
-            controller.advance(controller.session)
-            assert not controller.status()['updating']
             assert controller.session.heard == history
-            assert controller.ctx.bridge.now_playing == playing
-            assert frames == navigations
+            assert controller.session.observed_video == playing
+            assert [frame for frame in frames if frame.get('type') == 'navigate'] == navigations
         assert menus[0].isdisjoint(menus[1])
-    assert 1 in planning_owners
-    assert set(planning_owners) <= {0, 1}
+    assert planning_owners and set(planning_owners) == {0}
     assert (store.rec_model.recent_liked_with_ts(limit=200), store.rec_model.disliked_with_ts(),
             store.rec_model.get_weights(now=1234)) == taste

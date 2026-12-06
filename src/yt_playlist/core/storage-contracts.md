@@ -115,7 +115,7 @@ Diagnostics are owner-checked files addressed by monotonic impression IDs. They
 expire after 30 days under the file policy, independently of reporting retention
 and metadata's seven-day alternatives. SQL distinguishes deliberate expiry from
 unexpected absence/corruption. Orphan collection uses a durable bounded shard
-cursor, a 30-day file-creation grace and reader/writer protection. Recovery checks
+cursor, a 15-minute file-modification grace and reader/writer protection. Recovery checks
 complete membership and envelopes before replacement. Explicit resumable
 preparation captures concurrent legacy writes before guarded cutover; old JSON,
 indexes and compatibility triggers await separate retirement.
@@ -123,15 +123,19 @@ indexes and compatibility triggers await separate retirement.
 ## Vibe calculations
 
 Keep all original measurements, raw samples and measurement/sample links, including
-inputs to superseded predictions. The normalized format interns only measurement
-model, prediction policy and current-result input versions in immutable
-`vibe_versions`; APIs resolve the exact original text. Measurement uniqueness
-includes version identity, and equal scores do not imply equivalent versions.
-The release upgrade interns existing version strings in the installed database.
+inputs to superseded predictions. Measurements and predictions keep stable IDs;
+current scores reference those IDs. Measurements retain their sample links and
+input digest, and predictions retain their contributor receipts. Scores carry
+no new version or selected-score timestamp. Startup makes the old label fields
+optional without opening or converting historical model files. Readers ignore
+retained labels. Their presence queues bounded reprocessing; successful
+publication clears them while unavailable inputs leave useful scores intact.
+Grooming also clears unused historical labels and unreferenced registry entries.
+It reuses unchanged measurements without merging historical calculations.
 
-Superseded prediction summaries expire 180 days after known `predicted_at`;
-current predictions and unknown-age imports remain. Contributor detail files have
-their independent 30-day policy. Retired calculation history is unavailable,
+Superseded prediction summaries expire 7 days after known `predicted_at`;
+current predictions and unknown-age imports remain. Unowned contributor detail
+files follow the 15-minute file-modification grace. Retired calculation history is unavailable,
 distinct from missing required input or invented empty data. Bounded collection
 rechecks current membership under the provenance reader fence and writer
 reservation, persists its cursor and preserves the prediction ID high-water mark.

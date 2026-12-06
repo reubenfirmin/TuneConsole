@@ -4,7 +4,6 @@ import json
 from yt_playlist.repos import artist_credit_storage, catalog_artist_evidence, catalog_grooming, worker_settings
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
 
-STATE = 'catalog_source_metadata_sweep'
 FIELDS = ('album', 'album_browse_id', 'artist_browse_id', 'video_type', 'available', 'duration_s')
 # Watch metadata can repair these fields, but its parser supplies no
 # availability. Preserve availability when supplied alongside useful evidence;
@@ -55,18 +54,8 @@ def subject(conn, entry):
     return result
 
 
-def prepare_subject(conn, now, *, retained_only=False, year_only=False):
-    """Select on a reader; return a completed-sweep checkpoint separately."""
-    state = json.loads(worker_settings.read(conn, STATE, '{}'))
-    previous = state.copy()
-    # Disconnected passes may still repair later YouTube sources from retained proof.
-    # Their position must not consume an unattempted connected lookup, and
-    # their sweep deadline must not postpone that lookup after reconnection.
-    cursor_key = 'year_cursor' if year_only else 'retained_cursor' if retained_only else 'cursor'
-    next_key = 'year_next_at' if year_only else 'retained_next_at' if retained_only else 'next_at'
-    if now < state.get(next_key, 0):
-        return None, None
-    cursor = 0 if next_key in state else state.get(cursor_key, 0)
+def prepare_subject(conn, cursor, *, retained_only=False, year_only=False):
+    """Read the next incomplete source after this worker's in-memory position."""
     # Check scope only for each incomplete source considered by the ID cursor.
     # Building the whole Library here holds the serving writer for every poll.
     scope = enrichment_recordings_sql(
@@ -83,25 +72,20 @@ def prepare_subject(conn, now, *, retained_only=False, year_only=False):
     # completed responses without a year also finish this lookup.
     if year_only:
         missing = [f"(NULLIF(s.album_browse_id,'') IS NOT NULL AND NOT {YEAR_CAPTURED})"]
+    # A complete provider answer settles its remaining gaps. Saved evidence
+    # costs no request, so the retained pass still considers those sources.
+    unchecked = '' if year_only or retained_only else 'AND s.metadata_checked_at IS NULL'
     row = conn.execute(f'''SELECT s.id FROM track_sources s
         WHERE s.id>? AND s.source_type='youtube' AND s.effective_available IS NOT 0
-          AND ({' OR '.join(missing)})
+          AND ({' OR '.join(missing)}) {unchecked}
           AND EXISTS (SELECT 1 FROM ({scope}))
         ORDER BY s.id LIMIT 1''', (cursor,)).fetchone()
-    if row is None:
-        state.pop(cursor_key, None)
-        state[next_key] = now + catalog_grooming.REVISIT_SECONDS
-        return None, (previous, state)
-    return subject(conn, row[0]), None
+    return subject(conn, row[0]) if row is not None else None
 
 
-def publish_checkpoint(conn, checkpoint):
-    previous, state = checkpoint
-    if json.loads(worker_settings.read(conn, STATE, '{}')) == previous:
-        worker_settings.save(conn, STATE, json.dumps(state))
-
-
-def finish(conn, source, now, *, changed, advance=True, retained_only=False, year_only=False):
+def finish(conn, source, *, changed, checked_at=None):
+    if checked_at is not None:
+        conn.execute('UPDATE track_sources SET metadata_checked_at=? WHERE id=?', (checked_at, source['id']))
     if changed:
         # Both sides need reconsideration. The repaired YouTube source can be newer
         # than a previously scanned mixed counterpart with a smaller ID.
@@ -112,10 +96,3 @@ def finish(conn, source, now, *, changed, advance=True, retained_only=False, yea
         state['sources_done'] = False
         state.pop('next_at', None)
         worker_settings.save(conn, catalog_grooming.STATE, json.dumps(state))
-    if advance:
-        state = json.loads(worker_settings.read(conn, STATE, '{}'))
-        cursor = 'year_cursor' if year_only else 'retained_cursor' if retained_only else 'cursor'
-        deadline = 'year_next_at' if year_only else 'retained_next_at' if retained_only else 'next_at'
-        state[cursor] = source['id']
-        state.pop(deadline, None)
-        worker_settings.save(conn, STATE, json.dumps(state))

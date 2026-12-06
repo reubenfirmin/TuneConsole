@@ -67,25 +67,21 @@ def publish_intensities(store, values, now=1000):
 
 def publish_measured_vibes(store, vibe, values, now):
     """Record qualified measurements and the current fits consumed by serving."""
-    from yt_playlist.repos import vibe_versions
-    from yt_playlist.rec.vibe_recording_rules import version
 
     if not values:
         return
     with store.conn:
         measurement = store.conn.execute('SELECT coalesce(max(id),0)+1 FROM measurements').fetchone()[0]
-        version_id = vibe_versions.intern(store.conn, version())
         marks = ','.join('?' for _ in values)
         recordings = dict(store.conn.execute(
             f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({marks})', tuple(values)))
         scores = [(measurement + index, recordings[key], score) for index, (key, score) in enumerate(values.items())]
         store.conn.executemany('INSERT INTO measurements(id,recording_id,vibe,score,support,source,'
-            "model_version_id,input_digest,measured_at) VALUES (?,?,?,?,1.,'audio_measurement',?,?,?)",
-            [(identity, recording, vibe, score, version_id, musical_profiles.digest([vibe, score, now]), now)
+            "input_digest,measured_at) VALUES (?,?,?,?,1.,'audio_measurement',?,?)",
+            [(identity, recording, vibe, score, musical_profiles.digest([vibe, score, now]), now)
              for identity, recording, score in scores])
-        store.conn.executemany('INSERT INTO recording_vibes(recording_id,vibe,score,support,source,measurement_id,'
-            "inputs_version_id) VALUES (?,?,?,1.,'audio_measurement',?,?) "
+        store.conn.executemany('INSERT INTO recording_vibes(recording_id,vibe,score,support,source,measurement_id) '
+            "VALUES (?,?,?,1.,'audio_measurement',?) "
             'ON CONFLICT(recording_id,vibe) DO UPDATE SET score=excluded.score,support=excluded.support,'
-            'source=excluded.source,measurement_id=excluded.measurement_id,prediction_id=NULL,'
-            'inputs_version_id=excluded.inputs_version_id',
-            [(recording, vibe, score, identity, version_id) for identity, recording, score in scores])
+            'source=excluded.source,measurement_id=excluded.measurement_id,prediction_id=NULL',
+            [(recording, vibe, score, identity) for identity, recording, score in scores])

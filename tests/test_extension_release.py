@@ -46,8 +46,9 @@ const chrome = {
     onUpdated: event(), onRemoved: event(),
     sendMessage: async (id, msg) => {
       sends.push({id, type: msg.type, playlist: msg.playlist});
-      if (msg.type === 'sensor-ping') return {ok: true, receiverRevision: 7, mainVersion: 4, mainRevision: 8, mainAgeMs: 0};
-      if (['fetch', 'playpause', 'rate', 'next'].includes(msg.type)) {
+      if (msg.type === 'sensor-ping') return {ok: true, receiverRevision: 32, documentToken:'document',
+        mainVersion: 4, mainRevision: 8, mainAgeMs: 0};
+      if (['fetch', 'player-control', 'rate', 'next'].includes(msg.type)) {
         attempts += 1;
         if (['missing_receiver', 'failed_injection', 'lost_retry_reply', 'next_missing_receiver'].includes(scenario)
             && attempts === 1) {
@@ -120,7 +121,7 @@ const actionInjections = () => injections.filter(call => !call.files?.includes('
     assert.equal(attempts,2,'retry only after a proven missing receiver');
     assert(actionInjections().length>0);
   } else if (['playpause_lost_reply', 'rating_lost_reply', 'next_lost_reply'].includes(scenario)) {
-    await (scenario === 'playpause_lost_reply' ? playback.playPause()
+    await (scenario === 'playpause_lost_reply' ? playback.playPause({action:'pause'})
       : scenario === 'next_lost_reply' ? playback.next('v') : playback.rate('like', 'v'));
     assert.equal(attempts, 1, 'a lost click reply must not replay the toggle');
     assert.equal(actionInjections().length, 0);

@@ -72,6 +72,39 @@ def test_later_replacement_of_action_added_occurrence_is_not_removed(store):
     assert not client.removed
 
 
+@pytest.mark.parametrize('edit,expected', [
+    ('none', ['saved-a', 'b', 'saved-c']),
+    ('add', ['saved-a', 'b', 'saved-c', 'later']),
+    ('remove', ['saved-a', 'b']),
+    ('replace', ['saved-a', 'b', 'saved-c', 'replacement']),
+])
+def test_source_changes_on_the_same_occurrences_do_not_become_later_edits(store, edit, expected):
+    client = OccurrenceClient(['a', 'c', 'd'])
+    iid, aid = _merge_action(store, ['a', 'b', 'c'], ['a', 'c', 'd'], client)
+    for track in client._tracks['KEEP']:
+        track['videoId'] = 'saved-' + track['videoId']
+    if edit == 'add':
+        client._tracks['KEEP'].append(_track('later', 'Later', 'Artist', set_video_id='later'))
+    elif edit == 'remove':
+        client._tracks['KEEP'].pop(1)
+    elif edit == 'replace':
+        client._tracks['KEEP'][-1] = _track('replacement', 'Replacement', 'Artist', set_video_id='replacement')
+
+    playlist_undo.undo_action(store, aid, {iid: client}, 2)
+    assert [track['videoId'] for track in client._tracks['KEEP']] == expected
+    assert store.actions.get_action(aid).status == 'undone'
+
+
+def test_source_change_without_the_original_item_id_is_preserved(store):
+    client = OccurrenceClient(['a', 'd'])
+    iid, aid = _merge_action(store, ['a'], ['a', 'd'], client)
+    client._tracks['KEEP'][1] = _track('different-d', 'D', 'Artist', set_video_id='new-item')
+    playlist_undo.undo_action(store, aid, {iid: client}, 2)
+    assert [track['videoId'] for track in client._tracks['KEEP']] == ['a', 'different-d']
+    assert client._tracks['KEEP'][1]['setVideoId'] == 'new-item'
+    assert not client.removed
+
+
 @pytest.mark.parametrize("change", ["add", "remove", "reorder", "rename", "description", "replace"])
 @pytest.mark.parametrize("move", [False, True])
 def test_edited_copy_destination_is_never_deleted(store, monkeypatch, tmp_path, change, move):
@@ -104,6 +137,7 @@ def test_edited_copy_destination_is_never_deleted(store, monkeypatch, tmp_path, 
         copied = playlist_creation.copy_playlist(store, [pid], 'Copy', client, 1)['db_pid']
         aid = store.actions.get_actions()[0].id
         assert client.creations == 0
+        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'pending_update'
         assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
         created = store.playlists.get_playlist(copied).provider_playlist_id
         metadata = client.playlists[created]
@@ -145,6 +179,7 @@ def test_local_copy_undo_removes_only_the_unchanged_copy(store, monkeypatch, tmp
     action = store.actions.get_actions()[0]
     assert len(store.playlists.device_playlist(copied)['entries']) == 3
     if mirrored:
+        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'pending_update'
         assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
     playlist_undo.undo_action(store, action.id, {iid: client}, 2)
     assert store.actions.get_action(action.id).status == 'undone'
@@ -165,6 +200,7 @@ def test_local_copy_undo_preserves_later_local_edits(store, monkeypatch, tmp_pat
     copied = playlist_creation.copy_playlist(store, [source], 'Copy', client, 1)['db_pid']
     action = store.actions.get_actions()[0]
     if mirrored:
+        assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'pending_update'
         assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
     current = store.playlists.device_playlist(copied)
     store.playlists.edit_device_playlist(copied, current['content_hash'], 'settings', title='Edited later')
@@ -184,6 +220,7 @@ def test_unknown_copy_delete_is_not_replayed_or_recreated_by_mirroring(store, mo
     client = MirrorClient()
     copied = playlist_creation.copy_playlist(store, [source], 'Copy', client, 1)['db_pid']
     action = store.actions.get_actions()[0]
+    assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'pending_update'
     assert store.playlists.reconcile_mirror(copied, {iid: client}) == 'confirmed'
     remote = store.playlists.get_playlist(copied).provider_playlist_id
     deletes = []

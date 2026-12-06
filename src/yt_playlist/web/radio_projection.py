@@ -1,8 +1,7 @@
 """Client views of live and saved radio state; no lifecycle transitions or I/O."""
 from yt_playlist.rec import radio_tuning
-from yt_playlist.rec.radio_directions import DEPTH, decay_progress
+from yt_playlist.rec.radio_directions import decay_progress
 from yt_playlist.web.radio_state import Session, selected_slot
-from yt_playlist.web.radio_recovery import observed_queue, resume_player
 
 
 def home_view(bootstrap):
@@ -14,7 +13,7 @@ def home_view(bootstrap):
     """
     fields = {'key', 'identity_key', 'recording_id', 'video_id', 'title', 'artist', 'album', 'thumbnail',
               'duration', 'genre', 'year', 'album_browse', 'album_browse_id', 'saved',
-              'available', 'plays', 'liked', 'reason', 'artist_links', 'radio_position'}
+              'available', 'plays', 'liked', 'rating_status', 'reason', 'artist_links', 'radio_position'}
 
     def track(value):
         return {key: child for key, child in value.items() if key in fields}
@@ -49,7 +48,7 @@ def history_tracks(tracks, heard, position, furthest):
 
     def queue_key(track):
         video = track.get('_radio_queue_video_id') or track.get('video_id')
-        return video_keys.get(video) or track['key']
+        return video_keys.get(video) or track.get('_radio_queue_key') or track['key']
 
     def append_prefix(track):
         if track['key'] not in seen:
@@ -101,35 +100,31 @@ def status_view(s: Session | None, *, active: bool, connected: bool, now: float)
     for branch in directions:
         branch['tracks'] = upcoming_tracks(branch['tracks'], history, excluded=unplayed)
         branch["active"] = branch["slot"] == selected
-        # The plan-wide flag identifies menu exposures. Progress depends on the rows still missing here.
-        branch["more_pending"] = branch["filling"] and len(branch["tracks"]) < DEPTH
+        # Pending work belongs to each stream's worker. Keep those explicit
+        # flags: a short queue can be complete, and another slot's replacement
+        # must not make this card look as though it is still refilling.
     return {
         "can_play_songs": True,
         "active": active, "stopped": bool(s and s.stopped_by_user),
         "launch_id": s.launch_id if s else None,
-        "starting": bool(s and (s.starting or now < s.launch_deadline)),
+        "starting": bool(s and s.starting),
         "playlist_id": (s.local_id if s.app_owned else s.playlist) if s else None,
         "local_id": s.local_id if s else None, 'app_owned': bool(s and s.app_owned),
         'episode_id': s.episode_id if s else None,
         "title": s.title if s else None,
         "playlist_url": f"https://music.youtube.com/playlist?list={s.playlist}" if s and s.playlist else None,
         "position": s.position if s else -1,
-        "resume_player": resume_player(s.tracks, s.heard, s.position, playlist=s.playlist,
-            title=s.title, episode=s.episode_id, stopped=s.stopped_by_user) if s and not s.app_owned else None,
+        "resume_player": None,
         "ahead": max(0, len(s.tracks) - s.position - 1) if s and s.position >= 0 else None,
         "tracks": list(s.tracks) if s else [],
         "history": history, "history_count": len(history),
-        "error": s.error if s else None, "observer_error": s.observer_error if s else None,
+        "error": s.error if s else None,
         "selection_error": s.selection_error if s else None,
         "exhausted": bool(s and s.exhausted), "connected": connected or bool(s and s.app_owned),
-        "browser": s.browser if s else None,
-        "browser_age": now - s.browser_seen_at if s and s.browser_seen_at is not None else None,
         "directions": directions, "menu_id": s.directions.menu_id if s and s.directions else None,
         "revision": s.directions.revision if s and s.directions else 0,
         "tuning": dict(s.candidates.tuning) if s else dict(radio_tuning.DEFAULTS),
         "metadata_revision": s.metadata_revision if s else 0,
-        "updating": bool(s and (s.replacement or s.requested_direction)),
-        "pending_slot": selected if s and (s.replacement or s.requested_direction) else None,
     }
 
 
@@ -139,8 +134,7 @@ def saved_view(saved: dict, *, active: bool) -> dict:
     unplayed = {t['key'] for t in tracks if t.get('unplayed')}
     history = history_tracks(tracks, saved.get("heard", []), saved.get("position", -1), saved.get("furthest", -1))
     scheduled = {t['key'] for t in tracks[max(0, saved.get("furthest", -1)) + 1:]}
-    replacement = saved.get("requested_direction") or saved.get("replacement")
-    selected = replacement["slot"] if replacement else plan.get("active", 0)
+    selected = plan.get("active", 0)
     filling = bool(plan.get("filling"))
     directions = []
     for slot, branch in enumerate(plan.get('slots', [])):
@@ -149,7 +143,9 @@ def saved_view(saved: dict, *, active: bool) -> dict:
         upcoming = upcoming_tracks([{**track, 'saved': track['key'] in scheduled} for track in branch['tracks']],
                                    history, excluded=unplayed)
         directions.append({**branch, 'slot': slot, 'active': slot == selected,
-            'filling': filling, 'more_pending': filling and len(upcoming) < DEPTH,
+            # Saved rows do not establish that a worker is running. Live
+            # restoration publishes pending flags after scheduling each job.
+            'filling': filling, 'preparing': False, 'more_pending': False,
             **decay_progress(plan.get('decay', {}).get(str(slot)), saved.get('transition', 0)),
             'tracks': upcoming})
     return {"active": active, "stopped": bool(saved.get("stopped")),
@@ -160,10 +156,7 @@ def saved_view(saved: dict, *, active: bool) -> dict:
         'app_owned': saved.get('app_owned', False), 'episode_id': saved.get('episode_id'),
         "title": saved.get("title"), "tracks": tracks,
         "position": saved.get("position", -1), "menu_id": plan.get("menu_id"),
-        "resume_player": resume_player(tracks, saved.get('heard', []), saved.get('position', -1),
-            playlist=saved.get('playlist'), title=saved.get('title'), episode=saved.get('episode_id'),
-            stopped=saved.get('stopped')) if not saved.get('app_owned') else None,
+        "resume_player": None,
         "tuning": saved.get("tuning", radio_tuning.DEFAULTS), "metadata_revision": 0,
         "history": history, "history_count": len(history),
-        "updating": bool(replacement), "pending_slot": replacement["slot"] if replacement else None,
         "directions": directions}

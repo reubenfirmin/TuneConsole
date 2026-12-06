@@ -41,11 +41,13 @@ function tasteLikedClusterHeat(weights, count) {
     const bounded = Math.max(0, Math.min(1, value));
     return bounded * bounded * (3 - 2 * bounded);
   };
-  // Scale relative concentration across this complete matrix, while requiring
-  // occupied neighborhoods. Without coverage, a few scattered pairs could
-  // become the hottest "cluster" simply because no denser region exists.
+  // Lower the density cutoff, not the neighborhood size: moderately dense
+  // regions receive orange without spreading a hotspot into nearby cells.
+  // Start at 5% of peak supported density and reach full heat at 10%; these
+  // thresholds keep orange secondary in the Library. Coverage still requires
+  // occupied neighborhoods, so scattered pairs cannot supply their own heat.
   return density.map((value, index) => peak > 0
-    ? smooth((value / peak - .2) / .6) * smooth((coverage[index] - .15) / .5) : 0);
+    ? smooth((value / peak - .05) / .05) * smooth((coverage[index] - .15) / .5) : 0);
 }
 
 function tasteLikedHeatmap() {
@@ -87,7 +89,7 @@ function tasteLikedHeatmap() {
     chart.colors = {accent: style.color, base: style.backgroundColor,
       low: style.getPropertyValue('--surface-raised').trim(),
       neutral: style.getPropertyValue('--edge').trim(),
-      same: style.getPropertyValue('--rose-2').trim(),
+      same: style.getPropertyValue('--p-blue-400').trim(),
       warm: style.getPropertyValue('--fire-orange-hot').trim(),
       highlight: style.getPropertyValue('--p-orange-400').trim(),
       text: style.getPropertyValue('--text').trim(),

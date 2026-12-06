@@ -1,6 +1,7 @@
 """Local client contracts use real catalog scopes and the normal player."""
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
@@ -293,7 +294,41 @@ def test_radio_without_a_player_does_not_create_a_session(store):
         assert store.playlists.repository.list_device_playlists() == before
 
 
-def test_player_confirms_only_the_matching_client_and_request():
+def test_album_play_publishes_the_fetched_tracklist_before_resolving_recordings(store):
+    from tests.conftest import FakeClient
+    from yt_playlist.repos import album_catalog
+
+    account = store.accounts.upsert_account('Main', None, True)
+    with store.conn:
+        album_id = album_catalog.observe(store.conn, 'MPRE_new', title='New album', artist='Artist')
+    album = {'title': 'New album', 'artists': [{'name': 'Artist'}], 'tracks': [
+        {'videoId': 'first', 'title': 'First', 'duration': '3:01'},
+        {'videoId': 'second', 'title': 'Second', 'duration': '2:40'}]}
+
+    class Catalog(FakeClient):
+        def get_album(self, browse):
+            assert store.conn.execute('PRAGMA query_only').fetchone()[0] == 1
+            return super().get_album(browse)
+
+    remote = Catalog(albums={'MPRE_new': album})
+    app = create_app(store, lambda: {account: remote}, background_work=False)
+    with TestClient(app, base_url='http://127.0.0.1') as client, ThreadPoolExecutor() as requests:
+        with client.websocket_connect('/api/music/player', headers={'host': '127.0.0.1'}) as player:
+            response = requests.submit(client.post, '/api/music/play', json={'kind': 'album', 'id': album_id})
+            command = player.receive_json()
+            entries = command['entries']
+            assert [entry['videoId'] for entry in entries] == ['first', 'second']
+            assert [entry['recordingId'] for entry in entries] == [
+                store.tracks.recording_for_source(video) for video in ('first', 'second')]
+            assert all(type(entry['recordingId']) is int for entry in entries)
+            assert store.collection.has_published_album_tracklist('MPRE_new')
+            assert not store.collection.saved_album_ids()
+            player.send_json({'id': command['id'], 'status': 'dispatched'})
+            assert response.result(5).json()['status'] == 'dispatched'
+
+
+@pytest.mark.parametrize('status', ['playing', 'dispatched'])
+def test_player_confirms_only_the_matching_client_and_request(status):
     async def run():
         player = MusicPlayer()
         assert (await player.play([]))['status'] == 'unavailable'
@@ -304,10 +339,10 @@ def test_player_confirms_only_the_matching_client_and_request():
         player.connect(socket)
         task = asyncio.create_task(player.play([{'source': 'youtube', 'videoId': 'one'}]))
         await asyncio.sleep(0)
-        player.acknowledge(object(), socket.command['id'], {'status': 'playing'})
+        player.acknowledge(object(), socket.command['id'], {'status': status})
         assert not task.done()
-        player.acknowledge(socket, socket.command['id'], {'status': 'playing'})
-        assert await task == {'status': 'playing'}
+        player.acknowledge(socket, socket.command['id'], {'status': status})
+        assert await task == {'status': status}
         task = asyncio.create_task(player.play([{}]))
         await asyncio.sleep(0)
         player.disconnect(socket)
@@ -365,7 +400,6 @@ def test_companion_only_connects_to_loopback(url):
 
 def test_measured_estimated_and_missing_vibes_follow_the_shared_population(store, music_api, monkeypatch):
     from tests.audio_model_support import save_measured_vibe
-    from yt_playlist.repos import vibe_versions
     measured, _ = song(store, 'measured')
     estimated, _ = song(store, 'estimated')
     outside, _ = song(store, 'outside', saved=False)
@@ -373,21 +407,20 @@ def test_measured_estimated_and_missing_vibes_follow_the_shared_population(store
     key = store.conn.execute('SELECT identity_key FROM recordings WHERE id=?', (discovery,)).fetchone()[0]
     store.discovery.upsert_discovered_track(key, 'discovery', 'discovery', 'Artist', None, None, None, None, None, 1)
     with store.conn:
-        save_measured_vibe(store.conn, measured, 'relax', .4, 'measured-test')
-        save_measured_vibe(store.conn, outside, 'relax', 1., 'measured-test')
-        save_measured_vibe(store.conn, discovery, 'relax', .8, 'measured-test')
-        version = vibe_versions.intern(store.conn, 'predicted-test')
-        pid = store.conn.execute("INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete,policy_version_id) "
-            "VALUES (?,'relax',.3,.5,'artist',0,?)", (estimated, version)).lastrowid
-        store.conn.execute("INSERT INTO vibe_recording_fits(recording_id,vibe,score,support,source,prediction_id,inputs_version) "
-            "VALUES (?,'relax',.3,.5,'artist',?,'predicted-test')", (estimated, pid))
+        save_measured_vibe(store.conn, measured, 'relax', .4)
+        save_measured_vibe(store.conn, outside, 'relax', 1.)
+        save_measured_vibe(store.conn, discovery, 'relax', .8)
+        pid = store.conn.execute("INSERT INTO predictions(recording_id,vibe,score,support,kind,lineage_complete) "
+            "VALUES (?,'relax',.3,.5,'artist',0)", (estimated,)).lastrowid
+        store.conn.execute("INSERT INTO recording_vibes(recording_id,vibe,score,support,source,prediction_id) "
+            "VALUES (?,'relax',.3,.5,'artist',?)", (estimated, pid))
     filters = {'metrics': {'vibe.relax': {'minimum': 0}}, 'sort': 'vibe.relax', 'descending': True}
     assert [r['track_id'] for r in music_api.search(SearchMusic(**filters))['results']] == [measured, estimated]
     assert [r['track_id'] for r in music_api.search(SearchMusic(scope='library_discovery', **filters))['results']] == [discovery, measured, estimated]
     direct = music_api.metadata(measured).vibes['relax']
     prediction = music_api.metadata(estimated).vibes['relax']
-    assert (direct.kind, direct.model_version, direct.value) == ('measurement', 'measured-test', .4)
-    assert (prediction.kind, prediction.model_version, prediction.value) == ('estimate', 'predicted-test', .3)
+    assert (direct.kind, direct.model_version, direct.value) == ('measurement', None, .4)
+    assert (prediction.kind, prediction.model_version, prediction.value) == ('estimate', None, .3)
     assert prediction.support == .5 and prediction.provenance['prediction_id'] == pid
     pytest.importorskip('mcp')
     from mcp import Client

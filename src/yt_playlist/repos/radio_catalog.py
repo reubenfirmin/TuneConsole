@@ -21,7 +21,7 @@ _METADATA = ('t.id,t.recording_id,t.identity_key AS key,t.video_id,audio.local_i
              't.duration_s AS duration,t.genre,t.mb_year AS year,'
              "CASE WHEN audio.source_type='local' THEN audio.available*audio.local_present ELSE t.available END AS available,"
              't.bpm,t.danceability')
-_DETAILS = _METADATA + f',COALESCE(p.plays,0) AS plays,{LIKED} AS liked'
+_DETAILS = _METADATA + f",COALESCE(p.plays,0) AS plays,{LIKED} AS liked,COALESCE(rr.status,'INDIFFERENT') AS rating_status"
 _RANKED = (_DETAILS + ','
     f'NOT EXISTS({library_recordings_sql("SELECT id,identity_key FROM recordings WHERE id=t.recording_id")}) '
     'AS _radio_fresh')

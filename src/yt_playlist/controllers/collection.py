@@ -16,6 +16,9 @@ class Collection:
         inputs = self.repository.playback_source_inputs(playlist_ytm_id, video_id, album_browse_id)
         return views.playback_source(inputs, playlist_ytm_id, album_browse_id)
 
+    def playback_context_entries(self, browse_id=None, *, album_id=None):
+        return self.repository.playback_context_entries(browse_id, album_id=album_id)
+
     def album_alias_candidates(self, titles):
         titles = {policy.album_title(title) for title in titles}
         return [row for row in self.repository.album_title_rows() if policy.album_title(row['title']) in titles] if titles else []
@@ -33,10 +36,10 @@ class Collection:
         return self.repository.album_listening_summary(browse_ids)
 
     def collection_albums(self, *, playable_only=False):
-        return views.collection_albums(self.repository.collection_album_inputs(playable_only=playable_only))
+        return self.repository.collection_albums(playable_only=playable_only)
 
     def collection_artists(self, *, playable_only=False):
-        return views.collection_artists(self.repository.collection_artist_inputs(playable_only=playable_only))
+        return self.repository.collection_artists(playable_only=playable_only)
 
     def artist_albums(self, artist, browse_id=None):
         return views.artist_albums(self.repository.artist_album_inputs(artist, browse_id))
@@ -79,6 +82,9 @@ class Collection:
 
     def is_album_tracklist_complete(self, browse_id):
         return self.repository.is_album_tracklist_complete(browse_id)
+
+    def has_owned_files(self, browse_id):
+        return self.repository.has_owned_files(browse_id)
 
     def has_published_album_tracklist(self, browse_id):
         return self.repository.has_published_album_tracklist(browse_id)

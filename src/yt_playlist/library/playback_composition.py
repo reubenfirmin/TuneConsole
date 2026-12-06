@@ -8,10 +8,12 @@ def observations(store, worker=None, *, in_projection=False):
     from yt_playlist.library import rating_projection
     from yt_playlist.library import command_hooks
     from yt_playlist.rec import listening_analytics
+    from yt_playlist.library.playback_context import validated_body
     choices = playback(store, in_projection=in_projection)
     return PlaybackObservations(store.accounts, store.tracks, store.history, store.settings, store.player_events,
         capture=lambda *args: playback_inbox.capture(store, *args),
         album_context=choices.album_context, record_playback=choices.record, attributed=choices.attributed,
+        context_body=lambda body, account: validated_body(store, body, account),
         capture_start=lambda *args, **kwargs: listening_analytics.capture_start(store, *args, **kwargs),
         observe_exit=choices.observe, observe_like=choices.observe_like,
         rating_observations=lambda *args, **kwargs: rating_projection.record_observations(store, *args, **kwargs),

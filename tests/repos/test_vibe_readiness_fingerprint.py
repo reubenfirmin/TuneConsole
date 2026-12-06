@@ -20,15 +20,10 @@ def test_readiness_hash_retains_exact_legacy_page_bytes(tmp_path, count):
         conn.row_factory = sqlite3.Row
         conn.execute('CREATE TABLE recordings(id INTEGER PRIMARY KEY,identity_key TEXT UNIQUE,'
                      'musical_profile_version TEXT,musical_profile_digest TEXT)')
-        conn.execute('CREATE TABLE measurements(model_version_id INTEGER)')
-        conn.execute('CREATE TABLE vibe_versions(id INTEGER PRIMARY KEY,value TEXT)')
         conn.execute('CREATE TABLE recording_vibes(recording_id INTEGER,vibe TEXT,score REAL,'
-                     'support TEXT,source TEXT,inputs_version_id INTEGER,measurement_id INTEGER,prediction_id INTEGER,'
+                     'support TEXT,source TEXT,measurement_id INTEGER,prediction_id INTEGER,'
                      'artist_key TEXT,subgenre_key TEXT,recordings INTEGER,variance REAL)')
-        conn.execute(next(sql for sql in statements() if sql.startswith('CREATE VIEW vibe_recording_fits ')))
-        conn.execute('CREATE VIEW served_vibe_fits AS SELECT * FROM vibe_recording_fits')
-        versions = ['old policy | café', 'new policy ' * 80]
-        conn.executemany('INSERT INTO vibe_versions VALUES (?,?)', enumerate(versions, 1))
+        conn.execute('CREATE VIEW served_vibe_fits AS SELECT * FROM recording_vibes')
         expected_rows = {}
         for index in range(count):
             key = f'{index:04}|café'
@@ -39,10 +34,10 @@ def test_readiness_hash_retains_exact_legacy_page_bytes(tmp_path, count):
                 # Deliberately insert opposite to the required vibe order.
                 for vibe, serial in [('relax', 1), ('concentrate', 0)]:
                     fit = (vibe, .125 + serial / 2, '{"support":0.8}', 'audio_measurement')
-                    conn.execute('INSERT INTO recording_vibes VALUES (?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL)',
-                                 (index + 1, *fit, serial + 1))
-                    rows.append((key, *profile, *fit, versions[serial]))
-            expected_rows[key] = sorted(rows, key=lambda row: row[3]) or [(key, *profile, *([None] * 5))]
+                    conn.execute('INSERT INTO recording_vibes VALUES (?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL)',
+                                 (index + 1, *fit))
+                    rows.append((key, *profile, *fit))
+            expected_rows[key] = sorted(rows, key=lambda row: row[3]) or [(key, *profile, *([None] * 4))]
         keys = [*reversed(expected_rows), 'absent', *expected_rows]
         digest = hashlib.sha256()
         ordered = sorted(set(keys))

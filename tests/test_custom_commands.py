@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from yt_playlist.controllers.custom_commands import CustomCommands, OUTPUT_BYTES
+from yt_playlist.core.activity import activity_for
 from yt_playlist.core.command_contract import PREFIX
 from yt_playlist.core.command_log import CommandLog
 from yt_playlist.library import command_hooks
@@ -19,16 +20,22 @@ from tests.test_song_actions import seed_song_actions
 
 @pytest.fixture
 def commands(store, music_api, tmp_path):
+    work = activity_for(SimpleNamespace(store=store))
     worker = CustomCommands(store.settings, CommandLog(tmp_path / 'executions.jsonl'),
                             music_api.metadata, CommandsRepo(store).resolve,
-                            already_liked=CommandsRepo(store).already_liked, lock=store._lock)
+                            already_liked=CommandsRepo(store).already_liked,
+                            work=work, lock=store._lock)
     store.custom_commands = worker
-    yield worker
-    worker.shutdown()
-    thread = worker.thread
-    if thread:
-        thread.join(5)
-        assert not thread.is_alive()
+    try:
+        yield worker
+    finally:
+        worker.shutdown()
+        work.close_admission()
+        try:
+            assert work.wait(5)
+        finally:
+            work.coordinator.shutdown()
+            assert work.coordinator.join(5)
 
 
 def definition(kind='manual', *, argv=None, **trigger):
@@ -53,7 +60,8 @@ def test_settings_only_and_restart(commands, store):
     key = commands.save(definition())
     assert key.startswith(PREFIX)
     assert json.loads(store.settings.get_setting(key))['argv'][0] == sys.executable
-    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve)
+    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve,
+                                 work=commands.work)
     assert replacement.list() == commands.list()
     commands.delete(key)
     assert not commands.list()
@@ -68,13 +76,15 @@ def test_saved_single_event_commands_are_upgraded_in_place(commands, store, kind
     triggers = saved.pop('triggers')
     saved['trigger'] = triggers[0] if triggers else {'kind': 'manual'}
     store.settings.set_setting(key, json.dumps(saved))
-    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve)
+    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve,
+                                 work=commands.work)
     expected = [] if kind == 'manual' else [saved['trigger']]
     actual = json.loads(store.settings.get_setting(key))
     assert 'trigger' not in actual
     assert [{k: v for k, v in trigger.items() if v is not None} for trigger in actual['triggers']] == expected
     assert replacement.list()[0]['triggers'] == actual['triggers']
-    restarted = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve)
+    restarted = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve,
+                               work=commands.work)
     assert restarted.list() == replacement.list()
 
 
@@ -94,7 +104,8 @@ def test_one_command_runs_on_each_selected_event_and_can_still_run_manually(comm
     assert [record['event']['kind'] for record in records] == ['manual', 'enriched', 'skip', 'like']
     assert {record['command_id'] for record in records} == {key}
     assert all(record['exit_code'] == 0 for record in records)
-    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve)
+    replacement = CustomCommands(store.settings, commands.history, commands.metadata, commands.resolve,
+                                 work=commands.work)
     assert replacement.list() == commands.list()
 
 
@@ -133,7 +144,7 @@ def test_invalid_selection_does_not_partially_submit(commands, store):
     key = commands.save(definition())
     with pytest.raises(ValueError, match='no longer exists'):
         commands.manual(key, [{'recording_id': a}, {'recording_id': 999999999}])
-    assert commands.thread is None
+    assert commands.future is None
     assert commands.history.page()['items'] == []
 
 
@@ -215,10 +226,10 @@ def test_cancel_long_script_and_queued_work(commands, store, tmp_path):
     while not marker.exists() and time.monotonic() < deadline:
         time.sleep(.01)
     assert marker.exists()
-    thread = commands.thread
+    future = commands.future
     commands.shutdown()
-    thread.join(5)
-    assert not thread.is_alive()
+    future.result(5)
+    assert future.done()
     assert all(r['status'] == 'cancelled' for r in finished(commands, 2))
 
 
@@ -498,6 +509,8 @@ def test_argument_whitespace_is_preserved(commands, store):
 
 
 def test_live_observation_and_player_exit_invoke_without_history_replay(commands, store):
+    from yt_playlist.controllers.playback_observations import admit
+    from yt_playlist.core import playback_feedback
     from yt_playlist.library.playback_composition import observations
 
     song(store, 'One')
@@ -509,10 +522,19 @@ def test_live_observation_and_player_exit_invoke_without_history_replay(commands
     live.observe('live', body, 10)
     live.observe('live', body, 11)
     live.observe('player', {**body, 'kind': 'ended', 'position': 200, 'duration': 200}, 210)
+    commands.work.start_worker(lambda: playback_feedback.drain(store)).result(5)
+    assert store.playback_feedback.pending() == 0
     records = finished(commands, 3)
     assert [r['event']['kind'] for r in reversed(records)] == ['now_playing', 'play_complete', 'playback_ended']
-    replay = observations(store, in_projection=True)
-    replay.observe('live', body, 300)
+    observation = admit('live', store.accounts.get_accounts(), body, 300)
+    assert observation is not None
+    # Project saved history without admitting another live playback event.
+    row = dict(capture_id='saved-history', kind=observation.kind,
+               account_id=observation.account_id, body=observation.body, observed_at=observation.at)
+    commands.work.start_worker(lambda: store.playback_feedback.apply_observation(
+        row, playback_feedback._prepare, playback_feedback._apply)).result(5)
+    assert store.playback_feedback.repository.has_receipt(row['capture_id'])
+    assert store.playback_feedback.pending() == 0
     commands.pending.join()
     assert len(commands.history.page()['items']) == 3
 

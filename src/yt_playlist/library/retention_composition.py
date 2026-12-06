@@ -34,26 +34,43 @@ def collect_collections(conn):
 
 def managed_retention(database, inbox, memory_key):
     path = database._db_path
-    # The retired delivery directory is collected after the SQL cutover. It
-    # must remain addressable until the collector has removed its old files.
     old_deliveries = (Path(path).resolve().with_name(Path(path).name + '.metadata') if path else
                       Path(gettempdir()) / 'tuneconsole-metadata' / str(memory_key))
     contracts = (
-        (file_paths.root_for_database(path, memory_key, 'policies'), 'policies'),
-        (file_paths.root_for_database(path, memory_key, 'policy-history'), 'policy-history'),
-        (old_deliveries, 'metadata-deliveries'),
         (album_description_files.root_for_database(path, memory_key), 'descriptions'),
         (sample_files.root_for_database(path, memory_key), 'samples'),
-        (file_paths.root_for_database(path, memory_key, 'archives'), 'archives'),
         (metadata_runtime_files.root_for_database(path, memory_key), 'metadata-runtime'),
     )
+    retired_roots = (
+        file_paths.root_for_database(path, memory_key, 'policies'),
+        file_paths.root_for_database(path, memory_key, 'policy-history'),
+        old_deliveries,
+        file_paths.root_for_database(path, memory_key, 'archives'),
+        file_paths.root_for_database(path, memory_key, 'groups'),
+    )
+    retired_files = ()
+    retired_globs = ()
     if path:
-        contracts += ((file_paths.root_for_database(path, memory_key, 'legacy-journals'), 'legacy-journals'),)
-    # One preparation parent covers every installed domain, including stages
-    # no longer written by runtime code. This resolution performs no SQL or I/O.
+        db = Path(path).resolve()
+        retired_roots += (
+            file_paths.root_for_database(path, memory_key, 'legacy-journals'),
+            db.with_name(db.name + '.playback-feedback.sqlite3.observations'),
+        )
+        retired_files = (
+            db.with_name(db.name + '.compaction.json'),
+            db.with_name(db.name + '.compaction.lock'),
+            db.with_name(db.name + '.handles.lock'),
+            db.with_name(db.name + '.playback-feedback.sqlite3.lock'),
+            db.parent / 'ppr_shadow_log.jsonl',
+        )
+        retired_globs = ((db.parent, f'.{db.name}.compaction-*'),)
+    # Active domains checked for abandoned .fao-pending-* stages.
     pending_roots = (tuple(root for root, _ in contracts) + (inbox.path.parent,) + tuple(
         file_paths.root_for_database(path, memory_key, domain) for domain in (
             'vibe-provenance', 'vibe-models', 'profiles', 'embeddings',
-            'evidence', 'groups', 'collections', 'recommendations', 'served', 'preparation'))
+            'evidence', 'collections', 'recommendations', 'served', 'preparation'))
         if path else ())
-    return ManagedFileRetention(database, ManagedFileRetentionRepo(database), contracts, pending_roots)
+    return ManagedFileRetention(
+        database, ManagedFileRetentionRepo(database), contracts, pending_roots,
+        retired_roots=retired_roots, retired_files=retired_files, retired_globs=retired_globs,
+    )

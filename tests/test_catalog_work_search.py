@@ -189,6 +189,8 @@ def install_credits(monkeypatch, sources, *, work=None):
     payload = writer_payload(work)
     monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'work_candidates', lambda *_, **__: [payload])
     monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'work_details', lambda *_, **__: payload)
+    monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'artist_details',
+                        lambda reference, **__: {'id': reference, 'aliases': []})
     facts = {row['video_id']: dict(videoId=row['video_id'], title='A song',
         lengthSeconds='200', channelId='artist-' + row['video_id'], musicVideoType='MUSIC_VIDEO_TYPE_ATV')
         for row in records.values()}
@@ -196,7 +198,10 @@ def install_credits(monkeypatch, sources, *, work=None):
                                 'performed_by': {'data': [row['artist']]}}
                for row in records.values()}
     youtube = SimpleNamespace(get_song=lambda video: {'videoDetails': facts[video]},
-                              get_song_credits=lambda browse: credits[browse.removeprefix('MPTC')])
+                              get_song_credits=lambda browse: credits[browse.removeprefix('MPTC')],
+                              get_watch_playlist=lambda *_, **__: {'tracks': []},
+                              get_album=lambda *_: {'tracks': []},
+                              get_artist=lambda *_: {})
     return lambda: {1: youtube}, facts, credits, payload
 
 

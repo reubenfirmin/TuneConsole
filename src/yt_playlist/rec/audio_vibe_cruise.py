@@ -22,7 +22,6 @@ MAX_BYTES = 256 * 1024
 MAX_PAYLOAD = 1024 * 1024
 MAX_EXCERPTS = bounded.MAX_EXCERPTS
 SOURCES = ('pmemo', 'deam')
-VERSION = 'cruise-routing-2'
 DEFAULT_PATH = Path(__file__).with_name('data') / 'cruise-vibes.json'
 ENVIRONMENT_KEY = 'YT_PLAYLIST_AUDIO_VIBE_CRUISE_MODEL'
 MODE_KEY = 'YT_PLAYLIST_AUDIO_VIBE_CRUISE_MODE'
@@ -35,11 +34,6 @@ def configured_path():
 def mode():
     value = bounded.configured(MODE_KEY, 'active')
     return value if value in ('active', 'shadow', 'off') else 'off'
-
-
-def identity():
-    """Include routing policy and mode in bounded background invalidation."""
-    return bounded.identity(VERSION, mode(), configured_path(), load)
 
 
 def _unpack(artifact):

@@ -1,6 +1,6 @@
 """Radio's SQL preflight and projection must leave the ASGI event loop available."""
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, nullcontext
 from types import SimpleNamespace
 from uuid import uuid4
@@ -26,6 +26,11 @@ from yt_playlist.web.routes.bridge import build as bridge_routes
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
+
+
+def remote_tracks(remote):
+    """Every video the provider playlists hold."""
+    return [track['videoId'] for row in remote.playlists.values() for track in row['tracks']]
 
 
 @pytest.fixture(autouse=True)
@@ -58,15 +63,23 @@ def test_radio_direction_projection_does_not_block_unrelated_requests(file_backe
     def result(*args, **kwargs):
         return state
 
+    class Work(Activity):
+        def start_worker(self, command, *, args=(), **_options):
+            future = Future()
+            future.set_result(command(*args))
+            return future
+
     radio = SimpleNamespace(
-        active=True, work=Activity(), start=result, select=result, tune=result, seen=result,
+        active=True, lock=threading.RLock(), work=Work(), start=result, select=result, tune=result, seen=result,
         seed_menu_is_stale=lambda _: False,
         launch_request=lambda launch_id: nullcontext(LaunchAdmission(launch_id)),
         reserve_tuning=lambda: 1, reserve_action=lambda: 1,
     )
     bridge = SimpleNamespace(begin_playback_intent=lambda: None)
     app = FastAPI()
-    app.include_router(radio_session.build(SimpleNamespace(store=store, radio=radio, bridge=bridge)))
+    app.include_router(radio_session.build(SimpleNamespace(
+        store=store, radio=radio, bridge=bridge, now_fn=lambda: 1.,
+        background_jobs=SimpleNamespace(requested_playback=lambda *_: None))))
 
     @app.get('/unrelated')
     async def unrelated():
@@ -171,7 +184,9 @@ def test_radio_preflight_leaves_status_and_unrelated_requests_available(poc, mon
         return call
 
     if phase == 'seed_resolution':
-        monkeypatch.setattr(controller.launch, 'resolve_known', held(controller.launch.resolve_known))
+        catalog = controller.ctx.store.radio_catalog
+        monkeypatch.setattr(catalog, 'recording_details', held(catalog.recording_details))
+        monkeypatch.setattr(catalog, 'details', held(catalog.details))
     else:
         if phase == 'start_access':
             monkeypatch.setattr(account_growth, 'retained_access', held(lambda *args, **kwargs: True))
@@ -196,7 +211,7 @@ def test_radio_preflight_leaves_status_and_unrelated_requests_available(poc, mon
             # Network ordering can deliver Cancel before Start admission.
             assert client.post('/radio/stop', json={'launch_id': 'cancelled-before-admission'}).json()['ok']
             assert not client.post(endpoint, json={**body, 'launch_id': 'cancelled-before-admission'}).json()['ok']
-            assert not entered.is_set() and not remote.ids
+            assert not entered.is_set() and not remote_tracks(remote)
         starting = pool.submit(client.post, endpoint, json=body)
         try:
             assert entered.wait(2), 'Radio did not reach the selected preflight boundary'
@@ -215,7 +230,7 @@ def test_radio_preflight_leaves_status_and_unrelated_requests_available(poc, mon
         assert response.status_code == 200, response.text
         assert response.json()['ok'] == (phase == 'tune_access'), response.text
         if phase != 'tune_access':
-            assert not remote.ids
+            assert not remote_tracks(remote)
             assert not client.get('/radio/status').json().get('stopping')
             assert not client.post(endpoint, json=body).json()['ok']
             # An old Cancel must not touch the next launch while its preflight
@@ -238,19 +253,20 @@ def test_radio_preflight_leaves_status_and_unrelated_requests_available(poc, mon
             assert response.json()['ok'], response.text
             session = controller.session
             assert session.launch_id == 'fresh-start'
-            assert len(frames) == 1
+            assert not frames
             for old_id in ('cancelled-before-admission', body['launch_id']):
                 state = client.post('/radio/stop', json={'launch_id': old_id}).json()
                 assert state['ok'] and state['active'] and state['launch_id'] == 'fresh-start'
                 assert controller.session is session and not session.stop.is_set()
-                assert not session.stopped_by_user and len(frames) == 1
+                assert not session.stopped_by_user and not frames
                 assert controller.tuning_serial == serial
             # Identified cancellation and legacy global Stop both retain their
             # existing meaning for the current owner.
             state = client.post('/radio/stop', json={'launch_id': 'fresh-start'}).json()
             assert state['ok'] and not state['active'] and session.stopped_by_user
             assert client.post('/radio/stop').json()['ok']
-    assert remote.ids
+    # The launch saves its queue locally; the extension, not this request, writes YouTube.
+    assert any(row.track_count for row in controller.ctx.store.playlists.get_playlists())
 
 
 def test_stop_cancels_live_playback_without_waiting_for_checkpoint_writer(poc):
@@ -295,5 +311,5 @@ def test_access_rejection_does_not_create_a_playlist(poc, monkeypatch):
         response = client.post('/radio/start', json={'video_id': 'v1'})
     assert response.status_code == 409
     assert 'journey' in response.json()['detail']
-    assert not remote.ids and not frames
+    assert not remote_tracks(remote) and not frames
     assert not controller.state()['active']

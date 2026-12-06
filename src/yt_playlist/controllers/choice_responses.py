@@ -16,8 +16,11 @@ class ChoiceResponses:
         self.persist = persist
 
     def opportunity(self, identity):
+        saved = self.ledger.get('opportunity', identity)
+        if saved is not None:
+            return saved
         pending = self.capture.get(identity)
-        return self.ledger.project_opportunity(pending) if pending else self.ledger.get('opportunity', identity)
+        return self.ledger.project_opportunity(pending) if pending else None
 
     def respond(self, opportunity_id, kind, now, *, option_id=None, action_id=None,
                 visible=(), details=None, synchronous=False):
@@ -27,9 +30,10 @@ class ChoiceResponses:
             raise ValueError('Unknown listening response')
         if kind not in {'visible', 'withdraw', 'close'} and option_id is None:
             raise ValueError('A listening response must name its option')
-        if synchronous and self.capture.get(opportunity_id) is not None:
-            # Retained playback can reach attribution before its queued offer.
-            # Keep the observation for replay until the offer is durable.
+        if (synchronous and self.ledger.get('opportunity', opportunity_id) is None
+                and self.capture.get(opportunity_id) is not None):
+            # Wait for an unpublished offer, not a later queued reuse of one
+            # already saved: FIFO replay cannot reach that later copy first.
             return None
         options = dict(option_id=str(option_id) if option_id is not None else None,
             action_id=action_id, visible=tuple(map(str, visible)), details=deepcopy(details))

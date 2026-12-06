@@ -72,7 +72,9 @@ def test_hour_clipping_union_idle_and_unknown_older_history():
     ])
     # Same observation duplicated after an uncertain append is counted once.
     bars, jobs = hourly_phases([observed, observed], now=4000)
-    assert {bar['key']: bar['seconds'] for bar in bars} == dict(idle=3562, read=30, finalize=13)
+    assert {bar['key']: bar['seconds'] for bar in bars} == dict(idle=3562, read=25, finalize=13)
+    assert sum(bar['seconds'] for bar in bars) == 3600
+    assert sum(bar['percent'] for bar in bars) == pytest.approx(100)
     assert jobs['enrichment']['read'] == 20
     assert jobs['enrichment']['finalize'] == 12
     assert jobs['enrichment']['read_percent'] == 62.5
@@ -194,22 +196,23 @@ def test_dispatched_save_keeps_its_time_when_calculation_finishes_first(tmp_path
     def calculate():
         clock.advance(2)
         publications.append(dispatch_finalizer(publish))
-        assert entered.wait(5)
         clock.advance(3)
+        assert not entered.is_set()
 
     calculation = activity.start_worker(calculate, worker='stories')
     try:
         calculation.result(5)
+        assert entered.wait(5)
         clock.advance(4)
-        assert totals(executions)[0] == dict(idle=0, read=5, finalize=7)
+        assert totals(executions)[0] == dict(idle=0, read=5, finalize=4)
         release.set()
         publications[0].result(5)
         clock.advance(2)
         bars, jobs = totals(executions)
-        assert bars == dict(idle=2, read=5, finalize=7)
+        assert bars == dict(idle=2, read=5, finalize=4)
         assert jobs['stories']['read'] == 5
-        assert jobs['stories']['finalize'] == 7
-        assert jobs['stories']['max_finalize'] == 7
+        assert jobs['stories']['finalize'] == 4
+        assert jobs['stories']['max_finalize'] == 4
     finally:
         release.set()
         activity.coordinator.shutdown()
@@ -285,3 +288,64 @@ def test_scheduled_and_requested_worker_facts_reach_the_normal_audit_route(
             assert '<span>75.0%</span><span>25.0%</span>' in row
         assert 'data-phase="read" data-seconds="6.0"' in response.text
         assert 'data-phase="finalize" data-seconds="2.0"' in response.text
+
+
+def test_rapid_finalizers_coalesce_phase_flushes_while_keeping_live_timings_exact(tmp_path):
+    from yt_playlist.controllers.worker_executions import waiting_for_publication
+
+    clock, executions = measured(tmp_path)
+    with executions.track('library_sync'):
+        for _ in range(20):
+            clock.advance(0.1)
+            with waiting_for_publication():
+                pass
+            finalize(clock.advance, 0.05)
+        # 20 iterations * 0.15s = 3.0s (< 5.0s flush interval): zero phase records written yet,
+        # while live timings already reflect the exact 2.0s read + 1.0s finalize.
+        assert executions.ledger.records(timings=True) == []
+        bars, jobs = totals(executions)
+        assert bars['read'] == pytest.approx(2.0)
+        assert bars['finalize'] == pytest.approx(1.0)
+        assert jobs['library_sync']['max_finalize'] == pytest.approx(0.05)
+        # Advance past the 5s coalesce interval and finalize once more -> flushes one single record.
+        clock.advance(2.5)
+        with waiting_for_publication():
+            pass
+    flushed = executions.ledger.records(timings=True)
+    assert len(flushed) == 1
+    restarted = WorkerExecutions(WorkerLedger(tmp_path / 'workers'), now=clock.now,
+                                 monotonic=lambda: clock.tick)
+    assert totals(restarted) == totals(executions)
+
+
+def test_clean_shutdown_flushes_recent_worker_phase_timings(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from yt_playlist.web.app_shutdown import drain_application
+
+    clock, executions = measured(tmp_path)
+    activity = Activity()
+    activity.executions = executions
+    with executions.track('enrichment'):
+        clock.advance(3.0)
+    # Within the 5-second coalesce window, nothing has flushed to disk yet.
+    assert executions.ledger.records(timings=True) == []
+
+    async def noop_close():
+        return None
+
+    ctx = SimpleNamespace(
+        work=activity,
+        radio=SimpleNamespace(stop_workers=lambda: None),
+        pending_restart=SimpleNamespace(close=noop_close),
+        rec_worker=SimpleNamespace(shutdown=lambda: None, join=lambda timeout: None),
+        enrich_worker=SimpleNamespace(shutdown=lambda: None, join=lambda timeout: None),
+        updater=None,
+    )
+    asyncio.run(drain_application(
+        ctx, threading.Event(), threading.Lock(), SimpleNamespace(stop=lambda: None), (), timeout=5.0))
+    flushed = executions.ledger.records(timings=True)
+    assert len(flushed) == 1
+    restarted = WorkerExecutions(WorkerLedger(tmp_path / 'workers'), now=clock.now,
+                                 monotonic=lambda: clock.tick)
+    assert totals(restarted)[1]['enrichment']['read'] == pytest.approx(3.0)

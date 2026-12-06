@@ -116,14 +116,12 @@ def test_detached_specialists_keep_ordered_observations_without_shared_inference
     assert shared_score(fade) < shared_score(build)
 
 
-def test_estimate_identity_does_not_depend_on_measurement_stamp(monkeypatch):
+def test_provider_coefficients_do_not_depend_on_audio_policy(monkeypatch):
     from yt_playlist.rec import acousticbrainz_vibes
 
-    version = vibe_preparation.version()
-    estimate_version = acousticbrainz_vibes.estimate_version(acousticbrainz_vibes.coefficients({}))
+    coefficients = acousticbrainz_vibes.coefficients({})
     monkeypatch.setattr(arc, 'VERSION', 'next-temporal-policy')
-    assert vibe_preparation.version() != version
-    assert acousticbrainz_vibes.estimate_version(acousticbrainz_vibes.coefficients({})) == estimate_version
+    assert acousticbrainz_vibes.coefficients({}) == coefficients
 
 
 @pytest.mark.parametrize('scores', [

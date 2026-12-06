@@ -2,11 +2,10 @@
 import pytest
 
 from yt_playlist.rec import musical_character as character
-from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 
 def specialist_vibes(fits):
-    return {'inputs_version': serving_prefix() + 'test-specialists', 'intensity_fits': fits}
+    return {'intensity_fits': fits}
 
 
 @pytest.mark.parametrize('profile', [
@@ -52,7 +51,6 @@ def test_provenance_names_the_exact_valid_fit_used_for_scoring(energize, release
     fits = {'energize': {'score': energize, 'support': .6, 'source': 'audio_measurement'},
             'release': {'score': release, 'support': .8, 'source': 'artist_genre'}}
     vibes = specialist_vibes(fits)
-    fits['release']['inputs_version'] = vibes['inputs_version'] + '/historical-calculation'
     item = {'musical': {'version': 'profile-v1', 'digest': 'digest', 'vibes': vibes}}
     expected = fits[winner]
     assert character.intensity_evidence(item) == (expected['score'], expected['support'])
@@ -79,14 +77,9 @@ def test_older_prepared_intensity_supplies_full_on_evidence():
     assert character.provenance(item)['intensity_ensemble'] is not None
 
 
-@pytest.mark.parametrize('stamp', [None, 'mixed-training-policy'])
-def test_full_on_accepts_supported_predictions_independent_of_stamp(stamp):
+def test_full_on_accepts_supported_predictions():
     fits = {'energize': {'score': .99, 'support': 1., 'source': 'artist_genre'}}
     vibes = specialist_vibes(fits)
-    if stamp is None:
-        del vibes['inputs_version']
-    else:
-        fits['energize']['inputs_version'] = vibes['inputs_version'] + '/' + stamp
     item = {'musical': {'vibes': vibes}}
     assert character.intensity_evidence(item) == (.99, 1.)
     assert character.intensity(item) == .99
@@ -95,7 +88,6 @@ def test_full_on_accepts_supported_predictions_independent_of_stamp(stamp):
 def test_full_on_rejects_predictions_from_genre_alone():
     fit = {'score': .99, 'support': 1., 'source': 'genre'}
     vibes = specialist_vibes({'energize': fit})
-    fit['inputs_version'] = vibes['inputs_version'] + '/historical-calculation'
     assert character.intensity_evidence({'musical': {'vibes': vibes}}) == (None, 0)
 
 

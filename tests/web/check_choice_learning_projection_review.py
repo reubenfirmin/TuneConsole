@@ -94,6 +94,192 @@ def respond(http, opportunity, option, kind):
     assert response.status_code == 204, response.text
 
 
+def scheduled_daily(app, monkeypatch):
+    """Observe the normal CHOICES dispatcher, controlling unrelated producers."""
+    from yt_playlist.library import recurring_choice_composition
+    from yt_playlist.rec import daily_model_selection, model_selection
+
+    ctx = app.state.ctx
+    worker, work, finished = ctx.rec_worker, ctx.work, Event()
+    periodic, advance, stage = worker._periodic, worker._advance, worker.tasks.stage
+    turns, stages, publications = [], [], []
+    report_type = type(ctx.store.rec_proposals.report_repository)
+    put = report_type.publish
+
+    def publish(repository, prepared, *args, **kwargs):
+        if prepared.surface == 'choice_daily':
+            publications.append(ctx.store.conn.execute('PRAGMA query_only').fetchone()[0])
+        return put(repository, prepared, *args, **kwargs)
+
+    def selected_periodic(name, callback, interval, delay):
+        if name == 'recommendation grooming':
+            def groom():
+                turns.append(ctx.store.conn.execute('PRAGMA query_only').fetchone()[0])
+                try:
+                    return callback()
+                finally:
+                    work.coordinator.cancel('rec: ' + name)
+            periodic(name, groom, interval, delay)
+
+    def observed_advance():
+        result = advance()
+        if result is None:
+            finished.set()
+        return result
+
+    def observed_stage(name, *args, **kwargs):
+        stages.append((name, ctx.store.conn.execute('PRAGMA query_only').fetchone()[0]))
+        return stage(name, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(worker, 'enabled', True)
+        for name in ('full_due', 'groups_due', 'bundles_due', 'tv_due'):
+            scoped.setattr(MaintenanceCommands, name, lambda *_args, **_kwargs: False)
+        scoped.setattr(worker.preparation, 'due', lambda *_args: False)
+        scoped.setattr(worker.tasks, 'stories_due', lambda: False)
+        scoped.setattr(worker.tasks, 'ratings', set)
+        scoped.setattr(worker.tasks, 'taste', lambda: False)
+        scoped.setattr(worker.tasks, 'home', lambda: False)
+        scoped.setattr(worker, '_prepare_mix_listening', lambda: None)
+        scoped.setattr(worker, '_poll_tv', lambda: False)
+        scoped.setattr(recurring_choice_composition, 'prepare', lambda *_args: None)
+        scoped.setattr(daily_model_selection, 'due', lambda *_args: False)
+        scoped.setattr(daily_model_selection, 'maintain', lambda *_args, **_kwargs: False)
+        scoped.setattr(model_selection, 'update_followup', lambda *_args, **_kwargs: None)
+        scoped.setattr(worker, '_periodic', selected_periodic)
+        scoped.setattr(worker, '_advance', observed_advance)
+        scoped.setattr(worker.tasks, 'stage', observed_stage)
+        scoped.setattr(report_type, 'publish', publish)
+        if worker._ticker_started:
+            selected_periodic('recommendation grooming', worker._groom, 900, 0)
+        else:
+            worker.start_ticker()
+        assert finished.wait(20), 'The ordinary CHOICES dispatch did not finish'
+        assert work.wait(5)
+    assert turns and all(role == 1 for role in turns)
+    assert all(role == 1 for _, role in stages)
+    return {'grooming_roles': turns, 'stages': stages, 'publication_roles': publications}
+
+
+def test_scheduled_daily_report_preserves_decisions_and_existing_cadence(
+        file_backed_store, monkeypatch, record_property, caplog):
+    from tests.rec.test_choice_evidence import offer
+
+    class Candidate:
+        def __init__(self):
+            self.observed, self.predictions = [], []
+
+        def predict(self, context, options):
+            self.predictions.append(list(self.observed))
+            return [option['id'] for option in options]
+
+        def observe(self, event):
+            self.observed.append(event['id'])
+
+    store, clock = file_backed_store, [100.]
+    account = store.accounts.upsert_account('Main', None, True)
+    app = create_app(store, lambda: {account: FakeClient()},
+                     now_fn=lambda: clock[0], background_work=False)
+    with TestClient(app, base_url='http://localhost') as http:
+        for index in range(3):
+            clock[0] = 100. + index * 10
+            identity = offer(store, identity=f'menu{index}', now=clock[0])
+            eventually(lambda: choices.opportunity(store, identity) is not None)
+            for kind in ('visible', 'choice'):
+                clock[0] += 1
+                respond(http, identity, 'a', kind)
+        eventually(lambda: not store.choice_capture.pending())
+        clock[0] = 130.
+        phases = [scheduled_daily(app, monkeypatch)]
+        first = store.rec_proposals.get_proposals('choice_daily')
+        record_property('first_scheduled_phases', phases)
+        record_property('first_saved_daily', first)
+        record_property('scheduled_log', caplog.text)
+        assert phases[0]['publication_roles'] and all(role == 0 for role in phases[0]['publication_roles'])
+        assert first and first['at'] == 130.
+        evaluation = first['evaluation']
+        assert evaluation['formats']['albums']['scored'] == 3
+        assert evaluation['formats']['albums']['episode_days'] == 1
+        assert evaluation['formats']['albums']['interval95'] is None
+        assert len(store.rec_ledger.evidence().records('report')) == 1
+        candidate = Candidate()
+        app.state.ctx.work.run_worker('choices', choices.replay, store, 130., candidate)
+        assert candidate.predictions[0] == []
+        assert candidate.predictions[1] == ['menu0:visible:a', 'menu0:choice:a']
+        clock[0] = 130. + 86399
+        assert not choices.daily_due(store, clock[0])
+        phases.append(scheduled_daily(app, monkeypatch))
+        assert store.rec_proposals.get_proposals('choice_daily') == first
+        assert phases[-1]['publication_roles'] == []
+        assert len(store.rec_ledger.evidence().records('report')) == 1
+        clock[0] += 1
+        assert choices.daily_due(store, clock[0])
+        phases.append(scheduled_daily(app, monkeypatch))
+        second = store.rec_proposals.get_proposals('choice_daily')
+        assert phases[-1]['publication_roles'] and all(role == 0 for role in phases[-1]['publication_roles'])
+        assert second['at'] == clock[0]
+        assert second['evaluation']['source_ids'] == evaluation['source_ids']
+        assert len(store.rec_ledger.evidence().records('report')) == 2
+        record_property('first_daily', first)
+        record_property('next_daily', second)
+        record_property('predictions_before_observing', candidate.predictions)
+        record_property('scheduled_phases', phases)
+    reopened = Store.open_current(store._db_path)
+    try:
+        assert reopened.rec_proposals.get_proposals('choice_daily') == second
+        assert reopened.rec_proposals.report_checkpoint('choice_daily')['at'] == clock[0]
+        assert not choices.daily_due(reopened, clock[0] + 86399)
+        assert choices.daily_due(reopened, clock[0] + 86400)
+    finally:
+        reopened.conn.close()
+
+
+def test_scheduled_daily_maintenance_retains_prepared_context_and_retires_orphan(
+        file_backed_store, monkeypatch, record_property, caplog):
+    store, clock = file_backed_store, [1_800_000_000.]
+    account = store.accounts.upsert_account('Main', None, True)
+    context = {'at': 100, 'layers': {'saved': {'centroids': [[1, 0]]}},
+               'policy': {'version': 1, 'basis': 'x' * 70000}}
+    reference = choices.freeze_context(store, context)
+    orphan = choices.freeze_context(store, {'at': 99, 'policy': {'basis': 'orphan' * 12000}})
+    assert set(reference) == {'artifact'}
+    store.rec_proposals.put_proposals('album_prepared', {'context': reference}, 100)
+    app = create_app(store, lambda: {account: FakeClient()},
+                     now_fn=lambda: clock[0], background_work=False)
+    with TestClient(app, base_url='http://localhost'):
+        phases = scheduled_daily(app, monkeypatch)
+        record_property('first_scheduled_phases', phases)
+        record_property('first_saved_daily', store.rec_proposals.get_proposals('choice_daily'))
+        record_property('scheduled_log', caplog.text)
+        maintenance = store.evidence_files.maintenance_state()
+        record_property('maintenance_state', maintenance)
+        assert maintenance['pending'] == 0 and maintenance['phase'] == 'inventory'
+        assert choices.resolve_context(store, reference) == context
+        assert store.rec_ledger.evidence().get('artifact', orphan['artifact']) is None
+        changed = choices.freeze_context(store, {**context, 'at': 101})
+        assert changed != reference
+        assert len(store.rec_ledger.evidence().records('artifact')) == 3
+        radio = {'tuning': {'theme': .5}}
+        identity = choices.issue(store, 'radio', [{'id': 'branch', 'score': 1}], 101,
+            context={**reference, 'radio': radio})
+        eventually(lambda: not store.choice_capture.pending())
+        saved = store.rec_ledger.evidence().get('opportunity', identity)
+        assert saved is not None
+        resolved = choices.resolve_context(store, {'artifact': saved['context']})
+        assert resolved == {**context, 'radio': radio}
+        record_property('prepared_context_reference', reference)
+        record_property('removed_orphan_reference', orphan)
+        record_property('saved_menu', saved)
+        record_property('scheduled_phases', phases)
+    reopened = Store.open_current(store._db_path)
+    try:
+        assert choices.resolve_context(reopened, reference) == context
+        assert reopened.rec_ledger.evidence().get('opportunity', identity) == saved
+        assert choices.resolve_context(reopened, {'artifact': saved['context']}) == resolved
+    finally:
+        reopened.conn.close()
+
+
 def test_home_http_learning_keeps_original_album_features_across_restart_and_correction(
         file_backed_store, monkeypatch, record_property):
     store, clock = file_backed_store, [1000.]
@@ -374,3 +560,97 @@ def test_second_store_responses_refresh_retained_learning_without_losing_past_tr
             record_property('notification_scope', 'Controlled owner wake after a standalone Store append; real journal projection, no manual drain')
     finally:
         second.conn.close()
+
+
+def test_scheduled_mode_change_refresh_keeps_original_genre_choice_and_downstream_credit(
+        file_backed_store, monkeypatch, record_property):
+    store, clock = file_backed_store, [100.]
+    monkeypatch.setattr(updatecheck, 'is_dev_install', lambda: True)
+    account = store.accounts.upsert_account('Main', None, True)
+    modes(store)
+    opportunity = menu(store)
+    app = create_app(store, lambda: {account: FakeClient()},
+                     now_fn=lambda: clock[0], background_work=False)
+    with TestClient(app, base_url='http://localhost') as http:
+        for option in ('one', 'two'):
+            clock[0] += 1
+            respond(http, opportunity, option, 'visible')
+        clock[0] += 1
+        respond(http, opportunity, 'one', 'choice')
+        eventually(lambda: not store.choice_capture.pending())
+        original_offer = choices.opportunity(store, opportunity)
+        original_events = store.rec_ledger.evidence().records('response')
+        clock[0] += 1
+        before, before_phases = scheduled_home(app, monkeypatch)
+        downstream_before = mode_eval.mode_bandit_stats(store, now=clock[0])
+        assert downstream_before[1] == (.25, .25)
+        assert {row['mode_id']: (row['positive'], row['negative'])
+                for row in before['bandit']['rows']} == {1: (.25, 0), 2: (0, .25)}
+
+        app.state.ctx.work.command(modes, store, flipped=True)
+        clock[0] += 1
+        after, after_phases = scheduled_home(app, monkeypatch)
+        assert after['bandit']['generation'] != before['bandit']['generation']
+        assert after['refresh']['inputs'] != before['refresh']['inputs']
+        assert after['formats']['mixes']['choices'] == 1
+        assert choices.opportunity(store, opportunity) == original_offer
+        assert store.rec_ledger.evidence().records('response') == original_events
+        # Rotating vectors leaves the actual Jazz/House family memberships intact.
+        assert {row['mode_id']: (row['positive'], row['negative'])
+                for row in after['bandit']['rows']} == {1: (.25, 0), 2: (0, .25)}
+        assert mode_eval.mode_bandit_stats(store, now=clock[0]) == downstream_before
+        record_property('original_offer', original_offer)
+        record_property('original_events', original_events)
+        record_property('before_report', before)
+        record_property('after_report', after)
+        record_property('downstream_consumer', downstream_before)
+        record_property('phases', [before_phases, after_phases])
+
+
+def test_scheduled_album_budget_deferral_preserves_pool_context_mix_usage_and_live_cards(
+        file_backed_store, monkeypatch, record_property):
+    from tests.home_fixture_support import returning_listener
+    from tests.onboarding_support import publish_live_mix_inputs
+    from yt_playlist.core.activity import WorkBudgetExceeded
+    from yt_playlist.rec import album_choices
+
+    store, clock = file_backed_store, [1000.]
+    monkeypatch.setattr(updatecheck, 'is_dev_install', lambda: True)
+    account = store.accounts.upsert_account('Main', None, True)
+    returning_listener(store, 'mixes', now=clock[0])
+    tracks = publish_live_mix_inputs(store, now=clock[0])
+    prepared(store)
+    retained = store.rec_proposals.get_proposals(album_choices.SURFACE)
+    assert retained and retained['album_pool'] and retained['context']
+    budget_calls = []
+
+    def exhausted(*args, **kwargs):
+        budget_calls.append(store.conn.execute('PRAGMA query_only').fetchone()[0])
+        raise WorkBudgetExceeded('Controlled independent Album budget deferral')
+
+    monkeypatch.setattr(album_choices, 'prepare', exhausted)
+    app = create_app(store, lambda: {account: FakeClient()},
+                     now_fn=lambda: clock[0], background_work=False)
+    with TestClient(app, base_url='http://localhost') as http:
+        opportunity = choices.issue(store, 'mixes', [{'id': 'previous-mix'}],
+                                    990., context={}, opportunity_id='budget-mix-review')
+        assert choices.respond(store, opportunity, 'choice', 991., option_id='previous-mix')
+        assert choices.respond(store, opportunity, 'start', 992., option_id='previous-mix')
+        eventually(lambda: not store.choice_capture.pending())
+        report, phases = scheduled_home(app, monkeypatch)
+        assert budget_calls and all(value == 1 for value in budget_calls)
+        assert store.rec_proposals.get_proposals(album_choices.SURFACE) == retained
+        assert store.rec_proposals.choice_usage()['episodes']['mixes'] == 1
+        assert report['formats']['mixes']['choices'] == 1
+        assert report['formats']['mixes']['starts'] == 1
+        response = http.get('/home/cards')
+        assert response.status_code == 200
+        assert 'data-preparing="false"' in response.text
+        assert response.text.count('class="gen-card card"') == 4
+        assert all(f'"key": "{track["key"]}"' in response.text for track in tracks)
+        record_property('retained_album_pool_and_context', retained)
+        record_property('report', report)
+        record_property('phases', phases)
+        record_property('album_budget_query_only', budget_calls)
+        record_property('served_cards', response.text)
+        record_property('controlled', 'prepared pool and live ranks, choice/start inputs, clock and Album budget exception')

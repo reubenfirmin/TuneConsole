@@ -243,6 +243,28 @@ def test_prepared_navigation_rechecks_ownership_before_queueing(loop, interrupti
         assert not sent
 
 
+@pytest.mark.parametrize('kind', ['radio-session', 'playpause', 'next'])
+def test_one_way_controls_reject_an_older_explicit_intent_without_waiting(loop, kind):
+    bridge, frames, delivered = Bridge(), [], threading.Event()
+
+    async def send(frame):
+        frames.append(frame)
+        delivered.set()
+
+    bridge.connect(send, loop)
+    older = bridge.begin_playback_intent()
+    current = bridge.begin_playback_intent()
+    frame = dict(type=kind, videoId='song')
+    assert bridge.send_control(frame, intent=older) is False
+    assert not frames and not bridge._pending
+    assert bridge.send_control(frame, intent=current) is True
+    assert delivered.wait(2)
+    assert frames == [frame] and 'id' not in frames[0] and not bridge._pending
+    # Only a new navigate command advances the intent, not a publication or
+    # ordinary control belonging to the existing explicit action.
+    assert bridge.current_playback_intent() == current
+
+
 def test_generated_playlist_handoff_expires_and_paused_player_keeps_its_playlist(loop, monkeypatch):
     from yt_playlist.core import bridge as bridge_module
 
@@ -267,22 +289,19 @@ def test_generated_playlist_handoff_expires_and_paused_player_keeps_its_playlist
     assert not playback_playlists(bridge)
 
 
-def test_new_connection_cannot_dispatch_a_bound_skip_using_an_old_workers_capability(loop):
-    bridge, sent = Bridge(), []
+def test_new_connection_dispatches_guarded_next_without_a_capability_or_reply(loop):
+    bridge, sent, delivered = Bridge(), [], threading.Event()
 
     async def send(frame):
         sent.append(frame)
-        bridge.resolve(frame['id'], 200, '{"ok":true}')
+        delivered.set()
 
     bridge.connect(send, loop)
-    bridge.account_bound_next = True
     bridge.connect(send, loop)
-    with pytest.raises(BridgeError, match='extension') as error:
-        asyncio.run(bridge.request_control({'type': 'next', 'videoId': 'song', 'brandId': ''}))
-    assert error.value.outcome == 'not-dispatched' and not sent and not bridge._pending
-    bridge.account_bound_next = True
-    assert asyncio.run(bridge.request_control({'type': 'next', 'videoId': 'song', 'brandId': ''}))[0] == 200
-    assert len(sent) == 1 and sent[0]['brandId'] == ''
+    frame = {'type': 'next', 'videoId': 'song', 'brandId': ''}
+    assert bridge.send_control(frame)
+    assert delivered.wait(2)
+    assert sent == [frame] and not bridge._pending
 
 
 def test_disconnect_fails_pending(loop):

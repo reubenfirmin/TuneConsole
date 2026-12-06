@@ -218,9 +218,13 @@ def app_for(store, clients):
     return create_app(store, lambda: clients, now_fn=lambda: 1000., background_work=False)
 
 
-def wait_for_projection(read, expected):
+def wait_for_projection(read, expected, store=None):
+    """Run the observation worker's turns (the app here has no background jobs) until the read matches."""
+    from yt_playlist.core import playback_feedback
     deadline = time.monotonic() + 5
     while True:
+        if store is not None:
+            playback_feedback.drain(store)
         result = read()
         if result == expected or time.monotonic() >= deadline:
             assert result == expected
@@ -301,8 +305,8 @@ def test_search_save_reconciliation_keeps_the_original_choice_after_restart(stor
         checking = {**intent, 'check': True, 'action_id': str(uuid4())}
         assert client.post('/search/songs/save', json=checking).json()['state'] == 'saved'
         assert client.post('/search/songs/save', json=checking).json()['state'] == 'saved'
-        report = choice_evidence.compile_report(store, 1001)
-        assert report['intent']['rows']['search'] == dict(chosen=1, played=0, liked=0)
+        wait_for_projection(lambda: choice_evidence.compile_report(store, 1001)['intent']['rows']['search'],
+                            dict(chosen=1, played=0, liked=0), store)
         offer = next(row for row in store.rec_ledger.evidence().records('opportunity') if row['format'] == 'search')
         assert offer['id'] == 'search:' + original
     assert len(fake.writes) == 1
@@ -831,7 +835,7 @@ def test_liking_still_admits_a_song_through_liked_music(store):
             'title': 'A favorite song', 'artist': 'Favorite artist',
             'identity_key': store.tracks.identity_key_for_video('exact-song')})
         wait_for_projection(lambda: [row['video_id'] for row in store.charts.playlist_tracks_detail(liked)],
-                            ['exact-song'])
+                            ['exact-song'], store)
         assert store.tracks.library_identity_key_for_video('exact-song')
         assert store.tracks.item_rating(account, 'exact-song')['status'] == 'LIKE'
         assert client.get('/search/catalog?q=favorite').json()['songs'][0]['owned'] is True

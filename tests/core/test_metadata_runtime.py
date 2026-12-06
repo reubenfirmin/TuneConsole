@@ -196,7 +196,7 @@ def test_manual_null_blank_reset_and_rollback_orphan(runtime_store):
     assert decisions[-1]['withdrawn']
     assert [tuple(row) for row in store.conn.execute("SELECT operation,value FROM recording_metadata_history "
         "WHERE entry_id=? AND field='bpm' ORDER BY id", (track,))] == [
-        ('select', 120), ('edit', None), ('select', 135), ('edit', ''), ('reset', 135)]
+        ('edit', None), ('select', 135), ('edit', ''), ('reset', 135)]
 
 
 def test_old_provider_answer_and_model_inputs_survive_collection(runtime_store):

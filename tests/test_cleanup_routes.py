@@ -145,6 +145,8 @@ def test_inline_dupe_delete_refreshes_cached_cleanup_summary(store, monkeypatch,
     assert r.status_code == 200 and r.json()["ok"] is True
     assert store.rec_proposals.get_proposals(CLEANUP_SURFACE)["count"] == 0      # survivor is no longer a dupe
     assert client.deleted == ["DEL"] and store.playlists.get_playlist(dele) is None
+    assert store.playlists.get_playlist(keep) is not None
+    assert store.playlists.get_playlist_track_ids(keep) == t
 
 
 def test_delete_empty_refreshes_cached_cleanup_summary(store, monkeypatch, tmp_path):
@@ -192,7 +194,9 @@ def test_delete_empty_failed_read_keeps_row_and_cleanup_summary(store, monkeypat
     c = _client(store, lambda: {iid: client})
     r = c.post("/playlist/delete-empty", data={"playlist": empty})
     assert r.status_code == 503 and r.headers["hx-reswap"] == "none" and r.content == b''
-    assert str(failure) in caplog.text
+    diagnostic = ('YouTube Music response could not be read'
+                  if isinstance(failure, KeyError) else str(failure))
+    assert diagnostic in caplog.text
     assert client.deleted == [] and store.playlists.get_playlist(empty) is not None
     assert store.rec_proposals.get_proposals(CLEANUP_SURFACE) == summary
     assert store.actions.get_actions() == []

@@ -22,6 +22,26 @@ STUB_AUTH = {
 
 
 class BridgeClient(YTMusic):
+    def ensure_playlist_items(self, playlist_id, items):
+        """Give the browser a membership requirement; never wait for YouTube."""
+        self._session._bridge.send_control({
+            'type': 'ensure-playlist-items', 'playlist': playlist_id,
+            'context': self.context['context'], 'items': items,
+        })
+
+    def rate_song(self, videoId, rating='INDIFFERENT'):
+        """Give the browser a desired YouTube rating; never wait for YouTube."""
+        if rating not in {'LIKE', 'DISLIKE', 'INDIFFERENT'}:
+            raise ValueError(f'Unsupported rating: {rating}')
+        self._session._bridge.send_control({
+            'type': 'rate-song', 'videoId': videoId, 'rating': rating,
+            'context': self.context['context'],
+        })
+
+    def delete_playlist(self, playlistId):
+        self.ensure_playlist_items(playlistId, [])
+        return super().delete_playlist(playlistId)
+
     def remove_playlist_items(self, playlistId, videos):
         # Callers may normalize videoId to the saved identity for membership
         # comparison. A substituted occurrence must still be removed using the

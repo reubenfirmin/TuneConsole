@@ -555,6 +555,19 @@ class PlaylistRepo(Repo):
             JOIN recordings effective ON effective.id={resolved_recording_id_sql('source')}
             WHERE i.playlist_id=? ORDER BY i.position
         ''', (playlist_id,))]
+        videos = {}
+        recordings = set(item['recording_id'] for item in entries)
+        if recordings:
+            for source in self.conn.execute(f'''
+                SELECT COALESCE(r.redirect_recording_id,r.id) AS recording_id,s.video_id
+                  FROM track_sources s JOIN recordings r ON r.id=s.recording_id
+                 WHERE s.source_type='youtube' AND s.video_id IS NOT NULL
+                   AND COALESCE(r.redirect_recording_id,r.id) IN ({','.join('?' for _ in recordings)})
+                 ORDER BY s.id
+            ''', tuple(recordings)):
+                videos.setdefault(source['recording_id'], []).append(source['video_id'])
+        for item in entries:
+            item['youtube_ids'] = videos.get(item['recording_id'], [])
         members = MusicAPIRepo(self._store).member_sources('playlist', playlist_id) if row['on_air'] else []
         return {**dict(row), 'entries': entries, 'on_air_members': members}
 
@@ -579,20 +592,6 @@ class PlaylistRepo(Repo):
             changed = self.conn.execute('''
                 UPDATE playlists SET mirror_attempt=? WHERE id=? AND is_current=1 AND local_revision=?
             ''', (json.dumps(attempt) if attempt is not None else None, playlist_id, revision))
-            return changed.rowcount == 1
-
-    @finalizer
-    @synchronized
-    def record_mirror_append(self, playlist_id, marker, counts):
-        # A local edit during the network call does not undo an accepted append.
-        # Retain its progress on the same attempt even when the revision advanced.
-        with self.conn.atomic():
-            changed = self.conn.execute('''
-                UPDATE playlists SET mirror_attempt=json_set(mirror_attempt,'$.appended',json(?))
-                WHERE id=? AND is_current=1
-                  AND json_extract(mirror_attempt,'$.kind')='update'
-                  AND json_extract(mirror_attempt,'$.marker')=?
-            ''', (json.dumps(counts), playlist_id, marker))
             return changed.rowcount == 1
 
     @finalizer
@@ -641,20 +640,6 @@ class PlaylistRepo(Repo):
                 return False
             attempt = json.loads(row[0]) if row[0] else None
             if attempt_marker is not None and (attempt is None or attempt.get('marker') != attempt_marker):
-                return False
-            self.conn.execute('UPDATE playlists SET mirror_baseline=?,mirror_attempt=NULL WHERE id=?',
-                              (json.dumps(baseline), playlist_id))
-            return True
-
-    @finalizer
-    @synchronized
-    def advance_mirror_baseline(self, playlist_id, current_revision, baseline, marker):
-        """A completed older write is observed without clearing a newer local edit."""
-        with self.conn.atomic():
-            row = self.conn.execute('SELECT mirror_attempt FROM playlists WHERE id=? AND is_current=1 '
-                                    'AND local_revision=?', (playlist_id, current_revision)).fetchone()
-            attempt = json.loads(row[0]) if row and row[0] else None
-            if attempt is None or attempt.get('marker') != marker:
                 return False
             self.conn.execute('UPDATE playlists SET mirror_baseline=?,mirror_attempt=NULL WHERE id=?',
                               (json.dumps(baseline), playlist_id))
@@ -841,82 +826,6 @@ class PlaylistRepo(Repo):
         return self.conn.execute('SELECT COUNT(*) FROM active_playlists WHERE substr(title,1,length(?))=?',
                                  (prefix, prefix)).fetchone()[0]
 
-    @synchronized
-    def publish_radio_destination(self, account, remote, title, group, videos, digest, thumbnail, description, now):
-        """Install the initial mirror inside the caller's publication transaction."""
-        if not self.conn.in_transaction:
-            raise RuntimeError('Radio publication requires a transaction')
-        scope = resolve(self.conn, remote, account)
-        if scope != remote or remote in ('LM', 'SE') or remote.startswith('@'):
-            raise ValueError('Expected a newly created provider playlist')
-        self.conn.execute(
-            "INSERT INTO playlist_scopes(id,provider_playlist_id,kind,origin,adopted,provenance_description,group_name) "
-            "VALUES (?,?,'shared','tuneconsole',0,?,?) ON CONFLICT(id) DO UPDATE SET origin='tuneconsole', "
-            "adopted=CASE WHEN playlist_scopes.origin='tuneconsole' THEN playlist_scopes.adopted ELSE 0 END, "
-            "provenance_description=COALESCE(playlist_scopes.provenance_description,excluded.provenance_description), "
-            "group_name=COALESCE(playlist_scopes.group_name,excluded.group_name)",
-            (scope, remote, description, group))
-        current = self.conn.execute(
-            'SELECT id,content_hash,last_changed FROM active_playlists WHERE account_id=? AND provider_playlist_id=?',
-            (account, remote)).fetchone()
-        pid = self._upsert_playlist(account, remote, title, len(videos), digest, now, thumbnail, created_at=now,
-                                    scope=scope, current=current)
-        if current is not None:
-            self.conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (pid,))
-        self._insert_video_items(pid, videos)
-        return pid, scope
-
-    @synchronized
-    def attach_radio_launch(self, playlist_id, account, remote, group, marker, post, now):
-        """Attach a proved Radio create to its already saved local order."""
-        if not self.conn.in_transaction:
-            raise RuntimeError('Radio launch attachment requires a transaction')
-        row = self.conn.execute('''
-            SELECT p.id,p.title,p.local_revision,p.mirror_attempt,p.mirror_baseline,p.playlist_scope_id,
-                   s.provider_playlist_id
-            FROM playlists p JOIN playlist_scopes s ON s.id=p.playlist_scope_id
-            WHERE p.id=? AND p.account_id=? AND p.is_current=1 AND s.kind='app'
-        ''', (playlist_id, account)).fetchone()
-        if row is None or row['provider_playlist_id'] not in (None, remote):
-            raise ValueError('Radio local playlist changed before attachment')
-        attempt = json.loads(row['mirror_attempt']) if row['mirror_attempt'] else None
-        if attempt is not None and (attempt.get('kind') != 'radio_launch' or attempt.get('marker') != marker):
-            raise ValueError('Radio launch belongs to another mirror attempt')
-        if post is not None:
-            if (len(post['videos']) != len(post['handles']) or post.get('title') not in (None, row['title'])
-                    or post.get('description') is not None and marker not in post['description']):
-                raise ValueError('Radio readback does not prove this local playlist')
-            entries = list(self.conn.execute('''
-                SELECT i.id,s.video_id FROM playlist_items i JOIN track_sources s ON s.id=i.track_source_id
-                WHERE i.playlist_id=? ORDER BY i.position
-            ''', (playlist_id,)))
-            remaining = iter(entries)
-            matched = []
-            for video, handle in zip(post['videos'], post['handles']):
-                entry = next((item for item in remaining if item['video_id'] == video), None)
-                if entry is None:
-                    raise ValueError('Radio readback is outside the selected local order')
-                matched.append({'local_id': entry['id'], 'video_id': video, 'handle': handle})
-            baseline = {'title': row['title'], 'items': matched,
-                        # The launch owns its original selection. A user edit
-                        # made during provider creation must stay distinguishable
-                        # from Radio's subsequent confirmed queue publications.
-                        'local_revision': attempt['local_revision'] if attempt else row['local_revision'],
-                        'confirmed_at': now}
-        else:
-            baseline = None
-        self.conn.execute('''
-            UPDATE playlist_scopes SET provider_playlist_id=?,origin='tuneconsole',adopted=0,
-                provenance_description=?,group_name=? WHERE id=?
-        ''', (remote, post.get('description') if post else marker, group, row['playlist_scope_id']))
-        if baseline is not None:
-            self.conn.execute('UPDATE playlists SET mirror_baseline=?,mirror_attempt=NULL WHERE id=?',
-                              (json.dumps(baseline), playlist_id))
-        # Undo targets use a provider scope so their account and remote identity
-        # satisfy the action journal's target constraint. Radio's checkpoint
-        # resolves back to this playlist's app scope through its local id.
-        return playlist_id, ensure(self.conn, remote)
-
     def _insert_video_items(self, playlist_id, videos, start=0):
         self.conn.execute('''INSERT INTO playlist_items(playlist_id,track_source_id,position)
             SELECT ?,(SELECT id FROM track_sources WHERE video_id=v.value),?+v.key
@@ -1089,6 +998,9 @@ class PlaylistRepo(Repo):
                 self.conn.execute(
                     "DELETE FROM playlist_items WHERE playlist_id=? "
                     "AND track_source_id=(SELECT id FROM track_sources WHERE video_id=?)", (lm_id, video_id))
+            self.conn.execute(
+                "UPDATE main.playlists SET track_count=("
+                "SELECT COUNT(*) FROM playlist_items WHERE playlist_id=?) WHERE id=?", (lm_id, lm_id))
 
     @snapshot_read
     def get_playlist_track_ids(self, playlist_id) -> list:
@@ -1157,14 +1069,10 @@ class PlaylistRepo(Repo):
                          r["last_seen"], r["last_changed"], r["thumbnail"], r["created_at"],
                          r["created_at_source"], r["playlist_scope_id"], bool(r["edit_undo"])) for r in rows]
 
-    @synchronized
-    def get_playlist_thumbnails(self) -> dict[int, str | None]:
-        """Covers for the playlist list, falling back to the first song with artwork."""
-        rows = self.conn.execute(
-            f"SELECT p.id, COALESCE(NULLIF(p.thumbnail, ''), {_FIRST_TRACK_THUMBNAIL}) "
-            "AS thumbnail FROM active_playlists p"
-        ).fetchall()
-        return {r["id"]: r["thumbnail"] for r in rows}
+    @snapshot_read
+    def listing_rows(self, *, gap_seconds, playlist_ids=None):
+        from yt_playlist.repos.library_pages import playlist_rows
+        return playlist_rows(self.conn, gap_seconds=gap_seconds, playlist_ids=playlist_ids)
 
     @synchronized
     def ensure_playlist_thumbnail(self, playlist_id) -> None:
@@ -1208,6 +1116,21 @@ class PlaylistRepo(Repo):
             "SELECT id FROM active_playlists WHERE account_id=? AND provider_playlist_id=?",
             (account_id, provider_playlist_id)).fetchone()
         return self.get_playlist(row[0]) if row else None
+
+    @snapshot_read
+    def playback_context_playlist(self, account_id, reference):
+        """Resolve an extension's candidate context in its observed account."""
+        row = self.conn.execute('''
+            SELECT p.id FROM active_playlists p
+            WHERE (p.playlist_scope_id=? OR p.provider_playlist_id=?)
+              AND (p.account_id=? OR (p.account_id IS NULL AND p.playlist_scope_id LIKE '@playlist:%'))
+            ORDER BY p.account_id IS NULL,p.id LIMIT 1
+        ''', (reference, reference, account_id)).fetchone()
+        return self.get_playlist(row[0]) if row else None
+
+    def playback_context_entries(self, playlist_id):
+        from yt_playlist.library.playback_context import member_rows
+        return member_rows(MusicAPIRepo(self._store).member_sources('playlist', playlist_id))
 
     @synchronized
     def get_playlist_track_keys(self, playlist_id) -> set[str]:

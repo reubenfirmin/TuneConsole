@@ -7,7 +7,7 @@
 (() => {
   const SENSOR_VERSION = 4;
   const MIN_SENSOR_REVISION = 8;
-  const RECEIVER_REVISION = 31;
+  const RECEIVER_REVISION = 32;
   const previous = window.__tcBridgeLoaded;
   if (Number.isSafeInteger(previous?.revision) && previous.revision >= RECEIVER_REVISION && !previous.stopped) return;
   // A legacy boolean guard owns anonymous listeners that cannot be removed safely. Let the
@@ -19,6 +19,9 @@
   const playbackId = /[?&]tcPlayback=([0-9a-f]{32})(?:[&#]|$)/.exec(navigationUrl)?.[1];
   const cleanups = [];
   const receiver = window.__tcBridgeLoaded = {revision: RECEIVER_REVISION, stopped: false,
+    documentToken: previous?.documentToken || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    nextIntent: previous?.nextIntent || null,
+    seekIntent: previous?.seekIntent || null,
     get checkingPlaybackAudio() { return !!stopPlaybackMeter; },
     stop() {
       if (receiver.stopped) return;
@@ -239,6 +242,22 @@
     catch (e) { finish(null); }
   };
 
+  const retainedCommand = (slot, msg, reply) => {
+    const id = typeof msg.intentId === 'string' && msg.intentId.length <= 128 ? msg.intentId : null;
+    if (!id) return {finish: reply, retry() {}};
+    const previous = receiver[slot];
+    if (previous?.id === id) {
+      if (previous.result) reply(previous.result);
+      else previous.replies.push(reply);
+      return null;
+    }
+    const job = receiver[slot] = {id, replies: [reply], result: null};
+    return {
+      finish(result) { job.result = result; job.replies.splice(0).forEach(send => send(result)); },
+      retry() { if (receiver[slot] === job) receiver[slot] = null; },
+    };
+  };
+
   const controlPlayback = async (msg, nativeStart = null) => {
     const serial = ++playbackCommandSerial;
     stopPlaybackMeter?.();
@@ -248,10 +267,12 @@
     if (!["toggle", "play", "pause", "seek"].includes(action)) return {ok: false, error: "Invalid playback action"};
     const before = msg.videoId || msg.resumeOnly ? await sample() : null;
     const matches = snapshot => snapshot?.videoId === msg.videoId &&
+      (msg.brandId === undefined || snapshot.brandKnown === true && snapshot.brandId === msg.brandId) &&
       (!msg.playlist || snapshot.playlist === msg.playlist) &&
       (msg.queueIndex === undefined || snapshot.queueItem?.index === msg.queueIndex);
     if ((msg.videoId || msg.resumeOnly) && (!msg.videoId || !matches(before)))
-      return {ok: false, error: "The playing song changed. Try again."};
+      return {ok: false, stale: !!before?.videoId && before.brandKnown === true,
+        error: "The playing song changed. Try again."};
     const needsAudio = action === "play" && !!msg.videoId;
     if (needsAudio && before.bindingConflict)
       return {ok: false, error: "The native queue and media do not match"};
@@ -266,12 +287,12 @@
       const deadline = performance.now() + 2000;
       while (current() && nativeVideo() === video && performance.now() < deadline) {
         const snapshot = await sample();
-        if (!current() || !matches(snapshot) || !matchesPlayback(snapshot, before)) return {ok: false};
+        if (!current() || !matches(snapshot) || !matchesPlayback(snapshot, before)) return {ok: false, attempted: true};
         if (!video.seeking && Math.abs(video.currentTime - target) < 1)
-          return {ok: true, videoId: msg.videoId, position: video.currentTime};
+          return {ok: true, attempted: true, videoId: msg.videoId, position: video.currentTime};
         await new Promise(resolve => setTimeout(resolve, 25));
       }
-      return {ok: false};
+      return {ok: false, attempted: true};
     }
     if (nativeStart && (video !== nativeStart || video.paused))
       return {ok: false, error: "Native playback did not continue"};
@@ -348,14 +369,15 @@
   document.addEventListener("play", onNativePlay, true);
   cleanups.push(() => document.removeEventListener("play", onNativePlay, true));
 
-  const confirmNext = (videoId, sendResponse, deadline = Date.now() + 2500) => {
+  const confirmNext = (videoId, sendResponse, deadline = Date.now() + 2500, before = null) => {
     probePlayer(current => {
-      if (current?.videoId && current.videoId !== videoId) {
+      if (current?.videoId && (current.videoId !== videoId || before &&
+          (current.playlist !== before.playlist || current.queueItem?.index !== before.queueItem?.index))) {
         sendResponse({ok: true});
       } else if (Date.now() >= deadline) {
         sendResponse({ok: false, error: "The native skip did not advance playback."});
       } else {
-        setTimeout(() => confirmNext(videoId, sendResponse, deadline), 100);
+        setTimeout(() => confirmNext(videoId, sendResponse, deadline, before), 100);
       }
     });
   };
@@ -507,7 +529,7 @@
   const sensorStatus = np => {
     const v = nativeVideo();
     return { ok: true, hasVideo: !!v, paused: !!(v && v.paused), url: location.href,
-      receiverRevision: RECEIVER_REVISION, mainRevision,
+      receiverRevision: RECEIVER_REVISION, documentToken: receiver.documentToken, mainRevision,
       mainVersion: mainFrameAt === null ? null : SENSOR_VERSION,
       mainAgeMs: mainFrameAt === null ? null : Math.max(0, Date.now() - mainFrameAt),
       capture: captureStatus(np) };
@@ -577,27 +599,55 @@
       return true;
     }
     if (msg.type === "next") {
+      // One retained worker intent may arrive again after a lost reply or worker
+      // suspension. Keep its execution in this document, beside the native click,
+      // so an uncertain response can never turn one request into two advances.
+      const command = retainedCommand('nextIntent', msg, sendResponse);
+      if (!command) return true;
+      const {finish} = command;
       probePlayer(snapshot => {
         try {
+          if (!snapshot?.videoId || msg.brandId !== undefined && !snapshot.brandKnown) {
+            command.retry();
+            finish({ok: false});
+            return;
+          }
           if (msg.brandId !== undefined && (!snapshot?.brandKnown || snapshot.brandId !== msg.brandId)) {
-            sendResponse({ok: false, error: "Player account is unavailable or different"});
+            finish({ok: false, stale: true, error: "Player account is unavailable or different"});
             return;
           }
           if ((msg.playlist !== undefined && snapshot?.playlist !== msg.playlist) ||
               (msg.queueIndex !== undefined && snapshot?.queueItem?.index !== msg.queueIndex)) {
-            sendResponse({ok: false});
+            finish({ok: false, stale: true});
             return;
           }
           const result = clickNext(msg.videoId, snapshot, msg.ratingAdvance === true);
-          if (result.ok) confirmNext(msg.videoId, sendResponse);
-          else sendResponse(result);
+          if (result.ok) confirmNext(msg.videoId, outcome => finish({...outcome, attempted: true}),
+            Date.now() + 2500, snapshot);
+          else {
+            // A missing button is safe to retry. A different song is a stale
+            // occurrence and must not become a command for that new song.
+            if (snapshot?.videoId === msg.videoId) command.retry();
+            finish({...result, stale: !!snapshot?.videoId && snapshot.videoId !== msg.videoId});
+          }
         }
-        catch (e) { sendResponse({ok: false, error: String(e)}); }
+        catch (e) { finish({ok: false, attempted: true, error: String(e)}); }
       });
       return true;
     }
     if (msg.type === "playpause" || msg.type === "player-control") {
       if (msg.confirm) {
+        if (msg.action === 'seek') {
+          // Absolute seeking is also one operation: replaying it after a lost
+          // reply would repeatedly rewind an otherwise progressing song.
+          const command = retainedCommand('seekIntent', msg, sendResponse);
+          if (!command) return true;
+          controlPlayback(msg).then(result => {
+            if (!result.attempted && !result.stale) command.retry();
+            command.finish(result);
+          }, () => command.finish({ok: false, attempted: true}));
+          return true;
+        }
         controlPlayback(msg).then(sendResponse, error => sendResponse({ok: false, error: String(error)}));
         return true;
       }
@@ -669,6 +719,8 @@
       try {
         const resp = await fetch(msg.url, {
           method: msg.method,
+          ...(Number.isInteger(msg.timeoutMs) && msg.timeoutMs > 0
+            ? {signal: AbortSignal.timeout(Math.min(msg.timeoutMs, 30000))} : {}),
           credentials: "include",
           headers: {
             "Content-Type": "application/json",

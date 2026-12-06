@@ -36,8 +36,14 @@
           : expected.recordingId ? state?.entry.recordingId === expected.recordingId
           : state?.entry.source === expected.source &&
             (expected.source === 'local' ? state.entry.mediaUrl === expected.mediaUrl : state.entry.videoId === expected.videoId));
-        if (status !== 'busy' && matches && !state.starting && !state.failed && !state.paused) {
-          status = 'playing';
+        // YouTube Play returns after dispatch. Its independent observation
+        // may arrive later. Report dispatch separately from actual playback;
+        // local playback still starts before returning, including its confirmed
+        // handoff from every Music tab.
+        const dispatched = state?.entry.source === 'youtube' && state.starting && !state.pauseRequested;
+        if (status !== 'busy' && matches && !state.failed) {
+          if (dispatched) status = 'dispatched';
+          else if (!state.starting && !state.paused) status = 'playing';
         }
       } catch (error) {
         console.debug('Local client playback was not confirmed', error);

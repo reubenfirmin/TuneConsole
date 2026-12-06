@@ -4,18 +4,13 @@ from contextlib import contextmanager
 from yt_playlist.repos import paid_description_access
 from yt_playlist.repos import runtime_metadata_choices
 from yt_playlist.core.db_writes import atomic_write, reserved_write
-from yt_playlist.core.worker_coordinator import finalize
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from .base import Repo, synchronized
 from . import metadata_file_writes
+from .sqlite_lifecycle import incremental_vacuum
 
 RELATIONS = {
-    # Policy archives were retired with their SQL owners. Existing files are
-    # ordinary unowned collection candidates after the upgrade completes.
-    'policies': (),
-    'policy-history': (),
     'descriptions': (('album_description_requests', 'evidence_filename'),),
-    'archives': (),
-    'legacy-journals': (),
 }
 
 
@@ -31,9 +26,6 @@ class ManagedFileRetentionRepo(Repo):
     def required(self, domain, path, owner=None):
         if domain == 'metadata-runtime':
             return self._metadata_required(owner)
-        if domain == 'metadata-deliveries':
-            # Converted delivery files have no SQL owner after the cutover.
-            return False
         if domain == 'samples':
             return self.conn.execute("SELECT 1 FROM sample_attributes WHERE filename=? AND file_status='ready' LIMIT 1",
                                      (str(path),)).fetchone() is not None
@@ -41,7 +33,7 @@ class ManagedFileRetentionRepo(Repo):
             return True
         return any(self.conn.execute(f'SELECT 1 FROM {table} WHERE {column}=? LIMIT 1',
                     (str(path),)).fetchone() is not None
-                   for table, column in RELATIONS[domain])
+                   for table, column in RELATIONS.get(domain, ()))
 
     def _metadata_required(self, owner):
         if owner is None:
@@ -60,6 +52,68 @@ class ManagedFileRetentionRepo(Repo):
             row = self.conn.execute(f'SELECT revision FROM {table} WHERE {key}=?', keys).fetchone()
         return row is not None and (1 <= revision <= row[0] if kind == 'choices' else row[0] == revision)
 
+    @synchronized
+    def delete_metadata_receipt(self, identity):
+        with self.conn.atomic():
+            return metadata_file_writes.delete_unselected(self.conn, (identity,))
+
+    @synchronized
+    def unselected_evidence_receipts(self, *, limit=256):
+        return [(row[0], row[1]) for row in self.conn.execute(
+            "SELECT file_address,owner_id->>0 FROM collection_file_writes "
+            "WHERE kind='listening-evidence' AND selected=0 AND file_status='ready' ORDER BY id LIMIT ?",
+            (limit,))]
+
+    @finalizer
+    @synchronized
+    def delete_evidence_receipts(self, identities):
+        ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+        if not ids:
+            return 0
+        removed = 0
+        with self.conn.atomic():
+            for start in range(0, len(ids), 128):
+                batch = ids[start:start + 128]
+                marks = ','.join('?' for _ in batch)
+                removed += self.conn.execute(
+                    f"DELETE FROM collection_file_writes WHERE kind='listening-evidence' "
+                    f'AND file_address IN ({marks}) AND selected=0', batch).rowcount
+        return removed
+
+    @synchronized
+    def max_pending_receipt_id(self):
+        row = self.conn.execute(
+            "SELECT MAX(id) FROM collection_file_writes WHERE file_status='pending' AND id>0").fetchone()
+        return row[0] if row else None
+
+    @synchronized
+    def pending_receipts_up_to(self, max_id, *, limit=256):
+        return [tuple(row) for row in self.conn.execute(
+            'SELECT id,kind,owner_id,file_address FROM collection_file_writes '
+            "WHERE file_status='pending' AND id>0 AND id<=? "
+            'ORDER BY id LIMIT ?', (max_id, limit))]
+
+    @finalizer
+    @synchronized
+    def delete_pending_receipts(self, identities):
+        ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+        if not ids:
+            return 0
+        removed = 0
+        with self.conn.atomic():
+            for start in range(0, len(ids), 128):
+                batch = ids[start:start + 128]
+                marks = ','.join('?' for _ in batch)
+                removed += self.conn.execute(
+                    f"DELETE FROM collection_file_writes WHERE id IN ({marks}) "
+                    "AND id>0 AND file_status='pending' AND selected=0 AND chunk_id IS NULL "
+                    "AND display_key IS NULL "
+                    'AND NOT EXISTS(SELECT 1 FROM recordings WHERE musical_profile_file_id=collection_file_writes.file_address) '
+                    'AND NOT EXISTS(SELECT 1 FROM rec_musical_sources WHERE musical_profile_file_id=collection_file_writes.file_address) '
+                    'AND NOT EXISTS(SELECT 1 FROM predictions WHERE provenance_file_id=collection_file_writes.file_address)',
+                    batch).rowcount
+        return removed
+
     def maintain_history(self, now):
         from yt_playlist.repos import credit_retention
         from yt_playlist.repos import mode_retention
@@ -70,3 +124,8 @@ class ManagedFileRetentionRepo(Repo):
                     return owner.step(self.conn, now, activate=False)
             progress[domain] = finalize(publish)
         return progress
+
+    @finalizer
+    @synchronized
+    def reclaim_pages(self, pages=256):
+        return incremental_vacuum(self.conn, pages=pages)

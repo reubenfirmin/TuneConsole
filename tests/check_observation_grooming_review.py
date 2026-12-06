@@ -3,12 +3,12 @@ import logging
 from types import SimpleNamespace
 
 from yt_playlist.core.activity import Activity
+from yt_playlist.core.worker_coordinator import Again
 from yt_playlist.rec import choice_evidence
 from yt_playlist.web.context import Ctx
 
 
-def test_observation_callback_projects_choices_without_consulting_recommendations(
-        file_backed_store, monkeypatch):
+def test_observation_callback_projects_choices_without_consulting_recommendations(file_backed_store):
     store = file_backed_store
 
     class UnexpectedRecommendations:
@@ -17,7 +17,6 @@ def test_observation_callback_projects_choices_without_consulting_recommendation
 
     work = Activity()
     work.coordinator.writer = store
-    monkeypatch.setattr(work.coordinator, 'start', lambda: None)
     ctx = SimpleNamespace(store=store, work=work,
                           rec_worker=UnexpectedRecommendations(),
                           logger=logging.getLogger(__name__))
@@ -30,14 +29,9 @@ def test_observation_callback_projects_choices_without_consulting_recommendation
     choice_evidence.respond(store, offer, 'choice', now + 2, option_id='quiet')
     assert len(list(store.choice_capture.file.rows())) == 3
     assert not store.rec_ledger.evidence().records('response')
-    turns = []
     try:
-        work.schedule('observation journal', lambda: Ctx._apply_observations(ctx))
-        while (selected := work.coordinator._take()) is not None:
-            assert len(turns) < 10, 'Observation callback did not finish its retained batch'
-            turns.append(selected[0])
-            work.coordinator._execute(*selected)
-            selected[1].future.result()
+        result = work.start_worker(lambda: Ctx._apply_observations(ctx)).result(5)
+        assert result == Again(0)
         assert not list(store.choice_capture.file.rows())
         choices = [row for row in store.rec_ledger.evidence().records('response')
                    if row['kind'] == 'choice']
@@ -45,4 +39,7 @@ def test_observation_callback_projects_choices_without_consulting_recommendation
         assert choices[0]['option_id'] == 'quiet'
         assert not store.playback_feedback.pending()
     finally:
+        work.close_admission()
+        assert work.wait(5)
         work.coordinator.shutdown()
+        assert work.coordinator.join(5)

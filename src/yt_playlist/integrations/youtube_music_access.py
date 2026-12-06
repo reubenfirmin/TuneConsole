@@ -198,6 +198,9 @@ class YouTubeMusicAccess:
     def add_playlist_items(self, playlist_id, video_ids, **options):
         return _call(self._provider.add_playlist_items, playlist_id, video_ids, **options)
 
+    def ensure_playlist_items(self, playlist_id, items):
+        self._provider.ensure_playlist_items(playlist_id, items)
+
     def remove_playlist_items(self, playlist_id, tracks):
         return _call(self._provider.remove_playlist_items, playlist_id, tracks)
 

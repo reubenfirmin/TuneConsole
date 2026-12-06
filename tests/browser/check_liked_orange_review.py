@@ -38,6 +38,10 @@ def test_cluster_heat_keeps_isolated_pairs_gray_and_stays_fixed_when_zoomed(stor
     dense = [group for group in order if group <= 8]
     thin = [group for group in order if 13 <= group <= 20]
     samples = {}
+    diagonal = canvas_pair_color(canvas, dense[3], dense[3])
+    assert diagonal == [86, 166, 245, 255]
+    assert visual.locator('.taste-liked-heatmap-same-key').evaluate(
+        "el => getComputedStyle(el, '::before').backgroundColor") == 'rgb(86, 166, 245)'
     output = Path(request.config.getoption('output'))
     output.mkdir(parents=True, exist_ok=True)
     visual.screenshot(path=output / 'cluster-heat-overview.png')

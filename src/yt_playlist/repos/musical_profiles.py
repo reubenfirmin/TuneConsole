@@ -266,6 +266,24 @@ class MusicalProfilesRepo(Repo):
         return self.conn.execute(f'SELECT 1 FROM {table} WHERE {clause} LIMIT 1',
                                  (reference,)).fetchone() is not None
 
+    @finalizer
+    @synchronized
+    def delete_unreferenced_receipts(self, identities):
+        ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+        if not ids:
+            return 0
+        removed = 0
+        with self.conn.atomic():
+            for start in range(0, len(ids), 128):
+                batch = ids[start:start + 128]
+                marks = ','.join('?' for _ in batch)
+                removed += self.conn.execute(
+                    f"DELETE FROM collection_file_writes WHERE kind='profile' AND file_address IN ({marks}) "
+                    'AND NOT EXISTS(SELECT 1 FROM recordings WHERE musical_profile_file_id=collection_file_writes.file_address) '
+                    'AND NOT EXISTS(SELECT 1 FROM rec_musical_sources WHERE musical_profile_file_id=collection_file_writes.file_address)',
+                    batch).rowcount
+        return removed
+
     @snapshot_read
     def readiness_rows(self, keys):
         """Read the current ranking and support for the prepared candidates."""
@@ -277,11 +295,10 @@ class MusicalProfilesRepo(Repo):
                 f'SELECT id FROM recordings WHERE identity_key IN ({qs})', keys)]
         marks = ','.join('?' for _ in ids)
         with keyed_reads(self._store, 'recordings', keys), \
-                keyed_reads(self._store, 'recording_vibes', ids), \
-                keyed_reads(self._store, 'vibe_versions', []):
+                keyed_reads(self._store, 'recording_vibes', ids):
             return [tuple(row) for row in self.conn.execute(
                 'SELECT r.identity_key,r.musical_profile_version,r.musical_profile_digest,'
-                'v.vibe,v.score,v.support,v.source,v.inputs_version FROM recordings r '
+                'v.vibe,v.score,v.support,v.source FROM recordings r '
                 f'LEFT JOIN (SELECT * FROM served_vibe_fits WHERE recording_id IN ({marks})) v ON v.recording_id=r.id '
                 + f' WHERE r.identity_key IN ({qs}) ORDER BY r.identity_key,v.vibe', (*ids, *keys)).fetchall()]
 

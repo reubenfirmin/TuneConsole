@@ -70,9 +70,9 @@ def test_collection_save_confirms_before_membership_evidence_and_refresh():
     access = Mock(spec_set=['resolve'])
     access.resolve.return_value = 7, client
     command = CollectionCommands(collection, access, now=lambda: 20,
-        respond=lambda *args, **kwargs: calls.append('evidence'), refresh=lambda: calls.append('refresh'))
+        respond=lambda *args, **kwargs: calls.append('evidence'))
     assert command.save('album', 'offer')['account_id'] == 7
-    assert calls == ['provider', 'membership', 'evidence', 'refresh']
+    assert calls == ['provider', 'membership', 'evidence']
     calls.clear()
     client.rate_playlist.side_effect = None
     client.rate_playlist.return_value = False
@@ -106,11 +106,11 @@ def test_generated_command_owns_effects():
     access, modes = Mock(), Mock()
     client = Mock()
     access.resolve.return_value = 4, client
-    create, measure, respond, enrich, navigate, refresh = [Mock() for _ in range(6)]
+    create, measure, respond, enrich, navigate = [Mock() for _ in range(5)]
     create.return_value = dict(pid=9, new_ytm='exact', added=2)
     recipes = Mock()
     command = GeneratedPlaylists(access, modes, create=create, now=lambda: 50,
-        measure=measure, respond=respond, enrich=enrich, navigate=navigate, refresh=refresh,
+        measure=measure, respond=respond, enrich=enrich, navigate=navigate,
         recipes=recipes)
     recipe = dict(model='fresh', mode_id=3, opportunity_id='offer', option_id='option')
     result = command.create('Title', [{'video_id': 'one'}], recipe=recipe, navigate=True, intent=8)
@@ -118,12 +118,12 @@ def test_generated_command_owns_effects():
     enrich.assert_called_once_with(9)
     navigate.assert_called_once_with(client, 'exact', 8)
     assert respond.call_count == 2 and measure.call_count == 1
-    for effect in (measure, respond, enrich, navigate, refresh):
+    for effect in (measure, respond, enrich, navigate):
         effect.reset_mock()
     create.return_value = dict(pid=10, new_ytm='rejected', added=0)
     result = command.create('Title', [], recipe=recipe, navigate=True, canvas='{"nodes": []}')
     assert result['status'] == 'rejected'
-    for effect in (measure, respond, enrich, navigate, refresh, recipes.set_cluster_canvas):
+    for effect in (measure, respond, enrich, navigate, recipes.set_cluster_canvas):
         effect.assert_not_called()
 
 

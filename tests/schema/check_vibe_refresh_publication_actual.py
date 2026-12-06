@@ -65,13 +65,13 @@ def test_completed_vibe_batch_publishes_before_new_listening(monkeypatch, new_li
         report['seconds'] = monotonic() - started
         report['diagnostics'] = {str(key): value for key, value in store.maintenance_diagnostics.reasons.items()}
         report['saved_scores'] = [dict(row) for row in store.conn.execute(
-            'SELECT recording_id,vibe,score,source,measurement_id,prediction_id FROM vibe_recording_fits '
+            'SELECT recording_id,vibe,score,source,measurement_id,prediction_id FROM recording_vibes '
             'WHERE recording_id=? ORDER BY vibe', (report['completed']['recordings'][0][0],))]
         assert report['completed']['scores'], 'The real calculation must have useful output'
         assert published, 'Completed scores were discarded when a later listening event arrived'
         for recording, vibe, score, support, source, measurement, prediction in report['completed']['scores']:
             saved = store.conn.execute('SELECT score,support,source,measurement_id,prediction_id '
-                'FROM vibe_recording_fits WHERE recording_id=? AND vibe=?', (recording, vibe)).fetchone()
+                'FROM recording_vibes WHERE recording_id=? AND vibe=?', (recording, vibe)).fetchone()
             assert tuple(saved) == (score, support, source, measurement, prediction)
     finally:
         if worker is not None:

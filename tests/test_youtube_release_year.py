@@ -23,6 +23,12 @@ RELEASE = 'MPREb_GZ1yeBMPTow'
 ARTIST = 'UC23VW0E4_i_F5-ei8s78D9g'
 
 
+@pytest.fixture(autouse=True)
+def single_source_turns(monkeypatch):
+    """Step one source at a time to observe resume points between sources."""
+    monkeypatch.setattr(catalog_source_grooming, 'TURN_SECONDS', 0)
+
+
 def watch_row(**extra):
     # The identity and year are from the owner's named live response, #2053.
     return {'videoId': VIDEO, 'title': 'Game Over (Extended Mix)',
@@ -354,6 +360,40 @@ def test_complete_responses_without_year_do_not_repeat_the_lookup(store):
     assert not catalog_source_grooming.run_one(store, 101, {1: client})
     assert not catalog_source_grooming.run_one(store, 7200, {1: client})
     assert client.get_watch_playlist.call_count == client.get_album.call_count == 1
+
+
+@pytest.mark.parametrize('year', ['2001', None])
+def test_restart_reuses_completed_year_facts_and_visits_later_sources(file_consumer_store, year):
+    store = file_consumer_store
+    entry = known_source(store)
+    later = store.tracks.upsert_track('later-video', 'Other song', 'Club Caviar', 'Other album',
+        180, True, artist_browse_id=ARTIST, album_browse_id='MPRE-later',
+        video_type='MUSIC_VIDEO_TYPE_ATV')
+    calls = []
+
+    def watch(videoId, **_):
+        calls.append(videoId)
+        if videoId == VIDEO:
+            return {'tracks': [watch_row(year=year)]}
+        return {'tracks': [watch_row(videoId=videoId, year='2002',
+            album={'id': 'MPRE-later', 'name': 'Other album'})]}
+
+    client = SimpleNamespace(get_watch_playlist=watch,
+        get_album=lambda _: {'tracks': [watch_row(year=year)]})
+    assert catalog_source_grooming.run_one(store, 100, {1: client})
+    assert store.tracks.catalog_source_subject(entry)['year_captured']
+    assert supplied_year(store, entry) == year
+    assert not store.tracks.catalog_source_subject(later)['year_captured']
+    restarted = Store(store._db_path)
+    with closing(restarted.conn):
+        restarted.init_schema()
+        assert catalog_source_grooming.run_one(restarted, 101, {1: client})
+        assert supplied_year(restarted, later, 'MPRE-later') == '2002'
+        assert supplied_year(restarted, entry) == year
+        assert restarted.tracks.get_track_enrichment(entry)[1] == '2000'
+        assert not catalog_source_grooming.run_one(restarted, 102, {1: client})
+    assert calls == [VIDEO, 'later-video']
+    assert not store.conn.execute("SELECT 1 FROM settings WHERE key='catalog_source_metadata_sweep'").fetchone()
 
 
 @pytest.mark.parametrize('value', [None, '', 'Unknown', 'Eminem', '2001-01-01', True, {}, '0000'])

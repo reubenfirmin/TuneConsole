@@ -314,7 +314,6 @@ def test_prepared_template_isolates_construction_and_restores_caller_settings(
         assert homes[-1].is_dir()
         assert os.environ['YT_PLAYLIST_AUDIO_VIBES'] == '0'
         assert all(module.configured_path() is None for _, module in audio_vibe_specialists.SPECIALISTS)
-        assert vibe_preparation.version().endswith('/unavailable')
         assert 'DEEPSEEK_API_KEY' not in os.environ
 
     def build(source):

@@ -16,7 +16,9 @@ from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.connection_lock import ConnectionLock
 from yt_playlist.core.work_diagnostics import MaintenanceDiagnostics
 from yt_playlist.repos.base import synchronized
-from yt_playlist.repos.sqlite_lifecycle import enable_foreign_keys, enable_wal
+from yt_playlist.repos.sqlite_lifecycle import (
+    enable_foreign_keys, enable_wal, ensure_incremental_auto_vacuum,
+)
 
 
 class SQLiteDatabase:
@@ -175,6 +177,8 @@ class SQLiteDatabase:
             if 'settings' not in self.__dict__:
                 self._bind_repositories()
             self._application.repair(self)
+            if self._db_path is not None:
+                ensure_incremental_auto_vacuum(self.conn)
             if self._db_path is not None and not enable_wal(self.conn):
                 raise RuntimeError('Database requires WAL for nonblocking background readers')
             self._snapshot_revisions = Revisions(self.conn)

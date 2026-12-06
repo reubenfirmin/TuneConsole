@@ -40,12 +40,12 @@ class AlbumCommands:
         client = self.client(browse)
         return self.fetch(client, browse) if client and browse else {}
 
-    def live(self, browse):
+    def live(self, browse, *, publish=False):
         a = self.acquire(browse)
         if not a or not a.get('title'):
             return None
         if not self.paused():
-            self.remember(browse, a)
+            (self.publish if publish else self.remember)(browse, a)
         return dict(title=a.get('title'), artist=', '.join(x.get('name', '') for x in a.get('artists') or []),
             artists=a.get('artists') or [],
             audio_playlist_id=a.get('audioPlaylistId'), year=a.get('year'), thumbnail=best_thumb(a.get('thumbnails')),
@@ -54,21 +54,28 @@ class AlbumCommands:
                 artists=t.get('artists') or a.get('artists') or [],
                 duration=t.get('duration')) for t in a.get('tracks') or []])
 
-    def context(self, browse, opportunity, *, inline=False, opened=False):
+    def prepare(self, browse):
+        """Publish a requested album before resolving its playback recordings."""
+        album = self.acquire(browse)
+        if album and album.get('title') and not self.paused():
+            self.publish(browse, album)
+        return self.catalog(browse)
+
+    def context(self, browse, opportunity, *, inline=False, opened=False, publish=False):
         if opened and opportunity:
             self.respond(opportunity, 'open', self.now(), option_id=browse)
         album = self.catalog(browse)
         registered = album is not None
         try:
             if not registered:
-                album = self.live(browse)
+                album = self.live(browse, publish=publish)
         except Exception:
             self.logger.info('album fetch failed for %r (non-fatal)', browse, exc_info=True)
         saved = browse in self.collection.saved_album_ids()
         owned_youtube_album = is_owned_youtube_album(browse)
-        owned = saved or owned_youtube_album or registered
-        # live() captures the provider response for coordinator publication.
-        # Rendering must never write its tracks through the request reader.
+        owned = saved or owned_youtube_album or registered or self.collection.has_owned_files(browse)
+        # First acquisition publishes on the worker before rendering. Ordinary
+        # reads of a prepared album need no worker admission.
         library = album['tracks'] if registered else self.charts.album_tracks_detail(browse) if browse else []
         tracks = library if owned else []
         complete = registered or self.collection.has_published_album_tracklist(browse)
@@ -116,8 +123,8 @@ class AlbumCommands:
             cover=cover, mosaic=mosaic,
             genres=sorted(set(self.genres.get_genre_whitelist()) | set(self.genres.all_genres()), key=str.lower),
             active_job=self.jobs.find_active_album(browse), conflict_count=(
-                len(self.reports.unresolved_conflicts_for_entries([t['track_id'] for t in table])) if registered
-                else self.reports.conflict_count_for_album(browse)))
+                len(self.reports.unresolved_conflicts_for_entries(
+                    [t['track_id'] for t in table if t.get('track_id') is not None]))))
 
     def create_playlist(self, browse, name, music):
         album = self.catalog(browse)
@@ -125,8 +132,8 @@ class AlbumCommands:
             fetched = self.acquire(browse)
             # This is an admitted user command. Publish its fetched tracklist
             # through the coordinator before resolving recording identities.
-            # The read-only details page instead captures observations for the
-            # background projector; that journal is not a command dependency.
+            # The details page also publishes a first acquisition before it
+            # renders links that require these recording identities.
             self.publish(browse, fetched)
             album = fetched
         if not album:

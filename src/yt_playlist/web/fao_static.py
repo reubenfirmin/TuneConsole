@@ -11,7 +11,8 @@ from yt_playlist.core import fao
 from .fao_response import response
 
 HOME_SHELL_SCRIPTS = ('detail-links', 'vendor/htmx.min', 'theme', 'read-recovery',
-                      'playback-status', 'playback-controller', 'music-client-player', 'setup-status',
+                      'playback-status', 'playback-controller', 'queue-slot-delivery', 'radio-queue', 'playlist-queue',
+                      'music-client-player', 'setup-status',
                       'playback-controls', 'album-player', 'album-library', 'app',
                       'music-search', 'app-navigation', 'listening-choices', 'rating-actions', 'player-card', 'album-listening',
                       'onboarding-playback', 'song-actions', 'custom-commands', 'visualization-tooltips', 'table-controls',

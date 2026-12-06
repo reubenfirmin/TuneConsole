@@ -7,8 +7,31 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
   let observation = 0;
   let playbackTabId = null, rescue = null, relay = Promise.resolve();
   let requestedPlayback = null;
-  const ratings = createNativeRatings({pickTab, sensors, send});
+  let contextLoad, contextWrites = Promise.resolve();
+  const navigation = createRetainedIntent({key: 'navigation-intent', apply: applyNavigation, warn});
+  const controls = createRetainedIntent({key: 'playback-intent', apply: applyControl, warn});
+  const seeking = createRetainedIntent({key: 'seek-intent', apply: applyControl, warn});
+  const skipping = createRetainedIntent({key: 'next-intent', apply: applyNext, warn});
+  const ratings = createNativeRatings({pickTab, sensors});
   const RESCUE_WAIT_MS = 2500, RESCUE_DWELL_MS = 600, RESCUE_RETRY_MS = 500, RESCUE_TIMEOUT_MS = 6000;
+
+  function loadContext() {
+    return contextLoad ||= (async () => {
+      try { requestedPlayback = (await chrome.storage?.local?.get('playback-context'))?.['playback-context'] || null; }
+      catch (error) { warn('Playback context restore failed', error); }
+    })();
+  }
+
+  function saveContext() {
+    const snapshot = requestedPlayback ? {...requestedPlayback} : null;
+    contextWrites = contextWrites.catch(() => {}).then(() => chrome.storage?.local?.set({'playback-context': snapshot}));
+    void contextWrites.catch(error => warn('Playback context save failed', error));
+  }
+
+  async function tick() {
+    await loadContext();
+    return Promise.all([navigation.tick(), controls.tick(), seeking.tick(), skipping.tick()]);
+  }
 
   async function pickTab() {
     const tabs = await musicTabs.list();
@@ -192,10 +215,20 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
   }
 
   async function navigate(url, launchId, radioRecovery, continuation = false, generated = false, playbackId = null,
-      playlistContext = null) {
+      playlistContext = null, albumContext = null) {
+    // A new selection supersedes controls for the preceding occurrence. Persist
+    // before attempting browser work so suspension cannot silently drop it.
+    await loadContext();
+    await Promise.all([controls.cancel(), seeking.cancel(), skipping.cancel()]);
+    return navigation.set({url, launchId, radioRecovery, continuation, generated, playbackId,
+      playlistContext, albumContext});
+  }
+
+  async function applyNavigation({url, launchId, radioRecovery, continuation, generated, playbackId,
+      playlistContext, albumContext}, {current, checkpoint, state}) {
     let target;
-    try { target = new URL(url); if (target.origin !== origin) return; }
-    catch (e) { return; }
+    try { target = new URL(url); if (target.origin !== origin) return {ok: false, done: true}; }
+    catch (e) { return {ok: false, done: true}; }
     if (playbackId) {
       // A distinct document keeps the occurrence ID with its media events, even
       // when the next command navigates the same tab to the exact same video.
@@ -206,24 +239,40 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     return musicTabs.coordinate(async () => {
       const admittedAt = Date.now();
       const tab = await pickTab();
+      if (!current()) return {ok: false};
       if (radioRecovery) {
-        if (!tab || tab.pendingUrl) return;
+        if (!tab || tab.pendingUrl) return {ok: false};
         const [check] = await chrome.scripting.executeScript({
           target: {tabId: tab.id}, world: "MAIN",
           func: ({playlist, videoId}) => window.__tcRadioSession?.recoveryCurrent(playlist, videoId),
           args: [radioRecovery],
         });
-        if (check?.result !== true) return;
+        if (!current()) return {ok: false};
+        if (check?.result !== true) return {ok: false, done: true};
       }
       const selectedAt = Date.now();
       const context = playbackId && typeof playlistContext === 'string' ? playlistContext : null;
-      const requestedVideo = (generated || context) && target.searchParams.get('v');
+      const album = playbackId && Number.isSafeInteger(albumContext) && albumContext > 0 ? albumContext : null;
+      const requestedVideo = (generated || context || album) && target.searchParams.get('v');
       const requestedTrack = (tabId, departingDocument = null) => requestedVideo ? {
-        tabId, videoId: requestedVideo, playbackId, generated, playlistContext: context,
+        tabId, videoId: requestedVideo, playbackId, generated, playlistContext: context, albumContext: album,
         playlist: target.searchParams.get('list') || '',
         departingDocument, documentId: null, deadline: Date.now() + 30000,
       } : null;
+      const alreadyNavigated = tab && ((state.dispatched || playbackId) && (tab.pendingUrl || tab.url) === url ||
+        playbackId && requestedPlayback?.tabId === tab.id && requestedPlayback.playbackId === playbackId &&
+        requestedPlayback.documentId);
+      if (alreadyNavigated) {
+        // A lost tabs.update reply must not reload an already-started document.
+        // Its immutable token and independent observations establish ownership.
+        playbackTabId = tab.id;
+        requestedPlayback ||= requestedTrack(tab.id);
+        saveContext();
+        armRescue(prepareRescue(tab.id, url, launchId, !continuation && !radioRecovery));
+        return {ok: true, done: true};
+      }
       requestedPlayback = null;
+      saveContext();
       const allowForeground = !continuation && !radioRecovery;
       const report = (method, dispatchedAt = null) => {
         if (typeof launchId !== 'string' || !launchId || launchId.length > 64) return;
@@ -232,34 +281,48 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
       if (tab) {
         const episode = prepareRescue(tab.id, url, launchId, allowForeground);
         try {
-          const fromPage = launchId && await musicTabs.navigateLoaded(tab, url);
+          // Token-bearing launches require a new document. A SPA route change
+          // cannot replace the content sensor's immutable navigation token.
+          const fromPage = !playbackId && launchId && await musicTabs.navigateLoaded(tab, url);
+          if (!current()) return {ok: false};
+          if (fromPage) { requestedPlayback = requestedTrack(tab.id); saveContext(); }
           if (!fromPage) {
             const documentId = await musicTabs.suppressBeforeUnload(tab.id);
+            if (!current()) return {ok: false};
             if (continuation || radioRecovery) episode.departingDocument = documentId;
             requestedPlayback = requestedTrack(tab.id, documentId);
+            saveContext();
+            if (!(await checkpoint({tabId: tab.id, dispatched: true}))) return {ok: false};
             await chrome.tabs.update(tab.id, {url});
           }
+          if (!current()) return {ok: false};
           playbackTabId = tab.id;
           armRescue(episode, fromPage ? tab.url : null);
           report(fromPage ? 'loaded-tab' : 'tab-update', Date.now());
           await pauseOthers(tab.id);
+          return {ok: true, done: true};
         } catch (e) {
-          requestedPlayback = null;
+          if (current()) { requestedPlayback = null; saveContext(); }
           if (rescue === episode) cancelRescue();
           report('failed');
           warn("Navigate update failed", e);
+          return {ok: false};
         }
       } else {
         try {
           const made = await chrome.tabs.create({url, active: false});
+          if (!current()) return {ok: false};
           if (made && made.id != null) {
             playbackTabId = made.id;
             requestedPlayback = requestedTrack(made.id);
+            saveContext();
             armRescue(prepareRescue(made.id, url, launchId, allowForeground));
             report('new-tab', Date.now());
             await pauseOthers(made.id);
+            return {ok: true, done: true};
           }
         } catch (e) { report('failed'); }
+        return {ok: false};
       }
     }).catch(e => warn("Navigate failed", e));
   }
@@ -270,74 +333,120 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     if (ratingAdvance === true) message.ratingAdvance = true;
     if (playlist !== undefined) message.playlist = playlist;
     if (queueIndex !== undefined) message.queueIndex = queueIndex;
-    if (!videoId) return {ok: false, error: "Displayed song is missing"};
+    // One ID names one native advance, including retries after worker restart.
+    message.intentId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    await seeking.cancel();
+    return skipping.set(message);
+  }
+
+  async function applyNext(message, {current, checkpoint, state}) {
+    const {videoId, brandId} = message;
+    if (!videoId) return {ok: false, done: true, error: "Displayed song is missing"};
     const tab = await pickTab();
+    if (!current()) return {ok: false};
     if (!tab) return {ok: false, error: "No music player is available"};
-    if (brandId !== undefined) {
-      if (typeof brandId !== "string") return {ok: false, error: "Invalid player account"};
-      const ready = result => result.ok && Number.isSafeInteger(result.reply?.receiverRevision) &&
-        result.reply.receiverRevision >= TC_CONFIG.accountBoundNextRevision;
-      let sensor = await sensors.ping(tab.id, false);
-      if (!ready(sensor)) {
-        await sensors.inject(tab.id);
-        sensor = await sensors.ping(tab.id, false);
-      }
-      if (!ready(sensor)) return {ok: false,
-        error: "The player needs an updated connection before an account-specific skip"};
+    if (state.tabId != null && state.tabId !== tab.id) return {ok: false, done: true};
+    if (brandId !== undefined && typeof brandId !== "string")
+      return {ok: false, done: true, error: "Invalid player account"};
+    const ready = result => result.ok && result.reply?.receiverRevision >= TC_CONFIG.accountBoundNextRevision &&
+      typeof result.reply.documentToken === 'string';
+    let sensor = await sensors.ping(tab.id, false);
+    if (!current()) return {ok: false};
+    if (!ready(sensor)) {
+      await sensors.inject(tab.id);
+      if (!current()) return {ok: false};
+      sensor = await sensors.ping(tab.id, false);
     }
+    if (!current()) return {ok: false};
+    if (!ready(sensor)) return {ok: false, error: "The player needs updated intent controls"};
+    // A fresh document cannot know whether the old document already clicked.
+    // Retire that ambiguous advance rather than applying it to a new player.
+    const documentToken = sensor.reply.documentToken;
+    if (state.documentToken && state.documentToken !== documentToken) return {ok: false, done: true};
+    if (!(await checkpoint({tabId: tab.id, documentToken}))) return {ok: false};
     const deliver = () => chrome.tabs.sendMessage(tab.id, message);
-    try { return await deliver() || {ok: false}; }
+    try {
+      const result = await deliver();
+      return {...result, ok: !!result?.ok, done: result?.ok === true || result?.stale === true || result?.attempted === true};
+    }
     catch (e) {
       if (!isMissingReceiver(e)) return {ok: false, error: String(e)};
       await sensors.inject(tab.id);
-      try { return await deliver() || {ok: false}; }
+      if (!current()) return {ok: false};
+      try {
+        const result = await deliver();
+        return {...result, ok: !!result?.ok, done: result?.ok === true || result?.stale === true || result?.attempted === true};
+      }
       catch (retryError) { return {ok: false, error: String(retryError)}; }
     }
   }
 
   async function playPause(frame = {}) {
-    const confirmed = Number.isSafeInteger(frame.id) && frame.id > 0;
-    const confirmedPlay = confirmed && frame.action === "play";
+    if (!['play', 'pause', 'seek'].includes(frame.action)) return {ok: false};
+    if (frame.action === 'pause') {
+      await navigation.cancel();
+      cancelRescue();
+    }
+    return (frame.action === 'seek' ? seeking : controls).set({...frame,
+      ...(frame.action === 'seek' ? {intentId: `${Date.now()}-${Math.random().toString(36).slice(2)}`} : {})});
+  }
+
+  async function applyControl(frame, {current, checkpoint, state}) {
+    const confirmedPlay = frame.action === "play";
     // Resume the tab that published the displayed player, even if another tab gained focus.
-    const tab = frame.resumeOnly || confirmedPlay || frame.action === 'seek' ?
-      (await musicTabs.list()).find(t => t.id === playbackTabId) : await pickTab();
+    const tab = state.tabId != null || frame.resumeOnly || confirmedPlay || frame.action === 'seek' ?
+      (await musicTabs.list()).find(t => t.id === (state.tabId ?? playbackTabId)) : await pickTab();
+    if (!current()) return {ok: false};
     if (!tab) {
       if (frame.resumeOnly) send({type: "player-closed"});
       return {ok: false, error: "No music player is available"};
     }
+    if (!(await checkpoint({tabId: tab.id}))) return {ok: false};
     // A manual pause must win over startup recovery, including an in-flight nudge.
     if (frame.action !== "play" && rescue?.tabId === tab.id &&
         (!frame.videoId || !rescue.videoId || frame.videoId === rescue.videoId)) cancelRescue();
-    const guarded = confirmed || frame.resumeOnly || frame.action;
-    if (guarded) {
-      const minimum = frame.action === 'seek' ? 25 : confirmedPlay ? TC_CONFIG.receiverRevision : confirmed ? 14 : 9;
+    {
+      const minimum = TC_CONFIG.receiverRevision;
       const probe = () => sensors.ping(tab.id, confirmedPlay, {nativeRating: false});
       const ready = ({reply}) => reply?.receiverRevision >= minimum &&
         (!confirmedPlay || reply.mainRevision >= TC_CONFIG.sensorRevision);
       let receiver = await probe();
+      if (!current()) return {ok: false};
       if (!ready(receiver)) {
         await sensors.inject(tab.id);
+        if (!current()) return {ok: false};
         receiver = await probe();
       }
+      if (!current()) return {ok: false};
       if (!ready(receiver))
         return {ok: false, error: "Reload YouTube Music to update its TuneConsole controls"};
+      if (frame.action === 'seek') {
+        const documentToken = receiver.reply.documentToken;
+        if (typeof documentToken !== 'string') return {ok: false};
+        if (state.documentToken && state.documentToken !== documentToken) return {ok: false, done: true};
+        if (!(await checkpoint({documentToken}))) return {ok: false};
+      }
     }
-    const message = {type: guarded ? "player-control" : "playpause"};
-    if (frame.action) message.action = frame.action;
-    if (confirmed) Object.assign(message, {confirm: true, videoId: frame.videoId});
-    if (confirmedPlay || frame.action === 'seek') {
-      if (frame.playlist) message.playlist = frame.playlist;
-      if (Number.isSafeInteger(frame.queueIndex)) message.queueIndex = frame.queueIndex;
-    }
+    const message = {type: 'player-control', action: frame.action};
+    // Confirmation here is private to extension retry ownership. The app never
+    // waits for it; MAIN still validates the exact target before changing audio.
+    message.confirm = true;
+    if (frame.videoId) message.videoId = frame.videoId;
+    if (frame.brandId !== undefined) message.brandId = frame.brandId;
+    if (frame.playlist !== undefined) message.playlist = frame.playlist;
+    if (Number.isSafeInteger(frame.queueIndex)) message.queueIndex = frame.queueIndex;
     if (frame.action === 'seek') message.position = frame.position;
+    if (frame.intentId) message.intentId = frame.intentId;
     if (frame.resumeOnly) Object.assign(message, {resumeOnly: true, videoId: frame.videoId});
     const deliver = async () => await chrome.tabs.sendMessage(tab.id, message) ||
       {ok: false, error: "Playback was not confirmed. Check YouTube Music before trying again."};
-    try { return await deliver(); }
+    const completed = result => ({...result, done: result?.ok === true || result?.stale === true || result?.attempted === true});
+    try { return completed(await deliver()); }
     catch (e) {
       if (!isMissingReceiver(e)) return {ok: false, error: "Playback was not confirmed. Check YouTube Music before trying again."};
       await sensors.inject(tab.id);
-      try { return await deliver(); }
+      if (!current()) return {ok: false};
+      try { return completed(await deliver()); }
       catch (e2) { return {ok: false, error: "The YouTube Music player is unavailable"}; }
     }
   }
@@ -355,8 +464,16 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
   async function pauseForTv() {
     // Cancel a pending playback rescue before it can resume audio behind TV.
     cancelRescue();
+    // Local output is the coordinated exception. No retained browser command
+    // may resume audio after this confirmed all-tab pause.
+    await Promise.all([navigation.cancel(), controls.cancel(), seeking.cancel(), skipping.cancel()]);
+    await loadContext();
+    requestedPlayback = null;
+    saveContext();
     return musicTabs.coordinate(async () => {
       for (const tab of await musicTabs.list()) {
+        await chrome.scripting.executeScript({target: {tabId: tab.id}, world: 'MAIN',
+          func: () => window.__tcRadioSession?.cancel()});
         let receiver = await sensors.ping(tab.id, false);
         if (!(receiver.reply?.receiverRevision >= 11)) {
           await sensors.inject(tab.id);
@@ -406,7 +523,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
 
   function requestContext(msg, sender) {
     const request = requestedPlayback, documentId = sender?.documentId;
-    if ((!request?.playlistContext && (msg.type !== 'play' || msg.outputReady !== true)) ||
+    if ((!request?.playlistContext && !request?.albumContext && (msg.type !== 'play' || msg.outputReady !== true)) ||
         (msg.type !== 'pevent' && msg.videoVerified !== true) ||
         (msg.type === 'pevent' && !['state', 'tick', 'bye', 'ended', 'track_exit', 'volume'].includes(msg.kind))) return null;
     if (!request || request.tabId !== sender?.tab?.id || !documentId ||
@@ -414,10 +531,9 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
         msg.brandKnown !== true || msg.bindingConflict) return null;
     const bound = request.documentId === documentId && request.brandId === (msg.brandId || '');
     const pending = !request.documentId && Date.now() <= request.deadline;
-    const playlist = value => (value || '').replace(/^RDAMPL/, '');
-    if (!(bound || pending) || msg.videoId !== request.videoId ||
-        playlist(msg.playlist) !== playlist(request.playlist)) {
+    if (!(bound || pending)) {
       if (!pending || bound) requestedPlayback = null;
+      saveContext();
       return null;
     }
     const audibleStart = !msg.paused && !msg.muted && !msg.tabMuted && msg.volume !== 0 &&
@@ -427,10 +543,22 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     if (!bound && !audibleStart) return null;
     request.documentId = documentId;
     request.brandId = msg.brandId || '';
+    if (!bound) request.selectedVideoId = msg.videoId;
+    else if (request.generated && msg.videoId && msg.videoId !== request.selectedVideoId) {
+      // Native progression retains playlist context, but it is not another
+      // explicit generated selection by the user.
+      request.generated = false;
+      saveContext();
+    }
+    // This is a document/account-bound candidate, not proof that the sounding
+    // song belongs to the selection. YouTube can substitute recordings and
+    // advance its native queue. The backend owns loose song membership checks.
+    if (!bound) saveContext();
     return request;
   }
 
   async function relayMessage(msg, sender, received) {
+    await loadContext();
     if (msg.type === 'pevent' && ['rate', 'playlist_edit', 'feedback', 'subscription', 'share_intent'].includes(msg.kind)
         && msg.brandKnown !== true) return;
     const srcTabId = sender && sender.tab && sender.tab.id;
@@ -491,9 +619,6 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     }
     if (msg.type === "pevent" && msg.kind === "mixed-ended" &&
         (srcTabId == null || srcTabId !== playbackTabId)) return;
-    if (msg.type === "pevent" && msg.kind === "mixed-ended" &&
-        requestedPlayback?.tabId === srcTabId && requestedPlayback.documentId === sender?.documentId &&
-        requestedPlayback.videoId === msg.videoId && requestedPlayback.playbackId === (msg.playbackId ?? null)) requestedPlayback = null;
     if (msg.type === "pevent" && ["state", "tick", "bye"].includes(msg.kind)) {
       const owner = await pickTab();
       if (superseded()) return;
@@ -507,9 +632,11 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
            msg.muted || msg.volume === 0 || msg.paused)) return;
     }
     const context = requestContext(msg, sender);
-    // This is the app's selected playlist, independent of YouTube's queue. Keep
-    // the native playlist untouched for player controls and radio attribution.
-    msg = {...msg, playlistContext: context?.playlistContext || undefined};
+    // These are selected collection candidates, independent of Music's actual
+    // queue/album. Backend membership matching decides whether a song belongs;
+    // keep native identities untouched for controls and actual attribution.
+    msg = {...msg, playlistContext: context?.playlistContext || undefined,
+      albumContext: context?.albumContext || undefined};
     if (msg.type === "play") {
       const generatedSelection = !!context?.generated && msg.videoVerified === true && msg.outputReady === true;
       const delivered = send({type: "play", title: msg.title, artist: msg.artist,
@@ -523,7 +650,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
         listeningId: msg.listeningId,
         brandId: msg.brandId || "", brandKnown: msg.brandKnown, paused: !!msg.paused, muted: !!msg.muted,
         tabMuted: !!msg.tabMuted, timeZone: msg.timeZone, generatedSelection, playbackId: msg.playbackId,
-        playlistContext: msg.playlistContext});
+        playlistContext: msg.playlistContext, albumContext: msg.albumContext});
       if (delivered) pendingPlays.delete(srcTabId);
     } else if (msg.type === "now-heartbeat") {
       send({type: "now-heartbeat", title: msg.title, artist: msg.artist,
@@ -536,7 +663,8 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
         position: msg.position, duration: msg.duration,
         durationVideoId: msg.durationVideoId, bindingConflict: !!msg.bindingConflict,
         muted: !!msg.muted, tabMuted: !!msg.tabMuted, playbackId: msg.playbackId,
-        brandId: msg.brandId || "", brandKnown: msg.brandKnown === true});
+        brandId: msg.brandId || "", brandKnown: msg.brandKnown === true,
+        playlistContext: msg.playlistContext, albumContext: msg.albumContext});
     } else if (msg.type === "pevent") send(msg);
   }
 
@@ -569,7 +697,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     pendingPlays.delete(tabId);
     pausedObservations.delete(tabId);
     listeningOutput.delete(tabId);
-    if (requestedPlayback?.tabId === tabId) requestedPlayback = null;
+    if (requestedPlayback?.tabId === tabId) { requestedPlayback = null; saveContext(); }
     if (playbackTabId === tabId) {
       playbackTabId = null;
       relay = relay.then(() => send({type: "player-closed"}));
@@ -577,6 +705,6 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     if (rescue && rescue.tabId === tabId) cancelRescue();
   }
 
-  return {pickTab, navigate, rate: ratings.rate, next, playPause, pauseForTv, refreshView, receive, removed, cancelRescue,
+  return {pickTab, navigate, rate: ratings.rate, next, playPause, pauseForTv, refreshView, receive, removed, cancelRescue, tick,
     get drained() { return relay; }};
 }

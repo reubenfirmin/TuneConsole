@@ -23,7 +23,7 @@ def worker_state(*, enabled, activity, busy, retries, remaining):
 class EnrichmentCommands:
     def __init__(self, reports, queue, state, metadata, tracks, settings, *, now,
                  worker=None, refresh=lambda **kwargs: None, jobs=None, logger=None, start_worker=None,
-                 start_enrichment=None, playlists=None, album_entries=lambda browse: None):
+                 start_enrichment=None, playlists=None, album_entries=lambda browse: ()):
         self.reports, self.queue, self.state = reports, queue, state
         self.metadata, self.tracks, self.settings = metadata, tracks, settings
         self.now, self.worker, self.refresh = now, worker, refresh
@@ -40,11 +40,8 @@ class EnrichmentCommands:
     def conflicts(self, *, playlist_id=None, album_browse=None):
         if album_browse is not None:
             entries = self.album_entries(album_browse)
-            if entries is not None:
-                conflicts = self.reports.unresolved_conflicts_for_entries(entries)
-                return dict(conflicts=conflicts, count_left=len(conflicts))
-            return dict(conflicts=self.reports.unresolved_conflicts_for_album(album_browse),
-                        count_left=self.reports.conflict_count_for_album(album_browse))
+            conflicts = self.reports.unresolved_conflicts_for_entries(entries)
+            return dict(conflicts=conflicts, count_left=len(conflicts))
         return dict(conflicts=self.reports.unresolved_conflicts_for_playlist(playlist_id),
                     count_left=self.reports.conflict_count_for_playlist(playlist_id))
 

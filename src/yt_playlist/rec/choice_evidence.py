@@ -217,7 +217,8 @@ def _submit_offer(store, format, options, now, *, context, episode_id, opportuni
         record['context_at'] = context.get('at', now)
     accepted = store.choice_capture.record('choice_offer',
         {'record': record, 'context': context, 'reuse': reuse, 'window': window}, now,
-        deduplicate=reuse)
+        deduplicate=reuse,
+        already_saved=lambda identity: store.rec_ledger.evidence().contains('opportunity', identity))
     return identity if accepted else None
 
 

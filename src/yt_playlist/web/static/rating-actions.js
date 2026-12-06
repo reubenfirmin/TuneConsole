@@ -1,4 +1,4 @@
-// All hearts share immediate intent and one ordered capture queue.
+// Every copy of a recording shares its saved rating and ordered pending choices.
 window.tcRatings = (() => {
   const storageKey = 'tuneconsole-rating-captures';
   let queue = [], running = null, retry = null;
@@ -11,11 +11,21 @@ window.tcRatings = (() => {
   catch (error) { console.debug('[Rating] pending captures unavailable', error); }
   const waiters = new Map();
   const chosen = new Map();
+  const saved = new Map();
+  const changed = new Map();
+  let revision = 0;
   const key = ({recordingId, videoId}) => recordingId ? `recording:${recordingId}` : videoId;
   for (const action of queue) chosen.set(key(action), action);
   const publish = detail => window.dispatchEvent(new CustomEvent('track-like-changed', {
     detail: {...detail, liked: detail.likeStatus === 'LIKE'},
   }));
+  const observe = (subject, status, started = revision) => {
+    if (!['LIKE', 'DISLIKE', 'INDIFFERENT'].includes(status)) return;
+    const id = key(subject);
+    if (chosen.has(id) || (changed.get(id) || 0) > started) return;
+    saved.set(id, status);
+    publish({...subject, likeStatus: status});
+  };
   const save = () => {
     try { window.localStorage?.setItem(storageKey, JSON.stringify(queue)); }
     catch (error) { console.debug('[Rating] pending capture storage unavailable', error); }
@@ -31,7 +41,7 @@ window.tcRatings = (() => {
       for (const action of [...queue]) {
         if (action.captured && !reconcileCaptured) continue;
         let accepted = false;
-        let reconciled = false;
+        let status = action.likeStatus;
         try {
           // A lost reply may already have captured this desired state. Read it
           // before retrying, and never resend an older uncertain choice over a
@@ -39,14 +49,11 @@ window.tcRatings = (() => {
           if (action.uncertain || action.captured) {
             if (queue.some(next => key(next) === key(action) && queue.indexOf(next) > queue.indexOf(action))) {
               accepted = true;
-              reconciled = true;
             } else {
               const response = await read(action);
               if (!response.ok) throw new Error('Rating state unavailable');
-              const status = (await response.json()).status;
+              status = (await response.json()).status;
               accepted = action.captured || status === action.likeStatus;
-              if (action.captured) action.likeStatus = status;
-              reconciled = accepted;
             }
           }
           if (!accepted && !action.captured) {
@@ -64,23 +71,21 @@ window.tcRatings = (() => {
                   advance: action.advance, action: action.likeStatus === 'DISLIKE' ? 'dislike' : 'like'}),
                 signal: AbortSignal.timeout(15000),
               });
-            accepted = response.ok && (await response.json()).ok === true;
+            if (response.ok) {
+              const result = await response.json();
+              status = result.status;
+              accepted = result.ok === true && ['LIKE', 'DISLIKE', 'INDIFFERENT'].includes(status);
+            }
           }
         } catch (error) {
           console.debug('[Rating] capture response unavailable', error);
         }
         if (accepted) {
-          if (reconciled) {
-            queue = queue.filter(pending => pending.id !== action.id);
-            if (chosen.get(key(action))?.id === action.id) {
-              publish(action);
-              chosen.delete(key(action));
-            }
-          } else {
-            // Keep the acknowledged choice across navigation: HTML may have
-            // started loading before the backend captured it. The next page
-            // mounts with this intent, then reads current state without replay.
-            action.captured = true;
+          queue = queue.filter(pending => pending.id !== action.id);
+          if (chosen.get(key(action))?.id === action.id) {
+            chosen.delete(key(action));
+            changed.set(key(action), ++revision);
+            observe(action, status);
           }
           save();
         }
@@ -102,7 +107,9 @@ window.tcRatings = (() => {
   // remove it. pageshow follows component initialization, including Alpine.
   return {
     flush,
-    current(subject) { return chosen.get(key(subject))?.likeStatus; },
+    version() { return revision; },
+    observe,
+    current(subject) { return chosen.get(key(subject))?.likeStatus || saved.get(key(subject)); },
     pending(subject) {
       const action = chosen.get(key(subject));
       return action && !action.captured ? action.likeStatus : undefined;
@@ -111,6 +118,7 @@ window.tcRatings = (() => {
       const action = {id: crypto.randomUUID(), recordingId, videoId, likeStatus, advance, listeningChoice};
       queue = queue.filter(previous => !previous.captured || key(previous) !== key(action));
       chosen.set(key(action), action);
+      changed.set(key(action), ++revision);
       queue.push(action);
       save();
       publish(action);

@@ -80,7 +80,7 @@ class VibeEvaluationRepo(Repo):
     def storage_statistics(self):
         try:
             sizes = [dict(row) for row in self.conn.execute('SELECT name,sum(pgsize) AS bytes '
-                "FROM dbstat WHERE name IN ('measurements','recording_vibes','predictions','vibe_versions') GROUP BY name")]
+                "FROM dbstat WHERE name IN ('measurements','recording_vibes','predictions') GROUP BY name")]
         except sqlite3.OperationalError:
             sizes = None
         return {'sql_owner_bytes': sizes,

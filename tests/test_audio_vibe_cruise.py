@@ -154,15 +154,12 @@ def test_default_configuration_and_local_rollback(monkeypatch):
     monkeypatch.delenv(cruise.MODE_KEY)
     assert cruise.mode() == 'active'
     assert cruise.configured_path() == str(cruise.DEFAULT_PATH)
-    active = cruise.identity()
     features.LOCAL_ENV.write_text(cruise.MODE_KEY + '=off\n')
     assert cruise.mode() == 'off'
-    assert cruise.identity() != active
     monkeypatch.setenv(cruise.MODE_KEY, 'active')
-    assert cruise.identity() == active
+    assert cruise.mode() == 'active'
     features.LOCAL_ENV.write_text(cruise.ENVIRONMENT_KEY + '=\n')
     assert cruise.configured_path() is None
-    assert cruise.identity() != active
 
 
 def test_missing_metadata_does_not_block_audio_model_or_require_labels(store):
@@ -232,11 +229,10 @@ def test_background_rollout_replaces_one_vote_updates_consumers_and_rolls_back(s
     drain(store, batch=1).close()
     before, neighbour_before = fits(store, own), fits(store, neighbour)
     assert 'cruise' not in before and 'cruise' not in neighbour_before
-    stamp = vibe_preparation.version()
     path = controlled(tmp_path, rows)
     monkeypatch.setenv(cruise.ENVIRONMENT_KEY, str(path))
     monkeypatch.setenv(cruise.MODE_KEY, 'active')
-    assert vibe_preparation.version() != stamp
+    store._next_vibe_groom_at = 0
     statements = []
     store.conn.set_trace_callback(statements.append)
     drain(store, batch=1).close()
@@ -251,10 +247,9 @@ def test_background_rollout_replaces_one_vote_updates_consumers_and_rolls_back(s
     assert home_vibe.affinity({'key': neighbour}, 'cruise', compact) == pytest.approx(.5 + (.775 - .5) / 3)
     # The independent Cruise head cannot alter radio's Energize/Release intensity.
     assert musical_character.provenance({'musical': compact[own]})['intensity_ensemble'] is None
-    # A replaced artifact invalidates prepared measurements without a new capture.
-    active_stamp = vibe_preparation.version()
+    # The next grooming pass applies a replaced artifact without a new capture.
     controlled(tmp_path, rows, valence=.2)
-    assert vibe_preparation.version() != active_stamp
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert fits(store, own)['cruise']['score'] == pytest.approx(.475)
     assert fits(store, neighbour)['cruise']['score'] == pytest.approx(.475)
@@ -264,6 +259,7 @@ def test_background_rollout_replaces_one_vote_updates_consumers_and_rolls_back(s
     drain(store, batch=1).close()
     assert fits(store, neighbour)['cruise']['source'] == 'artist_genre'
     monkeypatch.setenv(cruise.MODE_KEY, 'off')
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert fits(store, own) == before
     assert fits(store, neighbour) == neighbour_before

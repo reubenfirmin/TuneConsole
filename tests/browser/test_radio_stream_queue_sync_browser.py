@@ -23,6 +23,8 @@ pytestmark = pytest.mark.browser
 
 NATIVE_QUEUE = '''<script>
   fixture.nativeIds = __INITIAL_QUEUE__;
+  fixture.title = 'Song ' + Number(fixture.videoId.slice(-4));
+  fixture.setBar(); fixture.setMedia();
   fixture.holdRefresh = __HOLD_REFRESH__;
   fixture.refreshCommands = [];
   fixture.watchCommands = [];
@@ -79,8 +81,12 @@ NATIVE_QUEUE = '''<script>
     const watch = event.detail.endpoint.watchEndpoint;
     fixture.watchCommands.push(watch);
     await fixture.fetchQueue();
-    if (watch.playlistId !== fixture.playlist || fixture.nativeIds[watch.index] !== watch.videoId)
+    if (watch.playlistId !== fixture.playlist ||
+        window.__tcRadioSession.inspect().expected.videoIds[watch.index] !== watch.videoId)
       throw Error('Playback must use the saved playlist occurrence');
+    // A known video can start before this playlist's updated membership is
+    // readable. Music then has only that song loaded until a later refresh.
+    if (!fixture.nativeIds.includes(watch.videoId)) fixture.nativeIds = [watch.videoId];
     fixture.videoId = watch.videoId;
     fixture.title = 'Song ' + Number(watch.videoId.slice(-4));
     const url = new URL(location.href);
@@ -138,11 +144,49 @@ class HeldBrowserReply:
             self.resolve(identity, *args, **kwargs)
 
 
+class HeldRadioObservation:
+    """Lose passive queue readbacks while commands and real media keep moving."""
+    def __init__(self, worker):
+        self.worker = worker
+        worker.evaluate('''() => {
+            const send = tuneConsole.transport.send;
+            const hold = globalThis.__heldRadioObservation = {
+                active: false, entered: false, released: false, latest: null, send
+            };
+            tuneConsole.transport.send = frame => {
+                if (hold.active && frame.type === 'radio-state') {
+                    hold.entered = true; hold.latest = frame;
+                    return true;
+                }
+                return send(frame);
+            };
+        }''')
+
+    def arm(self):
+        self.worker.evaluate('globalThis.__heldRadioObservation.active = true')
+
+    def pending(self):
+        return self.worker.evaluate('''() => {
+            const hold = globalThis.__heldRadioObservation;
+            return hold.active && hold.entered;
+        }''')
+
+    def release(self):
+        # Deliver only the newest actual state. Replaying an old observation
+        # after a later queue revision would manufacture a stale readback.
+        self.worker.evaluate('''() => {
+            const hold = globalThis.__heldRadioObservation;
+            hold.active = false; hold.released = true;
+            if (hold.latest) { hold.send(hold.latest); hold.latest = null; }
+        }''')
+
+
 @pytest.fixture
 def stream_mirror(installed_bridge, monkeypatch):
     remote = MirrorClient()
     remote.hold = False
     remote.reply = HeldBrowserReply(installed_bridge.bridge, monkeypatch)
+    remote.observation = HeldRadioObservation(installed_bridge.worker)
     access = YouTubeMusicIAO(installed_bridge.bridge, min_interval=0)
     append = remote.add_playlist_items
 
@@ -163,6 +207,7 @@ def stream_mirror(installed_bridge, monkeypatch):
         yield remote
     finally:
         remote.reply.release()
+        remote.observation.release()
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
@@ -289,11 +334,11 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     other.goto(base + '/artists')
     remote.hold = delayed_publication
     if delayed_observation:
-        # Hold the original maintenance observation's reply before selecting a
-        # replacement. Urgent boundary protection must still reach the browser.
-        remote.reply.match = lambda frame: frame.get('type') == 'radio-session' and frame.get('refresh')
+        # Radio commands have no reply. Hold the independent actual-queue
+        # readbacks; selecting and sounding the new tail must still work.
+        remote.observation.arm()
         radio.session.wake.set()
-        h.eventually(remote.reply.entered.is_set)
+        h.eventually(remote.observation.pending)
     music.evaluate("window.addEventListener('ended', () => { fixture.boundaryReached = true; }, true)")
     original_entries = radio.recordings.entries(radio.session)
     if reindexed_rows:
@@ -302,6 +347,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         # Start with no loaded successor, as in the owner's missing-tail report.
         music.evaluate('fixture.rowIndexOffset = 50; fixture.nativeIds = [fixture.videoId]')
     attempts = []
+    dispatch = radio.playback.dispatch
     if missed_dispatch:
         def unavailable(request):
             attempts.append(request)
@@ -312,22 +358,34 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         page.locator(f'.radio-direction[data-slot="{slot}"] .radio-direction-heading').click()
     assert receipt.value.json()['ok']
     if missed_dispatch:
-        assert len(attempts) == 1
+        h.eventually(lambda: bool(attempts))
     h.eventually(lambda: radio.session.directions.active == slot)
-    if delayed_publication or delayed_observation:
+    if delayed_publication:
         h.eventually(remote.reply.entered.is_set)
         assert remote.reply.request['id'] in h.bridge._pending
-        assert music.evaluate('fixture.refreshCommands.length') == refreshes_before_selection
-    else:
+    if delayed_observation:
+        assert remote.observation.pending()
+    if not missed_dispatch:
         music.wait_for_function('before => fixture.refreshCommands.length > before',
                                 arg=refreshes_before_selection, timeout=15000)
     if second_switch:
+        # The first response also publishes a fresh menu identity. Wait for
+        # its ordinary DOM swap before clicking the second visible choice;
+        # provider delivery and passive observations stay held throughout.
+        expect(page.locator(f'.radio-direction[data-slot="{slot}"]')).to_have_class(
+            re.compile(r'\bis-active\b'))
         with page.expect_response(lambda response: urlsplit(response.url).path == '/radio/select') as receipt:
             page.locator(f'.radio-direction[data-slot="{second_slot}"] .radio-direction-heading').click()
         assert receipt.value.json()['ok']
         h.eventually(lambda: radio.session.directions.active == second_slot)
         slot = second_slot
     selected_next = 5 if second_switch else 3
+    if not missed_dispatch:
+        # Receipt-free commands travel independently of the HTTP response.
+        # Deliver the selected intent before deliberately forcing a real end,
+        # without requiring provider publication or a passive queue readback.
+        music.wait_for_function('video => window.__tcRadioSession.inspect().expected?.videoIds[1] === video',
+                                arg=f'switch{selected_next:04d}', timeout=15000)
     saved = h.store.playlists.device_playlist(started['local_id'])
     assert saved['entries'][0]['id'] == started['entries'][0]['occurrenceId']
     assert saved['entries'][1]['identity_key'] == rows[f'switch{selected_next:04d}']['key']
@@ -345,9 +403,9 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         assert watch['videoId'] == 'switch0000'
         assert 'index' not in watch and 'startTimeSeconds' not in watch
     heard = ['switch0000']
-    if delayed_refresh or delayed_publication or delayed_observation:
+    if delayed_refresh:
         assert music.evaluate('fixture.nativeIds') == ['switch0000', 'switch0001', 'switch0002']
-    else:
+    elif not delayed_publication and not delayed_observation:
         music.wait_for_function('ids => JSON.stringify(fixture.nativeIds) === JSON.stringify(ids)',
                                 arg=[f'switch{index:04d}' for index in (0, selected_next, selected_next + 1)],
                                 timeout=15000)
@@ -379,8 +437,13 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         assert adopted[1]['id'] == original_entries[1]['occurrenceId']
         assert adopted[2]['identity_key'] == rows['switch0003']['key']
         assert len(dispatches) == initial_dispatches
-        assert remote.reply.request['id'] in h.bridge._pending
-        remote.reply.release()
+        assert remote.observation.pending()
+        remote.observation.release()
+        # Delivery was unavailable through the first actual native transition.
+        # Restore it only after that song has independently been adopted, then
+        # let ordinary maintenance repair the chosen continuation.
+        monkeypatch.setattr(radio.playback, 'dispatch', dispatch)
+        radio.session.wake.set()
         h.eventually(lambda: [item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']] == [
             'switch0000', 'switch0001', 'switch0003', 'switch0004'])
         music.wait_for_function('JSON.stringify(fixture.nativeIds) === JSON.stringify(["switch0000","switch0001","switch0003","switch0004"])')
@@ -392,14 +455,6 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
             video.loop = false;
             video.currentTime = video.duration - .15;
         }''')
-        if (delayed_publication or delayed_observation) and not missed_dispatch and offset == 0:
-            music.wait_for_function('fixture.boundaryReached')
-            assert music.evaluate('fixture.videoId') == 'switch0000', music.evaluate(
-                'window.__tcRadioSession.inspect()')
-            assert music.evaluate('document.querySelector("video").ended')
-            assert music.evaluate('fixture.refreshCommands.length') == refreshes_before_selection
-            assert remote.reply.request['id'] in h.bridge._pending
-            remote.reply.release()
         _sample(h, music)
         title = f'Song {int(video[-4:])}'
         try:
@@ -429,6 +484,17 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
             }, indent=2))
             raise
         expect(page.locator('tr.radio-playing')).to_have_attribute('data-recording-key', rows[video]['key'])
+        if (delayed_publication or delayed_observation) and not missed_dispatch and offset == 0:
+            # The selected successor is already sounding while the provider
+            # or earlier observation reply is still unavailable.
+            assert music.evaluate('fixture.videoId') == video
+            assert music.evaluate('!document.querySelector("video").paused')
+            if delayed_publication:
+                assert remote.reply.request['id'] in h.bridge._pending
+                remote.reply.release()
+            if delayed_observation:
+                assert remote.observation.pending()
+                remote.observation.release()
         heard.append(video)
         h.eventually(lambda: [track['video_id'] for track in radio.session.heard] == heard)
         h.eventually(lambda: len(remote.playlists['PL_MIRROR_1']['tracks']) == len(heard) + 2,
@@ -458,10 +524,13 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     page.screenshot(path=artifacts / f'stream-{capture_name}-selected.png', full_page=True)
     assert remote.creations == 1
     assert [track['video_id'] for track in radio.session.heard] == heard
-    assert len(music.evaluate('fixture.watchCommands')) == int(
-        not missed_dispatch and (delayed_refresh or delayed_publication or delayed_observation))
-    if delayed_publication or delayed_observation:
+    watches = music.evaluate('fixture.watchCommands')
+    assert all(watch['videoId'] in heard[1:] for watch in watches)
+    assert len(watches) == len({watch['videoId'] for watch in watches})
+    if delayed_publication:
         assert remote.reply.released and remote.reply.request['id'] not in h.bridge._pending
+    if delayed_observation:
+        assert not remote.observation.pending()
     assert 'switch0002' not in heard
     other.close()
     music.close()

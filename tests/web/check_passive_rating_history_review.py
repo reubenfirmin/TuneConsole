@@ -12,9 +12,10 @@ from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
 
 @pytest.mark.parametrize('status', ['LIKE', 'DISLIKE'])
-@pytest.mark.parametrize('entry', ['passive-play', 'explicit-click'])
+@pytest.mark.parametrize('entry', ['passive-play', 'explicit-click', 'native-click'])
 def test_native_readout_is_not_a_new_confirmed_rating_action(
-        file_backed_store, record_property, status, entry):
+        file_backed_store, monkeypatch, record_property, status, entry):
+    monkeypatch.setenv('YT_PLAYLIST_LISTENING_CHARTS', '1')
     store = file_backed_store
     account = store.accounts.upsert_account('Main', None, True)
     video = 'a1234567890'
@@ -34,6 +35,18 @@ def test_native_readout_is_not_a_new_confirmed_rating_action(
                               'listeningId': 'private-native-readout', 'timeZone': 'UTC'})
                 eventually(lambda: (store.tracks.item_rating(account, video) or {}).get('status') == status)
                 eventually(lambda: bool(list(store.history.listening_window_plays(now - 1, now))))
+            start, = store.player_events.player_events_since(now - 1, 'listen_start')
+            assert json.loads(start['payload'])['rating'] == status
+            assert (start['account_id'], start['video_id'], start['at']) == (account, video, now)
+        elif entry == 'native-click':
+            with http.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+                ws.send_json({'type': 'pevent', 'kind': 'rate', 'videoId': video,
+                    'brandId': '', 'brandKnown': True, 'phase': 'settled',
+                    'success': True, 'httpStatus': 200,
+                    'url': 'https://music.youtube.com/youtubei/v1/like/' + (
+                        'like' if status == 'LIKE' else 'dislike'),
+                    'body': json.dumps({'target': {'videoId': video}})})
+                eventually(lambda: (store.tracks.item_rating(account, video) or {}).get('status') == status)
         else:
             response = http.post(f'/track/recording/{recording}/rating', data={'status': status})
             assert response.status_code == 200 and response.json() == {'ok': True}
@@ -56,7 +69,7 @@ def test_native_readout_is_not_a_new_confirmed_rating_action(
                   for name in ('hearts', 'skulls', 'clears')}
         record_property('observed', json.dumps({'entry': entry, 'status': status,
                         'actions': actions, 'served_totals': totals}, default=str))
-        expected = int(entry == 'explicit-click')
+        expected = int(entry != 'passive-play')
         assert len(actions) == expected, f'{entry} {status} manufactured actions: {actions}'
         assert totals == {'hearts': expected if status == 'LIKE' else 0,
                           'skulls': expected if status == 'DISLIKE' else 0, 'clears': 0}

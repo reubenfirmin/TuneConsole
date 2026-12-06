@@ -688,7 +688,7 @@ def test_radio_refill_uses_persisted_scope_and_replenishes_blocked_direction(sto
                              for v in ('original', 'cover', 'other'))
     _edit(store, 'cover', kind='cover_of', other_video='original')
     pid = store.playlists.upsert_playlist(account, 'resumed', 'Radio', 1, '', 1)
-    candidates = Mock(blocked=set(), muted=set(), tuning={})
+    candidates = Mock(blocked=set(), muted=set(), tuning={'theme': .5, 'energy': .5}, axes={})
     candidates.gap_pick.return_value = None
     candidates.next_track.return_value = other
     directions = SimpleNamespace(slots=[{'tracks': [cover]}], active=0, blocked=set(), continuation_excluded=set(),

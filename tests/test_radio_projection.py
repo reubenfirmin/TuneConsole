@@ -72,3 +72,32 @@ def test_changed_native_video_retains_its_own_identity_and_rating():
     history = history_tracks([queued], [observed], 0, 0)
     assert len(history) == 1
     assert history[0] == {**observed, 'radio_position': 0}
+
+
+def test_stream_projection_preserves_explicit_pending_jobs_without_count_inference():
+    from types import SimpleNamespace
+
+    from yt_playlist.web.radio_projection import saved_view, status_view
+    from yt_playlist.web.radio_state import Session
+
+    branches = [
+        {'slot': 0, 'tracks': [{'key': 'short-complete'}], 'filling': True,
+         'preparing': False, 'more_pending': False},
+        {'slot': 1, 'tracks': [{'key': 'pending-refill'}], 'filling': False,
+         'preparing': False, 'more_pending': True},
+        {'slot': 2, 'tracks': [{'key': 'retained-alternative'}], 'filling': False,
+         'preparing': True, 'more_pending': False},
+    ]
+    directions = SimpleNamespace(public=lambda *args, **kwargs: [dict(branch) for branch in branches],
+                                 active=0, menu_id='menu', revision=1)
+    session = Session(None, SimpleNamespace(tuning={}), None, 'Radio', app_owned=True,
+                      directions=directions)
+    visible = status_view(session, active=True, connected=True, now=10)['directions']
+    assert [(branch['preparing'], branch['more_pending']) for branch in visible] == [
+        (False, False), (False, True), (True, False)]
+    assert visible[2]['tracks'] == [{'key': 'retained-alternative'}]
+
+    saved = saved_view({'app_owned': True, 'directions': {'active': 0, 'filling': True,
+        'slots': [{'tracks': [{'key': 'short-saved'}]}]}}, active=True)
+    assert saved['directions'][0]['more_pending'] is False
+    assert saved['directions'][0]['preparing'] is False

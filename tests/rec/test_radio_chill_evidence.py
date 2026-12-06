@@ -102,7 +102,7 @@ def test_active_preview_keeps_relax_only_song_and_skips_unknown_or_strong_activa
     full_on = song('full-on', relax=1., release=.9)
     relaxed = song('relaxed', relax=.8)
     later = song('later', energize=.05)
-    candidates = SimpleNamespace(tuning={'energy': .1}, blocked=set(), muted=set(),
+    candidates = SimpleNamespace(tuning={'theme': .5, 'energy': .1}, blocked=set(), muted=set(),
                                  refresh_exclusions=Mock(), next_track=Mock(return_value=None))
     directions = RadioDirections(candidates, seed)
     directions.slots[0] = {'tracks': [unknown, full_on, relaxed, later]}

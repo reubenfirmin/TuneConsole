@@ -58,7 +58,9 @@
   };
   document.querySelector('.next-button button').onclick = () => {
     fixture.clicks.push('next');
-    fixture.videoId += '-next';
+    // A native queue that repeats a song stays on that video; tests set
+    // nextVideoIds to model it. The default models an unrelated next song.
+    fixture.videoId = fixture.nextVideoIds?.length ? fixture.nextVideoIds.shift() : fixture.videoId + '-next';
     fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
   };
   for (const action of ['like', 'dislike']) {

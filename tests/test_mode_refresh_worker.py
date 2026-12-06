@@ -14,6 +14,7 @@ from tests.store_fixture_support import (
 from yt_playlist.core import schema_inspection
 from yt_playlist.library import mode_composition
 from yt_playlist.core.store import Store
+from yt_playlist.core.worker_coordinator import BACKGROUND
 
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
@@ -110,6 +111,7 @@ def test_missing_pools_are_scheduled_even_while_models_need_refresh(store, monke
     worker._groom()
     assert len(scheduled) == 1
     assert scheduled[0]['full'] and scheduled[0]['prepare'] and scheduled[0]['bundles']
+    assert scheduled[0]['tv']
 
 
 def test_deferred_model_fit_still_prepares_candidates(store, monkeypatch):
@@ -241,7 +243,7 @@ def scheduled(store, monkeypatch):
             while worker._advance() is not None:
                 pass
         targets.append(lambda: worker.work.coordinator.call(
-            worker.work.wrap('recommendation updates', steps), priority=2))
+            worker.work.wrap('recommendation updates', steps), priority=BACKGROUND))
     monkeypatch.setattr(worker, '_start_loop', schedule)
     # The queue tests exercise ordering and retries. Downstream home/story
     # preparation is a separate collaborator, just like the full rebuild below.

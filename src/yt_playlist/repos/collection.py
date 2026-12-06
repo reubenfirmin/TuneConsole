@@ -4,13 +4,14 @@ library views that power the collection pages.
 from collections import OrderedDict
 from contextlib import contextmanager
 from yt_playlist.repos.album_queries import FETCH_STATE, PRIMARY_IDS, SAVED, TRACK_LINKS
-from yt_playlist.repos.catalog_query import EXPLICIT_TRACKS_SQL, playable_source_sql
-from yt_playlist.repos.recording_library import TRACKS_SQL as LIBRARY_TRACKS_SQL
+from yt_playlist.repos.catalog_query import EXPLICIT_TRACKS_SQL
 from yt_playlist.repos import (
     artist_catalog as artist_catalog,
     album_catalog as album_catalog,
     album_memberships,
     album_tracklists,
+    library_pages,
+    listening_views,
 )
 
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
@@ -19,7 +20,8 @@ from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_rea
 _PUBLISHED_OCCURRENCE_TRACKLISTS = (
     "SELECT p.provider_id FROM album_provider_ids p JOIN albums a ON a.id=p.album_id "
     "JOIN album_tracklists t ON t.id=a.current_tracklist_id WHERE p.provider='youtube' "
-    "AND t.status='complete' AND t.expected_count>0 AND t.expected_count="
+    # A list of owned files is not the YouTube release.
+    "AND t.provider='youtube' AND t.status='complete' AND t.expected_count>0 AND t.expected_count="
     "(SELECT count(*) FROM album_track_occurrences o WHERE o.tracklist_id=t.id) "
 )
 _COMPLETE_OCCURRENCE_TRACKLISTS = _PUBLISHED_OCCURRENCE_TRACKLISTS + (
@@ -154,6 +156,14 @@ class CollectionRepo(Repo):
         return self.conn.execute(_COMPLETE_OCCURRENCE_TRACKLISTS + ' AND p.provider_id=?', (browse_id,)).fetchone() is not None
 
     @lookup_read
+    def has_owned_files(self, browse_id):
+        """Whether local files belong to this YouTube release."""
+        return self.conn.execute(
+            "SELECT 1 FROM album_provider_ids p JOIN album_provider_ids owned ON owned.album_id=p.album_id "
+            "AND owned.provider='local' WHERE p.provider='youtube' AND p.provider_id=?",
+            (browse_id,)).fetchone() is not None
+
+    @lookup_read
     def has_published_album_tracklist(self, browse_id):
         """Provider completeness does not require saving every source to the library."""
         return self.conn.execute(_PUBLISHED_OCCURRENCE_TRACKLISTS + " AND p.provider_id=?",
@@ -163,8 +173,8 @@ class CollectionRepo(Repo):
     def playback_source_inputs(self, playlist_ytm_id, video_id, album_browse_id):
         playlist = self.conn.execute(
             "SELECT p.id,p.title FROM active_playlists p JOIN accounts i ON i.id=p.account_id "
-            "WHERE p.provider_playlist_id=? ORDER BY i.is_master DESC,p.id LIMIT 1",
-            (playlist_ytm_id,)).fetchone() if playlist_ytm_id else None
+            "WHERE p.provider_playlist_id=? OR p.playlist_scope_id=? ORDER BY i.is_master DESC,p.id LIMIT 1",
+            (playlist_ytm_id, playlist_ytm_id)).fetchone() if playlist_ytm_id else None
         albums = [dict(row) for row in self.conn.execute(
             "SELECT p.provider_id browse,a.title FROM albums a JOIN album_provider_ids p ON p.album_id=a.id "
             "WHERE p.provider='youtube' AND p.provider_id=?", (album_browse_id,))] if album_browse_id else [
@@ -174,6 +184,28 @@ class CollectionRepo(Repo):
                     f"JOIN {PRIMARY_IDS} p ON p.album_id=a.album_id AND p.provider='youtube' "
                     "WHERE e.video_id=? LIMIT 2", (video_id,))]
         return {'playlist': dict(playlist) if playlist else None, 'albums': albums}
+
+    @snapshot_read
+    def playback_context_entries(self, browse_id=None, *, album_id=None):
+        """Current album publication, including its unresolved captured songs."""
+        if type(album_id) is int and album_id > 0:
+            clause, params = 'a.id=?', (album_id,)
+        elif isinstance(browse_id, str) and browse_id:
+            clause, params = ("a.id=(SELECT album_id FROM album_provider_ids "
+                              "WHERE provider='youtube' AND provider_id=? LIMIT 1)"), (browse_id,)
+        else:
+            return []
+        rows = [dict(row) for row in self.conn.execute('''
+            SELECT o.id,a.id album_id,COALESCE(r.redirect_recording_id,r.id) recording_id,
+                COALESCE(r.title,o.captured_title) title,COALESCE(r.artist,o.captured_credit) artist,
+                o.raw_source_ref video_id,
+                (SELECT p.provider_id FROM album_provider_ids p WHERE p.album_id=a.id
+                 AND p.provider='youtube' ORDER BY p.provider_id LIMIT 1) album_browse_id
+            FROM albums a
+            JOIN album_track_occurrences o ON o.tracklist_id=a.current_tracklist_id
+            LEFT JOIN recordings r ON r.id=o.recording_id
+            WHERE ''' + clause + ' ORDER BY o.position,o.id', params)]
+        return rows
 
     # --- saved albums (mirror of the YouTube Music library, synced locally) ---
     @contextmanager
@@ -439,8 +471,9 @@ class CollectionRepo(Repo):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        return dict(self.conn.execute('SELECT identity_key,plays FROM listening_day_counts '
-            'WHERE identity_key IN (' + ','.join('?' for _ in keys) + ')', keys))
+        listening, names = listening_views.materialized(keys)
+        return dict(self.conn.execute(
+            f"WITH {listening} SELECT identity_key,plays FROM {names['listening_day_counts']}", keys))
 
     @snapshot_read
     def local_collection_recordings(self):
@@ -455,63 +488,13 @@ class CollectionRepo(Repo):
         ''')}
 
     @snapshot_read
-    def collection_album_inputs(self, *, playable_only=False):
-        playable = f"AND {playable_source_sql('source')} " if playable_only else ''
-        rows = self.conn.execute(
-            "SELECT a.id album_id,a.title album,t.identity_key key,a.artist artist, "
-            "COALESCE(p.provider_id,MIN(local.provider_id)) browse, "
-            "       MIN(t.thumbnail) thumb, GROUP_CONCAT(DISTINCT pt.playlist_id) pls "
-            f"FROM albums a JOIN {self.album_tracks_table} at ON at.album_id=a.id JOIN catalog_tracks t ON t.id=at.entry_id "
-            "JOIN track_sources source ON source.id=t.id "
-            "LEFT JOIN playlist_tracks pt ON pt.track_id=t.id "
-            f"LEFT JOIN {PRIMARY_IDS} p ON p.album_id=a.id AND p.provider='youtube' "
-            "LEFT JOIN album_provider_ids local ON local.album_id=a.id AND local.provider='local' "
-            "WHERE NULLIF(a.title,'') IS NOT NULL AND a.canonical_album_id IS NULL "
-            "AND (p.provider_id IS NOT NULL OR local.provider_id IS NOT NULL) "
-            "AND (pt.playlist_id IS NOT NULL OR local.provider_id IS NOT NULL) "
-            f"{playable}"
-            "GROUP BY a.id,t.identity_key").fetchall()
-        return {'tracks': [dict(row) for row in rows], 'plays': self._play_counts(row['key'] for row in rows)}
+    def collection_albums(self, *, playable_only=False):
+        return library_pages.album_rows(self.conn, album_tracks=self.album_tracks_table, playable_only=playable_only)
 
     @snapshot_read
-    def collection_artist_inputs(self, *, playable_only=False):
-        playable = f"WHERE {playable_source_sql('source')}" if playable_only else ''
-        rows = self.conn.execute(
-            # Flattening the metadata-backed tracks view into this aggregate
-            # can make SQLite scan recordings once for every artist credit.
-            # Project the four required fields once before joining membership.
-            # The occurrence view's computed entry key has no type affinity.
-            # Give the materialized projection an integer key so SQLite can
-            # index this join instead of scanning all album entries per track.
-            f"WITH album_entries AS MATERIALIZED (SELECT CAST(entry_id AS INTEGER) entry_id,album_id "
-            f"FROM {self.album_tracks_table} WHERE entry_id IS NOT NULL), "
-            f"library AS MATERIALIZED (SELECT t.id,t.recording_id,t.artist,t.identity_key,t.thumbnail "
-            f"FROM ({LIBRARY_TRACKS_SQL}) t JOIN track_sources source ON source.id=t.id {playable}), "
-            "representatives AS (SELECT recording_id,MIN(id) id FROM library GROUP BY recording_id), "
-            "library_tracks AS MATERIALIZED (SELECT l.* FROM library l JOIN representatives r ON r.id=l.id), "
-            f"credits AS (SELECT entry_id,COUNT(*) n FROM {self.entry_artists_table} GROUP BY entry_id) "
-            "SELECT CASE WHEN credits.n=1 "
-            "THEN t.artist ELSE ta.credit END artist,ta.artist_id,t.identity_key key,a.id album_id,ap.provider_id browse, "
-            "       COALESCE(p.provider_id,(SELECT MIN(provider_id) FROM album_provider_ids "
-            "           WHERE album_id=a.id AND provider='local')) album_browse,MIN(NULLIF(t.thumbnail,'')) thumb, "
-            "       GROUP_CONCAT(DISTINCT pt.playlist_id) pls "
-            f"FROM library_tracks t JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id "
-            "JOIN credits ON credits.entry_id=t.id LEFT JOIN artist_provider_ids ap "
-            "ON ap.artist_id=ta.artist_id AND ap.provider='youtube' "
-            "LEFT JOIN track_sources copies ON copies.recording_id=t.recording_id "
-            "LEFT JOIN album_entries at ON at.entry_id=copies.id LEFT JOIN albums a ON a.id=at.album_id "
-            f"LEFT JOIN {PRIMARY_IDS} p ON p.album_id=a.id AND p.provider='youtube' "
-            "LEFT JOIN playlist_tracks pt ON pt.track_id=copies.id "
-            "WHERE t.artist<>'' AND (pt.playlist_id IS NOT NULL OR copies.source_type='local' "
-            "OR EXISTS(SELECT 1 FROM saved_album_memberships m WHERE m.album_id=a.id)) "
-            "GROUP BY ta.artist_id,t.identity_key,a.id").fetchall()
-        saved = [] if playable_only else self.conn.execute(
-                'SELECT DISTINCT a.id album_id,a.thumbnail,aa.artist_id,aa.credit artist,ap.provider_id browse '
-                'FROM albums a JOIN saved_album_memberships m ON m.album_id=a.id '
-                'JOIN album_artists aa ON aa.album_id=a.id LEFT JOIN artist_provider_ids ap '
-                "ON ap.artist_id=aa.artist_id AND ap.provider='youtube'").fetchall()
-        return {'tracks': [dict(row) for row in rows], 'saved': [dict(row) for row in saved],
-                'plays': self._play_counts(row['key'] for row in rows)}
+    def collection_artists(self, *, playable_only=False):
+        return library_pages.artist_rows(self.conn, album_tracks=self.album_tracks_table,
+            entry_artists=self.entry_artists_table, playable_only=playable_only)
 
     @snapshot_read
     def artist_album_inputs(self, artist, browse_id=None):
@@ -522,29 +505,29 @@ class CollectionRepo(Repo):
                 aid = row[0]
         if aid is None:
             return {'albums': [], 'singles': False, 'tracks': [], 'plays': {}}
-        albums = self.conn.execute(
+        # The artist's own entries and their releases are read once and reused.
+        scope = ("WITH artist_tracks AS MATERIALIZED (SELECT t.* FROM (" + EXPLICIT_TRACKS_SQL + ") t "
+                 f"WHERE t.id IN (SELECT ta.entry_id FROM {self.entry_artists_table} ta WHERE ta.artist_id=?)), "
+                 "album_entries AS MATERIALIZED (SELECT CAST(at.entry_id AS INTEGER) entry_id,at.album_id "
+                 f"FROM {self.album_tracks_table} at WHERE at.entry_id IN (SELECT id FROM artist_tracks)) ")
+        albums = self.conn.execute(scope +
                 "SELECT a.id,a.title album,a.year,a.thumbnail thumb,COALESCE(p.provider_id, "
                 "(SELECT MIN(provider_id) FROM album_provider_ids WHERE album_id=a.id AND provider='local')) browse, "
                 "EXISTS(SELECT 1 FROM saved_album_memberships m WHERE m.album_id=a.id) saved "
                 f"FROM albums a LEFT JOIN {PRIMARY_IDS} p ON p.album_id=a.id AND p.provider='youtube' "
                 "WHERE EXISTS(SELECT 1 FROM album_provider_ids ids WHERE ids.album_id=a.id "
                 "AND ids.provider IN ('youtube','local')) AND ("
-                f"EXISTS(SELECT 1 FROM {self.album_tracks_table} at JOIN ({EXPLICIT_TRACKS_SQL}) t ON t.id=at.entry_id "
-                f"JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id WHERE at.album_id=a.id AND ta.artist_id=?) "
+                "a.id IN (SELECT album_id FROM album_entries) "
                 "OR (EXISTS(SELECT 1 FROM saved_album_memberships m WHERE m.album_id=a.id) "
                 "AND EXISTS(SELECT 1 FROM album_artists aa WHERE aa.album_id=a.id AND aa.artist_id=?)))", (aid,aid)).fetchall()
-        singles = self.conn.execute(
-                f"SELECT 1 FROM ({EXPLICIT_TRACKS_SQL}) t JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id WHERE ta.artist_id=? AND NULLIF(TRIM(t.album),'') IS NULL "
-                f'AND NOT EXISTS(SELECT 1 FROM {self.album_tracks_table} at WHERE at.entry_id=t.id) LIMIT 1', (aid,)).fetchone()
-        tracks = self.conn.execute(
-                f"WITH album_entries AS MATERIALIZED (SELECT CAST(entry_id AS INTEGER) entry_id,album_id "
-                f"FROM {self.album_tracks_table} WHERE entry_id IS NOT NULL) "
+        tracks = self.conn.execute(scope +
                 "SELECT at.album_id,t.identity_key,MIN(NULLIF(t.thumbnail,'')) thumb, "
-                f"GROUP_CONCAT(DISTINCT pt.playlist_id) pls FROM ({EXPLICIT_TRACKS_SQL}) t LEFT JOIN album_entries at ON at.entry_id=t.id "
-                f"JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id LEFT JOIN playlist_tracks pt ON pt.track_id=t.id "
-                "WHERE ta.artist_id=? AND (at.album_id IS NOT NULL OR NULLIF(TRIM(t.album),'') IS NULL) "
+                "GROUP_CONCAT(DISTINCT pt.playlist_id) pls FROM artist_tracks t "
+                "LEFT JOIN album_entries at ON at.entry_id=t.id LEFT JOIN playlist_tracks pt ON pt.track_id=t.id "
+                "WHERE at.album_id IS NOT NULL OR NULLIF(TRIM(t.album),'') IS NULL "
                 "GROUP BY at.album_id,t.identity_key", (aid,)).fetchall()
-        return {'albums': [dict(row) for row in albums], 'singles': singles is not None,
+        singles = any(row['album_id'] is None for row in tracks)
+        return {'albums': [dict(row) for row in albums], 'singles': singles,
                 'tracks': [dict(row) for row in tracks],
                 'plays': self._play_counts(row['identity_key'] for row in tracks)}
 

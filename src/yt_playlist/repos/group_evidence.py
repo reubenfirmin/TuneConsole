@@ -82,6 +82,23 @@ class GroupEvidenceRepo(Repo):
                     f'SELECT DISTINCT {column} FROM {owner} WHERE {column} IN ({marks})', names))
         return owned
 
+    @finalizer
+    @synchronized
+    def delete_unowned_output_receipts(self, identities):
+        ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+        if not ids:
+            return 0
+        removed = 0
+        with self.conn.atomic():
+            for start in range(0, len(ids), 128):
+                batch = ids[start:start + 128]
+                marks = ','.join('?' for _ in batch)
+                removed += self.conn.execute(
+                    f"DELETE FROM collection_file_writes WHERE kind='recommendation-output' "
+                    f'AND file_address IN ({marks}) AND chunk_id IS NULL AND display_key IS NULL',
+                    batch).rowcount
+        return removed
+
     @lookup_read
     def identities(self, kind, after, limit):
         if kind == 'pending':

@@ -13,14 +13,11 @@ from yt_playlist.rec import (
     artist_model, content_character, content_model, embed, model_refresh, musical_profiles,
 )
 from yt_playlist.rec.progressive import Preparation
-from yt_playlist.rec.vibe_score_versions import serving_prefix
 
 
 def _estimated(profile, scope, support=.6, *, qualified=True):
-    stamp = serving_prefix() + 'test-model'
-    fit_stamp = stamp + '/historical-calculation' if qualified else stamp
-    profile['vibes'] = {'inputs_version': stamp, 'intensity_fits': {'energize': {
-        'source': scope, 'score': .9, 'support': support, 'inputs_version': fit_stamp}}}
+    profile['vibes'] = {'intensity_fits': {'energize': {
+        'source': scope, 'score': .9, 'support': support}}}
     return profile
 
 

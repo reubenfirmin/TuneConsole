@@ -374,6 +374,9 @@ def test_confirmed_album_queue_returns_use_track_coverage_and_corrections_withou
     choice_evidence.respond(store, failed, 'start', start + 2 * 86400 + 2, option_id='record',
                             details={'video_id': 'unrelated'})
     now = start + 3 * 86400
+    from yt_playlist.core import playback_feedback
+    while playback_feedback.drain(store):
+        pass
     choice_evidence.compile_report(store, now)
     assert not any(store.collection.taste_album_contexts()[0]['track_days'].values())
     def check():
@@ -389,6 +392,8 @@ def test_confirmed_album_queue_returns_use_track_coverage_and_corrections_withou
     store.history.remove_listening_source('takeout', iid)
     choice_evidence.respond(store, oid, 'withdraw', now + 1,
                             details={'action_id': f'{oid}:choice:record'})
+    while playback_feedback.drain(store):
+        pass
     choice_evidence.compile_report(store, now + 2)
     for taste in (scoring.playlist_taste(store), scoring.content_taste(store)):
         source = next(row for row in taste.sources if row.get('browse') == 'record')

@@ -4,6 +4,7 @@ import json
 from yt_playlist.core.authentication import is_auth_error as _is_auth_error
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.core.activity import WorkClosing, check_stopping
+from yt_playlist.core.playback_inbox import PlaybackFeedbackPending
 from yt_playlist.util.matching import identity_key, track_artist
 from yt_playlist.util.action_kinds import SAVE_SONG
 from yt_playlist.util.music_catalog import release_year, song, source_fields
@@ -20,6 +21,14 @@ logger = logging.getLogger(__name__)
 _artist = track_artist
 
 
+def _drain(steps):
+    while True:
+        try:
+            next(steps)
+        except StopIteration as finished:
+            return finished.value
+
+
 class LibrarySynchronization:
     def __init__(self, *, accounts, collection, history, playlists, settings, tracks, sync, actions,
                  reconcile_ratings, record_ratings, retry_insertions, remember_album):
@@ -30,6 +39,11 @@ class LibrarySynchronization:
         self.retry_insertions, self.remember_album = retry_insertions, remember_album
 
     def run(self, clients, now, **options):
+        return sync_all(self, clients, now, **options)
+
+    def steps(self, clients, now, **options):
+        if sync_all is _sync_all:
+            return sync_steps(self, clients, now, **options)
         return sync_all(self, clients, now, **options)
 
     def identity(self, account_id, client, now, **options):
@@ -88,13 +102,13 @@ def _first_playlist_order(playlist):
         return (0, count)
     return (2, 0) if count == 0 else (1, 0)
 
-def sync_identity(store, account_id, client, now, on_progress=None, label=None,
-                  on_auth_expired=None, on_auth_ok=None, *, schedule=None, checkpoint=None):
+def sync_identity_steps(store, account_id, client, now, on_progress=None, label=None,
+                        on_auth_expired=None, on_auth_ok=None, *, schedule=None, checkpoint=None):
     schedule = schedule or Schedule(store.sync.state(), now)
     label = label or f"identity {account_id}"
     try:
-        resources, auth_bad = _sync_playlists(store, account_id, client, now, on_progress,
-                                             label, on_auth_expired, schedule, checkpoint)
+        resources, auth_bad = yield from _sync_playlists_steps(store, account_id, client, now, on_progress,
+                                                               label, on_auth_expired, schedule, checkpoint)
     except WorkClosing:
         raise
     except Exception as exc:
@@ -108,21 +122,28 @@ def sync_identity(store, account_id, client, now, on_progress=None, label=None,
         _emit(on_progress, "err", f"{label}: playlist library unavailable: {detail}")
     if checkpoint:
         checkpoint(resources)
+    yield
     if schedule.resource_due(account_id, "history"):
         resources["history"], history_auth_bad = _sync_history(
             store, account_id, client, now, on_progress, label, on_auth_expired)
         auth_bad = auth_bad or history_auth_bad
+        if checkpoint:
+            checkpoint(resources)
+        yield
     else:
         resources["history"] = retained(schedule.previous(account_id, "history"))
-    if checkpoint:
-        checkpoint(resources)
+        if checkpoint:
+            checkpoint(resources)
     if schedule.resource_due(account_id, 'saved_songs'):
         resources['saved_songs'], songs_auth_bad = _sync_saved_songs(store, account_id, client, now, on_progress)
         auth_bad = auth_bad or songs_auth_bad
+        if checkpoint:
+            checkpoint(resources)
+        yield
     else:
         resources['saved_songs'] = retained(schedule.previous(account_id, 'saved_songs'))
-    if checkpoint:
-        checkpoint(resources)
+        if checkpoint:
+            checkpoint(resources)
     if not auth_bad:
         store.reconcile_ratings(account_id, client)
         if on_auth_ok and any(r.get("status") == "complete" and not r.get("_retained")
@@ -133,6 +154,13 @@ def sync_identity(store, account_id, client, now, on_progress=None, label=None,
     _emit(on_progress, "info", f"{label}: {status} ({playlists.get('refreshed', 0)} playlists refreshed, "
           f"{playlists.get('skipped', 0)} skipped)")
     return {"label": label, "resources": resources, "status": status}
+
+
+def sync_identity(store, account_id, client, now, on_progress=None, label=None,
+                  on_auth_expired=None, on_auth_ok=None, *, schedule=None, checkpoint=None):
+    return _drain(sync_identity_steps(store, account_id, client, now, on_progress=on_progress,
+        label=label, on_auth_expired=on_auth_expired, on_auth_ok=on_auth_ok,
+        schedule=schedule, checkpoint=checkpoint))
 
 
 def _newer_song_removals(actions, account_id, baseline):
@@ -194,7 +222,7 @@ def _sync_saved_songs(store, account_id, client, now, on_progress=None):
         return resource('failed', error_summary(exc)), _is_auth_error(exc)
 
 
-def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_expired, schedule, checkpoint=None):
+def _sync_playlists_steps(store, account_id, client, now, on_progress, label, on_auth_expired, schedule, checkpoint=None):
     label = label or f"identity {account_id}"
     resources = {}
     auth_bad = False
@@ -258,6 +286,7 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
     groups = store.playlists.get_playlist_groups()        # for the generated-quarantine reconciliation below
     rated: dict[str, str] = {}                  # videoId -> likeStatus; see _STATUS_PRIORITY
     ratings_complete = True
+    positive_ratings_saved = False
     refreshed = skipped = incomplete = reused = 0
     previous_items = schedule.previous(account_id, "playlists").get("items", {})
     previous_listing = schedule.previous(account_id, "playlist_listing")
@@ -320,6 +349,7 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
             items[pid] = resource("failed", error_summary(e))
             if checkpoint:
                 checkpoint(resources)
+            yield
             continue
         ratings_complete = ratings_complete and _complete_rating_context(detail)
         complete = is_complete_playlist(detail)
@@ -359,7 +389,12 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
         positive = {t['videoId']: rated[t['videoId']] for t in detail['tracks']
                     if t.get('videoId') in rated and rated[t['videoId']] != 'INDIFFERENT'}
         if positive:
-            store.record_ratings(account_id, positive, source='sync', now=now)
+            try:
+                store.record_ratings(account_id, positive, source='sync', now=now)
+                positive_ratings_saved = True
+            except PlaybackFeedbackPending:
+                logger.info("identity %s: deferring per-playlist sync ratings while playback feedback replays",
+                            account_id)
         if not complete:
             _sync_generated_group(store, pid, detail.get("description"), groups, account_id)
             logger.warning("incomplete %s (%s); keeping any cached playlist/tracks until a complete read",
@@ -368,6 +403,7 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
                   i=i, total=total, stage='playlists', completed=i)
             if checkpoint:
                 checkpoint(resources)
+            yield
             continue
         cached = existing_by_remote.get(pid)
         retained_listing = resources['playlist_listing'].get('_retained')
@@ -387,6 +423,7 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
                   i=i, total=total, stage="playlists", completed=i)
             if checkpoint:
                 checkpoint(resources)
+            yield
             continue
         track_ids = list(dict.fromkeys(track_ids))
         store.retry_insertions(db_pid, client, now, attempts=1)
@@ -398,6 +435,7 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
               i=i, total=total, stage="playlists", completed=i)
         if checkpoint:
             checkpoint(resources)
+        yield
 
     # Prune playlists no longer in this identity's remote library (deleted elsewhere / stale rows),
     # but ONLY when the fetch actually returned a library. An empty result is almost always a
@@ -463,10 +501,22 @@ def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_
     # INDIFFERENT. Apply the same trustworthy evidence to account ratings and model feedback.
     if not ratings_complete:
         rated = {video_id: status for video_id, status in rated.items() if status != "INDIFFERENT"}
-    store.record_ratings(account_id, rated, source="sync", now=now)
+    try:
+        store.record_ratings(account_id, rated, source="sync", now=now)
+    except PlaybackFeedbackPending:
+        logger.info("identity %s: deferring sync ratings while playback feedback replays", account_id)
+        resources["ratings"] = resource(
+            "partial" if positive_ratings_saved else "skipped",
+            "Waiting for local playback feedback replay",
+        )
     logger.info("synced identity %s (%s): %d playlists listed, %d refreshed, %d skipped, %d incomplete, %d reused",
                 account_id, label, len(playlists), refreshed, skipped, incomplete, reused)
     return result()
+
+
+def _sync_playlists(store, account_id, client, now, on_progress, label, on_auth_expired, schedule, checkpoint=None):
+    return _drain(_sync_playlists_steps(store, account_id, client, now, on_progress,
+                                        label, on_auth_expired, schedule, checkpoint))
 
 
 def _sync_history(store, account_id, client, now, on_progress, label, on_auth_expired):
@@ -533,7 +583,7 @@ def refresh_playlist(store, account_id, client, provider_playlist_id, title, now
     _sync_generated_group(store, provider_playlist_id, detail.get('description'),
                           store.playlists.get_playlist_groups(),account_id)
 
-def _sync_saved_albums(store, clients, on_progress, *, schedule=None):
+def _sync_saved_albums_steps(store, clients, on_progress, *, schedule=None):
     """Refresh each complete account snapshot without deleting another account's evidence."""
     saved, snapshots, revisions = {}, {}, {}
     previous_saved_ids = store.collection.saved_album_ids() if schedule else set()
@@ -574,10 +624,11 @@ def _sync_saved_albums(store, clients, on_progress, *, schedule=None):
             logger.warning("saved-albums fetch failed: %s", e)
             outcomes[str(account_id)] = resource("skipped" if isinstance(e, BridgeError) else "failed",
                                                   error_summary(e))
+        yield
     if not snapshots:
         if schedule:
-            tracks = (_materialize_album_tracks(store, clients,
-                       {a['browse']: a for a in store.collection.get_saved_albums()}, on_progress)
+            tracks = ((yield from _materialize_album_tracks_steps(store, clients,
+                       {a['browse']: a for a in store.collection.get_saved_albums()}, on_progress))
                       if schedule.resource_due(None, "album_tracks") else
                       retained(schedule.previous(None, "album_tracks")))
             mirror = schedule.previous(None, "saved_album_mirror")
@@ -597,14 +648,18 @@ def _sync_saved_albums(store, clients, on_progress, *, schedule=None):
             'skipped', 'Saved-album mirror unchanged')
     saved = {a['browse']:a for a in store.collection.get_saved_albums()}
     _emit(on_progress, "info", f"saved albums: {len(saved)}")
-    tracks = (_materialize_album_tracks(store, clients, saved, on_progress)
+    tracks = ((yield from _materialize_album_tracks_steps(store, clients, saved, on_progress))
               if schedule is None or schedule.resource_due(None, "album_tracks") or
               bool(saved.keys() - previous_saved_ids)
               else retained(schedule.previous(None, "album_tracks")))
     return outcomes, resource("complete" if complete else "partial", refreshed=len(saved)), tracks
 
 
-def _materialize_album_tracks(store, clients, saved, on_progress):
+def _sync_saved_albums(store, clients, on_progress, *, schedule=None):
+    return _drain(_sync_saved_albums_steps(store, clients, on_progress, schedule=schedule))
+
+
+def _materialize_album_tracks_steps(store, clients, saved, on_progress):
     """Fold each saved album's TRACKS into the library so they count in the taste corpus (the model
     is built from your tracks; metadata alone doesn't). Incremental: a cached full track list
     proves materialization. An incidental playlist track cannot stand in for a complete album."""
@@ -635,6 +690,7 @@ def _materialize_album_tracks(store, clients, saved, on_progress):
             logger.warning("album-tracks fetch failed for %s: %s", bid, e)
             _emit(on_progress, "err", f"Could not read album {meta.get('title') or bid}: {error_summary(e)}")
             failed += 1
+            yield
             continue
         for t in (album or {}).get("tracks") or []:
             if not t.get("title"):
@@ -651,14 +707,20 @@ def _materialize_album_tracks(store, clients, saved, on_progress):
         store.remember_album(bid, album, meta)
         if not store.collection.is_album_tracklist_complete(bid):
             failed += 1
+        yield
     _emit(on_progress, "info", f"album tracks folded in: {added} from {len(todo)} album(s)")
     if failed:
         return resource("partial" if failed < len(todo) else "failed",
                         f"{failed} albums unavailable", refreshed=added, skipped=failed)
     return resource("complete", refreshed=added)
 
-def sync_all(store, clients, now, on_progress=None, on_auth_expired=None, on_auth_ok=None, *,
-             automatic=False, retry_now=False, max_age_s=86400):
+
+def _materialize_album_tracks(store, clients, saved, on_progress):
+    return _drain(_materialize_album_tracks_steps(store, clients, saved, on_progress))
+
+
+def sync_steps(store, clients, now, on_progress=None, on_auth_expired=None, on_auth_ok=None, *,
+               automatic=False, retry_now=False, max_age_s=86400):
     schedule = Schedule(store.sync.state(), now, automatic=automatic, retry_now=retry_now, max_age_s=max_age_s)
     attempt_revision = store.sync.begin_attempt(now)
     labels = {idn.id: idn.label for idn in store.accounts.get_accounts()}
@@ -679,7 +741,7 @@ def sync_all(store, clients, now, on_progress=None, on_auth_expired=None, on_aut
     for account_id, client in clients.items():
         check_stopping()
         try:
-            accounts[str(account_id)] = sync_identity(
+            accounts[str(account_id)] = yield from sync_identity_steps(
                 store, account_id, client, now, on_progress=on_progress, label=labels.get(account_id),
                 on_auth_expired=on_auth_expired, on_auth_ok=on_auth_ok, schedule=schedule,
                 checkpoint=lambda resources, identity=account_id: checkpoint(identity, resources))
@@ -692,7 +754,7 @@ def sync_all(store, clients, now, on_progress=None, on_auth_expired=None, on_aut
             accounts[str(account_id)] = {"label": labels.get(account_id), "status": "failed",
                 "resources": {name: resource("failed", detail)
                               for name in ("playlist_listing", "playlists", "ratings", "history", "saved_songs")}}
-    albums, mirror, tracks = _sync_saved_albums(store, clients, on_progress, schedule=schedule)
+    albums, mirror, tracks = yield from _sync_saved_albums_steps(store, clients, on_progress, schedule=schedule)
     for account_id, account in accounts.items():
         account["resources"]["saved_albums"] = albums[account_id]
         account["status"] = combined_status(account["resources"].values())
@@ -706,3 +768,13 @@ def sync_all(store, clients, now, on_progress=None, on_auth_expired=None, on_aut
     _emit(on_progress, "done" if status == "complete" else "info", f"sync {status}",
           final=True, outcome=status)
     return result
+
+
+def sync_all(store, clients, now, on_progress=None, on_auth_expired=None, on_auth_ok=None, *,
+             automatic=False, retry_now=False, max_age_s=86400):
+    return _drain(sync_steps(store, clients, now, on_progress=on_progress,
+        on_auth_expired=on_auth_expired, on_auth_ok=on_auth_ok,
+        automatic=automatic, retry_now=retry_now, max_age_s=max_age_s))
+
+
+_sync_all = sync_all

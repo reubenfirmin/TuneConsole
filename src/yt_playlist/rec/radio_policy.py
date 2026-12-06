@@ -12,6 +12,7 @@ from yt_playlist.rec.radio_genres import GenrePolicy
 from yt_playlist.rec.radio_identity import excluded as track_excluded
 
 logger = logging.getLogger(__name__)
+SOURCE_IDENTITY = frozenset({'key', 'id', 'recording_id', 'video_id', 'local_id'})
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class CandidateView:
     rejected: frozenset[str]
     metadata_rejected: frozenset[str]
     playlist_id: int | None = None
+    current: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -39,7 +41,7 @@ class PlaybackHistory:
 
 @dataclass(frozen=True)
 class FeedbackContext:
-    playlist: str
+    playlist: str | None
     identity: object
     started_at: float
     starts: Mapping[str, float]
@@ -69,6 +71,8 @@ class RadioPolicy:
         """Return the next eligible track for the current stream direction."""
         view.candidates.refresh_exclusions(self.now_fn())
         directions = view.directions
+        genres = GenrePolicy(view.candidates.tuning['theme'], list(view.selected),
+                             current=view.current, axes=getattr(view.candidates, 'axes', None))
         excluded = view.rejected
         catalog = getattr(self.store, 'tracks', None)
         if callable(query := getattr(catalog, 'version_policy', None)):
@@ -88,20 +92,25 @@ class RadioPolicy:
         mix_position = directions.mix_position(view.selected) if directions else None
         if callable(gap_pick):
             pick = gap_pick(list(view.selected), excluded=excluded, mix_position=mix_position)
-            if pick is not None:
+            if pick is not None and genres.allows(pick):
                 return pick
         pick = None
         if directions and (active := directions.slots[directions.active]):
             used = {t["key"] for t in view.selected} | excluded
             pick = next((t for t in active["tracks"] if not track_excluded(t, used)
                          and t['key'] not in view.candidates.blocked
+                         and genres.allows(t)
                          and radio_intensity.allows(t, view.candidates.tuning['energy'])
                          and (t.get('artist') or '').casefold() not in view.candidates.muted), None)
         if pick is None:
+            # Apply keeps the visible previews while independent replacements
+            # calculate. They can still describe the previous tuning or slot;
+            # never commit one against a genre pin for a different current song.
+            # The current song is app queue input, not a provider observation.
             pick = view.candidates.next_track(list(view.selected), excluded=excluded,
                 destination=[(t['key'], t['video_id']) for t in view.selected],
                 recipe={'surface': 'radio', 'tuning': dict(view.candidates.tuning)}, policy='source',
-                mix_position=mix_position)
+                mix_position=mix_position, **({'current': view.current} if view.current is not None else {}))
         return pick
 
     def startup_tracks(self, view: CandidateView, count):
@@ -140,8 +149,19 @@ class RadioPolicy:
         return tracks + list(history.tracks[end:])
 
     def refresh_metadata(self, view: CandidateView, history: PlaybackHistory, tracks):
+        identities = [(track, {key: track[key] for key in SOURCE_IDENTITY if key in track})
+                      for track in tracks]
         if not view.candidates.refresh_metadata(tracks):
             return None
+        # Catalog representatives may change after a source preference edit.
+        # Metadata enrichment cannot change the audio of a saved/visible choice;
+        # evaluate fit against the same source that the application selected.
+        for track, identity in identities:
+            for key in SOURCE_IDENTITY:
+                if key in identity:
+                    track[key] = identity[key]
+                else:
+                    track.pop(key, None)
         rejected = set(view.metadata_rejected)
         for branch in view.directions.slots:
             if branch:
@@ -237,15 +257,18 @@ class RadioPolicy:
         return directions.continue_sequence(heard, valid, anchor, excluded, prepared=prepared)
 
     @staticmethod
-    def upgrade_directions(view: CandidateView, history: PlaybackHistory, candidates, *, force=False):
-        """Plan privately so a failed pool upgrade leaves the last menu intact."""
+    def upgrade_directions(view: CandidateView, history: PlaybackHistory, candidates):
+        """Prepare a candidate-owner swap while retaining every visible stream.
+
+        The application publishes this useful upgrade first. Its independent
+        alternative jobs then replace their own streams; loading prepared groups
+        must never turn into a single slow calculation of all four streams.
+        """
         metadata = list(history.tracks + history.heard) + [t for b in view.directions.slots if b for t in [b["anchor"], *b["tracks"]]]
         candidates.retain(metadata)
-        directions = copy(view.directions)
+        directions = view.directions.snapshot()
         directions.candidates = candidates
         directions.decay = dict(view.directions.decay)
-        directions.slots = [dict(branch) if slot == directions.active and branch else None
-                            for slot, branch in enumerate(view.directions.slots)]
         active = directions.slots[directions.active]
         if active:
             mid = candidates.cluster_for(active["anchor"])
@@ -254,6 +277,4 @@ class RadioPolicy:
         position = max(0, history.furthest)
         directions.retired = {t['key'] for t in history.tracks[:position + 1] + history.heard}
         directions.context = None
-        directions.update(list(history.heard or history.tracks[:1]), list(history.tracks[position + 1:]),
-                          history.transition, force=force)
         return directions

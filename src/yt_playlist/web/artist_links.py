@@ -23,7 +23,10 @@ def navigation(artists):
         key = tuple(values.values())
         if cache is not None and key in cache:
             return cache[key]
-        result = artist_credit_links(artists.navigation(**values))
+        albums = getattr(request.state, 'album_artist_credits', {}) if request is not None else {}
+        stored = get('artist_credits')
+        result = artist_credit_links(artists.navigation(**values,
+            stored=stored if stored is not None else albums.get(values['album'])))
         if cache is not None:
             cache[key] = result
         return result

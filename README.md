@@ -31,12 +31,6 @@ Collection runs independently of open app pages and developer ratings.
 For development reloads, use `uv run yt-playlist --reload`.
 Templates stay fixed for each backend run; restart the backend after template-only edits.
 
-Vibe heuristic updates queue recalculation automatically during normal app
-startup. The existing content worker processes and resumes the work in the
-background, preserving saved audio measurements and historical predictions.
-Heuristic changes request a refresh through the normal upgrade path; no
-heuristic version is stored.
-
 ### Local music
 
 In **Tools > Setup > Local music**, enter the path to a music folder on the
@@ -142,8 +136,13 @@ uv run pytest tests/test_radio_recovery.py
 | Reference | Contents |
 | --- | --- |
 | [Tests](tests/README.md) | Commands, fixtures, diagnostics and benchmark ownership |
-| [Database maintenance](src/yt_playlist/core/README.md) | Migrations, resumable preparation, publication and recovery |
+| [Database maintenance](src/yt_playlist/core/README.md) | Migrations, audit and worker ownership |
+| [Data model](docs/data-model.md) | Recording/source identity, Library scope and evidence meanings |
+| [Database diagnostics](docs/database-performance.md) | SQL timings, lock waits and private-library profiling |
 | [Recommendations](src/yt_playlist/rec/README.md) | Model, serving and publication boundaries |
+| [Listening choices](docs/listening-choices.md) | Shared taste, album choices and model comparisons |
+| [Music groups](docs/music-groups.md) | Musical evidence, iterative balancing and group learning |
+| [Charts and listening analytics](docs/listening-analytics.md) | Listening measures, findings and investigation |
 | [Integrations](src/yt_playlist/integrations/README.md) | Provider access and retry contracts |
 | [Local MCP clients](docs/mcp.md) | Music search, metadata, playlist creation and playback |
 | [Custom commands](docs/commands.md) | Run local scripts from music events or selected tracks |
@@ -157,7 +156,3 @@ Set `YT_PLAYLIST_LISTENING_CHARTS=0` to disable the Charts journal and Listening
 analytics and their background work. Developer vibe ratings default off;
 `YT_PLAYLIST_AUDIO_VIBES=1` enables them without changing normal collection.
 Use the [audio model settings](src/yt_playlist/rec/README.md#audio-model-settings).
-
-Home assembles Mix Tapes on demand. Choosing a Vibe returns the replacement cards
-in the same request. The background worker maintains the ranked song pools,
-track groups and other inputs used during assembly.

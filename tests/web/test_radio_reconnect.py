@@ -1,98 +1,88 @@
-"""Playback presence reattaches saved radio without depending on an open radio page."""
+"""Saved app queues restore independently of extension presence or receipts."""
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from starlette.testclient import TestClient
 
 from tests.radio_session_support import (
-    uncontended_poc as session_poc, completed_radio_schema, completed_radio_store,
-    poc, play, run_monitor,
+    uncontended_poc as poc, completed_radio_schema, completed_radio_store,
+    play, wait_for_preparation,
 )
-from yt_playlist.core.bridge import Bridge
 from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN, build
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These isolated controllers and transport routers have no app jobs."""
+def _wait(predicate, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(.005)
+    raise AssertionError('Application work did not finish')
 
 
-def _run_preparation(worker):
-    args, options = worker
-    assert options['name'] == 'radio-prepare'
-    args[0]()
-
-
-def test_playback_arriving_after_startup_restores_and_extends_the_last_saved_song(session_poc):
-    original, remote, frames, workers, _ = session_poc
-    original.start()
+def test_saved_queue_restores_without_playback_and_only_app_slot_rotates_it(poc):
+    original, _, frames, _, _ = poc
+    assert original.start('v1')['ok']
     play(original, 'v2')
-    original.suspend()
+    original.work.command(original.stop_workers)
+    original._persist(original.session)
     bridge = original.ctx.bridge
-    bridge.connected = False
+    bridge._send = None
     bridge.now_playing = bridge.now_playing_seen_at = None
+
     restored = PlaylistRadio(original.ctx)
     restored.prepare()
-    _run_preparation(workers[-1])
-    assert restored.session is None and restored.offer is not None
-    before_frames = list(frames)
+    wait_for_preparation(restored)
+    session = restored.session
+    assert restored.active and session.position == 1
+    saved = restored.recordings.entries(session)
+    identity = [(row['occurrenceId'], row['recordingId']) for row in saved]
+    before = list(frames)
 
-    bridge.connected = True
-    bridge.now_playing = {'video_id': 'v3', 'playlist_ytm_id': 'PLSESSION', 'paused': False}
+    # A fresh provider report updates presentation, not the app's playing slot.
+    bridge.now_playing = {'video_id': 'v3', 'paused': False}
     bridge.now_playing_seen_at = time.monotonic()
     restored.prepare()
-    preparation = workers[-1]
-    queued = len(workers)
-    restored.prepare()
-    assert len(workers) == queued  # Repeated heartbeats cannot queue duplicate preparation.
-    _run_preparation(preparation)
-    s = restored.session
-    assert s.monitoring and restored.active
-    assert len(workers) == queued + 1
-    assert frames == before_frames and not remote.adds and not remote.removes
+    wait_for_preparation(restored)
+    assert session.position == 1
+    assert [(row['occurrenceId'], row['recordingId'])
+            for row in restored.recordings.entries(session)] == identity
+    assert frames == before
 
-    # The restored observer catches up to the last song and saves its successor.
-    restored.listening.observe(s)
-    restored.advance(s)
-    assert s.position == 2 and len(remote.ids) == 4
-    assert len(remote.adds) == 1 and remote.ids[-1] not in {'v1', 'v2', 'v3'}
-    assert frames == before_frames
+    play(restored, 'v3')
+    assert session.position == 2
+    assert len(restored.recordings.entries(session)) >= session.position + 3
+    assert not any(frame.get('type') == 'navigate' for frame in frames)
+
+
+def test_repeated_prepare_rejoins_one_saved_job_and_never_revives_user_stop(poc):
+    controller, _, frames, workers, _ = poc
+    assert controller.start('v1')['ok']
+    play(controller, 'v2')
+    episode = controller.session.episode_id
+    controller.work.command(controller.stop_workers)
+    controller._persist(controller.session)
+
+    restored = PlaylistRadio(controller.ctx)
+    restored.prepare()
+    wait_for_preparation(restored)
+    assert restored.session.episode_id == episode and restored.active
+    queued = len(workers)
     for _ in range(3):
         restored.prepare()
-    assert len(workers) == queued + 1
-
-
-def test_reconnect_restarts_one_suspended_monitor_but_never_restarts_explicit_stop(session_poc):
-    controller, remote, frames, workers, _ = session_poc
-    controller.start()
-    play(controller, 'v2')
-    controller.seeds()
-    s = controller.session
-    controller.suspend()
-    run_monitor(controller, s)  # A suspended worker exits before its next observation.
-    assert not s.monitoring
-    controller.prepare()
-    _run_preparation(workers[-1])
-    assert s.monitoring and not s.stop.is_set()
-    queued = len(workers)
-    controller.prepare()
     assert len(workers) == queued
 
-    controller.stop()
-    run_monitor(controller, s)
-    before = (list(remote.adds), list(remote.removes), list(frames), len(workers))
-    controller.prepare()
-    assert (remote.adds, remote.removes, frames, len(workers)) == before
-    restarted = PlaylistRadio(controller.ctx)
-    restarted.prepare()
-    _run_preparation(workers[-1])
-    assert restarted.session is None
-    assert (remote.adds, remote.removes, frames) == before[:3]
-    assert workers[-1][1]['name'] == 'radio-prepare'
+    restored.stop()
+    wait_for_preparation(restored)
+    stopped = PlaylistRadio(controller.ctx)
+    stopped.prepare()
+    wait_for_preparation(stopped)
+    assert stopped.session is not None and stopped.session.stopped_by_user
+    assert not stopped.active
+    assert not any(frame.get('type') == 'navigate' for frame in frames)
 
 
 def test_preparation_does_not_wait_on_a_busy_session_lock(poc):
@@ -121,29 +111,29 @@ def test_preparation_does_not_wait_on_a_busy_session_lock(poc):
 def test_seed_preparation_is_independent_of_an_active_foreground_reader(poc, monkeypatch):
     from yt_playlist.core.activity import check_stopping
     from yt_playlist.core.db_context import RequestRead
-    controller, _, _, workers, _ = poc
+
+    controller, *_ = poc
     entered, continued = threading.Event(), threading.Event()
+
     def seeds():
         entered.set()
         check_stopping()
         continued.set()
+
     monkeypatch.setattr(controller, 'join', lambda: None)
     monkeypatch.setattr(controller, 'seeds', seeds)
     with RequestRead(controller.ctx.store).entered():
         controller.prepare()
-        task = threading.Thread(target=lambda: _run_preparation(workers[-1]))
-        task.start()
-        task.join(2)
-        assert entered.is_set() and continued.is_set()
-        assert not task.is_alive() and not controller.preparing
+        assert entered.wait(2) and continued.wait(2)
+        _wait(lambda: not controller.preparing)
 
 
 def test_seed_request_takes_over_from_background_offer(poc, monkeypatch):
     from yt_playlist.core.activity import WorkClosing, check_stopping
     from yt_playlist.core.read_role import is_background_read
-    controller, _, _, workers, _ = poc
-    started = threading.Event()
-    interrupted = threading.Event()
+
+    controller, *_ = poc
+    started, interrupted = threading.Event(), threading.Event()
     starter_offer = controller.listening.starter_offer
 
     def hold_background_offer():
@@ -158,75 +148,55 @@ def test_seed_request_takes_over_from_background_offer(poc, monkeypatch):
                 interrupted.set()
                 raise
             return [], None
-        assert not is_background_read()
         return starter_offer()
 
     monkeypatch.setattr(controller.listening, 'starter_offer', hold_background_offer)
     monkeypatch.setattr(controller, 'join', lambda: None)
     controller.prepare()
-    task = threading.Thread(target=lambda: _run_preparation(workers[-1]))
-    task.start()
-    try:
-        assert started.wait(2)
-        offer = controller.seeds()
-        assert interrupted.is_set() and offer['tracks'] and offer['menu_id']
-        assert controller.offer_id == offer['menu_id']
-    finally:
-        task.join(4)
-    assert not task.is_alive()
+    assert started.wait(2)
+    offer = controller.seeds()
+    assert interrupted.is_set() and offer['tracks'] and offer['menu_id']
+    assert controller.offer_id == offer['menu_id']
+    _wait(lambda: not controller.preparing)
 
 
-def _presence_app(bridge, prepare):
-    radio = SimpleNamespace(prepare=prepare, suspend=lambda: None)
+def _presence_app(controller):
     app = FastAPI()
-    app.include_router(build(SimpleNamespace(bridge=bridge, store=None, radio=radio)))
+    app.include_router(build(controller.ctx))
     return app
 
 
-def _drain_presence(ws, bridge):
-    processed = threading.Event()
-    bridge.resolve = lambda *args, **kwargs: processed.set()
-    # A following transport reply must still be consumed by the same response pump.
-    ws.send_json({'id': 1, 'status': 200, 'body': '{}'})
-    assert processed.wait(1)
-
-
 @pytest.mark.parametrize('kind', ['play', 'now-heartbeat'])
-def test_fresh_presence_schedules_reattachment_without_requesting_radio_status(kind):
-    bridge, calls = Bridge(), []
-    app = _presence_app(bridge, lambda: calls.append(dict(bridge.now_playing)))
-    with TestClient(app).websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
-        assert not calls  # Connecting alone does not establish playback ownership.
-        ws.send_json({'type': kind, 'title': 'Last saved song', 'videoId': 'v3',
-                      'playlist': 'PLSESSION', 'paused': False})
-        _drain_presence(ws, bridge)
-        assert len(calls) == 1
-        assert calls[0]['video_id'] == 'v3' and calls[0]['playlist_ytm_id'] == 'PLSESSION'
-        assert time.monotonic() - bridge.now_playing_seen_at < 2
-
-
 @pytest.mark.parametrize('change', [
-    {'paused': True}, {'muted': True}, {'tabMuted': True}, {'volume': 0},
+    {}, {'paused': True}, {'muted': True}, {'tabMuted': True}, {'volume': 0},
     {'metadataVerified': False}, {'playlist': ''}, {'videoId': ''}, {'title': ''},
 ])
-def test_incomplete_or_inaudible_heartbeat_does_not_schedule_reattachment(change):
-    bridge, calls = Bridge(), []
-    app = _presence_app(bridge, lambda: calls.append(True))
-    with TestClient(app).websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
-        ws.send_json({'type': 'now-heartbeat', 'title': 'Song', 'videoId': 'v3',
-                      'playlist': 'PLSESSION', 'paused': False, **change})
-        _drain_presence(ws, bridge)
-        assert not calls
+def test_presence_updates_card_without_preparing_or_rotating_queue(poc, monkeypatch, kind, change):
+    controller, _, frames, _, _ = poc
+    assert controller.start('v1')['ok']
+    wait_for_preparation(controller)
+    session = controller.session
+    saved = controller.recordings.entries(session)
+    before = (session.position, list(session.heard), saved, list(frames))
 
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Provider presence must not own app queue work')
 
-def test_failed_preparation_admission_keeps_receiving_transport_replies():
-    bridge = Bridge()
-
-    def closing():
-        raise RuntimeError('Application is closing')
-
-    with TestClient(_presence_app(bridge, closing)).websocket_connect(
+    monkeypatch.setattr(controller, 'prepare', forbidden)
+    monkeypatch.setattr(controller, 'rotate_recording', forbidden)
+    monkeypatch.setattr(controller, 'stop', forbidden)
+    bridge = controller.ctx.bridge
+    with TestClient(_presence_app(controller)).websocket_connect(
             '/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
-        ws.send_json({'type': 'now-heartbeat', 'title': 'Song', 'videoId': 'v3',
-                      'playlist': 'PLSESSION', 'paused': False})
-        _drain_presence(ws, bridge)
+        ws.send_json({'type': kind, 'title': 'Actual song', 'videoId': 'v3',
+                      'playlist': 'ACTUAL_PROVIDER_QUEUE', 'paused': False, **change})
+        _wait(lambda: bridge.now_playing is not None)
+        assert bridge.now_playing['video_id'] == change.get('videoId', 'v3')
+        assert time.monotonic() - bridge.now_playing_seen_at < 2
+        # A second sample proves the receive loop remains usable without any
+        # fabricated command-completion frame from the extension.
+        ws.send_json({'type': 'now-heartbeat', 'title': 'Later actual song', 'videoId': 'v4'})
+        _wait(lambda: (bridge.now_playing or {}).get('video_id') == 'v4')
+
+    assert controller.active and not session.stopped_by_user
+    assert (session.position, session.heard, controller.recordings.entries(session), frames) == before

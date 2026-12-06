@@ -7,20 +7,20 @@ import pytest
 
 from tests.core.test_playlist_page_accounting import first, page, token
 from tests.test_saved_album_snapshot import _production_client
-from tests.radio_session_support import poc, play, radio_controller, seed_completed_pool
+from tests.radio_session_support import radio_controller, seed_completed_pool
+from tests.test_radio_session import saved, settled
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, use_native_sql_calls,
 )
 from yt_playlist.integrations.youtube_music_errors import LibrarySnapshotError
 from yt_playlist.integrations.youtube_music_playlists import _page_envelope
-from yt_playlist.library.playlist_snapshot import is_complete_playlist
+from yt_playlist.library.playlist_snapshot import is_complete_playlist, playlist_if_present
 from yt_playlist.web.radio_session import PlaylistRadio
-from yt_playlist.web.radio_playlist_io import PlaylistPending
 
 
 @pytest.fixture(autouse=True)
 def disable_periodic_library_sync():
-    """Parser/controller tests have no HTTP application lifecycle."""
+    """Keep unrelated scheduled library maintenance out of this private app."""
 
 
 @pytest.fixture(scope='module')
@@ -99,70 +99,60 @@ def test_continuation_envelope_categories_never_expose_provider_values(response,
 
 
 @pytest.mark.parametrize('stop', [False, True])
-def test_missing_page_two_after_append_preserves_checkpoint_and_controls(diagnostic_poc, monkeypatch, stop):
+def test_missing_provider_page_does_not_hold_app_rotation_stop_or_saved_rejoin(
+        diagnostic_poc, monkeypatch, stop):
     controller, remote, frames, *_ = diagnostic_poc
     assert controller.start()['ok']
-    original = remote.get_playlist
-    remaining = [0]
+    settled(controller)
+    initial = saved(controller)['entries']
     entered, release = threading.Event(), threading.Event()
-    remote.after_add = lambda: remaining.__setitem__(0, 2)
 
     def read(*args, **kwargs):
-        if remaining[0]:
-            remaining[0] -= 1
-            entered.set()
-            assert release.wait(5), 'Incomplete readback was not released'
-            client, _ = _production_client([first([token('PRIVATE_TOKEN')]), {
-                'responseContext': {'mainAppWebResponseContext': {'loggedOut': False},
-                                    'PRIVATE_SESSION': 'PRIVATE_VALUE', 'PRIVATE_CONTEXT': 'PRIVATE_VALUE'},
-                'trackingParams': 'PRIVATE_TOKEN'}])
-            return client.get_playlist('PL', limit=None)
-        return original(*args, **kwargs)
+        entered.set()
+        assert release.wait(5), 'Private provider read was not released'
+        client, _ = _production_client([first([token('PRIVATE_TOKEN')]), {
+            'responseContext': {'mainAppWebResponseContext': {'loggedOut': False},
+                                'PRIVATE_SESSION': 'PRIVATE_VALUE', 'PRIVATE_CONTEXT': 'PRIVATE_VALUE'},
+            'trackingParams': 'PRIVATE_TOKEN'}])
+        return client.get_playlist('PL', limit=None)
 
     monkeypatch.setattr(remote, 'get_playlist', read)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        advancing = pool.submit(play, controller, 'v3')
+        observing = pool.submit(playlist_if_present, remote, 'PL')
         try:
-            assert entered.wait(3), 'The post-append read did not reach page two'
+            assert entered.wait(3)
             assert pool.submit(controller.status).result(timeout=.5)['active']
             if stop:
                 assert pool.submit(controller.stop).result(timeout=.5)['ok']
+            else:
+                occurrence = initial[2]['id']
+                result = pool.submit(controller.rotate_recording,
+                    controller.session.episode_id, occurrence).result(timeout=.5)
+                assert result['ok'] and result['changed']
         finally:
             release.set()
-        with pytest.raises(PlaylistPending) as error:
-            advancing.result(timeout=5)
-        assert isinstance(error.value.__cause__, LibrarySnapshotError)
-        assert 'continuation.envelope' in str(error.value.__cause__)
-    state = controller.persistence.load()
-    assert state['pending']['video_id'] == 'v4' and state['pending_sent']
-    assert state['pending_result']['status'] == 'STATUS_SUCCEEDED'
-    assert [track['video_id'] for track in state['tracks']] == ['v1', 'v2', 'v3']
-    assert remote.ids == ['v1', 'v2', 'v3', 'v4'] and remote.adds == [['v4']]
+        with pytest.raises(LibrarySnapshotError, match='continuation.envelope'):
+            observing.result(timeout=5)
     if stop:
-        assert state['stopped']
-        controller.advance(controller.session)
-        assert remote.adds == [['v4']] and len(frames) == 1
+        assert controller.work.wait(5)
+        assert controller.persistence.load()['stopped']
+        assert saved(controller)['entries'] == initial
+        assert not controller.status()['active']
         return
 
-    controller.suspend()
-    controller._persist(controller.session)
+    settled(controller, position=2)
+    committed = saved(controller)['entries']
+    assert len(committed) == 5 and committed[:3] == initial
+    controller.stop_workers()
+    controller.session.stop.set()
+    assert controller.work.wait(5)
     restored = PlaylistRadio(controller.ctx)
     controller.ctx.radio = restored
     assert restored.join()['active']
-    # An incomplete page cannot prove rejection even after the ordinary
-    # confirmation timeout. Only a later complete read can settle this write.
-    monkeypatch.setattr(controller.ctx, 'now_fn', lambda: 1295.0)
-    with pytest.raises(PlaylistPending) as error:
-        play(restored, 'v3')
-    assert isinstance(error.value.__cause__, LibrarySnapshotError)
-    assert 'continuation.envelope' in str(error.value.__cause__)
-    assert restored.session.pending['video_id'] == 'v4'
-    assert not restored.session.halted and not restored.session.rejected
-    remote.after_add = lambda: None
-    play(restored, 'v3')
-    assert restored.session.pending is None and restored.status()['ahead'] == 1
-    assert remote.ids == ['v1', 'v2', 'v3', 'v4'] and remote.adds == [['v4']]
-    assert len(frames) == 1, 'Readback recovery must not repeat navigation'
+    assert saved(restored)['entries'] == committed
+    assert restored.session.position == 2 and restored.status()['ahead'] == 2
+    assert controller.ctx.store.history.play_events_since(0) == []
+    assert not any(frame['type'] == 'navigate' for frame in frames)
 
 
 def test_valid_terminal_empty_continuation_remains_authoritative():
@@ -170,31 +160,3 @@ def test_valid_terminal_empty_continuation_remains_authoritative():
     result = client.get_playlist('PL', limit=None)
     assert result['tracks'] == [] and is_complete_playlist(result)
     assert result['_readAudit']['pages'] == 2
-
-
-def test_radio_retains_uncertain_append_and_readback_recovers_without_replaying(poc):
-    controller, remote, *_ = poc
-    controller.start()
-    original = remote.get_playlist
-    fail = [False]
-    remote.after_add = lambda: fail.__setitem__(0, True)
-
-    def read(*args, **kwargs):
-        if fail[0]:
-            fail[0] = False
-            client, _ = _production_client([first([token('PRIVATE_TOKEN')]), page(None)])
-            return client.get_playlist('PL', limit=None)
-        return original(*args, **kwargs)
-
-    remote.get_playlist = read
-    with pytest.raises(PlaylistPending) as error:
-        play(controller, 'v3')
-    assert isinstance(error.value.__cause__, LibrarySnapshotError)
-    assert 'contents.type' in str(error.value.__cause__)
-    assert controller.session.pending['video_id'] == 'v4'
-    assert controller.status()['ahead'] == 0
-    assert remote.adds == [['v4']]
-    play(controller, 'v3')
-    assert controller.status()['ahead'] == 1
-    assert remote.adds == [['v4']]
-    assert not controller.session.halted

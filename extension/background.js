@@ -1,7 +1,7 @@
 // MV3 bootstrap: construct modules, wire explicit interfaces, and own Chrome lifecycle listeners.
 // Factories register no listeners and perform no work until called here.
-importScripts("worker/config.js", "worker/music_tabs.js", "worker/sensors.js", "worker/ratings.js",
-  "worker/playback.js", "worker/requests.js", "worker/radio.js", "worker/site.js", "worker/setup.js", "worker/transport.js",
+importScripts("worker/config.js", "worker/music_tabs.js", "worker/sensors.js", "worker/ratings.js", "worker/intents.js",
+  "worker/playback.js", "worker/requests.js", "worker/playlists.js", "worker/radio.js", "worker/site.js", "worker/setup.js", "worker/transport.js",
   "worker/audio_capture.js", "worker/audio_sampler.js", "worker/audio_collection.js");
 
 const tuneConsole = (() => {
@@ -14,7 +14,9 @@ const tuneConsole = (() => {
   const playback = createPlayback({origin: TC_CONFIG.musicOrigin, appOrigin: TC_CONFIG.appOrigin,
     musicTabs: tabs, sensors, send: frame => { audioCollection.observe(frame); return transport.send(frame); }, warn});
   const requests = createRequestForwarder({origin: TC_CONFIG.musicOrigin, tabs, sensors});
-  const radio = createRadioSession({pickTab: playback.pickTab});
+  const playlists = createPlaylistRequirements({requests, origin: TC_CONFIG.musicOrigin, warn, report: frame => transport.send(frame)});
+  const songRatings = createSongRatings({requests, origin: TC_CONFIG.musicOrigin, warn, report: frame => transport.send(frame)});
+  const radio = createRadioSession({pickTab: playback.pickTab, warn, report: frame => transport.send(frame)});
   const site = createSiteIntegration({appOrigin: TC_CONFIG.appOrigin, connected: () => transport.connected});
   const setup = createSetupIntegration({musicOrigin: TC_CONFIG.musicOrigin,
     connected: () => transport.connected, openPlayer: site.openPlayer});
@@ -22,21 +24,27 @@ const tuneConsole = (() => {
   const audioCollection = createAudioCollection({appOrigin: TC_CONFIG.appOrigin, capture: audioCapture});
 
   async function dispatch(frame) {
-    if (frame && frame.type === "navigate") {
-      playback.navigate(frame.url, frame.radioLaunchId, frame.radioRecovery, frame.continuation === true,
-        frame.generatedSelection === true, frame.playbackId, frame.playlistContext);
+    if (frame?.type === 'ensure-playlist-items' && !('id' in frame)) {
+      await playlists.ensure(frame);
       return;
     }
-    if (frame?.type === 'radio-session' && !('id' in frame)) {
+    if (frame?.type === 'rate-song' && !('id' in frame)) {
+      await songRatings.rate(frame);
+      return;
+    }
+    if (frame && frame.type === "navigate") {
+      playback.navigate(frame.url, frame.radioLaunchId, frame.radioRecovery, frame.continuation === true,
+        frame.generatedSelection === true, frame.playbackId, frame.playlistContext, frame.albumContext);
+      return;
+    }
+    if (frame?.type === 'radio-session') {
       // A selected stream is intent, not a handshake. The companion applies
       // its boundary/update locally; independent player events report reality.
       await radio.update(frame).catch(error => warn('Queue update failed', error));
       return;
     }
     if (frame && frame.type === "playpause") {
-      const result = await playback.playPause(frame);
-      if (Number.isSafeInteger(frame.id) && frame.id > 0)
-        return {id: frame.id, status: 200, body: JSON.stringify(result)};
+      await playback.playPause(frame);
       return;
     }
     if (frame && frame.type === "refresh-view") { playback.refreshView(frame.playlist); return; }
@@ -47,20 +55,22 @@ const tuneConsole = (() => {
         frame.playlist, frame.queueIndex).catch(error => warn('Next failed', error));
       return;
     }
-    if (frame && ["rate", "pause-for-tv", "radio-session"].includes(frame.type)) {
+    if (frame && ["rate", "pause-for-tv"].includes(frame.type)) {
       let result;
       try {
+        if (frame.type === 'pause-for-tv') await radio.cancel();
         result = frame.type === "rate" ? await playback.rate(frame.action, frame.videoId, frame.likeStatus, frame.skip, frame.brandId)
-          : frame.type === "pause-for-tv" ? await playback.pauseForTv() : await radio.update(frame);
+          : await playback.pauseForTv();
       } catch (e) { result = {ok: false, error: String(e)}; }
-      return {id: frame.id, status: 200, body: JSON.stringify(result)};
+      if ('id' in frame) return {id: frame.id, status: 200, body: JSON.stringify(result)};
+      return;
     }
     return requests.handle(frame);
   }
 
   const transport = createBridgeTransport({url: TC_CONFIG.bridgeUrl, dispatch, warn,
     onStatus: () => { site.publish(); setup.publish(); },
-    onOpen: async () => { await sensors.probe(); sensors.resync(); }});
+    onOpen: async () => { await sensors.probe(); sensors.resync(); playback.tick(); radio.tick(); playlists.tick(); songRatings.tick(); }});
 
   chrome.runtime.onMessage.addListener(site.receive);
   chrome.runtime.onMessage.addListener(setup.receive);
@@ -70,10 +80,14 @@ const tuneConsole = (() => {
   });
   chrome.tabs.onRemoved.addListener(id => { playback.removed(id); sensors.removed(id); });
   chrome.tabs.onUpdated.addListener((id, info, tab) => {
-    if (info.status === "complete" && tab.url?.startsWith(TC_CONFIG.musicOrigin + "/")) sensors.probe();
+    if (info.status === "complete" && tab.url?.startsWith(TC_CONFIG.musicOrigin + "/")) {
+      sensors.probe(); playback.tick(); radio.tick(); playlists.tick(); songRatings.tick();
+    }
   });
   chrome.alarms.create("bridge-keepalive", {periodInMinutes: 0.4});
-  chrome.alarms.onAlarm.addListener(() => { transport.connect(); sensors.probe(); audioCollection.tick(); });
+  chrome.alarms.onAlarm.addListener(() => {
+    transport.connect(); sensors.probe(); audioCollection.tick(); playlists.tick(); songRatings.tick(); playback.tick(); radio.tick();
+  });
   chrome.runtime.onStartup.addListener(transport.connect);
   chrome.runtime.onInstalled.addListener(transport.connect);
   chrome.runtime.onInstalled.addListener(sensors.injectAll);
@@ -82,6 +96,10 @@ const tuneConsole = (() => {
   chrome.runtime.onEnabled?.addListener(setup.openDestination);
   chrome.runtime.onStartup.addListener(site.publish);
   setup.install();
+  playlists.tick();
+  songRatings.tick();
+  playback.tick();
+  radio.tick();
   transport.connect();
-  return {tabs, sensors, playback, requests, radio, site, setup, transport, audioCapture, audioCollection};
+  return {tabs, sensors, playback, requests, playlists, songRatings, radio, site, setup, transport, audioCapture, audioCollection};
 })();

@@ -166,13 +166,12 @@ def test_default_active_local_rollback_and_identity(monkeypatch):
     monkeypatch.delenv(energize.ENVIRONMENT_KEY)
     assert energize.mode() == 'active'
     assert energize.configured_path() == str(energize.DEFAULT_PATH)
-    active = vibe_preparation.version()
     features.LOCAL_ENV.write_text(energize.MODE_KEY + '=off\n')
-    assert energize.mode() == 'off' and vibe_preparation.version() != active
+    assert energize.mode() == 'off'
     monkeypatch.setenv(energize.MODE_KEY, 'active')
-    assert vibe_preparation.version() == active
+    assert energize.mode() == 'active'
     features.LOCAL_ENV.write_text(energize.ENVIRONMENT_KEY + '=\n')
-    assert energize.configured_path() is None and vibe_preparation.version() != active
+    assert energize.configured_path() is None
 
 
 def test_direct_measurement_works_without_catalog_audio(store):
@@ -210,6 +209,7 @@ def test_bounded_refresh_preserves_intensity_lineage_feedback_and_rollback(speci
     monkeypatch.setenv(energize.ENVIRONMENT_KEY, str(controlled(tmp_path)))
     monkeypatch.setenv(energize.MODE_KEY, 'active')
     statements = []
+    store._next_vibe_groom_at = 0
     store.conn.set_trace_callback(statements.append)
     drain(store, batch=1).close()
     active = musical_character.load(store, keys)
@@ -230,9 +230,8 @@ def test_bounded_refresh_preserves_intensity_lineage_feedback_and_rollback(speci
     shared_scores = {r['vibe']: r['score'] for r in predictor.predict(rows)['ranking']}
     for channel, vibe in INTENSITY_CHANNELS.items():
         assert measured[channel]['score'] == shared_scores[vibe]
-    active_stamp = vibe_preparation.version()
     controlled(tmp_path, .3)
-    assert vibe_preparation.version() != active_stamp
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert fits(store, own)['energize']['score'] == pytest.approx(.3)
     for now, row in enumerate(samples(), 10):
@@ -242,6 +241,7 @@ def test_bounded_refresh_preserves_intensity_lineage_feedback_and_rollback(speci
     assert fits(store, neighbour)['energize']['score'] == pytest.approx(.3)
     history = {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     monkeypatch.setenv(energize.MODE_KEY, 'off')
+    store._next_vibe_groom_at = 0
     drain(store, batch=1).close()
     assert history <= {r[0] for r in store.conn.execute('SELECT id FROM measurements')}
     restored = musical_character.load(store, keys)

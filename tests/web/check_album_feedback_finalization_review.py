@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from tests.repos.test_album_aliases import release
 from yt_playlist.core.playback_feedback import drain
 from yt_playlist.core.store import Store
+from yt_playlist.core.worker_coordinator import BACKGROUND
 from yt_playlist.rec import choice_evidence
 from yt_playlist.repos import album_feedback_storage
 from yt_playlist.web.app import create_app
@@ -51,7 +52,7 @@ def test_uninterrupted_http_feedback_publishes_on_the_real_periodic_turn(
         assert set(originals) == {'early-release', 'later-release'}
         worker.start_ticker()
         assert finished.wait(10), 'The normal album-feedback turn did not finish'
-        work.coordinator.call(lambda: None, priority=2)
+        work.coordinator.call(lambda: None, priority=BACKGROUND)
         pending = store.album_feedback.pending_responses(after=0, limit=128)
         responses = store.rec_ledger.evidence().records('response')
         record_property('entry_point', 'HTTP POST /album/feedback -> RecWorker.start_ticker -> actual album-feedback periodic drain, no injected failure')
@@ -175,7 +176,7 @@ def test_http_feedback_progresses_past_failed_item_and_recovers_exactly_after_re
             'paused': store.activity_paused,
             'pending': store.album_feedback.pending_responses(after=0, limit=128),
             'published': store.rec_ledger.evidence().records('response')}
-        current[0].coordinator.call(lambda: None, priority=2)
+        current[0].coordinator.call(lambda: None, priority=BACKGROUND)
         first_pending = store.album_feedback.pending_responses(after=0, limit=128)
         first_responses = {row['id']: row for row in store.rec_ledger.evidence().records('response')}
         saved_bytes = {action: store.rec_ledger.evidence()._path('response', action).read_bytes()
@@ -213,7 +214,7 @@ def test_http_feedback_progresses_past_failed_item_and_recovers_exactly_after_re
         with TestClient(second, base_url='http://localhost') as http:
             second.state.ctx.rec_worker.start_ticker()
             assert finished.wait(10), 'The real periodic worker did not finish retained feedback after reopen'
-            current[0].coordinator.call(lambda: None, priority=2)
+            current[0].coordinator.call(lambda: None, priority=BACKGROUND)
             before_clear = {row['id']: row for row in reopened.rec_ledger.evidence().records('response')}
             assert set(before_clear) == {row['action_id'] for row in originals.values()}
             for browse, kind, at in [('first-release', 'more', 100.), ('second-release', 'known', 101.)]:
@@ -238,7 +239,7 @@ def test_http_feedback_progresses_past_failed_item_and_recovers_exactly_after_re
             assert reply.status_code == 204, reply.text
             stage[0] = 'clear'
             assert cleared.wait(10), 'The real periodic worker did not finish the HTTP withdrawal'
-            current[0].coordinator.call(lambda: None, priority=2)
+            current[0].coordinator.call(lambda: None, priority=BACKGROUND)
             final = {row['id']: row for row in reopened.rec_ledger.evidence().records('response')}
             withdrawal = uuid.uuid5(uuid.NAMESPACE_URL, 'album-feedback-withdrawal:' + early_action[0]).hex
             assert set(final) == set(before_clear) | {withdrawal}

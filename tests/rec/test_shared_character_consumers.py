@@ -33,7 +33,6 @@ def measured_profile(scores):
     fits = {preset: {'score': score, 'support': .8, 'source': 'audio_measurement'}
             for preset, score in scores.items()}
     profile['vibes'] = {
-        'inputs_version': 'controlled-measurements',
         'fits': fits,
         'intensity_fits': {preset: fits[preset] for preset in ('energize', 'release') if preset in fits},
     }

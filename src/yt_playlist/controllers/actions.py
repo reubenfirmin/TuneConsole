@@ -7,7 +7,7 @@ from yt_playlist.controllers.action_documents import ActionDocuments
 from yt_playlist.core import action_policy
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.util.action_kinds import COPY_PLAYLIST, UNDO
+from yt_playlist.util.action_kinds import UNDO
 
 
 class Actions:
@@ -76,15 +76,8 @@ class Actions:
         reference = self.files.publish_reserved(file_id, kind, owner, value, expected=integrity)
         return file_id, reference
 
-    @finalizer
-    def reserve_radio_copy(self, params_json, undo_json, now):
-        return self._prepare_record(COPY_PLAYLIST, params_json, '{}', 'executed', undo_json, now, reserve=True)
-
-    def write_radio_copy(self, prepared):
-        return {**prepared, 'publication': self._write_reserved(*prepared['publication'])}
-
     def _prepare_record(self, kind, params_json, plan_json, status, undo_json, created_at, *,
-                        idempotency_key=None, reviewed_draft=None, reserve=False):
+                        idempotency_key=None, reviewed_draft=None):
         draft = kind == 'merge_draft'
         params, plan, undo = (action_policy.decode(params_json), action_policy.decode(plan_json, draft=draft),
                               action_policy.decode(undo_json, draft=draft))
@@ -115,15 +108,14 @@ class Actions:
         # Validate the full progress shape before reserving or writing any body.
         progress = None if draft else action_policy.progress(kind, params, plan, undo, status)
         key = idempotency_key or 'action:' + uuid4().hex
-        publish = self._reserve if reserve else self._publish
-        publication = publish('action-draft' if draft else 'action', identity,
-                              {'params': params_json, 'undo': undo_json} if draft else captured, new_owner=True)
+        publication = self._publish('action-draft' if draft else 'action', identity,
+                                   {'params': params_json, 'undo': undo_json} if draft else captured, new_owner=True)
         header = dict(id=identity, idempotency_key=key)
         return dict(identity=identity, revision=revision, kind=kind, status=status, created_at=created_at,
             idempotency_key=key, intent_digest=digest, undo_of=undo_of,
             mode=params.get('mode') if kind == 'plan' and isinstance(params, dict) else None,
             publication=publication, reviewed=reviewed, signature=plan if draft else None,
-            progress=(progress if reserve else None if draft else self._prepare_progress(identity, progress, header, None)))
+            progress=None if draft else self._prepare_progress(identity, progress, header, None))
 
     def _prepare_progress(self, identity, prepared, header, now):
         backups = self.repository.backups(identity)

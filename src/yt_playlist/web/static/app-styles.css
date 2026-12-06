@@ -1038,8 +1038,8 @@ main:not(.page-clusters) .page-head p {
     width: min(var(--maxw), calc(100vw - 27rem));
     margin-inline: auto;
   }
-  /* Taste's charts and Discovery's tables use the space beside the rail. */
-  body:not(:has(.page-clusters)) main:is(.page-taste, .page-discovery, .page-worker-audit) {
+  /* Charts and wide tables use the space beside the rail. */
+  body:not(:has(.page-clusters)) main:is(.page-taste, .page-discovery, .page-worker-audit, .page-local-tracks) {
     width: calc(100% - 13.5rem);
     max-width: none;
     margin-inline: 13.5rem 0;
@@ -1860,6 +1860,7 @@ tbody.empty-row.htmx-swapping { opacity: 0; transition: opacity .3s ease; }
 .alt-row:hover { background: var(--surface-2); }
 .alt-row.on { background: var(--accent-soft); }
 .alt-row input { width: auto; }
+[data-alternate-source] .alt-row { grid-template-columns: auto 2.4rem minmax(0,1fr) auto; }
 .alt-meta { min-width: 0; display: flex; flex-direction: column; gap: 0.1rem; }
 .alt-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .alt-sub { color: var(--dim); font-size: var(--type-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -4416,7 +4417,7 @@ figure.rose { margin: 0; text-align: center; display: flex; flex-direction: colu
   width: .8rem; height: .8rem; border: 1px solid var(--border-strong); }
 .taste-liked-heatmap-unknown-key::before { background: repeating-linear-gradient(135deg,
   var(--surface-sunk) 0 5px, color-mix(in srgb, var(--border-strong) 30%, var(--surface-sunk)) 5px 6px); }
-.taste-liked-heatmap-same-key::before { background: var(--rose-2); }
+.taste-liked-heatmap-same-key::before { background: var(--p-blue-400); }
 .taste-liked-comparisons-heading { margin: .75rem 0 .4rem; font-size: var(--type-ui); }
 .taste-liked-comparisons-empty { color: var(--dim); font-size: var(--type-sm); }
 .taste-liked-comparisons { flex: 1; min-height: 0; list-style: none; margin: 0; padding: 0; overflow-y: auto;
@@ -6477,26 +6478,29 @@ main:where(.page-home, .page-playlists, .page-playlist, .page-artists, .page-art
 .local-track-filters span { margin-inline-start: .3rem; color: var(--dim); font-size: var(--type-sm);
   font-variant-numeric: tabular-nums; }
 .local-track-progress { display: flex; gap: .65rem; margin-block: .7rem; }
-.local-track-card { border-block: 0; overflow-x: auto; }
-/* Keep aligned columns readable when the sidebar reduces desktop content width. */
-.local-track-table { width: 100%; min-width: 68rem; --track-row-height: 2.5rem; --track-row-padding: .55rem; }
-.local-track-table :is(th, td) { padding-inline: .35rem; }
+.local-track-card { border-block: 0; container-type: inline-size; }
+.local-track-table { width: 100%; --track-row-height: 2.5rem; --track-row-padding: .55rem;
+  --local-genre-width: max(5.5rem, calc((100cqw - 20.25rem) * .13));
+  --local-folder-width: max(4.75rem, calc((100cqw - 20.25rem) * .15));
+  --local-text-width: calc(100cqw - 20.25rem - var(--local-genre-width) - var(--local-folder-width)); }
+.local-track-table :is(th, td) { padding-inline: .2rem; }
 .local-track-table > thead { position: static; background: var(--canvas); }
 .local-track-table > thead th { position: static; white-space: nowrap; }
-.local-track-table th a { display: inline-flex; align-items: center; gap: .25rem;
+.local-track-table th a { display: inline-flex; align-items: center; flex-wrap: wrap; max-width: 100%; gap: .25rem;
   color: inherit; text-decoration: none; }
 .local-track-table th a:hover, .local-track-table th[aria-sort] a { color: var(--text); }
 .local-track-table .local-row-number { width: 2rem; white-space: nowrap; overflow-wrap: normal; }
-.local-track-table :is(.col-artwork, .col-thumb) { width: 4.5rem; }
-.local-track-table :is(.liked-col, .col-like) { width: 2rem; }
+.local-track-table :is(.col-artwork, .col-thumb) { width: 3rem; }
+.local-track-table :is(.liked-col, .col-like) { width: 1.75rem; }
 .local-track-table :is(.rowmenu, .col-action) { width: 2.5rem; }
-.local-track-table .local-title-column { width: 19%; }
-.local-track-table .local-artist-column { width: 13%; }
-.local-track-table .local-album-column { width: 13%; }
-.local-track-table .local-year-column { width: 4rem; }
-.local-track-table .local-genre-column { width: 8%; }
-.local-track-table .local-folder-column { width: 9%; }
-.local-track-table .local-plays-column { width: 3.5rem; }
+/* Resolve against the card: percentage calculations on fixed-layout table columns become auto. */
+.local-track-table .local-title-column { width: calc(var(--local-text-width) * .4); }
+.local-track-table .local-artist-column { width: calc(var(--local-text-width) * .3); }
+.local-track-table .local-album-column { width: calc(var(--local-text-width) * .3); }
+.local-track-table .local-year-column { width: 3.5rem; }
+.local-track-table .local-genre-column { width: var(--local-genre-width); }
+.local-track-table .local-folder-column { width: var(--local-folder-width); }
+.local-track-table .local-plays-column { width: 3rem; }
 .local-track-table .local-duration-column { width: 4.5rem; }
 .local-track-table tbody tr:hover { background: var(--surface-raised); }
 .local-track-table tbody tr:last-child td { border-bottom: 0; }
@@ -6504,7 +6508,7 @@ main:where(.page-home, .page-playlists, .page-playlist, .page-artists, .page-art
 .local-track-title .local-track-state { display: inline-flex; margin-inline-start: .45rem; vertical-align: middle; }
 .local-track-title .local-track-state.has-label { display: flex; margin: .3rem 0 0; }
 .local-track-title .ptitle { color: var(--text); }
-.local-track-genre .gtag { max-width: 100%; }
+.local-track-genre .gtag { max-width: 100%; white-space: normal; }
 .local-track-table :is(.col-count, .col-length, .mb-year) > .track-cell { justify-content: flex-end; }
 .local-track-table .local-track-folder > .track-cell { overflow-wrap: anywhere; }
 .local-track-unavailable { display: inline-flex; vertical-align: middle; }
@@ -6526,6 +6530,9 @@ main:where(.page-home, .page-playlists, .page-playlist, .page-artists, .page-art
 .local-track-pages { display: flex; align-items: center; justify-content: flex-end; gap: .75rem;
   flex-wrap: wrap; padding-block: 1rem; color: var(--dim); }
 .local-track-pages > :first-child { margin-inline-end: auto; }
+@media (min-width: 65rem) and (max-width: 75rem) {
+  main.page-local-tracks { padding-inline: 1rem; }
+}
 .local-recording-review { width: min(34rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
   padding: 1.5rem; overflow-y: auto; color: var(--text); background: var(--surface);
   border: 1px solid var(--border-2); border-radius: 14px;
@@ -9497,7 +9504,7 @@ body:has(.home-dashboard.is-radio) > :not(main) { flex-shrink: 0; }
 .radio-junction-weave { fill: none; stroke: color-mix(in srgb, var(--queue-color) 65%, var(--text)); stroke-width: 1.2; opacity: .8; }
 /* Leave room inside the scroller for rounded glows instead of clipping them to its square edge. */
 .radio-directions { display: grid; grid-template-columns: repeat(4, minmax(14rem, 1fr)); gap: .65rem; min-height: 0; overflow-x: auto; margin: -1rem; padding: 1rem 1rem calc(1rem + 2px); }
-.radio-direction { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid color-mix(in srgb, var(--queue-color) 35%, var(--border)); border-radius: 18px 5px 18px 5px; background: linear-gradient(155deg, color-mix(in srgb, var(--queue-color) 5%, var(--surface)), var(--surface) 65%); overflow: hidden; transition: border-color .35s ease, box-shadow .35s ease, background .35s ease; }
+.radio-direction { --radio-pending-ink: color-mix(in srgb, var(--dim) 70%, var(--radio-queue-2)); --radio-song-size: clamp(1.75rem, calc((var(--radio-session-height) - var(--radio-history-height, 40vh) - var(--radio-junction-height) - 10rem) / 6), 2.75rem); position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid color-mix(in srgb, var(--queue-color) 35%, var(--border)); border-radius: 18px 5px 18px 5px; background: linear-gradient(155deg, color-mix(in srgb, var(--queue-color) 5%, var(--surface)), var(--surface) 65%); overflow: hidden; transition: border-color .35s ease, box-shadow .35s ease, background .35s ease; }
 .radio-direction.is-active { border-color: color-mix(in srgb, var(--queue-color) 80%, white); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--queue-color) 85%, transparent), inset 0 0 45px color-mix(in srgb, var(--queue-color) 12%, transparent), 0 0 12px color-mix(in srgb, var(--queue-color) 30%, transparent), 0 0 26px color-mix(in srgb, var(--queue-color) 12%, transparent); }
 .radio-direction.is-preview:not(.is-active) { border-color: var(--queue-color); box-shadow: inset 0 0 65px color-mix(in srgb, var(--queue-color) 13%, transparent), 0 0 0 1px color-mix(in srgb, var(--queue-color) 35%, transparent); }
 .radio-direction-heading { position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 1.7rem 1.1rem; align-items: center; gap: .15rem .3rem; flex: 0 0 auto; width: 100%; min-height: 4.5rem; padding: .65rem; color: var(--queue-color); background: transparent; border: 0; text-align: left; }
@@ -9522,14 +9529,26 @@ body:has(.home-dashboard.is-radio) > :not(main) { flex-shrink: 0; }
 .radio-song-spinner { flex: 0 0 auto; width: 1.5rem; height: 1.5rem; fill: none; stroke: var(--queue-color); stroke-width: 2.5; stroke-linecap: round; animation: radio-song-wait .85s linear infinite; }
 @keyframes radio-song-wait { to { transform: rotate(360deg); } }
 .radio-direction:is(.is-active, .is-preview, .is-filling, :focus-within) .radio-queue-status { opacity: 1; }
-.radio-direction-tuning { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--queue-color); font-size: .875rem; font-weight: 600; letter-spacing: .04em; pointer-events: none; }
+.radio-direction-tuning { position: absolute; inset: 4.5rem .6rem .9rem; display: grid; place-items: center; pointer-events: none; }
+.radio-pending-waves { display: block; width: 100%; height: 100%; max-height: 12rem; overflow: hidden; fill: none; stroke: var(--radio-queue-1); stroke-width: 1; opacity: .6; }
+.radio-pending-waves path { vector-effect: non-scaling-stroke; transform-origin: center; animation: radio-pending-drift 12s ease-in-out infinite alternate; animation-delay: calc(var(--wave) * -1.7s); }
+.radio-pending-waves path:nth-child(even) { stroke: var(--radio-queue-0); }
+.radio-home.is-artwork-paused .radio-pending-waves path { animation-play-state: paused; }
+@keyframes radio-pending-drift { from { transform: translate(-3px, -3px); } to { transform: translate(4px, 4px); } }
+/* Preserve the offered songs and their geometry while this alternative is
+   replaced. Muting its ink and covers must not hide the readable contents. */
+.radio-direction.is-invalidated .radio-proposed-info :is(a, strong, span) { color: var(--radio-pending-ink); }
+.radio-direction.is-invalidated :is(.radio-proposed-art, .radio-queue-art) img { filter: grayscale(.9); opacity: .65; }
+.radio-direction.is-invalidated .radio-proposed-play { opacity: 0; }
 .radio-direction-tracks { display: flex; flex-direction: column; gap: .65rem; list-style: none; padding: .15rem .6rem .6rem; margin: 0; min-height: 0; overflow: auto; }
 .radio-direction-fill { flex: 0 0 auto; margin: 0 .65rem .45rem; padding-top: .45rem; border-top: 1px solid var(--border); color: var(--dim); font-size: .7rem; }
 .radio-proposed-track { display: flex; flex: 0 0 auto; align-items: center; gap: .55rem; min-width: 0; min-height: 1.75rem; transition: opacity .2s ease, filter .2s ease; }
 .radio-proposed-track.is-skipping { opacity: .35; filter: grayscale(1); }
 .radio-proposed-track.is-pending .radio-proposed-art { box-shadow: 0 0 0 2px var(--queue-color); }
 .radio-proposed-track.is-pending strong { color: var(--queue-color); }
-.radio-proposed-art { position: relative; flex: 0 0 auto; width: clamp(1.75rem, calc((var(--radio-session-height) - var(--radio-history-height, 40vh) - var(--radio-junction-height) - 10rem) / 6), 2.75rem); aspect-ratio: 1; padding: 0; border: 0; overflow: hidden; border-radius: 5px; background: var(--surface-sunk); cursor: pointer; }
+.radio-proposed-placeholder { height: max(var(--radio-song-size), 2.25rem); }
+.radio-proposed-placeholder .radio-pending-waves { max-height: none; opacity: .55; }
+.radio-proposed-art { position: relative; flex: 0 0 auto; width: var(--radio-song-size); aspect-ratio: 1; padding: 0; border: 0; overflow: hidden; border-radius: 5px; background: var(--surface-sunk); cursor: pointer; }
 .radio-proposed-art img, .radio-proposed-art svg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .radio-proposed-art svg { fill: none; stroke: var(--border-2); stroke-width: 2; padding: 15%; }
 .radio-proposed-play { position: absolute; inset: 0; background: color-mix(in srgb, var(--surface) 80%, transparent); color: var(--text); opacity: 0; transition: opacity .18s ease; }
@@ -10101,6 +10120,23 @@ body:has(#app-page.page-model-admin) > .audio-vibe-banner { display: none; }
 .track-musical-source { margin-top: 12px; overflow-wrap: anywhere; }
 .track-musical-source ul { padding-left: 20px; }
 .track-musical-source li { margin-top: 8px; }
+.track-metadata-sources { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: .85rem; line-height: 1.5; }
+.track-metadata-sources .metadata-field { width: 14%; }
+.track-metadata-sources .metadata-value { width: 19%; }
+.track-metadata-sources .metadata-origin { width: 29%; }
+.track-metadata-sources .metadata-alternatives { width: 38%; }
+.track-metadata-sources :is(th, td) { padding: 14px 12px; text-align: left; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); }
+.track-metadata-sources :is(th, td):first-child { padding-left: 0; }
+.track-metadata-sources :is(th, td):last-child { padding-right: 0; }
+.track-metadata-sources thead th { color: var(--dim); font-size: .75rem; font-weight: 500; padding-top: 0; }
+.track-metadata-sources tbody th { font-weight: 500; }
+.metadata-used-value, .metadata-offer-value { font-variant-numeric: tabular-nums; }
+.metadata-provider { display: block; }
+.metadata-source-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.track-metadata-sources small { display: block; margin-top: 3px; color: var(--dim); font-size: .72rem; line-height: 1.5; }
+.metadata-offers { margin: 0; padding: 0; list-style: none; }
+.metadata-offers li + li { margin-top: 12px; }
+.metadata-offer-value { display: block; font-weight: 600; }
 .page-track .library-table-card { border-block: 0; }
 .track-variants-table { min-width: 0; --track-row-height: 3rem; }
 .track-variants-table :is(th, td) { padding-inline: .35rem; }
@@ -10937,11 +10973,13 @@ main.page-worker-audit .page-head { grid-template-columns: 1fr; padding-block: 1
 main.page-worker-audit .page-head h1 { font-size: clamp(2.3rem, 3.5vw, 3rem); }
 .page-worker-audit .wa-phases { margin-block: 0 1.75rem; }
 .page-worker-audit .wa-phase-chart { display: grid; gap: .8rem; margin-top: 1rem; }
-.page-worker-audit .wa-phase-row { display: grid; grid-template-columns: 5rem minmax(0, 1fr) 9rem; align-items: center; gap: 1rem; }
 .page-worker-audit .wa-phase-scale { display: flex; justify-content: space-between; color: var(--dim); font-size: var(--type-xs); }
 .page-worker-audit .wa-phase-label { font-weight: 600; }
-.page-worker-audit .wa-phase-track { display: block; height: 1rem; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); border-radius: .25rem; overflow: hidden; }
-.page-worker-audit .wa-phase-fill { display: block; height: 100%; border-radius: .25rem; }
+.page-worker-audit .wa-phase-track { display: flex; height: 1.5rem; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); border-radius: .25rem; overflow: hidden; }
+.page-worker-audit .wa-phase-fill { display: block; height: 100%; flex-shrink: 0; }
+.page-worker-audit .wa-phase-legend { display: flex; flex-wrap: wrap; gap: .75rem 2rem; }
+.page-worker-audit .wa-phase-item { display: flex; align-items: center; gap: .5rem; }
+.page-worker-audit .wa-phase-swatch { width: .75rem; height: .75rem; border-radius: .15rem; }
 .page-worker-audit .wa-phase-idle { background: var(--faint); }
 .page-worker-audit .wa-phase-read { background: var(--accent); }
 .page-worker-audit .wa-phase-finalize { background: var(--accent-2); }

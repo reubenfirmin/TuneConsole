@@ -6,9 +6,8 @@ from tests.derived_rating_support import seed_dislike
 from tests.home_fixture_support import home_routes_only, without_metadata_providers
 from tests.recommendation_support import mark_video_unavailable
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 import json
-import threading
 
 import pytest
 
@@ -19,7 +18,6 @@ from yt_playlist.core.store import Store
 from yt_playlist.rec import account_growth, rec_params
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_startup import eligible_seeds, starter_tracks
-from yt_playlist.web.radio_launch import RadioLaunch
 
 
 pytestmark = pytest.mark.usefixtures('home_routes_only', 'without_metadata_providers')
@@ -169,7 +167,11 @@ def test_cached_offer_refreshes_novelty_without_replacing_issued_choices(store, 
 
 @pytest.mark.parametrize('condition', ['eligible', 'unavailable', 'overlong', 'replayed'])
 @pytest.mark.parametrize('cached', [False, True])
-def test_requested_seed_rechecks_current_eligibility_even_when_already_loaded(store, condition, cached):
+def test_requested_seed_rechecks_current_eligibility_even_when_already_loaded(store, monkeypatch, condition, cached):
+    from fastapi.testclient import TestClient
+    from yt_playlist.web.app import create_app
+    from yt_playlist.web import radio_recording_playback
+
     identity = store.accounts.upsert_account('Main', None, True)
     tracks = seeds(store)
     candidates = RadioCandidates(store, 1000)
@@ -182,14 +184,24 @@ def test_requested_seed_rechecks_current_eligibility_even_when_already_loaded(st
             ], source_timezone='UTC')
         elif condition != 'eligible':
             invalidate(store, tracks[:1], condition)
-        launch = RadioLaunch(store, None, None, None, threading.RLock(), lambda: 1000)
-        session = launch.resolve(candidates, object(), identity, date(2026, 11, 2),
-                                 seed_video_id=tracks[0]['video_id'])
-        selected = session.selected[0] if session else None
-        if condition in ('eligible', 'replayed'):
-            assert selected and selected['video_id'] == tracks[0]['video_id']
-        else:
-            assert selected is None or selected['video_id'] != tracks[0]['video_id']
+        # A loaded model may retain old source metadata. The installed launch
+        # still reads the selected recording's current source eligibility and
+        # saves it through ordinary MusicAPI, without native adoption.
+        monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', lambda *a, **kw: candidates)
+        app = create_app(store, dict, now_fn=lambda: 1000, background_work=False)
+        with TestClient(app, base_url='http://localhost'):
+            radio = app.state.ctx.radio
+            launched = radio.work.start_worker(
+                lambda: radio.recordings.start(video_id=tracks[0]['video_id']), worker='radio_launch')
+            if condition in ('eligible', 'replayed'):
+                session = launched.result(timeout=10)
+                assert session.selected[0]['video_id'] == tracks[0]['video_id']
+                assert radio.recordings.entries(session)[0]['recordingId'] == session.selected[0]['recording_id']
+                assert store.playlists.device_playlist(session.local_id)['entries']
+                session.candidates.close()
+            else:
+                with pytest.raises(ValueError, match='currently playable'):
+                    launched.result(timeout=10)
     finally:
         candidates.close()
 

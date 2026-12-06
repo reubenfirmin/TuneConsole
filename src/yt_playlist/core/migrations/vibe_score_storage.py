@@ -2,7 +2,9 @@
 from .. import destination_schema
 from ..schema_contract import MigrationError, tokens
 from ..schema_inspection import definitions
-from yt_playlist.repos.acousticbrainz_vibe_schema import FIT_COLUMNS, SERVED
+SERVED = 'served_vibe_fits'
+FIT_COLUMNS = ('recording_id,vibe,score,support,source,measurement_id,prediction_id,'
+               'inputs_version,artist_key,subgenre_key,recordings,variance')
 
 
 NAME = 'vibe_score_storage'
