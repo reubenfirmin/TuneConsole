@@ -4,6 +4,7 @@ Every remote write has a committed backup reference first. Interrupted writes ar
 read back on recovery; recovery never replays a destructive request.
 """
 import json
+import logging
 from contextlib import ExitStack
 
 from yt_playlist.core.db_writes import atomic_write
@@ -16,6 +17,8 @@ from yt_playlist.library.playlist_backups import backup_playlist
 from yt_playlist.library.playlist_mutation import mutation_status
 from yt_playlist.util.action_kinds import APPLY_MERGE, DELETE_PLAYLIST, GC_GENERATED, MOVE_IDENTITY, PLAN
 from yt_playlist.util.retry import with_retry
+
+logger = logging.getLogger(__name__)
 
 
 class _PlaylistStillPresent(ValueError):
@@ -169,7 +172,7 @@ def _reconcile_failed_run(store, action_id, clients, now):
     except Exception:
         # An unavailable read keeps the saved intent pending. Only a complete
         # read that confirms the playlist still exists can create a retry card.
-        pass
+        logger.warning('Failed to reconcile failed playlist deletion action=%s', action_id, exc_info=True)
 
 
 def run_playlist_delete(store, action_id, clients, now):

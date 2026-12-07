@@ -13,11 +13,6 @@ from yt_playlist.repos import radio_provenance
 from yt_playlist.rec import album_feedback_state, candidate_refresh, measurement, mode_inputs, mode_surfaces, vibe_pools
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These ranking and snapshot owners do not construct an HTTP app."""
-
-
 @pytest.fixture(scope='module', autouse=True)
 def isolated_ranking_home(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:

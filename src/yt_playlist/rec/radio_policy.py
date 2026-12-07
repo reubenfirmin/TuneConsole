@@ -226,37 +226,6 @@ class RadioPolicy:
         return negative >= .32
 
     @staticmethod
-    def selection_prefix(tracks, resequence_after, history):
-        """Keep the clicked song as the only fixed part when resequencing."""
-        if resequence_after is None:
-            return tracks
-        if any(track['video_id'] == resequence_after for track in history.tracks[:history.furthest + 1]):
-            return []
-        return [t for t in tracks if t['video_id'] == resequence_after]
-
-    @staticmethod
-    def selection_spacing_prefix(view: CandidateView, history: PlaybackHistory, proposed, *, play=None):
-        directions = view.directions
-        heard = history.heard or history.tracks[:1]
-        if directions.mix_position(heard) is not None:
-            return proposed
-        # An explicit song is a listener choice. Apply spacing from that song
-        # onward even if an artist from the recent queue was selected directly.
-        if play and proposed and proposed[0]['video_id'] == play['video_id']:
-            return proposed[:1] + radio_rotation.spaced_prefix(proposed[1:], (*heard, proposed[0]))
-        return radio_rotation.spaced_prefix(proposed, heard)
-
-    @staticmethod
-    def replenish(view: CandidateView, history: PlaybackHistory, proposed, slot, *, excluded=()):
-        # The caller may compare its original menu snapshot after planning.
-        directions = copy(view.directions)
-        anchor = directions.slots[slot]["anchor"]
-        valid = [t for t in proposed if not track_excluded(t, directions.blocked)]
-        heard = list(history.heard or history.tracks[:1])
-        prepared = directions.mix_position(heard) is None and getattr(directions.candidates, 'prepared_streams', False)
-        return directions.continue_sequence(heard, valid, anchor, excluded, prepared=prepared)
-
-    @staticmethod
     def upgrade_directions(view: CandidateView, history: PlaybackHistory, candidates):
         """Prepare a candidate-owner swap while retaining every visible stream.
 

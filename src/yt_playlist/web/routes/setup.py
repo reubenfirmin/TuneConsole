@@ -10,12 +10,14 @@ from yt_playlist.controllers.identity_checks import IdentityChecks
 from urllib.parse import quote
 from html import escape
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.concurrency import run_in_threadpool
 
-from yt_playlist.library.takeout import TakeoutFormatError
-from yt_playlist.library.spotify_data import SpotifyDataFormatError
+from yt_playlist.library.takeout import TakeoutFormatError, _ZIP_MEMBER_CAP as TAKEOUT_UPLOAD_CAP
+from yt_playlist.library.spotify_data import SpotifyDataFormatError, _TOTAL_CAP as SPOTIFY_DATA_UPLOAD_CAP
 from yt_playlist.library.spotify_library import SpotifyLibraryFormatError
+from yt_playlist.controllers.spotify_library import _TOTAL_CAP as SPOTIFY_LIBRARY_UPLOAD_CAP
 from yt_playlist.library.spotify_transfer_composition import commands as transfer_commands
 from yt_playlist.controllers.spotify_transfer import TransferRejected
 from yt_playlist.providers import acoustid, discogs, enrichment, lastfm
@@ -23,6 +25,8 @@ from yt_playlist.rec import album_descriptions
 from yt_playlist.web.identity_checks import build as identity_check_routes
 from yt_playlist.web.history_imports import HistoryImports
 from yt_playlist.library.spotify_transfer_policy import ACTIVE_STATUSES
+
+logger = logging.getLogger(__name__)
 
 
 def build(ctx, *, identity_checks=None) -> APIRouter:
@@ -128,9 +132,6 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         label = result.pop('label')
         return {**result, 'message': f'Removed identity "{label}".'}
 
-    def _enrichment_panel(request):
-        return templates.TemplateResponse(request, "_partials/enrichment_panel.html", _provider_settings())
-
     @router.post("/setup/enrichment")
     async def setup_enrichment(request: Request):
         # Persist the provider order + enabled flags. Form: `order` (names in DOM order) and
@@ -144,34 +145,58 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
                 [{"name": n, "enabled": n in on} for n in order])
         except ValueError:
             pass
-        return _enrichment_panel(request)
+        return templates.TemplateResponse(request, "_partials/enrichment_panel.html",
+            await run_in_threadpool(_provider_settings))
 
-    @router.post('/settings/deepseek-key')
-    async def deepseek_key(request: Request):
-        key = str((await request.form()).get('key') or '').strip()
+    async def save_secret_form(request: Request, save, *, allow_empty=False, max_length=256):
+        # Form validation errors can echo their input. Never put a secret in an
+        # error response, including malformed/oversized submissions.
+        raw = (await request.form()).get('key')
+        if raw is None and allow_empty:
+            raw = ''
+        if not isinstance(raw, str):
+            return Response(status_code=400)
+        key = raw.strip()
+        if len(key) > max_length or (not allow_empty and not key):
+            return Response(status_code=400)
         try:
-            await activity_for(ctx).to_thread(description_config.save, key=key, key_only=True)
+            await activity_for(ctx).to_thread(save, key)
         except ValueError:
             return Response(status_code=400)
         return Response(status_code=204)
 
+    @router.post('/settings/deepseek-key')
+    async def deepseek_key(request: Request):
+        return await save_secret_form(
+            request, lambda key: description_config.save(key=key, key_only=True), allow_empty=True)
+
+    async def _read_upload(upload, max_bytes):
+        chunks, total = [], 0
+        while True:
+            remaining = max_bytes - total + 1
+            chunk = await upload.read(min(1024 * 1024, remaining))
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+
     @router.post('/settings/acoustid-key')
-    def acoustid_key(key: str = Form(max_length=256)):
-        if not key.strip():
-            return Response(status_code=400)
-        store.settings.set_setting(acoustid.KEY, key.strip())
-        ctx.local_music.schedule_identification(reset=True)
-        return Response(status_code=204)
+    async def acoustid_key(request: Request):
+        response = await save_secret_form(
+            request, lambda key: store.settings.set_setting(acoustid.KEY, key))
+        if response.status_code == 204:
+            ctx.local_music.schedule_identification(reset=True)
+        return response
 
     @router.post('/settings/discogs-token')
     async def discogs_token(request: Request):
-        # Form validation errors can echo their input. Never put a token in an
-        # error response, including malformed/oversized submissions.
-        key = (await request.form()).get('key')
-        if not isinstance(key, str) or not 0 < len(key.strip()) <= 256:
-            return Response(status_code=400)
-        await activity_for(ctx).to_thread(enrichment_config.discogs_token, key)
-        return Response(status_code=204)
+        return await save_secret_form(request, enrichment_config.discogs_token)
+
+    @router.post('/settings/lastfm-key')
+    async def lastfm_key(request: Request):
+        return await save_secret_form(request, enrichment_config.lastfm_key, allow_empty=True)
 
     @router.post('/settings/deepseek')
     async def deepseek_settings(request: Request):
@@ -186,7 +211,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
                        if disconnect else 'Album description settings saved.')
         except ValueError as exc:
             error = str(exc)
-            configuration = description_config.query(ctx.now_fn())
+            configuration = await run_in_threadpool(description_config.query, ctx.now_fn())
         return templates.TemplateResponse(request, '_partials/album_description_settings.html', {
             'deepseek': configuration,
             'description_error': error, 'description_message': message}, status_code=200)
@@ -218,17 +243,19 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         except ValueError as e:
             if wants_json:
                 return JSONResponse({"error": str(e)}, status_code=400)
-            active_ids = {str(i.id): i.id for i in store.accounts.get_accounts()}
+            saved_accounts = await run_in_threadpool(store.accounts.get_accounts)
+            active_ids = {str(i.id): i.id for i in saved_accounts}
             rows = [{"id": active_ids.get(identity_ids[idx]) if idx < len(identity_ids) else None,
                      "label": label, "brand": brands[idx] if idx < len(brands) else ""}
                     for idx, label in enumerate(labels)] or [{"id": None, "label": "", "brand": ""}]
             master_idx = int(master) if (master or "").isdigit() else 0
-            return _setup_context(request, rows=rows, master_idx=master_idx,
-                                  error=str(e), status_code=400)
+            return await run_in_threadpool(_setup_context, request, rows=rows, master_idx=master_idx,
+                                           error=str(e), status_code=400)
         # Saving definitions does not authenticate them. The Identities tab checks live access and
         # clears expired-session flags only for identities whose checks actually succeed.
         if wants_json:
-            return {"identities": _saved_identities(), "auth_labels": list(ctx.auth_expired.values())}
+            return {"identities": await run_in_threadpool(_saved_identities),
+                    "auth_labels": list(ctx.auth_expired.values())}
         n = len(identities)
         msg = f"Saved {n} identit{'y' if n == 1 else 'ies'}."
         return RedirectResponse(f"/setup?tab=identities&flash={quote(msg)}", status_code=303)
@@ -240,7 +267,9 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
             up = form.get("file")
             if up is None or not hasattr(up, "read"):
                 return HTMLResponse('<p class="section-note">No file selected.</p>', status_code=400)
-            raw = await up.read()
+            raw = await _read_upload(up, SPOTIFY_DATA_UPLOAD_CAP)
+            if raw is None:
+                return HTMLResponse('<p class="section-note">The selected file is too large.</p>', status_code=413)
         try:
             result = await history_imports.run('spotify', raw)
             report, seeded = result['report'], result['seeded']
@@ -249,12 +278,14 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
                 '<p class="section-note">Could not find Spotify Extended Streaming History. '
                 'Open the downloaded zip as-is, or one Streaming_History_Audio JSON file.</p>')
         except Exception:
+            logger.exception("Spotify history import failed")
             return HTMLResponse('<p class="section-note" role="alert">History import failed. Try again.</p>')
         if "error" in report:
             return HTMLResponse(f'<p class="section-note">{escape(report["error"])}</p>')
+        spotify_history = await run_in_threadpool(store.history.spotify_history_stats)
         return templates.TemplateResponse(
             request, "_partials/spotify_result.html", {"report": report, "seeded": seeded,
-                "spotify_history": store.history.spotify_history_stats()},
+                "spotify_history": spotify_history},
             headers={"HX-Retarget": "#spotify-import-block", "HX-Reswap": "innerHTML",
                      "HX-Trigger-After-Swap": "history-import-updated"})
 
@@ -262,7 +293,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
     async def history_import_status(request: Request, source: str):
         if source not in ('takeout', 'spotify'):
             raise HTTPException(status_code=400, detail='Unknown history source')
-        status = history_imports.status(source)
+        status = await run_in_threadpool(history_imports.status, source)
         if 'application/json' in request.headers.get('accept', ''):
             return JSONResponse(status)
         return templates.TemplateResponse(request, '_partials/setup_history_progress.html', {
@@ -276,16 +307,18 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
             up = form.get("file")
             if up is None or not hasattr(up, "read"):
                 return HTMLResponse('<p class="section-note">No file selected.</p>', status_code=400)
-            existing = transfer.reports.current()
+            existing = await run_in_threadpool(transfer.reports.current)
             if existing and existing.get("status") in ACTIVE_STATUSES:
                 return templates.TemplateResponse(
                     request, "_partials/spotify_library_status.html", {"job": existing},
                     headers={"HX-Retarget": "#spotify-library-import-block", "HX-Reswap": "innerHTML"})
-            identities = store.accounts.get_accounts()
+            identities = await run_in_threadpool(store.accounts.get_accounts)
             if not identities:
                 return HTMLResponse(
                     '<p class="section-note">Connect the extension and configure an identity first.</p>')
-            raw = await up.read()
+            raw = await _read_upload(up, SPOTIFY_LIBRARY_UPLOAD_CAP)
+            if raw is None:
+                return HTMLResponse('<p class="section-note">The selected file is too large.</p>', status_code=413)
         try:
             selection = await activity_for(ctx).to_thread(transfer.select, raw)
         except SpotifyLibraryFormatError:
@@ -304,7 +337,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         # Reject an already-consumed selection immediately. The writer command
         # repeats validation before mutation; it never queues stale UI work
         # behind the provider call currently importing that selection.
-        command(transfer.snapshot, form.get('selection_token'))
+        await run_in_threadpool(command, transfer.snapshot, form.get('selection_token'))
         job = await activity_for(ctx).to_thread(command, transfer.start, form.get('selection_token'), form.get('identity_id'),
                       form.getlist('playlist_index'), form.get('include_albums') == 'on')
         return templates.TemplateResponse(
@@ -370,7 +403,9 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
             up = form.get("file")
             if up is None or not hasattr(up, "read"):    # absent field, or a stray text value
                 return HTMLResponse("<p class=\"section-note\">No file selected.</p>", status_code=400)
-            raw = await up.read()
+            raw = await _read_upload(up, TAKEOUT_UPLOAD_CAP)
+            if raw is None:
+                return HTMLResponse('<p class="section-note">The selected file is too large.</p>', status_code=413)
         try:
             result = await history_imports.run('takeout', raw)
             report, n = result['report'], result['seeded']
@@ -384,6 +419,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
                 "JSON is recommended (it has the most complete timestamps), but the HTML export "
                 "works too.</p>")
         except Exception:
+            logger.exception("Takeout history import failed")
             return HTMLResponse('<p class="section-note" role="alert">History import failed. Try again.</p>')
         if "error" in report:
             return HTMLResponse(f"<p class=\"section-note\">{escape(report['error'])}</p>")

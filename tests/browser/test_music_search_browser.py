@@ -37,7 +37,7 @@ def prepare_page(page, width):
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 1080 if width == 1920 else 1000})
     page.route('https://example.com/**', lambda route: route.fulfill(
-        path='src/yt_playlist/web/static/onboarding-albums.png', content_type='image/png'))
+        path='tests/browser/fixtures/tiny.png', content_type='image/png'))
     page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True,
         'now_playing': {'video_id': 'still-playing', 'title': 'Still playing', 'artist': 'Artist', 'paused': False}}))
     return errors
@@ -112,7 +112,6 @@ def test_overlay_adds_without_closing_and_restores_keyboard_focus(music_app, sto
     expect(row.get_by_role('button', name='Remove from library:', exact=False)).to_have_attribute('aria-pressed', 'true')
     assert row.locator('.music-search-add').evaluate('el => el.getBoundingClientRect().width') == 42
     assert row.locator('.music-search-add svg').evaluate('el => el.getBoundingClientRect().width') == 22
-    page.screenshot(path=f'/tmp/tuneconsole-1239-catalog-{width}.png', full_page=True)
     dialog.get_by_role('tab', name='My library', exact=True).click()
     local = dialog.locator('[data-library-video="exact-song"]')
     expect(local).to_be_visible()
@@ -141,7 +140,6 @@ def test_overlay_adds_without_closing_and_restores_keyboard_focus(music_app, sto
     field.focus()
     page.keyboard.press('ArrowDown')
     assert page.evaluate('document.activeElement.matches("#music-search [data-music-results] a")')
-    page.screenshot(path=f'/tmp/tuneconsole-1239-search-{width}.png', full_page=True)
     page.keyboard.press('Escape')
     expect(dialog).to_be_hidden()
     expect(page.locator('.omni-input')).to_be_focused()
@@ -244,7 +242,6 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
     assert not store.discovery.starter_artists()
     page.reload()
     expect(page.locator('.artist-start-song')).to_contain_text('A favorite song')
-    page.screenshot(path='/tmp/tuneconsole-1239-onboarding-songs.png', full_page=True)
     page.get_by_role('button', name='Find my first set', exact=True).click()
     expect(page.get_by_role('button', name='Play my first set', exact=True)).to_be_visible()
     selection = json.loads(page.locator('#artist-first-listen [data-tracks]').get_attribute('data-tracks'))
@@ -412,13 +409,11 @@ def test_existing_membership_and_sticky_source_tabs(music_app, store, page, widt
     expect(album).to_be_disabled()
     expect(dialog.get_by_role('button', name='Add to library: Cached favorite album', exact=True)).to_have_attribute(
         'aria-pressed', 'false')
-    page.screenshot(path=f'/tmp/tuneconsole-1239-membership-{width}.png', full_page=True)
     dialog.evaluate('el => { el.scrollTop = el.scrollHeight; }')
     tabs = dialog.get_by_role('tablist', name='Search source')
     expect(tabs).to_be_in_viewport()
     assert dialog.evaluate('el => el.scrollTop > 1000')
     assert tabs.evaluate('el => el.getBoundingClientRect().top') >= dialog.evaluate('el => el.getBoundingClientRect().top')
-    page.screenshot(path=f'/tmp/tuneconsole-1239-sticky-tabs-{width}.png', full_page=True)
     dialog.get_by_role('tab', name='My library', exact=True).click()
     expect(dialog.locator('#music-library-results')).to_be_visible()
     expect(dialog.locator('[data-library-video="exact-song"]')).to_be_visible()
@@ -529,7 +524,6 @@ def test_both_sources_share_entity_artwork_and_playback(music_app, store, page):
             page.set_viewport_size({'width': width, 'height': 1000})
             assert panel.locator('.pl-cover').evaluate_all(
                 'covers => covers.map(el => { const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; })') == [[58, 58]] * 4
-            page.screenshot(path=f'/tmp/tuneconsole-1239-{source}-sections-{width}.png', full_page=True)
     assert len(search.locator('#music-library-results .omni-section').all()) == 4
     assert not catalog.writes and not catalog.rated
     page.evaluate('openMusicSearch({onboarding: true})')
@@ -579,7 +573,6 @@ def test_catalog_entities_save_and_recover_in_their_existing_controls(music_app,
     expect(field).to_have_value('favorite')
     expect(page.locator('#music-search')).to_be_visible()
     expect(page.locator('.global-now-playing')).to_contain_text('Still playing')
-    page.screenshot(path='/tmp/tuneconsole-1239-entity-saves.png', full_page=True)
     page.get_by_role('tab', name='My library', exact=True).click()
     expect(page.locator('#music-search .omni-row', has_text='Favorite playlist')).to_be_visible()
     expect(page.locator('#music-search [data-library-video="exact-song"]')).to_be_visible()

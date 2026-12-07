@@ -10,10 +10,9 @@ from yt_playlist.core import fao, playback_feedback
 from yt_playlist.core.store import Store
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 def collect(store, now):

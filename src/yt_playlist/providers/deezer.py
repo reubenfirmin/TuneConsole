@@ -1,23 +1,12 @@
 """Expose Deezer's verified recording facts to the enrichment registry."""
-from yt_playlist.integrations.base import AccessState
 from yt_playlist.integrations.deezer import DeezerIAO
 from yt_playlist.providers import descriptive_tags
-from yt_playlist.providers.base import EnrichmentResult
+from yt_playlist.providers.base import EnrichmentResult, IAOProvider
 
 name = 'deezer'
 _iao = DeezerIAO()
-
-
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
-
-
-def available(store=None):
-    return _iao.configured
-
-
-def tripped():
-    return not _iao.availability().ready(_iao.now())
+_provider = IAOProvider(lambda: _iao)
+access, available, tripped = _provider.access, _provider.available, _provider.tripped
 
 
 def lookup(title, artist, *, duration=None, isrc=None):

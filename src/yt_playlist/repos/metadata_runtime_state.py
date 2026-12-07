@@ -7,9 +7,5 @@ PREDECESSOR_ACTIVE_SQL = '(SELECT active FROM metadata_runtime_state WHERE id=1)
 ACTIVE_SQL = f"(SELECT CAST(value AS INTEGER) FROM settings WHERE key='{ACTIVE}')"
 
 
-def with_genre_keys(sql):
-    return sql.replace('LEFT JOIN metadata_runtime_genres g ON g.id=c.genre_id', '').replace('g.genre_key', 'c.genre_key')
-
-
 def runtime_active(conn):
     return read(conn, ACTIVE) == '1'

@@ -12,11 +12,6 @@ from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import capture_template
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These relationship owners do not construct an HTTP lifespan."""
-
-
 @pytest.fixture(scope='module', autouse=True)
 def isolated_app_home(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:

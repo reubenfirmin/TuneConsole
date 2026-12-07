@@ -19,7 +19,7 @@ from copy import deepcopy
 from hashlib import sha256
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, InFlight, IntegrationUnavailable
 from yt_playlist.integrations.retry_bookkeeping import bounded_put, retry_deadline
 from yt_playlist.util import net
 
@@ -46,34 +46,23 @@ class _ApiError(ValueError):
         super().__init__(f'Last.fm API error {code}')
 
 
-class LastFmIAO:
+class LastFmIAO(BaseIAO):
+    provider_name = 'lastfm'
+    min_interval = MIN_INTERVAL
+    cache_size = CACHE_SIZE
+
     def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic,
                  open_fn=None, pacer=None):
-        self.now = now_fn
-        self.monotonic = monotonic_fn
-        self.open = open_fn  # Resolve urllib at request time, including its installed egress guard.
-        self.pacer = pacer or RateLimiter(MIN_INTERVAL)
+        super().__init__(now_fn=now_fn, monotonic_fn=monotonic_fn, open_fn=open_fn, pacer=pacer)
         self._locks = {scope: threading.RLock() for scope in ('api', 'pages')}
-        self._scope = ContextVar('lastfm_access_scope', default=None)
         self._availability = {'api': Availability(), 'pages': Availability()}
         self._failures = {'api': 0, 'pages': 0}
         self._waits = {scope: OrderedDict() for scope in self._locks}
         self._cache = {scope: OrderedDict() for scope in self._locks}
-
-    @contextmanager
-    def context(self, state=None):
-        # `state` is a narrow CredentialedAccessState (see integrations/base.py),
-        # never a Store: it carries exactly the cooldown and settings reads below.
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
+        self._inflight = {scope: InFlight() for scope in self._locks}
 
     def api_key(self):
-        state = self._scope.get()
-        return state.credential() if state is not None and hasattr(state, 'credential') else None
+        return self._credential()
 
     @staticmethod
     def _provider(scope):
@@ -81,12 +70,8 @@ class LastFmIAO:
 
     def availability(self, scope='api'):
         with self._locks[scope]:
-            state = self._scope.get()
-            saved = state.integration_cooldown(self._provider(scope)) if state else None
             current = self._availability[scope]
-            if saved and saved['retry_at'] > current.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return current
+        return self._merge_availability(current, provider_name=self._provider(scope))
 
     @staticmethod
     def _miss(data, params):
@@ -145,8 +130,7 @@ class LastFmIAO:
 
     def get(self, params, *, timeout=TIMEOUT_S):
         check_cancellable_work()
-        with self._locks['api']:
-            return self._get(params, timeout=timeout)
+        return self._get(params, timeout=timeout)
 
     def _get(self, params, *, timeout):
         params = {**params}
@@ -208,29 +192,47 @@ class LastFmIAO:
         check_cancellable_work()
         with self._locks[scope]:
             check_cancellable_work()
-            cache, waits = self._cache[scope], self._waits[scope]
+            cache = self._cache[scope]
             cached = cache.get(key)
             if cached and self.monotonic() < cached[1]:
                 cache.move_to_end(key)
                 _LOG.debug('Last.fm request endpoint=%s outcome=cache', endpoint)
                 return deepcopy(cached[0])
+        credential_changed = False
+        with self._inflight[scope].key(key):
+            with self._locks[scope]:
+                check_cancellable_work()
+                cache, waits = self._cache[scope], self._waits[scope]
+                cached = cache.get(key)
+                if cached and self.monotonic() < cached[1]:
+                    cache.move_to_end(key)
+                    _LOG.debug('Last.fm request endpoint=%s outcome=cache', endpoint)
+                    return deepcopy(cached[0])
+                key_wait = waits.get(key, (Availability(), False))
+                cred_wait = (waits.get(('credential', credential), (Availability(), False))
+                             if credential else (Availability(), False))
             availability = self.availability(scope)
-            candidates = [(availability, True), waits.get(key, (Availability(), False)),
-                          waits.get(('credential', credential), (Availability(), False))
-                          if credential else (Availability(), False)]
-            wait, outage = max(candidates, key=lambda item: item[0].retry_at)
+            wait, outage = max(((availability, True), key_wait, cred_wait),
+                               key=lambda item: item[0].retry_at)
             if wait.ready(self.now()):
                 self.pacer.wait()
                 check_cancellable_work()
                 availability = self.availability(scope)
-                if availability.retry_at > wait.retry_at:
-                    wait, outage = availability, True
+                with self._locks[scope]:
+                    waits = self._waits[scope]
+                    key_wait = waits.get(key, (Availability(), False))
+                    cred_wait = (waits.get(('credential', credential), (Availability(), False))
+                                 if credential else (Availability(), False))
+                wait, outage = max(((availability, True), key_wait, cred_wait),
+                                   key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._error(scope, wait, outage=outage)
                 _LOG.debug('Last.fm request endpoint=%s outcome=deferred retry_at=%.3f',
                            endpoint, error.retry_at)
                 if cached and cached[2]:
-                    cache.move_to_end(key)
+                    with self._locks[scope]:
+                        if key in self._cache[scope]:
+                            self._cache[scope].move_to_end(key)
                     return deepcopy(cached[0])
                 raise error
             if credential and hasattr(self._scope.get(), 'credential'):
@@ -238,42 +240,49 @@ class LastFmIAO:
                 if not current or sha256(current.encode()).digest() != credential:
                     # Setup can change while pacing; the queued caller's old key
                     # must not be sent or decide the new key's cache/admission.
-                    return self.get(params, timeout=timeout)
-            try:
-                with (self.open or urllib.request.urlopen)(request, timeout=timeout) as response:
-                    data = decode(response)
-            except (WorkClosing, WorkBudgetExceeded):
-                raise
-            except Exception as exc:
-                if isinstance(exc, urllib.error.HTTPError):
-                    exc.close()
-                if scope == 'pages' and isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
-                    data = ''  # A missing album page is a confirmed miss, not an outage.
-                else:
-                    error = self._failed(scope, key, credential, exc)
-                    _LOG.info('Last.fm request endpoint=%s outcome=retry retry_at=%.3f elapsed=%.3f',
-                              endpoint, error.retry_at, self.monotonic() - started)
-                    if cached and cached[2]:
-                        cache.move_to_end(key)
-                        return deepcopy(cached[0])
-                    raise error from exc
-            self._failures[scope] = 0
-            self._availability[scope] = Availability()
-            state = self._scope.get()
-            if state:
-                state.clear_integration_cooldown(self._provider(scope), availability.retry_at)
-            waits.pop(key, None)
-            if credential:
-                waits.pop(('credential', credential), None)
-            positive = useful(data)
-            cache[key] = (deepcopy(data), self.monotonic() +
-                          (POSITIVE_TTL if positive else MISS_TTL), positive)
-            cache.move_to_end(key)
-            while len(cache) > CACHE_SIZE:
-                cache.popitem(last=False)
-            _LOG.debug('Last.fm request endpoint=%s outcome=success elapsed=%.3f',
-                       endpoint, self.monotonic() - started)
-            return data
+                    credential_changed = True
+            if not credential_changed:
+                try:
+                    with (self.open or urllib.request.urlopen)(request, timeout=timeout) as response:
+                        data = decode(response)
+                except (WorkClosing, WorkBudgetExceeded):
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        exc.close()
+                    if scope == 'pages' and isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                        data = ''  # A missing album page is a confirmed miss, not an outage.
+                    else:
+                        error = self._failed(scope, key, credential, exc)
+                        _LOG.info('Last.fm request endpoint=%s outcome=retry retry_at=%.3f elapsed=%.3f',
+                                  endpoint, error.retry_at, self.monotonic() - started)
+                        if cached and cached[2]:
+                            with self._locks[scope]:
+                                if key in self._cache[scope]:
+                                    self._cache[scope].move_to_end(key)
+                            return deepcopy(cached[0])
+                        raise error from exc
+                state = self._scope.get()
+                if state:
+                    state.clear_integration_cooldown(self._provider(scope), availability.retry_at)
+                positive = useful(data)
+                cached_value = deepcopy(data)
+                with self._locks[scope]:
+                    cache, waits = self._cache[scope], self._waits[scope]
+                    self._failures[scope] = 0
+                    self._availability[scope] = Availability()
+                    waits.pop(key, None)
+                    if credential:
+                        waits.pop(('credential', credential), None)
+                    cache[key] = (cached_value, self.monotonic() +
+                                  (POSITIVE_TTL if positive else MISS_TTL), positive)
+                    cache.move_to_end(key)
+                    while len(cache) > CACHE_SIZE:
+                        cache.popitem(last=False)
+                _LOG.debug('Last.fm request endpoint=%s outcome=success elapsed=%.3f',
+                           endpoint, self.monotonic() - started)
+                return data
+        return self.get(params, timeout=timeout)
 
     def _failed(self, scope, key, credential, exc):
         now = self.now()
@@ -287,10 +296,12 @@ class LastFmIAO:
         retry_at = retry_deadline(exc, now)
         shared = outage and scope == 'api'
         if outage:
-            self._failures[scope] += 1
+            with self._locks[scope]:
+                self._failures[scope] += 1
+                failures = self._failures[scope]
             if scope == 'api':
-                retry_at = max(retry_at, now + min(3600, 30 * 2 ** min(self._failures[scope] - 1, 7)))
-            elif self._failures[scope] >= PAGE_FAIL_LIMIT:
+                retry_at = max(retry_at, now + min(3600, 30 * 2 ** min(failures - 1, 7)))
+            elif failures >= PAGE_FAIL_LIMIT:
                 retry_at = max(retry_at, now + PAGE_COOLDOWN_S)
                 shared = True
             # Honor an explicit page Retry-After without waiting for five failures.
@@ -303,8 +314,11 @@ class LastFmIAO:
                 saved = state.defer_integration(self._provider(scope), now=now,
                                                retry_after=retry_at, error=message)
                 wait = Availability(saved['retry_at'], message)
-            self._availability[scope] = wait
+            with self._locks[scope]:
+                if wait.retry_at >= self._availability[scope].retry_at:
+                    self._availability[scope] = wait
         wait_key = ('credential', credential) if auth else key
-        waits = self._waits[scope]
-        bounded_put(waits, wait_key, (wait, outage), CACHE_SIZE)
+        with self._locks[scope]:
+            waits = self._waits[scope]
+            bounded_put(waits, wait_key, (wait, outage), CACHE_SIZE)
         return self._error(scope, wait, outage=outage)

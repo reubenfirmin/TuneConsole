@@ -426,17 +426,6 @@ def publish_many(conn, values, *, legacy=False):
         vibe_models.service(conn, ProvenanceFiles(directory(conn))).publish_receipts(shared)
 
 
-def convert_sql_links(conn, limit=64):
-    """Move only predictions that still own SQL lineage, before retiring its tables."""
-    values = provenance_records.installed_links(conn, limit)
-    publish_many(conn, values, legacy=True)
-    for pid, inputs, artists in values:
-        if _read(conn, pid, lambda p, f: _chunk(conn, p, file_id=f), legacy=True) != {'inputs': inputs, 'artists': artists}:
-            raise fao.CorruptFile('Converted provenance differs from original subjects')
-        provenance_records.remove_installed_links(conn, pid)
-    return len(values)
-
-
 def references(conn):
     for chunk, identity in provenance_records.references(conn):
         yield directory(conn) / (file_relative(identity) if identity is not None else relative(chunk*CHUNK_ROWS+1))

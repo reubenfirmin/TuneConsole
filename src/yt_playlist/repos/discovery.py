@@ -15,6 +15,7 @@ from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.repos import artist_keys, catalog_keys, genre_classifications
 from . import discovery_candidates as candidates, discovery_checkpoints, discovery_provenance as provenance
+from yt_playlist.repos.sql import chunked, fetch_in_chunks, in_placeholders
 
 # Audio/content columns persisted per discovered track (mirrors the library `tracks` audio set).
 _DTRACK_AUDIO = ("bpm", "danceability", "mood_happy", "mood_sad", "mood_relaxed",
@@ -260,9 +261,13 @@ class DiscoveryRepo(Repo):
 
     @snapshot_read
     def artist_scan_times(self, artist_ids):
-        return dict(self.conn.execute(
-            'SELECT id,discography_scanned_at FROM artists WHERE discography_scanned_at IS NOT NULL '
-            'AND id IN (SELECT value FROM json_each(?))', (json.dumps(artist_ids),)))
+        if not artist_ids:
+            return {}
+        return dict(fetch_in_chunks(
+            self.conn,
+            'SELECT id,discography_scanned_at FROM artists WHERE discography_scanned_at IS NOT NULL AND id IN ({})',
+            artist_ids,
+        ))
 
     @snapshot_read
     def discovered_albums_for_artist(self, aid) -> dict:
@@ -339,7 +344,7 @@ class DiscoveryRepo(Repo):
         ids = list(artist_ids)
         if not ids:
             return []
-        qs = ','.join('?' for _ in ids)
+        qs = in_placeholders(ids)
         return [dict(r) for r in self.conn.execute(
             'SELECT d.artist_id,a.name artist FROM discovered_artists d '
             'JOIN artists a ON a.id=d.artist_id '
@@ -370,7 +375,7 @@ class DiscoveryRepo(Repo):
                 self._store_artist_source(aid, score, origin)
 
     def _other_source_predicate(self, excluded_kinds):
-        slots = ','.join('?' for _ in excluded_kinds)
+        slots = in_placeholders(excluded_kinds)
         return f'origin_id IN (SELECT id FROM discovery_origins WHERE kind NOT IN ({slots}))'
 
     def _store_artist_source(self, aid, score, origin):
@@ -386,24 +391,47 @@ class DiscoveryRepo(Repo):
     @synchronized
     def seed_spotify_artists(self, rows, now, *, origin, excluded_kinds):
         """Retain import provenance even when an artist was independently discovered."""
+        rows = list(rows)
+        if not rows:
+            return 0
         seeded = 0
+        independent = self._other_source_predicate(excluded_kinds)
         with self.conn:
+            origin_id = provenance.store_origin(self.conn, origin)
+            self.conn.executemany(
+                'INSERT INTO discovery_artist_sources VALUES (?,?,?) '
+                'ON CONFLICT(artist_id,origin_id) DO UPDATE SET score=max(score,excluded.score)',
+                [(aid, origin_id, plays or 0) for aid, plays in rows])
+            artist_ids = list(dict.fromkeys(aid for aid, _ in rows))
             for aid, plays in rows:
-                self._store_artist_source(aid, plays, origin)
                 seeded += self.conn.execute(
                     'UPDATE artists SET discovery_candidate=1,discovery_score=?,discovery_found_at=? '
                     'WHERE id=? AND discovery_candidate=0', (float(plays), now, aid)).rowcount
-                independent = self._other_source_predicate(excluded_kinds)
-                self.conn.execute('UPDATE artists SET discovery_score=('
-                    'SELECT MAX(score) FROM discovery_artist_sources WHERE artist_id=?) WHERE id=? AND discovery_candidate=1 '
-                    'AND NOT EXISTS (SELECT 1 FROM discovery_artist_sources WHERE artist_id=? '
-                    'AND '+independent+')', (aid, aid, aid, *excluded_kinds))
-                provenance.refresh_counts(self.conn,'artist',aid)
+            for page in chunked(artist_ids):
+                marks = in_placeholders(page)
+                self.conn.execute(
+                    'UPDATE artists SET discovery_score=('
+                    'SELECT MAX(score) FROM discovery_artist_sources WHERE artist_id=artists.id) '
+                    f'WHERE id IN ({marks}) AND discovery_candidate=1 '
+                    'AND NOT EXISTS (SELECT 1 FROM discovery_artist_sources WHERE artist_id=artists.id '
+                    f'AND {independent})', (*page, *excluded_kinds))
+                updates = []
+                for aid, raw_views in self.conn.execute(
+                        f'SELECT id,discovery_views FROM artists WHERE id IN ({marks}) '
+                        'AND discovery_candidate=1', page):
+                    views = json.loads(raw_views) if raw_views else {}
+                    times = views.values()
+                    updates.append((sum(not view.startswith('play:') for view in views),
+                                    min(times, default=None), max(times, default=None), aid))
+                if updates:
+                    self.conn.executemany(
+                        'UPDATE artists SET discovery_offered_count=?,discovery_first_shown=?,'
+                        'discovery_last_shown=? WHERE id=? AND discovery_candidate=1', updates)
         return seeded
 
     def _discovered_album_genres(self, browse_ids=()):
         """Summarize current track genres; count each recording once per album."""
-        condition = (' AND p.provider_id IN (' + ','.join('?' for _ in browse_ids) + ')') if browse_ids else ''
+        condition = (' AND p.provider_id IN (' + in_placeholders(browse_ids) + ')') if browse_ids else ''
         rows = self.conn.execute('''SELECT p.provider_id browse_id,
                 COALESCE(g.name,r.effective_unresolved_genre) genre,
                 COUNT(DISTINCT r.id) votes
@@ -443,7 +471,7 @@ class DiscoveryRepo(Repo):
         albums, artists_found = {}, {}
         if album_ids:
             aliases = {bid: album_queries.primary_id(self.conn, bid) for bid in album_ids}
-            qs = ",".join("?" for _ in album_ids)
+            qs = in_placeholders(album_ids)
             albums = {r["browse_id"]: dict(r) for r in self.conn.execute(
                 'SELECT browse_id,artist,artist_id,title,genre,year,thumbnail FROM discovered_albums '
                 f'WHERE browse_id IN ({qs})', list(aliases.values()))}
@@ -452,7 +480,7 @@ class DiscoveryRepo(Repo):
             albums = {bid: albums[preferred]
                       for bid, preferred in aliases.items() if preferred in albums}
         if artist_ids:
-            qs = ",".join("?" for _ in artist_ids)
+            qs = in_placeholders(artist_ids)
             ownership = ''
             if recheck_artist_ownership:
                 credited = library_recordings_sql(
@@ -587,7 +615,7 @@ class DiscoveryRepo(Repo):
         keys = list(keys)
         if not keys:
             return {}
-        qs = ",".join("?" * len(keys))
+        qs = in_placeholders(keys)
         available = " AND available IS NOT 0" if available_only else ""
         if metadata_only:
             return {r['identity_key']: dict(r) for r in self.conn.execute(
@@ -602,7 +630,7 @@ class DiscoveryRepo(Repo):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        placeholders = ','.join('?' for _ in keys)
+        placeholders = in_placeholders(keys)
         rows = self.conn.execute(
             f'''SELECT r.identity_key,r.id AS recording_id,t.video_id,t.title,t.artist,t.album,t.thumbnail,t.genre
                 FROM recordings r
@@ -626,7 +654,7 @@ class DiscoveryRepo(Repo):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        placeholders = ','.join('?' for _ in keys)
+        placeholders = in_placeholders(keys)
         rows = self.conn.execute(
             'SELECT identity_key,recording_id,video_id,title,artist,album,thumbnail,genre,year '
             f'FROM discovered_tracks WHERE identity_key IN ({placeholders}) '
@@ -732,9 +760,8 @@ class DiscoveryRepo(Repo):
     def cleanup_source_tokens(self, keys):
         keys = list(keys)
         sources = set()
-        for offset in range(0, len(keys), 500):
-            page = keys[offset:offset + 500]
-            marks = ','.join('?' for _ in page)
+        for page in chunked(keys):
+            marks = in_placeholders(page)
             sources.update(row[0] for row in self.conn.execute(
                 'SELECT t.source_token FROM discovery_sources s '
                 'JOIN discovery_origin_tokens t ON t.id=s.origin_id ' +

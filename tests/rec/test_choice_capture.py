@@ -12,7 +12,8 @@ from yt_playlist.core.activity import Activity
 from yt_playlist.core.playback_feedback import drain
 from yt_playlist.core import fao
 from yt_playlist.core.evidence_ledger import EvidenceLedger
-from yt_playlist.rec import choice_evidence as choices, choice_outcomes
+from yt_playlist.library.choice_composition import playback
+from yt_playlist.rec import choice_evidence as choices
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.rec.worker_queue import Job
 
@@ -57,8 +58,8 @@ def test_capture_freezes_menu_and_observations_before_worker_writes(capture, mon
     assert choices.opportunity(store, oid)['at'] == 100
     # Confirmed playback can bind to a menu while its raw write is still queued.
     iid = store.accounts.upsert_account('main', None, True)
-    choice_outcomes.bind(store, iid, 'PL', 'v1', oid, 'a', 104)
-    assert choice_outcomes.observe(store, iid, 'PL', 'v1', 'ended', 180, 180, 1, 105)
+    playback(store).bind(iid, 'PL', 'v1', oid, 'a', 104)
+    assert playback(store).observe(iid, 'PL', 'v1', 'ended', 180, 180, 1, 105)
     assert not calls
     options[0]['score'] = 999
     context['layers']['now']['events'] = 999

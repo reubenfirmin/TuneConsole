@@ -46,19 +46,3 @@ def restore_checkpoint(store):
 
 def set_weight(store, axis, weight, now):
     Taste(store.settings, store.rec_model).set_weight(axis, weight, now)
-
-
-def checkpointed_set_param(store, name, value, now):
-    Taste(store.settings, store.rec_model).set_param(name, value, now)
-
-
-def checkpointed_reset_param(store, name, now):
-    Taste(store.settings, store.rec_model).reset_param(name, now)
-
-
-def checkpointed_reset_weights(store, now):
-    Taste(store.settings, store.rec_model).reset_weights(now)
-
-
-def checkpointed_reset_all(store, now):
-    Taste(store.settings, store.rec_model).reset_all(now)

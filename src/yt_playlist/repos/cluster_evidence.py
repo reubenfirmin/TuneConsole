@@ -12,6 +12,7 @@ from yt_playlist.repos import embedding_file_references
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
 from yt_playlist.util.matching import search_squash
+from yt_playlist.repos.sql import in_placeholders
 
 
 @dataclass(frozen=True)
@@ -74,7 +75,7 @@ class ClusterEvidenceRepo(Repo):
         path = [k for k in dict.fromkeys(path_keys) if k and k != key]
         if not key or not path:
             return ConnectionEvidence()
-        qs = ",".join("?" * len(path))
+        qs = in_placeholders(path)
         child = self.conn.execute(
             "SELECT MIN(artist) artist, MIN(NULLIF(genre,'')) genre, "
             f"MIN(NULLIF(mb_year,'')) yr FROM ({LIBRARY_TRACKS_SQL}) WHERE identity_key=?", (key,)).fetchone()

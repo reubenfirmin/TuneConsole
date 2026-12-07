@@ -107,13 +107,27 @@ function tvHome(maximum = 15) {
       window.tvPlaybackControls = this.controls;
       // Reparenting an iframe reloads it. Keep the entire TV component mounted
       // here, and align it with Home's replaceable placeholder instead.
-      layoutView = () => {
+      let layoutFrame = 0;
+      const applyLayout = () => {
         const slot = document.querySelector('.tv-slot');
         if (!this.visible || !slot) return;
+        // Batch all DOM layout reads before mutating inline styles to avoid forced reflows.
         const box = slot.getBoundingClientRect();
-        Object.assign(this.$el.style, {left: box.left + scrollX + 'px', top: box.top + scrollY + 'px', width: box.width + 'px'});
+        const sx = scrollX, sy = scrollY;
+        const left = box.left + sx + 'px';
+        const top = box.top + sy + 'px';
+        const width = box.width + 'px';
+        const elStyle = this.$el.style;
+        const widthChanged = elStyle.width !== width;
+        if (elStyle.left !== left) elStyle.left = left;
+        if (elStyle.top !== top) elStyle.top = top;
+        if (widthChanged) elStyle.width = width;
         const height = this.$el.offsetHeight + 'px';
         if (slot.style.height !== height) slot.style.height = height;
+      };
+      layoutView = () => {
+        if (layoutFrame) return;
+        layoutFrame = requestAnimationFrame(() => { layoutFrame = 0; applyLayout(); });
       };
       syncView = () => {
         const slot = document.querySelector('.tv-slot');
@@ -125,7 +139,7 @@ function tvHome(maximum = 15) {
         if (slot) viewObserver.observe(slot);
         const main = document.getElementById('app-page');
         if (main) viewObserver.observe(main);
-        layoutView();
+        applyLayout();
       };
       viewObserver = new ResizeObserver(layoutView);
       updateView = () => this.$nextTick(syncView);

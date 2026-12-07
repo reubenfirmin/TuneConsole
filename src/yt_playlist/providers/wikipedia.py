@@ -12,9 +12,8 @@ import urllib.error
 from html import unescape
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.integrations.base import AccessState
 from yt_playlist.integrations.wikipedia import WikipediaIAO, SEARCH, SUMMARY
-from yt_playlist.providers.base import LookupUnavailable
+from yt_playlist.providers.base import IAOProvider, LookupUnavailable
 from yt_playlist.util import genre_catalog, net
 from yt_playlist.util.wikipedia_subject import matches_subject as subject_matches
 
@@ -45,8 +44,7 @@ def matches_subject(kind, display, title):
     return subject_matches(kind, display, title, canonical_name=genre_catalog.canonical_name)
 
 
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
+access = IAOProvider(lambda: _iao).access
 
 
 def _project(fetch, *args):

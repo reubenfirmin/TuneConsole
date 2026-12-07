@@ -73,7 +73,6 @@ def test_radio_learns_exact_video_length_and_keeps_progress_across_navigation(in
         expect(progress).to_be_visible()
         expect(progress).to_have_attribute('max', '30')
         assert progress.get_attribute('aria-valuetext').endswith(' of 0:30')
-        page.screenshot(path='/tmp/tuneconsole-1898-duration-radio.png')
     finally:
         page.close()
         music.close()

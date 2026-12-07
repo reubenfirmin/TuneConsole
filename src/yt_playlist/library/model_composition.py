@@ -30,10 +30,33 @@ def capture(reader):
         track_count=reader.rec_model.rec_vectors_count())
 
 
+def _destination_state(target, tables, *, check_recording=False, check_artist=False):
+    settings = target.settings
+    rec_model = target.rec_model
+    recording = rec_model.recording_state() if check_recording else None
+    artist = rec_model.artist_state() if check_artist else None
+    return {
+        'method': settings.get_setting('rec_embed_method') or 'svd',
+        'dim': int(settings.get_setting('rec_dim') or embedding_training.DIM),
+        'cooc_weighting': settings.get_setting('rec_cooc_weighting') == '1',
+        'restore_pending': bool(settings.get_setting('rec_selection_restore')),
+        'heads': {table: rec_model.vectors.head(table) for table in sorted(tables)},
+        'recording_generation': recording.generation if recording is not None else None,
+        'recording_fit': recording.fit_fingerprint if recording is not None else None,
+        'artist_fit': artist.fit_fingerprint if artist is not None else None,
+    }
+
+
 def preparation(store):
-    return ModelPreparation(snapshot=store.read_snapshot, refresh=store.rec_refresh,
+    return ModelPreparation(
+        snapshot=store.read_snapshot,
+        refresh=store.rec_refresh,
         model=store.rec_model,
-        prepare=lambda reader, now, **options: model_refresh.calculate(capture(reader), now, **options))
+        prepare=lambda reader, now, **options: model_refresh.calculate(capture(reader), now, **options),
+        capture_destination=lambda reader, tables, **kw: _destination_state(reader, tables, **kw),
+        current_destination=lambda tables, **kw: _destination_state(store, tables, **kw),
+        record_deferred=lambda reasons: store.maintenance_diagnostics.record('deferred', reasons=reasons),
+    )
 
 
 def followup(store):

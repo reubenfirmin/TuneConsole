@@ -1,6 +1,7 @@
 """Bounded SQL inputs for recommendation bundle preparation."""
 from . import recommendation_pool_membership
 from threading import RLock
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 class BundleInputs:
     """SQL adapter also usable by offline importers with a private connection."""
@@ -11,9 +12,8 @@ class BundleInputs:
     def recording_ids(self, keys):
         with self._lock:
             result = {}
-            for start in range(0, len(keys), 500):
-                batch = keys[start:start + 500]
-                marks = ','.join('?' for _ in batch)
+            for batch in chunked(keys):
+                marks = in_placeholders(batch)
                 result.update(self.conn.execute(f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({marks})', batch))
             return result
 

@@ -29,12 +29,6 @@ REPORT = {'matched': 0, 'unmatched': 0, 'plays_added': 0, 'events_added': 0,
           'span_days': 0, 'unmatched_artists': {}, 'skipped': 0, 'unparsed_dates': 0}
 
 
-@pytest.fixture
-def disable_periodic_library_sync():
-    # These import workers and explicit routers do not construct the app lifecycle.
-    pass
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     from yt_playlist.core.migrations import regular
@@ -211,7 +205,8 @@ def test_import_error_is_terminal_visible_and_keeps_retry_form(store, monkeypatc
         status = client.get('/import/history/status?source=' + source,
                             headers={'accept': 'application/json'}).json()
         assert status['done'] and status['outcome'] == 'failed'
-        assert status['error'] == 'bad <export>'
+        assert status['error'] == 'History import failed.'
+        assert 'bad' not in status['error'] and 'bad' not in status['message']
         progress = client.get('/import/history/status?source=' + source).text
         assert 'Choose the file to try again.' in progress and 'bad' not in progress
         assert not ctx.jobs.has_active() and not ctx.work.active

@@ -17,19 +17,6 @@
   {% endfor %}
 </div>
 {# Always 2 rows tall: columns flow with the viewport (capped at 5), anything past row 2 is hidden. #}
-<script>
-(function () {
-  function clamp() {
-    var g = document.getElementById('new-artist-grid'); if (!g || !g.getClientRects().length) return;
-    var items = Array.prototype.slice.call(g.children); if (!items.length) return;
-    var top0 = items[0].offsetTop;
-    var cols = Math.max(1, items.filter(function (el) { return el.offsetTop === top0; }).length);
-    items.forEach(function (el, i) { el.style.display = i < 2 * cols ? '' : 'none'; });
-  }
-  if (window.__artistClamp) window.__artistClamp.disconnect();
-  window.__artistClamp = new ResizeObserver(clamp);
-  window.__artistClamp.observe(document.getElementById('new-artist-grid'));
-})();
-</script>
+<script>window.tcClampGrid('new-artist-grid', 2);</script>
 </div>
 {% endif %}

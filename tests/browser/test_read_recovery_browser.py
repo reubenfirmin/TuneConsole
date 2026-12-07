@@ -124,7 +124,6 @@ def test_initial_document_recovers_from_repeated_sql_timeouts(page, recovery_app
     expect(page.locator('[data-audio-vibe-banner]')).to_have_count(1)
     expect(page.get_by_role('heading', name='Loading your library…')).to_be_visible()
     expect(page.locator('.topbar').get_by_role('link', name='Playlists', exact=True)).to_be_visible()
-    page.screenshot(path='/tmp/tuneconsole-882-read-pending.png')
     expect(page.locator('main h1')).to_have_text('Artists', timeout=15000)
     expect(page.locator('main').get_by_role('link', name='Artist', exact=True)).to_be_visible()
     assert page.evaluate('document===window.recoveryDocument && window.vibeRoot===document.querySelector("[data-audio-vibe-banner]")')
@@ -162,7 +161,6 @@ def test_initial_document_recovers_from_repeated_sql_timeouts(page, recovery_app
                 connection.execute('SELECT 1')
         store.settings.set_setting('after_timeout', 'saved')
     assert store.settings.get_setting('after_timeout') == 'saved'
-    page.screenshot(path='/tmp/tuneconsole-882-read-recovered.png')
 
 
 

@@ -18,16 +18,6 @@ def default_panel(store, *, albums_ready=False, mixes_ready=False):
                         albums_ready=albums_ready, mixes_ready=mixes_ready)
 
 
-def resolve_default_panel(store, growth):
-    from yt_playlist.rec.growth_access import has_access
-    panel = default_panel(store, albums_ready=growth['ready_formats']['albums'],
-                          mixes_ready=growth['ready_formats']['mixes'])
-    preferred = PANELS[default_format(store)]
-    if has_access(growth, preferred):
-        panel = preferred
-    return panel if has_access(growth, panel) else 'unlocks'
-
-
 def choose(store, choice, *, ready_formats=None, now=None):
     if ready_formats is None:
         from yt_playlist.rec import account_growth

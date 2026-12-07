@@ -15,11 +15,6 @@ from yt_playlist.rec.taste_context import PlaylistTaste
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Album evidence and scoring checks do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('techno', 'Techno'), ('folk', 'Folk'), ('jazz', 'Jazz'))) as source:

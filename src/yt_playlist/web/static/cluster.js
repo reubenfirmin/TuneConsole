@@ -16,13 +16,12 @@ function clusterCanvas(familyLabels = {}) {
   // force-graph centers the graph at the ORIGIN (0,0) — there is no fixed "world" like the old DOM
   // canvas had. The central node is pinned at CENTER, so CENTER must be 0; pinning it at WORLD/2 (the
   // old value) stranded it ~5000px from its own cluster, forcing zoom-to-fit to zoom way out (tiny cards).
-  const WORLD = 8000, CENTER = 0;
+  const CENTER = 0;
   const LINK_D = 215, NODE_R = 128;          // spoke length; collision radius
   const {CARD_W, CARD_H, CEN_W} = ClusterGeometry;
   const renderer = createClusterRenderer();
   const canvasStorage = ClusterCanvases.open(localStorage);
   return {
-    WORLD,
     nodes: [], nextId: 1, rootId: null,
     query: '', results: [], seedSel: -1, genreSel: -1,
     editingSeeds: false, seedBusy: false, randomSeed: Math.floor(Math.random() * 0x100000000),
@@ -63,6 +62,7 @@ function clusterCanvas(familyLabels = {}) {
       this._resizing = () => this._resize();
       this._resize(); window.addEventListener('resize', this._resizing);
       this._layoutObserver = new ResizeObserver(() => {
+        this._canvasRect = null;
         this._resize();
         const h = this.$refs.center.offsetHeight;
         if (h && h !== this._centerHeight) {
@@ -74,6 +74,9 @@ function clusterCanvas(familyLabels = {}) {
       });
       this._layoutObserver.observe(document.getElementById('cluster-canvas'));
       this._layoutObserver.observe(this.$refs.center);
+      this._invalidateRect = () => { this._canvasRect = null; };
+      window.addEventListener('scroll', this._invalidateRect, {passive: true});
+      window.addEventListener('resize', this._invalidateRect, {passive: true});
       this._leaving = () => this._flushState();
       window.addEventListener('pagehide', this._leaving);
       // Mid-edge info dot clicks, intercepted at pointerdown in the CAPTURE phase — BEFORE force-graph's
@@ -85,8 +88,14 @@ function clusterCanvas(familyLabels = {}) {
       }, true);
       // Show a pointer cursor while hovering a mid-edge info dot. force-graph sets the canvas cursor inline
       // on its own pointermove (fires first, on the canvas); the .dot-hover class wins via !important in CSS.
+      let hoverRAF = 0, lastPointer = null;
       el.addEventListener('pointermove', (e) => {
-        el.classList.toggle('dot-hover', this._dotAt(e) != null);
+        lastPointer = e;
+        if (hoverRAF) return;
+        hoverRAF = requestAnimationFrame(() => {
+          hoverRAF = 0;
+          if (lastPointer) el.classList.toggle('dot-hover', this._dotAt(lastPointer) != null);
+        });
       });
 
       const params = new URLSearchParams(location.search);
@@ -111,7 +120,7 @@ function clusterCanvas(familyLabels = {}) {
       } else {
         this._afterInit(this.restore());
       }
-      fetch('/clusters/genres').then(r => r.json())
+      window.tcGenres('/clusters/genres')
         .then(d => { this.families = d.families || []; this.genres = d.genres || []; }).catch(() => {});
     },
     destroy() {
@@ -122,6 +131,11 @@ function clusterCanvas(familyLabels = {}) {
       this._canvasRevision++;
       this._layoutObserver?.disconnect();
       window.removeEventListener('resize', this._resizing);
+      if (this._invalidateRect) {
+        window.removeEventListener('scroll', this._invalidateRect);
+        window.removeEventListener('resize', this._invalidateRect);
+      }
+      if (this._onBoostVisibility) document.removeEventListener('visibilitychange', this._onBoostVisibility);
       window.removeEventListener('pagehide', this._leaving);
       clearTimeout(this._hoverT);
       cancelAnimationFrame(this._boostRAF);
@@ -226,22 +240,30 @@ function clusterCanvas(familyLabels = {}) {
     // Fully re-initialise force-graph's node hit-testing (stale after every graphData). Safe to call
     // anytime now that links carry no pointer area. Also repaints.
     _revivePointer() { const f = this._fg; if (!f) return; try { f.enablePointerInteraction(false); f.enablePointerInteraction(true); } catch (e) {} this._kick(); },
-    // Grow path: re-energize the WHOLE simulation (alpha→1) so neighbouring clusters are pushed away to
-    // make room for the new ring (charge + collide + cross-branch separation), instead of the new cards
-    // landing on top of what's already there. (Prune uses _syncSim, which doesn't re-energize.)
+    // Re-feed the graph and persist state after structural edits (grow/prune).
     _reheat() { this._feed(); this.persist(); },
-    _syncSim() { this._feed(); this.persist(); },
     // Force ONE redraw, and revive node hit-testing. resetCountdown does NOT repaint once the engine is
     // idle (verified), and graphData leaves node detection stale; re-setting a node canvas accessor
     // triggers a digest that re-renders the visible + pick canvases, so onNodeHover fires again.
     _kick() { const f = this._fg; if (!f) return; try { f.nodeCanvasObjectMode(f.nodeCanvasObjectMode()); } catch (e) {} },
-    // Keep the canvas repainting frame-by-frame while ANY node is 🔥, so the cosmic-fire border animates
-    // (the engine renders on demand and otherwise stops). Self-terminates once nothing is boosted.
+    // Keep the canvas repainting smoothly while ANY node is 🔥, throttled to ~20 FPS and paused
+    // when hidden so idle tabs do not burn CPU. Self-terminates once nothing is boosted.
     _animBoost() {
       if (this._boostRAF) return;
-      const loop = () => {
+      if (!this._onBoostVisibility) {
+        this._onBoostVisibility = () => {
+          if (!document.hidden && this.boosted.length && !this._boostRAF) this._animBoost();
+        };
+        document.addEventListener('visibilitychange', this._onBoostVisibility);
+      }
+      let lastTick = 0;
+      const loop = (now) => {
         if (!this.boosted.length) { this._boostRAF = 0; this._kick(); return; }   // one last redraw to clear the ring
-        this._kick();
+        if (document.hidden) { this._boostRAF = 0; return; }
+        if (now - lastTick >= 50) {
+          lastTick = now;
+          this._kick();
+        }
         this._boostRAF = requestAnimationFrame(loop);
       };
       this._boostRAF = requestAnimationFrame(loop);
@@ -259,7 +281,9 @@ function clusterCanvas(familyLabels = {}) {
       const fg = this._fg, byId = this._rawById; if (!fg || !byId || !e || e.clientX == null) return null;
       // Always derive canvas-relative coords from clientX/Y (offsetX is unreliable across force-graph's
       // event wrapping). The force-graph canvas fills #cluster-canvas, so its rect is the canvas origin.
-      const r = document.getElementById('cluster-canvas').getBoundingClientRect();
+      const canvasEl = document.getElementById('cluster-canvas');
+      if (!canvasEl) return null;
+      const r = this._canvasRect || (this._canvasRect = canvasEl.getBoundingClientRect());
       let gp = null; try { gp = fg.screen2GraphCoords(e.clientX - r.left, e.clientY - r.top); } catch (_) { return null; }
       return renderer.nearestDot(this._renderView(), gp, 16 / (fg.zoom() || 1));
     },
@@ -386,7 +410,6 @@ function clusterCanvas(familyLabels = {}) {
     },
     // --- multi-canvas storage (bottom-right switcher) ---------------------------------------------
     // localStorage layout: tc:canvases -> [{id,label}], tc:active -> id, tc:canvas:<id> -> state blob.
-    _canvasKey(id) { return ClusterCanvases.key(id); },
     _setActive(id) { this.activeId = id; canvasStorage.setActive(id); },
     _refreshSwitcher() { this.canvases = canvasStorage.list(); this.activeId = canvasStorage.active(); },
     _resetMem() {
@@ -669,7 +692,7 @@ function clusterCanvas(familyLabels = {}) {
       this._publishNodes(next.nodes); this.trunk = next.trunk;
       if (this.explain && next.removed.has(this.explain.childId)) this.explain = null;
       if (!next.removed.size) { this._recomputeTopology(); this._kick(); this.persist(); return; }
-      this._syncSim();
+      this._reheat();
     },
     pruneLoose() {
       let changed = false;

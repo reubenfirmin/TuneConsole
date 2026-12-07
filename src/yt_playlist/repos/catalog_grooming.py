@@ -11,6 +11,7 @@ from yt_playlist.core.native_metadata_policy import source_key
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
 from yt_playlist.util.matching import normalize
 from yt_playlist.util.song_versions import TITLE_QUALIFIER, song_family, song_title as _song_title
+from yt_playlist.repos.sql import in_placeholders
 
 
 STATE = 'catalog_relationship_groom_v1'
@@ -77,7 +78,7 @@ def _official_album_track_inputs(conn, recordings):
     # requested family in full: a listener split or contrary composition evidence
     # on a later recording must constrain its peers too. Nothing outside these
     # families is materialized or reconciled by this batch.
-    placeholders = ','.join('?' for _ in recordings)
+    placeholders = in_placeholders(recordings)
     families = {song_family(row['orig_title'] or '')
                 for row in conn.execute(f'''
                     SELECT orig_title FROM track_sources
@@ -239,7 +240,7 @@ def _official_album_track_groups(conn, recordings):
 
 
 def _official_album_track_memberships(conn, recordings):
-    placeholders = ','.join('?' for _ in recordings)
+    placeholders = in_placeholders(recordings)
     return conn.execute(f'''
         SELECT l.recording_id,l.version_group_id FROM recording_relationships l
         WHERE l.kind='version_group' AND l.source='youtube_album_track'
@@ -337,7 +338,7 @@ def _work_subject(conn, recording):
 
 def _album_work_inputs(conn, recordings):
     """Read the retained work proof and current subjects for this batch."""
-    placeholders = ','.join('?' for _ in recordings)
+    placeholders = in_placeholders(recordings)
     current = conn.execute(f'''
         SELECT l.recording_id,l.evidence FROM recording_relationships l
         WHERE l.kind='performance_of' AND l.status='accepted'
@@ -393,7 +394,7 @@ def prepare_work_subject(conn, now):
             'SELECT id,identity_key FROM recordings WHERE id=s.recording_id')
         # Deferred IDs are already retained separately. A new weekly sweep must
         # not bypass their retry delay or consume them as completed negatives.
-        deferred = f"AND s.recording_id NOT IN ({','.join('?' for _ in retries)})" if retries else ''
+        deferred = f"AND s.recording_id NOT IN ({in_placeholders(retries)})" if retries else ''
         row = conn.execute(f'''
             SELECT s.recording_id FROM track_sources s
             WHERE s.recording_id>? AND s.source_type='youtube' AND s.effective_available IS NOT 0
@@ -494,7 +495,7 @@ def _batch_current(conn, batch):
     for members, _ in batch.groups.values():
         targets.update(members)
     current = {row[0] for row in conn.execute(
-        f"SELECT id FROM recordings WHERE id IN ({','.join('?' for _ in targets)}) "
+        f"SELECT id FROM recordings WHERE id IN ({in_placeholders(targets)}) "
         'AND redirect_recording_id IS NULL', tuple(targets))}
     if current != targets or _official_album_track_memberships(conn, batch.recordings) != batch.memberships:
         return False

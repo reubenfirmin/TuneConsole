@@ -11,12 +11,11 @@ from contextlib import ExitStack
 from html import unescape
 
 import pytest
-from fastapi.testclient import TestClient
 
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema, native_sql_calls, without_query_timing
 from tests.recommendation_support import seed_publication_subjects
+from tests.web_support import _client
 
 
 @pytest.fixture(scope='session')
@@ -42,8 +41,6 @@ def playlist_routes(monkeypatch, store):
         yield
 
 
-def _client(store, provider):
-    return TestClient(create_app(store, provider, now_fn=lambda: 1.0), base_url="http://127.0.0.1")
 
 
 def _refreshes(r):
@@ -109,7 +106,7 @@ def test_playlist_page_keeps_conflicts_out_of_listener_controls(store):
         'one']
 
 
-def test_rename_empty_returns_toast(store):
+def test_rename_empty_rejects_without_global_toast(store):
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PL1", "Keep", 1, "h", 1.0)
     store.playlists.set_playlist_tracks(a, [store.tracks.upsert_track("v0", "S", "X", "Al", 200, 1)])
@@ -118,7 +115,8 @@ def test_rename_empty_returns_toast(store):
     r = c.post(f"/playlist/{a}/rename", data={"title": "   "})
     assert r.status_code == 422
     assert r.headers.get("hx-reswap") == "none"
-    assert 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.json() == {"validation": "playlist_name_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
     assert store.playlists.get_playlist(a).title == "Keep"           # unchanged
 
 
@@ -144,11 +142,13 @@ def test_track_genre_returns_row_fragment(store):
     assert r.headers['hx-trigger'] == 'playlist-metadata-changed'
 
 
-def test_track_genre_no_vid_returns_toast(store):
+def test_track_genre_no_vid_rejects_without_toast(store):
     iid, a = _seed_one_track(store)
     c = _client(store, lambda: {iid: FakeClient()})
     r = c.post(f"/playlist/{a}/track-genre", data={"genre": "Jazz"})
-    assert r.status_code == 422 and 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "track_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
 
 
 def test_track_year_returns_row_fragment(store):
@@ -179,11 +179,13 @@ def test_track_artist_updates_then_resets(store):
     assert store.charts.playlist_tracks_detail(a)[0]["artist"] == "X"   # original from _seed_one_track
 
 
-def test_track_title_no_vid_returns_toast(store):
+def test_track_title_no_vid_rejects_without_toast(store):
     iid, a = _seed_one_track(store)
     c = _client(store, lambda: {iid: FakeClient()})
     r = c.post(f"/playlist/{a}/track-title", data={"title": "x"})
-    assert r.status_code == 422 and 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "track_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
 
 
 def test_track_row_uses_song_menu_for_metadata(store):
@@ -255,11 +257,13 @@ def test_remove_track_from_liked_music_unlikes(store):
     assert store.playlists.get_playlist(lm).track_count == 0
 
 
-def test_remove_track_no_vid_returns_toast(store):
+def test_remove_track_no_vid_rejects_without_toast(store):
     iid, a, fc = _seed_three(store)
     c = _client(store, lambda: {iid: fc})
     r = c.post(f"/playlist/{a}/remove-track", data={})
-    assert r.status_code == 422 and 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "track_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
     assert store.playlists.get_playlist(a).track_count == 3         # nothing removed
 
 
@@ -481,12 +485,14 @@ def test_add_tracks_inserts_below_anchor_before_remote_indexing(store, monkeypat
     assert "Retry placement" not in c.get(f"/playlist/{a}").text
 
 
-def test_add_tracks_empty_returns_toast(store):
+def test_add_tracks_empty_rejects_without_toast(store):
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PL1", "Mix", 0, "h", 1.0)
     c = _client(store, lambda: {iid: FakeClient()})
     r = c.post(f"/playlist/{a}/add-tracks", data={})
-    assert r.status_code == 422 and 'hx-swap-oob="afterbegin:#toasts"' in r.text
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "playlist_tracks_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
     assert store.playlists.get_playlist(a).track_count == 0
 
 

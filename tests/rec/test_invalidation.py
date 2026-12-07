@@ -22,11 +22,6 @@ ARTIST_SPACES = ('rec_artist_vectors', 'rec_artist_content_vectors')
 MODEL = '{"ncat":1,"cont":[]}'
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Invalidation owns SQL and retained files, without an HTTP lifespan."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('house', 'House'),)) as source:

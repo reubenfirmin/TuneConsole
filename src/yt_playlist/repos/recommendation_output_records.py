@@ -3,6 +3,7 @@ import json
 
 from yt_playlist.repos import worker_settings
 from . import publication_files, recommendation_chunks
+from yt_playlist.repos.sql import in_placeholders
 
 
 REPORT_OWNER = 'recommendation_report_files'
@@ -66,7 +67,7 @@ def protected_saved(conn, owner, names):
 def protected(conn, owner, column, names):
     relation = _relation(conn, owner)
     if has_relation(conn, relation):
-        marks = ','.join('?' for _ in names)
+        marks = in_placeholders(names)
         return {row[0] for row in conn.execute(
             f'SELECT DISTINCT {column} FROM {relation} WHERE {column} IN ({marks})', names)}
     if owner in SAVED_OUTPUTS and _has_settings(conn):

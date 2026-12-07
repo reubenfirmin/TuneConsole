@@ -89,19 +89,23 @@ def read_sql_snapshot(source):
     # owns the database handle lease; callers that read files own those domain
     # fences explicitly, rather than fencing every artifact domain here.
     with _admission(source):
-        reader = source._make_reader(bind_repositories=False)
+        reader = source._acquire_reader(bind_repositories=False, cached_statements=128)
+        failed = False
         try:
             check_cancellable_work()
             establish_committed_view(reader.conn, pinned=True)
             yield reader.conn
+        except BaseException:
+            failed = True
+            raise
         finally:
-            reader.conn.close()
+            source._release_reader(reader, failed=failed)
 
 
 @contextmanager
 def read_view(source, make_reader, *, retain_files, pinned=False,
               preparation=False, seconds=...):
-    """Bound admission and query time; never retain a connection after the call."""
+    """Bound admission and query time; never retain a snapshot or transaction after the call."""
     # Explicit worker computations may retain a snapshot while doing substantial
     # CPU work. Their cancellation owner, rather than an HTTP read deadline,
     # governs that lifetime. Ordinary request readers retain the default bound.
@@ -109,6 +113,7 @@ def read_view(source, make_reader, *, retain_files, pinned=False,
         seconds = None if is_background_read() else READ_SECONDS
     with (work_budget(seconds) if seconds is not None else nullcontext()), retain_files(), _admission(source):
         reader = None
+        failed = False
         try:
             check_cancellable_work()
             if preparation and getattr(source, '_snapshot_revisions', None) is not None:
@@ -117,16 +122,18 @@ def read_view(source, make_reader, *, retain_files, pinned=False,
                     yield snapshot.store
                     return
             # Ordinary reads need no SQL authorizer dependency tracking, so
-            # SQLite can reuse compiled statements on this connection.
-            reader = make_reader(cached_statements=128)
-            if source._db_path is None:
+            # SQLite can reuse pooled connections and compiled statements.
+            if source._db_path is not None:
+                reader = source._acquire_reader(cached_statements=128)
+            else:
+                reader = make_reader(cached_statements=128)
                 # In-memory fixtures have no shared database file. Production
                 # file readers use ordinary committed reads without copying pages.
                 with source._lock:
                     if source.conn.in_transaction:
                         raise RuntimeError('Cannot copy uncommitted changes for analytics')
                     source._copy_memory_to(reader)
-            enable_query_only(reader.conn)
+                enable_query_only(reader.conn)
             if pinned:
                 establish_committed_view(reader.conn, pinned=True)
                 # Repeated work within this response sees the same SQL snapshot.
@@ -143,7 +150,9 @@ def read_view(source, make_reader, *, retain_files, pinned=False,
                     return value
                 reader._memoized_read = calculate
             yield reader
+        except BaseException:
+            failed = True
+            raise
         finally:
             if reader is not None:
-                reader._memoized_read = None
-                reader.conn.close()
+                source._release_reader(reader, failed=failed)

@@ -57,7 +57,6 @@ def test_restored_canvas_refreshes_playback_without_changing_graph(live_app, sto
         expect(play).to_have_css('opacity', '1')
         bounds = thumbnail.bounding_box()
         assert abs(bounds['width'] / bounds['height'] - 1) < 0.02
-        page.screenshot(path='/tmp/tuneconsole-1906-cluster-thumbnail.png')
         with page.expect_response(lambda response: '/clusters/playback?' in response.url) as playback:
             play.click()
         assert playback.value.status == 200

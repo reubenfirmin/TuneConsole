@@ -14,6 +14,7 @@ from yt_playlist.core.metadata_contract import EXPIRY
 from yt_playlist.repos import metadata_file_writes
 from yt_playlist.repos.enrichment_sql import LASTFM_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED
 from yt_playlist.repos.recording_library import ENRICHMENT_SQL
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 # The shared maintained scope avoids rebuilding Collection album membership
@@ -274,23 +275,61 @@ class EnrichmentStateRepo(Repo):
 
     @synchronized
     def expiry_page(self, cursor, *, limit):
-        rows = []
-        for (recording,) in self.conn.execute('SELECT id FROM recordings WHERE id>? ORDER BY id LIMIT ?', (cursor, limit)).fetchall():
-            conflicts = [dict(row) for row in self.conn.execute(
-                f'SELECT {metadata_runtime.CONFLICT_COLUMNS} FROM metadata_conflicts WHERE runtime_id IS NOT NULL '
-                'AND (recording_id=? OR entry_id IN (SELECT id FROM track_sources WHERE recording_id=?))', (recording, recording))]
-            for conflict in conflicts:
-                conflict['file'] = metadata_file_writes.reference(self.conn, 'conflicts', (conflict['id'],), conflict['revision'])
-            sources = [dict(row) for row in self.conn.execute('SELECT s.source_key,s.revision FROM rec_musical_sources s '
-                'JOIN rec_musical_links l ON l.source_key=s.source_key WHERE l.recording_id=?', (recording,))]
-            alternatives = [(row[0], float(row[1])) for row in self.conn.execute(
-                'SELECT p.metadata_provider_id,s.at FROM enrichment_provider_state s '
-                'JOIN enrichment_provider_config p ON p.provider=s.provider '
-                "WHERE s.recording_id=? AND s.status<>'queued' AND p.metadata_provider_id IS NOT NULL",
-                (recording,))]
-            rows.append({'recording_id': recording, 'conflicts': conflicts, 'sources': sources,
-                         'alternatives': alternatives})
-        return rows
+        recordings = [row[0] for row in self.conn.execute(
+            'SELECT id FROM recordings WHERE id>? ORDER BY id LIMIT ?', (cursor, limit)).fetchall()]
+        if not recordings:
+            return []
+        conflicts_by_rec = {rid: [] for rid in recordings}
+        seen_conflicts = {rid: set() for rid in recordings}
+        sources_by_rec = {rid: [] for rid in recordings}
+        alternatives_by_rec = {rid: [] for rid in recordings}
+        all_conflicts = []
+        for batch in chunked(recordings):
+            marks = in_placeholders(batch)
+            entry_to_rec = dict(self.conn.execute(
+                f'SELECT id,recording_id FROM track_sources WHERE recording_id IN ({marks})', batch))
+            for row in self.conn.execute(
+                    f'SELECT {metadata_runtime.CONFLICT_COLUMNS} FROM metadata_conflicts '
+                    f'WHERE runtime_id IS NOT NULL AND recording_id IN ({marks})', batch):
+                conflict = dict(row)
+                rid = conflict['recording_id']
+                if conflict['id'] not in seen_conflicts[rid]:
+                    seen_conflicts[rid].add(conflict['id'])
+                    conflicts_by_rec[rid].append(conflict)
+                    all_conflicts.append(conflict)
+            if entry_to_rec:
+                entry_ids = list(entry_to_rec)
+                for ebatch in chunked(entry_ids):
+                    emarks = in_placeholders(ebatch)
+                    for row in self.conn.execute(
+                            f'SELECT {metadata_runtime.CONFLICT_COLUMNS} FROM metadata_conflicts '
+                            f'WHERE runtime_id IS NOT NULL AND entry_id IN ({emarks})', ebatch):
+                        conflict = dict(row)
+                        rid = entry_to_rec[conflict['entry_id']]
+                        if conflict['id'] not in seen_conflicts[rid]:
+                            seen_conflicts[rid].add(conflict['id'])
+                            conflicts_by_rec[rid].append(conflict)
+                            all_conflicts.append(conflict)
+            for row in self.conn.execute(
+                    'SELECT l.recording_id,s.source_key,s.revision FROM rec_musical_sources s '
+                    f'JOIN rec_musical_links l ON l.source_key=s.source_key WHERE l.recording_id IN ({marks})',
+                    batch):
+                sources_by_rec[row['recording_id']].append(
+                    {'source_key': row['source_key'], 'revision': row['revision']})
+            for rid, provider_id, at in self.conn.execute(
+                    'SELECT s.recording_id,p.metadata_provider_id,s.at FROM enrichment_provider_state s '
+                    'JOIN enrichment_provider_config p ON p.provider=s.provider '
+                    f"WHERE s.recording_id IN ({marks}) AND s.status<>'queued' "
+                    'AND p.metadata_provider_id IS NOT NULL', batch):
+                alternatives_by_rec[rid].append((provider_id, float(at)))
+        if all_conflicts:
+            refs = metadata_file_writes.references(
+                self.conn, 'conflicts', [((c['id'],), c['revision']) for c in all_conflicts])
+            for conflict in all_conflicts:
+                conflict['file'] = refs[((conflict['id'],), conflict['revision'])]
+        return [{'recording_id': rid, 'conflicts': conflicts_by_rec[rid],
+                 'sources': sources_by_rec[rid], 'alternatives': alternatives_by_rec[rid]}
+                for rid in recordings]
 
     @synchronized
     def store_expiry_shard(self, shard):
@@ -305,15 +344,6 @@ class EnrichmentStateRepo(Repo):
         # reservation makes the ownership check and deletion one operation.
         with self.conn.atomic():
             return files.collect_orphan_alternatives(self.conn, shard, now)
-
-    @synchronized
-    def store_conflict_revision(self, identity, revision, *, expected_revision, file_record):
-        with self.conn.atomic():
-            changed = self.conn.execute('UPDATE metadata_conflicts SET runtime_revision=? WHERE runtime_id=? AND runtime_revision=?',
-                (revision, identity, expected_revision)).rowcount
-            if changed != 1:
-                raise metadata_observations.SubjectChanged('Metadata conflict changed during expiry')
-            metadata_file_writes.complete(self.conn, file_record, kind='conflicts', owner=(identity,), revision=revision)
 
     @synchronized
     def store_expiry_cursor(self, cursor, after):
@@ -332,7 +362,7 @@ class EnrichmentStateRepo(Repo):
                 'SELECT file_address FROM collection_file_writes INDEXED BY ix_collection_selected_metadata '
                 "WHERE kind='runtime-metadata' "
                 'AND owner_id->>0=? AND metadata_owner_key=? AND selected=1 '
-                f'AND owner_id->>2 NOT IN ({",".join("?" for _ in keep)}) ORDER BY file_address LIMIT ?',
+                f'AND owner_id->>2 NOT IN ({in_placeholders(keep)}) ORDER BY file_address LIMIT ?',
                 (kind, owner_key(kind, owner), *(revision_key(revision) for revision in keep), limit))]
             self.conn.executemany("UPDATE collection_file_writes SET selected=0 WHERE kind='runtime-metadata' "
                                   'AND file_address=?', [(identity,) for identity in identities])
@@ -366,7 +396,7 @@ class EnrichmentStateRepo(Repo):
     def unselected_metadata_receipts(self, *, limit=256):
         return [row[0] for row in self.conn.execute(
             "SELECT file_address FROM collection_file_writes WHERE kind='runtime-metadata' "
-            "AND selected=0 AND file_status='ready' ORDER BY id LIMIT ?", (limit,))]
+            "AND selected=0 AND file_status='ready' ORDER BY file_address LIMIT ?", (limit,))]
 
     @synchronized
     def enrichment_cooldowns(self):

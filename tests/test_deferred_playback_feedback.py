@@ -38,11 +38,9 @@ def feedback_routes(monkeypatch, without_metadata_providers):
     monkeypatch.setattr(webapp, '_install_idle_shutdown', lambda *args: None)
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    """Playback/inbox owners consume real private SQL without genre preparation."""
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture

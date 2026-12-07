@@ -14,6 +14,7 @@ from yt_playlist.providers.musicbrainz import WORK_MATCHER_VERSION
 from yt_playlist.repos.recording_relationships import (
     musicbrainz_targets_for_sources, offer_musicbrainz_composition, youtube_link_unlinked,
 )
+from yt_playlist.repos.sql import chunked, in_placeholders
 CONFIG_KEY = 'local_music'
 ORIGIN = 'local_music'
 
@@ -64,7 +65,7 @@ def registered_sources(conn, identities=None):
         return {}
     condition, params = '', ()
     if identities is not None:
-        placeholders = ','.join('?' for _ in identities)
+        placeholders = in_placeholders(identities)
         condition = f'AND s.local_id IN ({placeholders})'
         params = tuple(identities)
     return {row['registered_id']: row for row in conn.execute(f'''
@@ -101,39 +102,75 @@ def publish_albums(conn, snapshot, now):
             group['entries'].append(source)
 
     active = set(groups)
+    youtube_albums = {row[0] for row in conn.execute(
+        "SELECT album_id FROM album_provider_ids WHERE provider='youtube'")}
+    local_by_key = {}
+    local_keys_by_album = {}
+    for provider_id, aid in conn.execute(
+            "SELECT provider_id,album_id FROM album_provider_ids WHERE provider='local'"):
+        local_by_key[provider_id] = aid
+        local_keys_by_album.setdefault(aid, set()).add(provider_id)
+
+    yt_candidates_by_title = {}
+    yt_album_members = {}
+    group_titles = list(dict.fromkeys(group['title'] for group in groups.values()))
+    candidate_ids = set()
+    for batch in chunked(group_titles):
+        marks = in_placeholders(batch)
+        for aid, title in conn.execute(
+                'SELECT DISTINCT a.id,a.title FROM albums a JOIN album_provider_ids p '
+                f"ON p.album_id=a.id AND p.provider='youtube' WHERE a.title COLLATE NOCASE IN ({marks})",
+                batch):
+            yt_candidates_by_title.setdefault(title.casefold(), []).append(aid)
+            candidate_ids.add(aid)
+    if candidate_ids:
+        ordered_candidates = sorted(candidate_ids)
+        for batch in chunked(ordered_candidates):
+            marks = in_placeholders(batch)
+            for aid, rid in conn.execute(
+                    'SELECT DISTINCT t.album_id,COALESCE(s.recording_id,t.recording_id) '
+                    'FROM album_tracks t LEFT JOIN track_sources s ON s.id=t.entry_id '
+                    f'WHERE t.album_id IN ({marks})', batch):
+                yt_album_members.setdefault(aid, set()).add(rid)
+
+    all_entry_ids = list(dict.fromkeys(
+        source['id'] for group in groups.values() for source in group['entries']))
+    genres_by_entry = {}
+    for batch in chunked(all_entry_ids):
+        marks = in_placeholders(batch)
+        genres_by_entry.update(conn.execute(
+            f'SELECT id,genre FROM catalog_tracks WHERE id IN ({marks})', batch))
+
     for key, group in groups.items():
         entries = sorted(group['entries'], key=lambda row: (row['title'].casefold(), row['local_id']))
         recordings = {row['recording_id'] for row in entries}
         candidate = None
-        for album in conn.execute('''SELECT DISTINCT a.id FROM albums a JOIN album_provider_ids p
-                ON p.album_id=a.id AND p.provider='youtube' WHERE a.title=? COLLATE NOCASE''', (group['title'],)):
-            members = {row[0] for row in conn.execute('''SELECT DISTINCT COALESCE(s.recording_id,t.recording_id)
-                FROM album_tracks t LEFT JOIN track_sources s ON s.id=t.entry_id WHERE t.album_id=?''',
-                (album['id'],))}
-            if recordings <= members:
-                candidate = album['id']
+        for aid in yt_candidates_by_title.get(group['title'].casefold(), ()):
+            if recordings <= yt_album_members.get(aid, set()):
+                candidate = aid
                 break
-        previous = conn.execute("SELECT album_id FROM album_provider_ids WHERE provider='local' AND provider_id=?",
-                                (key,)).fetchone()
-        album_id = candidate or (previous['album_id'] if previous and not conn.execute(
-            "SELECT 1 FROM album_provider_ids WHERE album_id=? AND provider='youtube'",
-            (previous['album_id'],)).fetchone() else None)
+        prev_album = local_by_key.get(key)
+        album_id = candidate or (prev_album if prev_album is not None and prev_album not in youtube_albums else None)
         if album_id is None:
             album_id = conn.execute('INSERT INTO albums(title,artist,metadata_rank) VALUES (?,?,1)',
                                     (group['title'], group['artist'])).lastrowid
-        other_local = conn.execute("SELECT 1 FROM album_provider_ids WHERE album_id=? AND provider='local' "
-                                   "AND provider_id<>? LIMIT 1", (album_id, key)).fetchone() is not None
+        other_local = bool(local_keys_by_album.get(album_id, set()) - {key})
         proof = hashlib.sha256(json.dumps(sorted(recordings)).encode()).hexdigest() if other_local else None
-        if previous is None:
+        if prev_album is None:
             conn.execute("INSERT INTO album_provider_ids(provider,provider_id,album_id,is_primary,equivalence_digest,verified_at) "
                          "VALUES ('local',?,?,?,?,?)",
                          (key, album_id, int(not other_local), proof, now if other_local else None))
-        elif previous['album_id'] != album_id:
+            local_by_key[key] = album_id
+            local_keys_by_album.setdefault(album_id, set()).add(key)
+        elif prev_album != album_id:
             conn.execute("UPDATE album_provider_ids SET album_id=?,is_primary=?,equivalence_digest=?,verified_at=? "
                          "WHERE provider='local' AND provider_id=?",
                          (album_id, int(not other_local), proof, now if other_local else None, key))
+            local_keys_by_album.get(prev_album, set()).discard(key)
+            local_by_key[key] = album_id
+            local_keys_by_album.setdefault(album_id, set()).add(key)
             if candidate is not None:
-                retired = previous['album_id']
+                retired = prev_album
                 album_memberships.merge(conn, album_id, retired)
                 album_tracklists.merge(conn, album_id, retired)
                 conn.execute('UPDATE albums SET canonical_album_id=? WHERE canonical_album_id=?',
@@ -147,8 +184,7 @@ def publish_albums(conn, snapshot, now):
                             (album_id,)).fetchone()[0] is not None:
                 continue
         else:
-            genre = next((value for source in entries if (value := conn.execute(
-                'SELECT genre FROM catalog_tracks WHERE id=?', (source['id'],)).fetchone()[0])), None)
+            genre = next((value for source in entries if (value := genres_by_entry.get(source['id']))), None)
             conn.execute('UPDATE albums SET title=?,artist=?,year=?,unresolved_genre=? WHERE id=?',
                          (group['title'], group['artist'], group['year'] or None, genre, album_id))
         current = [row[0] for row in conn.execute('''SELECT s.entry_id FROM albums a
@@ -164,20 +200,22 @@ def publish_albums(conn, snapshot, now):
         album_tracklists.finish(conn, tracklist, complete=True)
         album_tracklists.collect(conn, provider='local', provider_id=key)
 
-    for old in conn.execute("SELECT provider_id,album_id FROM album_provider_ids WHERE provider='local'"):
-        if old['provider_id'] not in active and not conn.execute(
-                "SELECT 1 FROM album_provider_ids WHERE album_id=? AND provider='youtube'",
-                (old['album_id'],)).fetchone():
-            conn.execute('UPDATE albums SET current_tracklist_id=NULL WHERE id=?', (old['album_id'],))
-    desired = {(album['album_id'], source['id']) for key, group in groups.items()
-               for album in conn.execute("SELECT album_id FROM album_provider_ids WHERE provider='local' AND provider_id=?", (key,))
-               for source in group['entries'] if conn.execute(
-                   "SELECT 1 FROM album_provider_ids WHERE album_id=? AND provider='youtube'",
-                   (album['album_id'],)).fetchone()}
-    for observation in conn.execute("SELECT album_id,entry_id FROM album_item_observations WHERE provider='local'"):
-        if (observation['album_id'], observation['entry_id']) not in desired:
-            conn.execute("DELETE FROM album_item_observations WHERE album_id=? AND entry_id=? AND provider='local'",
-                         (observation['album_id'], observation['entry_id']))
+    stale_albums = [(aid,) for provider_id, aid in local_by_key.items()
+                    if provider_id not in active and aid not in youtube_albums]
+    if stale_albums:
+        conn.executemany('UPDATE albums SET current_tracklist_id=NULL WHERE id=?', stale_albums)
+    desired = {(local_by_key[key], source['id']) for key, group in groups.items()
+               if key in local_by_key and local_by_key[key] in youtube_albums
+               for source in group['entries']}
+    stale_observations = [
+        (row['album_id'], row['entry_id'])
+        for row in conn.execute("SELECT album_id,entry_id FROM album_item_observations WHERE provider='local'")
+        if (row['album_id'], row['entry_id']) not in desired
+    ]
+    if stale_observations:
+        conn.executemany(
+            "DELETE FROM album_item_observations WHERE album_id=? AND entry_id=? AND provider='local'",
+            stale_observations)
 
 
 def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
@@ -209,15 +247,17 @@ def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
     origins_changed = set()
     source_targets = {}
     changed = False
+    availability_updates = []
+    artwork_retries = []
+    entries_to_save = []
     for identity, row, origin, match in registered:
         if affected is not None and identity not in affected:
             continue
         source = sources.pop(identity, None)
         if identity in availability_only:
             available = int(source_available(row, folders[row['root']]))
-            updated = conn.execute('UPDATE track_sources SET available=? WHERE id=? AND available IS NOT ?',
-                                   (available, source['id'], available))
-            changed |= bool(updated.rowcount)
+            if source['available'] != available:
+                availability_updates.append((available, source['id'], available))
             continue
         reference = match['recording_id'] if match else origin
         display = display_metadata(row)
@@ -239,9 +279,11 @@ def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
             origins_changed.add(origin)
         else:
             entry = source['id']
-            conn.execute("UPDATE track_sources SET source_type='local',source_ref=NULL," +
-                         ','.join(column + '=?' for column in local) +
-                         ' WHERE id=?', (*local.values(), entry))
+            if (source['source_type'] != 'local' or source['source_ref'] is not None
+                    or any(source[column] != value for column, value in local.items())):
+                conn.execute("UPDATE track_sources SET source_type='local',source_ref=NULL," +
+                             ','.join(column + '=?' for column in local) +
+                             ' WHERE id=?', (*local.values(), entry))
             if source['recording_id'] != recording:
                 origins_changed.add(origin)
                 conn.execute('UPDATE track_sources SET artwork_release_ids=NULL,artwork_status=NULL,'
@@ -274,16 +316,27 @@ def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
         releases = (match or {}).get('release_references') or ([match['release_reference']]
                     if match and match.get('release_reference') else [])
         if releases and not artwork_url(identity, row):
-            conn.execute("UPDATE track_sources SET artwork_release_ids=?,artwork_status='retry',"
-                         "artwork_retry_at=0 WHERE id=? AND artwork_status IS NULL",
-                         (json.dumps(releases), entry))
+            artwork_retries.append((json.dumps(releases), entry))
         if source is None or source['library_origin'] is None:
-            track_sources.save_to_library(conn, (entry,), now, origin=ORIGIN)
+            entries_to_save.append(entry)
         artist = match['artist'] if match and match.get('artist') else display['artist']
         if artist and (source is None or not source['credited'] or source['recording_id'] != recording or updated.rowcount):
             credits.append((entry, artist, (match or {}).get('artist_credit') or [{'name': artist}],
                             'musicbrainz' if match else 'local-file'))
         changed |= bool(updated.rowcount or source is None or source['library_origin'] is None)
+
+    if availability_updates:
+        cur = conn.executemany(
+            'UPDATE track_sources SET available=? WHERE id=? AND available IS NOT ?',
+            availability_updates)
+        changed |= bool(cur.rowcount)
+    if artwork_retries:
+        conn.executemany(
+            "UPDATE track_sources SET artwork_release_ids=?,artwork_status='retry',"
+            "artwork_retry_at=0 WHERE id=? AND artwork_status IS NULL",
+            artwork_retries)
+    if entries_to_save:
+        track_sources.save_to_library(conn, tuple(entries_to_save), now, origin=ORIGIN)
 
     # A shared local-only vote can move with its exact audio when every copy
     # resolves to the same recording. Conflicting verification stays separate.

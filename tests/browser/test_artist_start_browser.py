@@ -142,7 +142,7 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.route('https://example.com/**', lambda route: route.fulfill(
-        path='src/yt_playlist/web/static/onboarding-albums.png', content_type='image/png'))
+        path='tests/browser/fixtures/tiny.png', content_type='image/png'))
     page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
     remote = {'started': False, 'sample': 0}
 
@@ -183,7 +183,6 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     page.get_by_role('button', name='Back to my picks', exact=True).click()
     page.get_by_role('button', name='Coming from Spotify?').click()
     expect(page.get_by_role('heading', name='Your old favorites can come too.')).to_be_visible()
-    page.screenshot(path=f'/tmp/tuneconsole-791-spotify-{catalog_state}-{width}.png', full_page=True)
     page.get_by_role('button', name='How to request my files').click()
     expect(page.get_by_text('Extended streaming history:', exact=False)).to_be_visible()
     page.get_by_role('button', name='Back to my picks').click()

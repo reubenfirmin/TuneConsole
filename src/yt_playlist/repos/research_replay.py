@@ -88,33 +88,26 @@ def annotation_context(conn):
     return identities, artist_ids, albums
 
 
-def owned_payload_references(conn, owners):
-    tables = table_names(conn)
-    rows = []
-    for owner in owners:
-        if owner not in tables:
-            continue
-        rows.extend({'table': owner, 'key': version, 'filename': filename,
-                     'digest': checksum, 'offset': offset, 'bytes': size}
-            for version, filename, checksum, offset, size in conn.execute(
-                'SELECT version,configuration_filename,content_digest,configuration_offset,byte_size '
-                f'FROM {_identifier(owner)} ORDER BY version'))
-    if 'prepared_outputs' in tables:
-        rows.extend({'table': 'prepared_outputs', 'key': identity, 'surface': surface,
-                     'chunk_key': key, 'filename': filename, 'digest': checksum, 'bytes': size}
+def relation_names(conn):
+    return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+
+
+def owned_payload_references(conn):
+    if 'recommendation_chunks' not in relation_names(conn):
+        return []
+    return [{'table': 'recommendation_chunks', 'key': identity, 'surface': surface,
+             'chunk_key': key, 'filename': filename, 'digest': checksum, 'bytes': size}
             for identity, surface, key, filename, checksum, size in conn.execute(
-                'SELECT id,surface,chunk_key,filename,content_digest,byte_size FROM prepared_outputs ORDER BY id'))
-    return rows
+                'SELECT id,surface,chunk_key,filename,content_digest,byte_size '
+                'FROM recommendation_chunks ORDER BY id')]
 
 
 def relocate_payload_references(conn, rows):
     for row in rows:
-        table = row['table']
-        if table == 'prepared_outputs':
-            conn.execute('UPDATE prepared_outputs SET filename=? WHERE id=?', (row['filename'], row['key']))
-        else:
-            conn.execute(f'UPDATE {_identifier(table)} SET configuration_filename=? WHERE version=?',
-                         (row['filename'], row['key']))
+        if row['table'] != 'recommendation_chunks':
+            raise ValueError('Unsupported payload reference table: ' + str(row['table']))
+        conn.execute('UPDATE collection_file_writes SET chunk_filename=? WHERE chunk_id=?',
+                     (row['filename'], row['key']))
 
 
 def clear_derived_preparation(conn):

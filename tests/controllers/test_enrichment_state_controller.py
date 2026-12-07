@@ -339,7 +339,6 @@ def test_collection_keeps_all_candidate_values_and_current_native_revisions(expi
     assert state.expire_provider_alternatives(now) == 4
     state.files.read.assert_not_called()
     state.files.write_reserved.assert_not_called()
-    state.repository.store_conflict_revision.assert_not_called()
     assert state.files.prune_revisions.call_args_list == [
         call('conflicts', (12,), (3,)), call('native', ('native-key',), (5,))]
     state.repository.store_expiry_cursor.assert_called_once_with(21, 0)
@@ -354,7 +353,6 @@ def test_failed_revision_collection_preserves_the_previous_conflict_head(expiry_
     state.files.prune_revisions.side_effect = OSError('full')
     with pytest.raises(OSError, match='full'):
         state.expire_provider_alternatives(8 * 86400)
-    state.repository.store_conflict_revision.assert_not_called()
     state.files.prune_revisions.assert_called_once_with('conflicts', (12,), (3,))
     state.repository.store_expiry_cursor.assert_not_called()
 

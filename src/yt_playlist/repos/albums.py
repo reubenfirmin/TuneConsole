@@ -3,6 +3,7 @@ from contextlib import contextmanager
 
 from yt_playlist.repos import album_tracklists, genre_classifications
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
+from yt_playlist.repos.sql import in_placeholders
 
 
 class AlbumRepo(Repo):
@@ -26,7 +27,7 @@ class AlbumRepo(Repo):
     def store_metadata(self, browse, aid, values):
         if aid is None:
             aid = self.conn.execute('INSERT INTO albums('+','.join(values)+') VALUES ('+
-                ','.join('?' for _ in values)+')', tuple(values.values())).lastrowid
+                in_placeholders(values)+')', tuple(values.values())).lastrowid
             self.conn.execute("INSERT INTO album_provider_ids(provider,provider_id,album_id) VALUES ('youtube',?,?)", (browse, aid))
         else:
             self.conn.execute('UPDATE albums SET '+','.join(field+'=?' for field in values)+' WHERE id=?',

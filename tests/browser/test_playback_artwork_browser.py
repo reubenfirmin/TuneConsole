@@ -55,7 +55,7 @@ def assert_centered_play(cover):
 def test_track_table_hover_covers_artwork(live_artist_app, page, monkeypatch, pytestconfig, surface):
     app = live_artist_app
     base, store = app['base'], app['store']
-    artwork = base + '/static/onboarding-albums.png'
+    artwork = base + '/static/favicon.svg'
     store.tracks.upsert_track('v1', 'SongA', 'Artist X', 'The Album', 200, 1,
                              album_browse_id='MPREb_x', thumbnail=artwork)
     client = app['clients'][app['iid']]

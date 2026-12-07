@@ -139,10 +139,6 @@ class RadioCheckpointRepo(Repo):
             self.conn.execute('INSERT INTO radio_queue_items VALUES ' + ','.join('(?,?,?,?,?,?)' for _ in queue),
                               [value for row in queue for value in (owner, *row)])
 
-    @synchronized
-    def remember_scope(self, scope):
-        radio_provenance.mark_scope(self.conn, scope)
-
     @snapshot_read
     def playlist_ids(self):
         with setting_reads(self._store, (radio_provenance.UNRESOLVED,)):

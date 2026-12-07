@@ -14,11 +14,6 @@ from yt_playlist.core.store import Store
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These persistence checks do not construct the web application."""
-
-
 @pytest.mark.parametrize('failure', ['file', 'status'])
 def test_interrupted_action_and_step_leave_only_pending_records_until_retry(
         file_consumer_store, monkeypatch, failure):

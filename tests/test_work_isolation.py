@@ -57,24 +57,31 @@ def test_background_sql_cancellation_does_not_poison_request_reader(file_backed_
 
 
 def test_stream_response_releases_reader_before_waiting_for_updates(file_backed_store):
+    from yt_playlist.core.db_context import _REQUEST_READ
+
     store = file_backed_store
     connections = []
 
     async def app(scope, receive, send):
         connections.append(store.conn)
+        store.conn.execute('BEGIN')
+        assert store.conn.in_transaction
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
-        with pytest.raises(sqlite3.ProgrammingError):
-            connections[0].execute('SELECT 1')
+        assert _REQUEST_READ.get()._view is None
+        assert not connections[0].in_transaction
         connections.append(store.conn)
-        assert connections[1] is not connections[0]
+        assert connections[1] is connections[0]
         await send({'type': 'http.response.body', 'body': b'update', 'more_body': False})
+        assert _REQUEST_READ.get()._view is None
 
     async def send(message):
         pass
 
     asyncio.run(DatabaseReadMiddleware(app, store)({'type': 'http', 'path': '/events'}, None, send))
+    assert not connections[0].in_transaction
+    store.conn.close()
     with pytest.raises(sqlite3.ProgrammingError):
-        connections[1].execute('SELECT 1')
+        connections[0].execute('SELECT 1')
 
 
 def test_numerical_limit_applies_to_numpy_and_scipy_in_worker_thread():

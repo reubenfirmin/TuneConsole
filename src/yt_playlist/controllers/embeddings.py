@@ -17,10 +17,6 @@ class Embeddings:
     def retained(self):
         return self.files.retained()
 
-    @finalizer
-    def discard_history_models(self):
-        return self.repository.delete_spaces(('collaborative',), None)
-
     def assert_reader(self):
         return self.repository.assert_reader()
 

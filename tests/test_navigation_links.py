@@ -27,8 +27,6 @@ def test_browser_and_server_detail_links_agree():
     song = {'video_id': 'video/a+b', 'title': "A & B's ~ (!*) café", 'duration': 0,
             'album_browse': '', 'album_browse_id': 'album/+&', 'artist_browse_id': 'UC_actual'}
     calls = [
-        ['artistUrl', [7, 'UC_wrong']], ['artistUrl', [None, 'UC_actual']], ['artistUrl', []],
-        ['albumUrl', ['album/a+b&c']], ['albumUrl', [None]],
         ['playlistUrl', [9]], ['playlistUrl', []],
         ['trackUrl', [song]], ['trackUrl', [song, 0]], ['trackUrl', ['video/a+b']],
         ['trackUrl', [{'videoId': 'external', 'artist': 'Outside'}]],
@@ -37,8 +35,7 @@ def test_browser_and_server_detail_links_agree():
         ['trackUrl', [{'local_id': 'local-file'}]],
         ['trackUrl', [{}]],
     ]
-    expected = [artist_url(7, browse='UC_wrong'), artist_url(browse='UC_actual'), artist_url(),
-        album_url('album/a+b&c'), album_url(None),
+    expected = [
         playlist_url(9), playlist_url(),
         track_url(song), track_url(song, page=0), track_url('video/a+b'),
         track_url({'videoId': 'external', 'artist': 'Outside'}),

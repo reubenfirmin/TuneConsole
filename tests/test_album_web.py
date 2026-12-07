@@ -4,15 +4,14 @@ import json
 import sys
 
 import pytest
-from fastapi.testclient import TestClient
 
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import home_page_bytecode, publish_album_pool, without_metadata_providers
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from tests.test_music_search import wait_for_projection
 from yt_playlist.core.onboarding_progress import MAIN_PATH
 from yt_playlist.rec import choice_evidence
+from tests.web_support import account_client
 
 
 pytestmark = pytest.mark.usefixtures('without_metadata_providers')
@@ -331,12 +330,11 @@ def _album(browse="MPREb_x"):
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
     albums = _album()
     fc = FakeClient(albums=albums, catalog={track['videoId']: track
                     for album in albums.values() for track in album['tracks']})
-    app = create_app(store, lambda: {iid: fc}, now_fn=lambda: 1.0)
-    return TestClient(app, base_url="http://127.0.0.1"), fc, iid
+    client, iid, _ = account_client(store, fc)
+    return client, fc, iid
 
 
 def test_album_page_renders_table_and_create_form(store):
@@ -655,6 +653,69 @@ def test_later_album_selection_cannot_claim_an_earlier_unattributed_play(store):
     assert not any(row['kind'] in {'start', 'experience'} for row in responses)
 
 
+def test_socket_album_switch_keeps_both_already_admitted_starts(store, monkeypatch):
+    from threading import Event
+    from yt_playlist.core import playback_feedback
+    from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
+
+    client, remote, account = _client(store)
+    first, second = 'MPREb_x', 'MPREb_other'
+    remote._albums[first]['audioPlaylistId'] = 'OLAK-first'
+    remote._albums[second] = {**remote._albums[first], 'audioPlaylistId': 'OLAK-second'}
+    opportunity = choice_evidence.issue(store, 'albums', [
+        {'id': first, 'keys': ['one|artist x'], 'score': 1},
+        {'id': second, 'keys': ['one|artist x'], 'score': .9}], 0, context={})
+    ctx, clock = client.app.state.ctx, [1.]
+    ctx.now_fn = lambda: clock[0]
+    entered, release = Event(), Event()
+    prepare = playback_feedback._prepare
+
+    def held_prepare(subject, row):
+        if row['kind'] == 'live' and not release.is_set():
+            entered.set()
+            assert release.wait(15)
+        return prepare(subject, row)
+
+    def select(album, action, at):
+        clock[0] = at
+        response = client.post('/album/play', data={'browse_id': album,
+            'opportunity_id': opportunity, 'action_id': action})
+        assert response.status_code == 204 and 'HX-Trigger' in response.headers
+
+    def send(socket, album, queue, at, sequence):
+        clock[0] = at
+        socket.send_json({'type': 'play', 'videoId': 'v1', 'title': 'One', 'artist': 'Artist X',
+            'albumBrowseId': album, 'playlist': queue, 'brandKnown': True, 'brandId': '',
+            'videoVerified': True, 'metadataVerified': True, 'outputReady': True, 'paused': False,
+            'listeningId': 'first' if sequence == 1 else 'second'})
+        socket.send_json({'type': 'sensor-health', 'healthy': True,
+                          'ytmTabs': sequence, 'respondingTabs': 1})
+        wait_for_projection(lambda: (ctx.bridge.sensor_health or {}).get('ytm_tabs'), sequence)
+
+    with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as socket:
+        select(first, 'first-choice', 1.)
+        wait_for_projection(lambda: store.playback_feedback.pending(), 0)
+        monkeypatch.setattr(playback_feedback, '_prepare', held_prepare)
+        try:
+            send(socket, first, 'OLAK-first', 10., 1)
+            assert entered.wait(5)
+            select(second, 'second-choice', 10.75)
+            send(socket, second, 'OLAK-second', 11., 2)
+            assert store.rec_ledger.album_playback_context()['browse'] == second
+        finally:
+            release.set()
+        assert ctx.work.wait(5)
+        wait_for_projection(lambda: store.playback_feedback.pending(), 0)
+        responses = store.rec_ledger.evidence().records('response')
+        starts = [(row['option_id'], row['at']) for row in responses if row['kind'] == 'start']
+        listens = [dict(row) for row in store.conn.execute(
+            'SELECT played_at,browser_listen_id,video_id FROM play_events WHERE account_id=? ORDER BY played_at',
+            (account,))]
+        assert starts == [(first, 10.), (second, 11.)]
+        assert [(row['played_at'], row['browser_listen_id'], row['video_id']) for row in listens] == [
+            (10., 'first', 'v1'), (11., 'second', 'v1')]
+
+
 def test_album_share_uses_full_live_album_not_incidental_library_track(store):
     """An unsaved album with one incidental library track (stamped by playlist sync) must still share
     the FULL live album, not just that one track."""
@@ -675,7 +736,9 @@ def test_album_share_uses_full_live_album_not_incidental_library_track(store):
 def test_create_playlist_from_album_requires_browse(store):
     c, _fc, _iid = _client(store)
     r = c.post("/album/create-playlist", data={"browse_id": "", "name": "x"})
-    assert r.status_code == 422 and "album" in r.text.lower()
+    assert r.status_code == 422 and r.headers.get("hx-reswap") == "none"
+    assert r.json() == {"validation": "album_required"}
+    assert "#toasts" not in r.text and "toast-err" not in r.text
 
 
 def test_saved_album_folds_in_durations_and_renders_liked_and_plays(store):
@@ -686,6 +749,7 @@ def test_saved_album_folds_in_durations_and_renders_liked_and_plays(store):
     c, _fc, _iid = _client(store)
     r = c.get("/album?browse=MPREb_x")
     assert r.status_code == 200
+    assert "This album has no listed tracks." not in r.text
     assert "3:01" in r.text and "2:40" in r.text          # durations parsed and rendered back as M:SS
     assert "like-btn" in r.text                            # the liked heart toggle
     assert ">Plays<" in r.text                             # the Plays column header

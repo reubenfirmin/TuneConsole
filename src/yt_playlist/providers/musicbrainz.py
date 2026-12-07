@@ -5,10 +5,10 @@ import urllib.error
 from urllib.parse import urlsplit
 from uuid import UUID
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
-from yt_playlist.integrations.base import AccessState, IntegrationUnavailable
+from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.musicbrainz import MusicBrainzIAO, TIMEOUT_S, lucene_escape as _lucene_escape
 from yt_playlist.util.matching import is_remix, normalize, recording_title
-from yt_playlist.providers.base import EnrichmentResult
+from yt_playlist.providers.base import EnrichmentResult, IAOProvider
 from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.providers import descriptive_tags
 
@@ -19,17 +19,8 @@ _iao = MusicBrainzIAO()
 ENRICHMENT_INCLUDES = 'artist-credits+genres+tags+releases+isrcs+work-rels'
 
 
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
-
-
-def available(store=None) -> bool:
-    # Configuration availability is distinct from a temporary access cooldown.
-    return _iao.configured
-
-
-def tripped() -> bool:
-    return not _iao.availability().ready(_iao.now())
+_provider = IAOProvider(lambda: _iao)
+access, available, tripped = _provider.access, _provider.available, _provider.tripped
 
 
 def probe(track, store=None) -> EnrichmentResult:

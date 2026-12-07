@@ -1,4 +1,5 @@
 """Exact release identities for track labels whose provider metadata omitted an ID."""
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 def track_album_browse_ids(conn, memberships, entry_ids):
@@ -9,8 +10,7 @@ def track_album_browse_ids(conn, memberships, entry_ids):
     Multiple matching releases remain ambiguous even when their labels agree.
     """
     result = {}
-    for offset in range(0, len(entry_ids), 500):
-        batch = entry_ids[offset:offset + 500]
+    for batch in chunked(entry_ids):
         rows = conn.execute(
             'SELECT t.id,COALESCE((SELECT MIN(provider_id) FROM album_provider_ids '
             "WHERE album_id=a.id AND provider='youtube' AND is_primary=1),"
@@ -18,7 +18,7 @@ def track_album_browse_ids(conn, memberships, entry_ids):
             "WHERE album_id=a.id AND provider='local')) browse FROM catalog_tracks t "
             f'JOIN {memberships} m ON m.entry_id=t.id '
             'JOIN albums a ON a.id=m.album_id AND a.title=t.album '
-            'WHERE t.id IN (' + ','.join('?' for _ in batch) + ") "
+            'WHERE t.id IN (' + in_placeholders(batch) + ") "
             'GROUP BY t.id HAVING COUNT(DISTINCT a.id)=1', batch).fetchall()
         result.update((row['id'], row['browse']) for row in rows if row['browse'])
     return result

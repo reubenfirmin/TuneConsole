@@ -1,6 +1,7 @@
 """Catalog and current-group facts for sparse-neighbor preparation and replay."""
 from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
+from yt_playlist.repos.sql import in_placeholders
 
 
 def library_identity_artists(conn):
@@ -52,7 +53,7 @@ def recording_descriptions(conn, keys):
     """Human-readable catalog facts for a bounded graph diagnostic sample."""
     if not keys:
         return {}
-    marks = ','.join('?' for _ in keys)
+    marks = in_placeholders(keys)
     return {row[0]: {'title': row[1], 'artist': row[2], 'genre': row[3]}
             for row in conn.execute(
                 'SELECT identity_key,COALESCE(effective_title,title),'
@@ -71,7 +72,7 @@ def measured_vibe_fits(conn, recording_ids):
     ids = list(recording_ids)
     if not ids:
         return fits
-    marks = ','.join('?' for _ in ids)
+    marks = in_placeholders(ids)
     for recording_id, vibe, score, support, source in conn.execute(
             'SELECT recording_id,vibe,score,support,source '
             f'FROM recording_vibes WHERE recording_id IN ({marks}) '

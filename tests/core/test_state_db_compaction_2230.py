@@ -10,11 +10,6 @@ from yt_playlist.core.store import Store
 from yt_playlist.repos import metadata_history, metadata_writes as metadata, recording_relationships
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Database compaction tests do not start the web application."""
-
-
 def test_2230_metadata_provider_history_keeps_latest_per_entry_field_and_skips_noop(store):
     entry = store.tracks.upsert_track('vid1', 'Automata', 'Artist', 'Ex Machina', 216)
     recording = store.tracks.catalog_subject(entry)['recording_id']
@@ -172,16 +167,28 @@ def test_2230_fresh_and_upgraded_dbs_enable_incremental_auto_vacuum_and_reclaim_
         fresh.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         freelist_before = fresh.conn.execute('PRAGMA freelist_count').fetchone()[0]
         pages_before = fresh.conn.execute('PRAGMA page_count').fetchone()[0]
-        assert freelist_before > 10
+        assert freelist_before >= 24
         size_before = fresh_path.stat().st_size
 
-        total_reclaimed = 0
+        # A single call must reclaim the full requested batch (8 pages), not just 1 page.
+        first_step = fresh.retention.reclaim_database_pages(pages=8)
+        assert first_step['reclaimed'] == 8
+        assert first_step['pending'] is True
+
+        # Also verify WorkerCoordinator (@finalizer) drains a full 8-page batch in a single call.
+        from yt_playlist.core.activity import Activity
+        activity = Activity()
+        activity.coordinator.writer = fresh
+        coord_step = activity.start_worker(fresh.retention.reclaim_database_pages, kwargs={'pages': 8}).result(5)
+        assert coord_step['reclaimed'] == 8
+
+        total_reclaimed = first_step['reclaimed'] + coord_step['reclaimed']
         for _ in range(20):
             result = fresh.retention.reclaim_database_pages(pages=8)
             total_reclaimed += result['reclaimed']
             if not result['pending']:
                 break
-        assert total_reclaimed > 0
+        assert total_reclaimed >= 24
         assert fresh.conn.execute('PRAGMA freelist_count').fetchone()[0] < freelist_before
         assert fresh.conn.execute('PRAGMA page_count').fetchone()[0] < pages_before
         fresh.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
@@ -214,7 +221,7 @@ def test_2230_fresh_and_upgraded_dbs_enable_incremental_auto_vacuum_and_reclaim_
 
         legacy.init_schema()
         assert conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
-        assert conn.execute('SELECT MAX(version) FROM schema_changes').fetchone()[0] == 289
+        assert conn.execute('SELECT MAX(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
         assert conn.execute('SELECT name FROM schema_changes WHERE version=289').fetchone()[0] == (
             compact_metadata_and_relationship_history.NAME)
         compacted = json.loads(conn.execute(

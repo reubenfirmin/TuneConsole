@@ -1,7 +1,7 @@
 """PyInstaller entry point for the macOS app bundle.
 
 Double-clicking the .app launches the local server and opens the default browser. Args still pass
-through if run from a terminal (e.g. `YT\ Playlist.app/Contents/MacOS/yt-playlist --port 9000`).
+through if run from a terminal (e.g. `TuneConsole.app/Contents/MacOS/yt-playlist --port 9000`).
 """
 import sys
 

@@ -21,14 +21,6 @@ from yt_playlist.rec import home_cards as home
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync(monkeypatch):
-    from yt_playlist.web import app as webapp
-    from yt_playlist.web.background_jobs import BackgroundJobs
-    monkeypatch.setattr(BackgroundJobs, '_sync', lambda *_: None)
-    monkeypatch.setattr(webapp, 'BACKGROUND_WORK', False)
-
-
 @pytest.fixture(scope='module', autouse=True)
 def isolated_template_home(tmp_path_factory):
     # Module-scoped memory Stores can retain file-backed publication evidence

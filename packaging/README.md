@@ -144,12 +144,7 @@ gh workflow run release.yml --ref main -f tag=vX.Y.Z -f source_run=RUN_ID
 ```
 
 The inspection needs an authenticated `GITHUB_TOKEN`. Choose a run with the
-complete candidate set. Rerun failed preparation jobs as needed. For a legacy tag
-run with all platform artifacts and a failed receipt or provenance step, dispatch
-`prepare-release.yml` on main with the existing `tag` and `source_run` set to the
-original tag run ID. It verifies the container images, repairs the receipts and
-assembles the signed Flatpak repository from the retained platform artifacts.
-Then dispatch `release.yml` using the recovery run ID to publish those assets.
+complete candidate set. Rerun failed preparation jobs as needed.
 Retries retain the original release clock and exact signed repository bytes once
 the candidate is prepared.
 

@@ -27,11 +27,6 @@ from yt_playlist.rec.rec_worker import RecWorker
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These worker and publication checks construct no HTTP application."""
-
-
 @pytest.fixture(scope="module")
 def isolation_schema():
     with bounded_consumer_schema((('house', 'House'),)) as schema:

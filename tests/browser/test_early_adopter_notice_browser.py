@@ -32,8 +32,6 @@ def test_reset_notice_dismisses_and_stays_dismissed(adopter_app, store, page, di
     expect(dialog).to_be_visible()
     expect(dialog).to_contain_text("We had to reset some of your data to perform a feature upgrade; don't worry, no preferences were lost, as they live in Youtube.")
     expect(dialog.get_by_role('link', name='rf@4rc.io')).to_have_attribute('href', 'mailto:rf@4rc.io')
-    if dismiss == 'button':
-        page.screenshot(path='/tmp/tuneconsole-1237-early-adopter-notice.png')
     if dismiss == 'escape':
         page.keyboard.press('Escape')
     else:

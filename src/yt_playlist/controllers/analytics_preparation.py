@@ -17,8 +17,9 @@ def calculate(analytics, playlists, settings, player_events, now, *, worker_runs
 
 
 class ListeningPreparation:
-    def __init__(self, *, snapshot, prepare, publish, worker_runs=lambda: ()):
+    def __init__(self, *, snapshot, prepare, publish, discard=None, worker_runs=lambda: ()):
         self.snapshot, self.prepare, self.publish = snapshot, prepare, publish
+        self.discard = discard
         self.worker_runs = worker_runs
 
     def build(self, now):
@@ -35,6 +36,12 @@ class ListeningPreparation:
                 json.dumps(manifest, separators=(',', ':'), allow_nan=False),
                 json.dumps(edition, separators=(',', ':'), allow_nan=False), now,
                 input_revision=source.revision)
-            if source.publish(lambda: self.publish(plan, payload['timezone'])):
+            published = False
+            try:
+                published = bool(source.publish(lambda: self.publish(plan, payload['timezone'])))
+            finally:
+                if not published and self.discard is not None:
+                    self.discard(plan)
+            if published:
                 return payload
         return None

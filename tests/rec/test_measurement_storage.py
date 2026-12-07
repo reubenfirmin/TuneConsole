@@ -20,18 +20,9 @@ def store(file_consumer_store, monkeypatch):
         yield file_consumer_store
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # Measurement storage does not start the HTTP app or periodic workers.
-    pass
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    # These cases own membership lookup and policy storage, independently of
-    # the genre catalog. Keep private SQL, file policies and real snapshots.
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.mark.parametrize("membership", ["library", "discovery", "cached", "unknown"])

@@ -3,6 +3,7 @@ from math import inf, nextafter
 
 from yt_playlist.core.rating_feedback import PRIORITY, Rating, _association_donor, _earliest, correction_feedback
 from yt_playlist.core.track_policy import combined_ratings
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 def has_youtube_rating(conn, video_id):
@@ -17,7 +18,7 @@ def rating_rows(conn, keys):
     keys = sorted(set(keys) - {None})
     if not keys:
         return []
-    slots = ','.join('?' for _ in keys)
+    slots = in_placeholders(keys)
     return [dict(row) for row in conn.execute(
             'SELECT r.identity_key,ir.video_id,ir.recording_reference,ir.rowid AS observation_id,'
             'ir.status,ir.source,ir.observed_at,'
@@ -171,9 +172,8 @@ def apply(conn, states, *, dislike_seconds=None, prior_feedback=None):
 def feedback_rows(conn, keys):
     keys = sorted(set(keys) - {None})
     result = []
-    for offset in range(0, len(keys), 500):
-        batch = keys[offset:offset + 500]
-        slots = ','.join('?' for _ in batch)
+    for batch in chunked(keys):
+        slots = in_placeholders(batch)
         result.extend(dict(row) for row in conn.execute(
             f"SELECT * FROM rec_feedback WHERE item_key IN ({slots}) "
             "AND kind IN ('like','dislike','like_grad')", batch))

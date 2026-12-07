@@ -22,15 +22,17 @@ const context=vm.createContext({console,URL,setTimeout,clearTimeout,chrome:{}});
 for(const file of ['ratings','intents','playback'])
   vm.runInContext(fs.readFileSync(`extension/worker/${file}.js`,'utf8'),context);
 const frames=[], relay=vm.runInContext('createPlayback',context)({
+  origin:'https://music.youtube.com',
   musicTabs:{list:async()=>[]},sensors:{},send:message=>frames.push(message),
   warn:message=>{throw Error(message);},
 });
 (async()=>{
   for(const kind of ['rate','playlist_edit','feedback','subscription','share_intent']) {
     for(const brandKnown of [undefined,false])
-      relay.receive({type:'pevent',kind,brandId:'',brandKnown},{tab:{id:7}});
+      relay.receive({type:'pevent',kind,brandId:'',brandKnown},{tab:{id:7},url:'https://music.youtube.com/'});
     for(const brandId of ['', 'request-account'])
-      relay.receive({type:'pevent',kind,brandKnown:true,brandId},{tab:{id:7}});
+      relay.receive({type:'pevent',kind,brandKnown:true,brandId},{tab:{id:7},url:'https://music.youtube.com/'});
+    relay.receive({type:'pevent',kind,brandKnown:true,brandId:'evil'},{tab:{id:7},url:'https://evil.example/'});
   }
   await relay.drained;
   assert.equal(frames.length,10);

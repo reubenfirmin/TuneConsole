@@ -1,22 +1,18 @@
 """Discovery Pools lists track metadata, engagement and expiry without a save action."""
 
 import pytest
-from fastapi.testclient import TestClient
 
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, reuse_reporting_reader,
 )
+from tests.web_support import account_client
 
 
 def _client(store, *, background_work=True):
-    iid = store.accounts.upsert_account("main", None, True)
-    fake = FakeClient()
-    return fake, TestClient(create_app(store, lambda: {iid: fake}, now_fn=lambda: 1000.0,
-                                      background_work=background_work),
-                            base_url="http://127.0.0.1")
+    client, _, fake = account_client(store, now=1000.0, background_work=background_work)
+    return fake, client
 
 
 def test_discovery_page_lists_pooled_track(store):

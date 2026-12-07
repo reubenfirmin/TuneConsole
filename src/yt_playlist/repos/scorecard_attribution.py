@@ -3,14 +3,13 @@ from yt_playlist.core.activity import check_cancellable_work
 from . import served_impression_facts
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 def _chunks(values):
-    values = sorted(values)
-    for offset in range(0, len(values), 400):
+    for chunk in chunked(sorted(values)):
         check_cancellable_work()
-        chunk = values[offset:offset + 400]
-        yield chunk, ','.join('?' for _ in chunk)
+        yield chunk, in_placeholders(chunk)
 
 
 class ScorecardFacts(Repo):
@@ -41,7 +40,7 @@ class ScorecardFacts(Repo):
 
     @synchronized
     def exits(self, since, until, *, kinds):
-        placeholders = ','.join('?' for _ in kinds)
+        placeholders = in_placeholders(kinds)
         return [dict(row) for row in self.conn.execute(
             'SELECT video_id,position,duration,at FROM player_events '
             f'WHERE kind IN ({placeholders}) AND at>=? AND at<=?', (*kinds, since, until))]

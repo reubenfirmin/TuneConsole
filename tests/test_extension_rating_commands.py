@@ -78,7 +78,7 @@ const context=vm.createContext({window,document,navigator:{mediaSession:{metadat
   removeListener(fn){assert.equal(runtime,fn);runtime=null;runtimeCount--;}},sendMessage(msg){events.push(msg);}}},
  setInterval(){},clearInterval(){},setTimeout(fn){const id=++timerSerial;timers.set(id,fn);return id;},
  clearTimeout(id){timers.delete(id);}});
-const flush=()=>{while(queue.length){const data=queue.shift();for(const fn of handlers)fn({source:window,data});}};
+const flush=()=>{while(queue.length){const data=queue.shift();for(const fn of handlers)fn({source:window,origin:'https://music.youtube.com',data});}};
 if(scenario==='receiver_legacy')window.__tcBridgeLoaded=true;
 vm.runInContext(fs.readFileSync('extension/content.js','utf8'),context);
 checkpoint('receiver-loaded');

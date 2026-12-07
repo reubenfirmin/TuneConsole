@@ -13,11 +13,6 @@ RECEIPTS = ('SELECT json_extract(owner_id,\'$[0]\') id,file_status,content_diges
             "FROM collection_file_writes WHERE kind='recommendation-output'")
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These persistence checks do not construct the HTTP application."""
-
-
 def save(store, workflow, marker, now):
     surface = 'album_prepared' if workflow == 'home' else 'listening_edition'
     store.rec_proposals.put_proposals(surface, {'title': marker}, now)

@@ -5,7 +5,11 @@ function appUpdate() {
     pending: false, uncertain: false, timer: null, destroyed: false, pollId: 0, canCancel: false, restartDeadline: null,
     get working() { return this.pending || this.uncertain || ['installing', 'draining', 'launching', 'restarting'].includes(this.phase); },
     init() { this.refresh(); },
-    destroy() { this.destroyed = true; clearTimeout(this.timer); },
+    destroy() {
+      this.destroyed = true;
+      clearTimeout(this.timer);
+      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
+    },
     apply(state) {
       this.uncertain = false;
       this.phase = state.phase;
@@ -63,62 +67,58 @@ function appUpdate() {
           } else if (this.phase !== 'restarting') this.message = 'Couldn’t check the update. Please try again.';
         }
       }
-      if (!this.destroyed && !this.pending && pollId === this.pollId)
-        this.timer = setTimeout(() => this.refresh(), this.phase === 'restarting' ? 1000 : 2000);
-    },
-    async install() {
-      if (this.working) return;
-      this.pending = true;
-      this.pollId++;
-      clearTimeout(this.timer);
-      this.message = 'Requesting the update…';
-      try {
-        const state = await this.request('install', 'POST');
-        if (!this.destroyed) this.apply(state);
-      } catch (error) {
-        console.debug('[App update] install request not confirmed', error);
-        if (!this.destroyed) {
-          this.uncertain = true;
-          this.message = 'Update request not confirmed. Checking its progress…';
+      if (!this.destroyed && !this.pending && pollId === this.pollId) {
+        if (!this._onVisibility) {
+          this._onVisibility = () => {
+            if (!document.hidden && !this.destroyed && !this.pending) this.refresh();
+          };
+          document.addEventListener('visibilitychange', this._onVisibility);
+        }
+        if (!document.hidden || this.phase === 'restarting') {
+          this.timer = setTimeout(() => this.refresh(), this.phase === 'restarting' ? 1000 : 2000);
         }
       }
-      finally { this.pending = false; this.refresh(); }
     },
-    async restart() {
-      if (this.working) return;
+    async _runAction(path, {startMessage = null, errorLog, uncertainMessage}) {
       this.pending = true;
       this.pollId++;
       clearTimeout(this.timer);
+      if (startMessage !== null) this.message = startMessage;
       try {
-        const state = await this.request('restart', 'POST');
+        const state = await this.request(path, 'POST');
         if (!this.destroyed) this.apply(state);
       } catch (error) {
-        console.debug('[App update] restart request not confirmed', error);
+        console.debug(errorLog, error);
         if (!this.destroyed) {
           this.uncertain = true;
-          this.message = 'Restart request not confirmed. Checking its progress…';
+          this.message = uncertainMessage;
         }
       } finally {
         this.pending = false;
         this.refresh();
       }
     },
+    async install() {
+      if (this.working) return;
+      return this._runAction('install', {
+        startMessage: 'Requesting the update…',
+        errorLog: '[App update] install request not confirmed',
+        uncertainMessage: 'Update request not confirmed. Checking its progress…',
+      });
+    },
+    async restart() {
+      if (this.working) return;
+      return this._runAction('restart', {
+        errorLog: '[App update] restart request not confirmed',
+        uncertainMessage: 'Restart request not confirmed. Checking its progress…',
+      });
+    },
     async cancelRestart() {
       if (!this.canCancel || this.pending || this.uncertain) return;
-      this.pending = true;
-      this.pollId++;
-      clearTimeout(this.timer);
-      try {
-        const state = await this.request('restart/cancel', 'POST');
-        if (!this.destroyed) this.apply(state);
-      } catch (error) {
-        console.debug('[App update] cancellation not confirmed', error);
-        if (!this.destroyed) {
-          this.uncertain = true;
-          this.message = 'Cancellation not confirmed. Checking the restart…';
-        }
-      }
-      finally { this.pending = false; this.refresh(); }
+      return this._runAction('restart/cancel', {
+        errorLog: '[App update] cancellation not confirmed',
+        uncertainMessage: 'Cancellation not confirmed. Checking the restart…',
+      });
     },
     reconnect() { window.location.reload(); }
   };

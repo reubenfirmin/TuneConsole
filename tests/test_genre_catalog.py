@@ -33,11 +33,6 @@ def isolated_matcher(monkeypatch):
     monkeypatch.setattr(genres, "_active", None)
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Genre matching and upgrades do not construct the HTTP application."""
-
-
 def test_equivalent_spellings_share_identity():
     for tag in ["Hip-Hop", "hip hop", "hiphop", "rap", "Ｈｉｐ　Ｈｏｐ"]:
         assert genres.match_tag(tag) == "Hip Hop"

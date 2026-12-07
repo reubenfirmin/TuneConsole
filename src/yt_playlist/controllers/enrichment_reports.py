@@ -2,6 +2,7 @@
 import json
 import time
 
+from yt_playlist.core.enrichment_conflict_policy import current_candidates
 from yt_playlist.core.enrichment_contract import FIELD_COLUMN
 from yt_playlist.enrich import reporting
 from yt_playlist.providers.base import FIELD_SPECS
@@ -26,7 +27,7 @@ class EnrichmentReports:
         identity, revision = evidence['reference']
         document = self.read_document('conflicts', (identity,), revision,
             **({'reference': evidence['file']} if evidence.get('file') else {}))
-        return reporting.current_candidates(document, evidence['updated_at'], self.now_fn())
+        return current_candidates(document, evidence['updated_at'], self.now_fn())
 
     def genre_provenance(self, track_id):
         facts = self.repository.genre_provenance_facts(track_id)

@@ -67,14 +67,18 @@ def read_encoded(filename, digest, size, *, surface=None, chunk_key=None, with_a
     if type(size) is not int or not 0 < size <= MAX_BYTES:
         raise ValueError('Invalid prepared output byte range')
     path = Path(filename)
-    with fao.read(path) as stream:
-        age = stream.info
-        encoded = stream.read(size + 1)
-    if ((record_id(path) is None and path.stem != digest)
-            or len(encoded) != size or hashlib.sha256(encoded).hexdigest() != digest):
+    if record_id(path) is None and path.stem != digest:
+        raise ValueError('Prepared output does not match its digest')
+    try:
+        with fao.read(path, max_bytes=size, digest=digest) as stream:
+            age = stream.info
+            encoded = stream.read(size + 1)
+    except (fao.CorruptFile, fao.FileBudgetExceeded) as exc:
+        raise ValueError('Prepared output does not match its digest') from exc
+    if len(encoded) != size:
         raise ValueError('Prepared output does not match its digest')
     if validate_document:
-        decode(encoded, surface, chunk_key)
+        decode(encoded, surface, chunk_key, require_canonical=False)
     return (encoded, age) if with_age else encoded
 
 
@@ -82,4 +86,4 @@ def read(filename, digest, size, *, surface, chunk_key):
     if type(size) is not int or not 0 < size <= MAX_BYTES:
         raise ValueError('Invalid prepared output byte range')
     encoded = read_encoded(filename, digest, size, validate_document=False)
-    return decode(encoded, surface, chunk_key)['output']
+    return decode(encoded, surface, chunk_key, require_canonical=False)['output']

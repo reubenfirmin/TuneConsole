@@ -102,6 +102,7 @@ class DiscoveryCatalog:
             except WorkClosing:
                 raise
             except Exception:
+                self.logger.warning('Discovery album fetch failed for %s', album['browse_id'], exc_info=True)
                 continue
             if not data:
                 continue
@@ -135,6 +136,7 @@ class DiscoveryCatalog:
             except WorkClosing:
                 raise
             except Exception:
+                self.logger.warning('Discovery radio fetch failed for seed=%s', video, exc_info=True)
                 continue
             taken = 0
             for row in rows:

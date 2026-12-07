@@ -22,11 +22,6 @@ from fastapi.testclient import TestClient
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These controller checks build their own app without background jobs."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('electronic', 'Electronic'), ('ambient', 'Ambient'))) as schema:

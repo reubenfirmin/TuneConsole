@@ -32,12 +32,7 @@ class TasteQueries:
         summary = self.coverage.scope_coverage(with_unmodeled_keys=True)
         library = summary['library']
         missing = summary['unmodeled_keys']
-        eligible = self.evidence.eligible_keys()
-        baskets = self.evidence.rec_baskets()
-        grouped = {key for basket in baskets for key in basket}
-        reasons = {'excluded': len(missing - eligible),
-                   'no_group': len((missing & eligible) - grouped),
-                   'awaiting_model': len(missing & grouped)}
+        basket_count, reasons = self.evidence.basket_summary(missing)
         total = library['total']
         built_at = summary.get('model_built_at')
         built = datetime.fromtimestamp(built_at, timezone.utc) if built_at is not None else None
@@ -47,7 +42,7 @@ class TasteQueries:
                 'unmodeled': total - library['modeled'], 'model_gap': reasons,
                 'model_built_at_iso': built.isoformat() if built else None,
                 'model_built_at_label': built.strftime('%b %d, %Y at %H:%M UTC') if built else None,
-                'baskets': len(baskets)}
+                'baskets': basket_count}
 
     def feedback(self):
         bans = self.model.list_dislikes()

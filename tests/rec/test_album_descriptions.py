@@ -22,10 +22,9 @@ ALBUM = {'browse_id': 'first-id', 'artist': 'Patrice Bäumel',
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture

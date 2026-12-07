@@ -6,6 +6,7 @@ Candidate ranking and historical basket construction consume these rules explici
 from yt_playlist.repos.base import GENERATED_GROUP, Repo, synchronized, lookup_read
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
 from yt_playlist.repos.catalog_query import playable_tracks_sql
+from yt_playlist.repos.sql import in_placeholders
 
 
 def exclude_ids(column, ids, *, connective="AND") -> str:
@@ -27,7 +28,7 @@ class RecEligibilityRepo(Repo):
         keys = tuple(dict.fromkeys(key for key in keys if key))
         if not keys:
             return {}
-        marks = ','.join('?' for _ in keys)
+        marks = in_placeholders(keys)
         sources = playable_tracks_sql(f'SELECT * FROM catalog_tracks WHERE identity_key IN ({marks})',
                                       prefer_playback=True)
         return {row['key']: dict(row) for row in self.conn.execute(f'''
@@ -43,7 +44,7 @@ class RecEligibilityRepo(Repo):
         videos = list(dict.fromkeys(video for video in videos if video))
         if not videos:
             return {}
-        qs = ','.join('?' for _ in videos)
+        qs = in_placeholders(videos)
         return {row['video_id']: dict(row) for row in self.conn.execute(
             'SELECT identity_key AS key,recording_id,video_id,title,artist,album,thumbnail,available,'
             f'duration_s AS duration,genre,mb_year AS year FROM catalog_tracks WHERE video_id IN ({qs})', videos)}
@@ -54,7 +55,7 @@ class RecEligibilityRepo(Repo):
         videos = list(dict.fromkeys(videos))
         if not videos:
             return {}
-        qs = ','.join('?' for _ in videos)
+        qs = in_placeholders(videos)
         return {row['video_id']: dict(row) for row in self.conn.execute(
             'SELECT video_id,genre,duration_s AS duration,orig_title,artist_browse_id '
             f'FROM catalog_tracks WHERE video_id IN ({qs})', videos)}
@@ -66,8 +67,8 @@ class RecEligibilityRepo(Repo):
         keys = list(dict.fromkeys(keys))
         if not keys:
             return set()
-        qs = ",".join("?" * len(keys))
-        kinds = ','.join('?' for _ in track_kinds)
+        qs = in_placeholders(keys)
+        kinds = in_placeholders(track_kinds)
         blocked = {r[0] for r in self.conn.execute(
             f"SELECT item_key FROM rec_feedback WHERE item_key IN ({qs}) "
             f'AND ((surface=? AND scope=? AND kind IN ({kinds})) '
@@ -103,7 +104,7 @@ class RecEligibilityRepo(Repo):
         excl = self.excluded_playlist_ids(group)
         if not excl:
             return set()
-        qs = ",".join("?" * len(excl))
+        qs = in_placeholders(excl)
         rows = self.conn.execute(
             "SELECT t.identity_key k FROM playlist_tracks pt JOIN catalog_tracks t ON t.id=pt.track_id "
             "GROUP BY t.identity_key "

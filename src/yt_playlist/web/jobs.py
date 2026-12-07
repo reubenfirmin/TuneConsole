@@ -8,12 +8,6 @@ from yt_playlist.providers import waterfall
 from yt_playlist.core.activity import activity_for
 
 
-def run_library_sync(ctx, job, *, automatic=False, retry_now=False, max_age_s=86400):
-    """Run through the coordinator; publish terminal state after error handling."""
-    from yt_playlist.library.sync_composition import commands
-    return commands(ctx).run(job, automatic=automatic, retry_now=retry_now, max_age_s=max_age_s)
-
-
 def start_library_sync(ctx):
     """Queue a manual sync on the same coordinator as automatic sync and workers."""
     from yt_playlist.library.sync_composition import commands
@@ -38,17 +32,18 @@ def start_fresh_pool(ctx, parameters):
             result = builds(ctx).fresh(parameters, lambda text: job.events.append({'text': text}))
             job.result, job.outcome = result.result, result.outcome
             job.error, job.validation_code = result.error, result.validation_code
-        except Exception as e:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             ctx.logger.warning('Fresh pool dispatch failed', exc_info=True)
-            job.error = str(e) or type(e).__name__
+            job.error = "Couldn't prepare fresh songs just now. Try again."
             job.outcome = 'failed'
         finally:
             job.done = job.outcome != 'waiting'
 
     try:
         activity_for(ctx).start_worker(run, worker='fresh_pool', outcome=lambda: job)
-    except BaseException as exc:
-        job.error = str(exc) or type(exc).__name__
+    except BaseException:
+        ctx.logger.warning('Fresh pool worker failed to start', exc_info=True)
+        job.error = "Couldn't prepare fresh songs just now. Try again."
         job.outcome = 'failed'
         job.done = True
         raise

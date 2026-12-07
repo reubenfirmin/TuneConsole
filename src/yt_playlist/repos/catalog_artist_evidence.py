@@ -3,6 +3,7 @@ from collections import defaultdict
 from functools import lru_cache
 import json
 from yt_playlist.util.matching import artist_key
+from yt_playlist.repos.sql import in_placeholders
 
 
 @lru_cache(maxsize=16384)
@@ -12,7 +13,7 @@ def candidate_name(value):
 
 
 def source_credits(conn, source_ids):
-    placeholders = ','.join('?' for _ in source_ids)
+    placeholders = in_placeholders(source_ids)
     current, retained, bound = defaultdict(list), defaultdict(list), defaultdict(list)
     current_providers = defaultdict(set)
     for row in conn.execute(f'''
@@ -35,7 +36,7 @@ def source_credits(conn, source_ids):
     if not identities:
         return {}
     profiles = {}
-    placeholders = ','.join('?' for _ in identities)
+    placeholders = in_placeholders(identities)
     for row in conn.execute(f'''
         SELECT original.id AS original_id,a.id,a.contextual_credit,
                p.provider,p.provider_id

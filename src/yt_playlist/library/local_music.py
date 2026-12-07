@@ -291,9 +291,10 @@ class LocalMusic:
         available = row.pop('_available')
         if not available and not folder.get('available', True) and _folder_available(Path(row['root']), folder):
             with self.lock:
-                snapshot = self.snapshot
-                self._publish({**snapshot, 'folders': {**snapshot['folders'], row['root']: {
-                    **snapshot['folders'][row['root']], 'available': True}}})
+                snapshot = self._published[0]
+                next_snapshot = {**snapshot, 'folders': {**snapshot['folders'], row['root']: {
+                    **snapshot['folders'][row['root']], 'available': True}}}
+            self._publish(next_snapshot)
             available = True
         return row if available else None
 
@@ -308,21 +309,33 @@ class LocalMusic:
     def catalog(self):
         with self.lock:
             snapshot, catalog = self._published
-            shared = self.store.tracks.local_display_metadata()
-            if catalog.get('shared') is not shared:
-                stored = self.store.tracks.load_local_music(self.now())
-                updated = _catalog(stored, previous=snapshot, catalog=catalog, shared=shared)
+        shared = self.store.tracks.local_display_metadata()
+        if catalog.get('shared') is shared:
+            return catalog
+        stored = self.store.tracks.load_local_music(self.now())
+        updated = _catalog(stored, previous=snapshot, catalog=catalog, shared=shared)
+        with self.lock:
+            current_snapshot, current_catalog = self._published
+            if current_catalog.get('shared') is shared:
+                return current_catalog
+            if current_snapshot is snapshot and current_catalog is catalog:
                 self._published = stored, updated
                 if updated['tracks'] != catalog['tracks']:
                     self.library_revision = uuid4().hex
-                catalog = updated
-            return catalog
+                return updated
+            rebuilt = _catalog(current_snapshot, previous=current_snapshot, catalog=current_catalog, shared=shared)
+            self._published = current_snapshot, rebuilt
+            if rebuilt['tracks'] != current_catalog['tracks']:
+                self.library_revision = uuid4().hex
+            return rebuilt
 
     def play_counts(self):
         return self.store.tracks.repository.local_play_counts()
 
     def available_source(self, media_id, recording, *, allow_other_copy=False):
-        catalog, snapshot = self.catalog, self.snapshot
+        self.catalog
+        with self.lock:
+            snapshot, catalog = self._published
         tracks = catalog['tracks']
         candidates = (media_id,)
         if allow_other_copy:
@@ -340,43 +353,42 @@ class LocalMusic:
     def rate(self, media_id, reference, status, now, *, emit=True):
         if status not in {'LIKE', 'DISLIKE', 'INDIFFERENT'}:
             return False
-        with self.lock:
-            track = self.catalog['tracks'].get(media_id)
-            if not track or track['recordingReference'] != reference:
-                return False
-            return self.store.choice_capture.record('local_rating', {'media_id': media_id,
-                'reference': reference, 'recording_id': track['recordingId'],
-                'status': status, 'emit': emit}, now)
+        track = self.catalog['tracks'].get(media_id)
+        if not track or track['recordingReference'] != reference:
+            return False
+        return self.store.choice_capture.record('local_rating', {'media_id': media_id,
+            'reference': reference, 'recording_id': track['recordingId'],
+            'status': status, 'emit': emit}, now)
 
     def record_listen(self, media_id, capture, reference, audible, generated, completed, timezone, *, playlist_id=None):
         from yt_playlist.core.listening_calendar import zone
         from yt_playlist.library.listen_derive import COMPLETION_RATIO
         from yt_playlist.repos.listening_writes import machine_timezone
 
-        with self.lock:
-            track = self.catalog['tracks'].get(media_id)
-            if not track:
-                return 'retry'
-            if reference not in (track['recordingReference'], track['originalReference']):
-                return 'rejected'
-            duration = track['duration']
-            minimum = duration * COMPLETION_RATIO if completed else min(30, duration / 2)
-            if not duration or not minimum <= audible <= duration + 1 or (completed and not generated):
-                return 'rejected'
-            self.store.choice_capture.record('local_listen', {'media_id': media_id, 'capture': capture,
-                'reference': reference, 'recording_id': track['recordingId'],
-                'audible': audible, 'generated': generated, 'completed': completed,
-                'timezone': timezone if zone(timezone) is not None else machine_timezone(),
-                'playlist_id': playlist_id}, self.now())
-            return 'accepted'
+        track = self.catalog['tracks'].get(media_id)
+        if not track:
+            return 'retry'
+        if reference not in (track['recordingReference'], track['originalReference']):
+            return 'rejected'
+        duration = track['duration']
+        minimum = duration * COMPLETION_RATIO if completed else min(30, duration / 2)
+        if not duration or not minimum <= audible <= duration + 1 or (completed and not generated):
+            return 'rejected'
+        self.store.choice_capture.record('local_listen', {'media_id': media_id, 'capture': capture,
+            'reference': reference, 'recording_id': track['recordingId'],
+            'audible': audible, 'generated': generated, 'completed': completed,
+            'timezone': timezone if zone(timezone) is not None else machine_timezone(),
+            'playlist_id': playlist_id}, self.now())
+        return 'accepted'
 
     def observe_unavailable_folder(self, root):
         with self.lock:
-            if self.progress is None:
-                try:
-                    self._mark_offline(root)
-                except Exception:
-                    logger.exception('Could not record unavailable music folder: %s', root)
+            if self.progress is not None:
+                return
+        try:
+            self._mark_offline(root, require_idle=True)
+        except Exception:
+            logger.exception('Could not record unavailable music folder: %s', root)
 
     def setup_status(self):
         snapshot = self.snapshot
@@ -496,17 +508,21 @@ class LocalMusic:
                 'token': row.get('review_token', str(row['revision'][-1]))}
 
     def review_identity(self, identity, token, action, reference):
+        review = self.identity_review(identity)
+        if review is None or review['token'] != token:
+            return False
+        patterns = local_filename_formats.enabled(local_filename_formats.load(self.store.settings))
         with self.lock:
-            snapshot = self.snapshot
-            review = self.identity_review(identity)
-            if review is None or review['token'] != token or self.progress:
+            if self.progress:
                 return False
+            snapshot = self._published[0]
             files = snapshot['files']
-            row = files[identity]
+            row = files.get(identity)
+            if row is None or row.get('review_token', str(row['revision'][-1])) != token:
+                return False
             updated = {**row, 'review_token': uuid4().hex}
             keys = ('identification', 'source_association', 'identity_evidence', 'rejected_recordings')
             evidence = row.get('identity_evidence', {})
-            patterns = local_filename_formats.enabled(local_filename_formats.load(self.store.settings))
             match = review['match']
             if action == 'undo' and review['can_undo']:
                 for key in keys:
@@ -547,9 +563,11 @@ class LocalMusic:
                     updated['identity_evidence'] = {**evidence, 'reason': 'rejected', 'selected': None}
             else:
                 return False
-            self._publish({**snapshot, 'files': {**files, identity: updated}})
+            next_snapshot = {**snapshot, 'files': {**files, identity: updated}}
+        self._publish(next_snapshot)
+        with self.lock:
             self._schedule_retry()
-            return True
+        return True
 
     def metadata(self, identity):
         snapshot = self.snapshot
@@ -561,24 +579,29 @@ class LocalMusic:
         return None
 
     def edit_metadata(self, identity, metadata):
+        if self.metadata(identity) is None:
+            return False
         with self.lock:
-            snapshot = self.snapshot
-            if self.metadata(identity) is None:
-                return False
+            snapshot = self._published[0]
             files = snapshot['files']
-            row = files[identity]
+            row = files.get(identity)
+            if row is None or row['root'] not in snapshot.get('folders', {}):
+                return False
             original = original_metadata(row)
             values = {field: value for field, value in {**row.get('metadata', {}), **metadata}.items()
                       if value != original[field]}
             updated = {**row, 'metadata': values}
-            if updated != row:
-                self._publish({**snapshot, 'files': {**files, identity: updated}})
-                # After association, recording selections also serve the YouTube
-                # copy. A local edit must use the same metadata owner as Track Info.
-                recording = self.store.tracks.recording_for_source(identity)
-                self.store.tracks.update_recording_metadata(recording, metadata)
-                self._schedule_retry()
-            return True
+            if updated == row:
+                return True
+            next_snapshot = {**snapshot, 'files': {**files, identity: updated}}
+        self._publish(next_snapshot)
+        # After association, recording selections also serve the YouTube
+        # copy. A local edit must use the same metadata owner as Track Info.
+        recording = self.store.tracks.recording_for_source(identity)
+        self.store.tracks.update_recording_metadata(recording, metadata)
+        with self.lock:
+            self._schedule_retry()
+        return True
 
     def has_folders(self):
         # Folder registration is published with every folder mutation. Navigation
@@ -651,25 +674,36 @@ class LocalMusic:
         return not settings.get_setting(ACOUSTID_REMINDER_DISMISSED)
 
     def _publish(self, snapshot, *, finish_scan=False):
-        previous = self.snapshot if hasattr(self, '_published') else None
+        with self.lock:
+            previous = self._published[0] if hasattr(self, '_published') else None
+            previous_catalog = self._published[1] if previous is not None else None
         snapshot = self.store.tracks.publish_local_music(
             snapshot, self.now(), finish_scan=finish_scan, previous=previous) or snapshot
-        catalog = _catalog(snapshot, previous=previous, catalog=self._published[1] if previous is not None else None,
-                           shared=self.store.tracks.local_display_metadata())
-        self._published = snapshot, catalog
-        self.library_revision = uuid4().hex
+        shared = self.store.tracks.local_display_metadata()
+        catalog = _catalog(snapshot, previous=previous, catalog=previous_catalog, shared=shared)
+        with self.lock:
+            self._published = snapshot, catalog
+            valid = snapshot.get('files', {}).keys()
+            if self._catalog_reviews:
+                self._catalog_reviews = {k: v for k, v in self._catalog_reviews.items() if k in valid}
+            self.library_revision = uuid4().hex
 
     @staticmethod
     def _with_offline_folder(snapshot, root):
         folders = snapshot['folders']
         return {**snapshot, 'folders': {**folders, root: {**folders[root], 'available': False}}}
 
+    def _mark_offline_locked(self, root):
+        folder = self._published[0].get('folders', {}).get(root)
+        if folder and folder.get('available', True) and not _folder_available(Path(root), folder):
+            self._publish(self._with_offline_folder(self._published[0], root))
+
     @finalizer
-    def _mark_offline(self, root):
+    def _mark_offline(self, root, *, require_idle=False):
         with self.lock:
-            folder = self.snapshot.get('folders', {}).get(root)
-            if folder and folder.get('available', True) and not _folder_available(Path(root), folder):
-                self._publish(self._with_offline_folder(self.snapshot, root))
+            if require_idle and self.progress is not None:
+                return
+            self._mark_offline_locked(root)
 
     def _start(self, phase, target, args, progress):
         self.last_failure = None
@@ -742,7 +776,7 @@ class LocalMusic:
                 self._schedule_retry()
 
     def _pending_identification(self):
-        snapshot = self.snapshot
+        snapshot = self._published[0]
         folders = snapshot.get('folders', {})
         retries = snapshot.get('identity_retry', {})
         patterns = local_filename_formats.enabled(local_filename_formats.load(self.store.settings))
@@ -806,10 +840,12 @@ class LocalMusic:
                 return 'Enter the full path to an available music folder.'
             if not folder.is_dir():
                 with self.lock:
-                    if str(folder) in self.snapshot.get('folders', {}):
-                        if self.progress is None:
-                            self._mark_offline(str(folder))
-                        return FOLDER_UNAVAILABLE
+                    registered_missing = str(folder) in self._published[0].get('folders', {})
+                    can_mark = registered_missing and self.progress is None
+                if registered_missing:
+                    if can_mark:
+                        self._mark_offline(str(folder), require_idle=True)
+                    return FOLDER_UNAVAILABLE
                 return 'Enter the full path to an available music folder.'
             root = folder.resolve(strict=True)
             if root == Path(root.anchor):
@@ -817,38 +853,44 @@ class LocalMusic:
             identity = file_revision(root.stat())[:2]
             if not os.access(root, os.R_OK | os.X_OK):
                 with self.lock:
-                    if str(root) in self.snapshot.get('folders', {}) and self.progress is None:
-                        self._mark_offline(str(root))
+                    can_mark = str(root) in self._published[0].get('folders', {}) and self.progress is None
+                if can_mark:
+                    self._mark_offline(str(root), require_idle=True)
                 return FOLDER_UNAVAILABLE
         except PermissionError:
             with self.lock:
-                if str(folder) in self.snapshot.get('folders', {}) and self.progress is None:
-                    self._mark_offline(str(folder))
+                can_mark = str(folder) in self._published[0].get('folders', {}) and self.progress is None
+            if can_mark:
+                self._mark_offline(str(folder), require_idle=True)
             return FOLDER_UNAVAILABLE
         except (OSError, RuntimeError, ValueError):
             return 'Choose an available music folder.'
+        offline_root = None
         with self.lock:
             if self.progress is not None:
                 return 'Wait for the current Local music task to finish.'
-            folders = self.snapshot.get('folders', {})
+            folders = self._published[0].get('folders', {})
             if folder_text in folders and folder_text != str(root):
-                self._mark_offline(folder_text)
-                return FOLDER_UNAVAILABLE
-            for name, registered in folders.items():
-                if name == str(root):
-                    if registered.get('identity', identity) != identity:
-                        self._mark_offline(name)
-                        return FOLDER_UNAVAILABLE
-                    continue
-                existing = Path(name)
-                if (root.is_relative_to(existing) or existing.is_relative_to(root)
-                        or identity == registered.get('identity')):
-                    return 'This folder overlaps a registered music folder.'
-            self._scan_cancel.clear()
-            self.last_scan_folder = str(root)
-            self._start('scan', self._scan, (root, identity), {'folder': str(root), 'checked': 0,
-                                                               'indexed': 0, 'unreadable': 0})
-        return None
+                offline_root = folder_text
+            else:
+                for name, registered in folders.items():
+                    if name == str(root):
+                        if registered.get('identity', identity) != identity:
+                            offline_root = name
+                            break
+                        continue
+                    existing = Path(name)
+                    if (root.is_relative_to(existing) or existing.is_relative_to(root)
+                            or identity == registered.get('identity')):
+                        return 'This folder overlaps a registered music folder.'
+            if offline_root is None:
+                self._scan_cancel.clear()
+                self.last_scan_folder = str(root)
+                self._start('scan', self._scan, (root, identity), {'folder': str(root), 'checked': 0,
+                                                                   'indexed': 0, 'unreadable': 0})
+                return None
+        self._mark_offline(offline_root, require_idle=True)
+        return FOLDER_UNAVAILABLE
 
     def cancel_scan(self):
         with self.lock:
@@ -856,10 +898,11 @@ class LocalMusic:
                 self._scan_cancel.set()
 
     def remove_folder(self, root):
+        checkpoint = json.loads(self.store.settings.get_setting(SCAN_CHECKPOINT) or '{}')
         with self.lock:
             if self.progress is not None:
                 return 'Wait for the current Local music task to finish.'
-            snapshot = self.snapshot.copy()
+            snapshot = self._published[0].copy()
             folders = snapshot.get('folders', {}).copy()
             if folders.pop(root, None) is None:
                 return None
@@ -867,8 +910,8 @@ class LocalMusic:
             snapshot['folders'] = folders
             if not folders:
                 snapshot.pop('configured_at', None)
-            checkpoint = json.loads(self.store.settings.get_setting(SCAN_CHECKPOINT) or '{}')
-            self._publish(snapshot, finish_scan=checkpoint.get('root') == root)
+        self._publish(snapshot, finish_scan=checkpoint.get('root') == root)
+        with self.lock:
             self._schedule_retry()
             self.last_failure = None
             self.last_scan_folder = None
@@ -1033,7 +1076,7 @@ class LocalMusic:
                     if cancelled:
                         self.last_failure = 'scan_cancelled'
                     elif not stopping:
-                        self._mark_offline(root_name)
+                        self._mark_offline_locked(root_name)
                     if checked:
                         self._checkpoint_scan(root_name, root_identity, checked)
             except Exception:

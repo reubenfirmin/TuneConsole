@@ -9,6 +9,7 @@ from yt_playlist.providers import enrichment, genres as genre_lib
 from yt_playlist.web.routes.genres import genre_list_context
 from yt_playlist.controllers.enrichment import EnrichmentCommands
 from yt_playlist.core.activity import activity_for
+from yt_playlist.web.context import is_htmx
 from yt_playlist.web.enrichment_chart import ALL_COLOR, COLORS, history_chart, run_colors
 
 
@@ -175,7 +176,7 @@ def build(ctx) -> APIRouter:
             conflict = await activity_for(ctx).to_thread(commands.resolve_conflict, track_id, field, value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if request.headers.get("HX-Request") == "true":
+        if is_htmx(request):
             return templates.TemplateResponse(request, "_partials/enrich_conflict.html", {
                 "c": conflict, "saved": True,
                 "provider_labels": provider_labels, "page": page,

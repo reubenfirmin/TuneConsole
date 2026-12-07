@@ -1,15 +1,14 @@
 """Invalidate stored recommendation projections in the caller's transaction."""
 from yt_playlist.core.content_preparation_state import REFRESH_REVISION
-from yt_playlist.repos.worker_settings import increment_sql
+from yt_playlist.repos.worker_settings import increment
 
 SERVING_SURFACES = ('album_prepared', 'home_discovery',
                     'home_revisit', 'into_recently', 'trend_rollups', 'cleanup')
-REQUEST_REFRESH = increment_sql(REFRESH_REVISION)
 
 
 def queue_refresh(conn):
     """Record that recommendation inputs changed in the caller's transaction."""
-    conn.execute(REQUEST_REFRESH)
+    increment(conn, REFRESH_REVISION)
 
 
 def _invalidate_selection(conn):

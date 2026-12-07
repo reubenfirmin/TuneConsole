@@ -1,9 +1,19 @@
-# PyInstaller spec — builds "YT Playlist.app", a self-contained bundle with Python + all deps.
+# PyInstaller spec — builds "TuneConsole.app", a self-contained bundle with Python + all deps.
 # Build with packaging/macos/build.sh (which installs the project + pyinstaller into a venv first).
 import importlib.metadata
 import base64
 import os
+from pathlib import Path
 import platform
+
+# Read shared audio tool versions so build-audio.sh and yt-playlist.spec stay in sync.
+_AUDIO_VERSIONS = dict(
+    line.strip().split("=", 1)
+    for line in Path("audio-versions.env").read_text(encoding="utf-8").splitlines()
+    if line.strip() and not line.strip().startswith("#")
+)
+_FFMPEG_VERSION = _AUDIO_VERSIONS["ffmpeg_version"]
+_CHROMAPRINT_VERSION = _AUDIO_VERSIONS["chromaprint_version"]
 
 # Version comes from the git tag via hatch-vcs, baked into the installed package metadata — nothing to
 # bump here. Sanitize a dev version (0.1.3.dev3+g...) to plain X.Y.Z for the CFBundle keys.
@@ -23,10 +33,11 @@ datas += collect_data_files("yt_playlist")        # web/templates/*.html, web/st
 datas += collect_data_files("ytmusicapi")          # bundled locale/i18n JSON
 datas += copy_metadata("yt_playlist")              # version metadata (importlib.metadata lookups)
 datas += [
-    (".audio/ffmpeg-7.1.5.tar.xz", "audio-sources"),
-    (".audio/ffmpeg-7.1.5/COPYING.LGPLv2.1", "audio-sources"),
-    (".audio/chromaprint-1.6.0.tar.gz", "audio-sources"),
-    (".audio/chromaprint-1.6.0/LICENSE.md", "audio-sources"),
+    (f".audio/ffmpeg-{_FFMPEG_VERSION}.tar.xz", "audio-sources"),
+    (f".audio/ffmpeg-{_FFMPEG_VERSION}/COPYING.LGPLv2.1", "audio-sources"),
+    (f".audio/chromaprint-{_CHROMAPRINT_VERSION}.tar.gz", "audio-sources"),
+    (f".audio/chromaprint-{_CHROMAPRINT_VERSION}/LICENSE.md", "audio-sources"),
+    ("audio-versions.env", "audio-sources"),
     ("build-audio.sh", "audio-sources"),
 ]
 
@@ -53,8 +64,8 @@ a = Analysis(
     ["entry.py"],
     pathex=["../../src"],
     binaries=[
-        (".audio/ffmpeg-7.1.5/ffmpeg", "audio-tools"),
-        (".audio/ffmpeg-7.1.5/ffprobe", "audio-tools"),
+        (f".audio/ffmpeg-{_FFMPEG_VERSION}/ffmpeg", "audio-tools"),
+        (f".audio/ffmpeg-{_FFMPEG_VERSION}/ffprobe", "audio-tools"),
         (".audio/fpcalc", "audio-tools"),
     ],
     datas=datas,

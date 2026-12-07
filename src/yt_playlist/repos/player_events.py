@@ -5,6 +5,7 @@ import json
 from yt_playlist.repos import mood, taste_axes
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
+from yt_playlist.repos.sql import fetch_in_chunks, in_placeholders
 
 
 _PLAYBACK_ACTIVITY = "(kind='bye' OR (video_id IS NOT NULL AND kind IN ('tick','state')))"
@@ -219,9 +220,12 @@ class PlayerEventsRepo(Repo):
         if not event_ids:
             return set()
         with keyed_reads(self._store, 'player_events', ('track_exit', 'next')):
-            return {row[0] for row in self.conn.execute(
-                "SELECT pe.id FROM player_events pe WHERE pe.id IN (SELECT value FROM json_each(?)) "
-                "AND pe.kind='track_exit' AND " + _RATING_ADVANCE_OF_EXIT, (json.dumps(list(event_ids)),))}
+            return {row[0] for row in fetch_in_chunks(
+                self.conn,
+                "SELECT pe.id FROM player_events pe WHERE pe.id IN ({}) "
+                "AND pe.kind='track_exit' AND " + _RATING_ADVANCE_OF_EXIT,
+                list(event_ids),
+            )}
 
     @synchronized
     def recording_skip_candidates(self, since_ts, until_ts, *, minimum_position, maximum_position,
@@ -229,7 +233,7 @@ class PlayerEventsRepo(Repo):
         """Read explicit advances and measured exits that could count as skips."""
         if keys == []:
             return []
-        clause = (' AND r.identity_key IN (' + ','.join('?' for _ in keys) + ')') if keys is not None else ''
+        clause = (' AND r.identity_key IN (' + in_placeholders(keys) + ')') if keys is not None else ''
         with keyed_reads(self._store, 'player_events', ('track_exit', 'bye', 'next')):
             rows = self.conn.execute(f"""
                 WITH advances AS MATERIALIZED (

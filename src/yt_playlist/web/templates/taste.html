@@ -84,20 +84,18 @@ function musicGroups(){
       this.sortKey = key;
     },
     sortDirection(key){
-      return this.sortKey === key ? (this.sortDir === 1 ? 'ascending' : 'descending') : null;
+      return tcSortDirection(this.sortKey, this.sortDir, key);
     },
     ind(key){
-      const direction = this.sortDirection(key);
-      return direction ? 'is-' + direction : '';
+      return tcSortIndicator(this.sortKey, this.sortDir, key);
     },
     orderGroups(body){
       const {sortKey, sortDir} = this;
-      const rows = Array.from(body.rows).sort((left, right) => {
+      tcSortRows(body, Array.from(body.rows), (left, right) => {
         const a = left.dataset, b = right.dataset;
         const order = sortKey === 'name' ? a.name.localeCompare(b.name) : Number(a[sortKey]) - Number(b[sortKey]);
         return order * sortDir || a.name.localeCompare(b.name);
       });
-      body.append(...rows);
     },
     matchesGroup(row){
       return row.dataset.search.includes(this.query.trim().toLocaleLowerCase());
@@ -282,36 +280,39 @@ function resetKnob(btn){
   var s = document.getElementById(btn.dataset.target);
   if(s){ s.value = btn.dataset.default; updateOut(s); }
 }
-document.body.addEventListener('htmx:afterRequest', function(event){
-  var path = event.detail.requestConfig && event.detail.requestConfig.path;
-  if(!['/taste/param', '/taste/weight', '/taste/genre-preference', '/taste/reset-param'].includes(path)) return;
-  var learning = event.detail.elt && event.detail.elt.closest('#taste-settings-learning-panel');
-  if(event.detail.successful && learning && document.getElementById('taste-learning-readings'))
-    htmx.ajax('GET', '/taste/panels/learning', {target: '#taste-learning-readings', select: '#taste-learning-readings', swap: 'outerHTML'});
-  var mix = event.detail.elt && event.detail.elt.closest('#taste-settings-mix-panel');
-  var status = document.getElementById(mix ? 'taste-mix-save-status' : learning ? 'taste-learning-save-status' : 'taste-save-status');
-  if(status) status.textContent = event.detail.successful
-    ? (mix ? 'Change saved. This source weight will be used when the candidate pool next refreshes.' : learning ? 'Change saved.' : 'Change saved. Check your picks in Experiment.')
-    : 'This change could not be saved. Reload the page to see your saved settings, then try again.';
-});
+if (!window.__tcTasteListenersBound) {
+  window.__tcTasteListenersBound = true;
+  document.body.addEventListener('htmx:afterRequest', function(event){
+    var path = event.detail.requestConfig && event.detail.requestConfig.path;
+    if(!['/taste/param', '/taste/weight', '/taste/genre-preference', '/taste/reset-param'].includes(path)) return;
+    var learning = event.detail.elt && event.detail.elt.closest('#taste-settings-learning-panel');
+    if(event.detail.successful && learning && document.getElementById('taste-learning-readings'))
+      htmx.ajax('GET', '/taste/panels/learning', {target: '#taste-learning-readings', select: '#taste-learning-readings', swap: 'outerHTML'});
+    var mix = event.detail.elt && event.detail.elt.closest('#taste-settings-mix-panel');
+    var status = document.getElementById(mix ? 'taste-mix-save-status' : learning ? 'taste-learning-save-status' : 'taste-save-status');
+    if(status) status.textContent = event.detail.successful
+      ? (mix ? 'Change saved. This source weight will be used when the candidate pool next refreshes.' : learning ? 'Change saved.' : 'Change saved. Check your picks in Experiment.')
+      : 'This change could not be saved. Reload the page to see your saved settings, then try again.';
+  });
+  // A knob change marks the sample stale (no auto-recompute); refreshing it clears the state.
+  document.body.addEventListener('taste-stale', function(){
+    var p = document.getElementById('foryou-sample'); if(p) p.classList.add('stale');
+    var note = p && p.querySelector('.sample-note');
+    if(note) note.textContent = 'Settings changed. Refresh the sample to see their effect.';
+  });
+  document.body.addEventListener('htmx:afterSwap', function(e){
+    if(e.target && e.target.id === 'sample-body'){
+      var p = document.getElementById('foryou-sample'); if(p) p.classList.remove('stale');
+      var note = p && p.querySelector('.sample-note');
+      if(note) note.textContent = 'Sample updated with your saved settings.';
+    }
+  });
+}
 function markWeightSaved(control){
   var knob = control.closest('.knob');
   var slider = knob && knob.querySelector('input[type="range"]');
   var origin = knob && knob.querySelector('.knob-origin');
   if(slider && origin) origin.textContent = 'Saved ×' + (+slider.value).toFixed(2) + ' · just now';
 }
-// A knob change marks the sample stale (no auto-recompute); refreshing it clears the state.
-document.body.addEventListener('taste-stale', function(){
-  var p = document.getElementById('foryou-sample'); if(p) p.classList.add('stale');
-  var note = p && p.querySelector('.sample-note');
-  if(note) note.textContent = 'Settings changed. Refresh the sample to see their effect.';
-});
-document.body.addEventListener('htmx:afterSwap', function(e){
-  if(e.target && e.target.id === 'sample-body'){
-    var p = document.getElementById('foryou-sample'); if(p) p.classList.remove('stale');
-    var note = p && p.querySelector('.sample-note');
-    if(note) note.textContent = 'Sample updated with your saved settings.';
-  }
-});
 </script>
 {% endblock %}

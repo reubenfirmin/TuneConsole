@@ -1586,6 +1586,14 @@
     [
       289,
       "compact_metadata_and_relationship_history"
+    ],
+    [
+      290,
+      "query_index_cleanup"
+    ],
+    [
+      291,
+      "metadata_delivery_view_cleanup"
     ]
   ],
   "destination_statements": [
@@ -1696,7 +1704,6 @@
     "CREATE VIEW listening_days AS\nSELECT account_id,identity_key,MIN(recording_id) recording_id,day,\n       CAST(strftime('%s',day||' 12:00:00') AS REAL) day_ts,\n       MAX(CASE WHEN event_id IS NOT NULL THEN observed_at END) last_event_at,\n       MAX(observed_at) last_observed_at,\n       CASE WHEN MIN(source)=MAX(source) THEN MIN(source) ELSE 'multiple' END source\nFROM eligible_listening_evidence GROUP BY account_id,identity_key,day",
     "CREATE VIEW listening_evidence AS SELECT CASE WHEN o.capture_item_id IS NOT NULL THEN 'capture:'||o.capture_item_id\n        ELSE 'day:'||o.id END evidence_id,o.account_id,o.identity_key,o.recording_id,o.day,o.source,o.timezone,\n        o.precision,o.last_observed_at observed_at,NULL event_id,0 is_generated\n        FROM listening_observation_subjects o WHERE o.day IS NOT NULL UNION ALL SELECT 'event:'||pe.id||':'||s.value,pe.account_id,pe.identity_key,pe.recording_id,pe.day,\n        s.value,coalesce(a.listening_timezone,pe.local_timezone),'exact_timestamp',pe.played_at,pe.id,coalesce(pe.is_generated,0)\n        FROM play_event_subjects pe LEFT JOIN accounts a ON a.id=pe.account_id\n        CROSS JOIN json_each(pe.sources) s WHERE pe.day IS NOT NULL",
     "CREATE VIEW listening_observation_subjects AS\n SELECT o.*,coalesce(r.identity_key,o.unresolved_subject_key) identity_key\n FROM listening_observations o LEFT JOIN recordings r ON r.id=o.recording_id",
-    "CREATE VIEW metadata_delivery_capture_allowed AS SELECT 1 AS allowed",
     "CREATE VIEW play_event_calendar AS SELECT p.id event_id,p.day,coalesce(a.listening_timezone,p.local_timezone) timezone\n        FROM play_events p LEFT JOIN accounts a ON a.id=p.account_id WHERE p.day IS NOT NULL",
     "CREATE VIEW play_event_sources AS SELECT p.id event_id,s.value source\n        FROM play_events p JOIN json_each(p.sources) s",
     "CREATE VIEW play_event_subjects AS\n SELECT p.*,coalesce(r.identity_key,p.unresolved_subject_key) identity_key\n FROM play_events p LEFT JOIN recordings r ON r.id=p.recording_id",
@@ -1715,7 +1722,6 @@
     "CREATE VIEW taste_mode_offers AS\n        SELECT CAST(substr(s.key,19) AS INTEGER) AS epoch,\n            offer.key AS lane, offer.value->>0 AS mode_id, offer.value->>2 AS ranker,\n            offer.value->>3 AS created_at, offer.value->>1 AS legacy_mode_id\n        FROM settings s CROSS JOIN json_each(s.value) offer WHERE s.key GLOB 'taste_mode_offers:*'",
     "CREATE VIEW trend_first_play AS WITH recording_facts AS MATERIALIZED (SELECT * FROM recording_listening_summary), artist_facts AS MATERIALIZED (WITH ranked AS (\n        SELECT s.*,c.artist_id,row_number() OVER (PARTITION BY s.account_id,c.artist_id\n            ORDER BY s.first_exact_play_at IS NULL,s.first_exact_play_at,s.recording_id) position\n        FROM recording_facts s JOIN recording_listening_artists c USING(recording_id)\n    )\n    SELECT account_id,artist_id,min(first_exact_play_at) first_exact_play_at,\n        max(first_exact_day) FILTER (WHERE position=1) first_exact_day,\n        min(first_observed_day) first_observed_day,min(first_legacy_unknown_day) first_legacy_unknown_day\n    FROM ranked GROUP BY account_id,artist_id) SELECT 'track' kind,r.identity_key id_key,\n        CAST(julianday(min(s.day))-julianday('1970-01-01') AS INTEGER) first_day,\n        min(s.exact_at) first_ts,'canonical_listening' source\n        FROM (SELECT recording_id,first_exact_day day,first_exact_play_at exact_at FROM recording_facts\n            UNION ALL SELECT recording_id,first_observed_day,NULL FROM recording_facts\n            UNION ALL SELECT recording_id,first_legacy_unknown_day,NULL FROM recording_facts) s\n        JOIN main.recordings r ON r.id=s.recording_id WHERE s.day IS NOT NULL GROUP BY s.recording_id\n        UNION ALL SELECT 'artist','@artist:'||s.artist_id,\n        CAST(julianday(min(s.day))-julianday('1970-01-01') AS INTEGER),min(s.exact_at),'canonical_listening'\n        FROM (SELECT artist_id,first_exact_day day,first_exact_play_at exact_at FROM artist_facts\n            UNION ALL SELECT artist_id,first_observed_day,NULL FROM artist_facts\n            UNION ALL SELECT artist_id,first_legacy_unknown_day,NULL FROM artist_facts) s\n        WHERE s.day IS NOT NULL GROUP BY s.artist_id\n        UNION ALL SELECT 'track',identity_key,CAST(julianday(min(day))-julianday('1970-01-01') AS INTEGER),\n        min(CASE WHEN precision='exact_timestamp' THEN at END),'unresolved_listening'\n        FROM listening_activity WHERE recording_id IS NULL AND day IS NOT NULL GROUP BY identity_key",
     "CREATE VIEW unresolved_items AS SELECT id AS entry_id,title,artist,orig_title,orig_artist,album,duration_s,available,video_type,artist_browse_id,album_browse_id,thumbnail,mb_year,loudness,dynamic_complexity,popularity,gain,label FROM track_sources WHERE video_id IS NULL",
-    "CREATE INDEX idx_genre_alias_genre ON genre_alias(genre_key)",
     "CREATE INDEX idx_measurement_sample ON measurement_samples(sample_id,measurement_id)",
     "CREATE INDEX idx_recording_vibe_rank ON recording_vibes(vibe,score DESC,recording_id)",
     "CREATE INDEX idx_sample_recording ON sample_attributes(recording_id,captured_at DESC,id)",
@@ -1746,6 +1752,7 @@
     "CREATE INDEX ix_album_fingerprint ON album_provider_ids(provider,fingerprint_digest) WHERE fingerprint_digest IS NOT NULL",
     "CREATE INDEX ix_album_item_entry ON album_item_observations(entry_id,album_id)",
     "CREATE UNIQUE INDEX ix_album_item_known ON album_item_observations(album_id,entry_id,provider) WHERE entry_id IS NOT NULL",
+    "CREATE INDEX ix_album_item_observations_provider ON album_item_observations(provider)",
     "CREATE INDEX ix_album_item_recording ON album_item_observations(recording_id,album_id)",
     "CREATE INDEX ix_album_occurrence_entry ON album_occurrence_sources(entry_id,occurrence_id)",
     "CREATE INDEX ix_album_occurrence_recording ON album_track_occurrences(recording_id,tracklist_id)",
@@ -1757,6 +1764,7 @@
     "CREATE INDEX ix_album_tracklist_owner ON album_tracklists(album_id,id)",
     "CREATE INDEX ix_album_unattributed ON albums(id) WHERE unattributed_saved_source IS NOT NULL",
     "CREATE INDEX ix_albums_genre ON albums(genre_key)",
+    "CREATE INDEX ix_albums_title_nocase ON albums(title COLLATE NOCASE)",
     "CREATE INDEX ix_artist_alias ON artist_aliases(alias,artist_id)",
     "CREATE INDEX ix_artist_credit_active_observation ON artist_credit_observations(id) WHERE retired=0",
     "CREATE INDEX ix_artist_discovery_candidate ON artists(discovery_genre_key) WHERE discovery_candidate=1",
@@ -1802,6 +1810,7 @@
     "CREATE INDEX ix_genre_redirect_target ON genre_catalog(redirect_key) WHERE redirect_key IS NOT NULL",
     "CREATE INDEX ix_group_library_inputs ON prepared_recording_inputs(recording_id) WHERE library_present=1",
     "CREATE INDEX ix_group_members_group ON group_members(group_id,recording_id) WHERE group_id IS NOT NULL",
+    "CREATE INDEX ix_item_ratings_recording ON item_ratings(recording_id)",
     "CREATE INDEX ix_listening_observation_account_day ON listening_observations(account_id,day)",
     "CREATE INDEX ix_listening_observation_canonical_scope ON listening_observations(account_id,recording_id,source_day,timezone) WHERE precision='calendar_day'",
     "CREATE INDEX ix_listening_observation_capture ON listening_observations(capture_id)",
@@ -1855,6 +1864,7 @@
     "CREATE INDEX ix_rec_feedback_artist ON rec_feedback(artist_id,kind)",
     "CREATE INDEX ix_rec_feedback_key ON rec_feedback(item_key,kind)",
     "CREATE INDEX ix_rec_feedback_recent ON rec_feedback(kind,created_at DESC)",
+    "CREATE INDEX ix_rec_feedback_recording ON rec_feedback(recording_id)",
     "CREATE UNIQUE INDEX ix_rec_model_selection_runs_is_active_selection ON rec_model_selection_runs(is_active_selection) WHERE is_active_selection=1",
     "CREATE UNIQUE INDEX ix_rec_model_selection_runs_is_displayed_selection ON rec_model_selection_runs(is_displayed_selection) WHERE is_displayed_selection=1",
     "CREATE UNIQUE INDEX ix_rec_model_selection_runs_restore_requested ON rec_model_selection_runs(restore_requested) WHERE restore_requested=1",
@@ -1898,6 +1908,7 @@
     "CREATE INDEX ix_recordings_redirect_target ON recordings(redirect_recording_id) WHERE redirect_recording_id IS NOT NULL",
     "CREATE UNIQUE INDEX ix_runtime_conflict_entry ON metadata_conflicts(entry_id,field) WHERE entry_id IS NOT NULL",
     "CREATE UNIQUE INDEX ix_runtime_conflict_recording ON metadata_conflicts(recording_id,field) WHERE recording_id IS NOT NULL",
+    "CREATE INDEX ix_spotify_history_artist ON spotify_history_listens(artist_id)",
     "CREATE UNIQUE INDEX ix_taste_axis_family ON taste_axes(family_key) WHERE kind='family'",
     "CREATE UNIQUE INDEX ix_taste_axis_genre ON taste_axes(genre_key) WHERE kind='genre'",
     "CREATE UNIQUE INDEX ix_taste_axis_value ON taste_axes(kind,value) WHERE value IS NOT NULL",
@@ -1909,7 +1920,6 @@
     "CREATE INDEX ix_upload_recording_reviews ON recording_identifiers(input_video_id,id DESC)\n        WHERE scheme='musicbrainz' AND entity_type='recording' AND source='user' ",
     "CREATE INDEX ix_vibe_model_file_generation ON collection_file_writes(content_digest,file_status,CAST(owner_id AS INTEGER)) WHERE kind='vibe-model'",
     "CREATE UNIQUE INDEX ix_vibe_model_file_identity ON collection_file_writes(CAST(owner_id AS INTEGER)) WHERE kind='vibe-model'",
-    "CREATE INDEX ix_youtube_recording ON track_sources(recording_id)",
     "CREATE UNIQUE INDEX uq_action_reviewed_revision ON actions(reviewed_draft_id,reviewed_draft_revision)\n WHERE reviewed_draft_id IS NOT NULL",
     "CREATE UNIQUE INDEX uq_action_targets_claim ON action_targets(account_id,playlist_scope_id) WHERE claim_token IS NOT NULL",
     "CREATE UNIQUE INDEX uq_actions_draft_signature ON actions(draft_signature) WHERE draft_signature IS NOT NULL",

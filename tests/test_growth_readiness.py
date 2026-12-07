@@ -31,12 +31,6 @@ def measured(record_property, phase):
         record_property(phase + '_seconds', time.perf_counter() - started)
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # These SQL/preparation owners create no web application.
-    yield
-
-
 @pytest.fixture(scope='module', autouse=True)
 def worker_template_home(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:

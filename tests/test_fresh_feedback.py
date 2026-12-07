@@ -2,10 +2,8 @@
 control on its cold items (which carry a key); the other proto cards are unaffected."""
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 
 from yt_playlist.rec import home_cards, mode_surfaces as ms
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import (
     home_control_routes, home_routes_only, publish_cards, service, without_metadata_providers,
@@ -14,6 +12,7 @@ from tests.recommendation_support import publish_bundles, seed_publication_subje
 from tests.store_fixture_support import (
     bounded_consumer_schema, native_sql_calls, uncontended_file_consumer_store as store, without_query_timing,
 )
+from tests.web_support import account_client
 
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls', 'home_control_routes',
                                     'without_metadata_providers', 'native_sql_calls', 'without_query_timing')
@@ -26,10 +25,7 @@ def _pristine_current_schema():
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    return TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000.0,
-                                 background_work=False),
-                      base_url="http://127.0.0.1")
+    return account_client(store, now=1000.0, background_work=False)[0]
 
 
 def test_fresh_cold_item_is_offered_without_per_track_controls(store):

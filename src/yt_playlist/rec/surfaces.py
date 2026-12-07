@@ -12,7 +12,9 @@ from yt_playlist.util.matching import normalize
 from yt_playlist.rec import artist_variety, embedding_vectors as vectors, mix_tuning, rec_params, vector_math
 from yt_playlist.rec.content_projection import ContentProjection, project_discoveries
 from yt_playlist.rec.scoring import (axis_adjusted_scores, center_known_weights, content_taste,
-                                     discovery_facet_weight, personalized_track_components, playlist_taste,
+                                     discovery_album_facet_weights, discovery_facet_weight,
+                                     discovery_facet_weight as _scoring_discovery_facet_weight,
+                                     personalized_track_components, playlist_taste,
                                      score_with_traces)
 from yt_playlist.rec.surface_values import (ForYouItem, neighborhood_keys, wheelhouse_values,
     comfort_values, catalog_order, catalog_eligible, catalog_values, CATALOG_CONTENT_FRAC,
@@ -318,9 +320,14 @@ def cold_candidates(store, now, limit=None, *, mix_listening=None) -> list[ForYo
     suppressed = store.rec_model.suppressed_keys("for_you", now)
     muted = store.rec_model.muted_artists()
     genre_axes = store.genres.feature_axes(r.get('genre') for r in rows)
-    family_weights = {family: discovery_facet_weight(store, family, now,
-                                                   leans={} if mix_listening is not None else None)
-                      for family in {genre_axes[r['genre']][0] if r.get('genre') else None for r in rows}}
+    families = {genre_axes[r['genre']][0] if r.get('genre') else None for r in rows}
+    if discovery_facet_weight is _scoring_discovery_facet_weight:
+        family_weights = discovery_album_facet_weights(store, families, now,
+                                                       recent={} if mix_listening is not None else None)
+    else:
+        family_weights = {family: discovery_facet_weight(store, family, now,
+                                                       leans={} if mix_listening is not None else None)
+                          for family in families}
     return cold_values(rows, scores, suppressed, muted, genre_axes, family_weights,
                        rec_params.get_param(store, 'axis_weight_cap'),
                        int(rec_params.get_param(store, 'fresh_artist_cap')), limit)

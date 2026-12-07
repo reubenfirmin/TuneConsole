@@ -21,11 +21,6 @@ from yt_playlist.controllers.musical_profiles import MusicalProfiles
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Profile workers do not construct an HTTP application."""
-
-
 @pytest.fixture(scope='module')
 def profile_schema():
     with bounded_consumer_schema(()) as schema:

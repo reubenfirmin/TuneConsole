@@ -255,17 +255,15 @@ def test_staging_keeps_the_stapled_download_and_arm64_alias_identical(tmp_path, 
     assert alias.read_bytes() == download.read_bytes() if arch == "arm64" else not alias.exists()
 
 
-def test_notarization_receipts_survive_artifact_upload_and_recovery():
+def test_notarization_receipts_survive_artifact_upload():
     steps = workflow("macos")["jobs"]["build"]["steps"]
     diagnostic = next(step for step in steps if step.get("name") == "Retain Apple notarization diagnostics")
     assert diagnostic["if"] == "always() && inputs.tag != ''"
     assert "TuneConsole-macos-*.notary-log.json" in diagnostic["with"]["path"]
-    for name, job, artifact in (("macos", "build", "release-macos-"),
-                                ("prepared-candidates", "provenance", "release-recovered-platforms")):
-        uploads = [step for step in workflow(name)["jobs"][job]["steps"]
-                   if step.get("with", {}).get("name", "").startswith(artifact)]
-        assert uploads
-        assert all("macos-notarization-*.json" in step["with"]["path"] for step in uploads)
+    uploads = [step for step in steps
+               if step.get("with", {}).get("name", "").startswith("release-macos-")]
+    assert uploads
+    assert all("macos-notarization-*.json" in step["with"]["path"] for step in uploads)
 
 
 def test_publisher_rehearsal_is_trusted_isolated_and_cleans_up_after_failure():
@@ -316,15 +314,18 @@ def test_release_timing_reuses_the_selected_candidates_exact_status_on_retry():
     assert timing["if"] == "needs.candidates.outputs.release_started_at != ''"
 
 
-def test_legacy_recovery_skips_every_builder_and_uses_original_artifact_ids():
-    jobs = workflow("prepared-candidates")["jobs"]
-    for name in ("containers", "macos", "wheel"):
-        assert jobs[name]["if"] == "inputs.source-run == ''"
+def test_prepared_candidates_workflow_builds_all_platforms_without_legacy_recovery():
+    prepare = workflow("prepare-release")
+    assert set(prepare["on"]["workflow_dispatch"]["inputs"]) == {"tag"}
+    candidates_wf = workflow("prepared-candidates")
+    assert set(candidates_wf["on"]["workflow_call"]["inputs"]) == {"version", "tag", "revision"}
+    jobs = candidates_wf["jobs"]
+    for name in ("containers", "macos", "wheel", "flatpak"):
+        assert "if" not in jobs[name]
     assert jobs["flatpak"]["needs"] == "wheel"
-    assert "inputs.source-run != '' ||" in jobs["provenance"]["if"]
-    recovery = next(step for step in jobs["provenance"]["steps"] if "artifact-ids" in step.get("with", {}))
-    assert recovery["with"]["run-id"] == "${{ inputs.source-run }}"
-    assert recovery["with"]["artifact-ids"] == "${{ steps.retained.outputs.artifact_ids }}"
+    assert jobs["provenance"]["needs"] == ["wheel", "containers", "macos", "flatpak"]
+    assert all("--recover" not in step.get("run", "") and "--repair" not in step.get("run", "")
+               for step in jobs["provenance"]["steps"])
 
 
 def test_serial_shards_keep_minimum_runtime_resolution_checks_and_diagnostics(tmp_path, monkeypatch):

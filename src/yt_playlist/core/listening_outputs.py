@@ -155,6 +155,15 @@ def reference(conn, surface, key):
     return publication_files.listening_reference(conn, keys, surface, key)
 
 
+def current_references(conn):
+    """Return {(surface, key): (filename, digest, size)} for the current listening display."""
+    rows = conn.execute(
+        "SELECT f.value->>1, f.value->>2, f.value->>3, f.value->>4, f.value->>5 "
+        f"FROM {publication_files.MANIFESTS} p, json_each(p.value, '$.files') f "
+        "WHERE p.key=? AND f.type='array'", (CURRENT,)).fetchall()
+    return {(row[0], row[1]): (row[2], row[3], int(row[4])) for row in rows}
+
+
 def _file(conn, surface):
     if surface in SURFACES:
         key = ''
@@ -190,16 +199,6 @@ def publish_edition(conn, raw, now):
     chunks = {ref['key']: encoded(conn, 'listening_chunk:' + ref['key'])
               for ref in (json.loads(manifest).get('chunks', []) if manifest else [])}
     return publish(conn, prepare(chunks, manifest, raw, now))
-
-
-def publish_document(conn, surface, raw, now):
-    if surface == 'listening_edition':
-        return publish_edition(conn, raw, now)
-    if surface != 'listening_analytics':
-        raise ValueError('Listening chunks must publish with their complete manifest')
-    refs = json.loads(raw).get('chunks', [])
-    chunks = {ref['key']: encoded(conn, 'listening_chunk:' + ref['key']) for ref in refs}
-    return publish(conn, prepare(chunks, raw, encoded(conn, 'listening_edition'), now))
 
 
 def clear(conn):

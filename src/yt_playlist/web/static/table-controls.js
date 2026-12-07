@@ -1,3 +1,15 @@
+function tcSortDirection(currentKey, currentDir, key) {
+  return currentKey === key ? (currentDir === 1 ? 'ascending' : 'descending') : null;
+}
+function tcSortIndicator(currentKey, currentDir, key) {
+  const direction = tcSortDirection(currentKey, currentDir, key);
+  return direction ? 'is-' + direction : '';
+}
+function tcSortRows(container, rows, compare) {
+  const frag = document.createDocumentFragment();
+  rows.slice().sort(compare).forEach(r => frag.appendChild(r));
+  container.appendChild(frag);
+}
 function rowSort(pid, editRevision = '') {
   // Generic click-to-sort for a static-row table; reorders <tr class="srow"> by data-<key>.
   // Numeric when both values parse as numbers, else locale string compare.
@@ -74,20 +86,18 @@ function rowSort(pid, editRevision = '') {
       if (this.key === k) { this.dir = -this.dir; } else { this.key = k; this.dir = 1; }
       const tb = this.$refs.body || this.$el.closest('table')?.tBodies[0];
       if (!tb) return;
-      Array.from(tb.querySelectorAll('tr.srow'))
-        .sort((x, y) => {
-          const a = x.dataset[k] || '', b = y.dataset[k] || '';
-          const na = parseFloat(a), nb = parseFloat(b);
-          const numeric = a !== '' && b !== '' && !isNaN(na) && !isNaN(nb);
-          return (numeric ? na - nb : a.localeCompare(b)) * this.dir;
-        })
-        .forEach(r => tb.appendChild(r));
+      tcSortRows(tb, Array.from(tb.querySelectorAll('tr.srow')), (x, y) => {
+        const a = x.dataset[k] || '', b = y.dataset[k] || '';
+        const na = parseFloat(a), nb = parseFloat(b);
+        const numeric = a !== '' && b !== '' && !isNaN(na) && !isNaN(nb);
+        return (numeric ? na - nb : a.localeCompare(b)) * this.dir;
+      });
       // A manual drag-reorder only makes sense in the playlist's TRUE order. Once a column sort is
       // applied, the on-screen order isn't canonical, so persisting a single drag would scramble the
       // real order. Disable dragging until the view is reloaded back to the default order.
       if (this._sortable) this._sortable.option('disabled', this.selecting || this.key !== '');
     },
-    ind(k) { return this.key === k ? (this.dir === 1 ? 'is-ascending' : 'is-descending') : ''; },
+    ind(k) { return tcSortIndicator(this.key, this.dir, k); },
 
 
     // Only a successful read replaces results. Failed refreshes retain checked
@@ -332,7 +342,6 @@ function rowSort(pid, editRevision = '') {
         onEnd: (e) => {
           this.renumber();
           if (e.oldIndex === e.newIndex) return;
-          const rows = tb.querySelectorAll('tr.srow');
           const moved = e.item.dataset.vid;
           const next = e.item.nextElementSibling;
           const beforeVid = next && next.classList.contains('srow') ? next.dataset.vid : '';
@@ -365,12 +374,10 @@ function overlapSort() {
     apply() {
       const tbl = this.$refs.tbl;
       if (!tbl) return;
-      const rows = Array.from(tbl.querySelectorAll('tbody.ov-row'));
-      rows.sort((x, y) => {
+      tcSortRows(tbl, Array.from(tbl.querySelectorAll('tbody.ov-row')), (x, y) => {
         if (this.key === 'shared') return (+x.dataset.shared - +y.dataset.shared) * this.dir;
         return (x.dataset[this.key] || '').localeCompare(y.dataset[this.key] || '') * this.dir;
       });
-      rows.forEach(r => tbl.appendChild(r));   // re-append in order; moving keeps node state
     },
     // Anchored to a TABLE ROW (not the scroll position): hide this row + every row after it
     // in the current sort order. The control lives on each row, so the cut point is a row.
@@ -387,6 +394,6 @@ function overlapSort() {
     },
     // the "hide this + all below" pairs, for the confirm modal's htmx post (see cleanup.html)
     pairsJson() { return JSON.stringify(this._below.map(r => [r.dataset.ay, r.dataset.by])); },
-    ind(k) { return this.key === k ? (this.dir === 1 ? 'is-ascending' : 'is-descending') : ''; },
+    ind(k) { return tcSortIndicator(this.key, this.dir, k); },
   };
 }

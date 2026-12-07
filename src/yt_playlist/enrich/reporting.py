@@ -2,7 +2,6 @@
 import json
 
 from yt_playlist.core.enrichment_contract import FIELD_COLUMN
-from yt_playlist.core.enrichment_conflict_policy import current_candidates
 
 
 def genre_provenance(track, candidates, conflicts):

@@ -7,6 +7,7 @@ only where that account has not supplied an explicit rating for the upload.
 from contextlib import contextmanager
 
 from yt_playlist.core.db_revisions import keyed_reads
+from yt_playlist.repos.sql import in_placeholders
 
 
 _LIKED_MUSIC = '''SELECT p.id,scope.account_id FROM playlist_scopes scope
@@ -64,7 +65,7 @@ def liked_music_selection(store):
         scopes = tuple(row[0] for row in store.conn.execute(
             "SELECT id FROM playlist_scopes WHERE provider_playlist_id='LM' AND kind='account'"))
     with keyed_reads(store, 'playlists', scopes):
-        slots = ','.join('?' for _ in scopes)
+        slots = in_placeholders(scopes)
         likes = tuple(store.conn.execute(
             f'SELECT id,account_id FROM playlists WHERE is_current=1 AND playlist_scope_id IN ({slots})', scopes))
     with keyed_reads(store, 'playlist_items', tuple(row[0] for row in likes)):

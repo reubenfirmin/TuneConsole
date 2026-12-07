@@ -20,7 +20,7 @@ from yt_playlist.core.store import Store
 from yt_playlist.util import genre_catalog
 
 import yt_playlist.providers.genres as g
-from yt_playlist.web.app import create_app
+from tests.web_support import make_client
 
 
 @pytest.fixture(autouse=True)
@@ -92,9 +92,7 @@ def full_editor_schema():
 
 def _client(store):
     store.genres.configure_catalog()
-    # base_url is local so state-changing POSTs pass the cross-origin guard.
-    return TestClient(create_app(store, lambda: {}, now_fn=lambda: 1.0),
-                      base_url="http://127.0.0.1")
+    return make_client(store, lambda: {})
 
 
 @pytest.fixture
@@ -226,13 +224,13 @@ def test_reset_restores_defaults(store):
     assert store.genres.get_genre_whitelist() == defaults
 
 
-def test_empty_add_returns_oob_toast(_repository_client):
+def test_empty_add_rejects_without_global_toast(_repository_client):
     repository, c, _ = _repository_client
     r = c.post("/genres/add", data={"name": "   "})
     assert r.status_code == 422
     assert r.headers.get("hx-reswap") == "none"
-    assert 'hx-swap-oob="afterbegin:#toasts"' in r.text
-    assert "enter a genre name" in r.text
+    assert r.json() == {"validation": "genre_name_required"}
+    assert '#toasts' not in r.text and 'toast-err' not in r.text
     assert repository.mock_calls == []  # Validation must not reach persistence.
 
 

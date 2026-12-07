@@ -136,4 +136,3 @@ def test_native_music_play_retires_tv_and_mix_play_pauses_the_retained_iframe(
     shell = separator.join((root / (name + extension)).read_bytes() for name in scripts)
     assert loaded == {'home-shell.js': hashlib.sha256(shell).hexdigest(),
                       'tv.js': hashlib.sha256((root / 'tv.js').read_bytes()).hexdigest()}
-    page.screenshot(path='/tmp/tuneconsole-1153-installed-extension-handoff.png')

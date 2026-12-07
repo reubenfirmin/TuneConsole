@@ -86,7 +86,7 @@ class RecWorker:
                 ('mix selection', self._poll_mix_selection),
                 ('catalog grooming', self._poll_catalog_groom),
                 ('projections', self.projections.poll)):
-            self._periodic(name, target, .5, .5)
+            self._periodic(name, target, 5.0, .5)
         from yt_playlist.library.worker_composition import collection_commands
         commands = collection_commands(self)
         self._periodic('generated collection', lambda: commands.generated(True),
@@ -312,10 +312,6 @@ class RecWorker:
 
     def _schedule_projections(self, kinds):
         return self._schedule(full=False, **dict.fromkeys(kinds, True))
-
-    def trigger_analytics_refresh(self):
-        from yt_playlist.core.features import listening_charts_enabled
-        return listening_charts_enabled() and self._schedule(full=False, analytics=True)
 
     def trigger_health_refresh(self):
         self.projections.request('model_health')

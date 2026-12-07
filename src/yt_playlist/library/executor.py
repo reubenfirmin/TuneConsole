@@ -1,7 +1,7 @@
 """Planned merge/copy execution and edits of existing playlists."""
 import json
 import logging
-from collections import Counter
+from collections import Counter, deque
 from contextlib import ExitStack
 from dataclasses import dataclass, asdict
 from types import SimpleNamespace
@@ -17,7 +17,8 @@ from yt_playlist.library.playlist_mutation import (
 from yt_playlist.library.playlist_snapshot import http_status, playlist_if_present, validate_playlist, read_playlist, saved_video
 from yt_playlist.library.playlist_deletion import (
     delete_backed_up, deletion_status, pending_deletion, resume_pending_deletion, reconcile_deletion)
-from yt_playlist.library.undo_capture import capture_copy, capture_post as _capture_post
+from yt_playlist.library.undo_capture import (
+    capture_copy, capture_post as _capture_post, capture_post_snapshot as _capture_post_snapshot)
 from yt_playlist.library.playlist_writes import (
     add_items as _add_items, add_items_resilient, account_additions, AdditionOutcome,
     PlaylistAddUncertain, retain_addition_snapshot, observe_snapshot_sources)
@@ -127,6 +128,7 @@ def _remote_keys(client, provider_playlist_id):
     try:
         detail = _remote_snapshot(client, provider_playlist_id)
     except Exception:  # noqa: BLE001 - deleted playlist or ytmusicapi parse failure
+        logger.warning('Failed to read remote playlist %s', provider_playlist_id, exc_info=True)
         return None
     return {saved_video(t) for t in detail["tracks"]}
 
@@ -168,14 +170,14 @@ def _verify_and_delete(store, source_playlist_id, source_client, target_client, 
                      action_id=action_id)
     return backup_path
 
-def _reconcile(client, provider_playlist_id, desired_video_ids):
+def _reconcile(client, provider_playlist_id, desired_video_ids, *, snapshot=None):
     """Reconcile unique membership, retaining the write-constrained append order.
 
     Returns counts, the complete pre-write baseline, rejected IDs and the sequence
     constrained by those writes. A separate complete read must verify that sequence
     before it becomes Undo evidence.
     """
-    detail = _remote_snapshot(client, provider_playlist_id)
+    detail = _remote_snapshot(client, provider_playlist_id) if snapshot is None else snapshot
     tracks = [{**t, 'videoId': saved_video(t)} for t in detail['tracks']]
     from yt_playlist.library.playlist_policy import unique_reconciliation
     to_add, to_remove, retained = unique_reconciliation(tracks, desired_video_ids)
@@ -273,8 +275,10 @@ def _apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *, 
     # These stay separate from deleted-source backups: Undo restores each keeper
     # through its conflict-aware keeper step rather than creating another playlist.
     aliases = {}
+    keeper_snapshots = {}
     for pl in keepers:
         snapshot = _remote_snapshot(client_for(pl),pl.provider_playlist_id)
+        keeper_snapshots[(pl.account_id, pl.provider_playlist_id)] = snapshot
         # A stable occurrence handle ties a cached source to Music's current
         # saved source. Do not add a second copy merely because that ID changed.
         state = store.playlists.mirror_state(pl.id)
@@ -342,7 +346,8 @@ def _apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *, 
             _record()
             try:
                 added, removed, skipped, expected = _reconcile(
-                    client_for(pl), pl.provider_playlist_id, result_video_ids)
+                    client_for(pl), pl.provider_playlist_id, result_video_ids,
+                    snapshot=keeper_snapshots.get((pl.account_id, pl.provider_playlist_id)))
             except PlaylistAddUncertain as exc:
                 addition = AdditionOutcome(exc.confirmed, exc.skipped, exc)
                 summary["added"] += addition.added
@@ -358,7 +363,8 @@ def _apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *, 
             summary["removed"] += removed
             summary["skipped"] += len(skipped)
             entry = next(e for e in restored if e["ytm"] == pl.provider_playlist_id and e['identity']==pl.account_id)
-            entry["post_state"] = _capture_post(client_for(pl), pl.provider_playlist_id, expected_videos=expected)
+            entry["post_state"], post_snapshot = _capture_post_snapshot(
+                client_for(pl), pl.provider_playlist_id, expected_videos=expected)
             if entry["post_state"] is None:
                 raise ValueError("Couldn't verify the merged playlist contents. Refusing to delete any source. "
                                  "Re-sync and check again.")
@@ -372,13 +378,12 @@ def _apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *, 
                 indices = {track["videoId"]: index for index, track in enumerate(tracks)}
                 apply_playlist_permutation(client_for(pl), pl.provider_playlist_id, tracks,
                                            [indices[video] for video in desired], saved_membership=True)
-                entry["post_state"] = _capture_post(client_for(pl), pl.provider_playlist_id,
-                                                    expected_videos=desired)
+                entry["post_state"], post_snapshot = _capture_post_snapshot(
+                    client_for(pl), pl.provider_playlist_id, expected_videos=desired)
                 if entry["post_state"] is None:
                     raise ValueError("Couldn't verify the merged playlist order. Refusing to delete any source. "
                                      "Re-sync and check again.")
-            store.playlists.accept_confirmed_remote_edit(
-                pl.id, _remote_snapshot(client_for(pl), pl.provider_playlist_id))
+            store.playlists.accept_confirmed_remote_edit(pl.id, post_snapshot)
             entry['phase'] = 'failed' if skipped else 'complete'
             _record()
         if droppers:
@@ -455,14 +460,14 @@ def copy_or_move_playlist(store, playlist_id, target_account_id, source_client, 
             addition = AdditionOutcome(tuple(remote_videos) + remainder.confirmed,
                                       remainder.skipped, remainder.failure)
         else:
-            remaining = list(video_ids)
+            remaining = deque(video_ids)
             skipped = []
             for video in remote_videos:
                 while remaining and remaining[0] != video:
-                    skipped.append(remaining.pop(0))
+                    skipped.append(remaining.popleft())
                 if not remaining:
                     raise ValueError('The pending YouTube playlist has changed')
-                remaining.pop(0)
+                remaining.popleft()
             skipped.extend(remaining)
             addition = AdditionOutcome(tuple(remote_videos), tuple(skipped))
     added, skipped = addition.added, addition.skipped
@@ -598,7 +603,7 @@ def add_tracks_to_playlist(store, playlist_id, tracks, client, now, after_video_
     items = [t for t in tracks if t.get("videoId")]
     if not items:
         raise ActionInputError('playlist_tracks_required')
-    if after_video_id and after_video_id not in {t["video_id"] for t in store.charts.playlist_tracks_detail(playlist_id)}:
+    if after_video_id and store.charts.playlist_track_detail(playlist_id, after_video_id) is None:
         raise ActionInputError('playlist_song_missing')
     if not allow_version_conflict and callable(policy := getattr(store.tracks, 'version_policy', None)):
         from yt_playlist.util.version_policy import VersionSelection
@@ -611,7 +616,7 @@ def add_tracks_to_playlist(store, playlist_id, tracks, client, now, after_video_
                     prior_tracks = _remote_snapshot(client, pl.provider_playlist_id)['tracks']
                 present = {t['videoId'] for t in prior_tracks}
                 existing = store.tracks.identity_keys_for_videos(present)
-                selection = VersionSelection(policy(), existing=existing.values())
+                selection = VersionSelection(current, existing=existing.values())
                 if any(not selection.take(keys.get(video)) for video in dict.fromkeys(videos) if video not in present):
                     raise ActionInputError('version_destination_changed' if suggestion else 'version_conflict')
     handles = {}
@@ -696,18 +701,27 @@ def remove_track(store, playlist_id, video_id, client, now) -> dict:
         raise ActionInputError('playlist_missing')
     if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
         raise ActionInputError('playlist_regular_required')
-    tracks = _remote_snapshot(client, pl.provider_playlist_id)["tracks"]
+    snapshot = _remote_snapshot(client, pl.provider_playlist_id)
+    tracks = snapshot["tracks"]
     index = next((i for i, track in enumerate(tracks) if track["videoId"] == video_id), None)
     if index is None or not tracks[index].get("setVideoId"):
         raise ValueError("track not found on YouTube (already removed?)")
     expected = tracks[:index] + tracks[index + 1:]
+    verified_snapshot = None
+
+    def _read_after_remove():
+        nonlocal verified_snapshot
+        verified_snapshot = _remote_snapshot(client, pl.provider_playlist_id)
+        return verified_snapshot["tracks"]
+
     confirm_playlist_write(
         lambda: client.remove_playlist_items(pl.provider_playlist_id, [tracks[index]]),
-        lambda: _remote_snapshot(client, pl.provider_playlist_id)["tracks"],
+        _read_after_remove,
         lambda actual: same_playlist_items(actual, expected), "track removal")
     cancel_insertions(store, playlist_id, now)
-    store.playlists.accept_confirmed_remote_edit(playlist_id,
-        _remote_snapshot(client, pl.provider_playlist_id))
+    if verified_snapshot is None:
+        verified_snapshot = {**snapshot, "tracks": expected, "trackCount": len(expected)}
+    store.playlists.accept_confirmed_remote_edit(playlist_id, verified_snapshot)
     ids = store.playlists.get_playlist_track_ids(playlist_id)
     store.actions.record_action(REMOVE_TRACK,
                         json.dumps({"playlist": pl.title, "video_id": video_id}),

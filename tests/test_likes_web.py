@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.test_rating_capture import eventually
+from tests.web_support import _client
 
 
 @pytest.fixture
@@ -16,8 +17,6 @@ def live_client():
         yield lambda app: stack.enter_context(TestClient(app, base_url='http://127.0.0.1'))
 
 
-def _client(store, provider):
-    return TestClient(create_app(store, provider, now_fn=lambda: 1.0), base_url="http://127.0.0.1")
 
 
 def test_track_like_toggles_liked_music(store, live_client):

@@ -206,13 +206,6 @@
         // A local audio element dies with its document. A restored local queue
         // must offer Play, even if the old tab closed while it was sounding.
         this.#pauseRequested = entry.source === 'local' || saved.pauseRequested === true;
-        if (entry.source === 'local' && this.#current.continuationPending && !this.#pauseRequested) {
-          const current = this.#current;
-          setTimeout(() => {
-            if (this.#current === current && !this.#pauseRequested)
-              void this.#whileOwned(() => this.#advance(current, true));
-          }, 1500);
-        }
       } catch (error) {
         console.debug('Could not restore the playback queue', error);
       }
@@ -1132,7 +1125,7 @@
       const next = this.#current = {entry: this.#entries[index], index, paused: false,
         position: Number.isFinite(playing.position) ? playing.position : 0, continuation: true};
       this.#pauseRequested = false;
-      this.#adoptYouTube(next, playing.playback_id, performance.now(), observation);
+      this.#adoptYouTube(next, playing.playback_id, performance.now());
       this.#publish();
       return true;
     }
@@ -1593,7 +1586,15 @@
         }
         // A throttled tab or lost bridge can resume without restarting audio.
         // Missing telemetry alone never advances the queue or changes playback.
-        if (!ended) interval = setTimeout(watch, 150);
+        // Poll briskly near track end or uncertain state; relax mid-song.
+        const current = observation?.playing;
+        let delay = 150;
+        if (!uncertain && current && current.paused === false &&
+            typeof current.duration === 'number' && current.duration > 0 &&
+            typeof current.position === 'number' && current.duration - current.position > 10) {
+          delay = 500;
+        }
+        if (!ended) interval = setTimeout(watch, delay);
       };
       void watch();
     }

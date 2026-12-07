@@ -53,7 +53,8 @@ def test_advancing_dislike_releases_http_and_writer_without_native_completion(
             assert response.json() == {'ok': True, 'recording_id': recording, 'status': 'DISLIKE'}
             assert entered.wait(5)
             assert frames == [{'type': 'rate', 'action': 'dislike', 'videoId': 'rated-song',
-                               'likeStatus': 'DISLIKE', 'brandId': 'brand', 'skip': True}]
+                               'likeStatus': 'DISLIKE', 'brandId': 'brand', 'skip': True,
+                               'playlist': 'PL-saved', 'queueIndex': 3}]
             assert provider.rated == [('rated-song', 'DISLIKE')]
             assert store.tracks.recording_rating_status(recording) == 'DISLIKE'
             assert store.tracks.item_rating(account, 'rated-song')['status'] == 'DISLIKE'

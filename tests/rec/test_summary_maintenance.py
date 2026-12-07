@@ -23,11 +23,6 @@ from yt_playlist.rec import actions, maintenance
 from yt_playlist.rec.rec_worker import RecWorker
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """The focused FastAPI route has no application background lifecycle."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     # Summary maintenance consumes an installed schema. Admission validation

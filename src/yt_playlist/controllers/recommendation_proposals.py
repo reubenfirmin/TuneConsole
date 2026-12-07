@@ -1,13 +1,20 @@
 """Prepared recommendation documents and their serving projections."""
+from collections import OrderedDict
 from contextlib import contextmanager
 import hashlib
 import json
+import os
+import threading
 
 from yt_playlist.core import clicked_pool_policy, home_outputs, json_cache, listening_outputs, recommendation_reports as reports
 from yt_playlist.repos import album_note_outputs
 from yt_playlist.core.proposal_codec import encode_proposals
 from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.repos.recommendation_work import finite
+
+_REPORT_CACHE_LOCK = threading.Lock()
+_REPORT_CACHE = OrderedDict()
+_REPORT_CACHE_MAX = 16
 
 
 def _retired_surface(surface):
@@ -85,13 +92,35 @@ class RecommendationProposals:
             parts = manifest['parts']
             if [part['chunk_key'] for part in parts] != list(map(str, range(manifest['part_count']))):
                 raise ValueError('Incomplete recommendation report')
+            cache_key = None
+            try:
+                stat_key = tuple(
+                    (part['chunk_key'], part['filename'], st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                    for part in parts for st in (os.stat(part['filename']),)
+                )
+                cache_key = (surface, manifest['content_digest'], manifest['total_bytes'], stat_key)
+            except OSError:
+                cache_key = None
+            if cache_key is not None:
+                with _REPORT_CACHE_LOCK:
+                    cached = _REPORT_CACHE.get(cache_key)
+                    if cached is not None:
+                        _REPORT_CACHE.move_to_end(cache_key)
+                        return cached
             try:
                 raw = ''.join(self.files.read(part, surface=surface, chunk_key=part['chunk_key']) for part in parts)
             except (OSError, ValueError):
                 return None
-            if (len(raw.encode()) != manifest['total_bytes'] or
-                    hashlib.sha256(raw.encode()).hexdigest() != manifest['content_digest']):
+            encoded_raw = raw.encode()
+            if (len(encoded_raw) != manifest['total_bytes'] or
+                    hashlib.sha256(encoded_raw).hexdigest() != manifest['content_digest']):
                 raise ValueError('Report differs from its publication digest')
+            if cache_key is not None:
+                with _REPORT_CACHE_LOCK:
+                    _REPORT_CACHE[cache_key] = raw
+                    _REPORT_CACHE.move_to_end(cache_key)
+                    while len(_REPORT_CACHE) > _REPORT_CACHE_MAX:
+                        _REPORT_CACHE.popitem(last=False)
             return raw
 
     def get_proposals(self, surface):

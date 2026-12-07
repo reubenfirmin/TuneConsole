@@ -46,6 +46,12 @@ class Settings:
                     return default
         return self.repository.get_setting(key, default)
 
+    def get_settings(self, keys):
+        names = tuple(keys)
+        if any(workflow_settings.owns(key) or key in FILE_SETTINGS for key in names):
+            return {key: self.get_setting(key) for key in names}
+        return self.repository.get_settings(names)
+
     def _write(self, values, writer):
         selected = {key: raw for key, raw in values.items() if key in outputs.KEYS}
         import_job = spotify_job_state.KEY in values

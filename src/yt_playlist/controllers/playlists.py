@@ -125,12 +125,14 @@ class Playlists:
         projected = self._mirror_projection(state)
         attempt = json.loads(state['mirror_attempt']) if state['mirror_attempt'] else None
         if not baseline:
-            # A just-created seed playlist is addressable by the ID its create
-            # call returned. Its creation already contained these exact songs,
-            # so no readback is needed before the first navigation uses it.
-            created = attempt.get('videos') if attempt and attempt.get('kind') == 'create' else None
-            if created and [item['video_id'] for item in projected[:len(created)]] == created:
-                for index, item in enumerate(projected[:len(created)]):
+            # A just-created seed playlist (or one whose observed prefix already
+            # matched before later songs finished appending) is addressable by
+            # the ID its create call returned, with no readback wait.
+            confirmed_prefix = (attempt.get('videos') if attempt and attempt.get('kind') == 'create'
+                                else attempt.get('observed') if attempt and attempt.get('kind') == 'update'
+                                else None)
+            if confirmed_prefix and [item['video_id'] for item in projected[:len(confirmed_prefix)]] == confirmed_prefix:
+                for index, item in enumerate(projected[:len(confirmed_prefix)]):
                     if item['local_id'] == occurrence_id and item['video_id'] == video_id:
                         return {'provider_id': state['provider_playlist_id'], 'index': index}
             return None
@@ -279,7 +281,7 @@ class Playlists:
         return matches[0] if matches else None
 
     def reconcile_mirror(self, playlist_id, clients, *, observe_only=False,
-                         movable_video_ids=None):
+                         movable_video_ids=None, defer_uncertain=False):
         """Read remote state before any write; one playlist is one bounded worker unit."""
         with self._mirror_locks[playlist_id]:
             # A handoff can admit a newer local edit while this mirror awaits
@@ -291,7 +293,8 @@ class Playlists:
             self._mirroring.add(playlist_id)
         try:
             return self._reconcile_mirror(playlist_id, clients, observe_only=observe_only,
-                                          movable_video_ids=movable_video_ids)
+                                          movable_video_ids=movable_video_ids,
+                                          defer_uncertain=defer_uncertain)
         finally:
             with self._mirror_locks[playlist_id]:
                 self._mirroring.remove(playlist_id)
@@ -443,7 +446,7 @@ class Playlists:
             'account_id', 'provider_playlist_id', 'local_revision', 'mirror_attempt', 'mirror_baseline'))
 
     def _reconcile_mirror(self, playlist_id, clients, *, observe_only=False,
-                          movable_video_ids=None):
+                          movable_video_ids=None, defer_uncertain=False):
         state = self.repository.mirror_state(playlist_id)
         if state is None:
             return 'missing'
@@ -466,7 +469,20 @@ class Playlists:
         if remote_id is not None:
             # An unfinished deletion belongs to its existing recovery action.
             # The mirror worker must not recreate or modify that same copy.
-            self.require_known_remote(account, remote_id)
+            try:
+                self.require_known_remote(account, remote_id)
+            except ValueError as exc:
+                from yt_playlist.controllers.actions import UncertainRemoteOutcomeError
+                if not defer_uncertain or (
+                    not isinstance(exc, UncertainRemoteOutcomeError)
+                    and 'prior remote outcome is unknown' not in str(exc)
+                ):
+                    raise
+                logger.info(
+                    'Playlist mirror deferred pending remote recovery: playlist=%s account=%s remote=%s action=%s',
+                    playlist_id, account, remote_id, getattr(exc, 'action_id', None),
+                )
+                return 'pending_recovery'
         if remote_id is None:
             if attempt is not None:
                 if attempt.get('kind') not in ('create', 'radio_launch'):
@@ -1133,10 +1149,16 @@ class Playlists:
 
     @finalizer
     def set_song_liked(self, account_id, video_id, on):
+        self.set_songs_liked(account_id, {video_id: on})
+
+    @finalizer
+    def set_songs_liked(self, account_id, updates):
+        if not updates:
+            return
         with self.guard():
-            playlist = self.repository.liked_membership_target(account_id, 'LM', video_id)
-            if playlist is not None:
-                self.repository.set_liked_membership(playlist, video_id, on)
+            lm_id = self.repository.liked_membership_playlist(account_id, 'LM')
+            if lm_id is not None:
+                self.repository.set_liked_memberships(lm_id, updates, require_library=True)
 
     def playlist_reference(self, ytm, account_id=None):
         return self.repository.playlist_reference(ytm, account_id)
@@ -1151,6 +1173,9 @@ class Playlists:
 
     def is_quarantined_playlist(self, ytm, *, account_id=None):
         return self.repository.is_quarantined_playlist(ytm, account_id=account_id)
+
+    def quarantined_playlist_scope_ids(self):
+        return self.repository.quarantined_playlist_scope_ids()
 
     @finalizer
     def upsert_playlist(self, account_id, provider_playlist_id, title, track_count, content_hash, now,
@@ -1221,6 +1246,9 @@ class Playlists:
 
     def get_playlist_track_keys(self, playlist_id):
         return self.repository.get_playlist_track_keys(playlist_id)
+
+    def get_playlists_track_keys(self, playlist_ids):
+        return self.repository.get_playlists_track_keys(playlist_ids)
 
     def get_playlist_tracks_with_meta(self, playlist_id):
         return self.repository.get_playlist_tracks_with_meta(playlist_id)

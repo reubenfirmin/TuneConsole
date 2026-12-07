@@ -4,10 +4,9 @@ import re
 from urllib.parse import urlsplit
 from yt_playlist.core.provider_queries import recording_mbid as mbid
 
-from yt_playlist.integrations.base import AccessState
 from yt_playlist.integrations.wikidata import WikidataIAO, MAX_ROWS, entity_id
 from yt_playlist.providers import descriptive_tags, genres, musicbrainz
-from yt_playlist.providers.base import EnrichmentResult
+from yt_playlist.providers.base import EnrichmentResult, IAOProvider
 from yt_playlist.repos.metadata_observations import MetadataObservation
 from yt_playlist.util.matching import is_remix, recording_title
 
@@ -16,16 +15,8 @@ _iao = WikidataIAO()
 logger = logging.getLogger(__name__)
 
 
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
-
-
-def available(store=None):
-    return True
-
-
-def tripped():
-    return not _iao.availability().ready(_iao.now())
+_provider = IAOProvider(lambda: _iao)
+access, available, tripped = _provider.access, _provider.available, _provider.tripped
 
 
 def linked_entity(value):

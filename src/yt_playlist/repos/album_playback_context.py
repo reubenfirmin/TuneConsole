@@ -5,6 +5,7 @@ from sqlite3 import IntegrityError
 from yt_playlist.core import collection_recovery, entity_names
 from yt_playlist.repos import album_catalog as albums, playlist_scopes
 from yt_playlist.core.playback_context_policy import pending_album
+from yt_playlist.repos.sql import in_placeholders
 
 
 COLUMNS = ('playback_account_id', 'playback_source_browse_id', 'playback_playlist_scope_id',
@@ -65,7 +66,7 @@ def _clear(conn):
 
 
 def _set(conn, album, values):
-    placeholders = ','.join('?' for _ in COLUMNS)
+    placeholders = in_placeholders(COLUMNS)
     result = conn.execute(f'UPDATE albums SET ({_COLUMN_LIST})=({placeholders}) WHERE id=?', (*values, album))
     if not result.rowcount:
         raise IntegrityError('Pending playback requires an existing album')

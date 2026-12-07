@@ -25,17 +25,9 @@ from yt_playlist.util.matching import identity_key
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # Model-selection cases do not create an app or a sync worker.
-    # Avoid importing the entire web application for an unused global fixture.
-    pass
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture
@@ -717,3 +709,78 @@ def test_new_product_trials_are_rejected_and_daily_comparison_runs(library):
     result = complete(library)
     assert result['kind'] == 'daily' and result['holdout_days'] == 30
     assert store.model_selection.selection_run(result['id'])['kind'] == 'daily'
+
+
+@pytest.mark.parametrize('retain_incumbent', [False, True])
+def test_intervening_metadata_and_listen_during_final_fit_publish_completed_selection(
+        library, monkeypatch, retain_incumbent):
+    store, now, account = library['store'], library['now'], library['account']
+    if retain_incumbent:
+        orig_eval = daily._evaluate
+
+        def tie_predictions(setup, captured):
+            value = orig_eval(setup, captured)
+            value['predictions'] = library['keys'][120:140]
+            return value
+
+        monkeypatch.setattr(daily, '_evaluate', tie_predictions)
+    daily.maintain(store, now)
+    daily.maintain(store, now + 5)
+    original = daily.training.build_vectors_from_baskets
+    track_id = store.tracks.track_ids_for_videos(['41'])['41']
+    before_rev = store.rec_refresh.revision()
+    intervened = []
+
+    def fit_with_evidence(*args, **kwargs):
+        result = original(*args, **kwargs)
+        store.tracks.set_track_year(track_id, '2001')
+        store.history.record_play_event(account, library['keys'][41], '41', now + 12)
+        intervened.append(kwargs['dim'])
+        return result
+
+    monkeypatch.setattr(daily.training, 'build_vectors_from_baskets', fit_with_evidence)
+    result = daily.maintain(store, now + 10)
+    expected_dim = 2 if retain_incumbent else 3
+    assert intervened == [expected_dim]
+    assert result['status'] == ('retained' if retain_incumbent else 'applied')
+    assert result['published_vectors'] is True
+    assert store.settings.get_setting('rec_dim') == str(expected_dim)
+    assert len(store.rec_model.get_rec_vectors()) == len(library['keys'])
+    assert store.rec_refresh.has_pending_changes()
+    assert store.rec_refresh.revision() != before_rev
+
+
+@pytest.mark.parametrize('guard_case', ['setup', 'restore', 'basis'])
+def test_concrete_configuration_or_basis_change_during_final_fit_prevents_publication(
+        library, monkeypatch, guard_case):
+    store, now = library['store'], library['now']
+    restore_run_id = None
+    if guard_case == 'restore':
+        setup = {'method': 'svd', 'dim': 2}
+        prior = dict(status='applied', ran_at=now - daily.DAY, previous=setup, selected=setup, grid=[])
+        restore_run_id = store.model_selection.start_selection(prior['ran_at'], prior)
+        store.model_selection.save_selection(restore_run_id, prior, rows=library['original'])
+    daily.maintain(store, now)
+    daily.maintain(store, now + 5)
+    original = daily.training.build_vectors_from_baskets
+
+    def fit_with_conflict(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if guard_case == 'setup':
+            store.settings.set_setting('rec_dim', '4')
+        elif guard_case == 'restore':
+            store.settings.set_setting('rec_selection_restore', str(restore_run_id))
+        else:
+            store.rec_model.replace_rec_vectors(list(library['original']))
+        return result
+
+    monkeypatch.setattr(daily.training, 'build_vectors_from_baskets', fit_with_conflict)
+    result = daily.maintain(store, now + 10)
+    assert result['status'] == 'failed'
+    if guard_case == 'setup':
+        assert store.settings.get_setting('rec_dim') == '4'
+    else:
+        assert store.settings.get_setting('rec_dim') == '2'
+    if guard_case != 'restore':
+        assert not store.settings.get_setting('rec_selection_active_run')
+    assert dict(store.rec_model.get_rec_vectors()) == dict(library['original'])

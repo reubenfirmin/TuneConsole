@@ -17,11 +17,6 @@ from yt_playlist.library import listening_composition
 from yt_playlist.web import radio_recording_playback, radio_session
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Only the app's explicitly requested On Air work is under test."""
-
-
 @pytest.fixture(scope='module')
 def now_schema():
     # NOW consumes two published track groups. Taxonomy and startup have their own

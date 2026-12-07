@@ -16,14 +16,6 @@ def attempt_status(fields, retry):
     return 'retry' if retry else 'found' if has_suggestions(fields) else 'no_match'
 
 
-def attempt_replayed(previous, status):
-    if previous is None:
-        return False
-    if previous['status'] != status:
-        raise IntegrityError('A provider attempt replay cannot change its outcome')
-    return True
-
-
 def stale_attempt(previous, prior, captured, run_id, now):
     return previous is not None and (now <= previous['at'] or captured.at <= previous['at']
                                     or bool(run_id) and prior.get('run_id') == run_id)

@@ -93,6 +93,14 @@ def test_playlist_tracks_detail_marks_liked(store):
     assert by_title["Alpha"]["plays"] == 2
 
 
+def test_playlist_track_detail_matches_full_playlist_tracks_detail(store):
+    _, pl = _seed(store)
+    full = store.charts.playlist_tracks_detail(pl)
+    for idx, expected in enumerate(full, 1):
+        assert store.charts.playlist_track_detail(pl, expected["video_id"]) == (idx, expected)
+    assert store.charts.playlist_track_detail(pl, "missing-video") is None
+
+
 def test_track_plays_include_generated_repeats_without_double_counting_history_days(store):
     account, playlist = _seed(store)
     model_counts = store.history.listening_day_counts()

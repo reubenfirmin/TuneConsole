@@ -16,6 +16,7 @@ hand-setting them only degrades quality, so they stay managed by Auto-tune.
 from dataclasses import dataclass
 from yt_playlist.core.recommendation_settings import LANES, LANE_NAMES, MAX_TRACK_MINUTES
 from yt_playlist.core.taste_settings import CHECKPOINT as CHECKPOINT_SETTING
+from yt_playlist.rec.vector_math import clamp
 
 SETTING_PREFIX = "rec_param:"
 
@@ -364,7 +365,7 @@ DISCOVERY_TRANSIENT_DAMP = 0.5
 
 
 def _clamp(spec, value):
-    v = max(spec.min, min(spec.max, float(value)))
+    v = clamp(float(value), spec.min, spec.max)
     return int(round(v)) if spec.integer else v
 
 

@@ -222,6 +222,8 @@ function onboardingArrival(artistsRequired = false) {
         } else this.refreshArrival();
       };
       window.addEventListener('app-page-leaving', this._onLeave);
+      this._onVisibility = () => { if (!document.hidden && !window.setupStatus) this.refreshArrival(); };
+      document.addEventListener('visibilitychange', this._onVisibility);
       window.addEventListener('pagehide', this._onHide);
       window.addEventListener('pageshow', this._onShow);
       // Confirmation cues the player immediately. The welcome changes only
@@ -272,6 +274,7 @@ function onboardingArrival(artistsRequired = false) {
       window.removeEventListener('app-page-leaving', this._onLeave);
       window.removeEventListener('pagehide', this._onHide);
       window.removeEventListener('pageshow', this._onShow);
+      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
       window.removeEventListener('setup-status', this._onSetup);
       this.$el.removeEventListener('htmx:afterSwap', this._onStarter);
       this.$el.removeEventListener('artist-stage', this._onStarter);
@@ -318,6 +321,7 @@ function homeStatus() {
       window.removeEventListener('app-page-leaving', this._onLeave);
       window.removeEventListener('pagehide', this._onHide);
       window.removeEventListener('pageshow', this._onShow);
+      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
     },
     applyBridgeStatus(data) {
       if (this._disposed) return;
@@ -336,7 +340,7 @@ function homeStatus() {
       window.playbackStatus.start();
       if (window.playbackStatus.snapshot) this.applyBridgeStatus(window.playbackStatus.snapshot);
       // Watch completion without surfacing routine background retries as user actions.
-      const scan = () => { if (this._disposed || this._suspended) return;
+      const scan = () => { if (this._disposed || this._suspended || document.hidden) return;
         if (this._refreshPending) this.refreshOffers();
         if (this.running) {
           if (!this._stream) this.checkJob(this._job);
@@ -367,6 +371,8 @@ function homeStatus() {
         scan();
         this._scan = setInterval(scan, 3000);
       };
+      this._onVisibility = () => { if (!document.hidden) scan(); };
+      document.addEventListener('visibilitychange', this._onVisibility);
       window.addEventListener('pagehide', this._onHide);
       window.addEventListener('pageshow', this._onShow);
     },

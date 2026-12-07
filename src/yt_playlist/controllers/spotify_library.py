@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import zipfile
-from collections import Counter
+from collections import Counter, defaultdict
 from yt_playlist.library.playlist_snapshot import http_status, validate_playlist
 from yt_playlist.util.matching import fuzzy_ratio, identity_key, normalize, track_artist
 from yt_playlist.util.retry import with_retry
@@ -107,30 +107,41 @@ def load_spotify_library(raw) -> dict:
         raise SpotifyLibraryFormatError("the Spotify library export is unreasonably large")
 
     playlists, albums = [], []
-    for member in members:
-        payload = _json(archive.read(member), member.filename)
-        for p in payload.get("playlists") or []:
-            if not isinstance(p, dict) or not (p.get("name") or "").strip():
-                continue
-            tracks = []
-            for item in p.get("items") or []:
-                parsed = _track(item) if isinstance(item, dict) else None
-                if parsed:
-                    tracks.append(parsed)
-            playlists.append({"name": p["name"].strip(), "description": p.get("description") or "",
-                              "tracks": tracks})
-        for a in payload.get("albums") or []:
-            if not isinstance(a, dict):
-                continue
-            title = (a.get("album") or a.get("albumName") or a.get("name") or "").strip()
-            artist = (a.get("artist") or a.get("artistName") or "").strip()
-            uri = (a.get("uri") or a.get("albumUri") or "").strip()
-            if title and artist:
-                album = {"title": title, "artist": artist, "uri": uri}
-                year = str(a.get("releaseDate") or a.get("year") or "")[:4]
-                if len(year) == 4 and year.isdecimal():
-                    album["year"] = year
-                albums.append(album)
+    total_bytes = 0
+    try:
+        with archive:
+            for member in members:
+                remaining = _TOTAL_CAP - total_bytes
+                with archive.open(member) as stream:
+                    raw_member = stream.read(min(_MEMBER_CAP, remaining) + 1)
+                if len(raw_member) > _MEMBER_CAP or total_bytes + len(raw_member) > _TOTAL_CAP:
+                    raise SpotifyLibraryFormatError("the Spotify library export is unreasonably large")
+                total_bytes += len(raw_member)
+                payload = _json(raw_member, member.filename)
+                for p in payload.get("playlists") or []:
+                    if not isinstance(p, dict) or not (p.get("name") or "").strip():
+                        continue
+                    tracks = []
+                    for item in p.get("items") or []:
+                        parsed = _track(item) if isinstance(item, dict) else None
+                        if parsed:
+                            tracks.append(parsed)
+                    playlists.append({"name": p["name"].strip(), "description": p.get("description") or "",
+                                      "tracks": tracks})
+                for a in payload.get("albums") or []:
+                    if not isinstance(a, dict):
+                        continue
+                    title = (a.get("album") or a.get("albumName") or a.get("name") or "").strip()
+                    artist = (a.get("artist") or a.get("artistName") or "").strip()
+                    uri = (a.get("uri") or a.get("albumUri") or "").strip()
+                    if title and artist:
+                        album = {"title": title, "artist": artist, "uri": uri}
+                        year = str(a.get("releaseDate") or a.get("year") or "")[:4]
+                        if len(year) == 4 and year.isdecimal():
+                            album["year"] = year
+                        albums.append(album)
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError) as exc:
+        raise SpotifyLibraryFormatError("the zip could not be read") from exc
     return {"playlists": playlists, "albums": albums}
 
 
@@ -244,7 +255,7 @@ def prepare_spotify_library(parsed, client, *, store=None, account_id=None):
     if store is not None and account_id is not None:
         store.retain_sources(account_id, [dict(row['source'], spotify_uri=row['source']['uri'])
             for playlist in playlists for row in playlist['resolution'] if row['source'].get('uri')])
-    state = _album_state(store, account_id) if store is not None else (set(), set(), set())
+    state = _album_state(store, account_id) if store is not None else (set(), set(), defaultdict(list))
     albums = []
     for source in parsed["albums"]:
         reason = _album_skip_reason(source, *state)
@@ -386,7 +397,7 @@ def _album_artist(artist):
 
 def find_album_candidates(client, row, limit=5):
     """Try the supplied description, then quoted/credit alternatives as needed."""
-    results, failures = {}, []
+    scored, failures = {}, []
     names = dict.fromkeys((row['artist'], *sorted(_album_artist(row['artist']))))
     queries = dict.fromkeys(query for artist in names for query in
                             (f"{row['title']} {artist}", f'"{row["title"]}" {artist}'))
@@ -398,14 +409,17 @@ def find_album_candidates(client, row, limit=5):
         except Exception as exc:
             failures.append(exc)
             continue
-        results.update((item['browseId'], item) for item in found
-                       if isinstance(item, dict) and item.get('browseId'))
-        ranked = album_candidates(results.values(), row, limit=None)
-        if any(candidate['confident'] for candidate in ranked):
-            return ranked[:limit]
+        batch = [item for item in found if isinstance(item, dict) and item.get('browseId')]
+        if not batch:
+            continue
+        batch_ranked = album_candidates(batch, row, limit=None)
+        for candidate in batch_ranked:
+            scored[candidate['browse_id']] = candidate
+        if any(candidate['confident'] for candidate in batch_ranked):
+            return sorted(scored.values(), key=lambda candidate: -candidate['score'])[:limit]
     if failures:
         raise failures[-1]
-    return album_candidates(results.values(), row, limit)
+    return sorted(scored.values(), key=lambda candidate: -candidate['score'])[:limit]
 
 
 def album_candidates(results, row, limit=5):
@@ -452,16 +466,28 @@ def _album_fingerprint(source):
 def _album_state(store, account_id):
     saved = {(recording_matching.text_key(a.get("title")), recording_matching.text_key(a.get("artist")))
              for a in store.collection.get_saved_albums(account_id=account_id)}
-    editions = {(_album_title(title, artist), _album_artist(artist)) for title, artist in saved}
+    editions = defaultdict(list)
+    for title, artist in saved:
+        editions[_album_title(title, artist)].append(_album_artist(artist))
     return _load_state(store, f"{_ALBUM_STATE}:{account_id}"), saved, editions
 
 
-def _album_skip_reason(source, markers, saved, editions):
-    if _album_fingerprint(source) in markers:
+def _album_skip_reason(source, markers, saved, editions, *, fingerprint=None, edition_key=None):
+    if (fingerprint if fingerprint is not None else _album_fingerprint(source)) in markers:
         return "previously_imported"
-    wanted = _album_artist(source['artist'])
-    if any(title == _album_title(source['title'], source['artist']) and wanted and artists
-           and (wanted <= artists or artists <= wanted) for title, artists in editions):
+    if edition_key is not None:
+        wanted_title, wanted = edition_key
+    else:
+        wanted_title = _album_title(source['title'], source['artist'])
+        wanted = _album_artist(source['artist'])
+    if not wanted:
+        return None
+    if isinstance(editions, dict):
+        candidates = editions.get(wanted_title, ())
+        if any(artists and (wanted <= artists or artists <= wanted) for artists in candidates):
+            return "already_in_library"
+    elif any(title == wanted_title and artists and (wanted <= artists or artists <= wanted)
+             for title, artists in editions):
         return "already_in_library"
     return None
 
@@ -762,44 +788,56 @@ def import_spotify_library(store, raw, client, account_id, now, *, prepared=None
             comparisons[('import', fingerprint)] = (source_name, playlist['tracks'])
 
     album_state, saved, saved_editions = _album_state(store, account_id)
-    for source in parsed["albums"]:
-        key = (recording_matching.text_key(source["title"]), recording_matching.text_key(source["artist"]))
-        edition_key = (_album_title(source["title"], source['artist']), _album_artist(source["artist"]))
-        fingerprint = _album_fingerprint(source)
-        source_detail = {"title": source["title"], "artist": source["artist"],
-                         "source_uri": source["uri"],
-                         "spotify_url": _spotify_url(source["uri"], "album")}
-        resolution = source["resolution"]
-        reason = _album_skip_reason(source, album_state, saved, saved_editions)
-        if reason:
-            report["albums_skipped"] += 1
+    unsaved_markers = 0
+    try:
+        for source in parsed["albums"]:
+            source_detail = {"title": source["title"], "artist": source["artist"],
+                             "source_uri": source["uri"],
+                             "spotify_url": _spotify_url(source["uri"], "album")}
+            resolution = source["resolution"]
+            if resolution.get("status") == "skipped":
+                reason = resolution.get("reason")
+            else:
+                edition_key = (_album_title(source["title"], source['artist']), _album_artist(source["artist"]))
+                fingerprint = _album_fingerprint(source)
+                reason = _album_skip_reason(source, album_state, saved, saved_editions,
+                                            fingerprint=fingerprint, edition_key=edition_key)
+            if reason:
+                report["albums_skipped"] += 1
+                report["details"]["albums"].append({
+                    **source_detail, "status": "skipped",
+                    "reason": reason})
+                continue
+            match, candidates = resolution["match"], resolution["candidates"]
+            if not match:
+                report["albums_unmatched"] += 1
+                report["details"]["albums"].append({
+                    **source_detail, "status": "unmatched", "candidates": candidates,
+                    "reason": {"ambiguous": "ambiguous", "lookup_failed": "lookup_or_save_failed"}.get(
+                        resolution["status"], "no_confident_match")})
+                continue
+            try:
+                _save_album(store, client, match, account_id)
+            except Exception:  # an optional album must not hide completed playlist results
+                logger.exception("Spotify saved-album transfer failed")
+                report["albums_unmatched"] += 1
+                report["details"]["albums"].append({
+                    **source_detail, "status": "unmatched", "reason": "lookup_or_save_failed",
+                    "candidates": candidates})
+                continue
+            key = (recording_matching.text_key(source["title"]), recording_matching.text_key(source["artist"]))
+            saved.add(key)
+            saved_editions[edition_key[0]].append(edition_key[1])
+            album_state.add(fingerprint)
+            unsaved_markers += 1
+            if unsaved_markers >= 25:
+                _save_state(store, album_state_key, album_state)
+                unsaved_markers = 0
+            report["albums_imported"] += 1
             report["details"]["albums"].append({
-                **source_detail, "status": "skipped",
-                "reason": reason})
-            continue
-        match, candidates = resolution["match"], resolution["candidates"]
-        if not match:
-            report["albums_unmatched"] += 1
-            report["details"]["albums"].append({
-                **source_detail, "status": "unmatched", "candidates": candidates,
-                "reason": {"ambiguous": "ambiguous", "lookup_failed": "lookup_or_save_failed"}.get(
-                    resolution["status"], "no_confident_match")})
-            continue
-        try:
-            _save_album(store, client, match, account_id)
-        except Exception:  # an optional album must not hide completed playlist results
-            logger.exception("Spotify saved-album transfer failed")
-            report["albums_unmatched"] += 1
-            report["details"]["albums"].append({
-                **source_detail, "status": "unmatched", "reason": "lookup_or_save_failed",
-                "candidates": candidates})
-            continue
-        saved.add(key)
-        saved_editions.add(edition_key)
-        album_state.add(fingerprint)
-        _save_state(store, album_state_key, album_state)
-        report["albums_imported"] += 1
-        report["details"]["albums"].append({
-            **source_detail, "status": "imported",
-            "reason": "saved", "browse_id": match["browse_id"]})
+                **source_detail, "status": "imported",
+                "reason": "saved", "browse_id": match["browse_id"]})
+    finally:
+        if unsaved_markers:
+            _save_state(store, album_state_key, album_state)
     return report

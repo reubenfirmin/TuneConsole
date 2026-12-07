@@ -14,6 +14,7 @@ from yt_playlist.core.metadata_file_contract import owner_key
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos import profile_file_references, profile_file_writes
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 MAX_MASKED_SOURCE_LINKS = 4096
 _PREPARED_LIBRARY = f'''WITH library AS ({RECORDINGS_SQL}), subjects AS MATERIALIZED (
@@ -127,43 +128,75 @@ class MusicalProfilesRepo(Repo):
         result = {}
         with ExitStack() as guards:
             guards.enter_context(keyed_reads(self._store, 'recordings', keys))
+            unique_keys = list(dict.fromkeys(keys))
+            ids = {}
+            for batch in chunked(unique_keys):
+                marks = in_placeholders(batch)
+                ids.update(self.conn.execute(
+                    f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({marks})', batch))
+            present_rids = list(dict.fromkeys(ids.values()))
+            entries_by_rid = {rid: [] for rid in present_rids}
+            choices_by_entry = {}
+            if present_rids:
+                guards.enter_context(keyed_reads(self._store, 'rec_musical_links', present_rids))
+                guards.enter_context(keyed_reads(self._store, 'track_sources', present_rids))
+                all_entries = []
+                for batch in chunked(present_rids):
+                    marks = in_placeholders(batch)
+                    for rid, entry_id in self.conn.execute(
+                            f'SELECT recording_id,id FROM track_sources WHERE recording_id IN ({marks})', batch):
+                        entries_by_rid[rid].append(entry_id)
+                        all_entries.append(entry_id)
+                if all_entries:
+                    guards.enter_context(keyed_reads(self._store, 'track_sources', all_entries))
+                    field_expr = metadata_runtime.field_expression('c')
+                    val_expr = metadata_runtime.value_expression('c')
+                    for batch in chunked(all_entries):
+                        marks = in_placeholders(batch)
+                        for entry_id, field, value in self.conn.execute(
+                                f'SELECT c.entry_id,{field_expr},json_quote({val_expr}) '
+                                f'FROM {runtime_metadata_choices.VIEW} c '
+                                f'WHERE c.entry_id IN ({marks}) AND c.kind<>0 AND c.field<>3', batch):
+                            choices_by_entry.setdefault(entry_id, []).append((field, value))
+            links_by_key = {}
+            limit = max_sources + 1 if source_scopes is None else max_link_scan + 1
             for key in keys:
-                recording = self.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()
-                if not recording:
+                rid = ids.get(key)
+                if rid is None:
                     result[key] = ([], {}, False)
                     continue
-                rid = recording[0]
-                with keyed_reads(self._store, 'rec_musical_links', [rid]):
-                    links = [r[0] for r in self.conn.execute('SELECT l.source_key FROM rec_musical_links l '
-                        'JOIN rec_musical_sources s ON s.source_key=l.source_key '
-                        "WHERE l.recording_id=? AND s.scope IN ('recording','artist','release') ORDER BY l.source_key LIMIT ?",
-                        (rid, max_sources + 1 if source_scopes is None else max_link_scan + 1))]
-                if source_scopes is not None:
-                    if len(links) > max_link_scan:
-                        raise WorkBudgetExceeded('Masked recording source links exceed bounded admission')
-                    allowed = set()
-                    for start in range(0, len(links), 64):
-                        batch = links[start:start + 64]
-                        with keyed_reads(self._store, 'rec_musical_sources', batch):
-                            allowed.update(row[0] for row in self.conn.execute(
-                                'SELECT source_key,scope FROM rec_musical_sources WHERE source_key IN ('
-                                + ','.join('?' for _ in batch) + ')', batch) if row[1] in source_scopes)
-                    links = [link for link in links if link in allowed][:max_sources + 1]
-                with keyed_reads(self._store, 'rec_musical_sources', links[:max_sources]):
-                    by_key = {row[0]: row for row in profile_file_references.reference_rows(
-                        self.conn, 'source', links[:max_sources])}
-                    references = [by_key[link] for link in links[:max_sources] if link in by_key]
-                with keyed_reads(self._store, 'track_sources', [rid]):
-                    entries = [r[0] for r in self.conn.execute('SELECT id FROM track_sources WHERE recording_id=?', (rid,))]
+                links = [r[0] for r in self.conn.execute('SELECT l.source_key FROM rec_musical_links l '
+                    'JOIN rec_musical_sources s ON s.source_key=l.source_key '
+                    "WHERE l.recording_id=? AND s.scope IN ('recording','artist','release') ORDER BY l.source_key LIMIT ?",
+                    (rid, limit))]
+                if source_scopes is not None and len(links) > max_link_scan:
+                    raise WorkBudgetExceeded('Masked recording source links exceed bounded admission')
+                links_by_key[key] = links
+            if source_scopes is not None:
+                all_links = list(dict.fromkeys(link for links in links_by_key.values() for link in links))
+                allowed = set()
+                for batch in chunked(all_links, 64):
+                    with keyed_reads(self._store, 'rec_musical_sources', batch):
+                        allowed.update(row[0] for row in self.conn.execute(
+                            'SELECT source_key,scope FROM rec_musical_sources WHERE source_key IN ('
+                            + in_placeholders(batch) + ')', batch) if row[1] in source_scopes)
+                for key, links in links_by_key.items():
+                    links_by_key[key] = [link for link in links if link in allowed][:max_sources + 1]
+            needed_sources = list(dict.fromkeys(
+                link for links in links_by_key.values() for link in links[:max_sources]))
+            by_key = {}
+            if needed_sources:
+                with keyed_reads(self._store, 'rec_musical_sources', needed_sources):
+                    for batch in chunked(needed_sources):
+                        by_key.update((row[0], row) for row in profile_file_references.reference_rows(
+                            self.conn, 'source', batch))
+            for key, links in links_by_key.items():
+                rid = ids[key]
+                references = [by_key[link] for link in links[:max_sources] if link in by_key]
                 choices = {}
-                with keyed_reads(self._store, 'track_sources', entries):
-                    for entry in entries:
-                        for field, value in self.conn.execute(
-                                'SELECT '+metadata_runtime.field_expression('c')+',json_quote('+
-                                metadata_runtime.value_expression('c')+f') FROM {runtime_metadata_choices.VIEW} c '
-                                'WHERE entry_id=? AND kind<>0 AND field<>3',
-                                (entry,)):
-                            choices.setdefault(field, set()).add(value)
+                for entry_id in entries_by_rid.get(rid, ()):
+                    for field, value in choices_by_entry.get(entry_id, ()):
+                        choices.setdefault(field, set()).add(value)
                 result[key] = (references, choices, len(links) > max_sources)
         return result
 
@@ -214,12 +247,11 @@ class MusicalProfilesRepo(Repo):
             changed = False
             prepared = {reference[0]: reference for reference in references}
             publishing_files = []
+            clear_keys = []
+            unchanged_checks = []
             for key, payload, version, digest in rows:
                 if payload is None:
-                    cursor = self.conn.execute('''UPDATE recordings SET musical_profile_version=NULL,
-                        musical_profile_digest=NULL,musical_profile_prepared_at=NULL,musical_profile_publication=NULL,
-                        musical_profile_size=NULL,musical_profile_file_id=NULL
-                        WHERE identity_key=? AND musical_profile_version IS NOT NULL''', (key,))
+                    clear_keys.append(key)
                 else:
                     reference = prepared[key]
                     _, recording, publication, size, file_version, file_digest = reference[:6]
@@ -232,10 +264,30 @@ class MusicalProfilesRepo(Repo):
                         (version, digest, now, publication, size, reference[6], recording, key, version, digest))
                     if cursor.rowcount:
                         publishing_files.append(reference)
-                    elif not self.conn.execute('SELECT 1 FROM recordings WHERE id=? AND identity_key=?',
-                                               (recording, key)).fetchone():
+                        changed = True
+                    else:
+                        unchanged_checks.append((recording, key))
+            if clear_keys:
+                unique_clear = list(dict.fromkeys(clear_keys))
+                for batch in chunked(unique_clear):
+                    marks = in_placeholders(batch)
+                    cursor = self.conn.execute(
+                        'UPDATE recordings SET musical_profile_version=NULL,'
+                        'musical_profile_digest=NULL,musical_profile_prepared_at=NULL,'
+                        'musical_profile_publication=NULL,musical_profile_size=NULL,'
+                        f'musical_profile_file_id=NULL WHERE identity_key IN ({marks}) '
+                        'AND musical_profile_version IS NOT NULL', batch)
+                    changed = changed or cursor.rowcount > 0
+            if unchanged_checks:
+                check_ids = list(dict.fromkeys(recording for recording, _ in unchanged_checks))
+                owners = {}
+                for batch in chunked(check_ids):
+                    marks = in_placeholders(batch)
+                    owners.update(self.conn.execute(
+                        f'SELECT id,identity_key FROM recordings WHERE id IN ({marks})', batch))
+                for recording, key in unchanged_checks:
+                    if owners.get(recording) != key:
                         raise ValueError('Musical-profile owner changed')
-                changed = changed or cursor.rowcount > 0
             profile_file_writes.complete(self.conn, 'recording', publishing_files)
         return changed
 
@@ -274,9 +326,8 @@ class MusicalProfilesRepo(Repo):
             return 0
         removed = 0
         with self.conn.atomic():
-            for start in range(0, len(ids), 128):
-                batch = ids[start:start + 128]
-                marks = ','.join('?' for _ in batch)
+            for batch in chunked(ids):
+                marks = in_placeholders(batch)
                 removed += self.conn.execute(
                     f"DELETE FROM collection_file_writes WHERE kind='profile' AND file_address IN ({marks}) "
                     'AND NOT EXISTS(SELECT 1 FROM recordings WHERE musical_profile_file_id=collection_file_writes.file_address) '
@@ -289,11 +340,11 @@ class MusicalProfilesRepo(Repo):
         """Read the current ranking and support for the prepared candidates."""
         if not keys:
             return []
-        qs = ','.join('?' for _ in keys)
+        qs = in_placeholders(keys)
         with column_group_reads(self._store, 'recordings', 'identity'):
             ids = [row[0] for row in self.conn.execute(
                 f'SELECT id FROM recordings WHERE identity_key IN ({qs})', keys)]
-        marks = ','.join('?' for _ in ids)
+        marks = in_placeholders(ids)
         with keyed_reads(self._store, 'recordings', keys), \
                 keyed_reads(self._store, 'recording_vibes', ids):
             return [tuple(row) for row in self.conn.execute(
@@ -311,7 +362,7 @@ class MusicalProfilesRepo(Repo):
     def provenance_references(self, key, digests, *, limit=16):
         if not digests:
             return []
-        qs = ','.join('?' for _ in digests)
+        qs = in_placeholders(digests)
         rows = self.conn.execute(
             'SELECT p.source_key '
             'FROM recordings r JOIN rec_musical_links l ON l.recording_id=r.id '

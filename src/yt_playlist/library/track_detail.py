@@ -132,8 +132,11 @@ def detail(store, client_provider, video_id, hints, logger=None):
     return track, known
 
 
+HISTORY_LEDGER_LIMIT = 2000
+
+
 def history(store, video_id, track=None):
-    ledger, _ = store.tracks.track_play_ledger(track['recording_id']) if track else ([], False)
+    ledger, _ = store.tracks.track_play_ledger(track['recording_id'], limit=HISTORY_LEDGER_LIMIT) if track else ([], False)
     return {'track': track or {'video_id': video_id}, 'ledger': ledger,
             'listening_times': [row['sort_at'] for row in ledger]}
 

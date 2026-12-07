@@ -11,10 +11,6 @@ from yt_playlist.repos import taste_axes
 from yt_playlist.core.migrations import MigrationError, current, migrate, regular, schema_definition
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These schema and startup checks do not construct an HTTP application."""
-
 def connect(path=':memory:'):
     conn = sqlite3.connect(path, timeout=5)
     conn.row_factory = sqlite3.Row

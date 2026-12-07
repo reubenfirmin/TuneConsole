@@ -1,11 +1,10 @@
 import numpy as np
 import pytest
 from unittest.mock import Mock
-from fastapi.testclient import TestClient
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store
 from tests.home_fixture_support import home_routes_only, seed_menu_cards, serve_home_offers, without_metadata_providers
+from tests.web_support import account_client
 
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls', 'home_routes_only', 'without_metadata_providers')
 
@@ -35,10 +34,7 @@ def _seed_modes(store):
 
 
 def _client(store, now=1000.0):
-    iid = store.accounts.upsert_account("main", None, True)
-    return TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: now,
-                                 background_work=False),
-                      base_url="http://127.0.0.1")
+    return account_client(store, now=now, background_work=False)[0]
 
 
 def test_cards_render_logs_impressions(store, monkeypatch):

@@ -298,7 +298,7 @@ function generationFailure(record) {
 // server, and make its controls usable again.
 function generationRecover(record) {
   const node = record.node;
-  genComplete(record.token, false);
+  genComplete(record.token);
   try {
     const prefix = 'tc-generation:' + node.id + ':';
     const lane = 'tc-mix-return:' + location.pathname + '#' + node.id;
@@ -356,7 +356,7 @@ async function generationCheckReceipt(record) {
       if (Date.now() < record.saveDeadline) setTimeout(() => generationCheckReceipt(record), 700);
       else {
         const destination = record.context.playlist_url;
-        genComplete(record.token, false);
+        genComplete(record.token);
         if (destination) window.location.assign(destination);
       }
     }
@@ -433,7 +433,7 @@ async function generationOpenPlaylist(record, {entries, playback_url, playlist_u
   // Receipt recovery repeats only the playback handoff, never the playlist write.
   if (record.seedStarted) {
     if (!window.playbackController.attachGenerated(record.token, entries)) {
-      genComplete(record.token, false);
+      genComplete(record.token);
       return;
     }
     window.location.assign(playlist_url);
@@ -503,7 +503,7 @@ document.addEventListener('generated-playlist-saved', event => {
   const complete = () => {
     window.removeEventListener('pagehide', complete);
     window.removeEventListener('app-page-changed', complete);
-    genComplete(event.detail.launch_id, false);
+    genComplete(event.detail.launch_id);
   };
   window.addEventListener('pagehide', complete, {once: true});
   window.addEventListener('app-page-changed', complete, {once: true});
@@ -546,10 +546,10 @@ document.addEventListener('htmx:afterRequest', event => {
       // app navigation while the shared player resolves their audio sources.
       generationOpenPlaylist(record, result);
     } else {
-      genComplete(record.token, false);
+      genComplete(record.token);
     }
   } else if (event.detail.xhr.getResponseHeader('X-Mix-Rejected') === '1') {
-    genComplete(record.token, true);
+    genComplete(record.token);
     if (generationOwnsCard(record)) generationNote(record.node).textContent = 'No songs were saved. Try another mix.';
   } else if (event.detail.failed || event.detail.xhr.status === 0) {
     clearTimeout(record.timer);
@@ -559,7 +559,7 @@ document.addEventListener('htmx:afterRequest', event => {
   }
 });
 
-function genComplete(token, error, uncertain = false) {
+function genComplete(token, uncertain = false) {
   const record = Array.from(generationWindows.values()).find(item => item.token === token);
   if (record) {
     clearTimeout(record.timer);

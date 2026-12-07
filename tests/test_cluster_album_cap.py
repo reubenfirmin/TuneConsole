@@ -7,19 +7,16 @@ import math
 
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 
 from yt_playlist.core import embeddings
 from yt_playlist.rec import cluster_ranking
 from yt_playlist.util.matching import identity_key
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0)
-    return TestClient(app, base_url="http://127.0.0.1"), iid
+    return account_client(store)[:2]
 
 
 def _unit(deg):

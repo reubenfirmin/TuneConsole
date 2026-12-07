@@ -5,11 +5,6 @@ import pytest
 DAY = 86400
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These SQL/index checks do not construct the web application."""
-
-
 def _history(store, key, day):
     return store.history.record_history_plays(1, day * DAY, [key], source_timezone="UTC")
 

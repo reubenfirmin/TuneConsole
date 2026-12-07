@@ -20,11 +20,6 @@ from yt_playlist.core.worker_coordinator import BACKGROUND
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These workers run directly without constructing the HTTP application."""
-
-
 def _seed_library(store, *, per_genre=27):
     iid = store.accounts.upsert_account("main", None, True)
     # These workers consume already saved clusters. Clustering discovery and

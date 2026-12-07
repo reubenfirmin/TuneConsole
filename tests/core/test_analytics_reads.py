@@ -33,6 +33,7 @@ class Analytics(Repo):
 
 
 def test_analytics_does_not_capture_publication_revisions_and_reuses_reader(database, monkeypatch):
+    database._close_reader_pool(permanent=False)
     def capture(*args, **kwargs):
         pytest.fail('Read-only analytics copied publication revisions')
     monkeypatch.setattr(database._snapshot_revisions, 'capture', capture)
@@ -43,9 +44,17 @@ def test_analytics_does_not_capture_publication_revisions_and_reuses_reader(data
         return reader
     monkeypatch.setattr(database, '_make_reader', make_reader)
     assert Analytics(database).value() == 'old'
-    assert len(connections) == 1
-    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-        connections[0].execute('SELECT 1')
+    assert Analytics(database).value() == 'old'
+    if database._db_path is not None:
+        assert len(connections) == 1
+        assert not connections[0].in_transaction
+        database.conn.close()
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connections[0].execute('SELECT 1')
+    else:
+        assert len(connections) == 2
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connections[0].execute('SELECT 1')
 
 
 def test_in_memory_private_reader_preserves_published_group_membership(store):
@@ -253,6 +262,7 @@ def test_read_inside_owned_write_transaction_keeps_uncommitted_visibility(databa
 def test_slow_analytics_allows_foreground_write(file_backed_store, monkeypatch, operation):
     store = file_backed_store
     store.tracks.upsert_track('v', 'Song', 'Artist', 'Release', 100, album_browse_id='B')
+    store._close_reader_pool(permanent=False)
     started, release = threading.Event(), threading.Event()
     original = store._make_reader
     def make_reader(**options):

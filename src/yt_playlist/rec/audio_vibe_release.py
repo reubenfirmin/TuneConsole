@@ -7,7 +7,6 @@ from pathlib import Path
 from statistics import mean
 
 from yt_playlist.core import audio_embedding
-from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
 from yt_playlist.core.audio_model_files import artifact_loader
 from yt_playlist.rec import audio_vibe_runtime as bounded
 
@@ -18,28 +17,23 @@ ENVIRONMENT_KEY = 'YT_PLAYLIST_AUDIO_VIBE_RELEASE_MODEL'
 MODE_KEY = 'YT_PLAYLIST_AUDIO_VIBE_RELEASE_MODE'
 
 
-def configured_path():
-    return bounded.configured(ENVIRONMENT_KEY, str(DEFAULT_PATH)) or None
-
-
-def mode():
-    return 'active' if bounded.configured(MODE_KEY, 'active') == 'active' else 'off'
+SPEC = bounded.VibeSpecialistSpec(
+    vibe='release', format=FORMAT, default_path=DEFAULT_PATH,
+    environment_key=ENVIRONMENT_KEY, mode_key=MODE_KEY, max_bytes=MAX_BYTES,
+)
+configured_path = SPEC.configured_path
+mode = SPEC.mode
 
 
 def validate(artifact):
-    if (not isinstance(artifact, dict) or artifact.get('format') != FORMAT
-            or artifact.get('taxonomy_version') != TAXONOMY_VERSION
-            or artifact.get('feature_version') != audio_embedding.VERSION
-            or artifact.get('feature_names') != list(audio_embedding.FEATURES)
-            or artifact.get('target') != 'aggressive' or artifact.get('vibe') != 'release'
-            or artifact.get('aggregation') != 'mean_clipped_native'
-            or artifact.get('score_semantics') != 'independent_uncalibrated_suitability'
-            or any(not bounded.valid_hash(artifact.get(key)) for key in
-                   ('embedding_signature', 'source_model_sha256', 'source_plan_sha256'))
-            or type(artifact.get('training_rows')) is not int or artifact['training_rows'] <= 0):
+    bounded.validate_header(
+        artifact,
+        {'format': FORMAT, 'target': 'aggressive', 'vibe': 'release', 'aggregation': 'mean_clipped_native'},
+        label='Release model',
+    )
+    if type(artifact.get('training_rows')) is not int or artifact['training_rows'] <= 0:
         raise ValueError('Incompatible Release model')
-    stage = artifact.get('model')
-    bounded.validate_stage(stage, audio_embedding.DIMENSIONS, 1, allow_rff=False)
+    bounded.validate_stage(artifact.get('model'), audio_embedding.DIMENSIONS, 1, allow_rff=False)
     return artifact
 
 
@@ -48,13 +42,12 @@ load = artifact_loader(lambda artifact: {'header': validate(artifact)}, MAX_BYTE
 
 def score(model, values):
     values = bounded.chunks(values)
-    score = mean(bounded.predict(model['header']['model'], row)[0] for row in values)
-    return {'score': score, 'native': {'aggressive': score}, 'sample_count': len(values),
-            'aggregation': 'mean_clipped_native', 'sha256': model['sha256'],
-            'score_semantics': 'independent_uncalibrated_suitability'}
+    value = mean(bounded.predict(model['header']['model'], row)[0] for row in values)
+    return bounded.score_result(
+        value, native={'aggressive': value}, sample_count=len(values),
+        aggregation='mean_clipped_native', sha256=model['sha256'],
+    )
 
 
 def apply(samples, prediction):
-    path = configured_path()
-    return bounded.apply(samples, prediction, selected_mode=mode(), path=path,
-                         loader=load, scorer=score, vibe='release')
+    return SPEC.apply(samples, prediction, loader=load, scorer=score)

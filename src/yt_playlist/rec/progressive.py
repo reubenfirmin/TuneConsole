@@ -152,6 +152,10 @@ def content_deltas(decoded, raw_model, pools, axes, character=None):
     return changes
 
 
+AGED_EVIDENCE_SECONDS = 6 * 3600
+FULL_EVIDENCE_THRESHOLD = 50
+
+
 def basis_reason(previous, *, changed, has_model, has_evidence, coherent, genre_revision, now):
     if not has_model:
         return 'initial-evidence' if has_evidence else None
@@ -163,7 +167,7 @@ def basis_reason(previous, *, changed, has_model, has_evidence, coherent, genre_
         return None
     if changed >= _threshold(previous.get('rows', 0), minimum=1):
         return 'accumulated-evidence'
-    if now - previous.get('at', now) >= 900:
+    if now - previous.get('at', now) >= AGED_EVIDENCE_SECONDS:
         return 'aged-evidence'
     return None
 
@@ -172,9 +176,9 @@ def full_due_values(previous, config, fitted, artist_fitted, changed, evidence_c
     saved = previous.get('config')
     if saved is None or config[:4] != saved[:4] or not fitted or not artist_fitted:
         return True
-    return bool(evidence_changed >= 4 or changed >= _threshold(previous['rows'])
+    return bool(evidence_changed >= FULL_EVIDENCE_THRESHOLD or changed >= _threshold(previous['rows'])
                 or (now is not None and (changed or evidence_changed)
-                    and now - (previous['at'] if previous.get('at') is not None else now) >= 900))
+                    and now - (previous['at'] if previous.get('at') is not None else now) >= AGED_EVIDENCE_SECONDS))
 
 
 def corpus_inputs(corpus, character=None):

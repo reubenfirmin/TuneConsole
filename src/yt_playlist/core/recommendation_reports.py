@@ -14,7 +14,7 @@ from yt_playlist.repos import publication_files
 SURFACES = frozenset({'listening_choices', 'choice_daily', 'model_health'})
 FORMATS = ('mixes', 'albums', 'radio')
 MAX_BYTES = 4 * 1024 * 1024
-PART_CHARACTERS = 64 * 1024
+PART_CHARACTERS = 512 * 1024
 PREFIX = publication_files.REPORT
 METADATA = ('built_at', 'observed_at', 'schema_version', 'watermark', 'report_key', 'evidence_generation',
             'inputs_key', 'next_at', 'vibe_episodes', 'half_life_days', 'content_digest', 'total_bytes', 'has_content')

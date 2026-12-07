@@ -6,6 +6,7 @@
 (function () {
   var SENSOR_VERSION = 4;
   var SENSOR_REVISION = 28; // Implementation changes can replace a compatible, healthy sensor.
+  var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   var previous = window.__tcNowPoller;
   if (previous && previous.version === SENSOR_VERSION && Number.isSafeInteger(previous.revision) &&
       previous.revision >= SENSOR_REVISION && !previous.stopped &&
@@ -322,7 +323,7 @@
                    listeningId: listening.id,
                    brandId: identity.brandId, brandKnown: identity.brandKnown };
       if (extra) { for (var k in extra) base[k] = extra[k]; }
-      window.postMessage({ __tcSensorVersion: SENSOR_VERSION, __tcPlayer: base }, "*");
+      window.postMessage({ __tcSensorVersion: SENSOR_VERSION, __tcPlayer: base }, targetOrigin);
     } catch (e) {}
   }
   function observe(v) {
@@ -478,12 +479,12 @@
                                       brandId: identity.brandId, brandKnown: identity.brandKnown,
                                       paused: !v || !!(v.paused || ended),
                                       ended: ended,
-                                      muted: !!v && (v.muted || v.volume === 0) } }, "*");
+                                      muted: !!v && (v.muted || v.volume === 0) } }, targetOrigin);
       poller.lastSampleAt = Date.now();
     } catch (e) {}
   }
   function onProbe(ev) {
-    var probe = ev.source === window && ev.data && ev.data.__tcSensorProbe;
+    var probe = ev.source === window && ev.origin === targetOrigin && ev.data && ev.data.__tcSensorProbe;
     if (probe && probe.version === SENSOR_VERSION) sample(probe.id);
   }
   function onNext(ev) {
@@ -499,10 +500,23 @@
     var v = nativeVideo();
     if (observe(v).videoId) post("next", {});
   }
-  var timer = setInterval(sample, 2000);
+  function periodicSample() {
+    if (typeof document !== "undefined" && document.hidden) {
+      var v = nativeVideo();
+      if (!v || v.paused) return;
+    }
+    sample();
+  }
+  function onVisibility() {
+    if (typeof document !== "undefined" && !document.hidden && !poller.stopped) sample();
+  }
+  var timer = setInterval(periodicSample, 2000);
   window.addEventListener("message", onProbe);
   window.addEventListener("click", onNext, true);
   window.addEventListener("playing", onPlaying, true);
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", onVisibility);
+  }
   // Future updates can replace this sensor without reloading a tab or leaving duplicate listeners.
   // A legacy boolean marker cannot stop its old interval; content.js ignores its unversioned frames.
   var poller = window.__tcNowPoller = { version: SENSOR_VERSION, revision: SENSOR_REVISION,
@@ -513,6 +527,9 @@
     window.removeEventListener("message", onProbe);
     window.removeEventListener("click", onNext, true);
     window.removeEventListener("playing", onPlaying, true);
+    if (typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("visibilitychange", onVisibility);
+    }
     unbindVideo();
   } };
   sample(); // Reinjection can prove MAIN health immediately, before its first periodic tick.

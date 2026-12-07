@@ -16,12 +16,6 @@ from tests.store_fixture_support import (
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # Pool preparation does not create the web app or its sync worker.
-    pass
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('house', 'House'), ('techno', 'Techno')),

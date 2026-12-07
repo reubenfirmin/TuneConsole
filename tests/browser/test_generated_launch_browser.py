@@ -206,7 +206,8 @@ def test_generated_response_launches_once_with_a_connected_player(
     assert len(provider.created) == len(frames) == 1
     _await_playback(page, provider.created[0][0])
     assert frames[0]['playbackId'] == bridge.now_playing['playback_id']
-    assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': ['one']}
+    assert parse_qs(urlsplit(frames[0]['url']).query) == {
+        'v': ['one'], 'list': [provider.created[0][0]], 'index': ['0']}
     page.screenshot(path=f"{pytestconfig.getoption('output')}/generated-{response_kind}-playlist.png", full_page=True)
 
 
@@ -246,8 +247,10 @@ def test_mix_card_plays_before_pending_mirror_then_attaches_complete_sequence(
         page.wait_for_timeout(25)
     _await_playback(page, provider.created[0][0])
     assert len(provider.created) == len(provider.added) == len(frames) == 1
-    assert provider.added[0][1] == chosen
-    assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': [chosen[0]]}
+    assert provider.added[0][1] == chosen[1:]
+    assert [row['videoId'] for row in provider._tracks[provider.created[0][0]]] == chosen
+    assert parse_qs(urlsplit(frames[0]['url']).query) == {
+        'v': [chosen[0]], 'list': [provider.created[0][0]], 'index': ['0']}
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'mix-recovered-native-playlist.png',
                     full_page=True)
 
@@ -288,9 +291,14 @@ def test_saved_mix_header_plays_while_repairing_an_interrupted_queue(
     assert len(frames) == 1
     assert parse_qs(urlsplit(frames[0]['url']).query) == {'v': ['one']}
     deadline = time.monotonic() + 15
-    while store.playlists.mirror_state(playlist)['mirror_attempt'] and time.monotonic() < deadline:
+    while ([row['videoId'] for row in provider._tracks[remote]] != ['one', 'two', 'three']
+           and time.monotonic() < deadline):
         page.wait_for_timeout(25)
     assert [row['videoId'] for row in provider._tracks[remote]] == ['one', 'two', 'three']
+    # One-way playback ensures membership without running the periodic mirror
+    # worker (disabled in this fixture). The next mirror pass confirms and clears
+    # the saved conflict without altering the repaired queue.
+    assert settle_mirror(store.playlists, playlist, {account: provider}) == 'confirmed'
     assert store.playlists.mirror_state(playlist)['mirror_attempt'] is None
     assert store.playlists.device_playlist(playlist) == saved
     expect(page.locator('#playlist-track-body > tr')).to_have_count(3)

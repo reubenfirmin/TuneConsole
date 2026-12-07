@@ -21,15 +21,9 @@ from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.repos.base import Repo, synchronized
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Keep actual SQL/lock diagnostics, without unrelated web construction."""
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture
@@ -97,7 +91,7 @@ def test_fetch_time_accumulates_without_counting_python_time(store, clock, caplo
     assert [row[0] for row in rows] == [1, 2, 3, 4]
     records = [r.message for r in caplog.records if "Slow SQL" in r.message]
     assert len(records) == 1
-    expected = {"fetchall": "0.500", "fetchmany": "0.375"}.get(fetch, "0.250")
+    expected = {"fetchall": "0.500", "fetchmany": "0.375", "iterate": "0.375"}.get(fetch, "0.250")
     assert f"elapsed={expected}s" in records[0]
 
 

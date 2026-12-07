@@ -10,6 +10,7 @@ from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
+from tests.web_support import _client
 
 
 class AlbumClient(FakeClient):
@@ -28,8 +29,6 @@ class AlbumClient(FakeClient):
         self.rated.append((playlist_id, rating))
 
 
-def _client(store, provider):
-    return TestClient(create_app(store, provider, now_fn=lambda: 1.0), base_url="http://127.0.0.1")
 
 
 def _confirmed(r):

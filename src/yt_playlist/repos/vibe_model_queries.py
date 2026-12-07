@@ -4,15 +4,15 @@ from itertools import batched
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.core.schema_contract import tokens
 from yt_playlist.core.schema_inspection import definitions
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 def album_facts(conn, recordings):
     """Album identity and distinct-owner count in bounded indexed batches."""
-    identities, result = list(recordings), {}
-    for start in range(0, len(identities), 128):
+    result = {}
+    for batch in chunked(recordings, 200):
         check_stopping()
-        batch = identities[start:start+128]
-        marks = ','.join('?' for _ in batch)
+        marks = in_placeholders(batch)
         sql = ('SELECT o.recording_id,t.album_id FROM album_track_occurrences o '
             'JOIN album_tracklists t ON t.id=o.tracklist_id JOIN albums a ON a.current_tracklist_id=t.id '
             'WHERE o.recording_id IN (' + marks + ') '
@@ -49,6 +49,18 @@ def receipt_marker(conn, prediction):
     return (row[0], row[1], row[2].hex() if row[2] is not None else None) if row else None
 
 
+def receipt_markers(conn, predictions):
+    ids = list(dict.fromkeys(predictions))
+    result = {pid: None for pid in ids}
+    for batch in batched(ids, 400):
+        marks = in_placeholders(batch)
+        for pid, fingerprint, state, generation in conn.execute(
+                f'SELECT id,provenance_fingerprint,provenance_state,model_generation FROM predictions '
+                f'WHERE id IN ({marks}) AND provenance_state IS NOT NULL', batch):
+            result[pid] = (fingerprint, state, generation.hex() if generation is not None else None)
+    return result
+
+
 def insert_measurements(conn, rows):
     conn.executemany('INSERT INTO measurements '
                      '(id,recording_id,vibe,score,support,source,input_digest,measured_at) '
@@ -57,7 +69,7 @@ def insert_measurements(conn, rows):
 
 def retain_measurements(conn, identities):
     for batch in batched(dict.fromkeys(identities), 128):
-        slots = ','.join('?' for _ in batch)
+        slots = in_placeholders(batch)
         found = conn.execute(f'SELECT count(*) FROM measurements WHERE id IN ({slots})', batch).fetchone()[0]
         if found != len(batch):
             raise ValueError('Model evidence requires existing original measurements')
@@ -83,7 +95,7 @@ def measurement_rows(conn, identities):
         raise ValueError('Shared model measurements require a bounded batch')
     return [dict(row) for row in conn.execute(
         'SELECT m.id,m.recording_id,m.vibe,m.score,m.support,m.source,m.input_digest FROM measurements m '
-        'WHERE m.id IN (' + ','.join('?' for _ in identities) + ')', identities)]
+        'WHERE m.id IN (' + in_placeholders(identities) + ')', identities)]
 
 
 def assert_idle(conn):

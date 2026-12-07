@@ -1,5 +1,6 @@
 """SQL reservations for immutable, bounded prediction provenance packs."""
 from yt_playlist.repos import collection_file_writes
+from yt_playlist.repos.sql import in_placeholders
 
 
 def next_id(conn):
@@ -35,7 +36,7 @@ def ready_marker(conn, prediction_id):
 
 
 def retained_measurements(conn, batch):
-    qs = ','.join('?' for _ in batch)
+    qs = in_placeholders(batch)
     return {row[0] for row in conn.execute(
         f'SELECT id FROM measurements WHERE used_by_model=1 AND id IN ({qs})', batch)}
 

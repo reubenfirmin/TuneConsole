@@ -25,11 +25,6 @@ START = 1_700_000_000
 NOW = START + 4 * DAY
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Scoring and evidence tests do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('rock', 'Rock'), ('folk', 'Folk'))) as schema:

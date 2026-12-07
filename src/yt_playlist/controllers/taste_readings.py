@@ -69,12 +69,20 @@ class TasteReadings:
                 ('comfort_min_plays', 'comfort_min_plays'), ('comfort_recency_days', 'comfort_recency_full_days'),
                 ('artist_cap', 'modes_artist_cap'), ('album_cap', 'modes_album_cap'), ('fresh_artist_cap', 'fresh_artist_cap'))}}
 
-    def source_weights(self, now):
+    def source_weights(self, now, *, baseline=None, records=None, session=None):
         half = self.parameter('weight_revert_halflife_d')
-        return display.source_weights(self.q.model.get_weights(now=now, revert_halflife_d=half),
-            self.q.model.weight_records(), now, halflife=half,
+        if records is None:
+            records = self.q.model.weight_records()
+        if session is None:
+            session = self.q.model.get_session_weights(now)
+        if baseline is None:
+            weights = self.q.model.get_weights(now=now, revert_halflife_d=half)
+        else:
+            weights = {**baseline, **{axis: value for axis, value in session.items()
+                                      if baseline.get(axis) != 0.}}
+        return display.source_weights(weights, records, now, halflife=half,
             lane_definitions=self.configuration.lanes, lane_default=self.configuration.lane_default,
-            session=self.q.model.get_session_weights(now))
+            session=session)
 
     def overview(self, now, profiles=None):
         breadth = self.a.breadth()
@@ -91,7 +99,7 @@ class TasteReadings:
             changes=self.q.signals.recent_graduations(limit=None, since=week, until=now), group_names=_group_names(preview))
 
     def _artist_shares(self, top=12):
-        return display._artist_shares(self.q.charts.top_artists(limit=1_000_000), top)
+        return self.q.charts.top_artist_shares(limit=top)
 
     def mode_layers(self, now):
         preview = self.a.group_prepared() or {'generation': None, 'groups': []}
@@ -159,9 +167,16 @@ class TasteReadings:
         return {'events': events, 'tracks': tracks}
 
     def model_transparency(self, now):
-        sources = self.source_weights(now)
+        half = self.parameter('weight_revert_halflife_d')
+        records = self.q.model.weight_records()
+        baseline = (self.q.model.baseline_weights(now=now, revert_halflife_d=half, records=records)
+                    if hasattr(self.q.model, 'baseline_weights') else None)
+        session = self.q.model.get_session_weights(now)
+        sources = self.source_weights(now, baseline=baseline, records=records, session=session)
         published = self.q.proposals.get_proposals(PERMANENT_SURFACE) or None
-        return display.model_transparency(sources=sources, **self.a.facet_breakdown(now),
+        breakdown = (self.a.facet_breakdown(now, weights=baseline, session=session)
+                     if baseline is not None else self.a.facet_breakdown(now))
+        return display.model_transparency(sources=sources, **breakdown,
             theme={r['facet']: r['score'] for r in self.q.signals.theme_rows()},
             support=None if published is None else published['facets'],
             graduation_threshold=self.parameter('theme_threshold'), bd=self.a.breadth(), era_shares=self.a.era_shares(),

@@ -68,12 +68,12 @@ class LibraryActions:
 
     def edit_field(self, video_id, field, value=None, *, reset=False):
         if not video_id:
-            raise ValueError('no track given')
+            raise ActionInputError('track_required')
         tid = self.tracks.track_ids_for_videos([video_id]).get(video_id)
         if tid is None:
-            raise ValueError('track not found')
+            raise ActionInputError('track_missing')
         if field not in ('title', 'artist', 'genre', 'year') or reset and field not in ('title', 'artist'):
-            raise ValueError('bad field')
+            raise ActionInputError('track_field_invalid')
         method = getattr(self.tracks, ('reset_track_' if reset else 'set_track_') + field)
         method(tid) if reset else method(tid, value)
         if field in ('genre', 'year'):

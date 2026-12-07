@@ -14,7 +14,6 @@
   let refreshError = null;
   let lastViewRefresh = "";
   let viewRefreshError = null;
-  const events = [];
   const lifetime = new AbortController();
   window.__tcRadioSession?.dispose?.();
 
@@ -414,52 +413,6 @@
     };
   }
 
-  function owners() {
-    const result = {};
-    for (const tag of ["ytmusic-app", "ytmusic-player-page", "ytmusic-player-queue", "ytmusic-player-bar", "ytmusic-playlist-shelf-renderer"]) {
-      const el = document.querySelector(tag);
-      if (!el) continue;
-      result[tag] = el;
-      if (el.polymerController) result[`${tag}.controller`] = el.polymerController;
-      for (const key of ["queue", "store", "appStore", "playerApi", "networkManager", "navigator", "playlistPollingHandler"]) {
-        const value = el[key] || el.polymerController?.[key];
-        if (value) result[`${tag}.${key}`] = value;
-      }
-    }
-    const store = queueElement()?.queue?.store?.store;
-    if (store) result["playback.store"] = store;
-    return result;
-  }
-
-  function methods(obj) {
-    const result = {};
-    for (let p = obj; p && p !== HTMLElement.prototype && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
-      for (const [key, desc] of Object.entries(Object.getOwnPropertyDescriptors(p))) {
-        if (/playlist|queue|player|refresh|reload|autoplay|automix|continuation|action|watch|dispatch|state|next|update|fetch|load|navigate|poll|cache|execute|^play/i.test(key) &&
-            typeof desc.value === "function" && !(key in result)) {
-          result[key] = String(desc.value).slice(0, 2500);
-        }
-      }
-    }
-    return result;
-  }
-
-  // Read-only trace: endpoint IDs and argument shapes, without auth or headers.
-  for (const type of ["yt-action", "yt-navigate"]) {
-    document.addEventListener(type, ev => {
-      const detail = ev.detail;
-      if (!detail || (type === "yt-action" &&
-          !/playlist|queue|autoplay|automix|reload|refresh|watch|next/i.test(detail.actionName || ""))) return;
-      const watch = detail.endpoint?.watchEndpoint;
-      events.push({type, action: detail.actionName,
-        endpointKeys: Object.keys(detail.endpoint || {}),
-        videoId: watch?.videoId, playlistId: watch?.playlistId,
-        args: (Array.isArray(detail.args) ? detail.args : []).map(arg =>
-          arg && typeof arg === "object" ? Object.keys(arg) : String(arg).slice(0, 160))});
-      if (events.length > 30) events.shift();
-    }, {signal: lifetime.signal});
-  }
-
   window.__tcRadioSession = {
     version: VERSION,
     dispose: () => lifetime.abort(),
@@ -469,21 +422,12 @@
       expected = advanceFrom = removedCurrent = null;
       return {ok: true};
     },
-    inspect: (options = {}) => {
-      const report = {...snapshot(), events: [...events]};
+    inspect: () => {
+      const report = snapshot();
       const {automixVideoIds, stateKeys, ...native} = report.native;
       report.native = {...native, automixCount: automixVideoIds?.length || 0};
-      if (options.methods) {
-        report.methods = Object.fromEntries(
-          Object.entries(owners()).map(([name, obj]) => [name, methods(obj)]));
-        report.playlistLinks = playlistRows().map(el => {
-          const endpoint = rowEndpoint(el);
-          return {videoId: rowVideoId(el), endpointKeys: Object.keys(endpoint || {}), watch: endpoint?.watchEndpoint};
-        });
-      }
       return report;
     },
-    source: (owner, method) => String(owners()[owner]?.[method] || "method not found"),
     recoveryCurrent(playlist, videoId) {
       const current = player();
       return current.playlist_ytm_id === playlist && current.video_id === videoId &&

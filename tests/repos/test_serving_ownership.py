@@ -12,11 +12,6 @@ from tests.store_fixture_support import bounded_consumer_schema, initialize_cons
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Synchronous reporting/publication owners do not construct the web app."""
-
-
 @pytest.fixture(scope='module')
 def publication_schema():
     with bounded_consumer_schema(()) as schema:

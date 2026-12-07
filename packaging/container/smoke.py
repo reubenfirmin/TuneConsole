@@ -6,14 +6,16 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from urllib.parse import urlencode
 import uuid
-import wave
+
+_PACKAGING_ROOT = str(Path(__file__).resolve().parents[1])
+if _PACKAGING_ROOT not in sys.path:
+    sys.path.insert(0, _PACKAGING_ROOT)
+from local_music_smoke import http_request as request, register_and_verify_local_music, write_fixture_wav
 
 
 def main():
@@ -31,10 +33,7 @@ def main():
 def verify(args, music):
     name = "tuneconsole-smoke-" + uuid.uuid4().hex[:12]
     volume = name + "-data"
-    fixture = music / "Fixture.wav"
-    with wave.open(str(fixture), "wb") as audio:
-        audio.setparams((1, 1, 8000, 0, "NONE", ""))
-        audio.writeframes(bytes([144, 136, 128, 120, 112, 120, 128, 136]) * 5000)
+    fixture = write_fixture_wav(music)
 
     def run(*command, check=True):
         result = subprocess.run([args.engine, *command], text=True, capture_output=True,
@@ -44,17 +43,6 @@ def verify(args, music):
                                f"{result.stdout}{result.stderr}")
         # Container logs preserve the application's stdout/stderr streams separately.
         return (result.stdout + result.stderr if command[0] == "logs" else result.stdout).strip()
-
-    def request(port, path, *, method="GET", headers=None, body=None):
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-        try:
-            conn.request(method, path, body=body, headers=headers or {})
-            response = conn.getresponse()
-            # Do not read a WebSocket stream as an HTTP body.
-            body = b"" if response.status == 101 else response.read()
-            return response.status, dict(response.getheaders()), body
-        finally:
-            conn.close()
 
     def start():
         run("run", "--detach", "--name", name,
@@ -94,22 +82,8 @@ def verify(args, music):
 
         status, _, body = request(port, "/setup/local-music")
         assert status == 200 and b"where your host music folder is mounted" in body
-        status, _, _ = request(port, "/setup/local-music", method="POST",
-                               headers={"Content-Type": "application/x-www-form-urlencoded"},
-                               body=urlencode({"folder": "/music"}))
-        assert status == 303, f"Folder registration returned HTTP {status}"
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            status, _, body = request(port, "/library/local")
-            media = re.search(rb"/local-audio/local-[0-9a-f]{32}", body)
-            if status == 200 and media:
-                break
-            time.sleep(0.25)
-        else:
-            raise RuntimeError("Registered music did not become playable from recording review")
-        media_path = media[0].decode("ascii")
-        status, _, body = request(port, media_path, headers={"Range": "bytes=0-63"})
-        assert status == 206 and body == fixture.read_bytes()[:64], "Local audio range did not match the fixture"
+        entry = register_and_verify_local_music(port, "/music", fixture, range_start=0, range_end=63)
+        media_path = entry["mediaUrl"]
         run("exec", name, "python", "-c", """
 from pathlib import Path
 from yt_playlist.library.local_identification import fingerprint

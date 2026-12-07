@@ -2,23 +2,34 @@
 from yt_playlist.repos.catalog_query import is_playable_sql
 
 
-_IN_LIBRARY = '(r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album)'
+IN_LIBRARY_SQL = '(r.has_saved_source OR r.has_eligible_listen OR r.in_collection_album)'
+_IN_LIBRARY = IN_LIBRARY_SQL
 RECORDINGS_SQL = f'''
     SELECT r.id recording_id,r.identity_key FROM recordings r
-    WHERE r.redirect_recording_id IS NULL AND {_IN_LIBRARY}
+    WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL}
 '''
 ENRICHMENT_SQL = f'''
-    SELECT r.id recording_id,r.identity_key,{_IN_LIBRARY} in_library,r.discovery_entry_id IS NOT NULL in_discovery
+    SELECT r.id recording_id,r.identity_key,{IN_LIBRARY_SQL} in_library,r.discovery_entry_id IS NOT NULL in_discovery
     FROM recordings r
-    WHERE r.redirect_recording_id IS NULL AND ({_IN_LIBRARY} OR r.discovery_entry_id IS NOT NULL)
+    WHERE r.redirect_recording_id IS NULL AND ({IN_LIBRARY_SQL} OR r.discovery_entry_id IS NOT NULL)
 '''
 _TRACKS_FROM_FLAGS_SQL = f'''
     SELECT t.*,({is_playable_sql('t')}) AS is_playable
     FROM catalog_tracks t JOIN recordings r ON r.id=t.recording_id
     WHERE r.redirect_recording_id IS NULL AND
 '''
-TRACKS_SQL = _TRACKS_FROM_FLAGS_SQL + _IN_LIBRARY
+TRACKS_SQL = _TRACKS_FROM_FLAGS_SQL + IN_LIBRARY_SQL
 OWNED_TRACKS_SQL = _TRACKS_FROM_FLAGS_SQL + '(r.has_saved_source OR r.in_collection_album)'
+
+
+def library_tracks_sql(*, where=None, include_playable=True):
+    """Canonical Library tracks query (#1363), optionally narrowed by an extra predicate on t/r."""
+    playable = f',({is_playable_sql("t")}) AS is_playable' if include_playable else ''
+    predicate = f' AND ({where})' if where else ''
+    return (
+        f'SELECT t.*{playable} FROM catalog_tracks t JOIN recordings r ON r.id=t.recording_id '
+        f'WHERE r.redirect_recording_id IS NULL AND {IN_LIBRARY_SQL}{predicate}'
+    )
 
 
 def local_playable_sql(alias):

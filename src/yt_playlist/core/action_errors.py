@@ -52,6 +52,11 @@ MESSAGES = {
     'album_tracklist_unavailable': 'The full album track list is unavailable. Reconnect to YouTube Music and try again.',
     'album_tracklist_incomplete': 'The album track list is incomplete. Refresh the album and try again.',
     'album_unshareable': 'Some album tracks have no shareable video link. Try again when all tracks are available.',
+    'track_required': 'A track is required.',
+    'track_missing': 'Track not found.',
+    'track_field_invalid': 'Invalid track field.',
+    'genre_name_required': 'Enter a genre name.',
+    'playlist_destination_required': 'Pick a destination playlist.',
 }
 
 

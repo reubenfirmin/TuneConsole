@@ -1,5 +1,6 @@
 """Claimed, journaled playlist recovery with verified remote outcomes."""
 import json
+import logging
 from contextlib import ExitStack
 from collections import Counter
 from uuid import uuid4
@@ -14,6 +15,8 @@ from yt_playlist.library.playlist_positions import cancel_insertions
 from yt_playlist.library.playlist_snapshot import (
     http_status as _http_status, playlist_if_present)
 from yt_playlist.library.undo_conflicts import UndoConflict, keeper_target, playlist_state, require_unchanged_copy
+
+logger = logging.getLogger(__name__)
 
 
 def _existing(client, playlist_id):
@@ -155,6 +158,8 @@ def _find_created(client, marker):
         try:
             detail = client.get_playlist(item["playlistId"], limit=None)
         except Exception:
+            logger.debug('Skipping unreadable playlist %s while scanning for undo marker',
+                         item.get("playlistId"), exc_info=True)
             continue
         if isinstance(detail, dict) and marker in (detail.get("description") or ""):
             found.append(item["playlistId"])

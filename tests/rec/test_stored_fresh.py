@@ -18,11 +18,6 @@ from yt_playlist.repos import recommendation_publication as publication
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Synchronous recommendation readers do not construct the web app."""
-
-
 def seed_stored_fresh(store):
     seed_compact_group_history(store)
     records = [(index + 3, f'fresh-{index}', 'jazz' if index >= 258 else 'rock')

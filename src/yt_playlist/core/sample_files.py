@@ -85,14 +85,17 @@ def _publish(root, encoded, *, age=None):
 def _encoded(filename, *, max_bytes=MAX_BYTES, with_age=False, digest=None):
     """Verify bounded bytes and retained checksums, including old hash names."""
     path = Path(filename)
-    with fao.read(path) as stream:
-        encoded = stream.read(max_bytes + 1)
-        age = stream.info
+    required = digest or (path.stem if 'by-id' not in path.parts else None)
+    try:
+        with fao.read(path, max_bytes=max_bytes, digest=required) as stream:
+            encoded = stream.read(max_bytes + 1)
+            age = stream.info
+    except fao.FileBudgetExceeded as exc:
+        raise ValueError('Sample file exceeds the input byte budget') from exc
+    except fao.CorruptFile as exc:
+        raise ValueError('Sample file does not match its content hash') from exc
     if len(encoded) > max_bytes:
         raise ValueError('Sample file exceeds the input byte budget')
-    required = digest or (path.stem if 'by-id' not in path.parts else None)
-    if required is not None and required != hashlib.sha256(encoded).hexdigest():
-        raise ValueError('Sample file does not match its content hash')
     return (encoded, age) if with_age else encoded
 
 

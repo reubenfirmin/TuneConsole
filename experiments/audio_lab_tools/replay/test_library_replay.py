@@ -162,31 +162,42 @@ def test_fresh_metadata_rejects_database_outside_experiment_workspace(tmp_path, 
 
 
 def private_payload_fixture(tmp_path, monkeypatch):
-    from yt_playlist.core import policy_documents, recommendation_outputs
+    from yt_playlist.core import recommendation_outputs
+    from yt_playlist.core.recommendation_files import RecommendationFiles
     work = tmp_path / 'campaigns'
     monkeypatch.setattr(replay_storage, 'WORK', work)
     campaign = work / 'paired-slices-fixture'
     campaign.mkdir(parents=True)
     database = campaign / 'source.db'
+    files = RecommendationFiles(tmp_path / 'original-recommendations')
+    receipt_encoded = recommendation_outputs.encode('mix', 'relax', {'tracks': ['x', 'y']})
+    receipt_expected = files.describe(receipt_encoded)
+    receipt_filename, receipt_checksum, receipt_size = files.publish_reserved(
+        1, receipt_encoded, expected=receipt_expected)
+    hash_filename, hash_checksum, hash_size = recommendation_outputs.publish(
+        tmp_path / 'original-recommendations',
+        recommendation_outputs.encode('radio', 'framing', {'tracks': ['a', 'b']}))
     with sqlite3.connect(database) as conn:
-        for owner in policy_documents.OWNERS:
-            conn.execute(f'CREATE TABLE {owner}(version TEXT PRIMARY KEY,configuration_filename TEXT,'
-                         'content_digest TEXT,configuration_offset INTEGER,byte_size INTEGER)')
-            for index, (filename, checksum, size, offset) in enumerate(policy_documents.publish_many(
-                    tmp_path / 'original-policies', [{'setting': 1}, {'setting': 2}])):
-                conn.execute(f'INSERT INTO {owner} VALUES(?,?,?,?,?)',
-                             (str(index), filename, checksum, offset, size))
-        conn.execute('CREATE TABLE prepared_outputs(id INTEGER PRIMARY KEY,surface TEXT,chunk_key TEXT,'
-                     'filename TEXT,content_digest TEXT,byte_size INTEGER)')
-        filename, checksum, size = recommendation_outputs.publish(tmp_path / 'original-recommendations',
-            recommendation_outputs.encode('radio', 'framing', {'tracks': ['a', 'b']}))
-        conn.execute('INSERT INTO prepared_outputs VALUES(1,?,?,?,?,?)',
-                     ('radio', 'framing', filename, checksum, size))
+        conn.execute('CREATE TABLE collection_file_writes(id INTEGER PRIMARY KEY,owner_id TEXT,'
+                     'content_digest TEXT,byte_size INTEGER,chunk_id INTEGER,chunk_filename TEXT)')
+        conn.execute(
+            "CREATE VIEW recommendation_chunks AS SELECT chunk_id AS id,"
+            "json_extract(owner_id,'$[2]') AS surface,json_extract(owner_id,'$[3]') AS chunk_key,"
+            "chunk_filename AS filename,content_digest,byte_size "
+            "FROM collection_file_writes WHERE chunk_id IS NOT NULL")
+        conn.executemany(
+            'INSERT INTO collection_file_writes VALUES(?,?,?,?,?,?)',
+            [
+                (1, json.dumps([1, 'prepared_outputs', 'mix', 'relax']),
+                 receipt_checksum, receipt_size, 1, receipt_filename),
+                (2, json.dumps([2, 'prepared_outputs', 'radio', 'framing']),
+                 hash_checksum, hash_size, 2, hash_filename),
+            ])
     return database, campaign
 
 
 def test_consumer_payload_copy_survives_original_collection_and_enforces_read_boundary(tmp_path, monkeypatch):
-    from yt_playlist.core import policy_documents, recommendation_outputs
+    from yt_playlist.core import recommendation_outputs
     database, campaign = private_payload_fixture(tmp_path, monkeypatch)
     with sqlite3.connect(database) as conn:
         before = replay_storage.owned_rows(conn)
@@ -194,7 +205,7 @@ def test_consumer_payload_copy_survives_original_collection_and_enforces_read_bo
     report = replay_storage.freeze(database, campaign)
     with sqlite3.connect(database) as conn:
         after = replay_storage.owned_rows(conn)
-    assert report['records'] == 5
+    assert report['records'] == 2
     assert [{key: value for key, value in row.items() if key != 'filename'} for row in after] == [
         {key: value for key, value in row.items() if key != 'filename'} for row in before]
     assert {path: replay_runtime.sha256(path) for path in source_hashes} == source_hashes
@@ -203,19 +214,21 @@ def test_consumer_payload_copy_survives_original_collection_and_enforces_read_bo
         Path(path).unlink()
     with pytest.MonkeyPatch.context() as patch:
         calls = replay_storage.guard_reads(patch, campaign)
-        assert policy_documents.read(after[0]['filename'], after[0]['digest'],
-            offset=after[0]['offset'], size=after[0]['bytes']) == {'setting': 1}
-        assert recommendation_outputs.read(after[-1]['filename'], after[-1]['digest'], after[-1]['bytes'],
+        assert recommendation_outputs.read(after[0]['filename'], after[0]['digest'], after[0]['bytes'],
+            surface='mix', chunk_key='relax') == {'tracks': ['x', 'y']}
+        assert recommendation_outputs.read(after[1]['filename'], after[1]['digest'], after[1]['bytes'],
             surface='radio', chunk_key='framing') == {'tracks': ['a', 'b']}
         with pytest.raises(ValueError, match='unarchived payload read'):
-            policy_documents.read(before[0]['filename'], before[0]['digest'])
+            recommendation_outputs.read(before[0]['filename'], before[0]['digest'], before[0]['bytes'],
+                surface='mix', chunk_key='relax')
         # Another valid archive under the research root is still a different
         # campaign; it cannot supply a missing file for this run.
-        sibling = campaign.with_name('paired-slices-other') / 'policies'
-        other_file, checksum, size, offset = next(iter(policy_documents.publish_many(sibling, [{'setting': 3}])))
+        sibling = campaign.with_name('paired-slices-other') / 'recommendations'
+        other_file, checksum, size = recommendation_outputs.publish(
+            sibling, recommendation_outputs.encode('radio', 'framing', {'tracks': ['z']}))
         with pytest.raises(ValueError, match='unarchived payload read'):
-            policy_documents.read(other_file, checksum, offset=offset, size=size)
-        assert calls == {'policy_reads': 1, 'prepared_output_reads': 1, 'outside_boundary_reads': 2}
+            recommendation_outputs.read(other_file, checksum, size, surface='radio', chunk_key='framing')
+        assert calls == {'prepared_output_reads': 2, 'outside_boundary_reads': 2}
 
 
 def test_missing_consumer_payload_cannot_partially_relocate_sql(tmp_path, monkeypatch):

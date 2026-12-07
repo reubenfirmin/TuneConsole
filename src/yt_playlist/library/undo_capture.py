@@ -36,11 +36,17 @@ def capture_copy(client, playlist_id, account_id, expected_videos=None, *, title
 
 def capture_post(client, playlist_id, *, expected_videos, expected_metadata=None,
                  sleep=time.sleep):
+    return capture_post_snapshot(client, playlist_id, expected_videos=expected_videos,
+                                 expected_metadata=expected_metadata, sleep=sleep)[0]
+
+
+def capture_post_snapshot(client, playlist_id, *, expected_videos, expected_metadata=None,
+                          sleep=time.sleep):
     # A complete later read proves contents, not ownership. Never capture an
     # unconstrained baseline, including when a caller cannot establish its effects.
     if expected_videos is None:
         logger.warning("Undo capture playlist=%s operation=verify_owned_effects unavailable", playlist_id)
-        return None
+        return None, None
     expected = list(expected_videos)
     for attempt in range(1, 4):
         detail, stage = None, "get_playlist"
@@ -56,7 +62,7 @@ def capture_post(client, playlist_id, *, expected_videos, expected_metadata=None
             if any(state.get(key) is not None and state[key] != value
                    for key, value in (expected_metadata or {}).items()):
                 raise ValueError("Readback metadata does not match the created playlist")
-            return state
+            return state, detail
         except Exception as exc:
             # No exception messages, response bodies, headers, titles or track IDs: parsers and
             # HTTP clients may embed credentials or entire payloads in their exception strings.
@@ -81,4 +87,4 @@ def capture_post(client, playlist_id, *, expected_videos, expected_metadata=None
                      detail.get("status", "STATUS_SUCCEEDED") != "STATUS_SUCCEEDED"))
         if attempt < 3:
             sleep(0.5 * attempt)
-    return None
+    return None, None

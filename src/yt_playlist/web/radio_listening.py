@@ -127,8 +127,9 @@ class RadioListening:
             # ran. Never replace that saved prefix with the reader's older one,
             # and never deduplicate deliberate repeated occurrences within it.
             prefix = list(scheduled) if result.active else []
-            tracks = list(prefix)
-            seen = {track['key'] for track in prefix}
+            tracks = [track for track in prefix
+                      if not track_excluded(track, excluded) and source._allowed(track)]
+            seen = {track['key'] for track in tracks}
             for track in branch['tracks']:
                 if track['key'] in seen:
                     continue

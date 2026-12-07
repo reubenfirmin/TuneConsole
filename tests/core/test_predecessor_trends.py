@@ -8,11 +8,6 @@ from yt_playlist.rec import trend_rollups
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Rollups retain actual SQL and publication without HTTP startup."""
-
-
 DAY = 86400
 STAMP = 1704844800  # 2024-01-10 UTC
 

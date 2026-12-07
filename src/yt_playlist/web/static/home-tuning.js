@@ -484,10 +484,7 @@ function genrePicker() {
   return {
     opts: [], query: '', open: false, sel: -1,
     load() {
-      if (window.__genreOpts) { this.opts = window.__genreOpts; return; }
-      fetch('/home/genres').then(r => r.json())
-        .then(d => { window.__genreOpts = d.options || []; this.opts = window.__genreOpts; })
-        .catch(() => {});
+      window.tcGenres('/home/genres').then(d => { this.opts = d.options || []; }).catch(() => {});
     },
     suggest() {
       const q = this.query.trim().toLowerCase();
@@ -507,11 +504,13 @@ function genrePicker() {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'axis=genre:' + encodeURIComponent(name),
       }).then(r => {
+        if (!r.ok) return null;
         syncMixTuningIndicator(r.headers.get('X-Mix-Tuning-Active'));
         const remaining = r.headers.get('X-Mix-Tuning-Remaining');
         if (remaining !== null) scheduleMixTuningExpiry(Number(remaining));
         return r.text();
       }).then(html => {
+        if (html === null) return;
         const bars = document.getElementById('fp-genre-bars');
         if (!bars) return;
         bars.innerHTML = html;                       // server-rendered bars (dedup + order correct)

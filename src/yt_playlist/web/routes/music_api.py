@@ -112,9 +112,17 @@ def build(ctx):
     @router.websocket('/player')
     async def player_socket(socket: WebSocket):
         host = socket.headers.get('host', '')
-        hostname = urlsplit('http://' + host).hostname
         origin = socket.headers.get('origin')
-        if hostname not in LOCAL_HOSTS or (origin and urlsplit(origin).hostname not in LOCAL_HOSTS):
+        try:
+            parsed_host = urlsplit('http://' + host) if host else None
+            if parsed_host is not None:
+                _ = parsed_host.port
+            hostname = parsed_host.hostname if parsed_host and parsed_host.netloc == host else None
+            origin_host = urlsplit(origin).hostname if origin else None
+        except ValueError:
+            await socket.close(code=1008)
+            return
+        if hostname not in LOCAL_HOSTS or (origin and origin_host not in LOCAL_HOSTS):
             await socket.close(code=1008)
             return
         await socket.accept()

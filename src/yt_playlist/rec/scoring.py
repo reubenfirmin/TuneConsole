@@ -25,23 +25,18 @@ def _playlist_track_rows(store, idx):
     track. Generated + grab-bag catch-all playlists are skipped (they don't shape taste)."""
     excluded = store.rec_eligibility.excluded_playlist_ids()  # generated playlists don't shape taste
     catchall = store.rec_eligibility.catchall_playlist_ids()  # overlarge grab-bags carry weak signal
+    eligible = [p for p in store.playlists.get_playlists()
+                if p.id not in excluded and p.id not in catchall]
+    track_keys = store.playlists.get_playlists_track_keys([p.id for p in eligible])
     result = []
-    for p in store.playlists.get_playlists():
-        if p.id in excluded or p.id in catchall:             # skip generated + grab-bags (coherent large OK)
-            continue
-        rows = [idx[k] for k in store.playlists.get_playlist_track_keys(p.id) if k in idx]
+    for p in eligible:
+        rows = [idx[k] for k in track_keys.get(p.id, ()) if k in idx]
         if rows:
             result.append((p.title, p.id, rows))
     return result
 
 
-def _centroid_from_rows(M, rows):
-    """Pure: unit centroid of `M`'s given row indices, or None for an empty/degenerate set."""
-    if not rows:
-        return None
-    c = M[rows].mean(0)
-    n = np.linalg.norm(c)
-    return c / n if n > 0 else None
+_centroid_from_rows = vector_math.centroid
 
 
 def _centroids_from_playlist_rows(M, rows, stats) -> PlaylistTaste:
@@ -343,21 +338,18 @@ def facet_preferences(store, now, *, recent=None):
     return FacetPreferences(weights, standing, recent, params)
 
 
-def facet_breakdown(store, now):
+def facet_breakdown(store, now, *, weights=None, session=None):
     """Expose the individual contributions behind the current facet preferences."""
-    return dict(weights=store.rec_model.baseline_weights(now=now,
-                    revert_halflife_d=rec_params.get_param(store, 'weight_revert_halflife_d')),
-                session=store.rec_model.get_session_weights(now), standing=facet_preferences(store, now).standing,
-                leans=transient.facet_leans(store, now),
-                fparams=tuple(rec_params.get_param(store, name) for name in
-                              ('facet_gain', 'facet_mult_min', 'facet_mult_max')))
-
-
-def mode_breakdown(store, now):
-    evidence = layers.recent_evidence(store, now)
-    commands = layers.listening(store)
-    return (commands.now_mode_mix(now, evidence=evidence), commands.session_mode_mix(now, evidence=evidence),
-            commands.evidence_coverage(now, evidence=evidence))
+    standing = {} if now is not None and mix_tuning.expiry(store, now)['ordinary'] else store.rec_model.get_leans()
+    return dict(
+        weights=(store.rec_model.baseline_weights(now=now,
+                     revert_halflife_d=rec_params.get_param(store, 'weight_revert_halflife_d'))
+                 if weights is None else weights),
+        session=store.rec_model.get_session_weights(now) if session is None else session,
+        standing=standing,
+        leans=transient.facet_leans(store, now),
+        fparams=tuple(rec_params.get_param(store, name) for name in
+                      ('facet_gain', 'facet_mult_min', 'facet_mult_max')))
 
 
 def _family_preferences(facets, groups):
@@ -671,10 +663,14 @@ def audio_alignment(idx, content_vecs, tilt):
     if CV is None:
         return None
     boost = np.zeros(len(idx))
+    matched_r, matched_ci = [], []
     for k, r in idx.items():
         ci = cidx.get(k)
         if ci is not None:
-            boost[r] = float(CV[ci] @ tilt)
+            matched_r.append(r)
+            matched_ci.append(ci)
+    if matched_r:
+        boost[matched_r] = CV[matched_ci] @ tilt
     return boost
 
 

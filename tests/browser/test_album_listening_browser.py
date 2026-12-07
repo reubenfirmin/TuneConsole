@@ -64,19 +64,25 @@ def album_app(store, without_metadata_providers, monkeypatch):
         port = sock.getsockname()[1]
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning'))
         with LiveServer(server, sockets=[sock]):
-            yield SimpleNamespace(base=f'http://127.0.0.1:{port}', sent=sent, bridge=bridge,
-                                  client=client, store=store)
+            state = SimpleNamespace(base=f'http://127.0.0.1:{port}', sent=sent, bridge=bridge,
+                                    client=client, store=store, active=True)
+            try:
+                yield state
+            finally:
+                state.active = False
 
 
 def _player(page, app):
     observed_token = None
     status = {'connected': True, 'now_playing': {
         'video_id': 'one', 'title': 'Opening', 'artist': 'The Evening Sessions',
-        'paused': False, 'playlist_ytm_id': 'OTHER_QUEUE', 'album_browse_id': 'MPRE_album',
+        'paused': False, 'snapshot_age': 0, 'playlist_ytm_id': 'OTHER_QUEUE', 'album_browse_id': 'MPRE_album',
         'likeStatus': 'INDIFFERENT', 'thumbnail': '/album-cover.svg', 'position': 30, 'duration': 200,
         'source': {'kind': 'album', 'url': '/album?browse=MPRE_album', 'title': 'Late Night'}}}
     def sample():
         nonlocal observed_token
+        if not app.active:
+            return None
         song = status.get('now_playing')
         if song and app.sent and (token := app.sent[-1].get('playbackId')):
             if token != observed_token:
@@ -89,9 +95,9 @@ def _player(page, app):
         return song
 
     page.route('**/bridge/status', lambda route: route.fulfill(json={**status,
-        'connected': app.bridge.connected, 'now_playing': sample()}))
+        'connected': app.active and app.bridge.connected, 'now_playing': sample()}))
     page.route('**/bridge/track-end', lambda route: route.fulfill(json={
-        'connected': app.bridge.connected, 'seen_at': monotonic(), 'playing': sample()}))
+        'connected': app.active and app.bridge.connected, 'seen_at': monotonic(), 'playing': sample()}))
     page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
     page.route('**/album-cover.svg', lambda route: route.fulfill(body=_COVER, content_type='image/svg+xml'))
     return status
@@ -303,7 +309,8 @@ def test_delayed_album_reply_cannot_open_artwork_after_a_newer_song(album_app, p
     assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
     expect(button).to_be_enabled()
     expect(button).not_to_have_attribute('aria-disabled', 'true')
-    assert len(album_app.sent) == 2 and album_app.sent[-1]['url'] == newer
+    navigations = [message for message in album_app.sent if message.get('type') == 'navigate']
+    assert len(navigations) == 2 and navigations[-1]['url'] == newer
     expect(dialog).to_be_hidden()
     expect(page.get_by_role('button', name='Show album artwork')).to_be_hidden()
 

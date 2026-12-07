@@ -30,12 +30,6 @@ from yt_playlist.controllers.recommendation_publications import RecommendationPu
 
 
 @pytest.fixture
-def disable_periodic_library_sync():
-    # These readers do not construct a web application or background sync loop.
-    pass
-
-
-@pytest.fixture
 def reader_store(tmp_path, native_sql_calls, without_query_timing):
     # Lifetime roots use real writer transactions; only the seed publisher needs
     # snapshot coordination, supplied separately below the close operation.

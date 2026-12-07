@@ -9,6 +9,7 @@ from yt_playlist.repos import catalog_keys, listening_repair, worker_settings
 from yt_playlist.repos import listening_views, recommendation_invalidation
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.repos.sql import in_placeholders
 
 
 _PLAY_QUEUE = (
@@ -53,13 +54,6 @@ class HistoryRepo(Repo):
             yield
 
     @synchronized
-    def local_listen_source_exists(self, media_id):
-        return self.conn.execute('''
-            SELECT 1 FROM track_sources WHERE local_id=? AND source_type='local'
-                AND library_origin='local_music'
-        ''', (media_id,)).fetchone() is not None
-
-    @synchronized
     def record_local_listen(self, media_id, capture, reference, audible, generated, completed, played_at, timezone,
                             *, playlist_id=None):
         from yt_playlist.core.listening_calendar import day_at
@@ -78,7 +72,7 @@ class HistoryRepo(Repo):
                         WHERE local_capture_id=? AND local_completed_at IS NULL
                     ''', (played_at, audible, capture))
                     if updated.rowcount:
-                        self.conn.execute(worker_settings.increment_sql(EVIDENCE_REVISION))
+                        worker_settings.increment(self.conn, EVIDENCE_REVISION)
                         recommendation_invalidation.queue_refresh(self.conn)
                 return True
             if playlist_id is not None and self.conn.execute(
@@ -142,15 +136,16 @@ class HistoryRepo(Repo):
     def record_days(self, account_id, taken_at, observations, timezone):
         """Persist prepared subjects and calendar-day projections."""
         with self.conn.atomic():
-            for key, subject, recording, source_day, day, source in observations:
-                self.conn.execute('INSERT INTO main.listening_observations(account_id,raw_identity_key,unresolved_subject_key,recording_id,'
-                    'source_day,day,source,timezone,precision,first_observed_at,last_observed_at) '
-                    "VALUES (?,?,?,?,?,?,?,?,'calendar_day',?,?) "
-                    'ON CONFLICT(account_id,raw_identity_key,source_day,source,timezone) DO UPDATE SET '
-                    'first_observed_at=min(first_observed_at,excluded.first_observed_at),'
-                    'last_observed_at=max(last_observed_at,excluded.last_observed_at)',
-                    (account_id, key, None if recording else subject, recording,
-                     source_day, day, source, timezone, taken_at, taken_at))
+            self.conn.executemany(
+                'INSERT INTO main.listening_observations(account_id,raw_identity_key,unresolved_subject_key,recording_id,'
+                'source_day,day,source,timezone,precision,first_observed_at,last_observed_at) '
+                "VALUES (?,?,?,?,?,?,?,?,'calendar_day',?,?) "
+                'ON CONFLICT(account_id,raw_identity_key,source_day,source,timezone) DO UPDATE SET '
+                'first_observed_at=min(first_observed_at,excluded.first_observed_at),'
+                'last_observed_at=max(last_observed_at,excluded.last_observed_at)',
+                [(account_id, key, None if recording else subject, recording,
+                  source_day, day, source, timezone, taken_at, taken_at)
+                 for key, subject, recording, source_day, day, source in observations])
 
     @synchronized
     def reset_play_history(self, account_id=None) -> None:
@@ -206,7 +201,7 @@ class HistoryRepo(Repo):
         eligible = names.get('eligible_listening_evidence', 'eligible_listening_evidence')
         if exclude_list_ids:
             excl = list(exclude_list_ids)
-            ph = ",".join("?" * len(excl))
+            ph = in_placeholders(excl)
             q = ("WITH " + (prefix + ',' if prefix else '') +
                  "kept AS MATERIALIZED (SELECT pe.account_id,pe.identity_key,pe.played_at,c.day "
                  f"FROM {events} pe JOIN play_event_calendar c ON c.event_id=pe.id "
@@ -240,7 +235,7 @@ class HistoryRepo(Repo):
         # Resolve exact event shadows once for the requested calendar window.
         # Ordinary and excluded-playlist events suppress every coarse source.
         # Other generated events suppress only YouTube Music history shadows.
-        extra = (' OR pe.playlist_ytm_id IN (' + ','.join('?' for _ in excluded) + ')') if excluded else ''
+        extra = (' OR pe.playlist_ytm_id IN (' + in_placeholders(excluded) + ')') if excluded else ''
         return [dict(row) for row in self.conn.execute(
             'WITH exact AS MATERIALIZED ('
             'SELECT pe.account_id,pe.identity_key,c.day,'
@@ -262,7 +257,7 @@ class HistoryRepo(Repo):
         keys = list(dict.fromkeys(keys))
         if not keys:
             return {}
-        placeholders = ",".join("?" for _ in keys)
+        placeholders = in_placeholders(keys)
         return {r["identity_key"]: float(r["last"]) for r in self.conn.execute(
             f"SELECT identity_key, MAX(at) last FROM listening_activity "
             f"WHERE identity_key IN ({placeholders}) GROUP BY identity_key", keys)}
@@ -386,7 +381,7 @@ class HistoryRepo(Repo):
         excluded = list(dict.fromkeys(exclude_list_ids))
         eligible = "1"
         if excluded:
-            slots = ",".join("?" for _ in excluded)
+            slots = in_placeholders(excluded)
             eligible = f"(playlist_ytm_id IS NULL OR playlist_ytm_id NOT IN ({slots}))"
         row = self.conn.execute(
             "SELECT COUNT(DISTINCT identity_key) tracks,"
@@ -442,7 +437,7 @@ class HistoryRepo(Repo):
                        "AND s.source='live') AS live")
         if exclude_list_ids:
             excl = list(exclude_list_ids)
-            placeholders = ",".join("?" * len(excl))
+            placeholders = in_placeholders(excl)
             q = (f"SELECT {fields} FROM play_event_subjects e WHERE played_at>=? "
                  f"AND (playlist_ytm_id IS NULL OR playlist_ytm_id NOT IN ({placeholders})) "
                  + evidence + "ORDER BY played_at, id")

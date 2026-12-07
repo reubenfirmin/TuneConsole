@@ -3,8 +3,10 @@
 The graph is a proposal built from indexed evidence. It does not assign groups or
 turn a score into a probability of listener enjoyment.
 """
+from bisect import bisect_left
 from collections import defaultdict
 from hashlib import sha256
+import heapq
 from math import gcd
 
 from yt_playlist.core.activity import check_stopping
@@ -15,12 +17,16 @@ NEIGHBORS = 8
 OTHER_GROUP_NEIGHBORS = 2
 
 
-def _sample(bucket, key, count, cursor=0):
+def _key_hash(key):
+    return int.from_bytes(sha256(key.encode()).digest()[:8], 'big')
+
+
+def _sample(bucket, key_hash, count, cursor=0):
     if count <= 0:
         return ()
     if len(bucket) <= count:
         return bucket
-    start = int.from_bytes(sha256(key.encode()).digest()[:8], 'big') % len(bucket)
+    start = key_hash % len(bucket)
     stride = max(1, len(bucket) // count)
     while gcd(stride, len(bucket)) != 1:
         stride += 1
@@ -58,9 +64,10 @@ def _sound_index(rows):
     return ordered, positions
 
 
-def _candidates(rows, index, postings, sound_index, cursor=0):
+def _candidates(rows, index, postings, sound_index, cursor=0, *, key_hashes=None):
     row = rows[index]
     key = row.sound.key
+    key_hash = key_hashes[index] if key_hashes is not None else _key_hash(key)
     pool = set()
     ordered, positions = sound_index
     # Cross-style sound candidates get first claim on the bounded budget.
@@ -71,12 +78,12 @@ def _candidates(rows, index, postings, sound_index, cursor=0):
     for kind, value, budget in (('artist', row.artist, 32), ('genre', row.sound.genre, 40),
                                 ('family', row.sound.family, 24)):
         if value:
-            pool.update(_sample(postings.get((kind, value), ()), key, budget, cursor))
+            pool.update(_sample(postings.get((kind, value), ()), key_hash, budget, cursor))
     for kind, values, budget in (('album', row.albums, 32), ('playlist', row.playlists, 32)):
         if values:
             allowance = max(1, budget // len(values))
             for value in sorted(values, key=str):
-                pool.update(_sample(postings.get((kind, value), ()), key, allowance, cursor))
+                pool.update(_sample(postings.get((kind, value), ()), key_hash, allowance, cursor))
     if row.measured_vibes:
         allowance = max(1, 24 // len(row.measured_vibes))
         for name, score, _support in row.measured_vibes:
@@ -84,15 +91,24 @@ def _candidates(rows, index, postings, sound_index, cursor=0):
             for adjacent in (bucket - 1, bucket, bucket + 1):
                 if 0 <= adjacent <= 9:
                     pool.update(_sample(postings.get(('measured_vibe', name, adjacent), ()),
-                                        key, allowance, cursor))
+                                        key_hash, allowance, cursor))
     # A small library-wide probe makes sparse or separate musical areas
     # reachable. Its low-support results remain visibly weak proposals.
-    pool.update(_sample(range(len(rows)), key, 8, cursor))
+    pool.update(_sample(range(len(rows)), key_hash, 8, cursor))
     pool.discard(index)
-    # Fixed priority by canonical key prevents early database row IDs from
-    # monopolizing a crowded candidate set.
-    return sorted(pool, key=lambda other: (sha256((key + '\0' + rows[other].sound.key).encode()).digest(),
-                                            rows[other].sound.key))[:MAX_CANDIDATES]
+    if len(pool) <= MAX_CANDIDATES:
+        return sorted(pool)
+    # Fixed priority by canonical key hash prevents early database row IDs from
+    # monopolizing a crowded candidate set without hashing every pair.
+    if key_hashes is None:
+        return heapq.nsmallest(
+            MAX_CANDIDATES, pool,
+            key=lambda other: ((((key_hash ^ _key_hash(rows[other].sound.key)) * 0x9E3779B97F4A7C15)
+                                & 0xFFFFFFFFFFFFFFFF), rows[other].sound.key))
+    return heapq.nsmallest(
+        MAX_CANDIDATES, pool,
+        key=lambda other: ((((key_hash ^ key_hashes[other]) * 0x9E3779B97F4A7C15)
+                            & 0xFFFFFFFFFFFFFFFF), rows[other].sound.key))
 
 
 class NeighborIndex:
@@ -103,11 +119,13 @@ class NeighborIndex:
         self.keys = [row.sound.key for row in self.rows]
         if len(set(self.keys)) != len(self.keys):
             raise ValueError('Neighbor graph requires unique canonical recordings')
+        self._key_hashes = tuple(_key_hash(key) for key in self.keys)
         self.postings = _postings(self.rows)
         self.sound_index = _sound_index(self.rows)
 
     def candidates(self, index, cursor=0):
-        return _candidates(self.rows, index, self.postings, self.sound_index, cursor)
+        return _candidates(self.rows, index, self.postings, self.sound_index, cursor,
+                           key_hashes=self._key_hashes)
 
     def nominate(self, index, membership=None, cursor=0, scored=None):
         """Score one bounded slice and nominate relative neighbors."""
@@ -195,9 +213,12 @@ def local_edges(indexer, source, existing_others, membership, cursors, scored=No
 
 
 def recording_neighbors(graph, key):
-    index = {value: place for place, value in enumerate(graph['keys'])}.get(key)
-    return ([] if index is None else [(graph['keys'][other], score / 1000, support / 1000)
-                                     for other, score, support in graph['neighbors'][index]])
+    keys = graph['keys']
+    index = bisect_left(keys, key)
+    if index >= len(keys) or keys[index] != key:
+        return []
+    return [(keys[other], score / 1000, support / 1000)
+            for other, score, support in graph['neighbors'][index]]
 
 
 def group_neighbors(graph, membership, group_id):

@@ -2,12 +2,7 @@
 one-time cleanup that bounds the existing pool with no network."""
 import random
 
-from yt_playlist.core.store import Store
 from yt_playlist.rec import discover, rec_params
-
-
-def _s():
-    s = Store(":memory:"); s.init_schema(); return s
 
 
 def _info(n):
@@ -15,8 +10,8 @@ def _info(n):
                         "thumbnail": None} for i in range(n)]}
 
 
-def test_scan_artist_caps_and_rotates_out_shown():
-    s = _s()
+def test_scan_artist_caps_and_rotates_out_shown(store):
+    s = store
     discover._scan_artist_albums(s, "Art", _info(8), set(), set(), None, 1.0, per=3,
                                  rng=random.Random(0))
     pooled = s.discovery.discovered_albums_for_artist("Art")
@@ -30,8 +25,8 @@ def test_scan_artist_caps_and_rotates_out_shown():
     assert len(pooled2) == 3 and shown not in pooled2
 
 
-def test_cleanup_drops_non_top_artists_caps_and_prunes_orphans(monkeypatch):
-    s = _s()
+def test_cleanup_drops_non_top_artists_caps_and_prunes_orphans(store, monkeypatch):
+    s = store
     for i in range(5):
         s.discovery.upsert_discovered_album(f"k{i}", "Keep", f"T{i}", "2000", None, 0.0)
     for i in range(2):

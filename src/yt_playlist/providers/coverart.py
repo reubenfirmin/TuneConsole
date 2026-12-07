@@ -11,8 +11,8 @@ release; transient errors get a short, increasing retry delay rather than one re
 """
 from dataclasses import dataclass
 
-from yt_playlist.integrations.base import AccessState
 from yt_playlist.integrations.coverartarchive import CoverArtArchiveIAO, API, ERROR_RETRY
+from yt_playlist.providers.base import IAOProvider
 _MAX_RELEASES = 4          # candidates to try before accepting that there is no art
 _iao = CoverArtArchiveIAO()
 
@@ -25,12 +25,8 @@ class CoverResult:
     error: str = ""
 
 
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
-
-
-def tripped() -> bool:
-    return not _iao.availability().ready(_iao.now())
+_provider = IAOProvider(lambda: _iao)
+access, tripped = _provider.access, _provider.tripped
 
 
 def _get_json(url):

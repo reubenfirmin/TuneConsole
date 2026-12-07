@@ -19,16 +19,16 @@
 <script defer data-page-script src="/static/{{ asset }}.js?v={{ asset_v }}"></script>
 {% endfor %}
 {% endblock %}
-{# Transient success toast (e.g. re-authed with auto-sync on, nothing for them to do). Mirrors the
-   OOB error toast: Alpine auto-dismisses after 5s. Renders into base.html's #toasts container. #}
-{% block toasts %}{% if toast %}
-<div class="toast toast-ok" x-data="{ show: true }" x-show="show" x-cloak
-     x-init="setTimeout(() => show = false, 5000)">
-  <span class="toast-body">{{ toast }}</span>
-  <button type="button" class="toast-x" @click="show = false" aria-label="Dismiss">×</button>
-</div>
-{% endif %}{% endblock %}
 {% block body %}
+{% if toast %}
+<div class="toasts" aria-live="polite">
+  <div class="toast toast-ok" x-data="{ show: true }" x-show="show" x-cloak
+       x-init="setTimeout(() => show = false, 5000)">
+    <span class="toast-body">{{ toast }}</span>
+    <button type="button" class="toast-x" @click="show = false" aria-label="Dismiss">×</button>
+  </div>
+</div>
+{% endif %}
 <script type="application/json" id="home-area-assets">{{ {'scripts': area_scripts, 'version': asset_v}|tojson }}</script>
 {% if show_welcome %}{% include '_partials/onboarding_welcome.html' %}{% endif %}
 {% if flash %}

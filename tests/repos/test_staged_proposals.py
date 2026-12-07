@@ -13,7 +13,6 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core import recommendation_pools as pools, schema_inspection
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
-from yt_playlist.core.db_space import LowDiskSpace
 from yt_playlist.core.migrations import current
 from yt_playlist.core.migrations.runner import MigrationError
 from yt_playlist.core.store import Store
@@ -23,18 +22,9 @@ from yt_playlist.repos import recommendation_pool_membership, recommendation_pub
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # These repository cases do not construct an HTTP app or a sync worker.
-    pass
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    # Candidate staging needs the real schema and revision guards, without an
-    # unrelated genre vocabulary. Every case keeps its own WAL file and readers.
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture
@@ -200,10 +190,10 @@ def test_low_disk_space_during_staging_keeps_last_good_publication(database, mon
     append = recommendation_pool_membership.append
     def full(conn, identity, candidates, start):
         if start >= publication.BATCH_ROWS:
-            raise LowDiskSpace('injected full disk')
+            raise RuntimeError('injected full disk')
         return append(conn, identity, candidates, start)
     monkeypatch.setattr(recommendation_pool_membership, 'append', full)
-    with pytest.raises(LowDiskSpace, match='injected full disk'):
+    with pytest.raises(RuntimeError, match='injected full disk'):
         stage(database, prepared)
     assert database.recommendations.head('home')['id'] == old.generation_id
     assert not database.conn.in_transaction

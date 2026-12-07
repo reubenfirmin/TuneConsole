@@ -1,5 +1,6 @@
 """Persist typed accepted content inputs independently of provider updates."""
 import math
+from yt_playlist.repos.sql import in_placeholders
 
 
 SCOPES = ('library', 'discovered')
@@ -62,7 +63,7 @@ def upsert_values(conn, key, fields, digest, now, revision, *, empty):
     row = conn.execute('SELECT id FROM recordings WHERE identity_key=? AND redirect_recording_id IS NULL',
                        (key,)).fetchone()
     columns = ','.join(COLUMNS)
-    placeholders = ','.join('?' for _ in values)
+    placeholders = in_placeholders(values)
     updates = ','.join(f'{column}=excluded.{column}' for column in COLUMNS)
     if row:
         conn.execute(f'INSERT INTO prepared_recording_inputs(recording_id,{columns}) VALUES (?,{placeholders}) '

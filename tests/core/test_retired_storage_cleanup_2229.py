@@ -9,11 +9,6 @@ from yt_playlist.core import file_collection
 from yt_playlist.core.managed_file_candidates import prune_retired_tree
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Retention tests do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def _schema():
     with bounded_consumer_schema((('rock', 'Rock'),)) as source:

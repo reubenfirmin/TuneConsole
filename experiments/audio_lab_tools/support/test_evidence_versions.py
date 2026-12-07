@@ -40,12 +40,13 @@ def test_readonly_reports_preserve_calculations_and_saved_state(
     expected_channels = set(comparison.VIBES) | set(INTENSITY_CHANNELS)
     assert {row['vibe'] for row in measured} == expected_channels
     assert len(measured) == 8  # Six purpose scores plus activation and force.
-    assert all(not {'inputs_version', 'model_version', 'inputs_version_id'} & row.keys() for row in measured)
+    assert all(not {'inputs_version', 'model_version'} & row.keys()
+               and row.get('inputs_version_id') is None for row in measured)
     assert {sample_id for row in measured for sample_id in row['sample_ids']} == {
         sample['id'] for sample in samples}
     predicted = report['cases']['vibe:artist_genre']['current_vibes']
     assert {row['vibe'] for row in predicted} == expected_channels
-    assert all('policy_version' not in row for row in predicted)
+    assert all('policy_version' not in row and row.get('inputs_version_id') is None for row in predicted)
     assert {row['measurement_id'] for row in measured} == {
         input_['id'] for fit in predicted for input_ in fit['contributors']}
 

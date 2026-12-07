@@ -1,4 +1,5 @@
 """SQLite reads for offline audio studies using captured library databases."""
+from yt_playlist.repos.sql import in_placeholders
 
 
 def profile_count(conn):
@@ -58,7 +59,7 @@ def sample_files_in_run(conn, run_id):
 
 
 def samples_for_videos(conn, videos):
-    slots = ','.join('?' for _ in videos)
+    slots = in_placeholders(videos)
     return conn.execute(f'SELECT * FROM sample_attributes WHERE video_id IN ({slots}) '
                         'ORDER BY captured_at DESC,id DESC', videos)
 

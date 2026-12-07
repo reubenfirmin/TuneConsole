@@ -2,7 +2,7 @@
 (() => {
   if (location.origin !== 'https://music.youtube.com') return;
   const REVISION = 5;
-  const previous = window.__tcAudioCapture || window.__tcAudioPreviewCapture;
+  const previous = window.__tcAudioCapture;
   if (previous?.revision >= REVISION) return;
   previous?.stop();
   let current = null, waiting = null;
@@ -28,7 +28,7 @@
     // Use the existing player-derived sensor, never the browsed page URL:
     // listeners may browse another album while the current song keeps playing.
     const data = event.data;
-    if (event.source !== window || data?.__tcSensorVersion !== 4
+    if (event.source !== window || event.origin !== location.origin || data?.__tcSensorVersion !== 4
         || !Number.isSafeInteger(data.__tcSensorRevision) || data.__tcSensorRevision < 8
         || !data.__tcNow) return;
     const media = readyMedia();
@@ -219,10 +219,6 @@
         if (media.mediaKeys) throw Error('This player uses DRM. Direct audio capture is blocked.');
         if (!media.captureStream || typeof MediaRecorder !== 'function' || !MediaRecorder.isTypeSupported(MIME))
           throw Error('This browser does not support lossless direct audio capture.');
-        // Chromium's element capture routes interfere when the old three-second
-        // diagnostic and the model excerpt capture the same player concurrently.
-        // Retire the diagnostic before opening the model's single capture route.
-        window.__tcAudioProbe?.stop();
         const stream = media.captureStream(), trackGuard = guard(stream);
         const audio = stream.getAudioTracks();
         stream.getVideoTracks().forEach(track => track.stop());
@@ -304,14 +300,10 @@
     window.removeEventListener('pagehide', controller.stop);
     clearInterval(lifetime);
     delete window.__tcAudioCapture;
-    delete window.__tcAudioPreviewCapture;
   }};
-  // Already-open tabs may reinject the earlier script after an extension update.
-  // Keep its revision marker so it cannot install a second capture controller.
-  window.__tcAudioPreviewCapture = controller;
   chrome.runtime.onConnect.addListener(connect);
   window.addEventListener('pagehide', controller.stop);
   const lifetime = setInterval(() => {
     try { if (!chrome.runtime.id) controller.stop(); } catch (e) { controller.stop(); }
-  }, 1000);
+  }, 5000);
 })();

@@ -16,11 +16,6 @@ NOW = 2000*DAY
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These listening/selection checks never construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     # Remembered-song eligibility reads ratings and listening, with no genre

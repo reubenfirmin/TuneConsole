@@ -14,7 +14,7 @@ from copy import deepcopy
 from hashlib import sha256
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.util import net
 
 API = 'https://api.discogs.com'
@@ -26,42 +26,13 @@ MISS_TTL = 3600
 _LOG = logging.getLogger(__name__)
 
 
-class DiscogsIAO:
-    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic,
-                 open_fn=None, pacer=None):
-        self.now = now_fn
-        self.monotonic = monotonic_fn
-        self.open = open_fn
-        self.pacer = pacer or RateLimiter(2.5)
-        self._lock = threading.RLock()
-        self._scope = ContextVar('discogs_access_scope', default=None)
-        self._availability = Availability()
-        self._failures = 0
-        self._cache = OrderedDict()
-        self._waits = OrderedDict()
-
-    @contextmanager
-    def context(self, state=None):
-        # `state` is a narrow CredentialedAccessState (see integrations/base.py),
-        # never a Store: it carries exactly the cooldown and settings reads below.
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
+class DiscogsIAO(BaseIAO):
+    provider_name = 'discogs'
+    min_interval = 2.5
+    cache_size = CACHE_SIZE
 
     def token(self):
-        state = self._scope.get()
-        return state.credential() if state is not None and hasattr(state, 'credential') else None
-
-    def availability(self):
-        with self._lock:
-            state = self._scope.get()
-            saved = state.integration_cooldown('discogs') if state else None
-            if saved and saved['retry_at'] > self._availability.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return self._availability
+        return self._credential()
 
     def search(self, params, *, tok=None, timeout=TIMEOUT_S):
         return self.get('database/search', params, tok, timeout=timeout)
@@ -148,28 +119,38 @@ class DiscogsIAO:
         params = {key: value for key, value in params.items() if key != 'token'}
         search = path == 'database/search'
         check_cancellable_work()
+        scoped = hasattr(self._scope.get(), 'credential')
+        configured = self.token() if scoped else tok
+        digest = sha256(configured.encode()).digest() if configured else None
+        if search and not configured:
+            raise self._error(Availability(self.now() + 30,
+                'Discogs search requires a token'), outage=False)
+        # Public responses have user_data removed before sharing. Search cache
+        # identity includes the credential digest; no token enters cache keys.
+        key = (path, tuple(sorted((name, str(value)) for name, value in params.items())),
+               digest if search else None)
         with self._lock:
             check_cancellable_work()
-            scoped = hasattr(self._scope.get(), 'credential')
-            configured = self.token() if scoped else tok
-            digest = sha256(configured.encode()).digest() if configured else None
-            auth_wait = self._waits.get(('credential', digest), (Availability(), False))[0]
-            # A known bad optional token must not prevent unrelated public reads.
-            used_token = configured if search or auth_wait.ready(self.now()) else None
-            if search and not configured:
-                raise self._error(Availability(self.now() + 30,
-                    'Discogs search requires a token'), outage=False)
-            # Public responses have user_data removed before sharing. Search cache
-            # identity includes the credential digest; no token enters cache keys.
-            key = (path, tuple(sorted((name, str(value)) for name, value in params.items())),
-                   digest if search else None)
             cached = self._cache.get(key)
             if cached and self.monotonic() < cached[1]:
                 self._cache.move_to_end(key)
                 _LOG.debug('Discogs request endpoint=%s outcome=cache', path.split('/')[0])
                 return deepcopy(cached[0])
+        credential_changed = False
+        with self._inflight.key(key):
+            with self._lock:
+                check_cancellable_work()
+                auth_wait = self._waits.get(('credential', digest), (Availability(), False))[0]
+                # A known bad optional token must not prevent unrelated public reads.
+                used_token = configured if search or auth_wait.ready(self.now()) else None
+                cached = self._cache.get(key)
+                if cached and self.monotonic() < cached[1]:
+                    self._cache.move_to_end(key)
+                    _LOG.debug('Discogs request endpoint=%s outcome=cache', path.split('/')[0])
+                    return deepcopy(cached[0])
+                key_wait = self._waits.get(key, (Availability(), False))
             availability = self.availability()
-            candidates = [(availability, True), self._waits.get(key, (Availability(), False))]
+            candidates = [(availability, True), key_wait]
             if search:
                 candidates.append((auth_wait, False))
             wait, outage = max(candidates, key=lambda value: value[0].retry_at)
@@ -177,80 +158,86 @@ class DiscogsIAO:
                 self.pacer.wait(1.1 if used_token else 2.5)
                 check_cancellable_work()
                 availability = self.availability()
-                if availability.retry_at > wait.retry_at:
-                    wait, outage = availability, True
+                with self._lock:
+                    key_wait = self._waits.get(key, (Availability(), False))
+                    auth_wait = self._waits.get(('credential', digest), (Availability(), False))[0]
+                candidates = [(availability, True), key_wait]
+                if search:
+                    candidates.append((auth_wait, False))
+                wait, outage = max(candidates, key=lambda value: value[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._error(wait, outage=outage)
                 _LOG.debug('Discogs request endpoint=%s outcome=deferred retry_at=%.3f',
                            path.split('/')[0], error.retry_at)
                 if cached and cached[2]:
-                    self._cache.move_to_end(key)
+                    with self._lock:
+                        if key in self._cache:
+                            self._cache.move_to_end(key)
                     return deepcopy(cached[0])
                 raise error
             if scoped and self.token() != configured:
-                return self.get(path, params, timeout=timeout)
-            request_params = {**params, **({'token': used_token} if used_token else {})}
-            request = urllib.request.Request(API + '/' + path +
-                ('?' + urllib.parse.urlencode(request_params) if request_params else ''),
-                headers={'User-Agent': USER_AGENT, 'Accept': 'application/json'})
-            started = self.monotonic()
-            try:
-                with (self.open or urllib.request.urlopen)(request, timeout=timeout) as response:
-                    data = json.load(response)
-                self._validate(path, data)
-                if not search:
-                    data.pop('user_data', None)
-            except (WorkClosing, WorkBudgetExceeded):
-                raise
-            except Exception as exc:
-                if isinstance(exc, urllib.error.HTTPError):
-                    exc.close()
-                if not search and isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
-                    data = {}
-                else:
-                    error = self._failed(exc, key, digest if used_token else None)
-                    _LOG.info('Discogs request endpoint=%s outcome=retry retry_at=%.3f elapsed=%.3f',
-                              path.split('/')[0], error.retry_at, self.monotonic() - started)
-                    if cached and cached[2]:
-                        self._cache.move_to_end(key)
-                        return deepcopy(cached[0])
-                    raise error from exc
-            self._failures = 0
-            self._availability = Availability()
-            state = self._scope.get()
-            if state:
-                state.clear_integration_cooldown('discogs', availability.retry_at)
-            self._waits.pop(key, None)
-            if used_token:
-                self._waits.pop(('credential', digest), None)
-            useful = bool(data.get('results')) if search else bool(data)
-            self._cache[key] = (deepcopy(data), self.monotonic() +
-                                (POSITIVE_TTL if useful else MISS_TTL), useful)
-            self._cache.move_to_end(key)
-            while len(self._cache) > CACHE_SIZE:
-                self._cache.popitem(last=False)
-            _LOG.debug('Discogs request endpoint=%s outcome=success elapsed=%.3f',
-                       path.split('/')[0], self.monotonic() - started)
-            return data
+                credential_changed = True
+            if not credential_changed:
+                request_params = {**params, **({'token': used_token} if used_token else {})}
+                request = urllib.request.Request(API + '/' + path +
+                    ('?' + urllib.parse.urlencode(request_params) if request_params else ''),
+                    headers={'User-Agent': USER_AGENT, 'Accept': 'application/json'})
+                started = self.monotonic()
+                try:
+                    with (self.open or urllib.request.urlopen)(request, timeout=timeout) as response:
+                        data = json.load(response)
+                    self._validate(path, data)
+                    if not search:
+                        data.pop('user_data', None)
+                except (WorkClosing, WorkBudgetExceeded):
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        exc.close()
+                    if not search and isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                        data = {}
+                    else:
+                        error = self._failed(exc, key, digest if used_token else None)
+                        _LOG.info('Discogs request endpoint=%s outcome=retry retry_at=%.3f elapsed=%.3f',
+                                  path.split('/')[0], error.retry_at, self.monotonic() - started)
+                        if cached and cached[2]:
+                            with self._lock:
+                                if key in self._cache:
+                                    self._cache.move_to_end(key)
+                            return deepcopy(cached[0])
+                        raise error from exc
+                state = self._scope.get()
+                if state:
+                    state.clear_integration_cooldown('discogs', availability.retry_at)
+                useful = bool(data.get('results')) if search else bool(data)
+                cached_value = deepcopy(data)
+                with self._lock:
+                    self._failures = 0
+                    self._availability = Availability()
+                    self._waits.pop(key, None)
+                    if used_token:
+                        self._waits.pop(('credential', digest), None)
+                    self._cache[key] = (cached_value, self.monotonic() +
+                                        (POSITIVE_TTL if useful else MISS_TTL), useful)
+                    self._cache.move_to_end(key)
+                    while len(self._cache) > CACHE_SIZE:
+                        self._cache.popitem(last=False)
+                _LOG.debug('Discogs request endpoint=%s outcome=success elapsed=%.3f',
+                           path.split('/')[0], self.monotonic() - started)
+                return data
+        return self.get(path, params, timeout=timeout)
 
     def _failed(self, exc, key, credential):
         now = self.now()
         outage = net.provider_outage(exc)
         auth = credential is not None and isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403)
-        message = f'Discogs HTTP {exc.code}' if isinstance(exc, urllib.error.HTTPError) else f'Discogs {type(exc).__name__}'
-        retry_at = max(now + 30, net.retry_after(exc, now))
+        message = self._http_message('Discogs', exc)
+        retry_after = net.retry_after(exc, now)
         if outage:
-            self._failures += 1
-            retry_at = max(retry_at, now + min(3600, 30 * 2 ** min(self._failures - 1, 7)))
-            state = self._scope.get()
-            if state:
-                retry_at = state.defer_integration('discogs', now=now,
-                    retry_after=retry_at, error=message)['retry_at']
-            self._availability = Availability(retry_at, message)
+            retry_at = self._handle_outage(retry_after, message, now=now)
+        else:
+            retry_at = self._backoff_deadline(retry_after, now)
         wait = Availability(retry_at, message)
         wait_key = ('credential', credential) if auth else key
-        self._waits[wait_key] = (wait, outage)
-        self._waits.move_to_end(wait_key)
-        while len(self._waits) > CACHE_SIZE:
-            self._waits.popitem(last=False)
+        self._record_wait(wait_key, (wait, outage), limit=CACHE_SIZE)
         return self._error(wait, outage=outage)

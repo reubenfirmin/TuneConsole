@@ -5,7 +5,7 @@ import pytest
 
 from tests.recommendation_support import mark_video_unavailable
 from tests.store_fixture_support import file_consumer_store
-from tests.vibe_menu_support import disable_periodic_library_sync, vibe_selection
+from tests.vibe_menu_support import vibe_selection
 from yt_playlist.core.vibe_publication import PreparedVibes
 from yt_playlist.rec import group_home, home_vibe, musical_character, rec_params, stored_groups, vibe_pools, vibe_serving
 

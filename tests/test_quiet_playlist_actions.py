@@ -12,9 +12,8 @@ from yt_playlist.util.action_kinds import ADD_TRACKS
 
 
 @pytest.fixture(scope='session')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)

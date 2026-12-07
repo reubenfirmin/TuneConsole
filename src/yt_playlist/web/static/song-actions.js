@@ -47,16 +47,7 @@ function applySongMetadata(id, metadata, field = 'video_id') {
     }
     for (const node of row.querySelectorAll('.ydisplay')) node.textContent = year || '—';
     for (const node of row.querySelectorAll('.genre-display-wrap')) {
-      const label = document.createElement('span');
-      label.className = genre ? 'gtag' : 'muted ghint';
-      if (genre) {
-        const text = document.createElement('span');
-        text.className = 'gtag-label';
-        text.textContent = genre;
-        label.title = genre;
-        label.append(text);
-      } else label.textContent = '—';
-      node.replaceChildren(label);
+      node.replaceChildren(window.tcGenreBadge(genre));
       if (node.closest('td[title]')) node.closest('td').title = genre;
     }
     const caption = row.querySelector('.tile-cap-sub');

@@ -8,7 +8,7 @@ import urllib.request
 from collections import OrderedDict
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import IntegrationUnavailable, NoRedirectHandler, RateLimiter
 from yt_playlist.util import net
 
 ENDPOINT = 'https://api.deepseek.com/chat/completions'
@@ -28,11 +28,6 @@ class DescriptionUnavailable(IntegrationUnavailable):
     def __init__(self, reason, retry_at=0):
         self.reason = reason if reason in RETRY_DELAYS else 'unavailable'
         super().__init__('deepseek', self.reason, retry_at, outage=self.reason == 'unavailable')
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 def description_response(data, expected_model):
@@ -96,7 +91,7 @@ class DeepSeekIAO:
                      'Accept': 'application/json'}, method='POST')
         try:
             # Resolve the currently installed egress guard, and never forward credentials.
-            open_request = self.open or urllib.request.build_opener(_NoRedirect()).open
+            open_request = self.open or urllib.request.build_opener(NoRedirectHandler()).open
             with open_request(request, timeout=TIMEOUT_S) as response:
                 body = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(body) > MAX_RESPONSE_BYTES:

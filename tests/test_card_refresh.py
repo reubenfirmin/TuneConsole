@@ -2,17 +2,16 @@ import html
 import json
 import re
 
-from fastapi.testclient import TestClient
 import pytest
 
 from yt_playlist.rec import surfaces
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import home_routes_only, returning_listener
 from tests.onboarding_support import publish_live_mix_inputs
 from tests.store_fixture_support import (
     bounded_consumer_schema, file_consumer_store as store, native_sql_calls, without_query_timing,
 )
+from tests.web_support import make_client
 
 
 pytestmark = pytest.mark.usefixtures('home_routes_only', 'native_sql_calls', 'without_query_timing')
@@ -28,9 +27,7 @@ def _pristine_current_schema():
 
 def _client(store, iid):
     returning_listener(store, 'mixes', now=1000)
-    return TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000.0,
-                                 background_work=False),
-                      base_url="http://127.0.0.1")
+    return make_client(store, lambda: {iid: FakeClient()}, now=1000.0, background_work=False)
 
 
 def _offered_videos(markup):

@@ -19,11 +19,6 @@ def recipe_references(conn):
         'WHERE recipe_revision IS NOT NULL ORDER BY recipe_id'))
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """File collection consumers do not start application workers."""
-
-
 @pytest.fixture(scope='module', autouse=True)
 def isolated_app_home(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:

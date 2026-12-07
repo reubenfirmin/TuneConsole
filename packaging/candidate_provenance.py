@@ -22,7 +22,7 @@ def digest(path):
     return checksum.hexdigest()
 
 
-def create(root, tag, revision, run_id, repository, *, tree=None, original_run=None):
+def create(root, tag, revision, run_id, repository, *, tree=None):
     root = Path(root)
     release, _, manifest = validate(root, tag, "ghcr.io/" + repository.lower(), require_repository=False)
     files = dict(manifest["sha256"])
@@ -43,8 +43,6 @@ def create(root, tag, revision, run_id, repository, *, tree=None, original_run=N
                                     "container": ["amd64", "arm64"]}}
     if tree:
         provenance["tree"] = tree
-    if original_run:
-        provenance["original_run"] = original_run
     (root / "release-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
     return provenance
 
@@ -87,12 +85,8 @@ if __name__ == "__main__":
     parser.add_argument("tag")
     parser.add_argument("--revision", default=os.environ.get("GITHUB_SHA"))
     parser.add_argument("--tree")
-    parser.add_argument("--original-run")
     parser.add_argument("--source-run", default=os.environ.get("GITHUB_RUN_ID"))
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     args = parser.parse_args()
-    kwargs = {"tree": args.tree}
-    if args.operation == "create":
-        kwargs["original_run"] = args.original_run
     operation = create if args.operation == "create" else verify
-    operation(args.directory, args.tag, args.revision, args.source_run, args.repository, **kwargs)
+    operation(args.directory, args.tag, args.revision, args.source_run, args.repository, tree=args.tree)

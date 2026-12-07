@@ -21,11 +21,6 @@ from yt_playlist.core.store import Store
 from yt_playlist.repos import recommendation_publication as publication, recommendation_pool_membership as pools
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Staging owners do not construct an HTTP application or background jobs."""
-
-
 @pytest.fixture(scope='module')
 def staging_schema():
     with bounded_consumer_schema(()) as schema:

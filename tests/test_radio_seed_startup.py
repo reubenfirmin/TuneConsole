@@ -32,7 +32,6 @@ def test_seed_source_endpoint_cannot_prepare_a_session_or_mirror(store, monkeypa
         def forbidden(*args, **kwargs):
             pytest.fail('Session, version graph, mirror or recommendation work blocked first playback')
 
-        monkeypatch.setattr(radio_recording_playback, 'save_generated', forbidden)
         monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', forbidden)
         monkeypatch.setattr(store.tracks, 'version_policy', forbidden)
         monkeypatch.setattr(store.playlists, 'reconcile_mirror', forbidden)
@@ -44,9 +43,13 @@ def test_seed_source_endpoint_cannot_prepare_a_session_or_mirror(store, monkeypa
             assert result['entry']['videoId'] == 'known-seed'
         else:
             assert result['entry']['mediaUrl'] == '/local-audio/' + seed['local_id']
-        assert 'playlistId' not in result['entry'] and 'occurrenceId' not in result['entry']
+        assert result['seed_playlist_id'] == result['entry']['playlistId']
+        assert isinstance(result['entry']['occurrenceId'], int)
         assert app.state.ctx.radio.session is None
-        assert store.playlists.repository.list_device_playlists() == before
+        saved = store.playlists.device_playlist(result['seed_playlist_id'])
+        assert saved is not None and len(saved['entries']) == 1
+        assert saved['entries'][0]['recording_id'] == seed['recording_id']
+        assert len(store.playlists.repository.list_device_playlists()) == len(before) + 1
 
 
 @pytest.mark.parametrize('seed_dispatched', [False, True])
@@ -341,8 +344,14 @@ def test_seed_mirror_recovery_keeps_one_playlist_and_one_song(store, monkeypatch
 
             monkeypatch.setattr(provider, 'get_playlist', missing_once)
             assert store.playlists.reconcile_mirror(playlist, {account: provider}) == 'pending_create'
-        assert store.playlists.occurrence_playback_context(
-            playlist, started['entries'][0]['occurrenceId'], 'seed-video') is None
+        context = store.playlists.occurrence_playback_context(
+            playlist, started['entries'][0]['occurrenceId'], 'seed-video')
+        if failure == 'lost-create':
+            assert context is None
+        else:
+            # A returned create ID already contains the seed song, so the first
+            # navigation can use it without waiting for provider readback.
+            assert context == {'provider_id': 'PL_MIRROR_1', 'index': 0}
         assert store.playlists.reconcile_mirror(playlist, {account: provider}) == 'confirmed'
         assert provider.creations == 1 and provider.writes == 0
         assert [row['videoId'] for row in provider.playlists['PL_MIRROR_1']['tracks']] == ['seed-video']

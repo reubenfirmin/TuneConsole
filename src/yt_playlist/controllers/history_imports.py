@@ -2,8 +2,11 @@
 import json
 import hashlib
 import asyncio
+import logging
 
 from yt_playlist.core.activity import WorkClosing
+
+logger = logging.getLogger(__name__)
 
 
 class HistoryImports:
@@ -71,10 +74,16 @@ class HistoryImports:
             job.outcome = 'complete'
             progress('Import complete.')
             return job.result
-        except Exception as exc:
-            job.error = str(exc) or type(exc).__name__
+        except WorkClosing:
+            job.error = 'TuneConsole is closing. Try the import again after reopening.'
             job.outcome = 'failed'
-            progress('Import failed: ' + job.error)
+            progress('Import interrupted.')
+            raise
+        except Exception:
+            logger.warning('History import failed for source=%s', source, exc_info=True)
+            job.error = 'History import failed.'
+            job.outcome = 'failed'
+            progress('Import failed.')
             raise
         finally:
             job.done = True

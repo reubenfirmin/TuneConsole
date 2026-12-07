@@ -23,11 +23,6 @@ from yt_playlist.web.routes.radio_session import build as radio_routes
 pytestmark = pytest.mark.usefixtures('without_query_timing', 'controlled_radio_checkpoints')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These controllers and route-only apps have no periodic application jobs."""
-
-
 def saved_session(poc):
     controller, remote, frames, *_ = poc
     assert controller.start()['ok']

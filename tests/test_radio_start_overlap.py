@@ -20,11 +20,6 @@ from yt_playlist.web.routes import radio_session
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """The route-only app has no periodic application jobs."""
-
-
 @pytest.fixture(scope='module')
 def radio_schema():
     with bounded_consumer_schema(()) as schema:

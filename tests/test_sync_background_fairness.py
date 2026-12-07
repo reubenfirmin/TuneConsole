@@ -239,3 +239,138 @@ def test_shutdown_between_sync_steps_cancels_active_job(file_backed_store):
         assert job.outcome == 'cancelled'
         # PL1 checkpoint was persisted before shutdown stopped PL2.
         assert 'PL1' in {p.provider_playlist_id for p in store.playlists.get_playlists()}
+
+
+def _two_playlist_client(pl1_started, pl2_started, calls=None):
+    class Client(FakeClient):
+        def get_library_playlists(self, limit=None):
+            return [{'playlistId': 'PL1', 'title': 'First', 'count': 1},
+                    {'playlistId': 'PL2', 'title': 'Second', 'count': 1}]
+
+        def get_playlist(self, pid, limit=None):
+            if calls is not None:
+                calls.append(pid)
+            if pid == 'PL1':
+                pl1_started.set()
+            elif pid == 'PL2':
+                pl2_started.set()
+            return {'id': pid, 'title': pid, 'trackCount': 1, 'tracks': [
+                {'videoId': f'v-{pid}', 'title': f'Song {pid}', 'artists': [{'name': 'Artist'}],
+                 'duration_seconds': 180, 'likeStatus': 'INDIFFERENT'}]}
+
+        def get_history(self):
+            return []
+
+        def get_library_songs(self, limit=None):
+            return []
+
+        def get_library_albums(self, limit=None, order=None):
+            return []
+
+    return Client()
+
+
+def _pause_between_pl1_and_pl2(ctx, *, automatic):
+    pl1_started = threading.Event()
+    pl2_started = threading.Event()
+    blocker_entered = threading.Event()
+    blocker_release = threading.Event()
+    calls = []
+    client = _two_playlist_client(pl1_started, pl2_started, calls)
+    ctx.client_provider = lambda: {ctx.store.accounts.get_accounts()[0].id: client}
+
+    def blocker():
+        blocker_entered.set()
+        assert blocker_release.wait(10)
+
+    if automatic:
+        ctx.work.schedule('library sync', lambda: sync_commands(ctx).tick(
+            configured=True, connected=True, connection=1, max_age_s=86400), interval=30)
+        job = None
+    else:
+        job = sync_commands(ctx).start()
+    assert pl1_started.wait(5)
+    ctx.work.schedule('between-steps blocker', blocker)
+    assert blocker_entered.wait(5)
+    assert not pl2_started.is_set()
+    if job is None:
+        job = sync_commands(ctx).current()
+        assert job is not None
+    return job, blocker_release, pl2_started, calls
+
+
+@pytest.mark.parametrize('automatic', [True, False])
+def test_shutdown_truly_between_sync_steps_cancels_active_and_queued_jobs(file_backed_store, automatic):
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    app = create_app(store, lambda: {account: FakeClient()}, now_fn=lambda: 1000., background_work=False)
+    ctx = app.state.ctx
+    ctx.setup = None
+    ctx.bridge = SimpleNamespace(connected=True, connection_id=1)
+
+    with TestClient(app, base_url='http://localhost'):
+        active_job, release_blocker, pl2_started, _ = _pause_between_pl1_and_pl2(ctx, automatic=automatic)
+        queued_manual = sync_commands(ctx).start()
+        assert not active_job.done and not queued_manual.done
+        ctx.work.close_admission('shutdown')
+        release_blocker.set()
+        assert ctx.work.wait(5)
+        assert active_job.done and active_job.outcome == 'cancelled'
+        assert queued_manual.done and queued_manual.outcome == 'cancelled'
+        assert not ctx.jobs.has_active()
+        assert not pl2_started.is_set()
+        assert 'PL1' in {p.provider_playlist_id for p in store.playlists.get_playlists()}
+
+
+@pytest.mark.parametrize('automatic', [True, False])
+@pytest.mark.parametrize('reason', ['restart', 'idle'])
+def test_restart_or_idle_between_sync_steps_drains_cleanly_for_acquire_restart_locks(
+        file_backed_store, automatic, reason):
+    from yt_playlist.core.update_lifecycle import acquire_restart_locks
+
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    app = create_app(store, lambda: {account: FakeClient()}, now_fn=lambda: 1000., background_work=False)
+    ctx = app.state.ctx
+    ctx.setup = None
+    ctx.bridge = SimpleNamespace(connected=True, connection_id=1)
+
+    with TestClient(app, base_url='http://localhost'):
+        job, release_blocker, _, _ = _pause_between_pl1_and_pl2(ctx, automatic=automatic)
+        locks, message = acquire_restart_locks(ctx.work, (), ctx.jobs, reason=reason)
+        assert locks is None and 'background work' in message.lower()
+        release_blocker.set()
+        assert ctx.work.wait(5)
+        assert job.done and job.outcome == 'complete'
+        assert not ctx.jobs.has_active()
+        assert {'PL1', 'PL2'} <= {p.provider_playlist_id for p in store.playlists.get_playlists()}
+        locks, message = acquire_restart_locks(ctx.work, (), ctx.jobs, reason=reason)
+        assert locks == [] and message == ''
+
+
+def test_cancelled_restart_between_manual_sync_steps_does_not_strand_automatic_sync(file_backed_store):
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    app = create_app(store, lambda: {account: FakeClient()}, now_fn=lambda: 1000., background_work=False)
+    ctx = app.state.ctx
+    ctx.setup = None
+    ctx.bridge = SimpleNamespace(connected=True, connection_id=1)
+
+    with TestClient(app, base_url='http://localhost'):
+        manual, release_blocker, _, calls = _pause_between_pl1_and_pl2(ctx, automatic=False)
+        ctx.work.close_admission('restart')
+        release_blocker.set()
+        ctx.work.resume_restart()
+        assert ctx.work.wait(5)
+        assert manual.done and manual.outcome == 'complete'
+        assert not ctx.jobs.has_active()
+        assert calls == ['PL1', 'PL2']
+
+        # Automatic sync is not blocked after the cancelled restart.
+        ctx.now_fn = lambda: 1000. + 90000.
+        ctx.work.schedule('library sync', lambda: sync_commands(ctx).tick(
+            configured=True, connected=True, connection=2, max_age_s=86400), interval=30)
+        eventually(lambda: len(calls) == 4)
+        eventually(lambda: not ctx.jobs.has_active())
+        assert calls == ['PL1', 'PL2', 'PL1', 'PL2']
+        assert sync_commands(ctx).recent()['outcome'] == 'complete'

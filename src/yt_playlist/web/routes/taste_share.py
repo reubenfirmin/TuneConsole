@@ -186,9 +186,10 @@ def build(ctx):
                                                   and album['thumbnail'].startswith('https://')
                                                   else cover(album['tracks'])),
                                     'browse': album.get('browse')})
+        quarantined = ctx.store.playlists.quarantined_playlist_scope_ids()
         destinations = [p for p in ctx.store.playlists.get_playlists()
                         if p.provider_playlist_id not in SYSTEM_PLAYLIST_IDS and
-                        not ctx.store.playlists.is_quarantined_playlist(p.playlist_scope_id)]
+                        p.playlist_scope_id not in quarantined]
         return ctx.templates.TemplateResponse(request, 'taste_share.html', {
             'guest': guest, 'message': message, 'destinations': destinations,
             'mix': guest.ranked(limit=40) if guest else [],
@@ -330,10 +331,13 @@ def build(ctx):
         video = str(form.get('video_id') or '')
         if guest is None or video not in _videos(guest):
             return JSONResponse({'status': 'unavailable'}, status_code=422)
-        try:
+        def _already_liked():
             account, _ = client_for(ctx.store, ctx.clients())
             rating = ctx.store.tracks.item_rating(account, video)
-            if rating and rating['status'] == 'LIKE':
+            return bool(rating and rating['status'] == 'LIKE')
+
+        try:
+            if await run_in_threadpool(_already_liked):
                 return {'status': 'already_present'}
             result = await activity_for(ctx).to_thread(ctx.ops().set_liked, video, True)
         except Exception:
@@ -349,7 +353,8 @@ def build(ctx):
         if guest is None or not browse or browse not in {
             album.get('browse') for album in guest.document['albums']}:
             return JSONResponse({'status': 'unavailable'}, status_code=422)
-        if browse in ctx.store.collection.saved_album_ids():
+        saved_albums = await run_in_threadpool(ctx.store.collection.saved_album_ids)
+        if browse in saved_albums:
             return {'status': 'already_present'}
         try:
             await activity_for(ctx).to_thread(ctx.collection_commands().save, browse)
@@ -369,8 +374,8 @@ def build(ctx):
             return JSONResponse({'status': 'unavailable'}, status_code=422)
         # A recipient's explicit unavailable observation can exclude a video.
         # Unknown videos remain eligible; the sender's catalog is not the recipient's.
-        known = ctx.store.tracks.video_identity_and_availability(
-            row['video_id'] for row in selected if row.get('video_id'))
+        selected_videos = [row['video_id'] for row in selected if row.get('video_id')]
+        known = await run_in_threadpool(ctx.store.tracks.video_identity_and_availability, selected_videos)
         unavailable_videos = {video for video, (_key, available) in known.items() if available == 0}
         target = str(form.get('target') or 'new')
         try:
@@ -383,7 +388,8 @@ def build(ctx):
                                    and row['video_id'] not in unavailable_videos)
                 if not rows:
                     return _copy_result({'id': None, 'title': name}, [], [], unavailable)
-                account = select_account_id(accounts=ctx.store.accounts.get_accounts())
+                account = await run_in_threadpool(
+                    lambda: select_account_id(accounts=ctx.store.accounts.get_accounts()))
                 result = await activity_for(ctx).to_thread(create_playlist_from_tracks, ctx.store, name,
                     rows, ctx.now(), account)
                 destination = {'id': result['db_pid'], 'title': result['title']}
@@ -391,11 +397,17 @@ def build(ctx):
             else:
                 if not target.isdecimal():
                     return JSONResponse({'status': 'unavailable'}, status_code=422)
-                playlist = ctx.store.playlists.get_playlist(int(target))
-                if playlist is None or playlist.provider_playlist_id in SYSTEM_PLAYLIST_IDS or (
-                    ctx.store.playlists.is_quarantined_playlist(playlist.playlist_scope_id)):
+
+                def _read_target_playlist(pid):
+                    pl = ctx.store.playlists.get_playlist(pid)
+                    if pl is None or pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS or (
+                        ctx.store.playlists.is_quarantined_playlist(pl.playlist_scope_id)):
+                        return None, None
+                    return pl, {video for _, video, *_ in ctx.store.playlists.get_playlist_tracks_with_meta(pl.id)}
+
+                playlist, existing = await run_in_threadpool(_read_target_playlist, int(target))
+                if playlist is None:
                     return JSONResponse({'status': 'unavailable'}, status_code=422)
-                existing = {video for _, video, *_ in ctx.store.playlists.get_playlist_tracks_with_meta(playlist.id)}
                 already = [row for row in selected if row.get('video_id') in existing]
                 unavailable = [row for row in selected if row.get('video_id') not in existing
                                and (not row.get('video_id') or row['video_id'] in unavailable_videos)]

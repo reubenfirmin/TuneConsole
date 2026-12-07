@@ -31,11 +31,6 @@ def _pristine_current_schema():
 
 
 @pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Fixture SQL/file checks do not construct the web application."""
-
-
-@pytest.fixture(autouse=True)
 def private_clone_sql(native_sql_calls, without_query_timing):
     """Keep actual SQL, guards and files below single-threaded copy checks.
 

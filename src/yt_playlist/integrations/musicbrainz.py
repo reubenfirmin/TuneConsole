@@ -18,7 +18,7 @@ from copy import deepcopy
 from uuid import UUID
 
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.util import net
 from yt_playlist.util.recording_names import described
 
@@ -166,23 +166,13 @@ def _validate(path, data):
         raise ValueError('MusicBrainz response has invalid ' + kind + ' metadata')
 
 
-class MusicBrainzIAO:
+class MusicBrainzIAO(BaseIAO):
     """Own availability, pacing, transport, response sharing and retry admission."""
 
+    provider_name = 'musicbrainz'
+    min_interval = 1.1
+    cache_size = CACHE_SIZE
     configured = True  # Public metadata access requires no credentials.
-
-    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic,
-                 open_fn=None, pacer=None):
-        self.now = now_fn
-        self.monotonic = monotonic_fn
-        self.open = open_fn  # Resolve the installed HTTP/egress wrapper at request time.
-        self.pacer = pacer or RateLimiter(1.1)
-        self._lock = threading.RLock()
-        self._scope = ContextVar('musicbrainz_access_scope', default=None)
-        self._availability = Availability()
-        self._failures = 0
-        self._cache = OrderedDict()
-        self._waits = OrderedDict()
 
     def recording_candidates(self, title, artist, *, album=None, duration_s=None):
         """Search the complete supplied description without erasing versions.
@@ -284,30 +274,9 @@ class MusicBrainzIAO:
                 'genres': tuple(tag['name'] for field in ('genres', 'tags')
                                 for tag in data.get(field) or [] if tag.get('name'))}
 
-    @contextmanager
-    def context(self, state=None):
-        # A nested helper without a Store inherits its caller's explicit scope.
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
-
-    def availability(self):
-        with self._lock:
-            state = self._scope.get()
-            saved = state.integration_cooldown('musicbrainz') if state else None
-            if saved and saved['retry_at'] > self._availability.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return self._availability
-
     def _deferred(self, availability, *, outage=True):
-        error = IntegrationUnavailable('musicbrainz', availability.error or
-                                       'MusicBrainz is backing off', availability.retry_at,
-                                       outage=outage)
-        net.record_probe_failure(error)
-        return error
+        return self._unavailable_error(
+            availability, outage=outage, fallback='MusicBrainz is backing off', record=net.record_probe_failure)
 
     @staticmethod
     def _useful(path, data):
@@ -337,8 +306,17 @@ class MusicBrainzIAO:
                 self._cache.move_to_end(key)
                 _LOG.debug('MusicBrainz access endpoint=%s outcome=cache', path.split('/')[0])
                 return deepcopy(cached[0])
+        with self._inflight.key(key):
+            with self._lock:
+                check_cancellable_work()
+                cached = self._cache.get(key)
+                if cached and self.monotonic() < cached[1]:
+                    self._cache.move_to_end(key)
+                    _LOG.debug('MusicBrainz access endpoint=%s outcome=cache', path.split('/')[0])
+                    return deepcopy(cached[0])
+                key_wait = self._waits.get(key, Availability())
             availability = self.availability()
-            wait, outage = max(((availability, True), (self._waits.get(key, Availability()), False)),
+            wait, outage = max(((availability, True), (key_wait, False)),
                                key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._deferred(wait, outage=outage)
@@ -350,8 +328,12 @@ class MusicBrainzIAO:
             # A different caller/process can establish a persisted wait while
             # this request is pacing. Recheck before touching the vendor.
             availability = self.availability()
-            if not availability.ready(self.now()):
-                error = self._deferred(availability)
+            with self._lock:
+                key_wait = self._waits.get(key, Availability())
+            wait, outage = max(((availability, True), (key_wait, False)),
+                               key=lambda item: item[0].retry_at)
+            if not wait.ready(self.now()):
+                error = self._deferred(wait, outage=outage)
                 if cached and cached[2]:
                     return deepcopy(cached[0])
                 raise error
@@ -372,25 +354,14 @@ class MusicBrainzIAO:
                     raise
                 now = self.now()
                 outage = net.provider_outage(exc)
-                message = ('MusicBrainz HTTP ' + str(exc.code) if isinstance(exc, urllib.error.HTTPError)
-                           else 'MusicBrainz ' + type(exc).__name__)
+                message = self._http_message('MusicBrainz', exc)
                 if outage:
-                    self._failures += 1
-                    retry_at = max(now + min(3600, 30 * 2 ** min(self._failures - 1, 7)),
-                                   net.retry_after(exc, now))
-                    if state:
-                        saved = state.defer_integration('musicbrainz', now=now,
-                            retry_after=retry_at, error=message)
-                        retry_at = saved['retry_at']
-                    self._availability = Availability(retry_at, message)
+                    retry_at = self._handle_outage(net.retry_after(exc, now), message, now=now, state=state)
                 else:
                     retry_at = now + 30
-                    self._waits[key] = Availability(retry_at, message)
-                    self._waits.move_to_end(key)
-                    while len(self._waits) > CACHE_SIZE:
-                        self._waits.popitem(last=False)
-                error = IntegrationUnavailable('musicbrainz', message, retry_at, outage=outage)
-                net.record_probe_failure(error)
+                    self._record_wait(key, Availability(retry_at, message), limit=CACHE_SIZE)
+                error = self._unavailable_error(
+                    Availability(retry_at, message), outage=outage, record=net.record_probe_failure)
                 _LOG.info('MusicBrainz request endpoint=%s outcome=retry retry_at=%.3f '
                           'rate_zone=%s rate_who=%s elapsed=%.3f',
                           path.split('/')[0], retry_at,
@@ -400,17 +371,19 @@ class MusicBrainzIAO:
                 if cached and cached[2]:
                     return deepcopy(cached[0])
                 raise error from exc
-            self._failures = 0
-            self._availability = Availability()
-            self._waits.pop(key, None)
             if state:
                 state.clear_integration_cooldown('musicbrainz', availability.retry_at)
             useful = self._useful(path, data)
-            self._cache[key] = (deepcopy(data), self.monotonic() +
-                                (POSITIVE_TTL if useful else MISS_TTL), useful)
-            self._cache.move_to_end(key)
-            while len(self._cache) > CACHE_SIZE:
-                self._cache.popitem(last=False)
+            cached_value = deepcopy(data)
+            with self._lock:
+                self._failures = 0
+                self._availability = Availability()
+                self._waits.pop(key, None)
+                self._cache[key] = (cached_value, self.monotonic() +
+                                    (POSITIVE_TTL if useful else MISS_TTL), useful)
+                self._cache.move_to_end(key)
+                while len(self._cache) > CACHE_SIZE:
+                    self._cache.popitem(last=False)
             _LOG.debug('MusicBrainz request endpoint=%s outcome=success elapsed=%.3f',
                        path.split('/')[0], self.monotonic() - started)
             return data

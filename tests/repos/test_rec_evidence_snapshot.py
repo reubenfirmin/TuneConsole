@@ -13,11 +13,6 @@ def adoption_schema():
         yield schema
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Training snapshots own actual SQL, without a web lifecycle."""
-
-
 @pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 def test_concurrent_adoption_does_not_change_a_pinned_training_generation(tmp_path, adoption_schema):
     with _file_consumer_store(tmp_path, adoption_schema) as store:

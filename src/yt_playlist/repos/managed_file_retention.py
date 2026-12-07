@@ -8,6 +8,7 @@ from yt_playlist.core.worker_coordinator import finalize, finalizer
 from .base import Repo, synchronized
 from . import metadata_file_writes
 from .sqlite_lifecycle import incremental_vacuum
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 RELATIONS = {
     'descriptions': (('album_description_requests', 'evidence_filename'),),
@@ -61,7 +62,7 @@ class ManagedFileRetentionRepo(Repo):
     def unselected_evidence_receipts(self, *, limit=256):
         return [(row[0], row[1]) for row in self.conn.execute(
             "SELECT file_address,owner_id->>0 FROM collection_file_writes "
-            "WHERE kind='listening-evidence' AND selected=0 AND file_status='ready' ORDER BY id LIMIT ?",
+            "WHERE kind='listening-evidence' AND selected=0 AND file_status='ready' ORDER BY file_address LIMIT ?",
             (limit,))]
 
     @finalizer
@@ -72,12 +73,57 @@ class ManagedFileRetentionRepo(Repo):
             return 0
         removed = 0
         with self.conn.atomic():
-            for start in range(0, len(ids), 128):
-                batch = ids[start:start + 128]
-                marks = ','.join('?' for _ in batch)
+            for batch in chunked(ids):
+                marks = in_placeholders(batch)
                 removed += self.conn.execute(
                     f"DELETE FROM collection_file_writes WHERE kind='listening-evidence' "
                     f'AND file_address IN ({marks}) AND selected=0', batch).rowcount
+        return removed
+
+    @synchronized
+    def detached_recommendation_receipts(self, after_address=0, *, limit=256):
+        return [(row[0], row[1]) for row in self.conn.execute(
+            'SELECT id,file_address FROM collection_file_writes '
+            "WHERE kind='recommendation-output' AND file_status='ready' "
+            'AND chunk_id IS NULL AND display_key IS NULL AND file_address>? '
+            'ORDER BY file_address LIMIT ?', (int(after_address), limit))]
+
+    @synchronized
+    def protected_recommendation_files(self, names):
+        from yt_playlist.core import recommendation_outputs
+        from yt_playlist.repos import publication_files, recommendation_chunks
+
+        owned = set()
+        if not names:
+            return owned
+        marks = in_placeholders(names)
+        for owner in recommendation_outputs.OUTPUT_OWNERS:
+            if owner in recommendation_outputs.SAVED_OUTPUTS:
+                owned.update(recommendation_outputs.protected_saved(self.conn, owner, names))
+                continue
+            if owner in recommendation_outputs.PUBLICATION_TABLES:
+                prefix = publication_files.PREFIXES[recommendation_outputs.PUBLICATION_TABLES[owner]]
+                owned.update(publication_files.protected_parts(self.conn, prefix, names))
+                continue
+            table = recommendation_chunks.VIEW if owner == recommendation_chunks.OWNER else owner
+            owned.update(row[0] for row in self.conn.execute(
+                f'SELECT DISTINCT filename FROM {table} WHERE filename IN ({marks})', names))
+        return owned
+
+    @finalizer
+    @synchronized
+    def delete_detached_recommendation_receipts(self, identities):
+        ids = [int(identity) for identity in dict.fromkeys(identities) if type(identity) is int and identity > 0]
+        if not ids:
+            return 0
+        removed = 0
+        with self.conn.atomic():
+            for batch in chunked(ids):
+                marks = in_placeholders(batch)
+                removed += self.conn.execute(
+                    f'DELETE FROM collection_file_writes WHERE id IN ({marks}) '
+                    "AND kind='recommendation-output' AND file_status='ready' "
+                    'AND chunk_id IS NULL AND display_key IS NULL', batch).rowcount
         return removed
 
     @synchronized
@@ -101,9 +147,8 @@ class ManagedFileRetentionRepo(Repo):
             return 0
         removed = 0
         with self.conn.atomic():
-            for start in range(0, len(ids), 128):
-                batch = ids[start:start + 128]
-                marks = ','.join('?' for _ in batch)
+            for batch in chunked(ids):
+                marks = in_placeholders(batch)
                 removed += self.conn.execute(
                     f"DELETE FROM collection_file_writes WHERE id IN ({marks}) "
                     "AND id>0 AND file_status='pending' AND selected=0 AND chunk_id IS NULL "

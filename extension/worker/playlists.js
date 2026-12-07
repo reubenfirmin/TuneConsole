@@ -182,6 +182,9 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
     if (!job) {
       job = {key, playlist: frame.playlist, context: structuredClone(frame.context), items: []};
       jobs.set(key, job);
+    } else {
+      job.context = structuredClone(frame.context);
+      delete job.single;
     }
     const previous = job.items;
     job.items = [];

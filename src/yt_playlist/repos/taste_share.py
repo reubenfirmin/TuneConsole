@@ -1,5 +1,6 @@
 """Catalog rows included in a portable Taste snapshot."""
 from yt_playlist.repos import live_group_queries, recording_selection
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 def playlist_tracks(conn, playlist_id):
@@ -15,9 +16,8 @@ def confirmed_youtube_sources(conn, recording_ids):
     """Resolve local-backed catalog songs only through confirmed exact YouTube sources."""
     ids = sorted({int(recording) for recording in recording_ids if recording is not None})
     result = {}
-    for start in range(0, len(ids), 500):
-        batch = ids[start:start + 500]
-        slots = ','.join('?' for _ in batch)
+    for batch in chunked(ids):
+        slots = in_placeholders(batch)
         result.update((row['recording_id'], row['video_id']) for row in conn.execute(f'''
             SELECT r.id recording_id,({recording_selection.confirmed_exact_video_sql('r.id')}) video_id
             FROM recordings r WHERE r.id IN ({slots})

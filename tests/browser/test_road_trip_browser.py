@@ -395,7 +395,6 @@ def _build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypat
     for _, _, title, artist, *_ in songs:
         expect(page.get_by_text(title, exact=True).first).to_be_visible()
         expect(page.get_by_text(artist, exact=True).first).to_be_visible()
-    page.screenshot(path='/tmp/tuneconsole-ready-715-save-labels.png', full_page=True)
     page.goto(f'{base_url}/road_trip')
     page.locator('.rt-saved-routes summary').click()
     destination = f'/playlist/{playlist.id}'

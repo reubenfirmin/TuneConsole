@@ -733,7 +733,7 @@ def test_save_failures_use_the_standard_feedback_and_leave_no_saved_link(native_
     completion = re.search(r'\bgenComplete\((.*?)\);', response.text, re.S)
     assert completion is not None
     assert json.loads('[' + completion.group(1) + ']') == [
-        'road-trip-failure', True, False]
+        'road-trip-failure', False]
     assert "private provider details" not in response.text
     assert "window.location.assign" not in response.text
     assert store.road_trip.get_road_trip_recipe(rid)["last_playlist_id"] is None

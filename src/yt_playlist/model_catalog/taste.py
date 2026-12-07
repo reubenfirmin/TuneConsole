@@ -39,7 +39,7 @@ MODELS = (
          "Which recordings belong near one another?",
          "Unit vectors whose cosine measures co-membership relationships, using a weighted PPMI matrix and truncated SVD.",
          "Eligible curated playlists and bounded baskets by album, artist, genre family, decade or listening day. A listening basket combines eligible exact plays and date-only observations for one account and local calendar day.",
-         "Worker fits fingerprint canonical evidence and publish complete generations. Unchanged evidence reuses the fit; daily comparisons can choose method/dimension. Requests retain the last published vectors while preparation runs.",
+         "Worker fits fingerprint canonical evidence and publish complete generations. Unchanged evidence reuses the fit; progressive full refits wait for 50 accumulated evidence changes, a proportional catalog-change threshold, or 6 hours since the previous fit. Daily comparisons can choose method/dimension. Requests retain the last published vectors while preparation runs.",
          "Structural relationships, not a time-layer taste prediction. New curation and dated evidence alter subsequent fits.",
          ("src/yt_playlist/controllers/recommendation_evidence.py", "src/yt_playlist/rec/embedding_training.py", "src/yt_playlist/rec/model_calculations.py")),
     Node("item2vec", "Track co-occurrence · Item2Vec", "Relationships", "Alternative embedding",
@@ -62,6 +62,7 @@ MODELS = (
          "A bounded vector describing genre family/subgenre, decade, key/scale and supported recording character. Sparse character-only vectors keep lower similarity strength when their evidence is weak.",
          "Catalog style, era and key/scale alongside Musical character profile dimensions such as intensity, calmness, tempo and instrumentalness. Qualified estimates can fill missing intensity at reduced weight.",
          "Full and incremental worker updates share one published encoder for personal-library and discovered recordings. "
+         "Basis refits trigger on proportional catalog changes or after 6 hours of aged evidence. "
          "The recording model keeps its own encoder reference, generation and fit fingerprints in settings. "
          "Each recording keeps its place and revision for pending refreshes. An ownerless request keeps the retraction pending when a recording moves or disappears. "
          "Library admission uses explicit track membership, eligible listening evidence or a tracklist entry on a Collection album. "

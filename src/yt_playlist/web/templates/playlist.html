@@ -1,4 +1,5 @@
-{% extends "base.html" %}{% from "_macros.html" import sort_indicator %}{% block title %}{{ pl.title }} · TuneConsole{% endblock %}{% block page_class %}page-playlist{% endblock %}{% block body %}
+{% extends "base.html" %}{% from "_macros.html" import sort_indicator %}
+{% from "_partials/track_row_macro.html" import render_track_row with context %}{% block title %}{{ pl.title }} · TuneConsole{% endblock %}{% block page_class %}page-playlist{% endblock %}{% block body %}
 <div x-data="enrichPanel({{ pl.id|tojson }}, {{ active_job.id if active_job else 0 }}, '{{ active_job.source if active_job else '' }}', null, {{ conflict_count }})"
      x-init="rejoinIfActive()" @conflicts-count.window="conflictCount = $event.detail.count">
 <div class="artist-head pl-head library-hero release-hero{{ ' has-art' if pl.thumbnail }}">
@@ -126,7 +127,7 @@
       <th class="col-action"></th>
     </tr></thead>
     <tbody id="playlist-track-body" x-ref="body">
-    {% for t in tracks %}{% set idx = loop.index %}{% include "_partials/track_row.html" %}
+    {% for t in tracks %}{{ render_track_row(t, loop.index, pl, is_generated|default(false), source_editable|default(false), mood_states|default({})) }}
     {% else %}
       <tr><td colspan="11" class="empty">This playlist has no tracks.</td></tr>
     {% endfor %}

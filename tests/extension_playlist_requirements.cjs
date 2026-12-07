@@ -225,3 +225,29 @@ test('the production worker receives the command over its socket and sends no ac
   assert.deepEqual(replies, []);
   assert.deepEqual(storage['playlist-requirements'], []);
 });
+
+test('reusing an existing playlist job refreshes context and resets single-item mode', async () => {
+  const f = fixture(), worker = f.create();
+  f.storage['playlist-requirements'] = [{
+    key: JSON.stringify(['account', 'PL']),
+    playlist: 'PL',
+    context: {client: {clientName: 'WEB_REMIX', clientVersion: 'old'}, user: {onBehalfOfUser: 'account'}},
+    single: true,
+    items: [f.item(1, 'one')],
+  }];
+  let release;
+  f.blocked = new Promise(resolve => { release = resolve; });
+  await worker.ensure({
+    playlist: 'PL',
+    context: {client: {clientName: 'WEB_REMIX', clientVersion: 'new'}, user: {onBehalfOfUser: 'account'}},
+    items: [f.item(1, 'one'), f.item(2, 'two')],
+  });
+  const saved = f.storage['playlist-requirements'][0];
+  assert.equal(saved.context.client.clientVersion, 'new');
+  assert.equal(saved.single, undefined);
+  release(); f.blocked = null;
+  await worker.tick();
+  assert.deepEqual(f.tracks, ['one', 'two']);
+  const edits = f.calls.filter(call => call.url.endsWith('/browse/edit_playlist'));
+  assert.equal(edits.length, 1);
+});

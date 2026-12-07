@@ -27,7 +27,10 @@ let ratingButtons = null;
 const probes = [], timeouts = new Map();
 let timerSerial = 0;
 const playbackId = "0123456789abcdef0123456789abcdef";
-const window = { addEventListener: (type, fn) => { listeners[type] = fn; },
+const window = { addEventListener: (type, fn) => {
+    listeners[type] = type === "message"
+      ? ev => fn({origin: "https://music.youtube.com", ...ev}) : fn;
+  },
   postMessage: msg => probes.push(msg),
   performance: {getEntriesByType: () => [{name: `https://music.youtube.com/watch?v=v1&tcPlayback=${playbackId}`}]},
 };
@@ -819,7 +822,7 @@ assert.equal(latest().duration, undefined);
 player.getCurrentTime = originalPosition;
 player.getDuration = originalDuration;
 now += 60000; // A background timer may have been throttled; an explicit probe samples immediately.
-windowHandlers.get('message')({source: window,
+windowHandlers.get('message')({source: window, origin: 'https://music.youtube.com',
   data: {__tcSensorProbe: {version: 4, id: 7}}});
 assert.equal(messages.at(-1).__tcSensorProbeId, 7);
 assert.equal(window.__tcNowPoller.lastSampleAt, now);
@@ -958,7 +961,7 @@ assert.equal(events().at(-1).videoId, 'second');
 assert.equal(events().at(-1).playlist, 'new-queue');
 poll(); // A normal heartbeat still works.
 assert.equal(events().at(-1).kind, 'tick');
-windowHandlers.get('message')({source:window, data:{__tcSensorProbe:{version:4,id:'repair'}}});
+windowHandlers.get('message')({source:window, origin:'https://music.youtube.com', data:{__tcSensorProbe:{version:4,id:'repair'}}});
 assert.equal(messages.at(-1).__tcSensorProbeId, 'repair');
 const timer = [...timers.values()][0];
 const firstController = window.__tcNowPoller;

@@ -9,19 +9,15 @@ already documents this for #conflicts-modal, which lives outside <main> for exac
 import re
 from pathlib import Path
 
-from fastapi.testclient import TestClient
 
 from yt_playlist.core.store import Store
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    fc = FakeClient(albums={"MPREb_x": {"title": "A", "artists": [{"name": "B"}],
-                                        "thumbnails": [], "tracks": []}})
-    app = create_app(store, lambda: {iid: fc}, now_fn=lambda: 1.0)
-    return TestClient(app, base_url="http://127.0.0.1")
+    fc = FakeClient(albums={"MPREb_x": {"title": "A", "artists": [{"name": "B"}], "thumbnails": [], "tracks": []}})
+    return account_client(store, fc)[0]
 
 
 def _outside_main(html: str, needle: str) -> bool:

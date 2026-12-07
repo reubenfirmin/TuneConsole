@@ -1,5 +1,6 @@
 """Pending and ready shared-model file IDs, independent of model digests."""
 from yt_playlist.core.vibe_model_files import FILE_KIND
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 _IDENTITY = 'CAST(owner_id AS INTEGER)'
 _KIND = f"kind='{FILE_KIND}'"
@@ -28,11 +29,6 @@ def selected(conn, generation):
     return row[0] if row else None
 
 
-def selected_files(conn):
-    return dict(conn.execute(f"SELECT content_digest,max({_IDENTITY}) FROM collection_file_writes "
-                             f"WHERE {_KIND} AND file_status='ready' GROUP BY content_digest"))
-
-
 def digest(conn, identity):
     row = conn.execute(f'SELECT content_digest FROM collection_file_writes WHERE {_KIND} AND {_IDENTITY}=?',
                        (identity,)).fetchone()
@@ -44,9 +40,8 @@ def delete_identities(conn, identities):
     if not ids:
         return 0
     removed = 0
-    for start in range(0, len(ids), 128):
-        batch = ids[start:start + 128]
-        marks = ','.join('?' for _ in batch)
+    for batch in chunked(ids):
+        marks = in_placeholders(batch)
         removed += conn.execute(
             f'DELETE FROM collection_file_writes WHERE {_KIND} AND {_IDENTITY} IN ({marks})', batch).rowcount
     return removed

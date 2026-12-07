@@ -50,7 +50,7 @@ def test_first_set_button_starts_real_media(installed_bridge, entry_point, pytes
     page = h.context.new_page()
     page.set_viewport_size({'width': 1600, 'height': 1100})
     page.route('https://example.com/**', lambda route: route.fulfill(
-        path='src/yt_playlist/web/static/onboarding-albums.png', content_type='image/png'))
+        path='tests/browser/fixtures/tiny.png', content_type='image/png'))
     launches, generations, api_plays, errors = [], [], [], []
     page.on('request', lambda request: launches.append(request.post_data_json)
             if urlsplit(request.url).path == '/play' else None)

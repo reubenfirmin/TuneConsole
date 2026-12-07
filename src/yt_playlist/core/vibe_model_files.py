@@ -121,11 +121,12 @@ def encode(value):
 
 def read(root, generation, file_id=None):
     try:
-        raw = fao.read(root / relative(file_id if file_id is not None else generation), max_bytes=MAX_BYTES).bytes
+        raw = fao.read(root / relative(file_id if file_id is not None else generation),
+                       max_bytes=MAX_BYTES, digest=generation).bytes
     except FileNotFoundError as exc:
         raise fao.CorruptFile('Required shared vibe generation is missing') from exc
-    if hashlib.sha256(raw).hexdigest() != generation:
-        raise fao.CorruptFile('Shared vibe generation differs from its identity')
+    except fao.CorruptFile as exc:
+        raise fao.CorruptFile('Shared vibe generation differs from its identity') from exc
     try:
         value = json.loads(raw)
         rows = value['inputs']

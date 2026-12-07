@@ -31,20 +31,20 @@ def test_home_scans_assets_once_and_detects_same_size_zero_mtime_edits(store, tm
     monkeypatch.setattr(webapp, '__file__', str(tmp_path / 'app.py'))
     app = webapp.create_app(store, lambda: {}, now_fn=lambda: 1000, background_work=False)
     scans = []
-    glob = Path.glob
+    scandir = os.scandir
 
-    def counted(path, pattern, *args, **kwargs):
-        if path == static:
-            scans.append(pattern)
-        return glob(path, pattern, *args, **kwargs)
+    def counted(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == static:
+            scans.append(path)
+        return scandir(path, *args, **kwargs)
 
     with TestClient(app, base_url='http://127.0.0.1') as client:
-        monkeypatch.setattr(Path, 'glob', counted)
+        monkeypatch.setattr(os, 'scandir', counted)
         before = client.get('/')
         assert before.status_code == 200
         tokens = set(re.findall(r'/static/[^" ]+\?v=([0-9a-f]{12})', before.text))
         assert len(tokens) == 1
-        assert scans == ['*.js', '*.css']
+        assert len(scans) == 1
         bundle = client.get('/static/home-shell.js', params={'v': next(iter(tokens))})
         assert bundle.status_code == 200 and replacements['app.js'] in bundle.text
 
@@ -55,7 +55,7 @@ def test_home_scans_assets_once_and_detects_same_size_zero_mtime_edits(store, tm
         assert after.status_code == 200
         edited = set(re.findall(r'/static/[^" ]+\?v=([0-9a-f]{12})', after.text))
         assert len(edited) == 1 and edited != tokens
-        assert scans == ['*.js', '*.css']
+        assert len(scans) == 1
         refreshed = client.get('/static/home-shell.js', params={'v': next(iter(edited))})
         assert refreshed.status_code == 200 and 'window.version = 2;' in refreshed.text
         assert refreshed.headers['etag'] != bundle.headers['etag']

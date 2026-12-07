@@ -5,11 +5,6 @@
     char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
   const query = values => Object.entries(values).filter(([, value]) => value !== null && value !== undefined)
     .map(([key, value]) => encode(key) + '=' + encode(value).replace(/%20/g, '+')).join('&');
-  window.artistUrl = (artistId = null, browse = null) => {
-    const params = artistId !== null ? {artist_id: artistId} : browse ? {browse} : null;
-    return params ? config.routes.artist + '?' + query(params) : null;
-  };
-  window.albumUrl = browse => browse ? config.routes.album + '?' + query({browse}) : null;
   window.playlistUrl = (playlistId = null) => {
     if (playlistId !== null) return config.routes.playlist + encode(playlistId);
     return null;

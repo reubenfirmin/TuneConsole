@@ -23,7 +23,7 @@ function fixture() {
     captureStream(){captures++;throw Error('Reached native capture')}};
   const elements=[media];
   const window={__tcBridgeLoaded:{checkingPlaybackAudio:false},
-    __tcAudioPreviewCapture:{revision:4,stop(){oldStopped++}},
+    __tcAudioCapture:{revision:4,stop(){oldStopped++}},
     addEventListener(type,fn){listeners.set(type,fn)},removeEventListener(type){listeners.delete(type)}};
   const chrome={runtime:{id:'extension',onConnect:event()}};
   const context=vm.createContext({window,chrome,location:{origin:'https://music.youtube.com'},
@@ -33,15 +33,13 @@ function fixture() {
   vm.runInContext(source,context);
   assert.equal(oldStopped,1,'on-demand injection upgrades the old capture controller');
   assert.equal(window.__tcAudioCapture.revision,5);
-  assert.equal(window.__tcAudioPreviewCapture,window.__tcAudioCapture,
-    'the old revision marker prevents an already-open tab from duplicating capture');
   vm.runInContext(source,context);
   assert.equal(chrome.runtime.onConnect.listeners.length,1,'same-revision reinjection is idempotent');
   const port={name:'tc-audio-preview-capture',sender:{id:'extension'},onMessage:event(),
     onDisconnect:event(),sent:[],postMessage(data){this.sent.push(data)}};
   chrome.runtime.onConnect.listeners[0](port);
   return {media,elements,port,get captures(){return captures},
-    status(position,videoId='song') {listeners.get('message')({source:window,data:{
+    status(position,videoId='song') {listeners.get('message')({source:window,origin:'https://music.youtube.com',data:{
       __tcSensorVersion:4,__tcSensorRevision:11,__tcNow:{videoId,position,paused:false}}})},
     start(){port.onMessage.listeners[0]({type:'capture',id:'check',video_id:'song',not_before:30},port)},
     tick(ms,delta=ms/1000){now+=ms;media.currentTime+=delta;
@@ -50,7 +48,6 @@ function fixture() {
     running(){return window.__tcAudioCapture.inspect().running},
     close(){window.__tcAudioCapture.stop();
       assert.equal(window.__tcAudioCapture,undefined);
-      assert.equal(window.__tcAudioPreviewCapture,undefined);
       assert.equal(chrome.runtime.onConnect.listeners.length,0);
       assert.equal(timers.size,0)}};
 }

@@ -107,22 +107,46 @@ function tasteLikedHeatmap() {
       }
     }
     const heat = tasteLikedClusterHeat(weights, count);
-    for (let row = 0; row < chart.nodes.length; row++) {
-      for (let col = 0; col < chart.nodes.length; col++) {
+    const resolveRgba = (cssColor) => {
+      const scratch = document.createElement('canvas');
+      scratch.width = scratch.height = 1;
+      const ctx = scratch.getContext('2d');
+      ctx.fillStyle = cssColor || 'transparent';
+      ctx.fillRect(0, 0, 1, 1);
+      return ctx.getImageData(0, 0, 1, 1).data;
+    };
+    const sameC = resolveRgba(chart.colors.same);
+    const neutralC = resolveRgba(chart.colors.neutral);
+    const lowC = resolveRgba(chart.colors.low);
+    const warmC = resolveRgba(chart.colors.warm);
+    const hiC = resolveRgba(chart.colors.highlight);
+    const mixChan = (a, b, t) => a * t + b * (1 - t);
+    const img = context.createImageData(count, count);
+    const px = img.data;
+    for (let row = 0; row < count; row++) {
+      for (let col = 0; col < count; col++) {
         const edge = chart.links.get(pair(chart.nodes[row].id, chart.nodes[col].id));
         if (row !== col && !edge) continue;
+        const offset = (row * count + col) * 4;
+        if (row === col) {
+          px[offset] = sameC[0]; px[offset + 1] = sameC[1]; px[offset + 2] = sameC[2]; px[offset + 3] = sameC[3];
+          continue;
+        }
         // Preserve the quiet gray resemblance field. Only local concentration
         // adds orange: a high individual score is not itself a hot area. Leave
         // missing cells transparent so heat never invents a measured crossing.
-        const neutral = edge && `color-mix(in srgb, ${chart.colors.neutral} ${100 * edge.likeness}%, ${chart.colors.low})`;
-        const gray = edge && `color-mix(in srgb, ${neutral} ${100 * Math.sqrt(clamp(edge.support, 0, 1))}%, ${chart.colors.low})`;
+        const tLike = edge.likeness;
+        const tSup = Math.sqrt(clamp(edge.support, 0, 1));
         const warmth = heat[row * count + col];
-        const orange = `color-mix(in srgb, ${chart.colors.highlight} ${100 * warmth}%, ${chart.colors.warm})`;
-        context.fillStyle = row === col ? chart.colors.same :
-          `color-mix(in srgb, ${orange} ${100 * warmth}%, ${gray})`;
-        context.fillRect(col, row, 1, 1);
+        for (let c = 0; c < 4; c++) {
+          const neutral = mixChan(neutralC[c], lowC[c], tLike);
+          const gray = mixChan(neutral, lowC[c], tSup);
+          const orange = mixChan(hiC[c], warmC[c], warmth);
+          px[offset + c] = Math.round(mixChan(orange, gray, warmth));
+        }
       }
     }
+    context.putImageData(img, 0, 0);
     const tile = document.createElement('canvas');
     tile.width = tile.height = 10;
     const brush = tile.getContext('2d');
@@ -151,7 +175,7 @@ function tasteLikedHeatmap() {
     context.imageSmoothingEnabled = false;
     context.drawImage(chart.image, chart.x, chart.y, chart.span, chart.span, start, start, size, size);
     const step = size / chart.span;
-    const maximum = Math.max(...chart.nodes.map(node => node.likes));
+    const maximum = chart.maxLikes;
     context.fillStyle = chart.colors.accent;
     for (const [axis, offset] of [['row', chart.y], ['col', chart.x]]) {
       for (let index = Math.floor(offset); index < Math.min(chart.nodes.length, offset + chart.span); index++) {
@@ -200,6 +224,7 @@ function tasteLikedHeatmap() {
           chart.links.set(pair(a, b), {a, b, likeness: clamp(likeness, 0, 1), support});
       }
       chart.nodes = ordered(nodes);
+      chart.maxLikes = Math.max(1, ...chart.nodes.map(node => node.likes));
       chart.span = chart.nodes.length;
       chart.canvas = this.$refs.heatmap;
       chart.canvas.dataset.groupIds = JSON.stringify(chart.nodes.map(node => node.id));
@@ -211,7 +236,7 @@ function tasteLikedHeatmap() {
       chart.resize = new ResizeObserver(redraw);
       chart.resize.observe(chart.canvas);
       chart.theme = new MutationObserver(() => { palette(); redraw(); });
-      chart.theme.observe(document.documentElement, {attributes: true, attributeFilter: ['class', 'style']});
+      chart.theme.observe(document.documentElement, {attributes: true, attributeFilter: ['class']});
       chart.canvas.dataset.layoutReady = 'true';
     },
     setPair(row, col) {

@@ -1,12 +1,10 @@
 """Optional source artwork for import reports; SpotifyIAO owns vendor access."""
-from yt_playlist.integrations.base import AccessState, IntegrationUnavailable
+from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.spotify import SpotifyIAO
+from yt_playlist.providers.base import IAOProvider
 
 _iao = SpotifyIAO()
-
-
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
+access = IAOProvider(lambda: _iao).access
 
 
 def thumbnail(album_url):

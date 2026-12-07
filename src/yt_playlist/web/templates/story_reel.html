@@ -162,11 +162,7 @@ function reel(n) {
       const ctx = cv.getContext('2d'); ctx.textAlign = 'center';
       const F = (w, s) => `${w} ${s}px "Hanken Grotesk", system-ui, sans-serif`;
       // Colours resolve from the stylesheet's tokens via theme.js; the canvas holds no palette.
-      const T = window.themeColor;
-      // alpha() re-opens a resolved rgb()/rgba() string to apply an alpha, replacing the old
-      // `hex + 'aa'` string concatenation (which only worked while hues were literal hexes).
-      const alpha = (c, a) => { const m = c.match(/[\d.]+/g);
-        return m && m.length >= 3 ? `rgba(${m[0]},${m[1]},${m[2]},${a})` : c; };
+      const T = window.themeColor, alpha = window.themeAlpha;
       let bg = ctx.createLinearGradient(0, 0, 0, H);
       bg.addColorStop(0, T('--card-top')); bg.addColorStop(1, T('--card-bottom'));
       ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);

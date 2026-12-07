@@ -127,6 +127,7 @@ class DiscoveryPreparation:
             except WorkClosing:
                 raise
             except Exception:
+                self.logger.warning('Discovery artist scan failed for %s', reference['artist'], exc_info=True)
                 info = None
             artist_id = reference['artist_id']
             self.scan(reference['artist'], info, owned, saved, now, per, rng, artist_id=artist_id)
@@ -149,5 +150,5 @@ class DiscoveryPreparation:
         except WorkClosing:
             raise
         except Exception:
-            self.logger.info('radio pool population failed (non-fatal)')
+            self.logger.info('radio pool population failed (non-fatal)', exc_info=True)
         return {'scanned': len(due)}

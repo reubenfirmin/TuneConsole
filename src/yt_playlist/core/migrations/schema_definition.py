@@ -3,7 +3,6 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from contextvars import ContextVar
 from functools import lru_cache
-import re
 import sqlite3
 
 from .. import destination_schema
@@ -232,6 +231,7 @@ def _metadata_predecessor_statements():
 
 def validate(conn, *, foreign_keys=True, data=True):
     from . import radio_command_retirement, source_metadata_checked, vibe_source_priority, vibe_version_removal
+    from . import query_index_cleanup
     from . import artist_provider_reconciliation
     from . import provider_outcomes
     from . import radio_recording_queues, vibe_accuracy_revision, vibe_heuristic_cutover, vibe_prediction_intervals
@@ -460,6 +460,12 @@ def validate(conn, *, foreign_keys=True, data=True):
     if mix_recording_index.NAME not in applied:
         for name in mix_recording_index.INDEXES:
             expected.pop(name)
+    if query_index_cleanup.NAME not in applied:
+        for name in query_index_cleanup.ADDED_INDEXES:
+            expected.pop(name, None)
+        baseline = _schema_contract(destination_schema.release_definition()['statements'])
+        for name in query_index_cleanup.DROPPED_INDEXES:
+            expected[name] = baseline[name]
     if upload_recording_review_storage.NAME not in applied:
         table = 'recording_identifiers'
         sql = next(sql for sql in statements if sql.startswith(f'CREATE TABLE {table} ('))

@@ -11,9 +11,6 @@ class ModelSelection:
         self.repository, self.settings = repository, settings
         self.vectors, self.model, self.guard = vectors, model, guard
 
-    def discard_history_models(self):
-        return self.repository.delete_history()
-
     def next_daily_at(self):
         state = self.repository.schedule_state()
         return (state or {}).get('next_at', 0)

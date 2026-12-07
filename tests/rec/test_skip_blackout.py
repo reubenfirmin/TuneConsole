@@ -23,11 +23,6 @@ from yt_playlist.rec.radio_policy import CandidateView, FeedbackContext, Playbac
 DAY = 86400
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Skip feedback tests do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('downtempo', 'Downtempo'),)) as schema:

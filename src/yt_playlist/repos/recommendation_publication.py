@@ -16,6 +16,7 @@ from yt_playlist.core.recommendation_plan import (
     BATCH_ROWS, Build, Framing, MAX_PLAN_BYTES, MAX_SLOTS, OUTPUT_BATCH_ROWS, Output, Plan,
     SLOT_BATCH_ROWS, Slot, finite as _finite, validate,
 )
+from yt_playlist.repos.sql import in_placeholders
 
 CLEANUP_ROWS = 1024
 CLEANUP_POOLS = 32
@@ -133,7 +134,7 @@ def _ready(conn, plan, generation):
     if plan.framing:
         values = astuple(plan.framing)
         if staged[1] is None:
-            marks = ','.join('?' for _ in values)
+            marks = in_placeholders(values)
             conn.execute(f'UPDATE recommendation_generations SET ({FRAMING_COLUMNS})=({marks}) WHERE id=?',
                          (*values, generation))
         elif staged[1:] != values:
@@ -253,7 +254,7 @@ def cleanup_pools(repo, *, checkpoint=True, row_limit=CLEANUP_ROWS, pool_limit=C
         selected = tuple(row[0] for row in conn.execute(_orphan_pools(), (pool_limit,)))
         if not selected:
             return Retirement()
-        marks = ','.join('?' for _ in selected)
+        marks = in_placeholders(selected)
         conn.execute('UPDATE recommendation_pools SET retiring=1 WHERE retiring=0 AND id IN (' + marks + ')', selected)
         check_cancellable_work()
         removed = _delete(conn, 'recommendation_candidates', ('pool_id', 'rank'),
@@ -265,6 +266,6 @@ def cleanup_pools(repo, *, checkpoint=True, row_limit=CLEANUP_ROWS, pool_limit=C
             'SELECT p.id FROM recommendation_pools p WHERE p.id IN (' + marks + ') AND '
             'NOT EXISTS(SELECT 1 FROM recommendation_candidates c WHERE c.pool_id=p.id)', selected))
         if empty:
-            marks = ','.join('?' for _ in empty)
+            marks = in_placeholders(empty)
             retired = conn.execute('DELETE FROM recommendation_pools WHERE id IN (' + marks + ')', empty).rowcount
     return Retirement(rows=removed, pools=retired)

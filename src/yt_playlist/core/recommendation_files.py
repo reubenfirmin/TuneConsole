@@ -6,10 +6,6 @@ from . import fao, recommendation_content
 from .file_collection import retained_reader
 
 
-def decode_display(chunks, ranks, surface):
-    return RecommendationFiles().display(chunks, ranks, surface)
-
-
 class RecommendationFiles:
     def __init__(self, root=None):
         self.root = root
@@ -21,30 +17,27 @@ class RecommendationFiles:
         return recommendation_content.describe(encoded)
 
     def publish_reserved(self, identity, encoded, *, expected, age=None):
-        integrity = self.describe(encoded)
-        if integrity != expected:
+        if (not isinstance(encoded, bytes) or not 0 < len(encoded) <= recommendation_content.MAX_BYTES
+                or len(encoded) != expected[1]):
             raise ValueError('Recommendation output changed after reservation')
         path = recommendation_content.record_path(self.root, identity)
-        fao.write(path, fao.Content(encoded, max_bytes=recommendation_content.MAX_BYTES, metadata=age))
-        return str(path), *integrity
+        try:
+            fao.write(path, fao.Content(encoded, max_bytes=recommendation_content.MAX_BYTES,
+                                        metadata=age, digest=expected[0]))
+        except fao.CorruptFile as exc:
+            raise ValueError('Recommendation output changed after reservation') from exc
+        return str(path), *expected
 
     def exists(self, filename):
         return Path(filename).is_file()
 
+    def delete_file(self, filename):
+        path = Path(filename)
+        return bool(fao.delete(path, missing_ok=True)) or not path.exists()
+
     def read(self, reference, *, surface, chunk_key):
         return recommendation_content.read(reference['filename'], reference['content_digest'],
             reference['byte_size'], surface=surface, chunk_key=chunk_key)
-
-    def read_original(self, reference):
-        """Read the retained plain-text format used by installed Radio checkpoints."""
-        from .schema_contract import MigrationError
-        with fao.read(reference['filename']) as stream:
-            encoded = stream.read(reference['byte_size'] + 1)
-        if (len(encoded) != reference['byte_size'] or
-                hashlib.sha256(encoded).hexdigest() != reference['digest'] or
-                Path(reference['filename']).stem != reference['digest']):
-            raise MigrationError('Prepared Radio file does not match its digest')
-        return encoded.decode('utf-8')
 
     def display(self, chunks, ranks, surface):
         wanted, result = set(ranks), {}

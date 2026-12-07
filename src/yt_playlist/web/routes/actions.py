@@ -31,13 +31,14 @@ def build(ctx) -> APIRouter:
             return f"Undid playlist copy to “{params['title']}”" if params.get('title') else 'Undid a playlist copy'
         return 'Undid the change: ' + _action_desc(original, playlists)
 
-    def _action_desc(action, playlists, originals=None):
+    def _action_desc(action, playlists, originals=None, *, params=None):
         # Human summary of what an action touched, surviving pruned playlists (fall back to ytm id).
-        params = {}
-        try:
-            params = json.loads(action.params_json or "{}")
-        except (ValueError, TypeError):
-            pass
+        if params is None:
+            params = {}
+            try:
+                params = json.loads(action.params_json or "{}")
+            except (ValueError, TypeError):
+                pass
         missing = params.get("missing_required")
         contents_notice = (f"The kept playlist is missing {missing} required track(s). The source was kept."
                            if type(missing) is int and missing > 0 else None)
@@ -103,7 +104,6 @@ def build(ctx) -> APIRouter:
             return action.kind
         try:
             pe = deserialize_plan(action)
-            params = json.loads(action.params_json or "{}")
         except (ValueError, KeyError, TypeError):
             return action.kind
         src = playlists.get(pe.plan.source_playlist_id)
@@ -134,9 +134,12 @@ def build(ctx) -> APIRouter:
             except (ValueError, TypeError, AttributeError):
                 undo, recovery = {}, {}
             try:
-                retry_action = json.loads(a.params_json or '{}').get('retry_action_id')
+                params = json.loads(a.params_json or '{}')
+                if not isinstance(params, dict):
+                    params = {}
             except (ValueError, TypeError, AttributeError):
-                retry_action = None
+                params = {}
+            retry_action = params.get('retry_action_id')
             missing_snapshot = ((undo.get("new_ytm") and undo.get("post") is None)
                                 or any(e.get("post") is None for e in undo.get("restored", [])))
             additions = [undo["addition"]] if undo.get("addition") else [
@@ -153,7 +156,7 @@ def build(ctx) -> APIRouter:
                 recovery_notice = UNDO_NOTICES.get(recovery.get('reason'),
                     'Undo incomplete. Progress is saved; resume this Undo to continue.')
             deletions = undo.get("deletions", [])
-            rows.append({"a": a, "desc": _action_desc(a, playlists, originals),
+            rows.append({"a": a, "desc": _action_desc(a, playlists, originals, params=params),
                          "undoable": is_undoable(a.kind) and not retry_action and (a.kind != DELETE_PLAYLIST or
                              bool(undo.get('backup')) or
                              bool(deletions) and all(entry.get('backup') for entry in deletions)),

@@ -7,15 +7,9 @@ from yt_playlist.core import metadata_values
 from yt_playlist.repos import genre_identity
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Genre SQL tests do not construct the web application."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)

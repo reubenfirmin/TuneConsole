@@ -153,13 +153,6 @@ def _check_profile_expansion(value, profiles, limit, original_profiles=None, pre
     visit(value)
 
 
-def _profiles(encoded):
-    profiles = bounded_json.loads(unpack(encoded))
-    if not isinstance(profiles, list) or any(not isinstance(item, str) for item in profiles):
-        raise ValueError('Invalid compressed recommendation cache profiles')
-    return profiles
-
-
 def encode(value, *, group_pools=False, shared_profiles=True):
     encoded = json.dumps(value, separators=(',', ':'))
     if len(encoded) < MIN_BYTES:

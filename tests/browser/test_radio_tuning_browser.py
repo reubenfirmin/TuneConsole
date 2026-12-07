@@ -47,14 +47,12 @@ def test_stream_decay_redraws_when_only_playback_progress_changes(page, radio_ui
                                      if not branch['active'] else 5}
                                     for branch, initial in zip(api.state['directions'], (5, 5, 4, 3))]}
         progress([total - changes for total in (5, 4, 3)])
-    page.screenshot(path=f'/tmp/tuneconsole-1872-three-songs-{width}.png')
     # After seven ordinary changes the three alternatives rotate on separate
     # one-, two- and three-change deadlines, without a new normalization per card.
     api.state = {**api.state, 'history_count': 8,
                  'directions': [{**branch, 'decay_remaining': remaining}
                                 for branch, remaining in zip(api.state['directions'], (5, 1, 3, 2))]}
     progress([1, 3, 2])
-    page.screenshot(path=f'/tmp/tuneconsole-1872-song-eight-{width}.png')
     expect(page.locator('.radio-direction.is-active .radio-decay')).to_have_attribute('aria-valuenow', '5')
     assert not api.starts and not api.stops and not api.errors
 
@@ -154,13 +152,11 @@ def test_tune_streams_modal_applies_all_axes_and_keeps_selected_stream_lit(page,
     api.state = filled
     expect(fill_progress).to_have_count(0)
     expect(streams.locator(".radio-proposed-art")).to_have_count(12)
-    page.screenshot(path=f'/tmp/tuneconsole-1105-tuning-complete-{selection}-20261106.png')
     expect(page.locator(".radio-session")).to_be_visible()
     button.click()
     expect(comfort).to_have_value("10")
     expect(style).to_have_value("warm_up")
     expect(dialog).to_have_css("opacity", "1")
-    page.screenshot(path=f'/tmp/tuneconsole-radio-dj-style-{width}.png')
     dialog.get_by_role("button", name="Reset", exact=True).click()
     expect(style).to_have_value("")
     page.keyboard.press("Escape")
@@ -235,7 +231,6 @@ def test_tune_streams_keeps_energy_when_earned_vibes_output_is_unavailable(page,
     expect(slider).to_be_visible()
     expect(slider).to_have_value('20')
     assert not checks and not radio_ui.starts and not radio_ui.stops
-    page.screenshot(path=f'/tmp/tuneconsole-dev-2004-radio-dialog-{width}.png')
 
 
 def test_unearned_radio_energy_stays_locked_without_blocking_other_axes(page, radio_ui):

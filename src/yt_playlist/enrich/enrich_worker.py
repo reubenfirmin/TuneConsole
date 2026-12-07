@@ -3,7 +3,7 @@ import threading
 
 from yt_playlist.providers import enrichment
 from yt_playlist.providers.waterfall import run_waterfall, TrackSink, REGISTRY
-from yt_playlist.core.activity import activity_for, cancellable_work, check_stopping, WorkClosing
+from yt_playlist.core.activity import activity_for, cancellable_work, WorkClosing
 from yt_playlist.controllers.enrichment_drain import EnrichmentDrain, EnrichmentBatch
 from yt_playlist.controllers.enrichment_conflicts import EnrichmentConflicts
 from yt_playlist.core.worker_coordinator import Again, finalize

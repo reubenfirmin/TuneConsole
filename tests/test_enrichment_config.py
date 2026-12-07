@@ -4,6 +4,7 @@ import json
 import pytest
 
 from yt_playlist.providers import enrichment as E
+from tests.web_support import account_client
 
 
 def names(cfg):
@@ -72,9 +73,7 @@ from tests.conftest import FakeClient                     # noqa: E402
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000.0)
-    return TestClient(app, base_url="http://127.0.0.1")
+    return account_client(store, now=1000.0)[0]
 
 
 def test_setup_renders_enrichment_tab(store):

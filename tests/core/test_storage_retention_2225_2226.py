@@ -25,11 +25,6 @@ from yt_playlist.core.recommendation_files import RecommendationFiles
 from yt_playlist.repos import metadata_file_writes, recommendation_file_writes
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Retention tests do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def _schema():
     with bounded_consumer_schema((('rock', 'Rock'), ('jazz', 'Jazz'))) as source:
@@ -305,3 +300,73 @@ def test_2226_busy_reader_lease_preserves_metadata_receipt_until_released(store)
     assert store.conn.execute(
         "SELECT 1 FROM collection_file_writes WHERE kind='runtime-metadata' AND file_address=?",
         (old_id,)).fetchone() is None
+
+
+def test_2226_detached_ready_recommendation_receipts_reclaimed_without_touching_active_or_recent(store):
+    from yt_playlist.core import recommendation_content
+
+    now = time.time()
+    rec_root = Path(store._db_path).resolve().with_name(Path(store._db_path).name + '.recommendations')
+    with atomic_write(store):
+        # 1. File-less detached ready recommendation-output receipt -> must be deleted cleanly.
+        fileless_id = store.conn.execute(
+            'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) '
+            "VALUES ('recommendation-output',json_array(90001,'prepared_outputs','home','0'),?,100,'ready')",
+            ('c' * 64,)).lastrowid
+        # 2. Detached ready receipt with a RECENT file (< 15 min) -> must survive.
+        recent_id = store.conn.execute(
+            'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) '
+            "VALUES ('recommendation-output',json_array(90002,'prepared_outputs','home','1'),?,100,'ready')",
+            ('d' * 64,)).lastrowid
+        # 3. Detached ready receipt with an EXPIRED file (> 15 min) under active FAO lease -> survives while leased.
+        leased_id = store.conn.execute(
+            'INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) '
+            "VALUES ('recommendation-output',json_array(90003,'prepared_outputs','home','2'),?,100,'ready')",
+            ('e' * 64,)).lastrowid
+
+    recent_addr = store.conn.execute('SELECT file_address FROM collection_file_writes WHERE id=?', (recent_id,)).fetchone()[0]
+    leased_addr = store.conn.execute('SELECT file_address FROM collection_file_writes WHERE id=?', (leased_id,)).fetchone()[0]
+    recent_path = recommendation_content.record_path(rec_root, recent_addr)
+    leased_path = recommendation_content.record_path(rec_root, leased_addr)
+    fao.write(recent_path, b'recent-rec')
+    fao.write(leased_path, b'leased-rec')
+    _set_times(recent_path, mtime_s=now - 60, ctime_s=now)
+    _set_times(leased_path, mtime_s=now - 3600, ctime_s=now)
+
+    with fao.read(leased_path):
+        store.retention.maintain_managed_files(now)
+        # File-less detached receipt is deleted; recent and leased receipts survive.
+        assert store.conn.execute('SELECT 1 FROM collection_file_writes WHERE id=?', (fileless_id,)).fetchone() is None
+        assert store.conn.execute('SELECT 1 FROM collection_file_writes WHERE id=?', (recent_id,)).fetchone() is not None
+        assert store.conn.execute('SELECT 1 FROM collection_file_writes WHERE id=?', (leased_id,)).fetchone() is not None
+        assert recent_path.is_file() and leased_path.is_file()
+
+    # Once lease releases, expired detached file and its receipt are both removed; recent still survives.
+    store.retention.maintain_managed_files(now)
+    assert not leased_path.exists()
+    assert store.conn.execute('SELECT 1 FROM collection_file_writes WHERE id=?', (leased_id,)).fetchone() is None
+    assert store.conn.execute('SELECT 1 FROM collection_file_writes WHERE id=?', (recent_id,)).fetchone() is not None
+    assert store.conn.execute('PRAGMA foreign_key_check').fetchone() is None
+
+
+def test_2226_dead_receipt_queries_use_index_order_without_temp_btree(store):
+    managed_repo = store.retention.managed.repository
+    enrichment_repo = store.enrichment_state.repository
+    calls = [
+        ('detached_recommendation_receipts', lambda: managed_repo.detached_recommendation_receipts(0, limit=256)),
+        ('unselected_metadata_receipts', lambda: enrichment_repo.unselected_metadata_receipts(limit=256)),
+        ('unselected_evidence_receipts', lambda: managed_repo.unselected_evidence_receipts(limit=256)),
+    ]
+    for name, fn in calls:
+        captured = []
+        store.conn.set_trace_callback(captured.append)
+        try:
+            assert fn() == []
+        finally:
+            store.conn.set_trace_callback(None)
+        selects = [sql for sql in captured if sql.lstrip().upper().startswith('SELECT ')]
+        assert len(selects) == 1, f'{name} emitted unexpected queries: {captured}'
+        plan = [row['detail'] for row in store.conn.execute('EXPLAIN QUERY PLAN ' + selects[0]).fetchall()]
+        joined = ' | '.join(plan)
+        assert 'ix_collection_file_address' in joined, f'{name} plan: {joined}'
+        assert 'TEMP B-TREE' not in joined.upper(), f'{name} triggered temp B-tree sort: {joined}'

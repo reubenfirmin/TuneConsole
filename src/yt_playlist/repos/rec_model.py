@@ -9,6 +9,7 @@ from yt_playlist.repos import model_state
 from yt_playlist.repos import recommendation_impressions
 from yt_playlist.repos import collection_file_writes
 from yt_playlist.repos.settings import SettingsRepo
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 class RecModelRepo(Repo):
@@ -118,7 +119,7 @@ class RecModelRepo(Repo):
     def parameter_values(self, keys):
         with setting_reads(self._store, keys):
             return dict(self.conn.execute('SELECT key,value FROM settings WHERE key IN ('
-                                          + ','.join('?' for _ in keys) + ')', keys))
+                                          + in_placeholders(keys) + ')', keys))
 
     @finalizer
     @synchronized
@@ -158,8 +159,8 @@ class RecModelRepo(Repo):
 
     @snapshot_read
     def feedback_suppression(self, surface, scope, now, keys, *, local_kinds, global_kind, artist_kind):
-        clause = (' AND item_key IN (' + ','.join('?' for _ in keys) + ')') if keys is not None else ''
-        kinds = ','.join('?' for _ in local_kinds)
+        clause = (' AND item_key IN (' + in_placeholders(keys) + ')') if keys is not None else ''
+        kinds = in_placeholders(local_kinds)
         return {row[0] for row in self.conn.execute(
             'SELECT item_key FROM rec_feedback WHERE ((surface=? AND (scope=\'\' OR scope=?) '
             f'AND kind IN ({kinds})) OR kind=?) AND (until IS NULL OR until>?)' + clause +
@@ -167,12 +168,12 @@ class RecModelRepo(Repo):
             f'JOIN {self.entry_artists_table} a ON a.artist_id=f.artist_id '
             'JOIN track_sources e ON e.id=a.entry_id JOIN recordings r ON r.id=e.recording_id '
             'WHERE f.kind=? AND (f.until IS NULL OR f.until>?)' +
-            ((' AND r.identity_key IN (' + ','.join('?' for _ in keys) + ')') if keys is not None else ''),
+            ((' AND r.identity_key IN (' + in_placeholders(keys) + ')') if keys is not None else ''),
             (surface, scope, *local_kinds, global_kind, now, *(keys or []), artist_kind, now, *(keys or [])))}
 
     @snapshot_read
     def genre_rows(self, keys):
-        clause = (' AND identity_key IN (' + ','.join('?' for _ in keys) + ')') if keys is not None else ''
+        clause = (' AND identity_key IN (' + in_placeholders(keys) + ')') if keys is not None else ''
         library = recording_library.TRACKS_SQL
         return [tuple(row) for row in self.conn.execute(
             f"SELECT identity_key,genre FROM ({library}) WHERE genre<>''" + clause +
@@ -181,10 +182,9 @@ class RecModelRepo(Repo):
     @lookup_read
     def rating_rows(self, keys):
         result = []
-        for start in range(0, len(keys), 500):
-            batch = keys[start:start + 500]
+        for batch in chunked(keys):
             result.extend(dict(row) for row in self.conn.execute('SELECT * FROM rec_feedback '
-                'WHERE item_key IN (' + ','.join('?' for _ in batch) + ')', batch))
+                'WHERE item_key IN (' + in_placeholders(batch) + ')', batch))
         return result
 
     @finalizer
@@ -242,7 +242,7 @@ class RecModelRepo(Repo):
             keys = list(dict.fromkeys(keys))
             if not keys:
                 return set()
-            sql += ' AND item_key IN (' + ','.join('?' for _ in keys) + ')'
+            sql += ' AND item_key IN (' + in_placeholders(keys) + ')'
             args.extend(keys)
         return {row[0] for row in self.conn.execute(sql, args)}
 
@@ -385,7 +385,7 @@ class RecModelRepo(Repo):
         return {row[0] for row in self.conn.execute('SELECT DISTINCT p.provider_id FROM album_provider_ids p '
             'JOIN album_artists a ON a.album_id=p.album_id JOIN rec_feedback f ON f.artist_id=a.artist_id '
             "WHERE p.provider='youtube' AND f.kind='mute' AND (f.until IS NULL OR f.until>?) AND p.provider_id IN ("
-            + ','.join('?' for _ in browse_ids) + ')', (now, *browse_ids))}
+            + in_placeholders(browse_ids) + ')', (now, *browse_ids))}
 
     @lookup_read
     def muted_artists(self, now=None):
@@ -406,7 +406,7 @@ class RecModelRepo(Repo):
     @synchronized
     def clear_feedback(self, *, retained_kinds):
         with self.conn.atomic():
-            self.conn.execute('DELETE FROM rec_feedback WHERE kind NOT IN (' + ','.join('?' for _ in retained_kinds) + ')', retained_kinds)
+            self.conn.execute('DELETE FROM rec_feedback WHERE kind NOT IN (' + in_placeholders(retained_kinds) + ')', retained_kinds)
             recommendation_impressions.clear(self.conn)
 
     @lookup_read

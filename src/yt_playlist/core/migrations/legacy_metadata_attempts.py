@@ -112,14 +112,6 @@ def attempt_fields(conn, attempt_id, *, max_bytes=MAX_STATE_BYTES):
     return _read_fields(conn, rows, max_bytes)
 
 
-def completed_genres(conn, recording_id):
-    """Genre refresh queries finite evidence, without decoding provider documents."""
-    rows = conn.execute('SELECT s.provider,o.text_value FROM enrichment_provider_state s '
-        "LEFT JOIN metadata_observations o ON o.id=json_extract(s.field_links,'$.genre[1]') "
-        "WHERE s.recording_id=? AND s.status<>'retry' AND s.queued=0", (recording_id,))
-    return {row['provider']: row['text_value'] for row in rows}
-
-
 def save_attempt(conn, recording, video, provider, at, status, delivery, fields, observations):
     links = {field: observations.get(canonical(field)) for field in fields if field != 'artist_credits'}
     attempt = conn.execute('INSERT INTO provider_attempts(recording_id,input_video_id,provider,at,status,delivery_id,'

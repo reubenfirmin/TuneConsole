@@ -15,10 +15,9 @@ from yt_playlist.rec import rec_worker, transient
 from yt_playlist.web.app import create_app
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 def _event(action="like", **outcome):

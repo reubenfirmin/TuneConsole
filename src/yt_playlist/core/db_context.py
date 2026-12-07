@@ -50,32 +50,43 @@ class RequestRead:
                 # Reader construction and memory-fixture copying need the real
                 # source handle, not the reader they are currently opening.
                 token = _REQUEST_READ.set(None)
+                reader = None
                 try:
                     self._resources.enter_context(self.source._retained_readers())
-                    reader = self.source._make_reader(cached_statements=128)
-                    self._resources.callback(reader.conn.close)
+                    reader = self.source._acquire_reader(cached_statements=128)
                     if self.source._db_path is None:
                         with self.source._lock:
                             self.source._copy_memory_to(reader)
-                    enable_query_only(reader.conn)
+                        enable_query_only(reader.conn)
                     self._view = reader
                 except BaseException:
+                    if reader is not None:
+                        self.source._release_reader(reader, failed=True)
                     self._resources.close()
                     raise
                 finally:
                     _REQUEST_READ.reset(token)
             return self._view
 
-    def release(self):
+    def release(self, *, failed=False):
         with self._lock:
+            reader = self._view
             self._view = None
-            self._resources.close()
+            try:
+                if reader is not None:
+                    self.source._release_reader(reader, failed=failed)
+            finally:
+                self._resources.close()
 
     @contextmanager
     def entered(self):
         token = _REQUEST_READ.set(self)
+        failed = False
         try:
             yield self
+        except BaseException:
+            failed = True
+            raise
         finally:
-            self.release()
+            self.release(failed=failed)
             _REQUEST_READ.reset(token)

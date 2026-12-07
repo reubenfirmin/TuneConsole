@@ -5,14 +5,10 @@ from yt_playlist.core import model_restore_artifact
 from yt_playlist.repos import recommendation_work
 from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
+from yt_playlist.repos.sql import in_placeholders
 
 
 class ModelSelectionRepo(Repo):
-    @synchronized
-    def delete_history(self):
-        with self.conn.atomic():
-            self.conn.execute('DELETE FROM rec_model_selection_runs')
-
     @lookup_read
     def schedule_state(self):
         with setting_reads(self._store, ('daily_model_schedule',)):
@@ -40,7 +36,7 @@ class ModelSelectionRepo(Repo):
     @synchronized
     def prune(self, keep, frozen, expired):
         with self.conn.atomic():
-            qs = ','.join('?' for _ in keep) or 'NULL'
+            qs = in_placeholders(keep) or 'NULL'
             self.conn.execute(f'UPDATE rec_model_selection_runs SET restore_artifact=NULL '
                               f'WHERE restore_artifact IS NOT NULL AND id NOT IN ({qs})', tuple(keep))
             self.conn.executemany('UPDATE rec_model_selection_runs SET result_json=? WHERE id=?', frozen)

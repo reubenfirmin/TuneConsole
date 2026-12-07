@@ -27,11 +27,6 @@ DAY = 86400
 
 
 @pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Repository cleanup never starts the application web workers."""
-
-
-@pytest.fixture(autouse=True)
 def query_diagnostics(native_sql_calls, without_query_timing):
     """Keep actual SQL/snapshot concurrency without slow-query reporting."""
 

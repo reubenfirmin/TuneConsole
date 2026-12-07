@@ -17,11 +17,6 @@ from yt_playlist.rec import choice_evidence, scoring
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Scoring and evidence tests do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('rock', 'Rock'),)) as schema:

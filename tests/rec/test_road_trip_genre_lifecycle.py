@@ -28,11 +28,6 @@ def road_trip_vocabulary(monkeypatch):
     bound_catalog(monkeypatch, entries=GENRES)
 
 
-@pytest.fixture
-def disable_periodic_library_sync():
-    """These recipe/draft tests never create the HTTP app or its workers."""
-
-
 def _song(store, video, genre):
     seed_publication_subjects(store, [{'key': f'song {video}|artist {video}', 'video_id': video,
         'title': 'Song ' + video, 'artist': 'Artist ' + video, 'duration_s': 300,

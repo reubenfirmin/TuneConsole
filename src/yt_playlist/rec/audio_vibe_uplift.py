@@ -5,7 +5,6 @@ catalog forecasts trained on it. Keep the selected native head independent of
 listener feedback at runtime; saved judgments evaluate the offline mapping.
 """
 from pathlib import Path
-from statistics import mean
 
 from yt_playlist.rec import audio_vibe_runtime as bounded
 
@@ -20,12 +19,12 @@ AGGREGATION = 'mean_clipped_native_then_fixed_map'
 TRAINING_AGGREGATION = 'mean_embedding_per_annotated_recording'
 
 
-def configured_path():
-    return bounded.configured(ENVIRONMENT_KEY, str(DEFAULT_PATH)) or None
-
-
-def mode():
-    return 'active' if bounded.configured(MODE_KEY, 'active') == 'active' else 'off'
+SPEC = bounded.VibeSpecialistSpec(
+    vibe='uplift', format=FORMAT, default_path=DEFAULT_PATH,
+    environment_key=ENVIRONMENT_KEY, mode_key=MODE_KEY, max_bytes=MAX_BYTES,
+)
+configured_path = SPEC.configured_path
+mode = SPEC.mode
 
 
 def validate(artifact):
@@ -38,20 +37,8 @@ load = bounded.consensus_loader(validate, MAX_BYTES)
 
 
 def score(model, values):
-    values = bounded.chunks(values)
-    native, scores = {}, {}
-    for source, targets in TARGETS.items():
-        expert = model['header']['experts'][source]
-        attributes = bounded.native_attributes(expert['model'], targets, values)
-        native[source] = attributes
-        scores[source] = mean(attributes.values())
-    return {'score': sum(scores[source] * weight for source, weight in WEIGHTS.items()),
-            'native': native, 'source_scores': scores, 'sample_count': len(values),
-            'aggregation': AGGREGATION, 'sha256': model['sha256'],
-            'score_semantics': 'independent_uncalibrated_suitability'}
+    return bounded.score_consensus(model, values, targets=TARGETS, weights=WEIGHTS, aggregation=AGGREGATION)
 
 
 def apply(samples, prediction):
-    path = configured_path()
-    return bounded.apply(samples, prediction, selected_mode=mode(), path=path,
-                         loader=load, scorer=score, vibe='uplift')
+    return SPEC.apply(samples, prediction, loader=load, scorer=score)

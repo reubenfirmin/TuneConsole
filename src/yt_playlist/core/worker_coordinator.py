@@ -192,7 +192,8 @@ class WorkerCoordinator:
 
     def cancel(self, key):
         with self._condition:
-            self._cancelled.add(key)
+            if key in self._running:
+                self._cancelled.add(key)
             turn = self._turns.pop(key, None)
             if turn is not None:
                 turn.future.cancel()
@@ -409,6 +410,8 @@ class WorkerCoordinator:
             _CURRENT.reset(token)
         with self._condition:
             self._running.discard(key)
+            cancelled = key in self._cancelled
+            self._cancelled.discard(key)
             if turn.publication:
                 self._worker_writers.difference_update(turn.workers)
             elif turn.priority != URGENT:
@@ -416,7 +419,7 @@ class WorkerCoordinator:
             if repeat is not None:
                 # A trigger during execution may already have queued the next
                 # turn. Keep its earlier due time and its completion handle.
-                if not self._stopping and key not in self._turns and key not in self._cancelled:
+                if not self._stopping and key not in self._turns and not cancelled:
                     self._turns[key] = _Turn(turn.name, turn.target, Future(),
                         self.clock() + max(0, repeat), turn.priority, next(self._order), turn.interval,
                         parallel=turn.parallel)

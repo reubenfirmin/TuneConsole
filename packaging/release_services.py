@@ -14,7 +14,6 @@ import urllib.parse
 import urllib.request
 
 from promote_release import Backend, classify, validate
-from rehearse_publisher import rehearse
 from flatpak.verify_metadata import verify_cache
 
 
@@ -124,7 +123,7 @@ def pages_permissions(backend):
         raise ValueError("Cloudflare did not grant a Pages upload token")
 
 
-def preflight(backend, tag, revision, rehearsal_tag, *, stable):
+def preflight(backend, tag, revision, *, stable):
     for tool in ("gh", "docker", "npx", "gpg"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"Publication prerequisite missing: {tool}")
@@ -134,13 +133,6 @@ def preflight(backend, tag, revision, rehearsal_tag, *, stable):
     checks = [
         ("Cloudflare Pages Write", lambda: pages_permissions(backend)),
     ]
-    # Synthetic publisher and registry exercises belong to PR checks, never
-    # main's candidate preparation or a release publication attempt.
-    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
-        checks[:0] = [
-            ("GitHub contents write / draft assets", lambda: rehearse(backend, rehearsal_tag, revision)),
-            ("GHCR package push / blob completion", lambda: registry_permissions(image)),
-        ]
     for service, check in checks:
         try:
             check()
@@ -286,7 +278,6 @@ if __name__ == "__main__":
     parser.add_argument("tag", nargs="?")
     parser.add_argument("--directory", type=Path, default=Path("candidate"))
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
-    parser.add_argument("--rehearsal-tag")
     parser.add_argument("--revision", default=os.environ.get("GITHUB_SHA"))
     args = parser.parse_args()
     if args.operation != "registry" and not args.tag:
@@ -296,7 +287,7 @@ if __name__ == "__main__":
         registry_permissions("ghcr.io/" + backend.repository.lower())
         report("Verified: GHCR package push / blob completion")
     elif args.operation == "preflight":
-        preflight(backend, args.tag, args.revision, args.rehearsal_tag,
+        preflight(backend, args.tag, args.revision,
                   stable=classify(args.tag).channel == "stable")
     else:
         verify_public(args.directory, args.tag, backend)

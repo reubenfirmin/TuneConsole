@@ -7,6 +7,7 @@ Content vectors and provider evidence contribute to the shared artist ranking.
 The background model_refresh lifecycle owns fitting and coherent publication.
 """
 from dataclasses import dataclass
+import heapq
 from math import isfinite, sqrt
 
 import numpy as np
@@ -234,11 +235,15 @@ def _cosines(seeds, space):
     rows = [index[key] for key in sorted(seeds) if key in index]
     if matrix is None or not rows:
         return {}
-    scores = matrix @ vector_math.normalize(matrix[rows].mean(0))
+    center = vector_math.centroid(matrix, rows)
+    if center is None:
+        return {}
+    scores = matrix @ center
     return dict(zip(keys, map(float, scores)))
 
 
-def rank_neighbors(seeds, collaborative, content, lastfm, youtube, *, content_weight, edge_weight):
+def rank_neighbors(seeds, collaborative, content, lastfm, youtube, *, content_weight, edge_weight,
+                   excluded=(), topn=None):
     """Rank cosine percentiles, bounded Last.fm matches and inverse-root provider ranks."""
     collab = _cosines(seeds, collaborative)
     musical = _cosines(seeds, content)
@@ -257,7 +262,8 @@ def rank_neighbors(seeds, collaborative, content, lastfm, youtube, *, content_we
 
     result = []
     provider_scale = .65 if local.keys() - seeds else 1.
-    for key in (local.keys() | matches.keys() | positions.keys()) - seeds:
+    skip = seeds | excluded if excluded else seeds
+    for key in (local.keys() | matches.keys() | positions.keys()) - skip:
         match, position = matches.get(key, 0.), positions.get(key, 0.)
         bonus = edge_weight * match + YOUTUBE_WEIGHT * position
         if key in local:
@@ -271,7 +277,11 @@ def rank_neighbors(seeds, collaborative, content, lastfm, youtube, *, content_we
             ('co-occurrence', co_rank), ('content', music_rank), ('lastfm', matches), ('youtube', positions))
                    if key in values}
         result.append(ArtistNeighbor(key, score, sources, references.get(key)))
-    return sorted(result, key=lambda neighbor: (-neighbor.score, -len(neighbor.sources), neighbor.key))
+    sort_key = lambda neighbor: (-neighbor.score, -len(neighbor.sources), neighbor.key)
+    if topn is not None and topn < len(result) // 2:
+        return heapq.nsmallest(topn, result, key=sort_key)
+    result.sort(key=sort_key)
+    return result if topn is None else result[:topn]
 
 
 def ranked_artist_neighbors(store, seed_artists, *, youtube=(), exclude=(), exclude_owned=False, topn=12,
@@ -283,10 +293,10 @@ def ranked_artist_neighbors(store, seed_artists, *, youtube=(), exclude=(), excl
         excluded |= {artist for refs in store.artists.track_keys(library=True).values() for artist in refs}
     evidence = _EnsembleEvidence.load(store, seeds) if _evidence is None else _evidence
     lastfm = (pair for seed in seeds for pair in evidence.lastfm.get(seed, ()))
-    ranked = rank_neighbors(seeds, evidence.collaborative, evidence.content, lastfm,
+    return rank_neighbors(seeds, evidence.collaborative, evidence.content, lastfm,
         _provider_neighbors(store.artists, youtube),
-        content_weight=evidence.content_weight, edge_weight=evidence.edge_weight)
-    return [neighbor for neighbor in ranked if neighbor.key not in excluded][:topn]
+        content_weight=evidence.content_weight, edge_weight=evidence.edge_weight,
+        excluded=excluded, topn=topn)
 
 
 def projection_features(store, artist_counts):
@@ -337,12 +347,14 @@ def artist_track_candidates(store, seed_artists, topn=24, include_out_of_corpus=
     if not scores:
         return []
     out = list(store.rec_query.tracks_by_artists(scores))
-    refs = store.artists.track_keys() if artist_refs is None else artist_refs
+    discovered_keys = store.discovery.discovered_track_keys() if include_out_of_corpus else ()
+    needed_keys = [*(row['key'] for row in out), *discovered_keys]
+    refs = (store.artists.track_keys(keys=needed_keys) if needed_keys else {}) if artist_refs is None else artist_refs
     for row in out:
         row["artist_score"] = max((scores.get(a,0) for a in refs.get(row['key'],())),default=0)
     if include_out_of_corpus:
         discovery_scores = {}
-        for key in store.discovery.discovered_track_keys():
+        for key in discovered_keys:
             matches = [scores[artist] for artist in refs.get(key, ()) if artist in scores]
             if matches:
                 discovery_scores[key] = max(matches)

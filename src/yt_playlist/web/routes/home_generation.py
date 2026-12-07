@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.activity import activity_for
 from yt_playlist.library import playlist_generated
-from yt_playlist.web.context import request_form
+from yt_playlist.web.context import is_htmx, request_form
 from yt_playlist.core.music_api_contract import PlayMusic
 from yt_playlist.library.music_api_composition import music_api
 from yt_playlist.web.first_song_playlist import create_provisional_playlist
@@ -93,7 +93,7 @@ def build(ctx):
         receipt = None
         arrived = time.perf_counter()
         ctx.logger.info('Mix save received: launch=%s', form.get('launch_id'))
-        if (request.headers.get('HX-Request') == 'true' and form.get('mix_card') == '1'
+        if (is_htmx(request) and form.get('mix_card') == '1'
                 and (launch_id := form.get('launch_id'))):
             receipt = ctx.jobs.latest('mix_save_receipt', launch_id)
             if receipt is not None:
@@ -134,7 +134,7 @@ def build(ctx):
         except (ValueError, TypeError):
             recipe = None
         result = {"name": name, "launch_id": form.get('launch_id') or ''}
-        mix_card = request.headers.get('HX-Request') == 'true' and form.get('mix_card') == '1'
+        mix_card = is_htmx(request) and form.get('mix_card') == '1'
         if getattr(ctx.store, 'activity_paused', False):
             # A save cannot start from a read-only library: a remote playlist
             # would have no durable local owner. Keep the offered mix in place.

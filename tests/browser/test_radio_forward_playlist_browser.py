@@ -403,6 +403,5 @@ def test_failed_on_air_occurrence_remains_in_the_visible_native_queue(installed_
         rows['failedq0000']['key'], rows['failedq0002']['key']]
     assert [track['videoId'] for track in remote.playlists['PL_MIRROR_1']['tracks']][:3] == [
         'failedq0000', 'failedq0001', 'failedq0002']
-    page.screenshot(path='/tmp/tuneconsole-1940-visible-failed-queue.png', full_page=True)
     music.close()
     page.close()

@@ -104,11 +104,13 @@
   }
 
   async function loadScripts(page, signal, modules) {
+    // Dynamic scripts with async=false download in parallel and execute strictly in DOM insertion order.
+    const pending = [];
     for (const source of page.querySelectorAll('head script[src]')) {
       if ((source.type === 'module') !== modules) continue;
       signal.throwIfAborted();
       if (!source.dataset.includes) {
-        await loadScript(source);
+        pending.push(loadScript(source));
       } else {
         // Install missing shared scripts once; refresh only the bundle's
         // explicitly replaceable page code when its version changes.
@@ -120,21 +122,23 @@
           script.src = path + version;
           if (refreshable.includes(path.slice('/static/'.length, -'.js'.length)))
             script.setAttribute('data-page-script', '');
-          await loadScript(script);
+          pending.push(loadScript(script));
         }
       }
     }
+    if (pending.length) await Promise.all(pending);
   }
 
   window.loadHomeScripts = async (sources, version, active) => {
     assetMaps();
-    for (const file of sources) {
-      if (!active()) return;
+    if (!active()) return;
+    const pending = sources.map(file => {
       const script = document.createElement('script');
       script.src = '/static/' + file + '.js?v=' + encodeURIComponent(version);
       script.setAttribute('data-page-script', '');
-      await loadScript(script);
-    }
+      return loadScript(script);
+    });
+    if (pending.length) await Promise.all(pending);
   };
 
   window.refreshHomePage = () => {
@@ -244,12 +248,22 @@
         fragment.append(...container.childNodes);
         return fragment;
       });
-      await new Promise(resolve => htmx.swap(main, next.outerHTML,
-        {swapStyle: 'outerHTML', settleDelay: 0},
-        {afterSettleCallback: () => Alpine.nextTick(resolve)}));
-      staticContainers(document.getElementById('app-page')).forEach((container, index) => {
+      const replacement = document.importNode(next, true);
+      main.replaceWith(replacement);
+      staticContainers(replacement).forEach((container, index) => {
         if (deferred[index]) container.append(deferred[index]);
       });
+      for (const oldScript of replacement.querySelectorAll('script')) {
+        if (oldScript.type && oldScript.type !== 'text/javascript' && oldScript.type !== 'module') continue;
+        const fresh = document.createElement('script');
+        for (const attr of oldScript.attributes) fresh.setAttribute(attr.name, attr.value);
+        fresh.textContent = oldScript.textContent;
+        oldScript.replaceWith(fresh);
+      }
+      htmx.process(replacement);
+      htmx.trigger(replacement, 'htmx:afterSwap', {target: replacement});
+      htmx.trigger(replacement, 'htmx:afterSettle', {target: replacement});
+      await Alpine.nextTick();
       swapped = true;
       // A newly opened page starts at the top as soon as its content appears.
       // CSS smooth scrolling must not animate it up from the previous page.
@@ -270,8 +284,6 @@
       // Modules can bind directly to their page DOM, like a deferred module on
       // a normal document load. Classic Alpine factories load before the swap.
       await loadScripts(page, event.signal, true);
-      const toasts = page.querySelector('#toasts');
-      if (toasts?.innerHTML.trim()) htmx.swap('#toasts', toasts.innerHTML, {swapStyle: 'beforeend', settleDelay: 0});
       cancelRecovery();
     } catch (error) {
       if (event.signal.aborted) return;

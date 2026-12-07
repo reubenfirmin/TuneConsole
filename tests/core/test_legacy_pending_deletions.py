@@ -8,11 +8,6 @@ from yt_playlist.library import executor
 
 
 @pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Deletion SQL and provider coordination do not start an HTTP app."""
-
-
-@pytest.fixture(autouse=True)
 def controlled_provider_retry_clock(monkeypatch):
     from yt_playlist.util.retry import with_retry
 

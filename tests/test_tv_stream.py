@@ -19,10 +19,9 @@ from yt_playlist.util.matching import identity_key
 pytestmark = pytest.mark.usefixtures('home_routes_only', 'without_metadata_providers')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 def test_tv_stream_input_keeps_empty_receipts_and_real_guards(_pristine_current_schema):

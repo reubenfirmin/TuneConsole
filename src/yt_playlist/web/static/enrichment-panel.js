@@ -117,7 +117,10 @@ function enrichPanel(pid, activeJobId, activeSource, enrichBase, conflictCount) 
         } else if (ev.type === 'done') {
           this._sawDone = true;
           this.pct = 100; this.status = enrichmentStatus(ev);
-          if (Number.isSafeInteger(ev.conflicts) && ev.conflicts >= 0) this.conflictCount = ev.conflicts;
+          const totalConflicts = Number.isSafeInteger(ev.outstanding_conflicts) && ev.outstanding_conflicts >= 0
+            ? ev.outstanding_conflicts
+            : (Number.isSafeInteger(ev.conflicts) && ev.conflicts >= 0 ? ev.conflicts : null);
+          if (totalConflicts !== null) this.conflictCount = totalConflicts;
         } else if (ev.type === 'err') {
           this.status = enrichmentStatus(ev);
         } else if (ev.type === 'end') {

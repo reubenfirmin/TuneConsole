@@ -43,7 +43,6 @@ def test_partial_sync_opens_ready_mixes_without_reloading_or_waiting_for_enrichm
     expect(page.get_by_role('tab', name='Mix tapes', exact=True)).to_be_visible()
     expect(page.locator('#onboarding-feed')).to_have_count(0)
     assert page.locator('body').evaluate('body => body.scrollWidth <= innerWidth')
-    page.screenshot(path=f'/tmp/tuneconsole-559-ready-partial-{width}.png', full_page=True)
     assert not errors
 
 
@@ -236,7 +235,6 @@ def test_first_album_is_playable_before_sync_and_cues_only_its_player(live_app, 
     for width, height in viewports:
         page.set_viewport_size({'width': width, 'height': height})
         expect(tour).to_be_in_viewport()
-        page.screenshot(path=f'/tmp/tuneconsole-1259-album-tour-{width}.png')
     # Exercise the actual first-play screen before closing its artwork.
     tour.get_by_role('button', name='Next', exact=True).click()
     expect(page.get_by_role('region', name='Keep listening', exact=True)).to_be_visible()
@@ -255,7 +253,6 @@ def test_first_album_is_playable_before_sync_and_cues_only_its_player(live_app, 
         page.set_viewport_size({'width': width, 'height': height})
         dismiss = ratings_tour.get_by_role('button', name='Dismiss tour' if width == 960 else 'Got it', exact=True)
         expect(dismiss).to_be_in_viewport()
-        page.screenshot(path=f'/tmp/tuneconsole-1259-album-ratings-tour-{width}.png')
     with page.expect_response('**/onboard/player-tour/dismiss'):
         dismiss.click()
     expect(page.locator('.onboarding-player-tour')).to_have_count(0)
@@ -297,7 +294,6 @@ def test_import_header_uses_completed_batch_progress_when_readiness_is_unavailab
     job.events.append({'type': 'step', 'text': 'Playlist imported',
                        'stage': 'playlists', 'i': 3, 'total': 5, 'completed': 3})
     expect(progress).to_have_attribute('value', '3', timeout=7000)
-    page.screenshot(path='/tmp/tuneconsole-1259-import-header.png')
 
 
 def test_generated_first_sounds_tour_survives_the_play_redirect(live_app, store, page):
@@ -335,5 +331,4 @@ def test_generated_first_sounds_tour_survives_the_play_redirect(live_app, store,
     page.clock.install()
     page.clock.fast_forward(9000)
     expect(tour).to_be_visible()
-    page.screenshot(path='/tmp/tuneconsole-1259-generated-tour.png')
     assert errors == []

@@ -1,10 +1,12 @@
 """One synchronization attempt, independent of HTTP jobs and progress framing."""
 from dataclasses import dataclass
 import inspect
+import logging
 from yt_playlist.core.activity import WorkClosing
 
 from yt_playlist.library.sync_outcomes import resource
-from yt_playlist.util.retry import error_summary
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -33,16 +35,17 @@ class SyncExecution:
             return SyncOutcome(result, outcome, error)
         except WorkClosing:
             raise
-        except Exception as exc:
-            detail = error_summary(exc)
-            progress({'type': 'err', 'text': f'sync failed: {detail}'})
+        except Exception:
+            logger.warning('Library sync failed', exc_info=True)
+            message = 'Library sync could not finish.'
+            progress({'type': 'err', 'text': message})
             accounts = {str(identity.id): {'label': identity.label, 'status': 'failed', 'resources': {
-                name: resource('failed', detail) for name in
+                name: resource('failed', message) for name in
                 ('playlist_listing', 'playlists', 'ratings', 'history', 'saved_albums')}}
                 for identity in self.accounts()}
             result = self.finish({'status': 'failed', 'accounts': accounts, 'resources': {
-                name: resource('failed', detail) for name in ('saved_album_mirror', 'album_tracks')}}, now)
-            return SyncOutcome(result, 'failed', detail)
+                name: resource('failed', message) for name in ('saved_album_mirror', 'album_tracks')}}, now)
+            return SyncOutcome(result, 'failed', message)
         finally:
             self.wake()
 

@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from tests.vibe_menu_support import disable_periodic_library_sync, vibe_selection
+from tests.vibe_menu_support import vibe_selection
 from yt_playlist.core import json_cache
 from yt_playlist.rec import home_vibe, vibe_pools, vibe_readiness
 

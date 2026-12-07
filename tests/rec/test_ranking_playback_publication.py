@@ -21,11 +21,6 @@ from yt_playlist.rec import (candidate_refresh, discover, home_prepared,
                              embedding_vectors, measurement, mode_inputs, mode_surfaces, surfaces, taste_modes)
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These SQL/publication cases never construct the web application."""
-
-
 @pytest.fixture
 def ranker_library(tmp_path, playback_schema, record_property, monkeypatch):
     """Completed small model inputs; ranking and concurrent publication stay real."""

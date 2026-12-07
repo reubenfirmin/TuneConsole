@@ -18,11 +18,9 @@ from yt_playlist.web.app import create_app
 pytestmark = pytest.mark.usefixtures('transfer_routes', 'without_metadata_providers')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    """Transfers need account/catalog SQL, independently of genre vocabulary."""
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture

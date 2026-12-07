@@ -18,11 +18,6 @@ from yt_playlist.core.migrations.runner import validate_version
 from yt_playlist.core.store import Store
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Evidence upgrades and read guards construct no HTTP application."""
-
-
 def test_identical_retry_restores_measurement_after_missing_file_was_processed(store):
     _tid, original = track(store, 'original')
     _tid, target = track(store, 'target')

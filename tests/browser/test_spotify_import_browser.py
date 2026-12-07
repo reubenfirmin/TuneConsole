@@ -93,7 +93,6 @@ def test_zip_import_selected_destination_and_actual_results(spotify_app, page, m
     page.get_by_label("YouTube Music destination").select_option(str(spotify_app.destination))
     page.get_by_label("Excluded mix", exact=False).uncheck()
     assert spotify_app.first.created == spotify_app.second.created == []
-    page.screenshot(path="/tmp/tuneconsole-1987-selection.png", full_page=True)
     page.get_by_role("button", name="Import selected music").click()
     complete_spotify_job(spotify_app, page, status="done",
                          poll_path="/import/spotify-library/status", poll_ms=5000)
@@ -112,7 +111,6 @@ def test_zip_import_selected_destination_and_actual_results(spotify_app, page, m
     page.clock.fast_forward(1000)
     page.wait_for_function("""() => document.getAnimations().filter(a =>
         a.effect?.getTiming().iterations !== Infinity).every(a => a.playState !== 'running')""")
-    page.screenshot(path="/tmp/tuneconsole-1987-results-desktop.png", full_page=True)
     with page.expect_download() as download:
         page.get_by_role("link", name="Download unimported tracks and albums").click()
     assert download.value.suggested_filename == "spotify-unimported.csv"
@@ -120,7 +118,6 @@ def test_zip_import_selected_destination_and_actual_results(spotify_app, page, m
     sheet = Path(download.value.path()).read_text(encoding="utf-8-sig")
     assert "Missing recording" in sheet and "Selected mix" in sheet and "Excluded mix" not in sheet
     page.set_viewport_size({"width": 1920, "height": 1080})
-    page.screenshot(path="/tmp/tuneconsole-1987-results-tv.png", full_page=True)
     spotify_app.restart()
     page.goto(spotify_app.base + "/import/spotify-library/report")
     expect(page.get_by_role("heading", name="Spotify import results")).to_be_visible()

@@ -40,7 +40,7 @@ MODELS = (
          "Summarize the listener's genres and decades and list available genre choices",
          "Count plays by genre family and release decade. List genres with playable Library and Fresh candidates in the published Home pools for the Mix Tape controls.",
          "Library and candidate metadata, genre taxonomy, prepared candidate membership and listening counts.",
-         "The worker refreshes this summary independently of Mix Tape preparation when its inputs change.",
+         "The worker refreshes this summary independently of Mix Tape preparation when its inputs change (30-second cooldown for library summaries, 15-minute cooldown for analytics projections).",
          "Accumulated listening and the latest available candidate membership.",
          ("src/yt_playlist/rec/taste_analysis.py", "src/yt_playlist/rec/home_themes.py", "src/yt_playlist/rec/maintenance.py",
           "src/yt_playlist/repos/recommendation_publications.py")),

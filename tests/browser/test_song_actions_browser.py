@@ -69,7 +69,6 @@ def test_playlist_play_starts_selected_track_in_playlist(song_app, page, control
         assert request.value.post_data_json == {'kind': 'playlist', 'id': source, 'start_index': 1}
 
     play()
-    page.screenshot(path=f"/tmp/1871-playlist-{control}-{width}.png", animations="disabled")
     # Both manual updates and enrichment replace a complete row with this fragment.
     response = page.request.post(f"{song_app['base']}/playlist/{source}/track-year",
                                  form={"video_id": "second", "year": "2019"})
@@ -141,7 +140,6 @@ def test_metadata_dialog_edits_all_fields_and_restores_originals(song_app, page,
     for _ in range(12):
         page.keyboard.press('Tab')
         assert dialog.evaluate('el => el.contains(document.activeElement)')
-    page.screenshot(path=f'/tmp/1871-metadata-{surface}-{width}.png', animations='disabled')
     dialog.get_by_role('button', name='Save changes').click()
     expect(row.locator('.ptitle')).to_have_text('Fixed title')
     expect(row.locator('.alink').first).to_have_text('Fixed artist')

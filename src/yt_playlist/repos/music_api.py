@@ -4,6 +4,7 @@ from yt_playlist.repos.base import Repo, snapshot_read
 from yt_playlist.repos import recording_library
 from yt_playlist.repos.playlist_entry_rules import resolved_recording_id_sql
 from typing import get_args
+from yt_playlist.repos.sql import in_placeholders
 
 AUDIO = {'bpm': 'bpm', 'danceability': 'danceability', 'loudness': 'loudness',
          'dynamic_complexity': 'dynamic_complexity', 'instrumental': 'instrumental',
@@ -65,7 +66,7 @@ def _members(kind, *, occurrence=False, playlist_count=1):
         JOIN track_sources s ON s.id=i.track_source_id
         JOIN recordings origin ON origin.id=COALESCE(i.recording_id,s.recording_id)
         JOIN recordings current ON current.id=s.recording_id
-        WHERE p.id IN (''' + ','.join('?' for _ in range(playlist_count)) + ''') AND p.is_current=1''' +
+        WHERE p.id IN (''' + in_placeholders(playlist_count) + ''') AND p.is_current=1''' +
         (' AND i.id=?' if occurrence else '') + ')')
 
 
@@ -316,7 +317,7 @@ class MusicAPIRepo(Repo):
         for row in self.conn.execute('''SELECT t.*,s.source_ref,s.source_type,s.local_id,s.playback_preferred,
             CASE WHEN s.source_type='local' THEN s.available ELSE t.available END source_available FROM catalog_tracks t
             JOIN track_sources s ON s.id=t.id WHERE t.recording_id IN ('''
-            + ','.join('?' for _ in recordings) + ''') ORDER BY COALESCE(source_available,1) DESC,
+            + in_placeholders(recordings) + ''') ORDER BY COALESCE(source_available,1) DESC,
             s.playback_preferred DESC,t.id''', tuple(recordings)):
             choices.setdefault(row['recording_id'], []).append(dict(row))
         return choices
@@ -329,10 +330,10 @@ class MusicAPIRepo(Repo):
             return {}, {}
         conditions, parameters = [], []
         if keys:
-            conditions.append('r.identity_key IN (' + ','.join('?' for _ in keys) + ')')
+            conditions.append('r.identity_key IN (' + in_placeholders(keys) + ')')
             parameters.extend(keys)
         if videos:
-            conditions.append('s.video_id IN (' + ','.join('?' for _ in videos) + ')')
+            conditions.append('s.video_id IN (' + in_placeholders(videos) + ')')
             parameters.extend(videos)
         rows = self.conn.execute('SELECT r.identity_key,s.video_id,COALESCE(r.redirect_recording_id,r.id) recording_id '
             'FROM recordings r JOIN track_sources s ON s.recording_id=r.id WHERE ' + ' OR '.join(conditions), parameters)

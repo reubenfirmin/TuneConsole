@@ -33,10 +33,6 @@ def ready(conn):
     return bool(conn.execute('SELECT ready FROM recording_metadata_state WHERE id=1').fetchone()[0])
 
 
-def uses_canonical_view(conn):
-    return installed(conn) and ready(conn)
-
-
 def has_choice(conn, entry, field):
     choices = live_choice_sql(_choice_inputs('track_sources', owned_history=True))
     row = conn.execute(f'''SELECT EXISTS(WITH {choices} SELECT 1 FROM choices WHERE field=?)
@@ -239,6 +235,8 @@ def triggers(*, folded=False):
 
 
 def reset_value(conn, recording, field):
+    if field not in CANONICAL_FIELDS:
+        raise ValueError(f'Invalid canonical metadata field: {field}')
     # Restore this field's selected provider value before appending the reset.
     # The audit insert refreshes the row under the same write reservation.
     sql = _refresh('?', reset_field=field, folded=True, owned_history=True)
@@ -262,5 +260,8 @@ def audit_choice(conn, entry, recording, field, source, prepared, at):
     if field in CANONICAL_FIELDS:
         value, genre_key = reset_value(conn, recording, field)
     else:
+        from yt_playlist.repos import track_sources
+        if f'effective_{field}' not in track_sources.SOURCE_COLUMNS:
+            raise ValueError(f'Invalid track source metadata field: {field}')
         value, genre_key = conn.execute(f'SELECT effective_{field},NULL FROM track_sources WHERE id=?', (entry,)).fetchone()
     catalog_metadata.audit(conn, entry, recording, field, source, 'reset', value, at, genre_key=genre_key)

@@ -2,6 +2,7 @@
 from yt_playlist.repos.album_queries import FETCH_STATE
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 _TASTE_FILTER = """COALESCE(is_generated,0)=0 AND NOT EXISTS (
@@ -24,9 +25,8 @@ class RecapRepo(Repo):
     def play_sources(self, event_ids):
         event_ids = list(dict.fromkeys(event_ids))
         sources = {}
-        for offset in range(0, len(event_ids), 400):
-            page = event_ids[offset:offset + 400]
-            qs = ','.join('?' for _ in page)
+        for page in chunked(event_ids):
+            qs = in_placeholders(page)
             for event_id, source in self.conn.execute(
                     f'SELECT event_id,source FROM play_event_sources WHERE event_id IN ({qs})', page):
                 sources.setdefault(event_id, []).append(source)
@@ -96,7 +96,7 @@ class RecapRepo(Repo):
 
     @synchronized
     def created_playlists(self, since, until, *, quarantine_group, creation_sources):
-        qs = ','.join('?' for _ in creation_sources)
+        qs = in_placeholders(creation_sources)
         return [dict(r) for r in self.conn.execute(
             "WITH candidates AS (SELECT provider_playlist_id,created_at,account_id,"
             "MIN(title) OVER (PARTITION BY provider_playlist_id) title,"

@@ -10,6 +10,16 @@ from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.util.action_kinds import UNDO
 
 
+class UncertainRemoteOutcomeError(ValueError):
+    """A prior remote action on this playlist has an unknown outcome."""
+
+    def __init__(self, message, *, account=None, remote=None, action_id=None):
+        super().__init__(message)
+        self.account = account
+        self.remote = remote
+        self.action_id = action_id
+
+
 class Actions:
     def __init__(self, repository, files, backups, database_identity, guard):
         self.repository, self.files, self.backups = repository, files, backups
@@ -250,7 +260,9 @@ class Actions:
     def require_known_remote_outcome(self, account, remote, *, action_id=None):
         owner = self.repository.uncertain_owner(account, remote, action_policy.FINISHED)
         if owner is not None and owner != action_id:
-            raise ValueError('The prior remote outcome is unknown; reconcile it before another write')
+            raise UncertainRemoteOutcomeError(
+                'The prior remote outcome is unknown; reconcile it before another write',
+                account=account, remote=remote, action_id=owner)
 
     @finalizer
     def claim_forward_targets(self, action_id, role, now, *, reconcile=False):

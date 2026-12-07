@@ -13,11 +13,6 @@ from yt_playlist.core.store import Store
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These persistence checks do not construct the web application."""
-
-
 def controller(store, workflow):
     return {'radio': store.radio_checkpoints, 'playlist': store.playlist_recipes, 'sync': store.sync}[workflow]
 

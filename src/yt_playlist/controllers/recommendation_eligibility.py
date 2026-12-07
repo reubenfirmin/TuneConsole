@@ -10,9 +10,6 @@ class RecommendationEligibility:
         return 60 * MAX_TRACK_MINUTES.parse(
             self.settings.get_setting('rec_param:' + MAX_TRACK_MINUTES.name))
 
-    def track_length_clause(self, col='duration_s'):
-        return f'({col} IS NULL OR {col} <= {self.maximum_duration()})'
-
     def suppressed_candidate_keys(self, keys, now):
         return self.repository.suppressed_candidate_keys(
             keys, now, surface='for_you', scope='', track_kinds=('dismiss', 'mute', 'not_now'),

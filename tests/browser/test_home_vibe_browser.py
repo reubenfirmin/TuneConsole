@@ -107,7 +107,6 @@ def test_earned_mix_vibes_do_not_wait_for_growth(live_app, store, page, width):
     expect(page.get_by_role('tab', name='Vibe', exact=True)).to_have_attribute('aria-selected', 'true')
     expect(page.locator('#home-vibe-form')).to_be_visible()
     assert not checks, 'Earned access should be included in the initial page'
-    page.screenshot(path=f'/tmp/tuneconsole-dev-2004-mix-dialog-{width}.png')
 
 
 @pytest.fixture

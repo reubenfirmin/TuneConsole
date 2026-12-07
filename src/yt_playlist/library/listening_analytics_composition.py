@@ -17,6 +17,7 @@ def preparation(store):
                 settings=reader.settings, revision=source._changes, publish=source.publish)
     return ListeningPreparation(snapshot=snapshot, prepare=store.listening_analytics.prepare_generation,
                                 publish=store.listening_analytics.publish_generation,
+                                discard=getattr(store.listening_analytics, 'discard_generation', None),
                                 worker_runs=WorkerLedger(logs_dir() / 'worker-executions').records)
 
 

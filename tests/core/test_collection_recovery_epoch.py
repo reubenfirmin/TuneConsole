@@ -12,11 +12,6 @@ from yt_playlist.core.migrations import MigrationError, migrate
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """SQL recovery does not create the web application."""
-
-
 def test_epoch_tracks_raw_external_writes_and_rollback(file_backed_store):
     store = file_backed_store
     assert store.sync.repository.state_facts()['attempt'] is None

@@ -9,6 +9,7 @@ from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.collection_owners import OWNERS, OWNER_KEYS, PLAYLIST_DOCUMENTS, TASTE_CONTROLS
 from yt_playlist.repos.collection_recovery_epoch import revision
 from .base import Repo, synchronized
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 FILE_OWNERS = (
@@ -44,13 +45,13 @@ class OwnershipScan:
             if filename in names)
         self._owned.update(filename for prefix in spotify_records.FILE_PREFIXES
                            for _, _, filename, _, _ in spotify_records.references(conn, prefix) if filename in names)
-        marks = ','.join('?' for _ in names)
+        marks = in_placeholders(names)
         while self._table_index < len(FILE_OWNERS):
             check_cancellable_work()
             table, filename, keys = FILE_OWNERS[self._table_index]
             fields = ','.join(keys)
             ordered = ','.join(key + ' DESC' for key in keys)
-            seek = (f'WHERE ({fields}) > ({",".join("?" for _ in keys)}) '
+            seek = (f'WHERE ({fields}) > ({in_placeholders(keys)}) '
                     if self._after is not None else '')
             source = 'page'
             retained = filename
@@ -111,9 +112,8 @@ class CollectionRetentionRepo(Repo):
             return 0
         removed = 0
         with self.conn.atomic():
-            for start in range(0, len(ids), 128):
-                batch = ids[start:start + 128]
-                marks = ','.join('?' for _ in batch)
+            for batch in chunked(ids):
+                marks = in_placeholders(batch)
                 removed += self.conn.execute(
                     f'DELETE FROM collection_file_writes WHERE id IN ({marks}) '
                     "AND id>0 AND display_key IS NULL AND chunk_id IS NULL AND selected=0 "

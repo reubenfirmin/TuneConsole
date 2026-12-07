@@ -1,13 +1,12 @@
 """Dashboard surfaces: fresh songs as a proto-playlist and graphical new-artist cards."""
-from fastapi.testclient import TestClient
 import pytest
 
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import home_routes_only, prepared_client, publish_cards, without_metadata_providers
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store, native_sql_calls
 from tests.test_mode_cards_route import prepare_home
 from tests.recommendation_support import seed_publication_subjects
+from tests.web_support import account_client
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'unlocked_home_controls', 'home_routes_only', 'without_metadata_providers')
 
@@ -19,9 +18,8 @@ def _pristine_current_schema():
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    return iid, TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0),
-                           base_url="http://127.0.0.1")
+    client, iid, _ = account_client(store)
+    return iid, client
 
 
 def test_fresh_renders_as_saveable_proto(store):

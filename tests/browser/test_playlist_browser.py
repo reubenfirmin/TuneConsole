@@ -63,7 +63,6 @@ def test_playlist_conflict_does_not_add_a_banner_or_order_choices(store, page):
             expect(page.get_by_role('button', name='Keep this order')).to_have_count(0)
             expect(page.get_by_role('button', name='Use YouTube changes')).to_have_count(0)
             expect(page.locator('#playlist-track-body > tr')).to_have_count(1)
-            page.screenshot(path='/tmp/1975-playlist-without-conflict-banner.png', full_page=True)
 
 
 @pytest.fixture
@@ -106,7 +105,6 @@ def test_playlist_plays_update_live_and_survive_refresh(live_playlist_app, page,
     expect(rows.locator('.track-plays')).to_have_text(['2', '1', '1'], timeout=10000)
     expect(page.locator('#playlist-total-plays')).to_have_text('4')
     assert rows.evaluate_all('(rows) => rows.map(row => row.dataset.plays)') == ['2', '1', '1']
-    page.screenshot(path='/tmp/1794-playlist-live-plays.png')
     page.reload()
     expect(rows.locator('.track-plays')).to_have_text(['2', '1', '1'])
     expect(page.locator('#playlist-total-plays')).to_have_text('4')
@@ -376,7 +374,6 @@ def test_suggestion_metadata_survives_an_older_completion(
     assert len(reads) >= (3 if failed_refresh else 2)
     assert loaded == [(Path(__file__).resolve().parents[2] /
         'src/yt_playlist/web/static/track-tables.js').read_bytes()]
-    page.screenshot(path=f'/tmp/tuneconsole-1179-metadata-{completion_before_add}-{failed_refresh}.png')
 
 
 def test_metadata_reads_cancel_on_navigation_and_resume_after_page_restore(
@@ -461,7 +458,6 @@ def test_selected_generated_playlists_have_prominent_bulk_promotion(live_playlis
     assert page.locator('#generated-playlists .promote-btn').count() == 0
     bar_box = bar.bounding_box()
     assert bar_box['x'] >= 0 and bar_box['x'] + bar_box['width'] <= 1280
-    page.screenshot(path='/tmp/tuneconsole-1752-selected.png')
 
     button.click()
     expect(page.locator('#generated-playlists')).to_be_hidden()
@@ -536,7 +532,6 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
             page.set_viewport_size({'width': width, 'height': 1000})
             assert_header_layout(page)
             expect(page.locator('.head-tools a[href$="/export"]')).to_have_count(0)
-            page.screenshot(path=f'/tmp/tuneconsole-1205-{label}-{width}.png')
 
     page.on('response', loaded)
     page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': False}))

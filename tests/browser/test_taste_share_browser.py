@@ -140,7 +140,6 @@ def test_guest_share_page_and_copy_controls(live_app, page, request):
     expect(result).to_contain_text('Playlist: Guest song')
     expect(result.get_by_role('heading', name='Added (1)')).to_be_visible()
     expect(result.get_by_role('listitem')).to_have_text('First · A')
-    page.screenshot(path='/tmp/tuneconsole-taste-share-ui.png', full_page=True)
     page.get_by_role('button', name='Switch back to my music').click()
     expect(page.get_by_role('heading', name='Share your collection')).to_be_visible()
     assert re.search(r'Guest music', page.locator('.topbar').inner_text()) is None

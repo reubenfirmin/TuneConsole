@@ -14,11 +14,6 @@ from yt_playlist.core.rec_model_policy import VectorChanges
 from yt_playlist.repos import embedding_file_references
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Embedding storage tests do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def embedding_schema():
     with bounded_consumer_schema(()) as schema:

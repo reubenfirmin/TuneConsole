@@ -6,7 +6,8 @@ import pytest
 from tests.playback_feedback_support import paused_recording
 from yt_playlist.core import playback_feedback
 from yt_playlist.library import player_events
-from yt_playlist.rec import choice_evidence as choices, choice_outcomes as outcomes
+from yt_playlist.library.choice_composition import playback
+from yt_playlist.rec import choice_evidence as choices
 
 
 def menu(store, oid='menu', now=100, size=4):
@@ -17,18 +18,18 @@ def menu(store, oid='menu', now=100, size=4):
 def test_player_ingest_attributes_only_confirmed_exact_account_queue_and_track(store):
     iid = store.accounts.upsert_account('main', None, True)
     oid = menu(store)
-    outcomes.bind(store, iid, 'OLAK-record', 'video-0', oid, 'record', 101)
-    assert not outcomes.observe(store, iid + 1, 'OLAK-record', 'video-0', 'track_exit', 180, 200, 1, 102)
-    assert not outcomes.observe(store, iid, 'other', 'video-0', 'track_exit', 180, 200, 2, 102)
-    assert not outcomes.observe(store, iid, 'OLAK-record', 'other', 'track_exit', 180, 200, 3, 102)
+    playback(store).bind(iid, 'OLAK-record', 'video-0', oid, 'record', 101)
+    assert not playback(store).observe(iid + 1, 'OLAK-record', 'video-0', 'track_exit', 180, 200, 1, 102)
+    assert not playback(store).observe(iid, 'other', 'video-0', 'track_exit', 180, 200, 2, 102)
+    assert not playback(store).observe(iid, 'OLAK-record', 'other', 'track_exit', 180, 200, 3, 102)
     assert player_events.handle_player_event(SimpleNamespace(store=store), {
         'kind': 'track_exit', 'playlist': 'OLAK-record', 'videoId': 'video-0',
         'position': 180, 'duration': 200}, 103)
     event = store.rec_ledger.evidence().records('response')[0]
     assert event['details']['kind'] == 'track_exit'
-    assert not outcomes.observe(store, iid, 'OLAK-record', 'video-0', 'track_exit', 180, 200,
-                                event['details']['player_event_id'], 104)
-    assert not outcomes.observe(store, iid, 'OLAK-record', 'video-0', 'track_exit', 180, 200, 4, 22000)
+    assert not playback(store).observe(iid, 'OLAK-record', 'video-0', 'track_exit', 180, 200,
+                                       event['details']['player_event_id'], 104)
+    assert not playback(store).observe(iid, 'OLAK-record', 'video-0', 'track_exit', 180, 200, 4, 22000)
 
 
 @pytest.mark.parametrize('size', [6, 24])
@@ -76,9 +77,9 @@ def test_automatic_continuation_extends_experience_without_a_new_choice_or_start
                         context={}, opportunity_id='direction-menu', episode_id='session')
     choices.respond(store, oid, 'choice', 101, option_id='direction')
     choices.respond(store, oid, 'start', 102, option_id='direction')
-    outcomes.bind(store, iid, 'radio-queue', 'one', oid, 'direction', 102)
-    outcomes.continue_playback(store, iid, 'radio-queue', 'two', 200)
-    assert outcomes.observe(store, iid, 'radio-queue', 'two', 'track_exit', 180, 200, 5, 400)
+    playback(store).bind(iid, 'radio-queue', 'one', oid, 'direction', 102)
+    playback(store).continue_playback(iid, 'radio-queue', 'two', 200)
+    assert playback(store).observe(iid, 'radio-queue', 'two', 'track_exit', 180, 200, 5, 400)
     row = choices.compile_report(store, 401)['formats']['radio']
     assert row['choices'] == row['starts'] == row['independent_episodes'] == 1
     assert row['completion_episodes'] == 1 and row['returns'] == 0

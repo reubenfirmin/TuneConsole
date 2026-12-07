@@ -29,7 +29,7 @@ def readings(store):
         mode_profiles=lambda: mode_profiles.describe_modes(store),
         playlist_taste=lambda: scoring.playlist_taste(store), home_exclusions=lambda keys, now: home_exclusions(store, keys, now),
         breadth=lambda: taste_analysis.taste_breadth(store), era_shares=lambda: taste_analysis.era_distribution(store),
-        facet_breakdown=lambda now: scoring.facet_breakdown(store, now),
+        facet_breakdown=lambda now, **kw: scoring.facet_breakdown(store, now, **kw),
         today_coverage=lambda now: layers.today_coverage(store, now),
         recent_sources=lambda now: transient.recent_sources(store, now),
         recent_feedback=lambda now: transient.recent_feedback(store, now),

@@ -27,7 +27,6 @@ def test_replayed_song_counts_as_two_listens_in_now_and_today(live_app, store, p
     expect(windows.nth(0).locator('.listening-count span')).to_have_text('listens')
     expect(windows.nth(1).locator('.listening-count strong')).to_have_text('2')
     expect(windows.nth(1).locator('.listening-count span')).to_have_text('listens')
-    page.screenshot(path='/tmp/tuneconsole-replay-listens.png')
 
 @pytest.mark.parametrize("width", [1440])
 def test_learning_cards_search_page_and_explain_earlier_evidence(live_app, store, page, width, tmp_path):

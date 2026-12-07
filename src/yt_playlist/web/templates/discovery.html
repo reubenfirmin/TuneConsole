@@ -1,5 +1,6 @@
 {% extends "base.html" %}{% from "_macros.html" import sort_indicator %}{% from "_partials/artist_links.html" import artist_credit with context %}{% block title %}Discovery Pools · TuneConsole{% endblock %}{% block page_class %}page-discovery{% endblock %}{% block body %}
 {% from '_partials/thumbnails.html' import track_thumbnail, album_thumbnail, artist_thumbnail %}
+{% from '_album_actions.html' import album_save_control %}
 <div class="page-head">
   <h1>Discovery Pools</h1>
 </div>
@@ -127,7 +128,6 @@
           <span class="muted">({{ r.legacy_offered_count }} earlier loads)</span>{% endif %}</div></td>
         <td class="num mono"><div class="track-cell">{{ r.playlists }}</div></td>
         <td class="num mono"><div class="track-cell">{{ gc_cell(r) }}</div></td>
-        {% from '_album_actions.html' import album_save_control %}
         <td>{{ album_save_control(r.browse_id, r.browse_id in saved_owners, saved_owners.get(r.browse_id, []), css='btn-sm') }}</td>
       </tr>
       {% else %}<tr><td colspan="13" class="empty">No albums in the pool yet.</td></tr>{% endfor %}

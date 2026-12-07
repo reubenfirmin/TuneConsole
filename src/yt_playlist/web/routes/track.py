@@ -11,6 +11,7 @@ from yt_playlist.library import track_detail
 from yt_playlist.library.album_fetch import is_owned_youtube_album
 from yt_playlist.util.navigation import track_url
 from yt_playlist.util.thumbnails import detail_thumb
+from yt_playlist.web.context import is_htmx
 from yt_playlist.web.musical_evidence import describe
 
 
@@ -43,18 +44,20 @@ def build(ctx):
         history = track_detail.history(ctx.store, video, track if known else None)
         profile, sources, truncated = track_detail.profile_evidence(ctx.store, track, known)
         browse = track.get('album_browse')
-        relationships = (ctx.store.tracks.recording_relationships(video, local=bool(local)) if known else None)
+        relationships = (ctx.store.tracks.recording_relationships(
+            video, local=bool(local), include_works=False) if known else None)
         rating = recording_rating(track) if known else 'INDIFFERENT'
         from yt_playlist.web.context import Ctx
         playlists = Ctx.playlist_queries(ctx).listing(playlist_ids=[p['id'] for p in track['playlists']])
         variants = track_detail.variants(ctx.store, track, relationships) if known else []
         metadata_sources = ctx.store.enrichment_reports.track_metadata_provenance(track) if known else []
         track.pop('_metadata_entries', None)
+        saved_album = bool(browse and browse in ctx.store.collection.saved_album_ids())
         albums = ctx.store.tracks.recording_albums(
             [track['recording_id'], *(row['recording_id'] for row in variants)]) if known else []
         if not albums and (track.get('album') or browse):
             albums = [{'album': track.get('album') or 'Album', 'browse': browse,
-                       'saved': bool(browse and browse in ctx.store.collection.saved_album_ids()),
+                       'saved': saved_album,
                        'owned': bool(browse and is_owned_youtube_album(browse)), 'thumb': track.get('thumbnail')}]
         return ctx.templates.TemplateResponse(request, 'track.html', {
             'track': track, 'cover': detail_thumb(track.get('thumbnail')), 'known': known,
@@ -67,7 +70,7 @@ def build(ctx):
             'metadata_sources': metadata_sources,
             'playlist_rows': playlists['rows'], 'has_groups': playlists['has_groups'],
             'albums': albums, 'saved_owners': ctx.store.collection.saved_album_owners(),
-            'saved': bool(browse and browse in ctx.store.collection.saved_album_ids()),
+            'saved': saved_album,
             'is_owned_youtube_album': bool(browse and is_owned_youtube_album(browse)),
         })
 
@@ -99,7 +102,8 @@ def build(ctx):
         if not track:
             raise HTTPException(404, 'Track not found')
         video = track.get('source_key') or track['video_id']
-        relationships = ctx.store.tracks.recording_relationships(video, local=bool(track.get('local_id')))
+        relationships = ctx.store.tracks.recording_relationships(
+            video, local=bool(track.get('local_id')), include_works=False)
         variants = track_detail.variants(ctx.store, track, relationships)
         source = next((row for row in variants if row['id'] == source_id
                        and row.get('source_link', {}).get('action') == action
@@ -113,7 +117,7 @@ def build(ctx):
                 ctx.logger.info('Track source link changed before the request completed', exc_info=True)
         current = ctx.store.tracks.recording_for_source(video) or recording_id
         track = ctx.store.tracks.recording_detail(current)
-        if request.headers.get('HX-Request'):
+        if is_htmx(request):
             response = render_track(request, track, True)
             response.headers['HX-Replace-Url'] = track_url(track)
             return response

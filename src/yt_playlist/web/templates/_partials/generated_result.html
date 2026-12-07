@@ -25,7 +25,7 @@
   {# Close the loading window we opened on click, otherwise it spins forever on a failure (e.g. no
      YouTube Music tab open to run the request). #}
   <script>(function () {
-    genComplete({{ launch_id|default('')|tojson }}, true, {{ save_uncertain|default(false)|tojson }});
+    genComplete({{ launch_id|default('')|tojson }}, {{ save_uncertain|default(false)|tojson }});
   })();</script>
 </section>
 {% else %}

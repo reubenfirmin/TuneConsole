@@ -95,7 +95,6 @@ def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pendi
     expect(launch.locator(".gen-node")).to_have_count(8)
     expect(launch).to_have_css("opacity", "1")
     expect(launch.locator("button:visible, a:visible")).to_have_count(0)
-    page.screenshot(path="/tmp/tuneconsole-radio-launch.png")
 
     api.state = {**api.ready, "tracks": api.tracks[:1], "directions": [], "position": 0}
     api.hold_playlist = True
@@ -129,7 +128,6 @@ def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pendi
             pass
         expect(session).to_be_visible()
         expect(launch).to_be_hidden()
-        page.screenshot(path="/tmp/tuneconsole-radio-streams-filling.png", animations="allow")
 
     api.state = {**api.state, "starting": False, "position": 0, "tracks": api.tracks[:3], "local_id": 1}
     expect(slots.first.locator(".radio-proposed-track")).to_have_count(2)
@@ -491,7 +489,6 @@ def test_resuming_session_waits_for_history_and_keeps_it_visible_during_refresh(
     session = page.locator('.radio-session')
     expect(session).to_be_hidden()
     expect(page.locator('.radio-directions')).to_be_hidden()
-    page.screenshot(path='/tmp/tuneconsole-radio-restoring.png')
     api.hold_playlist = False
     api.playlists.pop().fulfill(content_type='text/html', body=api.playlist)
     expect(session).to_be_visible(timeout=6000)

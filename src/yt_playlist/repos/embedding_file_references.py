@@ -4,6 +4,7 @@ import sqlite3
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.schema_contract import tokens
 from yt_playlist.core.schema_inspection import definitions
+from yt_playlist.repos.sql import in_placeholders
 
 
 def available(conn):
@@ -83,14 +84,14 @@ def row_facts(conn, name, *, keys=None):
         if not keys:
             return []
         if kind == 'recording':
-            sql += ' AND s.identity_key IN (' + ','.join('?' for _ in keys) + ')'
+            sql += ' AND s.identity_key IN (' + in_placeholders(keys) + ')'
             args.extend(keys)
         else:
             subjects = [int(key[8:]) for key in keys
                         if isinstance(key, str) and key.startswith('@artist:') and key[8:].isdigit()]
             if not subjects:
                 return []
-            sql += ' AND s.id IN (' + ','.join('?' for _ in subjects) + ')'
+            sql += ' AND s.id IN (' + in_placeholders(subjects) + ')'
             args.extend(subjects)
     # Source insertion order is part of the discovered cohort's tied rankings.
     sql += ' ORDER BY e.insertion_order' if space == 'content_discovery' else f' ORDER BY {key}'
@@ -138,11 +139,11 @@ def retracted_subjects(conn, kind, removed):
 
 def current_orders(conn, name, subjects, retracted):
     _kind, space, table, column = descriptor(name)
-    qs = ','.join('?' for _ in subjects)
+    qs = in_placeholders(subjects)
     orders = dict(conn.execute(f'SELECT {column},insertion_order FROM {table} '
         f'WHERE space=? AND {column} IN ({qs})', (space, *subjects)))
     removed_subjects = [subject for subject in retracted if subject is not None]
-    excluded = (f' AND {column} NOT IN (' + ','.join('?' for _ in removed_subjects) + ')'
+    excluded = (f' AND {column} NOT IN (' + in_placeholders(removed_subjects) + ')'
                 if removed_subjects else '')
     order = conn.execute(f'SELECT COALESCE(MAX(insertion_order),0) FROM {table} '
         'WHERE space=?' + excluded, (space, *removed_subjects)).fetchone()[0]

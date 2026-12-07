@@ -91,102 +91,10 @@ def _file_consumer_store(tmp_path, pristine, *, snapshot_guards=True):
             yield database
 
 
-@pytest.fixture
-def publication_schema_inspections(request):
-    """Cache unchanged table observations within one publication case.
-
-    Validators still check live SQL and refresh after external commits. Keep
-    reader and artifact leases entirely under each test's control.
-    """
-    fixture = next((name for name in ('installed', 'unadmitted_installed', 'guarded_installed')
-                    if name in request.fixturenames), None)
-    if fixture is None:
-        yield
-        return
-    from yt_playlist.core import schema_inspection
-
-    store, _ = request.getfixturevalue(fixture)
-    with schema_inspection.reuse_tables(store.conn):
-        yield
-
-
-@pytest.fixture
-def publication_preparation_input(request, monkeypatch):
-    """Use the controlled installed input below publication's preparation work.
-
-    Admission owners and explicit Store startup retain real base validation.
-    Publication keeps its preparation tables, SQL, files and custody checks.
-    """
-    fixture = next((name for name in ('installed', 'unadmitted_installed', 'guarded_installed')
-                    if name in request.fixturenames), None)
-    if fixture is None:
-        return
-    store, _ = request.getfixturevalue(fixture)
-    _publication_preparation_input(store, monkeypatch)
-
-
 def _publication_preparation_input(store, monkeypatch):
     from yt_playlist.core.migrations import regular
 
     assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
-
-
-def mock_preparation_schema(monkeypatch, job, conn):
-    """Admit installed SQL once below tests of data/file preparation.
-
-    Use only when the test keeps this job's SQL definitions unchanged. Worker
-    progress, data verification, source fences and publication remain real.
-    """
-    job.validate(conn)
-    validate = type(job).validate
-
-    def admitted(worker, target):
-        if worker is not job or target is not conn:
-            return validate(worker, target)
-
-    monkeypatch.setattr(type(job), 'validate', admitted)
-
-
-@pytest.fixture
-def publication_consumer_reads(request, monkeypatch):
-    """Reuse real reporting reads below installed publication workflows.
-
-    Explicit snapshots, reopens, publication guards and final installed-format
-    validation keep their own connections. Independent native-upgrade cases
-    in the same module have no installed consumer to configure.
-    """
-    fixture = next((name for name in ('installed', 'unadmitted_installed', 'guarded_installed')
-                    if name in request.fixturenames), None)
-    if fixture is None:
-        yield
-        return
-    from yt_playlist.core import schema_inspection
-
-    store, _ = request.getfixturevalue(fixture)
-    with monkeypatch.context() as patch, reuse_reporting_reader(store, patch), schema_inspection.reuse_tables(store.conn):
-        _publication_preparation_input(store, patch)
-        yield
-
-
-def assert_installed_consumer_input(store, version):
-    """Check the admitted schema and private guards beneath consumers."""
-    from yt_playlist.core.migrations import regular, runner
-
-    source = store._fixture_installed_template.source
-    assert source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
-    # Admission belongs to its independent owners. Check the private copy's
-    # actual completed regular history, including an unfinished regular prefix.
-    def history(conn):
-        if not conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='schema_changes'").fetchone():
-            return []
-        return list(map(tuple, conn.execute('SELECT version,name FROM schema_changes ORDER BY version')))
-
-    expected = history(source.conn)
-    assert history(store.conn) == expected
-    assert regular.validate(store.conn) == len(expected)
-    assert runner.release_version(store.conn, len(expected)) == version
-    assert store._snapshot_revisions.conn is store.conn
-    assert not store.conn.execute('PRAGMA foreign_key_check').fetchone()
 
 
 def revision_definitions(conn):
@@ -219,6 +127,27 @@ class PristineSchema(sqlite3.Connection):
         return revisions
 
 
+_EMPTY_SCHEMA_BASE = None
+
+
+def _empty_schema_base():
+    global _EMPTY_SCHEMA_BASE
+    if _EMPTY_SCHEMA_BASE is None:
+        import atexit
+        from tests.genre_catalog_support import bound_catalog
+
+        base = sqlite3.connect(':memory:', factory=PristineSchema)
+        base.execute('PRAGMA foreign_keys=ON')
+        with pytest.MonkeyPatch.context() as patch:
+            bound_catalog(patch, entries=())
+            _bootstrap_consumer_schema(base, use_active_catalog=True)
+        base.capture_revisions(Revisions(base))
+        base.execute('PRAGMA query_only=ON')
+        _EMPTY_SCHEMA_BASE = base
+        atexit.register(base.close)
+    return _EMPTY_SCHEMA_BASE
+
+
 @contextmanager
 def consumer_schema(*, entries=None, snapshot_guards=True):
     """Shipped SQL for consumers below admission, with optional genre bounds.
@@ -226,18 +155,27 @@ def consumer_schema(*, entries=None, snapshot_guards=True):
     This deliberately does not validate schema admission. Upgrade and startup
     owners must exercise their real validators separately.
     """
-    import pytest
     from tests.genre_catalog_support import bound_catalog
+    from yt_playlist.repos import genre_identity
 
     with closing(sqlite3.connect(':memory:', factory=PristineSchema)) as schema:
         schema.execute('PRAGMA foreign_keys=ON')
-        with pytest.MonkeyPatch.context() as patch:
-            if entries is not None:
-                bound_catalog(patch, entries=entries)
-            _bootstrap_consumer_schema(schema, use_active_catalog=entries is not None)
-        if snapshot_guards:
-            # Revisions owns the transaction that batches these TEMP guards.
-            schema.capture_revisions(Revisions(schema))
+        if entries is not None:
+            base = _empty_schema_base()
+            base.backup(schema)
+            if entries:
+                with pytest.MonkeyPatch.context() as patch, schema:
+                    bound_catalog(patch, entries=entries)
+                    genre_identity.seed_catalog(schema)
+            if snapshot_guards:
+                base.bind_revisions(schema)
+                schema._revision_script = base._revision_script
+                schema._revision_state = deepcopy(base._revision_state)
+        else:
+            _bootstrap_consumer_schema(schema, use_active_catalog=False)
+            if snapshot_guards:
+                # Revisions owns the transaction that batches these TEMP guards.
+                schema.capture_revisions(Revisions(schema))
         schema.execute('PRAGMA query_only=ON')
         yield schema
 
@@ -276,21 +214,6 @@ def initialize_consumer(store, pristine, *, snapshot_guards=True, repair_on_bind
         assert mode.lower() == 'wal'
     if snapshot_guards:
         store._snapshot_revisions = pristine.bind_revisions(store.conn)
-
-
-@contextmanager
-def preparation_connection(store):
-    """Own a real SQLite worker on a Store's private database file."""
-    from yt_playlist.core import schema_inspection
-
-    with closing(sqlite3.connect(store._db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA foreign_keys=ON')
-        # Keep actual WAL commits, visibility and rollback. Machine power loss
-        # is outside the contract of these disposable preparation workers.
-        conn.execute('PRAGMA synchronous=OFF')
-        with schema_inspection.reuse_tables(conn):
-            yield conn
 
 
 @contextmanager

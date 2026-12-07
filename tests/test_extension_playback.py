@@ -116,7 +116,7 @@ const chrome = {
       }
       if(msg.type==='sensor-ping')return {ok:true,receiverRevision:scenario==='paused_legacy'?8:
         scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:32,
-        documentToken:'document',mainVersion:4,mainRevision:27,mainAgeMs:0};
+        documentToken:'document',mainVersion:4,mainRevision:28,mainAgeMs:0};
       if(msg.type==='pause-for-tv')return {ok:true,paused:scenario!=='tv_pause_failed'};
       if(scenario==='rating_handoff' && msg.type==='rate')
         return {ok:msg.videoId===(id===2?'A':'B'),error:'The playing song changed'};
@@ -147,7 +147,8 @@ const {playback, tabs: musicTabs} = require('./tests/extension_worker.cjs').load
 sockets[0].readyState = Socket.OPEN;
 const report = async (id, msg) => {
   const tab = tabs.find(t => t.id === id);
-  for (const listener of runtime.onMessage.listeners) listener(msg, {tab, url: tab.url});
+  const senderUrl = tab.url === 'about:blank' ? tab.pendingUrl : tab.url;
+  for (const listener of runtime.onMessage.listeners) listener(msg, {tab, url: senderUrl});
   await playback.drained;
 };
 const nativeStart = () => ({
@@ -296,7 +297,7 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
       if (scenario === 'radio_native_behind_relay') {
         const list = musicTabs.list;
         musicTabs.list = () => new Promise(resolve => { release = resolve; });
-        playback.receive({type: 'pevent', kind: 'state', state: 'playing'}, {tab: old});
+        playback.receive({type: 'pevent', kind: 'state', state: 'playing'}, {tab: old, url: old.url});
         await new Promise(setImmediate);
         musicTabs.list = list;
       } else {
@@ -340,12 +341,12 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     const msg = {type: scenario.endsWith('play') ? 'play' :
       scenario.endsWith('heartbeat') ? 'now-heartbeat' : 'pevent', kind:'state',state:'playing',
       videoId:'song',title:'Music song',paused:false,brandKnown:true,brandId:'main'};
-    playback.receive(msg,{tab:old});
+    playback.receive(msg,{tab:old,url:old.url});
     await new Promise(setImmediate);
     assert.equal(typeof release,'function');
     assert.equal((await playback.pauseForTv()).ok,true);
     // The native pause can itself be queued behind the held old observation.
-    playback.receive({type:'pevent',kind:'state',state:'paused',videoId:'song'},{tab:old});
+    playback.receive({type:'pevent',kind:'state',state:'paused',videoId:'song'},{tab:old,url:old.url});
     release([old]);
     await playback.drained;
     assert.equal(frames.some(frame => frame.type==='play' || frame.type==='now-heartbeat' ||

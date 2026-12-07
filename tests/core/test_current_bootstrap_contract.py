@@ -23,11 +23,6 @@ from yt_playlist.core import content_preparation_state as content
 from yt_playlist.repos import recording_selection
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Schema owners do not construct an HTTP lifespan."""
-
-
 def _forbid_historical_schema(patch):
     def forbidden(*args, **kwargs):
         raise AssertionError('historical schema used by current database')

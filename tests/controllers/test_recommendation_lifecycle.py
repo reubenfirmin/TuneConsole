@@ -28,7 +28,8 @@ def test_model_publication_obeys_snapshot_and_acknowledges_only_captured_revisio
     read_model.prepare_training_changes.return_value = 'files-prepared'
     reader = SimpleNamespace(rec_model=read_model)
     snapshot = SimpleNamespace(store=reader)
-    snapshot.publish_ordered = Mock(side_effect=lambda publish: (publish() or True) if accepted else False)
+    snapshot.publish_ordered = Mock(
+        side_effect=lambda publish, *, validate_inputs=True: (publish() or True) if accepted else False)
     recording = RecordingModelUpdate(fit_fingerprint='new')
     batch = {'vectors': {'tracks': [('key', b'vector')]}, 'recording': recording, 'artist': None}
     prepare = Mock(return_value=batch)
@@ -41,12 +42,50 @@ def test_model_publication_obeys_snapshot_and_acknowledges_only_captured_revisio
     result = controller.rebuild(100, keep_collaborative=True)
     prepare.assert_called_once_with(reader, 100, keep_collaborative=True)
     read_model.prepare_training_changes.assert_called_once_with(batch['vectors'], recording=recording, artist=None)
+    assert snapshot.publish_ordered.call_args.kwargs == {'validate_inputs': False}
     if accepted:
         assert result is batch
         assert order.mock_calls == [call.vectors('files-prepared'),
             call.state(recording=recording, artist=None), call.ack('captured-revision')]
     else:
         assert result is None and not order.mock_calls
+
+
+@pytest.mark.parametrize('mutation,expected_reason', [
+    ({'dim': 32}, 'model-config-changed'),
+    ({'restore_pending': True}, 'model-restore-pending'),
+    ({'heads': {'rec_vectors': ('other-version', 'other-id')}}, 'model-basis-changed'),
+    ({'recording_generation': 'other-gen'}, 'model-basis-changed'),
+])
+def test_model_publication_rejects_concrete_destination_drift(mutation, expected_reason):
+    model = Mock(spec_set=['publish_training_generation', 'publish_model_state'])
+    refresh = Mock(spec_set=['revision', 'complete_fit'])
+    refresh.revision.return_value = 7
+    read_model = Mock(spec_set=['prepare_training_changes'])
+    read_model.prepare_training_changes.return_value = {'rec_vectors': 'delta'}
+    reader = SimpleNamespace(rec_model=read_model)
+    snapshot = SimpleNamespace(store=reader)
+    snapshot.publish_ordered = Mock(side_effect=lambda publish, *, validate_inputs=True: (publish() or True))
+    baseline = {
+        'method': 'svd', 'dim': 16, 'cooc_weighting': False, 'restore_pending': False,
+        'heads': {'rec_vectors': ('v1', 'id1')}, 'recording_generation': 'gen1',
+        'recording_fit': 'fit1', 'artist_fit': None,
+    }
+    deferred = []
+    batch = {'vectors': {'rec_vectors': [('k', b'v')]},
+             'recording': RecordingModelUpdate(fit_fingerprint='fit2'), 'artist': None}
+    controller = ModelPreparation(
+        snapshot=lambda: nullcontext(snapshot), refresh=refresh, model=model,
+        prepare=Mock(return_value=batch),
+        capture_destination=lambda *_a, **_kw: dict(baseline),
+        current_destination=lambda *_a, **_kw: {**baseline, **mutation},
+        record_deferred=deferred.append,
+    )
+    assert controller.rebuild(100) is None
+    assert deferred == [{expected_reason}]
+    model.publish_training_generation.assert_not_called()
+    model.publish_model_state.assert_not_called()
+    refresh.complete_fit.assert_not_called()
 
 
 def test_cancelled_model_calculation_never_prepares_files_or_attempts_publication():

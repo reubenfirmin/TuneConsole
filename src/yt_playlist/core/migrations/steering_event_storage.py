@@ -26,13 +26,6 @@ def retired_change(*_args):
     """Keep the old ledger entry without creating storage on new upgrades."""
 
 
-def predecessor_statement(statements):
-    sql = next(sql for sql in statements if sql.startswith('CREATE TABLE player_events '))
-    for column in reversed(_COLUMNS):
-        sql = sql.replace(', ' + column, '', 1)
-    return sql.replace(_ACCOUNT, _PREVIOUS_ACCOUNT, 1)
-
-
 def install(conn, _context):
     for column in _COLUMNS:
         conn.execute(f'ALTER TABLE player_events ADD COLUMN {column}')

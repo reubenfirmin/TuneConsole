@@ -34,12 +34,6 @@ from yt_playlist.rec.vibe_presets import PRESETS
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Repository checks have no web application or periodic sync lifecycle."""
-    yield
-
-
 def test_sample_json_is_external_immutable_and_retains_interrupted_reservations(store, monkeypatch):
     value = sample()
     store.audio_vibes.save_sample(value, 12)

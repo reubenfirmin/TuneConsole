@@ -21,11 +21,6 @@ from yt_playlist.controllers.recommendation_proposals import RecommendationPropo
 
 pytestmark = pytest.mark.usefixtures('without_query_timing', 'native_sql_calls')
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Bundle publication does not construct an HTTP application."""
-
-
 @pytest.fixture
 def recommendations(tmp_path, _pristine_current_schema, monkeypatch, native_sql_calls):
     # Bundle publication starts with the current catalog and real group files.

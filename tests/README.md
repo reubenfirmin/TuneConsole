@@ -200,17 +200,10 @@ Normal runs have no donor mount. Ordinary pytest and GitHub CI do not invoke
 this backend or require its tools, image or mount.
 
 The host needs Btrfs tools, rootless Podman and the cached Playwright Python base
-image named in `scripts/library-tests.Containerfile`. Prepare and mount once:
-
-```sh
-python3 scripts/test-library-image-poc.py --prepare-image
-sudo bash scripts/test-library-image-poc-mount.sh
-```
-
-The mount helper is for the user to inspect and run under the privileged-command
-policy in AGENTS.md. It mounts the 4 GiB sparse image file inside `build/`.
-Prepared baselines and their writable snapshots use Btrfs compression. Build the
-local dependency image from `uv.lock` during setup and when the lockfile changes.
+image named in `scripts/library-tests.Containerfile`. Mount a Btrfs volume at
+`build/library-image-poc/volume` (owned by your user with `user_subvol_rm_allowed`),
+and build the local dependency image from `uv.lock` during setup and when the
+lockfile changes:
 
 ```sh
 ./scripts/test-library.py build-runtime
@@ -289,7 +282,5 @@ export/recovery and explicit paired-copy experiments retain those operations
 because the copy or restore is part of what they measure. Do not replace their
 subjects with an already restored library.
 
-The separate `scripts/test-library-image-poc.py` measures first-write extent
-sharing with representative sidecars. Its disposable `proof-*` directories use
-the same stable artifact cleanup command. When finished with the local volume,
-the user can unmount it with `sudo umount -- build/library-image-poc/volume`.
+When finished with the local volume, the user can unmount it with
+`sudo umount -- build/library-image-poc/volume`.

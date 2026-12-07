@@ -3,17 +3,14 @@ import time
 import json
 
 import pytest
-from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
 from tests.metadata_provenance_support import provider_result
-from yt_playlist.web.app import create_app
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    return TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0),
-                      base_url="http://127.0.0.1"), iid
+    return account_client(store)[:2]
 
 
 def _seed(store, iid):

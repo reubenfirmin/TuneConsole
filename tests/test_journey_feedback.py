@@ -1,14 +1,11 @@
-from fastapi.testclient import TestClient
 
-from yt_playlist.web.app import create_app
 from yt_playlist.rec import rec_params
 from tests.conftest import FakeClient
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    return TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0),
-                      base_url="http://127.0.0.1"), iid
+    return account_client(store)[:2]
 
 
 def test_recs_journey_nudges_journey_weight(store):

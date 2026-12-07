@@ -10,7 +10,6 @@ from tests.template_support import web_templates
 def test_pending_stream_artwork_and_independent_refill(page, radio_ui, width, height):
     api = radio_ui
     page.set_viewport_size({'width': width, 'height': height})
-    page.screenshot(path=f'/tmp/tuneconsole-radio-pending-empty-{width}.png')
     api.playlist = web_templates().get_template('_partials/radio_playlist.html').render(
         session=api.ready, tracks=api.tracks)
 
@@ -30,7 +29,6 @@ def test_pending_stream_artwork_and_independent_refill(page, radio_ui, width, he
     before = path.evaluate('el => getComputedStyle(el).transform')
     page.wait_for_function('''before => getComputedStyle(document.querySelector(
         '.radio-direction-tuning path')).transform !== before''', arg=before)
-    page.screenshot(path=f'/tmp/tuneconsole-radio-pending-tuning-{width}.png')
 
     complete = [{**branch, 'preparing': False, 'more_pending': False,
                  'tracks': api.tracks[1 + index * 3:7 + index * 3]}
@@ -39,7 +37,6 @@ def test_pending_stream_artwork_and_independent_refill(page, radio_ui, width, he
     expect(tuning).to_have_count(0)
     expect(page.locator('.radio-proposed-art:enabled')).to_have_count(24)
     expect(page.locator('.radio-proposed-placeholder')).to_have_count(0)
-    page.screenshot(path=f'/tmp/tuneconsole-radio-pending-populated-{width}.png')
 
     # A complete, short stream is not evidence of running work.
     api.state = {**api.state, 'directions': [
@@ -75,7 +72,6 @@ def test_pending_stream_artwork_and_independent_refill(page, radio_ui, width, he
     regular_height = cards.first.locator('.radio-proposed-track').first.bounding_box()['height']
     assert abs(placeholder.bounding_box()['height'] - regular_height) <= 1
     expect(tuning).to_have_count(0)
-    page.screenshot(path=f'/tmp/tuneconsole-radio-pending-refill-invalidated-{width}.png')
 
     api.state = {**api.state, 'directions': [
         {**branch, 'preparing': False, 'tracks': list(reversed(branch['tracks']))}

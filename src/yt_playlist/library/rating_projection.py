@@ -20,14 +20,16 @@ def record_observations(store, account_id, statuses, *, source, now, **playback)
     with store._lock, store.tracks.repository.rating_transaction():
         from yt_playlist.library import command_hooks
         subscribed = source != 'sync' and command_hooks.interested(store, 'like', 'dislike')
-        previous = {video: store.tracks.item_rating(account_id, video) for video in statuses} if subscribed else {}
+        previous = (store.tracks.repository.item_rating_inputs(account_id, statuses)[0]
+                    if subscribed else {})
         changed = store.tracks.record_item_ratings(account_id, statuses, source=source, now=now, **playback)
         retained = store.tracks.retained_rating_statuses(account_id, statuses,
             newer_than=now if source == 'sync' else None)
         if source == 'api' and any(account.id == account_id and account.is_master
                                    for account in store.accounts.get_accounts()):
+            current_ratings = store.tracks.repository.item_rating_inputs(account_id, statuses)[0]
             for video, status in statuses.items():
-                rating = store.tracks.item_rating(account_id, video)
+                rating = current_ratings.get(video)
                 recording = store.tracks.recording_for_source(video)
                 if (recording is not None and rating is not None
                         and rating['observed_at'] == now and rating['status'] == status
@@ -35,12 +37,15 @@ def record_observations(store, account_id, statuses, *, source, now, **playback)
                     # A confirmed native action also replaces the earlier shared
                     # device action; other accounts retain their own contributions.
                     store.tracks.repository.rate_recording(recording, status, now)
-        for video_id, status in retained.items():
-            store.playlists.set_song_liked(account_id, video_id, status == 'LIKE')
-        reconcile_recordings(store, {store.tracks.identity_key_for_video(video) for video in retained})
+        if retained:
+            store.playlists.set_songs_liked(account_id, {video_id: status == 'LIKE'
+                                                         for video_id, status in retained.items()})
+            reconcile_recordings(store, set(store.tracks.identity_keys_for_videos(retained).values()))
+        else:
+            reconcile_recordings(store, set())
         if subscribed:
             for video, status in statuses.items():
                 if (status in {'LIKE', 'DISLIKE'} and retained.get(video) == status
-                        and (previous[video] or {}).get('status') != status):
+                        and (previous.get(video) or {}).get('status') != status):
                     command_hooks.emit(store, status.lower(), video_id=video, at=now, account_id=account_id)
         return changed

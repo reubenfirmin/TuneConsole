@@ -14,15 +14,9 @@ from yt_playlist.repos.base import GENERATED_GROUP
 from tests.conftest import FakeClient, _track
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Playlist marker checks do not construct an HTTP application."""
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 class _DescClient(FakeClient):

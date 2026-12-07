@@ -17,8 +17,10 @@ from yt_playlist.core.connection_lock import ConnectionLock
 from yt_playlist.core.work_diagnostics import MaintenanceDiagnostics
 from yt_playlist.repos.base import synchronized
 from yt_playlist.repos.sqlite_lifecycle import (
-    enable_foreign_keys, enable_wal, ensure_incremental_auto_vacuum,
+    configure_connection_pragmas, enable_query_only, enable_wal, ensure_incremental_auto_vacuum,
 )
+
+MAX_POOLED_READERS = MAX_READERS * 2
 
 
 class SQLiteDatabase:
@@ -51,6 +53,9 @@ class SQLiteDatabase:
     def __init__(self, db_path, application):
         self._db_path = None if str(db_path) == ':memory:' else Path(db_path).resolve()
         self._application = application
+        self._reader_pool = []
+        self._reader_pool_lock = threading.Lock()
+        self._reader_pool_closed = False
         self.conn = sqlite3.connect(str(db_path), uri=True, check_same_thread=False,
                                     factory=DiagnosticConnection)
         try:
@@ -58,6 +63,7 @@ class SQLiteDatabase:
             self._configure_connection()
             self._lock = ConnectionLock()
             self.conn._repository_lock = self._lock
+            self._connection._before_close_callbacks.append(self._close_reader_pool)
             self._evidence_state_lock = threading.Lock()
             self._analytics_readers = threading.BoundedSemaphore(MAX_READERS)
             self._background_readers = threading.BoundedSemaphore(MAX_READERS - 1)
@@ -69,7 +75,11 @@ class SQLiteDatabase:
 
     def _configure_connection(self):
         self.conn.row_factory = sqlite3.Row
-        enable_foreign_keys(self.conn)
+        read_only = getattr(self.conn, '_is_reader', False)
+        configure_connection_pragmas(self.conn, file_backed=self._db_path is not None,
+                                     read_only=read_only)
+        if read_only and self._db_path is not None:
+            enable_query_only(self.conn)
         self.conn.set_progress_handler(interrupt_query, 1000)
         from yt_playlist.util.matching import search_squash
         self.conn.create_function('searchnorm', 1, search_squash, deterministic=True)
@@ -82,6 +92,65 @@ class SQLiteDatabase:
                                   lambda value: song_family(value or ''), deterministic=True)
         from yt_playlist.repos.catalog_artist_evidence import candidate_name
         self.conn.create_function('groom_artist_name', 1, candidate_name, deterministic=True)
+
+    def _close_reader_pool(self, *, permanent=True):
+        with self._reader_pool_lock:
+            if permanent:
+                self._reader_pool_closed = True
+            pooled = list(self._reader_pool)
+            self._reader_pool.clear()
+        for reader in pooled:
+            try:
+                reader.conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _acquire_reader(self, *, bind_repositories=True, cached_statements=128):
+        if self._db_path is not None and cached_statements > 0:
+            with self._reader_pool_lock:
+                if not self._reader_pool_closed and self._reader_pool:
+                    return self._reader_pool.pop()
+        return self._make_reader(bind_repositories=bind_repositories,
+                                 cached_statements=cached_statements)
+
+    def _release_reader(self, reader, *, failed=False):
+        reader._memoized_read = None
+        conn = reader.conn
+        if not getattr(conn, '_handle_closed', False):
+            for cursor in tuple(conn._handle_cursors):
+                try:
+                    cursor.close()
+                except sqlite3.Error:
+                    pass
+            if conn.in_transaction:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    failed = True
+        if (not failed and self._db_path is not None and getattr(reader, '_poolable', False)
+                and not getattr(conn, '_handle_closed', False)):
+            with self._reader_pool_lock:
+                if not self._reader_pool_closed and len(self._reader_pool) < MAX_POOLED_READERS:
+                    self._reader_pool.append(reader)
+                    return
+        conn.close()
+
+    def db_epoch(self, conn=None):
+        """Return a committed-state cache key without touching the writer handle from readers."""
+        source = getattr(self, '_evidence_source', self)
+        active = conn if conn is not None else self.conn
+        if active.in_transaction:
+            return None
+        writer = source._connection
+        if source._db_path is not None:
+            dv = active.execute('PRAGMA data_version').fetchone()[0]
+            previous = getattr(active, '_last_data_version', None)
+            if dv != previous:
+                if previous is not None and writer._write_epoch == getattr(active, '_seen_write_epoch', -1):
+                    writer._write_epoch += 1
+                active._last_data_version = dv
+                active._seen_write_epoch = writer._write_epoch
+        return writer._write_epoch, getattr(source, '_database_generation', 0)
 
     def _bind_repositories(self):
         # SQL repositories and the connection share the same serving lock.
@@ -130,12 +199,20 @@ class SQLiteDatabase:
                                       check_same_thread=False, cached_statements=cached_statements,
                                       factory=DiagnosticConnection)
         try:
+            reader.conn._is_reader = True
             self._application.attach_reader(self, reader)
             reader._configure_connection()
             reader._lock = ConnectionLock()
             reader.conn._repository_lock = reader._lock
             reader._read_only = True
+            reader._poolable = bool(self._db_path is not None and bind_repositories and cached_statements > 0)
             reader.maintenance_diagnostics = self.maintenance_diagnostics
+            if self._db_path is not None:
+                # A freshly opened connection starts at data_version=1; bump the
+                # source epoch and seed tracking so pooled reuse detects external writes.
+                self._connection._write_epoch += 1
+                reader.conn._last_data_version = reader.conn.execute('PRAGMA data_version').fetchone()[0]
+                reader.conn._seen_write_epoch = self._connection._write_epoch
             if self._db_path is not None and bind_repositories:
                 reader._bind_repositories()
             return reader
@@ -169,6 +246,7 @@ class SQLiteDatabase:
     @synchronized
     def init_schema(self):
         from yt_playlist.core.migrations import migrate
+        self._close_reader_pool(permanent=False)
         try:
             if getattr(self, '_snapshot_revisions', None) is not None:
                 Revisions.unbind(self.conn)

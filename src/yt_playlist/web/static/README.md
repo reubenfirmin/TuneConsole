@@ -62,4 +62,4 @@ HTMX swaps fragments within their owning page. Use `htmx.swap`/`htmx.process` fo
 controls so HTMX and Alpine initialize replacements. Alpine components close SSE connections,
 clear timers, and destroy Sortable instances in `destroy()`. Home's delegated listeners are
 registered once per document; fragment cleanup releases observers and animation state.
-Preserve rejected HTMX requests when processing error toasts, so optimistic controls can roll back.
+Preserve rejected HTMX requests when processing inline action validation outcomes, so optimistic controls can roll back.

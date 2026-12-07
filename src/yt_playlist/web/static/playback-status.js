@@ -2,7 +2,7 @@
 // read the cached snapshot when they mount after the first response or an HTMX replacement.
 (function () {
   if (window.playbackStatus) return;
-  let timer = null, inFlight = null, frame = null, expiry = null, sample = null, lastFrame = 0, bridgeSnapshot = null;
+  let timer = null, inFlight = null, progressTimer = null, expiry = null, sample = null, bridgeSnapshot = null;
   const clock = () => window.performance?.now() ?? Date.now();
   const number = value => typeof value === 'number' && Number.isFinite(value);
 
@@ -21,18 +21,23 @@
     window.dispatchEvent(new CustomEvent('playback-progress', {detail: progress()}));
   }
 
-  function animate() {
-    frame = null;
-    const current = progress();
-    if (clock() - lastFrame >= 100 || !current ||
-        (current.duration !== null && current.position >= current.duration)) {
-      lastFrame = clock();
+  function stopProgressTimer() {
+    if (progressTimer !== null) clearInterval(progressTimer);
+    progressTimer = null;
+  }
+
+  function startProgressTimer() {
+    stopProgressTimer();
+    if (document.hidden || !sample || sample.paused || sample.position === null || !progress()) return;
+    progressTimer = setInterval(() => {
+      if (document.hidden) { stopProgressTimer(); return; }
+      const current = progress();
       emitProgress();
-    }
-    if (current && !sample.paused && current.position !== null &&
-        (current.duration === null || current.position < current.duration)) {
-      frame = requestAnimationFrame(animate);
-    }
+      if (!current || !sample || sample.paused || current.position === null ||
+          (current.duration !== null && current.position >= current.duration)) {
+        stopProgressTimer();
+      }
+    }, 100);
   }
 
   function publish(data, requestedAt = null, ratingVersion = data.ratingVersion ?? 0) {
@@ -46,9 +51,8 @@
     }
     if (tv?.active()) data = {...data, connected: true, now_playing: tv.snapshot(),
       resumable_player: null, radio_resume: null, radio: false, radio_ready: false};
-    if (frame !== null) cancelAnimationFrame(frame);
+    stopProgressTimer();
     if (expiry !== null) clearTimeout(expiry);
-    frame = null;
     expiry = null;
     const playing = data.connected && data.now_playing;
     sample = playing?.video_id ? {
@@ -63,7 +67,6 @@
       age: number(playing.snapshot_age) ? Math.max(0, playing.snapshot_age) : 0,
     } : null;
     window.playbackStatus.snapshot = data;
-    lastFrame = clock();
     emitProgress();
     window.dispatchEvent(new CustomEvent('bridge-status', {detail: data}));
     // Paused/ended tracks do not animate. Still expire their displayed timing
@@ -71,14 +74,11 @@
     if (sample && progress()) {
       expiry = setTimeout(() => {
         expiry = null;
-        if (frame !== null) cancelAnimationFrame(frame);
-        frame = null;
+        stopProgressTimer();
         emitProgress();
       }, Math.ceil((8 - sample.age) * 1000));
     }
-    if (sample && !sample.paused && sample.position !== null && progress()) {
-      frame = requestAnimationFrame(animate);
-    }
+    startProgressTimer();
   }
 
   function refresh() {
@@ -112,9 +112,14 @@
     return request.promise;
   }
 
+  function pollTick() {
+    if (document.hidden && (!sample || sample.paused) && !window.tvPlaybackControls?.active()) return;
+    refresh();
+  }
+
   function start() {
     if (timer !== null) return;
-    timer = setInterval(refresh, document.getElementById('home') ? 3000 : 2500);
+    timer = setInterval(pollTick, document.getElementById('home') ? 3000 : 2500);
     refresh();
   }
 
@@ -124,10 +129,10 @@
     const request = inFlight;
     inFlight = null;
     request?.controller.abort();
-    if (frame !== null) cancelAnimationFrame(frame);
+    stopProgressTimer();
     if (expiry !== null) clearTimeout(expiry);
     expiry = null;
-    frame = sample = null;
+    sample = null;
     emitProgress();
   }
 
@@ -136,7 +141,12 @@
   window.addEventListener('pagehide', stop);
   window.addEventListener('pageshow', start);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && timer !== null) refresh();
+    if (document.hidden) {
+      stopProgressTimer();
+    } else if (timer !== null) {
+      refresh();
+      startProgressTimer();
+    }
   });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, {once: true});
   else start();

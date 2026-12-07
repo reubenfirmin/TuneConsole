@@ -28,11 +28,6 @@ from yt_playlist.rec.rec_worker import RecWorker
 pytestmark = pytest.mark.parametrize('installed', [107], indirect=True)
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Feedback replay workers run directly without an HTTP lifespan."""
-
-
 def test_outbox_schema_input_keeps_migration_history_and_private_revision_guards(installed):
     from tests.prepared_fixture_support import assert_upgrade_phase
 

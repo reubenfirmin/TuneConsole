@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.integrations.retry_bookkeeping import bounded_put, retry_deadline
 from yt_playlist.util import net
 from yt_playlist.util.matching import normalize, recording_duration_matches, recording_title
@@ -64,15 +64,10 @@ def _songs(response):
     return tuple(songs)
 
 
-class ITunesIAO:
-    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic, open_fn=None, pacer=None):
-        self.now, self.monotonic, self.open = now_fn, monotonic_fn, open_fn
-        self.pacer = pacer or RateLimiter(MIN_INTERVAL)
-        self._lock = threading.Lock()
-        self._cache = OrderedDict()
-        self._waits = OrderedDict()
-        self._availability = Availability()
-        self._failures = 0
+class ITunesIAO(BaseIAO):
+    provider_name = 'itunes'
+    min_interval = MIN_INTERVAL
+    cache_size = CACHE_SIZE
 
     def tripped(self):
         with self._lock:
@@ -154,16 +149,10 @@ class ITunesIAO:
     def _retry(self, key, error, state):
         now = self.now()
         outage = net.provider_outage(error)
-        message = (f'iTunes Search HTTP {error.code}' if isinstance(error, urllib.error.HTTPError)
-                   else f'iTunes Search {type(error).__name__}')
-        retry_at = retry_deadline(error, now)
+        message = self._http_message('iTunes Search', error)
         if outage:
-            self._failures += 1
-            retry_at = max(retry_at, now + min(3600, 30 * 2 ** min(self._failures - 1, 7)))
-            if state is not None:
-                saved = state.defer_integration('itunes', now=now, retry_after=retry_at, error=message)
-                retry_at = saved['retry_at']
-            self._availability = Availability(retry_at, message)
+            retry_at = self._handle_outage(net.retry_after(error, now), message, now=now, state=state)
         else:
+            retry_at = retry_deadline(error, now)
             bounded_put(self._waits, key, Availability(retry_at, message), CACHE_SIZE)
         return IntegrationUnavailable('itunes', message, retry_at, outage=outage)

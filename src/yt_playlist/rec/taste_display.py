@@ -158,15 +158,6 @@ def _attach_graduation(rows, prefix, theme, thr):
     return rows
 
 
-def _artist_shares(alla, top=12):
-    """Top artists by play share, normalized over ALL artists (not just the displayed top-N), so the
-    shares are comparable to the genre/era shares, which are likewise full-population."""
-    total = sum(a.get("plays", 0) for a in alla)
-    if not total:
-        return []
-    return [(a["artist"], a["plays"] / total) for a in alla[:top]]
-
-
 def _ribbon_segments(shares, modes):
     """{mode_id: share} + the active-mode list -> ribbon segment dicts, each carrying `color_idx`
     (its position in `modes`, NOT in the ribbon) so the same taste mode is the same color in the
@@ -273,14 +264,29 @@ def recent_activity(now, *, mood_events, plays, likes, skips, half, weights, hor
                            "day": at.day if dated else None,
                            "source": at.source if dated else None,
                            "confidence": source_confidence(at)})
+        days_count = int(horizon)
+        if days_count < 0:
+            trend = []
+        else:
+            half_d = half[key]
+            step_decay = 0.5 ** (1.0 / half_d)
+            buckets = [0.0] * (days_count + 1)
+            for age, initial in observations:
+                if age < 0:
+                    continue
+                day_idx = min(days_count, int(age // 86400))
+                buckets[day_idx] += initial * transient.decay_weight(age - day_idx * 86400, half_d)
+            trend = []
+            acc = 0.0
+            for days_ago in range(days_count, -1, -1):
+                acc = acc * step_decay + buckets[days_ago]
+                trend.append(acc)
         activity.append({"key": key, "title": title, "count": len(batch),
                          "half_days": half[key],
                          "remaining": faded_total / original if original else None,
                          # An observed history, sampled at the end of each day. Older signals
                          # continue to contribute after newer ones arrive.
-                         "trend": [sum(initial * transient.decay_weight(age - days_ago * 86400, half[key])
-                                       for age, initial in observations if age >= days_ago * 86400)
-                                   for days_ago in range(int(horizon), -1, -1)]})
+                         "trend": trend})
     return {"activity": activity, "events": sorted(events, key=lambda event: event["age"]), "horizon": horizon}
 
 

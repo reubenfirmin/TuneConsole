@@ -199,11 +199,10 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
   }
 
   async function driveTab(tabId, type) {
-    try { await chrome.tabs.sendMessage(tabId, {type}); }
-    catch (e) {
-      await sensors.inject(tabId);
-      try { await chrome.tabs.sendMessage(tabId, {type}); } catch (e2) {}
-    }
+    try {
+      await sendWithInject({tabId, send: () => chrome.tabs.sendMessage(tabId, {type}),
+        inject: id => sensors.inject(id), onlyMissing: false});
+    } catch (e) {}
   }
 
   async function pauseOthers(keepId) {
@@ -350,35 +349,24 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
       return {ok: false, done: true, error: "Invalid player account"};
     const ready = result => result.ok && result.reply?.receiverRevision >= TC_CONFIG.accountBoundNextRevision &&
       typeof result.reply.documentToken === 'string';
-    let sensor = await sensors.ping(tab.id, false);
-    if (!current()) return {ok: false};
-    if (!ready(sensor)) {
-      await sensors.inject(tab.id);
-      if (!current()) return {ok: false};
-      sensor = await sensors.ping(tab.id, false);
-    }
-    if (!current()) return {ok: false};
+    const checked = await ensureReadySensor({tabId: tab.id, probe: () => sensors.ping(tab.id, false),
+      ready, inject: id => sensors.inject(id), current});
+    if (checked.aborted) return {ok: false};
+    const sensor = checked.result;
     if (!ready(sensor)) return {ok: false, error: "The player needs updated intent controls"};
     // A fresh document cannot know whether the old document already clicked.
     // Retire that ambiguous advance rather than applying it to a new player.
     const documentToken = sensor.reply.documentToken;
     if (state.documentToken && state.documentToken !== documentToken) return {ok: false, done: true};
     if (!(await checkpoint({tabId: tab.id, documentToken}))) return {ok: false};
-    const deliver = () => chrome.tabs.sendMessage(tab.id, message);
     try {
-      const result = await deliver();
+      const result = await sendWithInject({
+        tabId: tab.id, send: () => chrome.tabs.sendMessage(tab.id, message),
+        inject: id => sensors.inject(id), shouldRetry: current,
+      });
+      if (result?.aborted) return {ok: false};
       return {...result, ok: !!result?.ok, done: result?.ok === true || result?.stale === true || result?.attempted === true};
-    }
-    catch (e) {
-      if (!isMissingReceiver(e)) return {ok: false, error: String(e)};
-      await sensors.inject(tab.id);
-      if (!current()) return {ok: false};
-      try {
-        const result = await deliver();
-        return {...result, ok: !!result?.ok, done: result?.ok === true || result?.stale === true || result?.attempted === true};
-      }
-      catch (retryError) { return {ok: false, error: String(retryError)}; }
-    }
+    } catch (error) { return {ok: false, error: String(error)}; }
   }
 
   async function playPause(frame = {}) {
@@ -407,17 +395,14 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
         (!frame.videoId || !rescue.videoId || frame.videoId === rescue.videoId)) cancelRescue();
     {
       const minimum = TC_CONFIG.receiverRevision;
-      const probe = () => sensors.ping(tab.id, confirmedPlay, {nativeRating: false});
       const ready = ({reply}) => reply?.receiverRevision >= minimum &&
         (!confirmedPlay || reply.mainRevision >= TC_CONFIG.sensorRevision);
-      let receiver = await probe();
-      if (!current()) return {ok: false};
-      if (!ready(receiver)) {
-        await sensors.inject(tab.id);
-        if (!current()) return {ok: false};
-        receiver = await probe();
-      }
-      if (!current()) return {ok: false};
+      const checked = await ensureReadySensor({
+        tabId: tab.id, probe: () => sensors.ping(tab.id, confirmedPlay, {nativeRating: false}),
+        ready, inject: id => sensors.inject(id), current,
+      });
+      if (checked.aborted) return {ok: false};
+      const receiver = checked.result;
       if (!ready(receiver))
         return {ok: false, error: "Reload YouTube Music to update its TuneConsole controls"};
       if (frame.action === 'seek') {
@@ -440,24 +425,26 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     if (frame.resumeOnly) Object.assign(message, {resumeOnly: true, videoId: frame.videoId});
     const deliver = async () => await chrome.tabs.sendMessage(tab.id, message) ||
       {ok: false, error: "Playback was not confirmed. Check YouTube Music before trying again."};
-    const completed = result => ({...result, done: result?.ok === true || result?.stale === true || result?.attempted === true});
-    try { return completed(await deliver()); }
-    catch (e) {
-      if (!isMissingReceiver(e)) return {ok: false, error: "Playback was not confirmed. Check YouTube Music before trying again."};
-      await sensors.inject(tab.id);
-      if (!current()) return {ok: false};
-      try { return completed(await deliver()); }
-      catch (e2) { return {ok: false, error: "The YouTube Music player is unavailable"}; }
+    let retried = false;
+    try {
+      const result = await sendWithInject({
+        tabId: tab.id, send: deliver, inject: id => sensors.inject(id),
+        shouldRetry: current, onMissing: () => { retried = true; },
+      });
+      if (result?.aborted) return {ok: false};
+      return {...result, done: result?.ok === true || result?.stale === true || result?.attempted === true};
+    } catch (error) {
+      return {ok: false, error: retried ? "The YouTube Music player is unavailable"
+        : "Playback was not confirmed. Check YouTube Music before trying again."};
     }
   }
 
   async function refreshView(playlist) {
     for (const tab of await musicTabs.list()) {
-      try { await chrome.tabs.sendMessage(tab.id, {type: "refresh-view", playlist}); }
-      catch (e) {
-        await sensors.inject(tab.id);
-        try { await chrome.tabs.sendMessage(tab.id, {type: "refresh-view", playlist}); } catch (e2) {}
-      }
+      try {
+        await sendWithInject({tabId: tab.id, send: () => chrome.tabs.sendMessage(tab.id, {type: "refresh-view", playlist}),
+          inject: id => sensors.inject(id), onlyMissing: false});
+      } catch (e) {}
     }
   }
 
@@ -474,11 +461,10 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
       for (const tab of await musicTabs.list()) {
         await chrome.scripting.executeScript({target: {tabId: tab.id}, world: 'MAIN',
           func: () => window.__tcRadioSession?.cancel()});
-        let receiver = await sensors.ping(tab.id, false);
-        if (!(receiver.reply?.receiverRevision >= 11)) {
-          await sensors.inject(tab.id);
-          receiver = await sensors.ping(tab.id, false);
-        }
+        const {result: receiver} = await ensureReadySensor({
+          tabId: tab.id, probe: () => sensors.ping(tab.id, false),
+          ready: r => r.reply?.receiverRevision >= 11, inject: id => sensors.inject(id),
+        });
         if (!(receiver.reply?.receiverRevision >= 11))
           return {ok: false, error: 'Reload the TuneConsole browser extension'};
         const reply = await chrome.tabs.sendMessage(tab.id, {type: 'pause-for-tv'});
@@ -637,34 +623,30 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     // keep native identities untouched for controls and actual attribution.
     msg = {...msg, playlistContext: context?.playlistContext || undefined,
       albumContext: context?.albumContext || undefined};
+    const playbackPayload = (type, extra) => ({
+      type, title: msg.title, artist: msg.artist,
+      metadataVerified: msg.metadataVerified !== false,
+      videoVerified: msg.videoVerified === true,
+      outputReady: msg.outputReady === true, ended: msg.ended === true, playbackFailure: msg.playbackFailure,
+      thumbnail: msg.thumbnail, likeStatus: msg.likeStatus, videoId: msg.videoId,
+      playlist: msg.playlist || "", queueItem: msg.queueItem, albumBrowseId: msg.albumBrowseId || "",
+      position: msg.position, duration: msg.duration,
+      durationVideoId: msg.durationVideoId, bindingConflict: !!msg.bindingConflict,
+      brandId: msg.brandId || "", paused: !!msg.paused, muted: !!msg.muted, tabMuted: !!msg.tabMuted,
+      playbackId: msg.playbackId, playlistContext: msg.playlistContext, albumContext: msg.albumContext,
+      ...extra,
+    });
     if (msg.type === "play") {
       const generatedSelection = !!context?.generated && msg.videoVerified === true && msg.outputReady === true;
-      const delivered = send({type: "play", title: msg.title, artist: msg.artist,
-        metadataVerified: msg.metadataVerified !== false,
-        videoVerified: msg.videoVerified === true,
-        outputReady: msg.outputReady === true, ended: msg.ended === true, playbackFailure: msg.playbackFailure,
-        thumbnail: msg.thumbnail, likeStatus: msg.likeStatus, videoId: msg.videoId,
-        playlist: msg.playlist || "", queueItem: msg.queueItem, albumBrowseId: msg.albumBrowseId || "",
-        position: msg.position, duration: msg.duration,
-        durationVideoId: msg.durationVideoId, bindingConflict: !!msg.bindingConflict,
-        listeningId: msg.listeningId,
-        brandId: msg.brandId || "", brandKnown: msg.brandKnown, paused: !!msg.paused, muted: !!msg.muted,
-        tabMuted: !!msg.tabMuted, timeZone: msg.timeZone, generatedSelection, playbackId: msg.playbackId,
-        playlistContext: msg.playlistContext, albumContext: msg.albumContext});
+      const delivered = send(playbackPayload("play", {
+        listeningId: msg.listeningId, brandKnown: msg.brandKnown,
+        timeZone: msg.timeZone, generatedSelection,
+      }));
       if (delivered) pendingPlays.delete(srcTabId);
     } else if (msg.type === "now-heartbeat") {
-      send({type: "now-heartbeat", title: msg.title, artist: msg.artist,
-        metadataVerified: msg.metadataVerified !== false,
-        videoVerified: msg.videoVerified === true,
-        outputReady: msg.outputReady === true, ended: msg.ended === true, playbackFailure: msg.playbackFailure,
-        resumeUnverified: msg.resumeUnverified === true,
-        thumbnail: msg.thumbnail, likeStatus: msg.likeStatus, videoId: msg.videoId,
-        playlist: msg.playlist || "", queueItem: msg.queueItem, albumBrowseId: msg.albumBrowseId || "", paused: !!msg.paused,
-        position: msg.position, duration: msg.duration,
-        durationVideoId: msg.durationVideoId, bindingConflict: !!msg.bindingConflict,
-        muted: !!msg.muted, tabMuted: !!msg.tabMuted, playbackId: msg.playbackId,
-        brandId: msg.brandId || "", brandKnown: msg.brandKnown === true,
-        playlistContext: msg.playlistContext, albumContext: msg.albumContext});
+      send(playbackPayload("now-heartbeat", {
+        resumeUnverified: msg.resumeUnverified === true, brandKnown: msg.brandKnown === true,
+      }));
     } else if (msg.type === "pevent") send(msg);
   }
 
@@ -677,6 +659,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
       return true;
     }
     if (!msg || !["play", "now-heartbeat", "pevent"].includes(msg.type)) return;
+    if (!sender?.url?.startsWith(origin + "/")) return;
     ratings.observe(msg, sender?.tab?.id);
     const received = ++observation;
     if (msg.type === 'pevent' && msg.kind === 'bye' && rescue && sender?.documentId && sender.tab?.id === rescue.tabId &&

@@ -9,14 +9,18 @@ MAX_BYTES = 64 * 1024 * 1024
 
 
 def verified(filename,digest=None,size=None,*,with_age=False):
-    with fao.read(filename) as stream:
-        encoded = stream.read(MAX_BYTES+1)
-        age = stream.info
-    actual = hashlib.sha256(encoded).hexdigest()
-    if not encoded or len(encoded)>MAX_BYTES or (digest is not None and actual!=digest) or (size is not None and len(encoded)!=size):
+    limit = MAX_BYTES if size is None else min(size, MAX_BYTES)
+    try:
+        with fao.read(filename, max_bytes=limit, digest=digest) as stream:
+            encoded = stream.read(limit + 1)
+            age = stream.info
+            actual = stream.digest.hexdigest() if stream.digest is not None else hashlib.sha256(encoded).hexdigest()
+    except (fao.CorruptFile, fao.FileBudgetExceeded) as exc:
+        raise ValueError('Action backup bytes do not match their committed reference') from exc
+    if not encoded or len(encoded) > MAX_BYTES or (size is not None and len(encoded) != size):
         raise ValueError('Action backup bytes do not match their committed reference')
-    result = encoded,actual,len(encoded)
-    return (result,age) if with_age else result
+    result = encoded, actual, len(encoded)
+    return (result, age) if with_age else result
 
 
 class ActionBackupFiles:

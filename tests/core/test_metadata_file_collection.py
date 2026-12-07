@@ -22,11 +22,6 @@ from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.core.store import Store
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """File-owner workflows have no HTTP application lifecycle."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('jazz', 'Jazz'),)) as schema:

@@ -104,9 +104,3 @@ def vibe_selection():
         memoized_read=lambda key, read: read())
     store.read_view = lambda **kwargs: nullcontext(store)
     return store
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # Selection has no web application or periodic-sync lifecycle.
-    yield

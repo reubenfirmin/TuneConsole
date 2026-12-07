@@ -27,11 +27,6 @@ from yt_playlist.util.matching import identity_key
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """This workflow does not construct the HTTP application."""
-
-
 @pytest.fixture(scope='module')
 def enrichment_schema():
     with bounded_consumer_schema(

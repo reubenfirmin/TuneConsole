@@ -33,11 +33,6 @@ from yt_playlist.web import radio_recording_playback, radio_session
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These candidate and controller checks do not construct an HTTP app."""
-
-
 @pytest.fixture(scope='module', autouse=True)
 def isolated_genre_evidence_home(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:

@@ -11,11 +11,6 @@ from yt_playlist.repos import workflow_settings
 from yt_playlist.core.store import Store
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Action ownership checks drive local collaborators without the HTTP app."""
-
-
 def backup(tmp_path, account, remote):
     path = tmp_path / (remote + '.json')
     path.write_text(json.dumps({'snapshot_version': 2, 'identity_id': account,

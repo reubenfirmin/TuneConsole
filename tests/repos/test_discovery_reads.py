@@ -9,11 +9,6 @@ from tests.store_fixture_support import _publication_preparation_input, native_s
 
 
 @pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Repository assertions do not construct an HTTP application."""
-
-
-@pytest.fixture(autouse=True)
 def repository_sql(native_sql_calls):
     """Use real SQLite below these synchronous repository reads.
 

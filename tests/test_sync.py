@@ -9,15 +9,9 @@ from tests.store_fixture_support import bounded_consumer_schema
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Sync tests invoke their operations directly without constructing an app."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 # The message ytmusicapi raises when YouTube serves the SIGNED-OUT layout (singleColumnBrowseResultsRenderer

@@ -8,11 +8,6 @@ from yt_playlist.core import schema_inspection
 from yt_playlist.core.store import Store
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Individual model rollouts do not construct an HTTP application."""
-
-
 @pytest.fixture
 def specialist_store(tmp_path, monkeypatch, native_sql_calls):
     # The original subjects have one Psybient artist and two recordings.

@@ -58,7 +58,7 @@ const make = () => {
   const musicTabs={list:async()=>present?[tab]:[],coordinate:fn=>Promise.resolve().then(fn),
     suppressBeforeUnload:async()=>null,navigateLoaded:async()=>false};
   const sensors={ping:async()=>({ok:ready||scenario.startsWith('next'),reply:{receiverRevision:
-    ready||scenario.startsWith('next')?32:0,documentToken,mainRevision:27}}),inject:async()=>{}};
+    ready||scenario.startsWith('next')?32:0,documentToken,mainRevision:28}}),inject:async()=>{}};
   const output=[];
   const playback=vm.runInContext('createPlayback',context)({origin:'https://music.youtube.com',
     appOrigin:'http://127.0.0.1:8765',musicTabs,sensors,send:frame=>{output.push(frame);return true;},warn:()=>{}});

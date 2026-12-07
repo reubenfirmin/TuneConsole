@@ -228,7 +228,6 @@ def test_album_tab_visibility_and_remembered_default(live_app, store, page, widt
       return Math.abs(tab.top + tab.height / 2 - icon.top - icon.height / 2);
     }""")
     assert alignment < 2
-    page.screenshot(path=f'/tmp/tuneconsole-albums-initial-{width}.png', full_page=True, animations='disabled')
     overflow = page.evaluate("""() => Array.from(document.querySelectorAll('#home-album-choices *')).filter(el => {
       const box = el.getBoundingClientRect(); return box.width && box.right > innerWidth + 1;
     }).map(el => ({tag: el.tagName, cls: el.className, right: el.getBoundingClientRect().right})).slice(-15)""")
@@ -274,7 +273,6 @@ def test_album_tab_visibility_and_remembered_default(live_app, store, page, widt
     expect(card.locator('.album-inline')).to_be_hidden()
     card.locator('.album-choice-title button').click()
     expect(card.locator('.album-inline .track-table tbody tr.srow')).to_have_count(2)
-    page.screenshot(path=f'/tmp/tuneconsole-albums-{width}.png', full_page=True, animations='disabled')
     # Exercise actual htmx request IDs: two deliberate clicks from one held menu differ.
     requests = []
     def capture(route):
@@ -357,7 +355,6 @@ def test_album_tuner_keyboard_apply_reset_and_recorded_policy(live_app, store, p
     assert len(failed) == 3
     assert all(body['novelty'] == ['100'] and body['genre'] == ['jazz'] for body in failed)
     page.screenshot(path=action_evidence + '.png')
-    page.screenshot(path='/tmp/tuneconsole-album-tuner.png', animations='disabled')
     dialog.get_by_role('button', name='Apply', exact=True).click()
     expect(dialog).not_to_be_visible()
     expect(tune).to_be_focused()

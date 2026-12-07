@@ -15,19 +15,6 @@
   {% endfor %}
 </div>
 {# Always 3 rows tall: columns flow with the viewport, and anything past row 3 is hidden. #}
-<script>
-(function () {
-  function clamp() {
-    var g = document.getElementById('album-grid'); if (!g || !g.getClientRects().length) return;
-    var items = Array.prototype.slice.call(g.children); if (!items.length) return;
-    var top0 = items[0].offsetTop;
-    var cols = Math.max(1, items.filter(function (el) { return el.offsetTop === top0; }).length);
-    items.forEach(function (el, i) { el.style.display = i < 3 * cols ? '' : 'none'; });
-  }
-  if (window.__albumClamp) window.__albumClamp.disconnect();
-  window.__albumClamp = new ResizeObserver(clamp);
-  window.__albumClamp.observe(document.getElementById('album-grid'));
-})();
-</script>
+<script>window.tcClampGrid('album-grid', 3);</script>
 </div>
 {% endif %}

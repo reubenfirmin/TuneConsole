@@ -15,15 +15,9 @@ from yt_playlist.core.store import Store
 from yt_playlist.library import executor, playlist_positions, sync
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Placement reconciliation does not start the HTTP application lifecycle."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)

@@ -72,7 +72,6 @@ def test_completed_home_has_no_growth_requests_after_navigation_reload_and_resta
             visit_menu(page, 'Home')
             page.clock.fast_forward(16000)
         assert requests == []
-        page.screenshot(path=f'/tmp/tuneconsole-2104-completed-{width}.png', full_page=True)
     # A new Store and application reload the persisted completion flag.
     restarted = Store(store._db_path)
     try:
@@ -106,4 +105,3 @@ def test_incomplete_poll_updates_progress_then_stops_at_completion(file_backed_s
         page.evaluate("document.querySelector('.home-growth').dispatchEvent(new CustomEvent('home-growth-request'))")
         page.wait_for_timeout(100)
         assert len(requests) == count
-        page.screenshot(path='/tmp/tuneconsole-2104-incremental.png', full_page=True)

@@ -1,5 +1,6 @@
 """SSE progress replay shared by sync and enrichment jobs."""
 import asyncio
+import inspect
 import json
 
 
@@ -58,11 +59,17 @@ async def stream_job(job, request, *, transform=lambda event: event, terminal=No
         done = job.done
         skipped, batch = job.events.since(cursor)
         if skipped:
-            yield "data: " + json.dumps(transform({"type": "info", "truncated": True, "skipped": skipped,
-                "text": "Earlier progress has expired. Showing recent progress."})) + "\n\n"
+            payload = transform({"type": "info", "truncated": True, "skipped": skipped,
+                "text": "Earlier progress has expired. Showing recent progress."})
+            if inspect.isawaitable(payload):
+                payload = await payload
+            yield "data: " + json.dumps(payload) + "\n\n"
         for event_id, event in batch:
             # Data first also keeps line-oriented progress readers compatible.
-            yield f"data: {json.dumps(transform(event))}\nid: {event_id}\n\n"
+            payload = transform(event)
+            if inspect.isawaitable(payload):
+                payload = await payload
+            yield f"data: {json.dumps(payload)}\nid: {event_id}\n\n"
             cursor = event_id
         if done:
             event = terminal() if terminal else {"type": "end", "error": job.error}

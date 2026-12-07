@@ -15,7 +15,7 @@ SURFACES = frozenset({'album_prepared', 'adaptive_group_preview',
 PREFIX = publication_files.HOME
 MAX_BYTES = 8 * 1024 * 1024
 MAX_DECODED_BYTES = 16 * 1024 * 1024
-PART_CHARACTERS = 64 * 1024
+PART_CHARACTERS = 512 * 1024
 
 
 @dataclass(frozen=True)

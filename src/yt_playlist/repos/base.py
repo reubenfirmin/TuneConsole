@@ -9,6 +9,7 @@ from functools import wraps
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.db_diagnostics import database_operation
+from yt_playlist.repos.sql import SQL_CHUNK_SIZE, chunked, fetch_in_chunks, in_placeholders
 
 # Default display group for generated playlists. Policy lives in playlist_provenance;
 # changing a group never changes taste eligibility. Only explicit adoption lifts quarantine.
@@ -108,6 +109,5 @@ class Repo:
         return 'entry_artists'
 
     @property
-    @lookup_read
     def album_tracks_table(self):
         return 'album_tracks'

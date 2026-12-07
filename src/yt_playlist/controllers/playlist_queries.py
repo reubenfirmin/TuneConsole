@@ -74,7 +74,6 @@ class PlaylistQueries:
                 is_video=(recipe or {}).get('media') == 'video',
                 has_cluster_canvas=bool(reader.playlist_recipes.get_cluster_canvas(pl.playlist_scope_id)) if generated else False,
                 kind=reader.playlists.playlist_kind(pid), total_plays=sum(t['plays'] for t in tracks),
-                genres=sorted(set(reader.genres.get_genre_whitelist()) | set(reader.genres.all_genres()), key=str.lower),
                 conflict_count=reader.enrichment_reports.conflict_count_for_playlist(pid),
                 position_pending=len(self.pending(reader, pid)), active_job=self.jobs.find_active(pid))
         self.measure('open', self.now(), playlist_id=pid)
@@ -117,6 +116,14 @@ class PlaylistQueries:
         with self.read_view() as reader:
             pl = reader.playlists.get_playlist(pid) if pid is not None else None
             generated = bool(pl and reader.playlists.is_quarantined_playlist(pl.playlist_scope_id))
+            if album is None and pid is not None:
+                found = reader.charts.playlist_track_detail(pid, video)
+                if found is None:
+                    return None
+                index, track = found
+                return dict(t=track, idx=index, pl=pl, is_generated=generated,
+                    source_editable=reader.playlists.device_playlist(pid) is not None,
+                    mood_states=self.moods(reader, self.now()) if generated else {})
             tracks = reader.charts.album_tracks_detail(album) if album is not None else reader.charts.playlist_tracks_detail(pid)
             for index, track in enumerate(tracks, 1):
                 if track['video_id'] == video:

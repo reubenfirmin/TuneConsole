@@ -13,11 +13,6 @@ from tests.store_fixture_support import (
 )
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Measurement workers and repository checks do not construct an HTTP app."""
-
-
 def _cards():
     return [{"lane": f"lane-{i}", "tracks": [{"key": "song|artist", "score": i}],
              "ranker": "ppr", "experiment": {"share": .5, "cluster": f"cluster-{i}"},

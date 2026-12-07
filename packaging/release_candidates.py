@@ -14,7 +14,6 @@ EXPECTED = ("release-wheel", "release-flatpak-x86_64", "release-flatpak-aarch64"
             "release-macos-arm64", "release-macos-x86_64",
             "release-container-amd64", "release-container-arm64",
             "release-provenance", "release-flatpak-repository")
-RECOVERED = ("release-recovered-platforms", "release-provenance", "release-flatpak-repository")
 BUILD_WORKFLOW = ".github/workflows/prepare-release.yml"
 PR_WORKFLOW = ".github/workflows/ci.yml"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
@@ -78,11 +77,6 @@ def read_run(backend, run_id):
     return backend.api(f"repos/{backend.repository}/actions/runs/{run_id}")
 
 
-def was_tag_build(run, revision, tag):
-    return bool(run and run.get("path") == RELEASE_WORKFLOW and run.get("event") == "push"
-                and run.get("head_branch") == tag and run.get("head_sha") == revision)
-
-
 def list_artifacts(backend, run_id):
     return list(pages(backend, f"repos/{backend.repository}/actions/runs/{run_id}/artifacts", "artifacts"))
 
@@ -110,18 +104,8 @@ def require_complete(rows, run_id):
         raise CandidateUnavailable(f"Candidate set incomplete for run {run_id}: {missing}")
 
 
-def recover(backend, run_id, revision, tag):
-    run = read_run(backend, run_id)
-    if not was_tag_build(run, revision, tag) or run.get("status") != "completed":
-        raise CandidateUnavailable("Recovery requires a completed original tag build at the exact revision")
-    rows, ids = availability(list_artifacts(backend, run_id), EXPECTED[:-2])
-    require_complete(rows, run_id)
-    return ids
-
-
 def inspect(backend, run_id, revision, tag, *, status_file, pr_heads=None):
     run = read_run(backend, run_id)
-    tagged = was_tag_build(run, revision, tag)
     manual = bool(run and run.get("event") == "workflow_dispatch" and run.get("head_branch") == "main")
     path = run.get("path") if run else None
     pr = bool(path == PR_WORKFLOW and run.get("event") == "pull_request"
@@ -129,13 +113,12 @@ def inspect(backend, run_id, revision, tag, *, status_file, pr_heads=None):
     if pr:
         heads = trusted_pr_heads(backend, revision) if pr_heads is None else pr_heads
         pr = run.get("head_sha") in heads
-    if not (pr or tagged or manual and path in {RELEASE_WORKFLOW, BUILD_WORKFLOW}):
+    if not (pr or manual and path in {RELEASE_WORKFLOW, BUILD_WORKFLOW}):
         raise CandidateUnavailable("Source run must build this exact tag and commit through a trusted release or PR workflow")
     if run.get("status") != "completed":
         raise CandidateUnavailable("Wait for the source run to complete before reusing its candidates")
     artifacts = list_artifacts(backend, run_id)
-    recovered = path == BUILD_WORKFLOW and any(row["name"] == RECOVERED[0] for row in artifacts)
-    rows, ids = availability(artifacts, RECOVERED if recovered else EXPECTED)
+    rows, ids = availability(artifacts, EXPECTED)
     status = {"tag": tag, "revision": revision, "source_run": str(run_id), "assets": rows}
     Path(status_file).write_text(json.dumps(status, indent=2) + "\n")
     summary = (f"Candidate source: https://github.com/{backend.repository}/actions/runs/{run_id}\n\n"
@@ -193,15 +176,9 @@ if __name__ == "__main__":
     parser.add_argument("revision")
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--status-file", type=Path, default=Path("candidate-status.json"))
-    parser.add_argument("--recover", action="store_true", help="Select retained platform artifacts for repair")
     args = parser.parse_args()
     backend = Backend(args.repository)
     source_run = args.run_id
-    if args.recover:
-        ids = recover(backend, source_run, args.revision, args.tag)
-        with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
-            stream.write(f"artifact_ids={ids}\n")
-        raise SystemExit(0)
     if source_run:
         ids = inspect(backend, source_run, args.revision, args.tag, status_file=args.status_file)
     else:

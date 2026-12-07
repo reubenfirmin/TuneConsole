@@ -1,5 +1,6 @@
 """Canonical releases and their track occurrences. Callers own transactions and locks."""
 from yt_playlist.repos import artist_catalog as artists, album_tracklists
+from yt_playlist.repos.sql import in_placeholders
 
 
 def local_provider_present(conn):
@@ -46,7 +47,7 @@ def observe(conn, browse_id, *, title=None, artist=None, year=None, type=None,
     values = tuple(None if v=='' else v for v in inputs)
     previous_rank = None
     if aid is None:
-        aid = conn.execute(f'INSERT INTO albums({",".join(fields)},metadata_rank) VALUES (' + ','.join('?' for _ in range(len(fields)+1)) + ')', (*values,rank)).lastrowid
+        aid = conn.execute(f'INSERT INTO albums({",".join(fields)},metadata_rank) VALUES (' + in_placeholders(len(fields) + 1) + ')', (*values,rank)).lastrowid
         conn.execute("INSERT INTO album_provider_ids(provider,provider_id,album_id) VALUES ('youtube',?,?)", (browse_id,aid))
     else:
         previous_rank = conn.execute('SELECT metadata_rank FROM albums WHERE id=?', (aid,)).fetchone()[0]

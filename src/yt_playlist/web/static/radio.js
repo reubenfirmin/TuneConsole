@@ -424,8 +424,12 @@ function radioHome(initial = {}) {
       // panel on the unlock map must not start another preparation request.
     },
     cacheView() {
+      const playlistHtml = this.$refs.playlist?.innerHTML ?? '';
+      if (this._cachedViewKey === this.playlistKey && this._cachedViewHtml === playlistHtml) return;
+      this._cachedViewKey = this.playlistKey;
+      this._cachedViewHtml = playlistHtml;
       try { sessionStorage.setItem('radio-view', JSON.stringify({playlistVersion: 2, playlistKey: this.playlistKey,
-        playlistHtml: this.$refs.playlist.innerHTML})); }
+        playlistHtml})); }
       catch (_) {}
     },
     async loadSeeds() {
@@ -473,6 +477,7 @@ function radioHome(initial = {}) {
     destroy() {
       this.destroyed = true;
       clearTimeout(this.timer);
+      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
       this.seedRequest?.abort();
       this.playlistRequest?.controller.abort();
       coverLoad?.cancel();
@@ -842,13 +847,20 @@ function radioHome(initial = {}) {
     async poll() {
       clearTimeout(this.timer);
       if (this.destroyed || !this.visible) return;
+      if (!this._onVisibility) {
+        this._onVisibility = () => {
+          if (!document.hidden && !this.destroyed && this.visible) this.poll();
+        };
+        document.addEventListener('visibilitychange', this._onVisibility);
+      }
+      if (document.hidden) return;
       if (!this.busy) this.loadSeeds();
       try { if (!this.busy) await this.refresh(); }
       catch (error) {
         console.debug('[Radio] refresh deferred', error);
         this.loading = false;
       }
-      if (!this.destroyed && this.visible) this.timer = setTimeout(() => this.poll(), 2000);
+      if (!this.destroyed && this.visible && !document.hidden) this.timer = setTimeout(() => this.poll(), 2000);
     },
   }, Object.getOwnPropertyDescriptors(radioArtwork()));
 }

@@ -2,12 +2,11 @@
 sweeps the pool."""
 from types import SimpleNamespace
 
-from yt_playlist.core.store import Store
 from yt_playlist.rec import discover, rec_params
 
 
-def test_gc_discovery_uses_knob_and_holds_generated(monkeypatch):
-    s = Store(":memory:"); s.init_schema()
+def test_gc_discovery_uses_knob_and_holds_generated(store, monkeypatch):
+    s = store
     day = 86400.0
     s.discovery.upsert_discovered_track("gen|x", "v", "A", "X", None, None, None, None, "r", 0.0)
     s.discovery.upsert_discovered_track("old|y", "v-old", "B", "Y", None, None, None, None, "r", 0.0)

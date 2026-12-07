@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from promote_release import Backend
-from release_candidates import EXPECTED, RECOVERED
+from release_candidates import EXPECTED
 
 BUDGET_SECONDS = 15 * 60
 TARGET_SECONDS = 10 * 60
@@ -123,7 +123,7 @@ def compare(measurements, *, cold_run):
                 or metrics["repository"] != candidate["repository"]
                 or not candidate.get("source_run")
                 or not candidate.get("revision") or not candidate.get("tag")
-                or {row["name"] for row in candidate["assets"]} not in (set(EXPECTED), set(RECOVERED))
+                or {row["name"] for row in candidate["assets"]} != set(EXPECTED)
                 or any(row["state"] != "complete" or row["bytes"] <= 0 for row in candidate["assets"])
                 or metrics["artifact_bytes"] != sum(row["bytes"] for row in candidate["assets"])):
             raise ValueError("Each release needs complete candidates and verified publication within 900 seconds of its request")

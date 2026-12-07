@@ -22,17 +22,9 @@ ALIAS = 'MPREb_JVmmhCojzaW'
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Album SQL and worker races do not start application background jobs."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    # Alias reconciliation consumes album identities and tracklists. Genre
-    # inference and application admission have independent owning tests.
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 def test_alias_input_keeps_empty_album_owners_and_real_guards(_pristine_current_schema, store):

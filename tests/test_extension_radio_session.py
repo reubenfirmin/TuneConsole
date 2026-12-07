@@ -470,7 +470,7 @@ if (scenario.startsWith('seed_')) {
 } else if (scenario === 'reinjection') {
   vm.runInContext(code, context);
   assert.equal(window.__tcRadioSession, observer);
-  assert.equal(listeners.length, 4);
+  assert.equal(listeners.length, 2);
   const firstListeners = [...listeners];
   let disposed = 0;
   window.__tcRadioSession = {version: -1, dispose() { observer.dispose(); disposed++; }};

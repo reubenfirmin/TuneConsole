@@ -220,28 +220,78 @@ def _reference(features):
     return result
 
 
-def _maximum_distance(distance, *, circular=False):
-    """Maximize expected distance over the reference's possible distributions.
+def _circular_dispersion(values, supported):
+    """Exact O(M) circular expected distance 2*min(|x-y|, 1-|x-y|) on sorted [0, 1) values."""
+    size = len(values)
+    pw = np.empty(size + 1)
+    pw[0] = 0.
+    np.cumsum(supported, out=pw[1:])
+    pwx = np.empty(size + 1)
+    pwx[0] = 0.
+    np.cumsum(values * supported, out=pwx[1:])
+    split = np.searchsorted(values, values + .5, side='right')
+    after = np.arange(size) + 1
+    w_near = pw[split] - pw[after]
+    wx_near = pwx[split] - pwx[after]
+    w_far = pw[-1] - pw[split]
+    wx_far = pwx[-1] - pwx[split]
+    total = np.sum(supported * ((wx_near - values * w_near) + ((1. + values) * w_far - wx_far)))
+    return float(4. * total)
 
-    Circle distance is concave on probability weights; its stationary weights
-    give the optimizer a direct starting point. Curated family distances need
-    not be concave, so also start from every family rather than assuming equal
-    shares maximize spread. Neither calculation uses the listener's weights.
+
+def _maximum_circular_distance(values):
+    """Exact O(N log N) maximum expected circular distance over sorted unique [0, 1) values.
+
+    For sorted points x_0 < ... < x_{n-1} on S^1, the KKT condition D p = lambda*1
+    maps under the cyclic second-difference operator L to the sparse antipodal
+    interpolation Markov chain (I - P) p = 0 with at most 2 off-diagonal entries
+    per column. When any exact antipodal pair exists, half-mass on that pair
+    attains the global circle supremum 0.5; otherwise P has a unique stationary
+    distribution p >= 0 that satisfies D p = lambda*1 everywhere.
     """
-    from scipy.linalg import lstsq
+    from scipy.sparse import csc_matrix, csr_matrix
+    from scipy.sparse.linalg import spsolve
+
+    size = len(values)
+    if size < 2:
+        return 0.
+    nxt = np.empty(size)
+    nxt[:-1] = values[1:]
+    nxt[-1] = values[0] + 1.
+    gaps = nxt - values
+    antipodes = (values + .5) % 1.
+    left = (np.searchsorted(values, antipodes, side='right') - 1) % size
+    right = (left + 1) % size
+    offset = (antipodes - values[left]) % 1.
+    if np.any((offset <= 1e-12) | ((gaps[left] - offset) <= 1e-12)):
+        return .5
+    theta = offset / gaps[left]
+    indices = np.arange(size)
+    rows = np.concatenate([indices, left, right])
+    cols = np.concatenate([indices, indices, indices])
+    data = np.concatenate([np.ones(size), -(1. - theta), -theta])
+    system = csr_matrix((data, (rows, cols)), shape=(size, size)).tolil()
+    system[0, :] = 1.
+    rhs = np.zeros(size)
+    rhs[0] = 1.
+    weights = spsolve(csc_matrix(system), rhs)
+    weights = np.maximum(weights, 0.)
+    weights /= weights.sum()
+    return _circular_dispersion(values, weights)
+
+
+def _maximum_distance(distance):
+    """Maximize expected distance over curated style-family distributions.
+
+    Curated family distances need not be concave, so start from every family
+    rather than assuming equal shares maximize spread.
+    """
     from scipy.optimize import minimize
 
     size = len(distance)
     if size < 2:
         return 0.
-    if circular:
-        equations = np.block([[distance, -np.ones((size, 1))],
-                              [np.ones((1, size)), np.zeros((1, 1))]])
-        stationary = lstsq(equations, np.r_[np.zeros(size), 1.], lapack_driver='gelsy')[0][:-1]
-        start = np.maximum(stationary, 0.)
-        starts = [start/start.sum()]
-    else:
-        starts = [np.full(size, 1/size), *np.eye(size)]
+    starts = [np.full(size, 1/size), *np.eye(size)]
     best = 0.
     for start in starts:
         fit = minimize(lambda p: -float(p@distance@p), start,
@@ -264,8 +314,7 @@ def _scales(genres, reference):
     for name in {name for values in reference.values() for name in values}:
         values = np.unique([row[name][0] for row in reference.values() if name in row])
         if name == 'tempo':
-            gap = np.abs(values[:, None]-values)
-            scales[name] = _maximum_distance(2*np.minimum(gap, 1-gap), circular=True)
+            scales[name] = _maximum_circular_distance(values)
         else:
             # Linear ranks include both endpoints, attained with half the mass
             # on each. An invariant measurement has no spread.
@@ -286,10 +335,7 @@ def _component(weights, features, name, scale):
     values, supported = np.array(ordered).T
     supported /= supported.sum()
     if name == 'tempo':
-        distance = 0.
-        for start in range(0, len(rows), 128):
-            gap = np.abs(values[start:start+128, None]-values[None, :])
-            distance += float((2*np.minimum(gap, 1-gap)*supported[start:start+128, None]*supported).sum())
+        distance = _circular_dispersion(values, supported)
     else:
         # E|X-Y| from sorted cumulative mass, including zero self-distance.
         before = np.cumsum(supported)-supported

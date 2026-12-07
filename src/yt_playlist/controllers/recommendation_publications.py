@@ -37,7 +37,6 @@ class RecommendationPublications:
         self.modes = modes
         self.files = files
         self._facts_cache = None
-        self._complete_rank_reads = None
 
     @contextmanager
     def planning_read(self):
@@ -48,16 +47,6 @@ class RecommendationPublications:
             yield
         finally:
             self._facts_cache = previous
-
-    @contextmanager
-    def reuse_complete_ranks(self):
-        """Share immutable ranked inputs across rotations on one pinned reader."""
-        previous = self._complete_rank_reads
-        self._complete_rank_reads = {}
-        try:
-            yield
-        finally:
-            self._complete_rank_reads = previous
 
     def prepare_clicked_pool(self, surface, value, at, **options):
         inputs = clicked_pool_policy.publication_inputs(surface, value, at, **options)
@@ -227,7 +216,6 @@ class RecommendationPublications:
 
     def complete_ranks(self, slots, *, group_key=None, after=-1,
                        include_metadata=False, fresh_start=None, vibe=None, scored_only=False):
-        cache = self._complete_rank_reads
         options = dict(after=after, include_metadata=include_metadata)
         if group_key is not None:
             options['group_key'] = group_key
@@ -236,13 +224,7 @@ class RecommendationPublications:
         if vibe:
             options['vibe'] = (vibe,)
             options['scored_only'] = scored_only
-        if cache is None or include_metadata:
-            return self.repository.complete_rank_rows(slots, **options)
-        slots = tuple(slots)
-        key = slots, group_key, after, include_metadata, fresh_start, vibe, scored_only
-        if key not in cache:
-            cache[key] = self.repository.complete_rank_rows(slots, **options)
-        return cache[key]
+        return self.repository.complete_rank_rows(slots, **options)
 
     def complete_candidates(self, slots, *, group_key=None, after=-1):
         options = {'after': after}

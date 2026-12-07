@@ -10,7 +10,7 @@ from . import fao
 from .activity import check_cancellable_work
 from .evidence_contract import artifact_components, canonical
 
-SAVE_EVERY = 8
+SAVE_EVERY = 256
 YIELD_CHECK_EVERY = 64
 
 
@@ -54,20 +54,24 @@ class Inventory:
         self.progress['files_saved'] = len(self.entries)
         self.dirty = 0
 
-    def _entry(self, key, kind, info):
+    def _entry_for_identity(self, key, kind, identity):
         entry = self.entries.get(key)
-        if entry and entry['identity'] == list(info.identity) and entry.get('kind') == kind:
+        if entry and entry['identity'] == list(identity) and entry.get('kind') == kind:
             if kind == 'opportunity' and 'at' not in entry['data']:
                 return None
             return entry
         return None
+
+    def _entry(self, key, kind, info):
+        return self._entry_for_identity(key, kind, info.identity)
 
     def cached(self, path, kind):
         key = str(path.relative_to(self.ledger.directory))
         if key not in self.entries:
             return None
         try:
-            entry = self._entry(key, kind, fao.read(path).info)
+            st = path.stat()
+            entry = self._entry_for_identity(key, kind, fao._identity(st))
         except FileNotFoundError:
             return None
         return entry['data'] if entry else None
@@ -78,7 +82,7 @@ class Inventory:
             self.progress['files_saved'] = len(self.entries)
             self.dirty = 0
 
-    def scan(self, *, should_yield=None):
+    def scan(self, *, should_yield=None, previous=None):
         found = {}
         paths = self.ledger.paths()
         self.progress['files_total'] = len(paths)
@@ -89,10 +93,18 @@ class Inventory:
             check_cancellable_work()
             key = str(path.relative_to(self.ledger.directory))
             try:
-                info = fao.read(path).info
+                st = path.stat()
+                identity = fao._identity(st)
                 kind = self.ledger.path_kind(path)
-                entry = self._entry(key, kind, info)
+                prev = previous.get(path) if previous is not None else None
+                if prev is not None and prev['identity'] == list(identity) and prev.get('kind') == kind:
+                    entry = prev
+                    if self.entries.get(key) != entry:
+                        self.entries[key] = entry
+                else:
+                    entry = self._entry_for_identity(key, kind, identity)
                 if entry is None:
+                    info = fao.read(path).info
                     value = json.loads(self.ledger._read_bytes(path)) if kind != 'orphan' else None
                     entry = dict(identity=list(info.identity), size=info.logical_bytes,
                                  mtime=info.mtime_ns / 1e9, kind=kind, data=_metadata(kind, value))

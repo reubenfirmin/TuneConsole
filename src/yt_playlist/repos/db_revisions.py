@@ -10,6 +10,7 @@ import sqlite3
 from yt_playlist.core.sqlite_workspaces import image
 from yt_playlist.repos.connection import ConnectionRepo
 from yt_playlist.repos.sqlite_lifecycle import begin_read, schema_version
+from yt_playlist.repos.sql import chunked
 
 
 _REVISION_DB = 'tuneconsole_revisions'
@@ -248,8 +249,7 @@ class Revisions(ConnectionRepo):
 
             dependencies = sorted(set(dependencies))
             result = {}
-            for start in range(0, len(dependencies), 400):
-                batch = dependencies[start:start + 400]
+            for batch in chunked(dependencies):
                 values = ','.join('(?,?)' for _ in batch)
                 rows = self.conn.execute(
                     f"WITH requested(table_name,record_key) AS (VALUES {values}) "

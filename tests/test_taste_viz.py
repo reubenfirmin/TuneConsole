@@ -35,7 +35,7 @@ def transparency_store(no_database):
         rec_model={'weight_records': {}, 'get_rec_vectors': []},
         rec_query={'genre_play_distribution': {}, 'era_play_distribution': {}},
         rec_proposals={'group_checkpoint': None},
-        charts={'top_artists': []},
+        charts={'top_artist_shares': []},
         modes={'list_modes': []},
         values={'conn': conn},
     )
@@ -507,12 +507,13 @@ def test_artists_populate_from_play_history(store):
     assert abs(arts["Alice"]["share"] + arts["Bob"]["share"] - 1.0) < 1e-9
 
 
-def test_artist_shares_normalize_over_all_artists(no_database):
+def test_artist_shares_normalize_over_all_artists(store):
     # Shares must be normalized over ALL artists (like genres), not just the displayed top-N, so the
     # Artists card's "what you play" bars are on the same footing as the genre rose's.
-    artists = [{'artist': f'Art{i}', 'plays': 1} for i in range(13)]
-    store = repository_store(charts={'top_artists': []})
-    store.charts.top_artists.side_effect = lambda *, limit: artists[:limit]
+    iid = store.accounts.upsert_account("main", None, True)
+    for i in range(13):
+        store.tracks.upsert_track(f"v{i}", f"Song{i}", f"Art{i}", None, None)
+        store.history.record_history_plays(iid, 86400.0 + i * 60, [f"song{i}|art{i}"], source_timezone="UTC")
     shares = dict(taste_viz._artist_shares(store, top=12))
     assert len(shares) == 12                                  # displays the top 12
     # each is 1/13 (normalized over all 13), so the 12 shown sum to 12/13, NOT 1.0

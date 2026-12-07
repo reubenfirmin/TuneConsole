@@ -97,12 +97,17 @@ def _load(raw):
             raise SpotifyDataFormatError("no Spotify audio streaming history found in the zip")
         if any(m.file_size > _MEMBER_CAP for m in members) or sum(m.file_size for m in members) > _TOTAL_CAP:
             raise SpotifyDataFormatError("the streaming history is unreasonably large")
-        rows, skipped = [], 0
+        rows, skipped, total_bytes = [], 0, 0
         try:
             with archive:
                 for member in members:
+                    remaining = _TOTAL_CAP - total_bytes
                     with archive.open(member) as stream:
-                        part, ignored = _parse_json(stream.read(_MEMBER_CAP + 1))
+                        chunk = stream.read(min(_MEMBER_CAP, remaining) + 1)
+                    if len(chunk) > _MEMBER_CAP or total_bytes + len(chunk) > _TOTAL_CAP:
+                        raise SpotifyDataFormatError("the streaming history is unreasonably large")
+                    total_bytes += len(chunk)
+                    part, ignored = _parse_json(chunk)
                     rows.extend(part)
                     skipped += ignored
         except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError) as exc:

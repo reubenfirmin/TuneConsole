@@ -1,16 +1,30 @@
+import importlib.abc
 import importlib.util
 import inspect
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 from contextlib import ExitStack
 
 import pytest
+from starlette.testclient import TestClient as _StarletteTestClient
 from tests.audio_model_support import disable_models
+
+# Host validation rejects non-loopback hosts on all HTTP requests (#2251). Default
+# Starlette's bare TestClient(app) to loopback while keeping explicit base_url values untouched.
+_orig_testclient_init = _StarletteTestClient.__init__
+
+
+def _loopback_testclient_init(self, app, base_url="http://127.0.0.1", *args, **kwargs):
+    return _orig_testclient_init(self, app, base_url=base_url, *args, **kwargs)
+
+
+_StarletteTestClient.__init__ = _loopback_testclient_init
 from tests.genre_catalog_support import use_shipped_catalog
-from tests.store_fixture_support import consumer_schema, initialize_consumer, native_sql_calls
+from tests.store_fixture_support import bounded_consumer_schema, consumer_schema, initialize_consumer, native_sql_calls
 from yt_playlist.core.store import Store
 
 
@@ -55,14 +69,65 @@ def isolated_app_home(tmp_path, monkeypatch):
     monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
 
 
+_SYNC_PATCH_MODULES = frozenset({'yt_playlist.web.app', 'yt_playlist.web.background_jobs'})
+_active_sync_monkeypatch = None
+
+
+def _patch_periodic_sync_module(monkeypatch, name, module):
+    if name == 'yt_playlist.web.app':
+        monkeypatch.setattr(module, 'BACKGROUND_WORK', False)
+    elif name == 'yt_playlist.web.background_jobs':
+        monkeypatch.setattr(module.BackgroundJobs, '_sync', lambda *args, **kwargs: None)
+
+
+class _LazyPeriodicSyncFinder(importlib.abc.MetaPathFinder):
+    """Apply disable_periodic_library_sync on first import without eagerly loading web modules."""
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname not in _SYNC_PATCH_MODULES:
+            return None
+        for finder in sys.meta_path:
+            if finder is self or not hasattr(finder, 'find_spec'):
+                continue
+            spec = finder.find_spec(fullname, path, target)
+            if spec is not None and spec.loader is not None and hasattr(spec.loader, 'exec_module'):
+                loader = spec.loader
+                original_exec = loader.exec_module
+
+                def exec_module(module, _exec=original_exec, _name=fullname):
+                    _exec(module)
+                    if _active_sync_monkeypatch is not None:
+                        _patch_periodic_sync_module(_active_sync_monkeypatch, _name, module)
+
+                loader.exec_module = exec_module
+                return spec
+        return None
+
+
+if not any(isinstance(finder, _LazyPeriodicSyncFinder) for finder in sys.meta_path):
+    sys.meta_path.insert(0, _LazyPeriodicSyncFinder())
+
+
 @pytest.fixture(autouse=True)
 def disable_periodic_library_sync(monkeypatch):
     """Tests drive sync/update checks explicitly, without periodic jobs leaking into later tests."""
-    from yt_playlist.web import app as webapp
-
-    from yt_playlist.web.background_jobs import BackgroundJobs
-    monkeypatch.setattr(BackgroundJobs, '_sync', lambda *args, **kwargs: None)
-    monkeypatch.setattr(webapp, "BACKGROUND_WORK", False)
+    global _active_sync_monkeypatch
+    pending = False
+    for name in _SYNC_PATCH_MODULES:
+        module = sys.modules.get(name)
+        if module is not None:
+            _patch_periodic_sync_module(monkeypatch, name, module)
+        else:
+            pending = True
+    if not pending:
+        yield
+        return
+    previous = _active_sync_monkeypatch
+    _active_sync_monkeypatch = monkeypatch
+    try:
+        yield
+    finally:
+        _active_sync_monkeypatch = previous
 
 
 @pytest.fixture(scope="session")
@@ -74,6 +139,20 @@ def _pristine_current_schema():
     guards. Startup admission belongs to tests that call it themselves.
     """
     with consumer_schema() as template:
+        yield template
+
+
+@pytest.fixture(scope="session")
+def _pristine_empty_schema():
+    """Shared session-scoped empty-genre schema with revision guards."""
+    with bounded_consumer_schema(()) as template:
+        yield template
+
+
+@pytest.fixture(scope="session")
+def _pristine_empty_schema_unguarded():
+    """Shared session-scoped empty-genre schema without revision guards."""
+    with bounded_consumer_schema((), snapshot_guards=False) as template:
         yield template
 
 
@@ -170,18 +249,6 @@ def recent_growth_store(tmp_path, recent_growth_vibes):
         yield store
 
 
-@pytest.fixture(scope='session')
-def full_journey_prefix(_pristine_current_schema, vibe_menu_template):
-    from tests.prepared_fixture_support import prepared_template
-    from tests.test_growth_destinations import publish_journey_prefix
-
-    # Keep actual catalog subjects, profiles, policies and menu files. Account
-    # setup, destination publication and live readiness remain with each case.
-    with prepared_template(_pristine_current_schema,
-                           lambda source: publish_journey_prefix(source, vibe_template=vibe_menu_template)) as template:
-        yield template
-
-
 @pytest.fixture(scope="session")
 def radio_browser_template(_pristine_current_schema):
     from tests.onboarding_support import publish_personal_mix
@@ -244,12 +311,6 @@ def measured_sounds_template(_pristine_current_schema, measured_sounds_catalog_t
         yield template
 
 
-@pytest.fixture
-def measured_sounds_store(store, measured_sounds_template):
-    measured_sounds_template.restore(store)
-    return store
-
-
 @pytest.fixture(scope='session')
 def measured_home_templates(_pristine_current_schema, measured_sounds_template):
     """Prepare each ordinary consumer prefix once, after the unchanged input boundary."""
@@ -280,12 +341,6 @@ def measured_home_templates(_pristine_current_schema, measured_sounds_template):
             return templates[kind]
 
         yield prepared
-
-
-@pytest.fixture
-def measured_home_store(store, measured_home_templates):
-    measured_home_templates('backend').restore(store)
-    return store
 
 
 @pytest.fixture
@@ -329,12 +384,6 @@ def home_seed_templates(_pristine_current_schema):
 @pytest.fixture(scope="session")
 def home_seed_template(home_seed_templates):
     return home_seed_templates(4)
-
-
-@pytest.fixture
-def home_seed_inputs(store, home_seed_templates):
-    """Private eight-track inputs, before the consumer's own preparation."""
-    return home_seed_templates().restore(store)
 
 
 @pytest.fixture(scope="session")

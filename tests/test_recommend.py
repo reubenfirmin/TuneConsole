@@ -7,11 +7,6 @@ from yt_playlist.util import duration
 from yt_playlist.core.store import Store
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Recommendation checks do not construct an HTTP application."""
-
-
 def test_wheelhouse_excludes_play_recency_lane(store):
     """Wheelhouse is the taste/genre model, not play-recency: a high-play dormant track that isn't
     a deep cut or taste neighbour must NOT surface in for_you (it belongs to Comfort Listening)."""

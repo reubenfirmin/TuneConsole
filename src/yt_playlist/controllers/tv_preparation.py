@@ -1,5 +1,5 @@
 """Guarded TV preparation with explicit snapshot, publication and worker ports."""
-from threading import RLock
+from threading import Condition, RLock
 
 from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded, WorkClosing
 from yt_playlist.core.worker_coordinator import finalizer
@@ -34,20 +34,30 @@ class TVPoolPreparation:
         self.max_age, self.retry_seconds = max_age, retry_seconds
         self.complete = None
         self.lock = RLock()
+        self._running = False
+        self._ready = Condition(self.lock)
 
     def due(self, now):
-        if self.complete is None:
+        with self.lock:
+            complete = self.complete
+        if complete is None:
             return True
-        guard, pool, at, expires, requested = self.complete
+        guard, pool, at, expires, requested = complete
         return (not at <= now < expires or not 0 <= now - pool['at'] < self.max_age()
                 or requested != self.requested() or self.cached() != pool or not guard.is_current())
 
     def step(self, client, now):
+        check_cancellable_work()
         with self.lock:
-            check_cancellable_work()
+            while self._running:
+                self._ready.wait(timeout=0.05)
+                check_cancellable_work()
+            self._running = True
+        try:
             if not self.due(now):
                 return False
-            self.complete = None
+            with self.lock:
+                self.complete = None
             requested, previous = self.requested(), self.cached()
             pool = previous
             try:
@@ -72,7 +82,8 @@ class TVPoolPreparation:
                         expires = min(expires, expiry)
                     if tuning_left:
                         expires = min(expires, now + tuning_left)
-                    self.complete = snapshot, pool, now, expires, requested
+                    with self.lock:
+                        self.complete = snapshot, pool, now, expires, requested
             except (WorkBudgetExceeded, WorkClosing):
                 raise
             except Exception:
@@ -80,3 +91,7 @@ class TVPoolPreparation:
                 raise
             self.record(False, now)
             return more or requested != self.requested()
+        finally:
+            with self.lock:
+                self._running = False
+                self._ready.notify_all()

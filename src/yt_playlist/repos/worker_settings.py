@@ -1,5 +1,6 @@
 """Read and update named worker settings inside the caller's transaction."""
 from yt_playlist.core.db_revisions import setting_reads
+from yt_playlist.repos.sql import in_placeholders
 
 
 def number(conn, key):
@@ -7,7 +8,7 @@ def number(conn, key):
 
 
 def numbers(conn, *keys):
-    marks = ','.join('?' for _ in keys)
+    marks = in_placeholders(keys)
     with setting_reads(conn, keys):
         values = dict(conn.execute(f'SELECT key,value FROM settings WHERE key IN ({marks})', keys))
     return tuple(int(values[key]) for key in keys)
@@ -28,5 +29,5 @@ def save(conn, key, value):
                      (key, value))
 
 
-def increment_sql(key):
-    return f"UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='{key}'"
+def increment(conn, key):
+    conn.execute('UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key=?', (key,))

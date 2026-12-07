@@ -55,7 +55,6 @@ def test_history_cleanup_with_available_cards_keeps_library_quiet_and_writable(n
     assert page.request.post(url+'/settings/lastfm-key',form={'key':'accepted-during-history'}).status==204
     assert store.settings.get_setting('lastfm_api_key')=='accepted-during-history'
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    page.screenshot(path=f'/tmp/tuneconsole-686-history-{width}.png',full_page=True)
     store._evidence_recovery_pending = False
     expect(banner).to_be_hidden()
 
@@ -79,7 +78,6 @@ def test_cleanup_pending_after_recovery_does_not_keep_the_frontend_paused(notice
     identity = store.accounts.get_master_account().id
     capture = playback_feedback.capture(store, 'player', identity, {'kind': 'state', 'state': 'paused'}, 10)
     drain_captured_feedback(store, capture)
-    page.screenshot(path='/tmp/tuneconsole-866-retention-resumed.png', full_page=True)
 
 
 @pytest.mark.parametrize('width,text_size', [(1536, 16)])
@@ -149,7 +147,6 @@ def test_single_line_notice_with_sidebar_and_without_polling(
     expect(banner).to_have_attribute('role', 'status')
     check_notice()
     assert page.request.post(url + '/sync').status == 503
-    measured('screenshot', page.screenshot, path=f'/tmp/tuneconsole-650-active-{width}-{text_size}.png', full_page=True)
 
     if width == 1536:
         store._recommendation_retirement_pending = False
@@ -158,7 +155,6 @@ def test_single_line_notice_with_sidebar_and_without_polling(
         assert poll()['warning']
         expect(banner).to_be_hidden()
         expect(page.locator('#toasts [role="alert"]')).to_have_count(0)
-        measured('screenshot', page.screenshot, path=f'/tmp/tuneconsole-879-stalled-{width}.png', full_page=True)
         store._evidence_recovery_failed = False
 
     store._evidence_recovery_pending = False
@@ -182,7 +178,6 @@ def test_single_line_notice_with_sidebar_and_without_polling(
     measured('reload', page.reload)
     expect(banner).to_have_text(preparation)
     check_notice()
-    measured('screenshot', page.screenshot, path=f'/tmp/tuneconsole-824-preparation-{width}-{text_size}.png', full_page=True)
     page.unroute('**/static/storage-maintenance.js*')
     measured('reload', page.reload)
     preparing = False

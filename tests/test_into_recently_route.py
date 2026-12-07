@@ -17,6 +17,7 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core import schema_inspection
 from yt_playlist.core.store import Store
+from tests.web_support import make_client
 
 NOW = 1_800_000_000
 
@@ -31,18 +32,17 @@ def story_routes(monkeypatch):
 
 
 @pytest.fixture
-def empty_story_store():
-    with bounded_consumer_schema(()) as schema:
-        database = Store(':memory:')
-        try:
-            initialize_consumer(database, schema)
-            yield database
-        finally:
-            database.conn.close()
+def empty_story_store(_pristine_empty_schema):
+    database = Store(':memory:')
+    try:
+        initialize_consumer(database, _pristine_empty_schema)
+        yield database
+    finally:
+        database.conn.close()
 
 
 def _client(store):
-    return TestClient(create_app(store, lambda: FakeClient(), now_fn=lambda: NOW), base_url="http://127.0.0.1")
+    return make_client(store, lambda: FakeClient(), now=lambda: NOW)
 
 
 def _fragment_client(store):

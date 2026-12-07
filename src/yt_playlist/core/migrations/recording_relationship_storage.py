@@ -18,13 +18,6 @@ COLUMNS = {
 }
 
 
-def predecessor_statements(statements):
-    for sql in statements:
-        _, kind, name, *_ = sql.split(maxsplit=3)
-        if kind == 'TABLE' and (column := COLUMNS.get(name.strip('"'))):
-            yield sql.replace(', ' + column, '', 1)
-
-
 def install(conn, _context):
     conn.execute('''CREATE TABLE musical_works (
         id INTEGER PRIMARY KEY,

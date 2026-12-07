@@ -85,9 +85,6 @@ class HomeViews:
     def discovery_context(self, now, request=None):
         return self.commands.discovery_query(lambda: self.prepared(now, request), now)
 
-    def queue_artist_images(self, selection, now):
-        self.commands.artist_images(selection, now)
-
     def busy(self):
         return self.commands.busy()
 

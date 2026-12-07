@@ -1,5 +1,6 @@
 """Listening trend reads from exact plays and dated observations."""
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
+from yt_playlist.repos.sql import in_placeholders
 
 
 class TrendsRepo(Repo):
@@ -166,7 +167,7 @@ class TrendsRepo(Repo):
         keys = list(keys)
         if not keys:
             return {}
-        ph = ",".join("?" * len(keys))
+        ph = in_placeholders(keys)
         rows = self.conn.execute(
             f"SELECT identity_key k, MIN(title) title, MIN(artist) artist, "
             f"MIN(NULLIF(thumbnail,'')) thumb, MIN(NULLIF(album_browse_id,'')) abid "

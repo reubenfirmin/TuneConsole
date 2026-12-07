@@ -18,11 +18,6 @@ from yt_playlist.repos import collection_retention
 from yt_playlist.controllers.collection_retention import CollectionCollector
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These collector checks do not construct an HTTP application."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('rock', 'Rock'), ('jazz', 'Jazz'))) as source:

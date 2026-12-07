@@ -7,6 +7,7 @@ from yt_playlist.repos import artist_keys, catalog_keys, genre_identity
 from yt_playlist.core.artist_reconciliation import candidate
 from yt_playlist.repos.artist_reconciliation import move_image_retry, move_scan_time
 from . import discovery_candidates
+from yt_playlist.repos.sql import in_placeholders
 
 
 SUBJECTS = {'track':'recording_id','artist':'artist_id','album':'album_id'}
@@ -84,7 +85,7 @@ def store_origin(conn, fields, *, create=True):
     if existing or not create:
         return existing[0] if existing else None
     return conn.execute('INSERT INTO discovery_origins('+','.join(fields)+') VALUES ('+
-        ','.join('?' for _ in fields)+')',tuple(fields.values())).lastrowid
+        in_placeholders(fields)+')',tuple(fields.values())).lastrowid
 
 
 def retain(conn, recording_id, origin_id, video_id, last_found_at, *, first_found_at=...):

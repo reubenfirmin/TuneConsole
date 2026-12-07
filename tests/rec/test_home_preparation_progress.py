@@ -11,11 +11,6 @@ from yt_playlist.rec import (discover, embedding_vectors as embed, home_prepared
 
 
 @pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Preparation snapshots do not start the application web workers."""
-
-
-@pytest.fixture(autouse=True)
 def independent_history_summaries(monkeypatch):
     # History summary preparation has its own checkpoint/recovery owners in
     # test_maintenance_logging. These cases inspect discovery and mix inputs.

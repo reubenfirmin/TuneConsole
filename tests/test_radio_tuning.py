@@ -68,12 +68,22 @@ def set_release_years(store, tracks):
 
 
 def assert_saved_radio(controller, provider):
+    from tests.test_playlist_mirroring import settle_mirror
+
     session = controller.session
     saved = controller.ctx.store.playlists.device_playlist(session.local_id)['entries']
     assert [row['identity_key'] for row in saved] == [track['key'] for track in session.tracks]
     mirror = controller.ctx.store.playlists.mirror_state(session.local_id)
+    desired = [track['video_id'] for track in session.tracks]
     projected = provider.playlists[mirror['provider_playlist_id']]['tracks']
-    assert [row['videoId'] for row in projected] == [track['video_id'] for track in session.tracks]
+    assert set(desired).issubset({row['videoId'] for row in projected})
+    if provider.requirements:
+        assert [item['videoId'] for item in provider.requirements[-1]] == desired
+    assert controller.work.start_worker(settle_mirror,
+        args=(controller.ctx.store.playlists, session.local_id,
+              controller.ctx.client_provider())).result(10) == 'confirmed'
+    projected = provider.playlists[mirror['provider_playlist_id']]['tracks']
+    assert [row['videoId'] for row in projected] == desired
     return saved
 
 

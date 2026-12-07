@@ -16,6 +16,7 @@ from yt_playlist.repos import listening_views
 from yt_playlist.repos.rating_queries import liked_music_selection, LIKED, RATING_JOIN
 from .base import Repo, lookup_read, snapshot_read, synchronized
 from . import recommendation_publication as publication, recommendation_file_writes
+from yt_playlist.repos.sql import in_placeholders
 
 
 class RecommendationPublicationsRepo(Repo):
@@ -152,7 +153,7 @@ class RecommendationPublicationsRepo(Repo):
             result = publication.finish(self.conn, build, at)
             if retire_surfaces:
                 self.conn.execute('UPDATE recommendation_generation_surfaces SET selected=0 WHERE selected=1 AND surface IN (' +
-                                  ','.join('?' for _ in retire_surfaces) + ')', tuple(retire_surfaces))
+                                  in_placeholders(retire_surfaces) + ')', tuple(retire_surfaces))
             return result
 
     @finalizer
@@ -262,7 +263,7 @@ class RecommendationPublicationsRepo(Repo):
         rows = recommendation_pool_membership.page(self.conn, pool['id'], after=after, limit=limit,
                                                    band=band, genres=genres, group_key=group_key)
         if rows:
-            marks = ','.join('?' for _ in rows)
+            marks = in_placeholders(rows)
             keys = dict(self.conn.execute(f'SELECT id,identity_key FROM recordings WHERE id IN ({marks})',
                                           [row['recording_id'] for row in rows]))
             rows = [{**row, 'key': keys[row['recording_id']]} for row in rows]
@@ -494,7 +495,7 @@ class RecommendationPublicationsRepo(Repo):
         pool = self.pool(surface, mode_key, purpose, generation=generation)
         if pool is None or not keys:
             return {}
-        marks = ','.join('?' for _ in keys)
+        marks = in_placeholders(keys)
         return {row['key']: dict(row) for row in self.conn.execute(
             'SELECT r.identity_key AS key,c.rank,c.score FROM recordings r '
             'JOIN recommendation_candidates c ON c.recording_id=r.id '
@@ -721,7 +722,7 @@ class RecommendationPublicationsRepo(Repo):
         videos = tuple(dict.fromkeys(videos))
         if not videos:
             return {}
-        placeholders = ','.join('?' for _ in videos)
+        placeholders = in_placeholders(videos)
         rows = self._candidate_details('t.duration_s AS duration,t.orig_title,t.artist_browse_id',
                                       f'WHERE t.video_id IN ({placeholders})', videos)
         return {row['video_id']: dict(row) for row in rows}
@@ -772,7 +773,7 @@ class RecommendationPublicationsRepo(Repo):
             families = []
             for values, predicate in ((include, 'IN'), (avoid, 'NOT IN')):
                 if values:
-                    families.append(f'm.mode_key {predicate} ({",".join("?" for _ in values)})')
+                    families.append(f'm.mode_key {predicate} ({in_placeholders(values)})')
                     params.extend(sorted(values))
             modes = "AND (m.mode_key='' OR (" + ' AND '.join(families) + '))'
             rank = ''
@@ -809,7 +810,7 @@ class RecommendationPublicationsRepo(Repo):
             pool = self.pool(surface, mode, purpose, generation=generation) if generation is not None else None
             rows = []
             if pool and keys:
-                marks = ','.join('?' for _ in keys)
+                marks = in_placeholders(keys)
                 rows = [dict(row) for row in self.conn.execute(
                     'SELECT r.identity_key AS key,c.recording_id,c.rank,c.score FROM recommendation_candidates c '
                     'JOIN recordings r ON r.id=c.recording_id '

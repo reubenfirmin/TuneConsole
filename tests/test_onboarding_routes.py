@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from yt_playlist.core.store import Store
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
+from tests.web_support import account_client
 
 
 pytestmark = pytest.mark.usefixtures(
@@ -44,11 +45,8 @@ def client_lifecycle(request, monkeypatch):
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    fake = FakeClient()
-    return fake, TestClient(create_app(store, lambda: {iid: fake}, now_fn=lambda: 1000.0,
-                                       background_work=False),
-                            base_url="http://127.0.0.1")
+    client, _, fake = account_client(store, now=1000.0, background_work=False)
+    return fake, client
 
 
 def _synced_thin(store):

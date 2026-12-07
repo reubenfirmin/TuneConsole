@@ -278,9 +278,6 @@ class Artists:
         identity = self.resolve(value)
         return artist_policy.token(identity) if identity is not None else None
 
-    def public_key(self, value):
-        return self.public_keys([value])[value]
-
     def public_keys(self, values):
         resolved = self.resolve_many(values)
         identities = {identity for identity in resolved.values() if identity is not None}
@@ -288,9 +285,6 @@ class Artists:
         keys = artist_policy.public_keys(names, aliases)
         return {value: keys.get(identity, artist_policy.token(identity)) if identity is not None else value
                 for value, identity in resolved.items()}
-
-    def name_keys(self):
-        return self.public_keys(self.repository.names())
 
     def album_credits(self, browse_id):
         return self.repository.album_credits(browse_id)
@@ -314,6 +308,9 @@ class Artists:
 
     def provider_identity(self, browse):
         return self.repository.provider_id('youtube', browse)
+
+    def video_credits_many(self, video_ids):
+        return self.repository.video_credits_many(video_ids)
 
     def navigation(self, *, name='', identity=None, browse=None, video=None, album=None, credits=(), stored=None):
         """Use the credited subject, never a provider search for a display name."""

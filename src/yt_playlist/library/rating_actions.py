@@ -166,7 +166,13 @@ def deliver(store, clients, *, mirror=None, limit=8):
                             and video in candidate['body']['data']['videos']
                             for candidate in queue.file.rows(kind='recording_rating'))
                 if mirror is not None and not newer:
-                    mirror(video, data['status'], account, data.get('advance', False))
+                    context = data.get('playback')
+                    same_playback = (isinstance(context, dict) and context.get('account_id') == account
+                                     and context.get('video_id') == video)
+                    playlist = context.get('playlist') if same_playback else None
+                    queue_index = context.get('queue_index') if same_playback else None
+                    mirror(video, data['status'], account, data.get('advance', False),
+                           playlist=playlist, queue_index=queue_index)
         except Exception:
             logger.warning('Rating delivery retained: capture=%s', row['capture_id'], exc_info=True)
             continue

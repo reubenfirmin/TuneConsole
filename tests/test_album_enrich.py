@@ -95,3 +95,68 @@ def test_album_folds_in_on_demand_when_saved(store):
     assert store.charts.album_tracks_detail("BID") == []        # not folded in yet
     c.get("/album?browse=BID")                            # opening it folds the saved album's tracks in
     assert any(t["video_id"] == "v1" for t in store.charts.album_tracks_detail("BID"))
+
+
+def test_enrich_done_event_preserves_outstanding_conflicts_for_album_and_playlist(store, monkeypatch):
+    import json
+    import subprocess
+    from pathlib import Path
+
+    iid = store.accounts.upsert_account("main", None, True)
+    _fold_album(store, bid="BID_C", n=2)
+    entries = [t["track_id"] for t in store.charts.album_tracks_detail("BID_C")]
+    pl_id = store.playlists.upsert_playlist(iid, "PL_C", "Conflict Mix", 2, "h1", 1.0)
+    store.playlists.set_playlist_tracks(pl_id, entries)
+    store.enrichment.upsert_conflict(entries[0], "year", [
+        {"provider": "musicbrainz", "value": "1997"},
+        {"provider": "lastfm", "value": "2001"},
+    ])
+
+    def fake_waterfall(_store, pending, _config, on_progress):
+        on_progress({"type": "done", "text": f"Checked {len(pending)} track(s).",
+                     "total": len(pending), "remaining": 0, "conflicts": 0})
+        return [t["id"] for t in pending]
+
+    monkeypatch.setattr(waterfall, "run_waterfall", fake_waterfall)
+    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0, background_work=False)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        for url in ("/album/BID_C/enrich", f"/playlist/{pl_id}/enrich"):
+            started = client.post(url)
+            assert started.status_code == 200
+            assert app.state.ctx.work.wait(5)
+            job_id = started.json()["job_id"]
+            stream = client.get(f"/playlist/enrich/events/{job_id}")
+            assert stream.status_code == 200
+            events = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
+            done_event = next(ev for ev in events if ev["type"] == "done")
+            assert done_event["conflicts"] == 0
+            assert done_event["outstanding_conflicts"] == 1
+            assert done_event["text"] == "Checked 2 songs."
+
+    # Verify enrichment-panel.js keeps conflictCount at outstanding_conflicts on done
+    panel_js = Path(__file__).resolve().parents[1] / "src/yt_playlist/web/static/enrichment-panel.js"
+    script = f"""
+const fs = require('fs');
+const vm = require('vm');
+let listeners = {{}};
+class FakeEventSource {{
+  constructor(url) {{ this.url = url; FakeEventSource.last = this; }}
+  close() {{}}
+}}
+const ctx = {{
+  EventSource: FakeEventSource,
+  CustomEvent: class {{ constructor(t, d) {{ this.type = t; this.detail = d; }} }},
+  document: {{ body: {{ dispatchEvent() {{}} }}, querySelector() {{ return null; }} }},
+  setTimeout, clearTimeout, console, Number, Math, JSON,
+}};
+vm.runInNewContext(fs.readFileSync({json.dumps(str(panel_js))}, 'utf8'), ctx);
+const panel = ctx.enrichPanel(0, 0, '', '/album/BID_C', 1);
+panel.listen(1, 'waterfall');
+FakeEventSource.last.onmessage({{ data: JSON.stringify({{ type: 'done', total: 2, remaining: 0, conflicts: 0, outstanding_conflicts: 1 }}) }});
+if (panel.conflictCount !== 1) throw new Error('Expected conflictCount=1, got ' + panel.conflictCount);
+if (panel.status !== 'Checked 2 songs.') throw new Error('Unexpected status: ' + panel.status);
+FakeEventSource.last.onmessage({{ data: JSON.stringify({{ type: 'done', total: 2, remaining: 0, conflicts: 0, outstanding_conflicts: 0 }}) }});
+if (panel.conflictCount !== 0) throw new Error('Expected conflictCount=0 after resolution, got ' + panel.conflictCount);
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr + proc.stdout

@@ -4,12 +4,12 @@ from yt_playlist.rec import actions
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.home_fixture_support import returning_listener
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    return iid, TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000.0),
-                           base_url="http://127.0.0.1")
+    client, iid, _ = account_client(store, now=1000.0)
+    return iid, client
 
 
 def test_no_alerts_when_nothing_to_do(store):

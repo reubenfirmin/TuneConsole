@@ -14,7 +14,7 @@ from copy import deepcopy
 from uuid import UUID
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.util import net
 
 API = 'https://query.wikidata.org/sparql'
@@ -30,40 +30,14 @@ def entity_id(value):
     return value if re.fullmatch(r'Q[1-9][0-9]*', value) else None
 
 
-class WikidataIAO:
+class WikidataIAO(BaseIAO):
+    provider_name = 'wikidata'
+    min_interval = 1.0
+    cache_size = CACHE_SIZE
     configured = True
 
-    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic, open_fn=None, pacer=None):
-        self.now, self.monotonic, self.open = now_fn, monotonic_fn, open_fn
-        self.pacer = pacer or RateLimiter(1)
-        self._lock = threading.RLock()
-        self._scope = ContextVar('wikidata_access_scope', default=None)
-        self._availability = Availability()
-        self._cache, self._waits = OrderedDict(), OrderedDict()
-        self._failures = 0
-
-    @contextmanager
-    def context(self, state=None):
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
-
-    def availability(self):
-        with self._lock:
-            state = self._scope.get()
-            saved = state.integration_cooldown('wikidata') if state else None
-            if saved and saved['retry_at'] > self._availability.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return self._availability
-
-    @staticmethod
-    def _deferred(wait, *, outage=True):
-        error = IntegrationUnavailable('wikidata', wait.error, wait.retry_at, outage=outage)
-        net.record_probe_failure(error)
-        return error
+    def _deferred(self, wait, *, outage=True):
+        return self._unavailable_error(wait, outage=outage, record=net.record_probe_failure)
 
     def genres(self, kind, mbid, *, entity=None):
         """Return native bindings for one MB identity, optionally narrowed by an exact link."""
@@ -92,16 +66,27 @@ class WikidataIAO:
             if cached and self.monotonic() < cached[1]:
                 self._cache.move_to_end(key)
                 return deepcopy(cached[0])
+        with self._inflight.key(key):
+            with self._lock:
+                cached = self._cache.get(key)
+                if cached and self.monotonic() < cached[1]:
+                    self._cache.move_to_end(key)
+                    return deepcopy(cached[0])
+                key_wait = self._waits.get(key, Availability())
             admitted = self.availability()
-            wait, outage = max(((admitted, True), (self._waits.get(key, Availability()), False)),
+            wait, outage = max(((admitted, True), (key_wait, False)),
                                key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
                 raise self._deferred(wait, outage=outage)
             self.pacer.wait()
             check_cancellable_work()
             admitted = self.availability()
-            if not admitted.ready(self.now()):
-                raise self._deferred(admitted)
+            with self._lock:
+                key_wait = self._waits.get(key, Availability())
+            wait, outage = max(((admitted, True), (key_wait, False)),
+                               key=lambda item: item[0].retry_at)
+            if not wait.ready(self.now()):
+                raise self._deferred(wait, outage=outage)
             request = urllib.request.Request(API + '?' + urllib.parse.urlencode(
                 {'query': query, 'format': 'json', 'timeout': TIMEOUT_S * 1000}), headers={
                     'User-Agent': USER_AGENT, 'Accept': 'application/sparql-results+json',
@@ -126,28 +111,21 @@ class WikidataIAO:
                     exc.close()
                 now = self.now()
                 outage = net.provider_outage(exc)
-                message = ('Wikidata HTTP ' + str(exc.code) if isinstance(exc, urllib.error.HTTPError)
-                           else 'Wikidata ' + type(exc).__name__)
+                message = self._http_message('Wikidata', exc)
                 if outage:
-                    self._failures += 1
-                    retry_at = max(now + min(3600, 30 * 2 ** min(self._failures - 1, 7)),
-                                   net.retry_after(exc, now))
-                    if state:
-                        retry_at = state.defer_integration('wikidata', now=now,
-                            retry_after=retry_at, error=message)['retry_at']
-                    self._availability = Availability(retry_at, message)
+                    retry_at = self._handle_outage(net.retry_after(exc, now), message, now=now, state=state)
                 else:
                     retry_at = now + 30
-                    self._waits[key] = Availability(retry_at, message)
-                    while len(self._waits) > CACHE_SIZE:
-                        self._waits.popitem(last=False)
+                    self._record_wait(key, Availability(retry_at, message), limit=CACHE_SIZE)
                 raise self._deferred(Availability(retry_at, message), outage=outage) from exc
-            self._failures = 0
-            self._availability = Availability()
-            self._waits.pop(key, None)
             if state:
                 state.clear_integration_cooldown('wikidata', admitted.retry_at)
-            self._cache[key] = (deepcopy(rows), self.monotonic() + (86400 if rows else 3600))
-            while len(self._cache) > CACHE_SIZE:
-                self._cache.popitem(last=False)
+            cached_value = deepcopy(rows)
+            with self._lock:
+                self._failures = 0
+                self._availability = Availability()
+                self._waits.pop(key, None)
+                self._cache[key] = (cached_value, self.monotonic() + (86400 if rows else 3600))
+                while len(self._cache) > CACHE_SIZE:
+                    self._cache.popitem(last=False)
             return rows

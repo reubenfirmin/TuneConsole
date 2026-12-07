@@ -10,6 +10,7 @@ from yt_playlist.library.playlist_deletion import run_playlist_delete
 from tests.conftest import FakeClient, _track
 from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
+from tests.web_support import make_client
 
 
 class _StubBridge:
@@ -25,8 +26,7 @@ class _StubBridge:
 
 
 def _client(store, provider, bridge):
-    app = create_app(store, provider, now_fn=lambda: 1.0, bridge=bridge)
-    return TestClient(app, base_url="http://127.0.0.1")
+    return make_client(store, provider, bridge=bridge)
 
 
 def _seed_three(store):

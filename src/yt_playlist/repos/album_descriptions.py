@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from yt_playlist.repos import paid_description_access
 from yt_playlist.repos import album_catalog as albums
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
+from yt_playlist.repos.sql import in_placeholders
 
 
 REQUEST_COLUMNS = (
@@ -34,7 +35,7 @@ class AlbumDescriptionsRepo(Repo):
             'SELECT COUNT(DISTINCT album_id) FROM album_description_requests WHERE status=?',
             (completed_status,)).fetchone()[0]
         pending = self.conn.execute('SELECT 1 FROM album_description_requests WHERE status IN ('
-            + ','.join('?' for _ in pending_states) + ') LIMIT 1', pending_states).fetchone() is not None
+            + in_placeholders(pending_states) + ') LIMIT 1', pending_states).fetchone() is not None
         return completed, pending
 
     @lookup_read
@@ -105,7 +106,7 @@ class AlbumDescriptionsRepo(Repo):
     @lookup_read
     def active_request(self, states):
         cursor = self.conn.execute('SELECT id,status,lease_until FROM album_description_requests WHERE status IN ('
-                                  + ','.join('?' for _ in states) + ') LIMIT 1', states)
+                                  + in_placeholders(states) + ') LIMIT 1', states)
         row = cursor.fetchone()
         return dict(zip(('id', 'status', 'lease_until'), row)) if row else None
 

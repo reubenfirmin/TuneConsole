@@ -38,12 +38,20 @@ def radio_navigation(state, artists):
     """Attach exact credits to the bounded, currently proposed Radio songs."""
     if not state.get('directions'):
         return state
+    batch_credits = getattr(artists, 'video_credits_many', None)
+    videos = [value.get('video_id') or value.get('videoId')
+              for branch in state['directions'] for value in branch['tracks']
+              if value.get('artist_credits') is None and (value.get('video_id') or value.get('videoId'))]
+    credits_by_video = batch_credits(videos) if (batch_credits and videos) else None
     links, cache = navigation(artists), {}
 
     def song(value):
-        key = value.get('video_id'), value.get('artist')
+        vid = value.get('video_id') or value.get('videoId')
+        key = vid, value.get('artist')
         if key not in cache:
-            cache[key] = links({}, value)
+            subject = (value if credits_by_video is None or value.get('artist_credits') is not None or not vid
+                       else {**value, 'artist_credits': credits_by_video.get(vid, [])})
+            cache[key] = links({}, subject)
         return {**value, 'artist_links': cache[key]}
 
     return {**state, 'directions': [{**branch, 'tracks': [song(value) for value in branch['tracks']]}

@@ -31,11 +31,6 @@ from yt_playlist.rec import candidate_refresh, embedding_training as embed, home
 from yt_playlist.util import genre_map
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These checks build their own router without the application lifespan."""
-
-
 @pytest.fixture(scope='module')
 def candidate_schema():
     with bounded_consumer_schema((('house', 'House'), ('techno', 'Techno'),

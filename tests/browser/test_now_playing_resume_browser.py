@@ -180,7 +180,6 @@ def test_now_playing_resumes_idle_radio_episode(installed_bridge, failed_resume)
                }''')})
         expect(page.locator(
             f'.radio-history .srow[aria-current="true"][data-vid="{videos[target]}"]')).to_be_visible()
-        page.screenshot(path=f'/tmp/tuneconsole-1897-radio-{target}.png')
     finally:
         page.close()
         music.close()

@@ -55,7 +55,7 @@ const context = vm.createContext({window, document, navigator:{mediaSession:{met
   setTimeout() {}, clearTimeout() {}, console:{log() {}, warn() {}},
 });
 const flush = () => { while (queued.length) {const data=queued.shift();
-  for (const fn of handlers) fn({source:window,data});} };
+  for (const fn of handlers) fn({source:window,origin:'https://music.youtube.com',data});} };
 const content = fs.readFileSync('extension/content.js','utf8');
 const main = fs.readFileSync('extension/nowplaying_main.js','utf8');
 vm.runInContext(scenario === 'newer_receiver'

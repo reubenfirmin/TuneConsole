@@ -1,6 +1,7 @@
 """Bounded calendar evidence queries and prepared day updates."""
 from yt_playlist.repos import listening_calendar_storage as listening_calendar
 from yt_playlist.repos.base import Repo, snapshot_read, synchronized
+from yt_playlist.repos.sql import in_placeholders
 
 
 class ListeningCalendarRepo(Repo):
@@ -17,7 +18,7 @@ class ListeningCalendarRepo(Repo):
     def recording_scopes(self, recordings):
         if not recordings:
             return []
-        marks = ','.join('?' for _ in recordings)
+        marks = in_placeholders(recordings)
         return [dict(row) for row in self.conn.execute(
             'SELECT o.account_id,o.identity_key,o.source_day,o.timezone FROM listening_observation_subjects o '
             'JOIN accounts c ON c.id=o.account_id '

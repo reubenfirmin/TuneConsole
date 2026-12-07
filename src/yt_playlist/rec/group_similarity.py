@@ -17,6 +17,9 @@ from yt_playlist.util import genre_catalog, genre_map
 POLICY = 'musical-neighbors-2/' + musical_profiles.VERSION
 DIMENSIONS = musical_profiles.DIMENSIONS
 CHANNELS = musical_profiles.CHANNELS
+_DIMENSION_INDEX = {name: idx for idx, name in enumerate(DIMENSIONS)}
+_TEMPO_INDEX = _DIMENSION_INDEX['tempo']
+_CHANNEL_INDICES = tuple(tuple(_DIMENSION_INDEX[name] for name in channel) for channel in CHANNELS)
 AUDIO_ONLY_SUPPORT = 3.
 MAX_LIKENESS_RELATIONS = 64
 
@@ -33,8 +36,8 @@ class Recording:
 
     @property
     def known(self):
-        return bool(self.genre or sum(max(self.support[DIMENSIONS.index(name)] for name in channel)
-                                     for channel in CHANNELS) >= AUDIO_ONLY_SUPPORT)
+        return bool(self.genre or sum(max(self.support[index] for index in channel)
+                                     for channel in _CHANNEL_INDICES) >= AUDIO_ONLY_SUPPORT)
 
 
 @dataclass(frozen=True)
@@ -73,40 +76,65 @@ def likeness_recording(sound, *, artist=None, albums=(), playlists=(), vibe_fits
 
 def _sound_likeness(left, right):
     """One vote per correlated musical channel, with half-time tempo tolerance."""
+    left_values, left_support = left.values, left.support
+    right_values, right_support = right.values, right.support
     weighted, total = 0., 0.
-    for channel in CHANNELS:
-        observations = []
-        for name in channel:
-            index = DIMENSIONS.index(name)
-            support = min(left.support[index], right.support[index])
+    for indices in _CHANNEL_INDICES:
+        max_support = 0.
+        support_sum = 0.
+        score_sum = 0.
+        for index in indices:
+            s_l = left_support[index]
+            s_r = right_support[index]
+            support = s_l if s_l < s_r else s_r
             if support <= 0:
                 continue
-            if name == 'tempo':
-                a, b = 30 + 270 * left.values[index], 30 + 270 * right.values[index]
+            if index == _TEMPO_INDEX:
+                a, b = 30 + 270 * left_values[index], 30 + 270 * right_values[index]
                 ratio = abs(math.log2(a / b))
                 gap = min(ratio, abs(ratio - 1), abs(ratio - 2))
             else:
-                gap = abs(left.values[index] - right.values[index])
-            observations.append((max(0., 1 - 2 * min(1., gap)), support))
-        if observations:
-            weight = max(support for _score, support in observations)
-            score = sum(score * support for score, support in observations) / sum(support for _score, support in observations)
-            weighted += score * weight
-            total += weight
+                gap = abs(left_values[index] - right_values[index])
+            obs = 1. - 2. * (1. if gap > 1. else gap)
+            if obs > 0.:
+                score_sum += obs * support
+            support_sum += support
+            if support > max_support:
+                max_support = support
+        if support_sum:
+            weighted += (score_sum / support_sum) * max_support
+            total += max_support
     return (weighted / total, total) if total else (0., 0.)
 
 
 def _vibe_likeness(left, right):
-    a, b = dict((name, (score, support)) for name, score, support in left), dict(
-        (name, (score, support)) for name, score, support in right)
-    shared = sorted(a.keys() & b.keys())
-    if not shared:
+    if not left or not right:
+        return 0., 0.
+    # measured_vibes tuples are sorted by name; merge without allocating dicts.
+    i = j = 0
+    len_l, len_r = len(left), len(right)
+    weighted = weight_sum = max_weight = 0.
+    while i < len_l and j < len_r:
+        name_l, score_l, sup_l = left[i]
+        name_r, score_r, sup_r = right[j]
+        if name_l == name_r:
+            weight = sup_l if sup_l < sup_r else sup_r
+            score = score_l if score_l < score_r else score_r
+            weighted += score * weight
+            weight_sum += weight
+            if weight > max_weight:
+                max_weight = weight
+            i += 1
+            j += 1
+        elif name_l < name_r:
+            i += 1
+        else:
+            j += 1
+    if not weight_sum:
         return 0., 0.
     # Both recordings fitting a Vibe is positive evidence. Two equally low fits
     # do not assert that they sound alike.
-    weights = [min(a[name][1], b[name][1]) for name in shared]
-    return (sum(min(a[name][0], b[name][0]) * weight for name, weight in zip(shared, weights))
-            / sum(weights), max(weights))
+    return weighted / weight_sum, max_weight
 
 
 def likeness_pair(left, right):
@@ -166,7 +194,8 @@ def likeness_pairs(recordings, row, others):
     """Score an admitted candidate batch; neighbor retrieval owns its bound."""
     if len(others) > 512:
         raise ValueError('Likeness pair batch exceeds 512 candidates')
-    return [likeness_pair(recordings[row], recordings[other]) for other in others]
+    left = recordings[row]
+    return [likeness_pair(left, recordings[other]) for other in others]
 
 
 def recording(key, features, profile=None, *, genre_axes=None):
@@ -213,14 +242,13 @@ class Similarity:
         others = np.asarray(others, dtype=int)
         shared = np.minimum(self.support[row], self.support[others])
         gap = np.abs(self.values[row] - self.values[others])
-        tempo = DIMENSIONS.index('tempo')
+        tempo = _TEMPO_INDEX
         a, b = 30 + 270 * self.values[row, tempo], 30 + 270 * self.values[others, tempo]
         # 70 and 140 BPM can describe the same pulse. Do not claim a precise tempo distinction.
         ratio = np.abs(np.log2(a / b))
         gap[:, tempo] = np.minimum.reduce([ratio, np.abs(ratio - 1), np.abs(ratio - 2)])
         scores, weights = [], []
-        for channel in CHANNELS:
-            indices = [DIMENSIONS.index(name) for name in channel]
+        for indices in _CHANNEL_INDICES:
             w = shared[:, indices]
             total = w.sum(axis=1)
             scores.append(((1 - np.minimum(1, gap[:, indices] * 2)) * w).sum(axis=1)

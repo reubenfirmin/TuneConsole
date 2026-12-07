@@ -11,6 +11,7 @@ from yt_playlist.repos.catalog_query import (
 from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.util.years import decade as _decade
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 class RecQueryRepo(Repo):
@@ -28,7 +29,7 @@ class RecQueryRepo(Repo):
         keys = list(keys)
         if not keys:
             return {}
-        qs = ",".join("?" * len(keys))
+        qs = in_placeholders(keys)
         return {r["identity_key"]: r["genre"] for r in self.conn.execute(
             f"SELECT identity_key, genre FROM catalog_tracks WHERE identity_key IN ({qs}) AND genre<>''", keys)}
 
@@ -38,7 +39,7 @@ class RecQueryRepo(Repo):
         keys = list(keys)
         if not keys:
             return {}
-        qs = ",".join("?" * len(keys))
+        qs = in_placeholders(keys)
         out = {}
         for r in self.conn.execute(
             f"SELECT identity_key k, MIN(mb_year) y FROM catalog_tracks "
@@ -54,7 +55,7 @@ class RecQueryRepo(Repo):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}, {}
-        marks = ','.join('?' for _ in keys)
+        marks = in_placeholders(keys)
         genres, years = {}, {}
         for key, genre, year in self.conn.execute(
                 f'SELECT identity_key,genre,mb_year FROM catalog_tracks WHERE identity_key IN ({marks})', keys):
@@ -83,7 +84,7 @@ class RecQueryRepo(Repo):
         keys = list(keys)
         if not keys:
             return {}
-        qs = ",".join("?" * len(keys))
+        qs = in_placeholders(keys)
         return {r["identity_key"]: r["artist"] for r in self.conn.execute(
             f"SELECT identity_key, MIN(artist) artist FROM catalog_tracks "
             f"WHERE identity_key IN ({qs}) AND artist<>'' GROUP BY identity_key", keys)}
@@ -95,7 +96,7 @@ class RecQueryRepo(Repo):
         keys = list(keys)
         if not keys:
             return {}
-        qs = ",".join("?" * len(keys))
+        qs = in_placeholders(keys)
         return {r["identity_key"]: r["p"] for r in self.conn.execute(
             f"SELECT identity_key, MAX(popularity) p FROM ({LIBRARY_TRACKS_SQL}) "
             f"WHERE identity_key IN ({qs}) AND popularity IS NOT NULL GROUP BY identity_key", keys)}
@@ -146,7 +147,7 @@ class RecQueryRepo(Repo):
         if not artist_ids:
             return []
         wanted = sorted(set(artist_ids))
-        slots = ','.join('?' for _ in wanted)
+        slots = in_placeholders(wanted)
         # Scope through the credit index once. The same candidate query admits
         # registered files and YouTube sources; neither gets an extra candidate pass.
         rows = self.conn.execute(f'''
@@ -193,7 +194,7 @@ class RecQueryRepo(Repo):
         keys = list(dict.fromkeys(keys))
         if not keys:
             return {}
-        qs = ",".join("?" * len(keys))
+        qs = in_placeholders(keys)
         audio = ", ".join(f"MIN({c}) AS {c}" for c in self.AUDIO_COLS)
         return {r["identity_key"]: {
             "genre": r["genre"], "year": r["year"],
@@ -237,7 +238,7 @@ class RecQueryRepo(Repo):
             return {}
         if include_local:
             return self.group_candidates(keys)
-        placeholders = ','.join('?' for _ in keys)
+        placeholders = in_placeholders(keys)
         library = recording_library.TRACKS_SQL
         eligible = f'SELECT * FROM ({library}) WHERE identity_key IN ({placeholders})'
         rows = self.conn.execute(
@@ -256,7 +257,7 @@ class RecQueryRepo(Repo):
                 return {}
         parameters, where = [], []
         if keys is not None:
-            where.append('identity_key IN (' + ','.join('?' for _ in keys) + ')')
+            where.append('identity_key IN (' + in_placeholders(keys) + ')')
             parameters.extend(keys)
         if maximum_duration is not None:
             where.append('(duration_s IS NULL OR duration_s<=?)')
@@ -283,7 +284,7 @@ class RecQueryRepo(Repo):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        placeholders = ','.join('?' for _ in keys)
+        placeholders = in_placeholders(keys)
         library = recording_library.library_playback_sources_sql()
         rows = self.conn.execute(
             'SELECT t.identity_key,t.title,t.artist,t.album,t.video_id,t.local_id,t.thumbnail,t.genre,t.duration_s,'
@@ -307,9 +308,8 @@ class RecQueryRepo(Repo):
         """Query only the genre labels selected by the caller."""
         genres = list(dict.fromkeys(genres))
         out = set()
-        for offset in range(0, len(genres), 400):
-            page = genres[offset:offset + 400]
-            qs = ','.join('?' for _ in page)
+        for page in chunked(genres):
+            qs = in_placeholders(page)
             out.update(row[0] for row in self.conn.execute(
                 f'SELECT DISTINCT identity_key FROM ({LIBRARY_TRACKS_SQL}) WHERE genre IN ({qs})', page))
         return out

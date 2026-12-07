@@ -16,12 +16,6 @@ import pytest
 import local_test_workers as workers
 
 
-@pytest.fixture
-def disable_periodic_library_sync():
-    # These plugin checks construct their own isolated child lifecycles.
-    pass
-
-
 def config_for(tmp_path, args=("tests",), **options):
     return SimpleNamespace(
         rootpath=tmp_path, args=list(args),

@@ -218,9 +218,9 @@ def build(ctx, *, observations=None) -> APIRouter:
             if not result.get("ok"):
                 logger.warning("skip dispatch failed: video=%s reason=%s", video_id, result.get("error"))
             return result
-        except Exception as exc:
+        except Exception:
             logger.warning("skip failed: video=%s", video_id, exc_info=True)
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False}
 
     @router.post('/now-playing/seek')
     async def now_playing_seek(videoId: str, position: float):
@@ -296,6 +296,7 @@ def build(ctx, *, observations=None) -> APIRouter:
             conn_id = bridge.connect(send, loop)
         ping_task = asyncio.create_task(keepalive())
         store = getattr(ctx, "store", None)
+        last_duration = None
         try:
             observations.connection()
             logger.info("extension bridge connected")
@@ -401,8 +402,12 @@ def build(ctx, *, observations=None) -> APIRouter:
                     if bridge.now_playing is not None:
                         bridge.now_playing_seen_at = time.monotonic()
                     if msg.get("videoId") or msg.get("title"):
-                        if (bridge.now_playing or {}).get('duration_verified') and store is not None:
-                            observations.receive('duration', msg, getattr(ctx, 'now_fn', time.time)())
+                        snapshot = bridge.now_playing or {}
+                        if snapshot.get('duration_verified') and store is not None:
+                            duration_key = (snapshot.get('video_id') or msg.get('videoId'), snapshot.get('duration'))
+                            if duration_key != last_duration:
+                                last_duration = duration_key
+                                observations.receive('duration', msg, getattr(ctx, 'now_fn', time.time)())
                     continue
                 if kind == "play":
                     bridge.observe_player(_now_playing_snapshot(msg))

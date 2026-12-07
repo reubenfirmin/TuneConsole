@@ -58,7 +58,7 @@ def test_report_files_are_durable_before_sql_publication(proposals):
     calls = []
     proposals.files.publish_reserved.side_effect = lambda identity, encoded, **kwargs: (calls.append('file') or ('report', *kwargs['expected']))
     proposals.report_repository.publish.side_effect = lambda *args, **kwargs: calls.append('sql')
-    proposals.put_proposals('listening_choices', {'at': 10, 'detail': 'é' * 70000}, 11)
+    proposals.put_proposals('listening_choices', {'at': 10, 'detail': 'é' * 600000}, 11)
     assert len(calls) > 2
     assert calls[-1] == 'sql' and set(calls[:-1]) == {'file'}
     assert proposals.report_repository.publish.call_args.kwargs['file_ids'] == list(range(1, len(calls)))

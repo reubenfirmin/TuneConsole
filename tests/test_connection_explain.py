@@ -14,21 +14,18 @@ from tests.repository_mock_support import no_database
 
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 
 from yt_playlist.rec import embed
 from yt_playlist.rec.cluster_explain import connection_reasons
 from yt_playlist.repos.cluster_evidence import ConnectionEvidence, PlaylistNeighbor
 from yt_playlist.util.matching import identity_key
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.web_consumer_support import install_routes, route_schema, route_store
+from tests.web_support import account_client
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0)
-    return TestClient(app, base_url="http://127.0.0.1"), iid
+    return account_client(store)[:2]
 
 
 def _unit(deg):

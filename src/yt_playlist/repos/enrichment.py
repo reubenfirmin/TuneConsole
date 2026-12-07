@@ -7,7 +7,11 @@ from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import genre_classifications
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos import metadata_file_writes
+from yt_playlist.core.enrichment_contract import FIELD_COLUMN
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
+from yt_playlist.repos.sql import in_placeholders
+
+_ALLOWED_RESOLUTION_COLUMNS = frozenset(spec[0] for spec in FIELD_COLUMN.values())
 
 class EnrichmentRepo(Repo):
     @snapshot_read
@@ -122,7 +126,7 @@ class EnrichmentRepo(Repo):
             'SELECT s.provider,p.metadata_provider_id provider_id,s.at FROM enrichment_provider_state s '
             'JOIN enrichment_provider_config p ON p.provider=s.provider AND p.metadata_provider_id IS NOT NULL '
             "WHERE s.recording_id=? AND s.status<>'queued' "
-            f'AND s.provider IN ({",".join("?" for _ in providers)})', (recording_id, *providers))}
+            f'AND s.provider IN ({in_placeholders(providers)})', (recording_id, *providers))}
 
     @synchronized
     def reserve_conflict_identity(self):
@@ -161,6 +165,8 @@ class EnrichmentRepo(Repo):
 
     @snapshot_read
     def resolution_inputs(self, track_id, field, *, column):
+        if column not in _ALLOWED_RESOLUTION_COLUMNS:
+            raise ValueError(f'Invalid enrichment resolution column: {column}')
         row = self.conn.execute(
             f"SELECT c.candidates, t.{column} current_value FROM enrichment_conflict c "
             "JOIN catalog_tracks t ON t.id=c.track_id WHERE c.track_id=? AND c.field=?",

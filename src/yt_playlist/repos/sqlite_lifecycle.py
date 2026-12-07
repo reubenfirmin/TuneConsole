@@ -10,8 +10,20 @@ def enable_foreign_keys(conn):
     conn.execute('PRAGMA foreign_keys = ON')
 
 
+def configure_connection_pragmas(conn, *, file_backed=False, read_only=False):
+    if not read_only:
+        enable_foreign_keys(conn)
+    conn.execute('PRAGMA temp_store=MEMORY')
+    conn.execute('PRAGMA cache_size=-16384')
+    if file_backed:
+        conn.execute('PRAGMA mmap_size=268435456')
+
+
 def enable_wal(conn):
-    return conn.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() == 'wal'
+    wal = conn.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() == 'wal'
+    if wal and conn.execute('PRAGMA synchronous').fetchone()[0] != 0:
+        conn.execute('PRAGMA synchronous=NORMAL')
+    return wal
 
 
 def enable_incremental_auto_vacuum(conn):
@@ -49,7 +61,7 @@ def incremental_vacuum(conn, *, pages=256):
     if before <= 0:
         return {'reclaimed': 0, 'remaining': 0, 'pending': False}
     batch = max(1, int(pages))
-    conn.execute(f'PRAGMA incremental_vacuum({batch})')
+    conn.execute(f'PRAGMA incremental_vacuum({batch})').fetchall()
     after = conn.execute('PRAGMA freelist_count').fetchone()[0]
     reclaimed = max(0, before - after)
     return {'reclaimed': reclaimed, 'remaining': after, 'pending': reclaimed > 0 and after > 0}
@@ -84,10 +96,6 @@ def begin_read(conn):
 def pin_schema_view(conn):
     begin_read(conn)
     conn.execute('SELECT rootpage FROM sqlite_schema LIMIT 1').fetchone()
-
-
-def quick_integrity_check(conn):
-    return conn.execute('PRAGMA quick_check').fetchone()[0]
 
 
 def establish_committed_view(conn, *, pinned):

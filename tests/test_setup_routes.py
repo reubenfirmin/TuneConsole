@@ -11,10 +11,9 @@ from yt_playlist.web.app import create_app
 from tests.setup_support import _FakeRuntime
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema((), snapshot_guards=False) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema_unguarded):
+    return _pristine_empty_schema_unguarded
 
 
 @pytest.fixture(autouse=True)

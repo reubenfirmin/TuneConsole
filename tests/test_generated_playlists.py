@@ -13,10 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from fastapi.testclient import TestClient
 
 from yt_playlist.util.matching import identity_key
-from yt_playlist.web.app import create_app
 from yt_playlist.library import playlist_generated
 from yt_playlist.rec import rec_params
 from tests.conftest import FakeClient
@@ -26,11 +24,11 @@ from tests.home_fixture_support import home_routes_only, returning_listener, wit
 from tests.onboarding_support import publish_live_mix_inputs
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, mock_snapshot_coordinator, native_sql_calls)
+from tests.web_support import make_client
 
 
 def _client(store, provider):
-    return TestClient(create_app(store, provider, now_fn=lambda: 1.0, background_work=False),
-                      base_url="http://127.0.0.1")
+    return make_client(store, provider, background_work=False)
 
 
 @pytest.fixture(autouse=True)

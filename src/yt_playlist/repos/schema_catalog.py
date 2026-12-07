@@ -1,4 +1,5 @@
 """Read exact object definitions from the connection's installed schema."""
+from yt_playlist.repos.sql import in_placeholders
 
 
 def catalog_rows(conn, names=None):
@@ -8,5 +9,5 @@ def catalog_rows(conn, names=None):
     parameters = tuple(dict.fromkeys(names))
     if not parameters:
         return ()
-    slots = ','.join('?' for _ in parameters)
+    slots = in_placeholders(parameters)
     return tuple(conn.execute(f'{projection} WHERE name IN ({slots})', parameters).fetchall())

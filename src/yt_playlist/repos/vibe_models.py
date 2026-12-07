@@ -32,10 +32,6 @@ class VibeModelsRepo(Repo):
             return vibe_model_file_writes.selected(self.conn, generation)
 
     @synchronized
-    def file_references(self):
-        return vibe_model_file_writes.selected_files(self.conn)
-
-    @synchronized
     def assert_idle(self):
         return vibe_model_queries.assert_idle(self.conn)
 

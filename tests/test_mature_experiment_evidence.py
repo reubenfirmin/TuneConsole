@@ -15,11 +15,6 @@ BASE = 100 * 86400
 NOW = BASE + 100000
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """SQL/file owners do not construct an HTTP lifespan."""
-
-
 @pytest.fixture(scope='module', autouse=True)
 def isolated_app_home(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:

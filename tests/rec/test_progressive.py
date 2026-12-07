@@ -28,11 +28,6 @@ from yt_playlist.controllers.prepared_content import PreparedContent
 from yt_playlist.controllers.vibe_predictions import VibePredictions
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Preparation checks do not construct the HTTP application or sync daemon."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('techno', 'Techno'), ('jazz', 'Jazz'),
@@ -361,7 +356,9 @@ def test_drain_does_not_swallow_deferred_fit_or_aged_small_update(store, monkeyp
     store.tracks.set_track_genre(ids[0], 'Folk')
     assert p.capture(1061)
     assert not p.due(1120)
-    assert p.due(1960) and p.fit(1960)
+    from yt_playlist.rec.progressive import AGED_EVIDENCE_SECONDS
+    aged = 1060 + AGED_EVIDENCE_SECONDS
+    assert p.due(aged) and p.fit(aged)
     assert json.loads(store.settings.get_setting(BASIS_STATE))['reason'] == 'aged-evidence'
 
 
@@ -409,7 +406,9 @@ def test_larger_fit_waits_for_accumulated_changes_or_aged_evidence(svd_cache_sto
         audio(store, ids[0], 200 + _)
         assert p.capture(1001)
     assert not p.full_due(1001)  # five writes to one entity are still one changed entity
-    assert p.full_due(1900)
+    assert not p.full_due(1900)
+    from yt_playlist.rec.progressive import AGED_EVIDENCE_SECONDS
+    assert p.full_due(1000 + AGED_EVIDENCE_SECONDS)
     for tid in ids[1:4]:
         store.tracks.set_track_genre(tid, 'Classical')
     drain(p)
@@ -545,15 +544,21 @@ def test_deferred_full_fit_reuses_exact_svd_inputs_then_retrains_on_changed_bask
     def counted(*args, **kwargs):
         calls.append(kwargs['method'])
         return train(*args, **kwargs)
+    restore_run = store.model_selection.start_selection(
+        900, {'status': 'applied', 'previous': {'method': 'svd', 'dim': 16},
+              'selected': {'method': 'svd', 'dim': 16}, 'grid': []})
     def changed_after_svd(inputs, *, genre_axes=None):
         audio(store, ids[0], 300 + len(calls))
+        store.settings.set_setting('rec_selection_restore', str(restore_run))
         return build(inputs,genre_axes=genre_axes)
     monkeypatch.setattr(embedding_training, 'build_vectors_from_baskets', counted)
     with monkeypatch.context() as patch:
         patch.setattr(content_model, 'build_library_content', changed_after_svd)
         assert model_refresh.rebuild(store, 1000, fit_cache=cache) is None
+        store.settings.delete_setting('rec_selection_restore')
         audio(store, ids[0], 400)
         assert model_refresh.rebuild(store, 1001, fit_cache=cache) is None
+        store.settings.delete_setting('rec_selection_restore')
     assert calls == ['svd']
     assert model_refresh.rebuild(store, 1002, fit_cache=cache)
     assert calls == ['svd']
@@ -575,7 +580,8 @@ def test_unresolved_metadata_capture_notifies_full_models_without_eager_rebuild(
     assert not store.rec_refresh.has_pending_changes()
     assert p.capture(1001)
     assert store.rec_refresh.has_pending_changes()
-    assert not p.full_due(1001) and p.full_due(1900)
+    from yt_playlist.rec.progressive import AGED_EVIDENCE_SECONDS
+    assert not p.full_due(1001) and p.full_due(1000 + AGED_EVIDENCE_SECONDS)
 
 
 def test_reassociation_retracts_old_identity_and_matches_full_recording_aggregation(store):

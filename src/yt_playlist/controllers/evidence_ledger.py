@@ -145,33 +145,35 @@ class EvidenceLedger:
 
     def maintain(self, *args, pending_protection=None, retire_references=None, progress=None,
                  should_yield=None, **kwargs):
-        with self.files._budget():
-            files = self._view()
-            files.inventory_path = maintenance_path(self.directory, 1, 'inventory')
-            files.retirement_path = maintenance_path(self.directory, 1, 'retirements')
-            inventory = Inventory(files, progress=progress).scan(should_yield=should_yield)
-            if inventory is None:
-                return {'deferred': True}
-            projected, checked = {}, 0
-            for path, entry in inventory.items():
-                if files.path_kind(path) == 'opportunity':
-                    if should_yield is not None and checked % 64 == 0 and should_yield():
-                        return {'deferred': True}
-                    checked += 1
-                    row = entry['data']
-                    projected[path] = self.project_opportunity(row)
+        # Scan immutable files and project opportunities outside budget and
+        # playback-capture locks so live playback events are never blocked.
+        files = self._view()
+        files.inventory_path = maintenance_path(self.directory, 1, 'inventory')
+        files.retirement_path = maintenance_path(self.directory, 1, 'retirements')
+        inventory = Inventory(files, progress=progress).scan(should_yield=should_yield)
+        if inventory is None:
+            return {'deferred': True}
+        projected, checked = {}, 0
+        for path, entry in inventory.items():
+            if files.path_kind(path) == 'opportunity':
+                if should_yield is not None and checked % 64 == 0 and should_yield():
+                    return {'deferred': True}
+                checked += 1
+                row = entry['data']
+                projected[path] = self.project_opportunity(row)
         # Feedback pin admission may need the writer. Do not retain file locks
         # while waiting for it; the immutable inventory cache keeps this scan.
         protection = pending_protection() if pending_protection is not None else nullcontext(((), ()))
         with protection as pending:
             with self.files._budget() as budget:
                 # Publications could complete between the scan and admission.
-                # Refresh their exact file receipts and cached inventory before
-                # deletion, retaining the already calculated projections.
+                # Reuse already-scanned entries via stat identity so only newly
+                # added files are decoded while holding budget/capture locks.
                 files = self._view()
                 files.inventory_path = maintenance_path(self.directory, 1, 'inventory')
                 files.retirement_path = maintenance_path(self.directory, 1, 'retirements')
-                inventory = Inventory(files, progress=progress).scan(should_yield=should_yield)
+                inventory = Inventory(files, progress=progress).scan(
+                    should_yield=should_yield, previous=inventory)
                 if inventory is None:
                     return {'deferred': True}
                 current = {}

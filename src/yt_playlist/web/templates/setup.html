@@ -1,4 +1,29 @@
 {% extends "base.html" %}{% from "_macros.html" import banner %}{% block title %}Setup · TuneConsole{% endblock %}
+{% macro import_file_form(post_url, target_id, accept, pending_text, data_history_file='', on_error='') %}
+      <form hx-post="{{ post_url }}" hx-target="#{{ target_id }}" hx-swap="innerHTML"
+            hx-encoding="multipart/form-data" hx-disabled-elt="find button" x-data="{ fname: '' }"
+            {% if data_history_file %}data-history-file="{{ data_history_file }}"{% endif %}
+            {% if on_error %}hx-on::response-error="{{ on_error }}"{% endif %}>
+        <div class="takeout-file">
+          <label class="btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
+                 @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
+            Choose file
+            <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
+                   accept="{{ accept }}" required
+                   @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
+          </label>
+          <span class="setup-selected-file" x-show="fname" x-cloak>
+            <span class="mono" x-text="fname"></span>
+            <button type="button" class="setup-file-clear" aria-label="Clear selected file"
+                    @click="$refs.file.value = ''; fname = ''">×</button>
+          </span>
+        </div>
+        <div class="btn-row btn-row-spaced" x-show="fname" x-cloak>
+          {{ caller() }}
+        </div>
+        <p class="setup-file-pending section-note" role="status">{{ pending_text }}</p>
+      </form>
+{% endmacro %}
 {% block page_class %}page-tools-setup{% endblock %}
 {% block body %}
 <div class="page-head">
@@ -171,29 +196,11 @@
             Extended Streaming History and Technical Log Information are different packages.</li>
         </ul>
       </details>
-      <form hx-post="/import/spotify-library" hx-target="#spotify-library-import-result"
-            hx-swap="innerHTML" hx-encoding="multipart/form-data" hx-disabled-elt="find button"
-            x-data="{ fname: '' }"
-            hx-on::response-error="document.getElementById('spotify-library-import-result').textContent = 'Could not read the export. Choose the file to try again.'">
-        <div class="takeout-file">
-          <label class="btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
-                 @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
-            Choose file
-            <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
-                   accept=".zip,application/zip" required
-                   @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
-          </label>
-          <span class="setup-selected-file" x-show="fname" x-cloak>
-            <span class="mono" x-text="fname"></span>
-            <button type="button" class="setup-file-clear" aria-label="Clear selected file"
-                    @click="$refs.file.value = ''; fname = ''">×</button>
-          </span>
-        </div>
-        <div class="btn-row btn-row-spaced" x-show="fname" x-cloak>
-          <button type="submit" class="btn-primary btn-sm">Choose playlists and destination</button>
-        </div>
-        <p class="setup-file-pending section-note" role="status">Opening the export. Stay here to choose what to import.</p>
-      </form>
+      {% call import_file_form('/import/spotify-library', 'spotify-library-import-result', '.zip,application/zip',
+            'Opening the export. Stay here to choose what to import.',
+            on_error="document.getElementById('spotify-library-import-result').textContent = 'Could not read the export. Choose the file to try again.'") %}
+        <button type="submit" class="btn-primary btn-sm">Choose playlists and destination</button>
+      {% endcall %}
       <div id="spotify-library-import-result" class="section-note"></div>
       {% if spotify_library_job and spotify_library_job.status != 'done' %}
         {% with job=spotify_library_job %}{% include "_partials/spotify_library_status.html" %}{% endwith %}
@@ -215,28 +222,10 @@
           <li>When the download link arrives, open the <strong>Extended streaming history</strong> zip here as-is.</li>
         </ul>
       </details>
-      <form hx-post="/import/spotify/v2" hx-target="#spotify-import-result" hx-swap="innerHTML"
-            x-data="{ fname: '' }"
-            hx-encoding="multipart/form-data" hx-disabled-elt="find button" data-history-file="spotify">
-        <div class="takeout-file">
-          <label class="btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
-                 @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
-            Choose file
-            <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
-                   accept=".json,.zip,application/json,application/zip" required
-                   @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
-          </label>
-          <span class="setup-selected-file" x-show="fname" x-cloak>
-            <span class="mono" x-text="fname"></span>
-            <button type="button" class="setup-file-clear" aria-label="Clear selected file"
-                    @click="$refs.file.value = ''; fname = ''">×</button>
-          </span>
-        </div>
-        <div class="btn-row btn-row-spaced" x-show="fname" x-cloak>
-          <button type="submit" class="btn-primary btn-sm">Import Spotify history</button>
-        </div>
-        <p class="setup-file-pending section-note" role="status">Opening the file. Stay here until processing starts.</p>
-      </form>
+      {% call import_file_form('/import/spotify/v2', 'spotify-import-result', '.json,.zip,application/json,application/zip',
+            'Opening the file. Stay here until processing starts.', data_history_file='spotify') %}
+        <button type="submit" class="btn-primary btn-sm">Import Spotify history</button>
+      {% endcall %}
       <div id="spotify-import-result"></div>
       </div>
     </section>
@@ -265,28 +254,10 @@
             (or the <code class="mono">watch-history.json</code> from inside it)</li>
         </ul>
       </details>
-      <form hx-post="/import/takeout" hx-target="#takeout-import-result" hx-swap="innerHTML"
-            x-data="{ fname: '' }"
-            hx-encoding="multipart/form-data" hx-disabled-elt="find button" data-history-file="takeout">
-        <div class="takeout-file">
-          <label class="btn-ghost btn-sm takeout-file-label" x-show="!fname" tabindex="0" role="button"
-                 @keydown.enter.prevent="$refs.file.click()" @keydown.space.prevent="$refs.file.click()">
-            Choose file
-            <input class="visually-hidden-file" type="file" name="file" x-ref="file" tabindex="-1" aria-hidden="true"
-                   accept=".json,.zip,application/json,application/zip" required
-                   @change="fname = $event.target.files.length ? $event.target.files[0].name : ''">
-          </label>
-          <span class="setup-selected-file" x-show="fname" x-cloak>
-            <span class="mono" x-text="fname"></span>
-            <button type="button" class="setup-file-clear" aria-label="Clear selected file"
-                    @click="$refs.file.value = ''; fname = ''">×</button>
-          </span>
-        </div>
-        <div class="btn-row btn-row-spaced" x-show="fname" x-cloak>
-          <button type="submit" class="btn-primary btn-sm">Import history</button>
-        </div>
-        <p class="setup-file-pending section-note" role="status">Opening the file. Stay here until processing starts.</p>
-      </form>
+      {% call import_file_form('/import/takeout', 'takeout-import-result', '.json,.zip,application/json,application/zip',
+            'Opening the file. Stay here until processing starts.', data_history_file='takeout') %}
+        <button type="submit" class="btn-primary btn-sm">Import history</button>
+      {% endcall %}
       <div id="takeout-import-result"></div>
       </div>
     </section>
@@ -432,15 +403,16 @@ function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage,
       });
     },
     init() {
-      const poll = () => fetch('/bridge/status').then(r => r.json())
-        .then(d => {
-          const reconnected = !this.connected && !!d.connected;
-          this.connected = !!d.connected;
-          if (reconnected) this.refreshIdentityChecks();
-        })
-        .catch(() => {});
-      poll();
-      this._statusTimer = setInterval(poll, 2000);
+      const applyBridge = d => {
+        if (!d || typeof d.connected !== 'boolean') return;
+        const reconnected = !this.connected && !!d.connected;
+        this.connected = !!d.connected;
+        if (reconnected) this.refreshIdentityChecks();
+      };
+      this._onBridgeStatus = event => applyBridge(event.detail);
+      window.addEventListener('bridge-status', this._onBridgeStatus);
+      if (window.playbackStatus?.snapshot) applyBridge(window.playbackStatus.snapshot);
+      window.playbackStatus?.start?.();
       this.$watch('tab', tab => {
         if (tab !== 'identities') this.$refs.identityGuide.hidePopover();
         if (tab === 'identities') {
@@ -451,7 +423,9 @@ function setupForm(rows, masterIdx, configured, savedIdentities, initialMessage,
       if (this.tab === 'identities') this.$nextTick(() => this.checkIdentities());
       if (!hasError) this.revealDestination();
     },
-    destroy() { clearInterval(this._statusTimer); },
+    destroy() {
+      if (this._onBridgeStatus) window.removeEventListener('bridge-status', this._onBridgeStatus);
+    },
     revealDestination() {
       const tab = {'#setup-takeout': 'import', '#setup-lastfm': 'enrichment', '#setup-acoustid': 'enrichment'}[location.hash];
       if (!tab) return;

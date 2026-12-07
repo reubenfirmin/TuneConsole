@@ -4,8 +4,10 @@ Specialists own their artifact contracts, native targets and aggregation policy.
 This module owns bounded loading, validation, coefficient arithmetic and optional-model isolation.
 It never loads annotations, research modules or network resources.
 """
+from dataclasses import dataclass
 import math
 import os
+from pathlib import Path
 from statistics import mean
 
 from yt_playlist.core import audio_embedding
@@ -58,18 +60,25 @@ def validate_stage(model, inputs, outputs, *, allow_rff=True):
         raise ValueError('Unsupported audio-vibe learner')
 
 
-def validate_consensus(artifact, expected, targets):
-    """Validate a source-native ridge consensus against its specialist's explicit header."""
-    label = expected['vibe'].capitalize()
+def validate_header(artifact, expected, *, label,
+                    hash_keys=('embedding_signature', 'source_model_sha256', 'source_plan_sha256')):
+    """Validate common envelope fields shared across frozen audio-vibe specialists."""
     if (not isinstance(artifact, dict)
             or any(artifact.get(key) != value for key, value in expected.items())
             or artifact.get('taxonomy_version') != TAXONOMY_VERSION
             or artifact.get('feature_version') != audio_embedding.VERSION
             or artifact.get('feature_names') != list(audio_embedding.FEATURES)
             or artifact.get('score_semantics') != 'independent_uncalibrated_suitability'
-            or any(not valid_hash(artifact.get(key)) for key in
-                   ('embedding_signature', 'source_model_sha256', 'source_plan_sha256'))
-            or not isinstance(artifact.get('experts'), dict) or set(artifact['experts']) != set(targets)):
+            or any(not valid_hash(artifact.get(key)) for key in hash_keys)):
+        raise ValueError(f'Incompatible {label}')
+    return artifact
+
+
+def validate_consensus(artifact, expected, targets):
+    """Validate a source-native ridge consensus against its specialist's explicit header."""
+    label = expected['vibe'].capitalize()
+    validate_header(artifact, expected, label=f'{label} model')
+    if not isinstance(artifact.get('experts'), dict) or set(artifact['experts']) != set(targets):
         raise ValueError(f'Incompatible {label} model')
     for source, names in targets.items():
         expert = artifact['experts'][source]
@@ -78,6 +87,68 @@ def validate_consensus(artifact, expected, targets):
             raise ValueError(f'Invalid {label} source identity')
         validate_stage(expert.get('model'), audio_embedding.DIMENSIONS, len(names), allow_rff=False)
     return artifact
+
+
+def score_result(score, *, native, sample_count, aggregation, sha256, source_scores=None):
+    """Build the canonical independent suitability payload shared by all vibe specialists."""
+    result = {
+        'score': score,
+        'native': native,
+        'sample_count': sample_count,
+        'aggregation': aggregation,
+        'sha256': sha256,
+        'score_semantics': 'independent_uncalibrated_suitability',
+    }
+    if source_scores is not None:
+        result['source_scores'] = source_scores
+    return result
+
+
+def score_consensus(model, values, *, targets, weights, aggregation, source_map=None):
+    """Score a source-native consensus specialist and aggregate its weighted source scores."""
+    values = chunks(values)
+    native, scores = {}, {}
+    for source, target_names in targets.items():
+        expert = model['header']['experts'][source]
+        attributes = native_attributes(expert['model'], target_names, values)
+        native[source] = attributes
+        scores[source] = mean(attributes.values()) if source_map is None else source_map(source, attributes)
+    return score_result(
+        sum(scores[source] * weight for source, weight in weights.items()),
+        native=native,
+        source_scores=scores,
+        sample_count=len(values),
+        aggregation=aggregation,
+        sha256=model['sha256'],
+    )
+
+
+@dataclass(frozen=True)
+class VibeSpecialistSpec:
+    """Declarative runtime contract shared by frozen audio-vibe specialist modules."""
+
+    vibe: str
+    format: str
+    default_path: Path
+    environment_key: str
+    mode_key: str
+    max_bytes: int
+    allowed_modes: tuple[str, ...] = ('active', 'off')
+
+    def configured_path(self):
+        return configured(self.environment_key, str(self.default_path)) or None
+
+    def mode(self):
+        value = configured(self.mode_key, 'active')
+        return value if value in self.allowed_modes else 'off'
+
+    def apply(self, samples, prediction, *, loader, scorer, selected_mode=None, path=None):
+        return apply(
+            samples, prediction,
+            selected_mode=self.mode() if selected_mode is None else selected_mode,
+            path=self.configured_path() if path is None else path,
+            loader=loader, scorer=scorer, vibe=self.vibe,
+        )
 
 
 def read_artifact(path, size, max_bytes, unpack, *, exact_size=True):

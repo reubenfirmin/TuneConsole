@@ -1,10 +1,11 @@
 """Lineage and capture queries for offline Vibe audits."""
 
 from .schema_catalog import catalog_rows
+from yt_playlist.repos.sql import in_placeholders
 
 
 def contributor_measurements(conn, inputs, limit):
-    marks = ','.join('?' for _ in inputs)
+    marks = in_placeholders(inputs)
     return [dict(row) for row in conn.execute(f'''
         SELECT m.id,m.recording_id,m.source,m.input_digest FROM measurements m
         WHERE m.id IN ({marks}) ORDER BY m.recording_id,m.id LIMIT ?''', (*inputs, limit))]

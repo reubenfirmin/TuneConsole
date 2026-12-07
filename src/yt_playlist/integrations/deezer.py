@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.integrations.retry_bookkeeping import bounded_put, retry_deadline
 from yt_playlist.util import net
 from yt_playlist.util.matching import normalize, recording_duration_matches, recording_title
@@ -94,38 +94,13 @@ class _ApiError(ValueError):
         super().__init__(f'Deezer API error {code}')
 
 
-class DeezerIAO:
+class DeezerIAO(BaseIAO):
     """Own transport, admission, response sharing and recoverable failure policy."""
 
+    provider_name = 'deezer'
+    min_interval = MIN_INTERVAL
+    cache_size = CACHE_SIZE
     configured = True  # Public catalog reads require no credentials.
-
-    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic,
-                 open_fn=None, pacer=None):
-        self.now, self.monotonic = now_fn, monotonic_fn
-        self.open = open_fn  # Resolve the installed egress guard at request time.
-        self.pacer = pacer or RateLimiter(MIN_INTERVAL)
-        self._lock = threading.RLock()
-        self._scope = ContextVar('deezer_access_scope', default=None)
-        self._availability = Availability()
-        self._failures = 0
-        self._cache, self._waits = OrderedDict(), OrderedDict()
-
-    @contextmanager
-    def context(self, state=None):
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
-
-    def availability(self):
-        with self._lock:
-            state = self._scope.get()
-            saved = state.integration_cooldown('deezer') if state is not None else None
-            if saved and saved['retry_at'] > self._availability.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return self._availability
 
     @staticmethod
     def _request_key(url):
@@ -220,20 +195,12 @@ class DeezerIAO:
     def _failed(self, key, exc):
         now = self.now()
         outage = net.provider_outage(exc) or isinstance(exc, _ApiError) and exc.code in (4, 700)
-        message = (str(exc) if isinstance(exc, _ApiError) else
-                   f'Deezer HTTP {exc.code}' if isinstance(exc, urllib.error.HTTPError)
-                   else 'Deezer ' + type(exc).__name__)
-        retry_at = retry_deadline(exc, now)
+        message = str(exc) if isinstance(exc, _ApiError) else self._http_message('Deezer', exc)
         if outage:
-            self._failures += 1
-            retry_at = max(retry_at, now + min(3600, 30 * 2 ** min(self._failures - 1, 7)))
-            state = self._scope.get()
-            if state is not None:
-                saved = state.defer_integration('deezer', now=now, retry_after=retry_at, error=message)
-                retry_at = saved['retry_at']
-            self._availability = Availability(retry_at, message)
+            retry_at = self._handle_outage(net.retry_after(exc, now), message, now=now)
         else:
-            bounded_put(self._waits, key, Availability(retry_at, message), CACHE_SIZE)
+            retry_at = retry_deadline(exc, now)
+            self._record_wait(key, Availability(retry_at, message), limit=CACHE_SIZE)
         return self._error(Availability(retry_at, message), outage=outage)
 
     def get(self, url, *, timeout=TIMEOUT_S):
@@ -247,19 +214,31 @@ class DeezerIAO:
             if cached and self.monotonic() < cached[1]:
                 self._cache.move_to_end(key)
                 return deepcopy(cached[0])
+        with self._inflight.key(key):
+            with self._lock:
+                check_cancellable_work()
+                cached = self._cache.get(key)
+                if cached and self.monotonic() < cached[1]:
+                    self._cache.move_to_end(key)
+                    return deepcopy(cached[0])
+                key_wait = self._waits.get(key, Availability())
             availability = self.availability()
-            wait, outage = max(((availability, True), (self._waits.get(key, Availability()), False)),
+            wait, outage = max(((availability, True), (key_wait, False)),
                                key=lambda item: item[0].retry_at)
             if wait.ready(self.now()):
                 self.pacer.wait()
                 check_cancellable_work()
                 availability = self.availability()
-                if availability.retry_at > wait.retry_at:
-                    wait, outage = availability, True
+                with self._lock:
+                    key_wait = self._waits.get(key, Availability())
+                wait, outage = max(((availability, True), (key_wait, False)),
+                                   key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._error(wait, outage=outage)
                 if cached and cached[2]:
-                    self._cache.move_to_end(key)
+                    with self._lock:
+                        if key in self._cache:
+                            self._cache.move_to_end(key)
                     return deepcopy(cached[0])
                 raise error
             request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, 'Accept': 'application/json'})
@@ -278,18 +257,22 @@ class DeezerIAO:
                     _LOG.info('Deezer request endpoint=%s outcome=retry retry_at=%.3f elapsed=%.3f',
                               endpoint, error.retry_at, self.monotonic() - started)
                     if cached and cached[2]:
-                        self._cache.move_to_end(key)
+                        with self._lock:
+                            if key in self._cache:
+                                self._cache.move_to_end(key)
                         return deepcopy(cached[0])
                     raise error from exc
-            self._failures = 0
-            self._availability = Availability()
             state = self._scope.get()
             if state is not None:
                 state.clear_integration_cooldown('deezer', availability.retry_at)
-            self._waits.pop(key, None)
             useful = not data.get('error') and (bool(data['data']) if key[0] == '/search/track' else True)
-            bounded_put(self._cache, key, (deepcopy(data), self.monotonic() +
-                        (POSITIVE_TTL if useful else MISS_TTL), useful), CACHE_SIZE)
+            cached_value = deepcopy(data)
+            with self._lock:
+                self._failures = 0
+                self._availability = Availability()
+                self._waits.pop(key, None)
+                bounded_put(self._cache, key, (cached_value, self.monotonic() +
+                            (POSITIVE_TTL if useful else MISS_TTL), useful), CACHE_SIZE)
             _LOG.debug('Deezer request endpoint=%s outcome=success elapsed=%.3f',
                        endpoint, self.monotonic() - started)
             return data

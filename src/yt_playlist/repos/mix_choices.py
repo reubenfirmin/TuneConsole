@@ -36,11 +36,6 @@ def read_descriptor(conn, identity):
     return {'intent': row[0], 'label': row[1], 'note': row[2], 'genres': json.loads(row[3])}
 
 
-def menu_exists(conn, opportunity_id):
-    return available(conn) and conn.execute(
-        'SELECT 1 FROM mix_choice_menus WHERE opportunity_id=?', (opportunity_id,)).fetchone() is not None
-
-
 def publish_menu(conn, record, context_id, *, source=None):
     """Commit descriptors before acknowledging the menu; reuse verifies its source."""
     insert_menu(conn, menu_plan(record, context_id, source=source))

@@ -39,10 +39,3 @@ def handle_play_event(ctx, msg, now) -> bool:
         if playlist not in store.transient_radio_playlists and playlist not in store.playlists.radio_playlist_ids():
             return False
     return observations(store, getattr(ctx, 'rec_worker', None)).observe('live', msg, now)
-
-
-def persist_play_event(ctx, msg, now, ident, *, inline_analytics=False):
-    from yt_playlist.controllers.playback_observations import Observation
-    from yt_playlist.library.playback_composition import observations
-    return observations(ctx.store, getattr(ctx, 'rec_worker', None)).project(
-        Observation('live', ident, msg, now), inline_analytics=inline_analytics)

@@ -87,7 +87,9 @@ class GeneratedPlaylists:
                 try:
                     self._log_pick(pid, int(recipe['mode_id']), recipe.get('ranker'))
                 except Exception:
-                    pass  # A mode-pick logging failure must preserve the creation receipt.
+                    # A mode-pick logging failure must preserve the creation receipt.
+                    logger.warning('Mode-pick logging failed for playlist=%s mode_id=%s',
+                                   pid, recipe.get('mode_id'), exc_info=True)
 
     @finalizer
     def _log_pick(self, pid, mode_id, ranker):

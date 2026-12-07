@@ -14,7 +14,6 @@ from yt_playlist.controllers.player_events import PlayerEvents
 from yt_playlist.controllers.rec_model import RecommendationModel
 from yt_playlist.controllers.model_selection import ModelSelection
 from yt_playlist.controllers.playlist_recipes import PlaylistRecipes
-from yt_playlist.core.playlist_files import PlaylistFiles
 from yt_playlist.controllers.embeddings import Embeddings
 from yt_playlist.repos.embeddings import EmbeddingRepo
 from yt_playlist.core.embedding_files import EmbeddingFiles
@@ -101,7 +100,6 @@ from yt_playlist.repos.search import SearchRepo
 from yt_playlist.repos.settings import SettingsRepo
 from yt_playlist.repos.radio_checkpoints import RadioCheckpointRepo
 from yt_playlist.controllers.radio_checkpoints import RadioCheckpoints
-from yt_playlist.core.radio_files import RadioFiles
 from yt_playlist.controllers.retention import Retention
 from yt_playlist.repos.sync import SyncRepo
 from yt_playlist.repos.readiness import ReadinessRepo
@@ -118,8 +116,9 @@ from yt_playlist.repos.wiki import WikiRepo
 
 def bind(self):
         """Construct the application owners against one supplied database session."""
-        from yt_playlist.core.onboarding_progress import OnboardingProgress, directory
-        self.onboarding_progress = OnboardingProgress(directory(self.conn), self._lock)
+        from yt_playlist.core.onboarding_progress import OnboardingProgress
+        self.onboarding_progress = OnboardingProgress(
+            file_paths.root_for_database(self._db_path, self._evidence_key, 'onboarding'), self._lock)
         from yt_playlist.library import onboarding_evidence
         # Each repository shares this connection and lock; consumers name its owner explicitly.
         # Application admission completes bounded migrations before binding.
@@ -165,7 +164,7 @@ def bind(self):
         from yt_playlist.controllers.albums import Albums
         from yt_playlist.repos.albums import AlbumRepo
         self.albums = Albums(AlbumRepo(self), self.artists, self.genres)
-        self.playlist_recipes = PlaylistRecipes(PlaylistRecipesRepo(self), PlaylistFiles(
+        self.playlist_recipes = PlaylistRecipes(PlaylistRecipesRepo(self), collection_recovery.RecoveryFiles(
             collection_recovery.root_for_database(self._db_path, self._evidence_key)), lambda: self._lock)
         self.road_trip = RoadTrips(RoadTripRepo(self),
             collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)),
@@ -190,7 +189,7 @@ def bind(self):
             progress=self.onboarding_progress)
         self.recap = Recap(RecapRepo(self), self.genres)
         self.radio_checkpoints = RadioCheckpoints(RadioCheckpointRepo(self), self.tracks,
-            RadioFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)), lambda: self._lock)
+            collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)), lambda: self._lock)
         self.sync = LibrarySync(SyncRepo(self),
             collection_recovery.RecoveryFiles(collection_recovery.root_for_database(self._db_path, self._evidence_key)),
             changed=lambda now: onboarding_evidence.library_changed(self, now))
@@ -262,7 +261,8 @@ def bind(self):
                                      sample_files, vibe_model_files, vibe_provenance)
         from yt_playlist.core.audio_metadata_files import AudioMetadataFiles
         metadata_files = AudioMetadataFiles(metadata_runtime_files.root_for_database(self._db_path, self._evidence_key))
-        provenance_files = vibe_provenance.ProvenanceFiles(vibe_provenance.directory(self.conn))
+        provenance_files = vibe_provenance.ProvenanceFiles(
+            file_paths.root_for_database(self._db_path, self._evidence_key, 'vibe-provenance'))
         self.vibe_models = VibeModels(VibeModelsRepo(self), vibe_model_files.VibeModelFiles(
             file_paths.root_for_database(self._db_path, self._evidence_key, 'vibe-models')), provenance_files,
             file_repository=VibeModelsRepo(getattr(self, '_evidence_source', self)))

@@ -1,7 +1,10 @@
 """Local folder setup and playback through the TuneConsole app shell."""
 
+from collections import OrderedDict
+import heapq
 from pathlib import Path
 import re
+import threading
 from typing import Literal
 from urllib.parse import urlencode
 from uuid import UUID
@@ -15,9 +18,38 @@ from yt_playlist.library import local_filename_formats
 from yt_playlist.providers import acoustid
 from yt_playlist.library.device_queue import youtube_entry
 from yt_playlist.web.commands import journal_endpoint
+from yt_playlist.web.context import is_htmx
 
 
 TRACKS_PER_PAGE = 100
+
+
+class _Desc:
+    __slots__ = ('value',)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __lt__(self, other):
+        return self.value > other.value
+
+    def __eq__(self, other):
+        return self.value == other.value
+
+
+def _local_track_sort_key(sort, direction):
+    descending = direction == 'desc'
+    if not descending and sort == 'title':
+        return lambda row: (row['title'].casefold(), row['folder'].casefold(), row['file'].casefold(), row['id'])
+    if not descending:
+        return lambda row: (
+            row[sort].casefold() if isinstance(row[sort], str) else row[sort],
+            row['title'].casefold(), row['folder'].casefold(), row['file'].casefold(), row['id'],
+        )
+    return lambda row: (
+        _Desc(row[sort].casefold() if isinstance(row[sort], str) else row[sort]),
+        row['title'].casefold(), row['folder'].casefold(), row['file'].casefold(), row['id'],
+    )
 TRACK_COLUMNS = {'title': 'Song', 'artist': 'Artist', 'album': 'Album', 'year': 'Year',
                  'genre': 'Genre', 'folder': 'Folder', 'plays': 'Plays', 'duration': 'Length'}
 IDENTIFICATION_LABELS = {
@@ -111,21 +143,21 @@ def build(ctx, music):
     @router.post('/setup/local-music')
     def add_folder(request: Request, folder: str = Form(max_length=4096), library: bool = False):
         error = music.start_scan(folder)
-        if error or request.headers.get('HX-Request') == 'true':
+        if error or is_htmx(request):
             return setup(request, library, error)
         return RedirectResponse('/library/local' if library else '/setup?tab=local-music', status_code=303)
 
     @router.post('/setup/local-music/remove')
     def remove_folder(request: Request, folder: str = Form(max_length=4096), library: bool = False):
         error = music.remove_folder(folder)
-        if error or request.headers.get('HX-Request') == 'true':
+        if error or is_htmx(request):
             return setup(request, library, error)
         return RedirectResponse('/library/local' if library else '/setup?tab=local-music', status_code=303)
 
     @router.post('/setup/local-music/cancel')
     def cancel_scan(request: Request, library: bool = False):
         music.cancel_scan()
-        if request.headers.get('HX-Request') == 'true':
+        if is_htmx(request):
             return setup(request, library)
         return RedirectResponse('/library/local' if library else '/setup?tab=local-music', status_code=303)
 
@@ -156,13 +188,16 @@ def build(ctx, music):
         counts = {'all': len(rows), 'identified': identified, 'unidentified': len(rows) - identified}
         if status != 'all':
             rows = [row for row in rows if row['identified'] == (status == 'identified')]
-        rows.sort(key=lambda row: (row['title'].casefold(), row['folder'].casefold(), row['file'].casefold(), row['id']))
-        rows.sort(key=lambda row: row[sort].casefold() if isinstance(row[sort], str) else row[sort],
-                  reverse=direction == 'desc')
         pages = max(1, (len(rows) + TRACKS_PER_PAGE - 1) // TRACKS_PER_PAGE)
         page = max(1, min(page, pages))
         first = (page - 1) * TRACKS_PER_PAGE
-        visible = rows[first:first + TRACKS_PER_PAGE]
+        end = first + TRACKS_PER_PAGE
+        key = _local_track_sort_key(sort, direction)
+        if end < len(rows) // 2:
+            visible = heapq.nsmallest(end, rows, key=key)[first:end]
+        else:
+            rows.sort(key=key)
+            visible = rows[first:end]
         # The playlist row projection already resolves one canonical recording per local file,
         # including ratings and play counts. Read only the visible page, not the whole folder.
         details = {track['requested_local_id']: track for track in
@@ -267,6 +302,13 @@ def build(ctx, music):
                                           album=youtube_source['album'], thumbnail=youtube_source['thumbnail'])}
         return {'entry': None}
 
+    artwork_slots = threading.Semaphore(4)
+    artwork_cache_lock = threading.Lock()
+    artwork_cache = OrderedDict()
+    artwork_cache_bytes = 0
+    artwork_max_entries = 256
+    artwork_max_bytes = 16 * 1024 * 1024
+
     @router.api_route('/local-audio/{media_id}', methods=['GET', 'HEAD'])
     def serve_audio(request: Request, media_id: str):
         row = music.registered_source(media_id)
@@ -279,29 +321,53 @@ def build(ctx, music):
         except OSError:
             music.observe_unavailable_folder(row['root'])
             raise HTTPException(404, 'This local file is unavailable') from None
-        size = row['revision'][2]
-        requested = request.headers.get('range')
-        bounds = _byte_range(requested, size)
-        if bounds is None:
+        try:
+            size = row['revision'][2]
+            requested = request.headers.get('range')
+            bounds = _byte_range(requested, size)
+            if bounds is None:
+                file.close()
+                return Response(status_code=416, headers={**headers, 'Content-Range': f'bytes */{size}'})
+            start, end = bounds
+            status = 206 if requested else 200
+            if requested:
+                headers['Content-Range'] = f'bytes {start}-{end - 1}/{size}'
+            headers['Content-Length'] = str(end - start)
+            media_type = AUDIO_FORMATS[Path(row['file']).suffix.lower()][0]
+            if request.method == 'HEAD':
+                file.close()
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            return _AudioResponse(file, start, end - start, status_code=status, headers=headers, media_type=media_type)
+        except BaseException:
             file.close()
-            return Response(status_code=416, headers={**headers, 'Content-Range': f'bytes */{size}'})
-        start, end = bounds
-        status = 206 if requested else 200
-        if requested:
-            headers['Content-Range'] = f'bytes {start}-{end - 1}/{size}'
-        headers['Content-Length'] = str(end - start)
-        media_type = AUDIO_FORMATS[Path(row['file']).suffix.lower()][0]
-        if request.method == 'HEAD':
-            file.close()
-            return Response(status_code=status, headers=headers, media_type=media_type)
-        return _AudioResponse(file, start, end - start, status_code=status, headers=headers, media_type=media_type)
+            raise
 
     @router.get('/local-artwork/{media_id}')
     def artwork(media_id: str):
+        nonlocal artwork_cache_bytes
         row = music.registered_source(media_id)
         if row is None:
             raise HTTPException(404)
-        image = read_artwork(Path(row['root']), row)
+        cache_key = (media_id, tuple(row.get('revision') or ()))
+        with artwork_cache_lock:
+            cached = artwork_cache.get(cache_key)
+            if cached is not None:
+                artwork_cache.move_to_end(cache_key)
+        if cached is not None:
+            image = cached
+        else:
+            with artwork_slots:
+                image = read_artwork(Path(row['root']), row)
+            if image is not None and len(image) <= artwork_max_bytes:
+                with artwork_cache_lock:
+                    previous = artwork_cache.pop(cache_key, None)
+                    if previous is not None:
+                        artwork_cache_bytes -= len(previous)
+                    artwork_cache[cache_key] = image
+                    artwork_cache_bytes += len(image)
+                    while len(artwork_cache) > artwork_max_entries or artwork_cache_bytes > artwork_max_bytes:
+                        _, evicted = artwork_cache.popitem(last=False)
+                        artwork_cache_bytes -= len(evicted)
         if image is None:
             raise HTTPException(404)
         return Response(image, media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=3600',

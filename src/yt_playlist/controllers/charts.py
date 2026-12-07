@@ -78,6 +78,9 @@ class Charts:
     def top_artists(self, limit=100, since=None):
         return self.repository.top_artists(limit, since)
 
+    def top_artist_shares(self, limit=12):
+        return self.repository.top_artist_shares(limit)
+
     def story_activity(self, since):
         return self.repository.story_activity(since)
 
@@ -89,6 +92,13 @@ class Charts:
 
     def playlist_tracks_detail(self, playlist_id):
         return self.presentation(self.repository.playlist_tracks_detail(playlist_id))
+
+    def playlist_track_detail(self, playlist_id, video_id):
+        result = self.repository.playlist_track_detail(playlist_id, video_id)
+        if result is None:
+            return None
+        idx, track = result
+        return idx, self.presentation([track])[0]
 
     def video_tracks_detail(self, video_ids):
         return self.presentation(self.repository.video_tracks_detail(video_ids))

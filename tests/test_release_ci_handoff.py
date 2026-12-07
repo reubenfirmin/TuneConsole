@@ -143,7 +143,6 @@ def test_registry_receipt_uses_the_pushed_manifest_independent_of_local_alias_or
     monkeypatch.setattr(receipt, "inspect", inspect)
     expected = {"arch": "amd64", "version": "1.2.3", "digest": remote}
     assert receipt.capture(image, "candidate", "amd64", "1.2.3", revision) == expected
-    assert receipt.repair(image, dict(expected, digest=f"repo@{digest}"), "amd64", "1.2.3", revision) == expected
     with pytest.raises(ValueError, match="does not match"):
         receipt.capture(image, "candidate", "arm64", "1.2.3", revision)
     registry[f"{image}:candidate"] = "missing"
@@ -151,9 +150,9 @@ def test_registry_receipt_uses_the_pushed_manifest_independent_of_local_alias_or
         receipt.capture(image, "candidate", "amd64", "1.2.3", revision)
 
 
-@pytest.mark.parametrize("event,branch,head", [("push", "v1.2.3", "a" * 40),
-                                             ("workflow_dispatch", "main", "b" * 40)])
-def test_release_builds_require_matching_provenance_without_looking_up_ci(tmp_path, event, branch, head):
+@pytest.mark.parametrize("workflow_path", [".github/workflows/prepare-release.yml",
+                                           ".github/workflows/release.yml"])
+def test_release_builds_require_matching_provenance_without_looking_up_ci(tmp_path, workflow_path):
     class Release:
         repository = "owner/repo"
 
@@ -162,8 +161,8 @@ def test_release_builds_require_matching_provenance_without_looking_up_ci(tmp_pa
                 return {"artifacts": [{"name": name, "id": n + 1, "expired": False, "size_in_bytes": 1}
                                       for n, name in enumerate(candidates.EXPECTED)]}
             assert path == "repos/owner/repo/actions/runs/123"
-            return {"path": ".github/workflows/release.yml", "head_sha": head, "event": event,
-                    "head_branch": branch, "status": "completed", "conclusion": "failure"}
+            return {"path": workflow_path, "head_sha": "b" * 40, "event": "workflow_dispatch",
+                    "head_branch": "main", "status": "completed", "conclusion": "success"}
 
         def run(self, *args):
             directory = Path(args[args.index("--dir") + 1])
@@ -171,8 +170,7 @@ def test_release_builds_require_matching_provenance_without_looking_up_ci(tmp_pa
 
     assert candidates.inspect(Release(), "123", "a" * 40, "v1.2.3", status_file=tmp_path / "status.json") == "1,2,3,4,5,6,7,8,9"
     with pytest.raises(ValueError, match="exact (tag|version)"):
-        candidates.inspect(Release(), "123", "b" * 40 if event == "workflow_dispatch" else "a" * 40,
-                           "v1.2.3" if event == "workflow_dispatch" else "v1.2.4", status_file=tmp_path / "status.json")
+        candidates.inspect(Release(), "123", "b" * 40, "v1.2.3", status_file=tmp_path / "status.json")
 
 
 def jobs(completed="2026-10-23T12:11:00Z", conclusion="success"):

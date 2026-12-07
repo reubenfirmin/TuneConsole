@@ -12,27 +12,17 @@ import math
 import urllib.error
 
 from yt_playlist.integrations.acousticbrainz import AcousticBrainzIAO, API
-from yt_playlist.integrations.base import AccessState, IntegrationUnavailable
+from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.util import net
 from yt_playlist.providers import musicbrainz
-from yt_playlist.providers.base import EnrichmentResult, MetadataObservation
+from yt_playlist.providers.base import EnrichmentResult, IAOProvider, MetadataObservation
 
 logger = logging.getLogger(__name__)
 
 name = "acousticbrainz"
 _iao = AcousticBrainzIAO()
-
-
-def access(store=None):
-    return _iao.context(AccessState.for_store(store))
-
-
-def available(store=None) -> bool:
-    return True
-
-
-def tripped() -> bool:
-    return not _iao.availability().ready(_iao.now())
+_provider = IAOProvider(lambda: _iao)
+access, available, tripped = _provider.access, _provider.available, _provider.tripped
 
 
 def probe(track, store=None, enrich_fn=None, mbid_fn=None) -> EnrichmentResult:

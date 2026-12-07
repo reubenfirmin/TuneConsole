@@ -211,7 +211,6 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     expect(page.locator('.tv-loading .gen-node img')).to_have_count(0)
     expect(page.locator('.tv-filmstrip')).to_be_hidden()
     expect(page.get_by_text('Saving your video playlist…', exact=True)).to_have_count(0)
-    page.screenshot(path=f'/tmp/tuneconsole-419-tv-loading-{width}.png')
     assert pending
     pending.pop().continue_()
     page.unroute('**/home/tv/play')
@@ -248,7 +247,6 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     page.wait_for_function('window.tvCalls.at(-1)[0] === "play"')
     page.locator('.global-now-playing').get_by_role('button', name='Next / skip', exact=True).click()
     page.wait_for_function('window.tvCalls.some(call => call[0] === "load" && call[1] === "visual00002")')
-    page.screenshot(path=f'/tmp/tuneconsole-419-tv-{width}.png')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), page.evaluate("""[...document.querySelectorAll('body, main, #home, .home-dashboard, .dash-navigation, .dash-panel, .tv-home, .tv-theater, .tv-player, .tv-player iframe, .global-now-playing, .global-now-playing-slot')].map(el => [el.tagName,el.className,el.getBoundingClientRect().width,el.getBoundingClientRect().right,el.scrollWidth,el.clientWidth])""")
     continued = page.evaluate('({id: window.tvPlayer.id, calls: window.tvCalls.length})')
     page.get_by_role('tab', name='Mix tapes', exact=True).click()
@@ -308,7 +306,6 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
     assert len(api_loads) == 2
     assert not searches
     expect(page.locator('#connection-error, #navigation-error')).to_have_count(0)
-    page.screenshot(path=f'/tmp/tuneconsole-727-saved-return-{width}.png')
 
 
 

@@ -56,6 +56,7 @@ class ManagedFileRetention:
         self.retired_globs = tuple(retired_globs)
         self.pending = False
         self._pending_watermark = None
+        self._detached_rec_cursor = 0
 
     def _domain_roots(self):
         roots = {}
@@ -198,6 +199,54 @@ class ManagedFileRetention:
                     self.repository.delete_evidence_receipts(removable)
                     if len(rows) == 256:
                         self.pending = True
+        rec_root = roots.get('recommendations')
+        if rec_root is not None and hasattr(self.repository, 'detached_recommendation_receipts'):
+            rows = self.repository.detached_recommendation_receipts(self._detached_rec_cursor, limit=256)
+            if not rows:
+                self._detached_rec_cursor = 0
+            else:
+                cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
+                paths = {
+                    row_id: rec_root / 'by-id' / f'{file_address % 256:02x}' / f'{file_address}.json'
+                    for row_id, file_address in rows
+                }
+                removable = []
+                with file_collection.collector(rec_root) as admitted:
+                    if admitted:
+                        protected = self.repository.protected_recommendation_files([str(p) for p in paths.values()])
+                        for row_id, _file_address in rows:
+                            path = paths[row_id]
+                            if str(path) in protected:
+                                continue
+                            try:
+                                st = path.stat()
+                            except FileNotFoundError:
+                                removable.append(row_id)
+                                continue
+                            if st.st_mtime > cutoff:
+                                continue
+                            try:
+                                info = fao.read(path).info
+                            except FileNotFoundError:
+                                removable.append(row_id)
+                                continue
+                            if info.mtime_ns / 1e9 > cutoff:
+                                continue
+                            try:
+                                if fao.delete(path, expected=info.identity, missing_ok=True):
+                                    removed += 1
+                                    removable.append(row_id)
+                                elif not path.exists():
+                                    removable.append(row_id)
+                            except fao.FileChanged:
+                                continue
+                if removable:
+                    self.repository.delete_detached_recommendation_receipts(removable)
+                if len(rows) == 256:
+                    self._detached_rec_cursor = rows[-1][1]
+                    self.pending = True
+                else:
+                    self._detached_rec_cursor = 0
         if hasattr(self.repository, 'max_pending_receipt_id'):
             if self._pending_watermark is None:
                 max_id = self.repository.max_pending_receipt_id()

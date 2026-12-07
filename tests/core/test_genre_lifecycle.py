@@ -15,11 +15,6 @@ from yt_playlist.rec import album_choices, content_model, group_similarity, radi
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Genre consumers do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def genre_schema():
     with bounded_consumer_schema(()) as schema:

@@ -32,11 +32,6 @@ POSSIBLE_COLOUR = re.compile('|'.join(f'(?:{pattern.pattern})' for pattern in (H
 ISSUE_REFERENCE = re.compile(r"\(#\d+\)|see #\d+|issue #\d+")
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Source and template contracts do not construct the HTTP application."""
-
-
 def _source_files():
     paths = []
     for directory, subdirectories, files in SRC.walk():
@@ -198,7 +193,7 @@ def test_ordinary_controls_do_not_use_legacy_gradient_tokens():
     consumers = styles().replace(styles('tokens'), '')
     assert not re.search(r"var\(--grad(?:-soft|-cta|-danger)?\)", consumers)
     assert "background: var(--control-primary)" in styles('app')
-    assert "background: var(--cluster-seed-bg)" in styles('clusters')
+    assert "--canvas: var(--cluster-canvas)" in styles('clusters')
 
 
 def test_application_shell_is_flat():

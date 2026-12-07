@@ -24,11 +24,6 @@ from yt_playlist.util import net
 from yt_playlist.util.matching import identity_key
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Enrichment retries do not construct the HTTP application lifecycle."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('techno', 'Techno'),)) as schema:

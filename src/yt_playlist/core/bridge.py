@@ -86,7 +86,7 @@ class Bridge:
         self._mixed_playback = None
         self._mixed_playback_started_at = None
         self._mixed_output_observed = False
-        self._mixed_videos_seen = set()
+        self._mixed_videos_seen = {}
         self._mixed_playback_requires_token = False
         self._track_end_sequence = itertools.count(1)
         self.sensor_health = None  # latest extension probe of YTM tab/content-script health
@@ -185,6 +185,7 @@ class Bridge:
             self.last_track_end = None
             self.last_uncertain_end = None
             self._mixed_output_observed = False
+            self._mixed_videos_seen.clear()
             self.sensor_health = None
             pending, self._pending = self._pending, {}
         for fut in pending.values():
@@ -351,7 +352,11 @@ class Bridge:
             self._mixed_playback_requires_token = bool(
                 self._mixed_playback and self._mixed_playback[0] in self._mixed_videos_seen)
             if self._mixed_playback:
-                self._mixed_videos_seen.add(self._mixed_playback[0])
+                vid = self._mixed_playback[0]
+                self._mixed_videos_seen.pop(vid, None)
+                self._mixed_videos_seen[vid] = None
+                while len(self._mixed_videos_seen) > 512:
+                    self._mixed_videos_seen.pop(next(iter(self._mixed_videos_seen)))
             self._mixed_playback_started_at = time.monotonic() if self._mixed_playback else None
             self._mixed_output_observed = False
             self.last_track_end = None

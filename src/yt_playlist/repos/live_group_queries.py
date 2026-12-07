@@ -5,6 +5,7 @@ import math
 import uuid
 
 from yt_playlist.repos.recording_library import RECORDINGS_SQL as LIBRARY_RECORDINGS_SQL
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 def available(conn):
@@ -60,14 +61,6 @@ def ungrouped_count(conn):
         WHERE m.group_id IS NULL''').fetchone()[0]
 
 
-def member_ids(conn, group_id, *, after=0, limit=128):
-    """Walk one current group without loading its entire membership into SQL."""
-    return [row[0] for row in conn.execute(f'''SELECT m.recording_id
-        FROM group_members m JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=m.recording_id
-        WHERE m.group_id=? AND m.recording_id>? ORDER BY m.recording_id LIMIT ?''',
-        (group_id, after, limit))]
-
-
 def member_keys(conn, keys=None):
     """Map current scoped recording keys to stable external group identities."""
     selected = ''
@@ -76,7 +69,7 @@ def member_keys(conn, keys=None):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        selected = ' AND l.identity_key IN (' + ','.join('?' for _ in keys) + ')'
+        selected = ' AND l.identity_key IN (' + in_placeholders(keys) + ')'
         parameters = keys
     return dict(conn.execute(f'''SELECT l.identity_key,g.external_key
         FROM ({LIBRARY_RECORDINGS_SQL}) l
@@ -160,7 +153,7 @@ def _group_crossings(conn, group_id=None, *, group_ids=None, incident_groups=Non
         parameters = tuple(sorted(set(group_ids)))
         if not parameters:
             return []
-        selected = ' AND m.group_id IN (' + ','.join('?' for _ in parameters) + ')'
+        selected = ' AND m.group_id IN (' + in_placeholders(parameters) + ')'
     # Inline the membership scope so a selected group reaches the existing
     # group/member and edge endpoint indexes before reading any crossings.
     scoped = f'''WITH library AS NOT MATERIALIZED ({LIBRARY_RECORDINGS_SQL}),
@@ -180,7 +173,7 @@ def _group_crossings(conn, group_id=None, *, group_ids=None, incident_groups=Non
         origins = tuple(sorted(set(incident_groups)))
         if not origins:
             return []
-        slots = ','.join('?' for _ in origins)
+        slots = in_placeholders(origins)
         # The two endpoint lookups are disjoint: an edge crossing out of this
         # frontier is read once even when both endpoints are in it. An OR would
         # scan the whole graph instead of using the edge endpoint indexes.
@@ -203,7 +196,7 @@ def _group_crossings(conn, group_id=None, *, group_ids=None, incident_groups=Non
     groups = sorted({identity for pair in best for identity in pair})
     sizes = dict(conn.execute(f'''SELECT m.group_id,count(*) FROM group_members m
         JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=m.recording_id
-        WHERE m.group_id IN ({','.join('?' for _ in groups)}) GROUP BY m.group_id''', groups))
+        WHERE m.group_id IN ({in_placeholders(groups)}) GROUP BY m.group_id''', groups))
     result = []
     for (left, right), members in best.items():
         check_stopping()
@@ -230,12 +223,16 @@ def ensure_scoped_rows(conn):
 
 def require_current_recordings(conn, recording_ids):
     """A completed grouping result must still name real canonical recordings."""
-    ids = set(recording_ids)
+    ids = list(dict.fromkeys(recording_ids))
     if not ids:
         return
-    current = {row[0] for row in conn.execute(
-        'SELECT id FROM recordings WHERE redirect_recording_id IS NULL')}
-    if ids - current:
+    current = set()
+    for batch in chunked(ids):
+        placeholders = in_placeholders(batch)
+        current.update(row[0] for row in conn.execute(
+            f'SELECT id FROM recordings WHERE id IN ({placeholders}) AND redirect_recording_id IS NULL',
+            batch))
+    if len(current) != len(ids):
         raise ValueError('Grouping publication refers to deleted or merged recordings')
 
 

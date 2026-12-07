@@ -9,6 +9,7 @@ from yt_playlist.repos import graph_gap
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos.enrichment_sql import LASTFM_READY, WIKIDATA_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED, TRACKS_CTE, pending_coverage
 from yt_playlist.repos.catalog_query import enrichment_tracks_sql
+from yt_playlist.repos.sql import in_placeholders
 
 
 _QUEUE_FIELDS = ("recording_id", "source", "id", "identity_key", "video_id", "title", "artist",
@@ -133,10 +134,17 @@ class EnrichmentQueueRepo(Repo):
 
     @synchronized
     def provider_configuration(self, providers):
+        if providers is None:
+            return [tuple(row) for row in self.conn.execute(
+                "SELECT provider,fingerprint,status FROM enrichment_provider_config "
+                "WHERE status IS NOT NULL ORDER BY provider")]
+        providers = list(providers)
+        if not providers:
+            return []
         return [tuple(row) for row in self.conn.execute(
             "SELECT provider,fingerprint,status FROM enrichment_provider_config "
-            "WHERE status IS NOT NULL AND (:providers IS NULL OR provider IN (SELECT value FROM json_each(:providers))) "
-            "ORDER BY provider", {"providers": json.dumps(providers) if providers is not None else None})]
+            f"WHERE status IS NOT NULL AND provider IN ({in_placeholders(providers)}) ORDER BY provider",
+            providers)]
 
     @synchronized
     def admit_candidates(self, candidates, configuration, *, providers, now, stale_before=None):
@@ -236,7 +244,7 @@ class EnrichmentQueueRepo(Repo):
         track_ids = list(dict.fromkeys(track_ids))
         if not track_ids:
             return
-        qs = ",".join("?" * len(track_ids))
+        qs = in_placeholders(track_ids)
         with self.conn.atomic():
             # A requested retry adds work; it must not erase completed checks.
             self.conn.execute(QUEUE_PROVIDER +

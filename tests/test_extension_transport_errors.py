@@ -40,9 +40,10 @@ const ctx = vm.createContext({WebSocket: Socket, URL, TextEncoder, Date,
         headers: {'retry-after': '120', 'set-cookie': secret, authorization: secret}};
     }},
   },
-  isMissingReceiver: e => e.message === 'missing receiver',
   setTimeout() {},
 });
+vm.runInContext(fs.readFileSync('extension/worker/config.js', 'utf8'), ctx);
+ctx.isMissingReceiver = e => e.message === 'missing receiver';
 for (const name of ['requests', 'transport'])
   vm.runInContext(fs.readFileSync(`extension/worker/${name}.js`, 'utf8'), ctx);
 const requests = vm.runInContext('createRequestForwarder', ctx)({

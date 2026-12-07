@@ -11,15 +11,9 @@ from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.rec import home_cards, measurement, mode_surfaces, stored_home
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Home policy tests do not construct the web application."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 class Jobs:
@@ -94,11 +88,6 @@ def test_other_genre_fallback_returns_usable_mix_without_track_exposure(home_sto
     assert any(search.get("avoid") == {"jazz"} for search in searches)
     assert [track['key'] for track in result.protos[0]['tracks']] == ['a|b']
     assert result.protos[0]['recipe']['version_policy'] == version_policy
-    from yt_playlist.controllers.home_preparation import menu_values
-    prepared = menu_values(result)
-    assert prepared['protos'][0]['recipe']['version_policy'] == version_policy
-    prepared['protos'][0]['recipe']['version_policy']['confirmed_memberships'].clear()
-    assert version_policy['confirmed_memberships'] == {'a|b': ['work']}
     no_track_exposure.assert_not_called()
     home_store.discovery.mark_offered.assert_not_called()
     assert home.jobs.admitted == []

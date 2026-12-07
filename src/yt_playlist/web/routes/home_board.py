@@ -4,7 +4,7 @@ import json
 from fastapi import APIRouter, Depends, Request, Response
 
 from yt_playlist.rec import home_cards
-from yt_playlist.web.context import request_form
+from yt_playlist.web.context import is_htmx, request_form
 from yt_playlist.web.routes.home_onboarding import sample_fragment
 from yt_playlist.web.routes.home_access import mix_guard
 
@@ -36,7 +36,7 @@ def build(ctx, views):
         # Polls need a terminal successful fragment after registry retention expires.
         return templates.TemplateResponse(
             request, "_partials/pool_expired.html", {},
-            status_code=200 if request.headers.get("HX-Request") == "true" else 404)
+            status_code=200 if is_htmx(request) else 404)
 
     @router.post("/home/fresh-pool")
     def home_fresh_pool(request: Request, form=Depends(request_form)):

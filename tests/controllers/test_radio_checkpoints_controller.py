@@ -8,7 +8,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.radio_checkpoints import RadioCheckpoints
 from yt_playlist.core import radio_checkpoint_policy
-from yt_playlist.core.radio_files import RadioFiles
+from yt_playlist.core.collection_files import RecoveryFiles
 from yt_playlist.repos.radio_checkpoints import RadioCheckpointRepo
 from yt_playlist.controllers.tracks import Tracks
 
@@ -19,7 +19,7 @@ pytestmark = pytest.mark.usefixtures('no_database')
 def checkpoints():
     repo = create_autospec(RadioCheckpointRepo, instance=True, spec_set=True)
     tracks = create_autospec(Tracks, instance=True, spec_set=True)
-    files = create_autospec(RadioFiles, instance=True, spec_set=True)
+    files = create_autospec(RecoveryFiles, instance=True, spec_set=True)
     files.retained.side_effect = nullcontext
     repo.save_facts.return_value = {'head': None, 'existing': None, 'account_exists': True}
     repo.queue_entries.return_value = {}

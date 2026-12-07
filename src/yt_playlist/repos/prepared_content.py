@@ -8,6 +8,7 @@ from yt_playlist.repos.catalog_query import library_recordings_sql
 from yt_playlist.core.content_preparation_state import CONTENT_REVISION, EVIDENCE_REVISION
 from yt_playlist.repos.worker_settings import numbers, save
 from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos.sql import in_placeholders
 
 
 class PreparedContentRepo(Repo):
@@ -26,7 +27,7 @@ class PreparedContentRepo(Repo):
 
     @synchronized
     def recording_owners(self, keys):
-        marks = ','.join('?' for _ in keys)
+        marks = in_placeholders(keys)
         return dict(self.conn.execute('SELECT identity_key,id FROM recordings '
             f'WHERE identity_key IN ({marks}) AND redirect_recording_id IS NULL', keys))
 
@@ -55,13 +56,13 @@ class PreparedContentRepo(Repo):
         reassociation. Queries remain constrained even when a catalog view
         authorizes columns which its caller did not select.
         """
-        qs = ','.join('?' for _ in keys)
+        qs = in_placeholders(keys)
         with self._lock, ExitStack() as guards:
             guards.enter_context(keyed_reads(self._store, 'recordings', keys))
             recordings = [r[0] for r in self.conn.execute(
                 f'SELECT id FROM recordings WHERE identity_key IN ({qs})', keys)]
             guards.enter_context(keyed_reads(self._store, 'track_sources', recordings))
-            rqs = ','.join('?' for _ in recordings)
+            rqs = in_placeholders(recordings)
             entry_ids = [r[0] for r in self.conn.execute(
                 f'SELECT id FROM track_sources WHERE recording_id IN ({rqs})', recordings)]
             guards.enter_context(keyed_reads(self._store, 'track_sources', entry_ids))
@@ -71,12 +72,12 @@ class PreparedContentRepo(Repo):
 
     @synchronized
     def capture_facts(self, keys, *, mask_numeric=False):
-        qs = ','.join('?' for _ in keys)
+        qs = in_placeholders(keys)
         requested = f'SELECT id,identity_key FROM recordings WHERE identity_key IN ({qs})'
         library = {r[0] for r in self.conn.execute(
             f'SELECT identity_key FROM ({library_recordings_sql(requested)})', keys)}
         if library:
-            lqs = ','.join('?' for _ in library)
+            lqs = in_placeholders(library)
             content, audio = self._library_payloads(sorted(library), lqs, mask_numeric)
         else:
             content, audio = {}, {}

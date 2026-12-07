@@ -36,6 +36,8 @@ class BackgroundJobs:
         self.ctx.work.schedule(name, target, interval=interval, delay=delay)
 
     def wake(self, name):
+        if name == 'playlist mirror':
+            self._mirror_cursor = 0
         if name in self._jobs and self.ctx.work.accepting:
             target, interval = self._jobs[name]
             self.ctx.work.schedule(name, target, interval=interval)
@@ -64,7 +66,7 @@ class BackgroundJobs:
             return
         self._mirror_cursor = ids[0]
         ctx.work.run_worker('playlist_mirror', ctx.store.playlists.reconcile_mirror,
-                            ids[0], ctx.clients() or {})
+                            ids[0], ctx.clients() or {}, defer_uncertain=True)
         return Again(0)
 
     def playback(self, playlist_id, video_id, playback_id, intent):
@@ -166,6 +168,8 @@ class BackgroundJobs:
             # no retry until YouTube agrees; the extension owns all of that.
             published = ctx.store.playlists.publish_membership(playlist_id, ctx.clients() or {})
             dispatch()
+            if published and (ctx.store.playlists.mirror_state(playlist_id) or {}).get('mirror_attempt'):
+                self.wake('playlist mirror')
             if not published:
                 # Only the provider copy's creation can be missing; retry that
                 # write shortly. Nothing here waits for YouTube to agree.

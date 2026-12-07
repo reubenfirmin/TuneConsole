@@ -110,10 +110,6 @@ def impression_facts(items, keys, resolved, content, discovered, last_plays, gen
     return rows
 
 
-def stamp_pool(store, items, now, ranker="candidate-pool"):
-    return items
-
-
 def maintain_storage(store, now, *, progress=False):
     """Keep served impression and response retention bounded."""
     store.rec_ledger.maintain_impressions(now)

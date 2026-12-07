@@ -211,6 +211,11 @@ function createAudioCollection({appOrigin, capture, storage = chrome.storage?.lo
     persist().then(flush).catch(() => {});
     publish();
   }
+  function periodicTick() {
+    if (!ready || !sampler) return;
+    if ((!playback || playback.paused) && !state.outbox.length && !observers.size) return;
+    tick();
+  }
   function tick(deliver = true) {
     if (!ready || !sampler) return;
     sampler.tick({collect: durable && available && state.outbox.length < LIMIT});
@@ -244,7 +249,7 @@ function createAudioCollection({appOrigin, capture, storage = chrome.storage?.lo
         cached: state.run, clock, save() {}, changed, result: collected});
       ready = true;
       port = capture.openCollection(receive);
-      interval?.(tick, 500);
+      interval?.(periodicTick, 500);
       publish(); tick();
     } catch (error) {
       status = {phase: 'unavailable', message: 'Audio checks are paused. You can still label this song.'};

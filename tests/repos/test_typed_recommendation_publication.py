@@ -19,11 +19,6 @@ from yt_playlist.repos import recommendation_publication as publication
 pytestmark = pytest.mark.usefixtures('without_query_timing', 'native_sql_calls')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Repository publication does not construct an HTTP application."""
-
-
 @pytest.fixture
 def recommendations(tmp_path, _pristine_current_schema, monkeypatch):
     # Publication consumes real current groups, without replaying the retired

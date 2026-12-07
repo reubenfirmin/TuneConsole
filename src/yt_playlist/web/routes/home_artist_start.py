@@ -16,13 +16,6 @@ def build(ctx):
     catalog = artist_start.ArtistCatalog(ctx.client_provider)
     store = ctx.store
 
-    @router.get('/home/onboard/artists/search')
-    def search(q: str = ''):
-        try:
-            return {'artists': catalog.search(q)}
-        except (artist_start.CatalogUnavailable, TimeoutError) as exc:
-            raise HTTPException(503, str(exc)) from exc
-
     @router.get('/home/onboard/artists/state')
     def current_state():
         return catalog.state(store)
@@ -32,16 +25,19 @@ def build(ctx):
         try:
             return {'artists': catalog.related(store)}
         except (artist_start.CatalogUnavailable, TimeoutError) as exc:
-            raise HTTPException(503, str(exc)) from exc
+            ctx.logger.warning('Artist suggestions unavailable', exc_info=True)
+            raise HTTPException(503, 'Artist suggestions unavailable') from exc
 
     @router.post('/home/onboard/artists/select')
     def select(selection: Selection):
         try:
             result = catalog.choose(store, selection.browse_id, selection.selected, ctx.now_fn())
         except (artist_start.CatalogUnavailable, TimeoutError) as exc:
-            raise HTTPException(503, str(exc)) from exc
+            ctx.logger.warning('Artist selection unavailable for %s', selection.browse_id, exc_info=True)
+            raise HTTPException(503, 'Artist catalog unavailable') from exc
         except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
+            ctx.logger.warning('Artist selection rejected for %s', selection.browse_id, exc_info=True)
+            raise HTTPException(422, 'Invalid artist selection') from exc
         return result
 
     @router.get('/home/onboard/artists/listen')

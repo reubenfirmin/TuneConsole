@@ -10,5 +10,5 @@
   <a class="btn btn-primary artist-start-primary" href="{{ destination_url }}">Open my first set</a>
   <script>window.tcPlayPlaylist({{ pid|tojson }}).catch(error => console.debug('Playlist playback deferred', error));</script>
 {% endif %}
-<script>genComplete({{ launch_id|default('')|tojson }}, {{ (error is defined and error)|tojson }}, {{ save_uncertain|default(false)|tojson }});</script>
+<script>genComplete({{ launch_id|default('')|tojson }}, {{ save_uncertain|default(false)|tojson }});</script>
 </section>

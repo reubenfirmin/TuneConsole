@@ -8,6 +8,7 @@ from yt_playlist.repos.artist_keys import canonical_id
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos import collection_file_writes
 from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.repos.sql import in_placeholders
 
 _RECIPE_COLUMNS = ('id,name,own_pct,target_minutes,familiarity_pct,last_playlist_id,created_at,updated_at,'
                    'selections')
@@ -68,7 +69,7 @@ class RoadTripRepo(Repo):
             arguments = [values[field] for field in fields[:-1]] + [json.dumps(selections)]
             if recipe_id is None:
                 recipe_id = self.conn.execute('INSERT INTO road_trip_recipes('+','.join(fields)+',created_at) VALUES ('+
-                    ','.join('?' for _ in arguments)+',?)', (*arguments, values['updated_at'])).lastrowid
+                    in_placeholders(arguments)+',?)', (*arguments, values['updated_at'])).lastrowid
             else:
                 changed = self.conn.execute('UPDATE road_trip_recipes SET '+
                     ','.join(field+'=?' for field in fields)+' WHERE id=?', (*arguments, recipe_id)).rowcount

@@ -10,6 +10,7 @@ from yt_playlist.repos.discovery_sources import reconcile_artist as reconcile_di
 from yt_playlist.repos.artist_reconciliation import move_lastfm_cache
 from yt_playlist.repos.recommendation_invalidation import artist_reconciled
 from yt_playlist.util.matching import normalize
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 def token(artist_id):
@@ -208,13 +209,12 @@ def entry_credits(conn, table, entries):
     """Ordered artist credits for many catalog entries in one read."""
     entries = tuple(dict.fromkeys(entries))
     found = {}
-    for offset in range(0, len(entries), 500):
-        page = entries[offset:offset + 500]
+    for page in chunked(entries):
         rows = conn.execute(
             'SELECT ta.*,a.name,(SELECT json_group_array(provider_id) FROM artist_provider_ids '
             "WHERE artist_id=a.id AND provider='youtube') browse_ids "
             f'FROM {table} ta JOIN artists a ON a.id=ta.artist_id WHERE ta.entry_id IN ('
-            + ','.join('?' for _ in page) + ') ORDER BY ta.entry_id,ta.position', page)
+            + in_placeholders(page) + ') ORDER BY ta.entry_id,ta.position', page)
         for row in rows:
             found.setdefault(row['entry_id'], []).append(
                 {**dict(row), 'browse_ids': sorted(json.loads(row['browse_ids']))})

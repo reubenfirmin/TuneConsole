@@ -1,15 +1,11 @@
-from fastapi.testclient import TestClient
 from tests.conftest import FakeClient, seed_catalog_track
 from tests.group_support import publish_keyed
 from yt_playlist.rec import group_serving
-from yt_playlist.web.app import create_app
+from tests.web_support import account_client
 
 
 def _client(store, now=10_000.0):
-    iid = store.accounts.upsert_account("main", None, True)
-    fake = FakeClient()
-    return TestClient(create_app(store, lambda: {iid: fake}, now_fn=lambda: now),
-                      base_url="http://127.0.0.1")
+    return account_client(store, now=now)[0]
 
 
 def test_published_music_groups_appear_in_music_groups_tab(store):

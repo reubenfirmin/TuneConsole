@@ -228,4 +228,3 @@ def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_
     assert plays == [{'url': 'https://music.youtube.com/watch?v=mix-song&list=PLMIX'}]
     assert not page.evaluate('window.tvPlaybackControls.active()')
     expect(page.locator('#toasts [role="alert"], #playback-error')).to_have_count(0)
-    page.screenshot(path=f'/tmp/tuneconsole-1153-mix-handoff-{other_tab}.png')

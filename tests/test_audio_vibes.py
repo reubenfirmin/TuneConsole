@@ -22,10 +22,9 @@ from tests.store_fixture_support import (
 from tests.home_fixture_support import home_page_bytecode, without_metadata_providers
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture

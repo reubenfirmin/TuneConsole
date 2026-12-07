@@ -5,6 +5,7 @@ from yt_playlist.repos.catalog_query import (
 )
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read
 from yt_playlist.repos.enrichment_sql import pending_coverage
+from yt_playlist.repos.sql import in_placeholders
 
 _SCOPE = f'WITH scope AS ({recording_library.ENRICHMENT_SQL}) '
 
@@ -67,7 +68,7 @@ class ReadinessRepo(Repo):
             return False
         return self.conn.execute('SELECT 1 FROM play_events e JOIN play_event_sources s ON s.event_id=e.id '
             "WHERE s.source='live' AND e.is_generated=1 "
-            f"AND e.video_id IN ({','.join('?' for _ in videos)}) LIMIT 1", videos).fetchone() is not None
+            f"AND e.video_id IN ({in_placeholders(videos)}) LIMIT 1", videos).fetchone() is not None
 
     @snapshot_read
     def coverage(self):
@@ -79,14 +80,14 @@ class ReadinessRepo(Repo):
     def has_vibe_evidence(self, *, sources, minimum_support):
         return self.conn.execute(_SCOPE +
             'SELECT 1 FROM served_vibe_fits v JOIN scope s ON s.recording_id=v.recording_id '
-            f"WHERE v.support>? AND v.source IN ({','.join('?' for _ in sources)}) LIMIT 1",
+            f"WHERE v.support>? AND v.source IN ({in_placeholders(sources)}) LIMIT 1",
             (minimum_support, *sources)).fetchone() is not None
 
     @snapshot_read
     def vibe_evidence(self, *, measured_sources, proxy_sources, minimum_support):
         return tuple(self.conn.execute(_SCOPE +
-            f"SELECT COUNT(DISTINCT CASE WHEN v.source IN ({','.join('?' for _ in measured_sources)}) "
-            f"THEN v.recording_id END), COUNT(DISTINCT CASE WHEN v.source IN ({','.join('?' for _ in proxy_sources)}) "
+            f"SELECT COUNT(DISTINCT CASE WHEN v.source IN ({in_placeholders(measured_sources)}) "
+            f"THEN v.recording_id END), COUNT(DISTINCT CASE WHEN v.source IN ({in_placeholders(proxy_sources)}) "
             "THEN v.recording_id END) FROM served_vibe_fits v JOIN scope s ON s.recording_id=v.recording_id "
             'WHERE v.support>?',
             (*measured_sources, *proxy_sources, minimum_support)).fetchone())
@@ -113,7 +114,7 @@ class ReadinessRepo(Repo):
             'SELECT status,fingerprint FROM enrichment_provider_config WHERE provider=? AND status IS NOT NULL', (provider,)).fetchone()
         checked = self.conn.execute(_SCOPE +
             'SELECT COUNT(*) FROM scope s JOIN enrichment_provider_state p ON p.recording_id=s.recording_id '
-            f"WHERE p.provider=? AND p.status IN ({','.join('?' for _ in completed_statuses)}) "
+            f"WHERE p.provider=? AND p.status IN ({in_placeholders(completed_statuses)}) "
             'AND p.queued=0', (provider, *completed_statuses)).fetchone()[0]
         return {'live_starts': first_live_at is not None, 'first_live_at': first_live_at,
             'takeout': takeout,

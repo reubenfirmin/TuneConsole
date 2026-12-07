@@ -2,6 +2,7 @@
 from yt_playlist.repos import worker_settings
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.core.recommendation_content import FILE_IDENTITY, FILE_KIND
+from yt_playlist.repos.sql import in_placeholders
 
 OWNER = 'prepared_outputs'
 VIEW = 'recommendation_chunks'
@@ -35,7 +36,7 @@ def detach(conn, generation, limit):
         f'SELECT id FROM {RECEIPTS} WHERE chunk_generation_id=? AND chunk_id IS NOT NULL LIMIT ?', (generation, limit)))
     if not ids:
         return 0
-    marks = ','.join('?' for _ in ids)
+    marks = in_placeholders(ids)
     conn.execute(f"DELETE FROM {RECEIPTS} WHERE id IN ({marks}) AND kind IN (?,?) AND display_key IS NULL",
                  (*ids, LEGACY_FILE_KIND, FILE_KIND))
     conn.execute(f'UPDATE {RECEIPTS} SET ' + ','.join(f'{column}=NULL' for column in ATTACHMENT)

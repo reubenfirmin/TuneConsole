@@ -67,8 +67,12 @@ def _load_many(root, kind, rows):
     for publication, positions in chunks.items():
         path = root / relative(kind, publication)
         digest = publication[0] if isinstance(publication, tuple) else publication
-        raw = fao.read(path, max_bytes=MAX_BYTES).bytes
-        if hashlib.sha256(raw).digest() != digest or len(raw) < HEADER.size:
+        digest_hex = digest.hex() if isinstance(digest, (bytes, bytearray)) else digest
+        try:
+            raw = fao.read(path, max_bytes=MAX_BYTES, digest=digest_hex).bytes
+        except fao.CorruptFile as exc:
+            raise fao.CorruptFile('Embedding chunk differs from its publication') from exc
+        if len(raw) < HEADER.size:
             raise fao.CorruptFile('Embedding chunk differs from its publication')
         magic, count, dimensions = HEADER.unpack(raw[:HEADER.size])
         if magic != MAGIC or not 0 < count <= MAX_ROWS or len(raw) != HEADER.size + count * dimensions * 4:

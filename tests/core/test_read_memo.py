@@ -7,15 +7,9 @@ from tests.store_fixture_support import bounded_consumer_schema, initialize_cons
 from yt_playlist.core.store import Store
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Memo invalidation exercises SQL admission, without an HTTP lifecycle."""
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 def test_read_views_read_current_inputs_and_release_admission(store):

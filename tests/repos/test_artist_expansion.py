@@ -11,11 +11,6 @@ def _pristine_current_schema():
         yield schema
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Artist repository checks do not construct an HTTP application."""
-
-
 def _catalog(store, prefix, title, artist, count):
     # This query owns the real library size and credit index. Provider credit
     # ingestion is a completed lower input, with one shared artist identity.

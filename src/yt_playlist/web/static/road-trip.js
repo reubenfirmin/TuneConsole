@@ -232,10 +232,7 @@ function roadTripForm(initial, context) {
       return this.genreName(genre) + (artists.length ? ' like ' + artists.join(', ') : '');
     },
     loadGenres() {
-      if (window.__genreOpts) { this.genreOpts = window.__genreOpts; return; }
-      fetch('/home/genres').then(r => r.json())
-        .then(d => { window.__genreOpts = d.options || []; this.genreOpts = window.__genreOpts; })
-        .catch(() => {});
+      window.tcGenres('/home/genres').then(d => { this.genreOpts = d.options || []; }).catch(() => {});
     },
     genreSuggest(query) {
       const q = query.trim().toLowerCase();

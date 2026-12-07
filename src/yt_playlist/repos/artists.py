@@ -9,6 +9,7 @@ from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL, enrichment_r
 from yt_playlist.repos import worker_settings
 from yt_playlist.repos import catalog_grooming
 from yt_playlist.repos.base import Repo, lookup_read, synchronized, snapshot_read
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 def _credit_rows(rows):
@@ -26,7 +27,7 @@ class ArtistRepo(Repo):
             JOIN artists a ON a.id=peer.artist_id
             WHERE own.artist_id=?
         ''', (identity,)))
-        placeholders = ','.join('?' for _ in candidates)
+        placeholders = in_placeholders(candidates)
         bindings = {}
         for row in self.conn.execute(f'''
             SELECT a.id,a.contextual_credit,p.provider,p.provider_id
@@ -125,9 +126,8 @@ class ArtistRepo(Repo):
         references, aliases = {}, {name: set() for name in names}
         for values, column, source in ((list(set(identities)), 'a.id', 'artists a'),
                                        (list(aliases), 'l.alias', 'artist_aliases l JOIN artists a ON a.id=l.artist_id')):
-            for offset in range(0, len(values), 400):
-                batch = values[offset:offset + 400]
-                placeholders = ','.join('?' for _ in batch)
+            for batch in chunked(values):
+                placeholders = in_placeholders(batch)
                 for row in self.conn.execute(
                         f'SELECT {column},COALESCE(a.redirect_artist_id,a.id) FROM {source} '
                         f'WHERE {column} IN ({placeholders})', batch):
@@ -147,10 +147,9 @@ class ArtistRepo(Repo):
     def public_key_inputs(self, identities):
         names = {}
         values = list(set(identities))
-        for offset in range(0, len(values), 400):
-            batch = values[offset:offset + 400]
+        for batch in chunked(values):
             names.update(self.conn.execute('SELECT id,name FROM artists WHERE id IN (' +
-                                           ','.join('?' for _ in batch) + ')', batch))
+                                           in_placeholders(batch) + ')', batch))
         return names, self.alias_rows() if values else []
 
     @synchronized
@@ -279,18 +278,13 @@ class ArtistRepo(Repo):
             'SELECT * FROM artist_provider_ids WHERE artist_id=?', (identity,))}
         return {**dict(row), 'provider_ids': provider_ids}
 
-    @snapshot_read
-    def names(self):
-        return {r[0] for r in self.conn.execute('SELECT DISTINCT name FROM artists')}
-
     @synchronized
     def album_navigation_credits(self, browse_ids):
         """Ordered credits for the exact albums on an index, in bounded reads."""
         values = list(dict.fromkeys(browse for browse in browse_ids if browse))
         result = {browse: [] for browse in values}
-        for offset in range(0, len(values), 400):
-            batch = values[offset:offset + 400]
-            placeholders = ','.join('?' for _ in batch)
+        for batch in chunked(values):
+            placeholders = in_placeholders(batch)
             for row in self.conn.execute(
                     'SELECT p.provider_id,aa.artist_id,aa.credit,a.name '
                     'FROM album_provider_ids p JOIN album_artists aa ON aa.album_id=p.album_id '
@@ -323,6 +317,28 @@ class ArtistRepo(Repo):
         row = self.conn.execute('SELECT id FROM catalog_tracks WHERE video_id=?', (video_id,)).fetchone()
         return self.track_credits(row[0]) if row else []
 
+    @snapshot_read
+    def video_credits_many(self, video_ids):
+        unique = list(dict.fromkeys(vid for vid in video_ids if vid))
+        result = {vid: [] for vid in unique}
+        for batch in chunked(unique):
+            marks = in_placeholders(batch)
+            by_video = {}
+            for row in self.conn.execute(
+                    f'SELECT video_id, MIN(id) AS id FROM catalog_tracks '
+                    f'WHERE video_id IN ({marks}) GROUP BY video_id', batch):
+                by_video[row['id']] = row['video_id']
+            if not by_video:
+                continue
+            entry_ids = list(by_video)
+            emarks = in_placeholders(entry_ids)
+            for row in self.conn.execute(
+                    'SELECT ta.entry_id,ta.artist_id,ta.credit,a.name '
+                    f'FROM {self.entry_artists_table} ta JOIN artists a ON a.id=ta.artist_id '
+                    f'WHERE ta.entry_id IN ({emarks}) ORDER BY ta.entry_id,ta.position', entry_ids):
+                result[by_video[row['entry_id']]].append(dict(row))
+        return result
+
     @synchronized
     def track_artist_ids(self, *, library=False, keys=None):
         params = tuple(dict.fromkeys(keys)) if keys is not None else ()
@@ -331,7 +347,7 @@ class ArtistRepo(Repo):
         membership = f'JOIN ({LIBRARY_RECORDINGS_SQL}) l ON l.recording_id=r.id ' if library else ''
         requested = ''
         if params:
-            placeholders = ','.join('?' for _ in params)
+            placeholders = in_placeholders(params)
             requested = f'WHERE r.identity_key IN ({placeholders})'
         rows = self.conn.execute(
             'SELECT DISTINCT r.identity_key,ta.artist_id FROM recordings r '

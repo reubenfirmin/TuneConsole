@@ -10,11 +10,6 @@ from yt_playlist.core import fao, vibe_history, vibe_model_files, vibe_models, v
 from yt_playlist.core.db_writes import atomic_write
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Vibe retention tests do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def _schema():
     with bounded_consumer_schema((('rock', 'Rock'), ('jazz', 'Jazz'))) as source:

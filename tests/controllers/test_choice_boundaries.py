@@ -300,7 +300,7 @@ def test_replay_rejects_future_context_before_loading_options_and_preserves_obse
 
 @pytest.mark.parametrize('change', [{'at': 200}, {'account_id': 2}, {'videos': ['other']}])
 def test_album_attribution_rejects_future_account_and_video_mismatches(change):
-    from yt_playlist.rec.choice_outcomes import album_context
+    from yt_playlist.core.playback_attribution import album_context
     pending = dict(at=100, account_id=1, playlist='queue', browse='album', videos=['video'])
     message = dict(playlist='queue', videoId='video')
     assert album_context({**pending, **change}, message, 110, account_id=1, horizon=3600) is None

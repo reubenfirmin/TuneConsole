@@ -21,11 +21,6 @@ def seed(store):
     return store.radio_checkpoints.load()[0]
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Checkpoint persistence does not construct an HTTP application."""
-
-
 def test_page_snapshot_does_not_adopt_a_newer_checkpoint_write_token(file_backed_store):
     store = file_backed_store
     state = seed(store)

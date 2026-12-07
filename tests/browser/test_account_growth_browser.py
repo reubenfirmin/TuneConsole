@@ -69,7 +69,6 @@ def test_direct_recent_page_waits_for_ordinary_mixes(live_app, store, page, monk
     assert reopened and reopened.ok and reopened.url == recent_url
     expect(stories).to_be_visible()
     expect(stories.locator('.into-card')).to_have_count(3)
-    page.screenshot(path='/tmp/tuneconsole-1489-recent.png')
 
 
 @pytest.mark.parametrize('entry', ['direct', 'tab'])
@@ -318,7 +317,6 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     page.evaluate(f'{model}.refresh()')
     expect(notice).to_contain_text('Last.fm')
     expect(page.get_by_role('tab', name='Your unlocks')).to_have_class(re.compile('has-new'))
-    page.screenshot(path='/tmp/tuneconsole-1118-lastfm-notice.png', full_page=True)
     notice.get_by_role('button', name='See what’s new', exact=True).click()
     popup = page.get_by_role('dialog', name='Find more music that fits')
     expect(popup).to_contain_text('Optional bonus')
@@ -332,7 +330,6 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     expect(page.locator('#setup-itunes')).to_contain_text('US iTunes storefront')
     expect(lastfm).to_have_css('outline-style', 'solid')
     expect(lastfm).to_have_css('outline-width', '3px')
-    page.screenshot(path='/tmp/tuneconsole-1118-lastfm-setup.png', full_page=True)
 
     # Both overdue recommendations queue in the requested order for a returning listener.
     clock['now'] = first + 2 * 86400
@@ -348,7 +345,6 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     expect(takeout).to_be_focused()
     expect(takeout.get_by_role('heading', name='Import YouTube history (Google Takeout)')).to_be_in_viewport()
     expect(takeout).to_have_css('outline-width', '3px')
-    page.screenshot(path='/tmp/tuneconsole-1118-takeout-setup.png', full_page=True)
 
     page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
     expect(notice).to_contain_text('Google Takeout')
@@ -683,7 +679,6 @@ def test_festival_states_notices_home_choice_and_bonus_details(
         'paths => paths.every(path => getComputedStyle(path).strokeDasharray === "none")')
     assert page.locator('.festival-grounds').get_attribute('href') == '/static/festival-grounds-v4.png'
     expect(page.locator('.landmark-hint:visible')).to_have_count(1)
-    page.screenshot(path=f'/tmp/tuneconsole-festival-initial-{width}.png', full_page=True)
     # Prior successful use does not acknowledge either unlock notification.
     for _ in range(5):
         page.locator('.growth-unlock-notice').get_by_role('button', name='Mark as seen').click()
@@ -766,13 +761,11 @@ def test_festival_states_notices_home_choice_and_bonus_details(
             expect(popup.locator('a.btn-primary').last).to_have_attribute('href', item['href'])
         if item['id'] == 'deepseek':
             popup.evaluate('el => Promise.all(el.getAnimations().map(animation => animation.finished))')
-            page.screenshot(path=f'/tmp/tuneconsole-festival-deepseek-{width}.png', full_page=True)
         page.get_by_role('button', name='Close destination', exact=True).click()
     page.get_by_role('button', name=re.compile('^Vibes,')).locator('.landmark-label').click()
     expect(popup.get_by_role('region', name='How to get here')).to_contain_text(
         'Play a variety of music in YouTube Music with TuneConsole open.')
     popup.evaluate('el => Promise.all(el.getAnimations().map(animation => animation.finished))')
-    page.screenshot(path=f'/tmp/tuneconsole-festival-vibes-{width}.png', full_page=True)
     page.get_by_role('button', name='Close destination', exact=True).click()
     page.get_by_role('button', name=re.compile('^Long play,')).click()
     expect(popup.locator('.growth-status')).to_have_text('Explored')
@@ -829,7 +822,6 @@ def test_festival_states_notices_home_choice_and_bonus_details(
     assert page.locator('body').evaluate('(body) => body.scrollWidth <= innerWidth')
     assert page.locator('.growth-detail h2').evaluate('(el) => getComputedStyle(el).textAlign') == 'left'
     popup.evaluate('el => Promise.all(el.getAnimations().map(animation => animation.finished))')
-    page.screenshot(path=f'/tmp/tuneconsole-festival-{width}.png', full_page=True)
     page.evaluate(f'{growth_model}.node("lastfm").ready = true')
     expect(popup.get_by_role('region', name='How to get here')).to_be_hidden()
     page.evaluate(f'{growth_model}.node("lastfm").ready = false')
@@ -862,8 +854,6 @@ def test_festival_states_notices_home_choice_and_bonus_details(
     page.set_viewport_size({'width': 3542, 'height': 2400})
     page.mouse.move(0, 0)
     page.evaluate("Alpine.$data(document.querySelector('.home-growth')).hovered = null")
-    svg.screenshot(path='/tmp/tuneconsole-1161-current-open.png', animations='disabled')
     routes.locator('.growth-route').evaluate_all(
         "els => els.forEach(el => el.setAttribute('class','growth-route is-preparing'))")
-    svg.screenshot(path='/tmp/tuneconsole-1161-current-preparing.png', animations='disabled')
     assert not errors

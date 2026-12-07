@@ -5,14 +5,13 @@ from html import unescape
 
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 from yt_playlist.rec import home_cards, journeys, mode_surfaces, taste_analysis
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from tests.home_fixture_support import home_control_routes, home_routes_only, prepared_client, publish_cards, publish_menu, without_metadata_providers
 from tests.mode_fixtures import seed_modes
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
+from tests.web_support import account_client
 
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls', 'home_control_routes', 'without_metadata_providers',
                                     'native_sql_calls')
@@ -27,9 +26,7 @@ def _pristine_current_schema():
 def _client(store, now=1000.0):
     iid = store.accounts.upsert_account("main", None, True)
     prepare_home(store, now)
-    return TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: now,
-                                 background_work=False),
-                      base_url="http://127.0.0.1")
+    return account_client(store, now=now, background_work=False)[0]
 
 
 def prepare_home(store, now=1000.0):

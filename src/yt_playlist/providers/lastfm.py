@@ -10,12 +10,12 @@ import logging
 import re
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.core import provider_queries
-from yt_playlist.integrations.base import CredentialedAccessState, IntegrationUnavailable
+from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.controllers.access_configuration import AccessConfiguration, resolve
 from yt_playlist.integrations.lastfm import LastFmIAO, TIMEOUT_S
 from yt_playlist.providers import descriptive_tags, genres
 from yt_playlist.util.matching import normalize, recording_title
-from yt_playlist.providers.base import EnrichmentResult
+from yt_playlist.providers.base import EnrichmentResult, IAOProvider
 from yt_playlist.util import net
 
 name = "lastfm"
@@ -23,11 +23,13 @@ name = "lastfm"
 logger = logging.getLogger(__name__)
 
 _iao = LastFmIAO()
-
-
-def access(store=None):
-    source = AccessConfiguration(getattr(store, 'settings', None)).credential_source('LASTFM_API_KEY', 'lastfm_api_key')
-    return _iao.context(CredentialedAccessState.for_store(store, source))
+_provider = IAOProvider(
+    lambda: _iao,
+    credential=lambda store: AccessConfiguration(getattr(store, 'settings', None)).credential_source(
+        'LASTFM_API_KEY', 'lastfm_api_key'),
+)
+access = _provider.access
+tripped = _provider.tripped
 
 
 def api_key(store=None, config_path=None):
@@ -40,10 +42,6 @@ def api_key(store=None, config_path=None):
 
 def available(store=None) -> bool:
     return api_key(store) is not None
-
-
-def tripped() -> bool:
-    return not _iao.availability().ready(_iao.now())
 
 
 def probe(track, store=None, key=None) -> EnrichmentResult:

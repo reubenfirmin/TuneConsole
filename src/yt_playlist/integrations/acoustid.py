@@ -7,11 +7,13 @@ from threading import Lock
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
 from uuid import UUID
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import (
+    Availability, InFlight, IntegrationUnavailable, NoRedirectHandler, RateLimiter,
+)
 from yt_playlist.integrations.musicbrainz import USER_AGENT
 from yt_playlist.util import net
 
@@ -19,11 +21,6 @@ from yt_playlist.util import net
 ENDPOINT = 'https://api.acoustid.org/v2/lookup'
 CACHE_SIZE = 512
 MAX_RESPONSE = 256 * 1024
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 @dataclass(frozen=True)
@@ -66,25 +63,39 @@ class AcoustIDIAO:
         self.cache = OrderedDict()
         self.wait = Availability()
         self.credential_waits = OrderedDict()
+        self._inflight = InFlight()
 
     def lookup(self, fingerprint, duration, credentials):
         check_cancellable_work()
+        client, user = credentials()
+        if not client or not user:
+            return ()
+        digest = (sha256(client.encode()).digest(), sha256(user.encode()).digest())
+        identity = (digest, duration, fingerprint)
         with self.lock:
-            client, user = credentials()
-            if not client or not user:
-                return ()
-            digest = (sha256(client.encode()).digest(), sha256(user.encode()).digest())
-            identity = (digest, duration, fingerprint)
             cached = self.cache.get(identity)
             if cached and self.now() < cached[0]:
                 self.cache.move_to_end(identity)
                 return cached[1]
-            wait = max(self.wait, self.credential_waits.get(digest, Availability()),
-                       key=lambda item: item.retry_at)
+        with self._inflight.key(identity):
+            with self.lock:
+                cached = self.cache.get(identity)
+                if cached and self.now() < cached[0]:
+                    self.cache.move_to_end(identity)
+                    return cached[1]
+                wait = max(self.wait, self.credential_waits.get(digest, Availability()),
+                           key=lambda item: item.retry_at)
+                outage = wait is self.wait
             if not wait.ready(self.now()):
-                raise IntegrationUnavailable('acoustid', wait.error, wait.retry_at, outage=wait is self.wait)
+                raise IntegrationUnavailable('acoustid', wait.error, wait.retry_at, outage=outage)
             self.pacer.wait()
             check_cancellable_work()
+            with self.lock:
+                wait = max(self.wait, self.credential_waits.get(digest, Availability()),
+                           key=lambda item: item.retry_at)
+                outage = wait is self.wait
+            if not wait.ready(self.now()):
+                raise IntegrationUnavailable('acoustid', wait.error, wait.retry_at, outage=outage)
             if credentials() != (client, user):
                 raise IntegrationUnavailable('acoustid', 'AcoustID key changed', self.now(), outage=False)
             try:
@@ -96,18 +107,21 @@ class AcoustIDIAO:
                 reason = f'AcoustID HTTP {exc.code}' if isinstance(exc, HTTPError) else 'AcoustID lookup unavailable'
                 if isinstance(exc, HTTPError):
                     exc.close()
-                if outage:
-                    self.wait = Availability(retry_at, reason)
-                else:
-                    self.credential_waits[digest] = Availability(retry_at, reason)
-                    self.credential_waits.move_to_end(digest)
-                    if len(self.credential_waits) > 64:
-                        self.credential_waits.popitem(last=False)
+                with self.lock:
+                    if outage:
+                        if retry_at >= self.wait.retry_at:
+                            self.wait = Availability(retry_at, reason)
+                    else:
+                        self.credential_waits[digest] = Availability(retry_at, reason)
+                        self.credential_waits.move_to_end(digest)
+                        if len(self.credential_waits) > 64:
+                            self.credential_waits.popitem(last=False)
                 raise IntegrationUnavailable('acoustid', reason, retry_at, outage=outage) from exc
-            self.cache[identity] = (self.now() + (86400 if matches else 3600), matches)
-            self.cache.move_to_end(identity)
-            if len(self.cache) > CACHE_SIZE:
-                self.cache.popitem(last=False)
+            with self.lock:
+                self.cache[identity] = (self.now() + (86400 if matches else 3600), matches)
+                self.cache.move_to_end(identity)
+                if len(self.cache) > CACHE_SIZE:
+                    self.cache.popitem(last=False)
             return matches
 
     def _request(self, fingerprint, duration, client, user):
@@ -115,7 +129,7 @@ class AcoustIDIAO:
                           'meta': 'recordings', 'format': 'json'}).encode('ascii')
         request = Request(ENDPOINT, data=body, headers={'User-Agent': USER_AGENT,
             'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json'}, method='POST')
-        open_request = self.open or build_opener(_NoRedirect()).open
+        open_request = self.open or build_opener(NoRedirectHandler()).open
         with open_request(request, timeout=12) as response:
             body = response.read(MAX_RESPONSE + 1)
         if len(body) > MAX_RESPONSE:

@@ -17,12 +17,6 @@ from coverage import Coverage, CoverageData
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    # These plugin/process checks do not construct the web application.
-    pass
-
-
 def overlap_module():
     path = Path(__file__).resolve().parents[1] / "scripts/test-coverage-overlap.py"
     spec = importlib.util.spec_from_file_location("test_coverage_overlap", path)

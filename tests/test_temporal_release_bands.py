@@ -13,11 +13,6 @@ from tests.group_support import publish_keyed
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Date selection tests do not construct an HTTP application."""
-
-
 def _library(store, monkeypatch, years, *, modes=1):
     iid = store.accounts.upsert_account("main", None, True)
     rows, vectors, membership = [], [], {}

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from tests.audio_vibe_fixture_support import (
-    assert_only_playback_annotations, disable_periodic_library_sync, scored_fits, specialist_store)
+    assert_only_playback_annotations, scored_fits, specialist_store)
 from tests.rec.test_vibe_prediction import catalog_track as track, drain, fits
 from tests.test_audio_vibe_cruise import samples
 from yt_playlist.core import features

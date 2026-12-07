@@ -367,9 +367,6 @@ class RecommendationModel:
     def get_rec_artist_vectors(self):
         return self.vectors.rows('rec_artist_vectors')
 
-    def rec_artist_vectors_count(self):
-        return self.vectors.count('rec_artist_vectors')
-
     def replace_rec_artist_content_vectors(self, rows):
         return self.vectors.replace('rec_artist_content_vectors', rows, self._embedding_settings())
 

@@ -14,6 +14,7 @@ from yt_playlist.repos.recording_relationships import revision as version_revisi
 
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.repos.models import Playlist
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 _FIRST_TRACK_THUMBNAIL = (
@@ -523,7 +524,7 @@ class PlaylistRepo(Repo):
         accounts = tuple(connected)
         if not accounts:
             return None
-        slots = ','.join('?' for _ in accounts)
+        slots = in_placeholders(accounts)
         row = self.conn.execute(
             f'SELECT id FROM accounts WHERE active=1 AND is_master=1 AND id IN ({slots}) LIMIT 1',
             accounts).fetchone()
@@ -556,15 +557,20 @@ class PlaylistRepo(Repo):
             WHERE i.playlist_id=? ORDER BY i.position
         ''', (playlist_id,))]
         videos = {}
-        recordings = set(item['recording_id'] for item in entries)
-        if recordings:
+        recordings = list(dict.fromkeys(item['recording_id'] for item in entries))
+        for page in chunked(recordings):
+            placeholders = in_placeholders(page)
             for source in self.conn.execute(f'''
-                SELECT COALESCE(r.redirect_recording_id,r.id) AS recording_id,s.video_id
-                  FROM track_sources s JOIN recordings r ON r.id=s.recording_id
-                 WHERE s.source_type='youtube' AND s.video_id IS NOT NULL
-                   AND COALESCE(r.redirect_recording_id,r.id) IN ({','.join('?' for _ in recordings)})
-                 ORDER BY s.id
-            ''', tuple(recordings)):
+                WITH target_recordings(id, canonical_id) AS (
+                    SELECT id,id FROM recordings WHERE id IN ({placeholders}) AND redirect_recording_id IS NULL
+                    UNION ALL
+                    SELECT id,redirect_recording_id FROM recordings WHERE redirect_recording_id IN ({placeholders})
+                )
+                SELECT r.canonical_id AS recording_id,s.video_id
+                FROM target_recordings r JOIN track_sources s ON s.recording_id=r.id
+                WHERE s.source_type='youtube' AND s.video_id IS NOT NULL
+                ORDER BY s.id
+            ''', (*page, *page)):
                 videos.setdefault(source['recording_id'], []).append(source['video_id'])
         for item in entries:
             item['youtube_ids'] = videos.get(item['recording_id'], [])
@@ -693,27 +699,42 @@ class PlaylistRepo(Repo):
                     anchor = item[0]
                 elif item[0] not in baseline_ids:
                     buckets.setdefault(anchor, []).append(item)
+            missing_videos = list(dict.fromkeys(
+                item['video_id'] for item in remote if item.get('local_id') is None))
+            sources_by_video = {}
+            for page in chunked(missing_videos):
+                marks = in_placeholders(page)
+                for row in self.conn.execute(
+                        f'SELECT video_id,id,recording_id FROM track_sources WHERE video_id IN ({marks})', page):
+                    sources_by_video.setdefault(row['video_id'], (row['id'], row['recording_id']))
             ordered = list(buckets[None])
             for item in remote:
                 local_id = item.get('local_id')
                 if local_id is not None:
                     ordered.append(by_id[local_id])
                 else:
-                    source = self.conn.execute('SELECT id,recording_id FROM track_sources WHERE video_id=?',
-                                               (item['video_id'],)).fetchone()
+                    source = sources_by_video.get(item['video_id'])
                     if source is None:
                         return False
-                    ordered.append([None, source['id'], source['recording_id'], None, None, None])
+                    ordered.append([None, source[0], source[1], None, None, None])
                 ordered.extend(buckets.get(local_id, ()))
             undo = json.dumps({'title': owner['title'], 'entries': old})
             self.conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (playlist_id,))
-            for position, item in enumerate(ordered):
-                cursor = self.conn.execute('''
+            existing_rows = [(item[0], playlist_id, position, *item[1:])
+                             for position, item in enumerate(ordered) if item[0] is not None]
+            if existing_rows:
+                self.conn.executemany('''
                     INSERT INTO playlist_items(id,playlist_id,position,track_source_id,recording_id,
                         recording_reference,playback_source_policy,source_pin_id)
                     VALUES (?,?,?,?,?,?,?,?)
-                ''', (item[0], playlist_id, position, *item[1:]))
+                ''', existing_rows)
+            for position, item in enumerate(ordered):
                 if item[0] is None:
+                    cursor = self.conn.execute('''
+                        INSERT INTO playlist_items(id,playlist_id,position,track_source_id,recording_id,
+                            recording_reference,playback_source_policy,source_pin_id)
+                        VALUES (?,?,?,?,?,?,?,?)
+                    ''', (None, playlist_id, position, *item[1:]))
                     item[0] = cursor.lastrowid
             new_by_video = {}
             for item in ordered:
@@ -724,8 +745,7 @@ class PlaylistRepo(Repo):
                 if item.get('local_id') is not None:
                     local_id = item['local_id']
                 else:
-                    source_id = self.conn.execute('SELECT id FROM track_sources WHERE video_id=?',
-                                                  (item['video_id'],)).fetchone()[0]
+                    source_id = sources_by_video[item['video_id']][0]
                     local_id = new_by_video[source_id].pop(0)
                 final_remote.append({**item, 'local_id': local_id})
             now = time.time()
@@ -780,6 +800,10 @@ class PlaylistRepo(Repo):
     def is_quarantined_playlist(self, ytm, *, account_id=None) -> bool:
         ytm = resolve(self.conn,ytm,account_id)
         return self.conn.execute('SELECT 1 FROM quarantined_playlists WHERE playlist_scope_id=?', (ytm,)).fetchone() is not None
+
+    @synchronized
+    def quarantined_playlist_scope_ids(self) -> frozenset[int]:
+        return frozenset(row[0] for row in self.conn.execute('SELECT playlist_scope_id FROM quarantined_playlists'))
 
     @synchronized
     def playlist_video_types(self, playlist_id):
@@ -975,29 +999,64 @@ class PlaylistRepo(Repo):
         return playlist_id
 
     @synchronized
-    def liked_membership_target(self, account_id, provider_playlist_id, video_id):
+    def liked_membership_playlist(self, account_id, provider_playlist_id):
         lm = self.conn.execute(
-            "SELECT id FROM active_playlists WHERE account_id=? AND provider_playlist_id=?", (account_id,provider_playlist_id)).fetchone()
+            "SELECT id FROM active_playlists WHERE account_id=? AND provider_playlist_id=?",
+            (account_id, provider_playlist_id)).fetchone()
+        return lm['id'] if lm is not None else None
+
+    @synchronized
+    def liked_membership_target(self, account_id, provider_playlist_id, video_id):
+        lm_id = self.liked_membership_playlist(account_id, provider_playlist_id)
+        if lm_id is None:
+            return None
         row = self.conn.execute(
             "SELECT id FROM track_sources WHERE video_id=? AND library_origin IS NOT NULL", (video_id,)).fetchone()
-        if lm is None or row is None:
-            return None
-        return lm['id']
+        return lm_id if row is not None else None
 
     @synchronized
     def set_liked_membership(self, lm_id, video_id, on):
+        self.set_liked_memberships(lm_id, {video_id: on})
+
+    @synchronized
+    def set_liked_memberships(self, lm_id, updates, *, require_library=False):
+        if not updates:
+            return
         with self.conn.atomic(join=True):
-            if on:
-                self.conn.execute(
-                    "INSERT INTO playlist_items(playlist_id,track_source_id,position) "
-                    "SELECT ?,s.id,(SELECT IFNULL(MAX(position),-1)+1 FROM playlist_items WHERE playlist_id=?) "
-                    "FROM track_sources s WHERE s.video_id=? AND NOT EXISTS ("
-                    "SELECT 1 FROM playlist_items p WHERE p.playlist_id=? AND p.track_source_id=s.id)",
-                    (lm_id, lm_id, video_id, lm_id))
-            else:
-                self.conn.execute(
-                    "DELETE FROM playlist_items WHERE playlist_id=? "
-                    "AND track_source_id=(SELECT id FROM track_sources WHERE video_id=?)", (lm_id, video_id))
+            videos = list(updates)
+            sources = {}
+            library_filter = ' AND library_origin IS NOT NULL' if require_library else ''
+            for page in chunked(videos):
+                marks = in_placeholders(page)
+                for row in self.conn.execute(
+                        f'SELECT video_id,id FROM track_sources WHERE video_id IN ({marks}){library_filter}', page):
+                    sources.setdefault(row['video_id'], row['id'])
+            if not sources:
+                return
+            to_add = [sources[video] for video, on in updates.items() if on and video in sources]
+            to_remove = [sources[video] for video, on in updates.items() if not on and video in sources]
+            if to_add:
+                existing = set()
+                for page in chunked(to_add):
+                    marks = in_placeholders(page)
+                    existing.update(row[0] for row in self.conn.execute(
+                        f'SELECT track_source_id FROM playlist_items WHERE playlist_id=? '
+                        f'AND track_source_id IN ({marks})', (lm_id, *page)))
+                insert_ids = [sid for sid in dict.fromkeys(to_add) if sid not in existing]
+                if insert_ids:
+                    next_pos = self.conn.execute(
+                        'SELECT IFNULL(MAX(position),-1)+1 FROM playlist_items WHERE playlist_id=?',
+                        (lm_id,)).fetchone()[0]
+                    self.conn.executemany(
+                        'INSERT INTO playlist_items(playlist_id,track_source_id,position) VALUES (?,?,?)',
+                        [(lm_id, sid, next_pos + offset) for offset, sid in enumerate(insert_ids)])
+            if to_remove:
+                unique_remove = list(dict.fromkeys(to_remove))
+                for page in chunked(unique_remove):
+                    marks = in_placeholders(page)
+                    self.conn.execute(
+                        f'DELETE FROM playlist_items WHERE playlist_id=? AND track_source_id IN ({marks})',
+                        (lm_id, *page))
             self.conn.execute(
                 "UPDATE main.playlists SET track_count=("
                 "SELECT COUNT(*) FROM playlist_items WHERE playlist_id=?) WHERE id=?", (lm_id, lm_id))
@@ -1134,13 +1193,23 @@ class PlaylistRepo(Repo):
 
     @synchronized
     def get_playlist_track_keys(self, playlist_id) -> set[str]:
-        rows = self.conn.execute(
-            "SELECT COALESCE(saved.identity_key,t.identity_key) AS identity_key FROM playlist_items pt "
-            "JOIN catalog_tracks t ON t.id=pt.track_source_id "
-            "LEFT JOIN recordings origin ON origin.id=pt.recording_id "
-            "LEFT JOIN recordings saved ON saved.id=COALESCE(origin.redirect_recording_id,origin.id) "
-            "WHERE pt.playlist_id=?", (playlist_id,)).fetchall()
-        return {r["identity_key"] for r in rows}
+        return self.get_playlists_track_keys((playlist_id,)).get(playlist_id, set())
+
+    @synchronized
+    def get_playlists_track_keys(self, playlist_ids) -> dict[int, set[str]]:
+        requested = list(dict.fromkeys(playlist_ids))
+        result = {pid: set() for pid in requested}
+        for page in chunked(requested):
+            marks = in_placeholders(page)
+            for row in self.conn.execute(
+                "SELECT pt.playlist_id, COALESCE(saved.identity_key,t.identity_key) AS identity_key "
+                "FROM playlist_items pt "
+                "JOIN catalog_tracks t ON t.id=pt.track_source_id "
+                "LEFT JOIN recordings origin ON origin.id=pt.recording_id "
+                "LEFT JOIN recordings saved ON saved.id=COALESCE(origin.redirect_recording_id,origin.id) "
+                f"WHERE pt.playlist_id IN ({marks})", page):
+                result[row["playlist_id"]].add(row["identity_key"])
+        return result
 
     @snapshot_read
     def cleanup_membership_facts(self, excluded_group):
@@ -1167,9 +1236,18 @@ class PlaylistRepo(Repo):
 
     @snapshot_read
     def snapshot_track_facts(self, track_ids):
+        ordered = list(track_ids)
+        if not ordered:
+            return []
+        unique = list(dict.fromkeys(ordered))
+        by_id = {}
+        for page in chunked(unique):
+            marks = in_placeholders(page)
+            for row in self.conn.execute(f'SELECT id,identity_key FROM catalog_tracks WHERE id IN ({marks})', page):
+                by_id[row['id']] = dict(row)
         result = []
-        for entry in track_ids:
-            row = self.conn.execute('SELECT id,identity_key FROM catalog_tracks WHERE id=?', (entry,)).fetchone()
+        for entry in ordered:
+            row = by_id.get(entry)
             if row is None:
                 raise ValueError('Unknown track reference')
             result.append(dict(row))

@@ -563,14 +563,19 @@ def test_real_journal_append_failure_propagates_without_reusing_sequence_or_cert
     shard.report.update(expected=['test_product.py::test_fault'], selected=['test_product.py::test_fault'],
                         file_owners={'test_product.py': 1}, estimated_seconds=[1])
     shard.event('start', nodeid='test_product.py::test_fault')
-    open_file = Path.open
+    real_stream = shard._journal_stream
 
-    def fail(path, *args, **kwargs):
-        if path == shard.journal and args == ('ab',):
+    class _FailingStream:
+        def write(self, data):
             raise OSError('actual journal append failure')
-        return open_file(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, 'open', fail)
+        def flush(self):
+            pass
+
+        def close(self):
+            real_stream.close()
+
+    monkeypatch.setattr(shard, '_journal_stream', _FailingStream())
     with pytest.raises(OSError, match='actual journal append failure'):
         shard.event('phase', nodeid='test_product.py::test_fault', phase='setup')
     before = shard.journal.read_bytes()
@@ -681,12 +686,19 @@ def test_failure_after_terminal_sync_cannot_certify_a_passing_shard(tmp_path, mo
         with pytest.raises(OSError, match='cleanup failed'):
             command.throw(OSError('cleanup failed'))
     else:
-        open_file = Path.open
-        def fail(path, *args, **kwargs):
-            if path == shard.journal and args == ('ab',):
+        real_stream = shard._journal_stream
+
+        class _FailingStream:
+            def write(self, data):
                 raise OSError('timing append failed')
-            return open_file(path, *args, **kwargs)
-        monkeypatch.setattr(Path, 'open', fail)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                real_stream.close()
+
+        monkeypatch.setattr(shard, '_journal_stream', _FailingStream())
         with pytest.raises(OSError, match='timing append failed'):
             command.send(0)
     assert shard.journal.read_bytes() == synchronized
@@ -723,6 +735,7 @@ def test_source_receipt_keeps_both_sides_of_a_run_including_added_and_removed_fi
     removed.unlink()
     (tmp_path / 'tests').mkdir()
     (tmp_path / 'tests' / 'added.py').write_bytes(b'added\n')
+    (tmp_path / 'tests' / 'check_uncollected.py').write_bytes(b'ignored\n')
     shard.pytest_sessionfinish(None, 0)
     report = json.loads(path.read_text())
     assert report['sources'] == before['sources']

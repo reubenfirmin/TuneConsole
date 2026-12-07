@@ -64,8 +64,9 @@
       bodyReady.then(function (body) {
         try {
           if (hook.stopped) return;
+          var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
           window.postMessage({__tcCuration: Object.assign({}, observation, outcome,
-            {body: (body || "").slice(0, BODY_CAP)})}, "*");
+            {body: (body || "").slice(0, BODY_CAP)})}, targetOrigin);
         } catch (e) {}
       }).catch(function () {});
     }

@@ -14,11 +14,9 @@ from yt_playlist.library.spotify_library import (SpotifyLibraryFormatError,
                                                   prepare_spotify_library)
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    # Playlist transfer does not depend on the shipped genre taxonomy.
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)

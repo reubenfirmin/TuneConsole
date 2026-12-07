@@ -78,7 +78,6 @@ def test_album_change_updates_immediately_in_place_and_persists(live_artist_app,
     # Playwright may scroll a low row into view before clicking. Measure from
     # pointerdown, before the app handles the action, rather than that setup scroll.
     page.evaluate("window.addEventListener('pointerdown', () => {window.albumClickScroll = scrollY}, {capture: true, once: true})")
-    page.screenshot(path=f'/tmp/tuneconsole-dev-2007-{width}-{initial_saved}-before.png')
     remote.release.clear()
     try:
         action.click()
@@ -90,13 +89,11 @@ def test_album_change_updates_immediately_in_place_and_persists(live_artist_app,
         assert ('MPREb_x' in app['store'].collection.saved_album_ids()) is initial_saved
         assert page.evaluate('document === window.albumDocument && document.querySelector("[data-album-library]").closest("tr") === window.albumRow')
         assert page.evaluate('scrollY') == scroll
-        page.screenshot(path=f'/tmp/tuneconsole-dev-2007-{width}-{initial_saved}-pending.png')
     finally:
         remote.release.set()
     expect(changed).to_be_enabled()
     assert page.evaluate('document === window.albumDocument && scrollY') == scroll
     assert remote.rated == [('PLAUDIO', 'INDIFFERENT' if initial_saved else 'LIKE')]
-    page.screenshot(path=f'/tmp/tuneconsole-dev-2007-{width}-{initial_saved}-confirmed.png')
     page.reload()
     expect(page.get_by_role('button', name='Save' if initial_saved else 'Unsave', exact=True)).to_be_enabled()
     assert ('MPREb_x' in app['store'].collection.saved_album_ids()) is not initial_saved

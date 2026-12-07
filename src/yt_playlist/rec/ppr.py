@@ -113,12 +113,44 @@ def rankings_from_members(members, graph, *, alpha, iters, tol, depth):
     if W is None:
         return {}
     out = {}
+    active_groups, seeds = [], []
     for group, recordings in members.items():
-        check_stopping()
         seed = [idx[key] for key in recordings if key in idx]
         if not seed:
             out[group] = []
+        else:
+            active_groups.append(group)
+            seeds.append(seed)
+    if not active_groups:
+        return out
+    n, m = W.shape[0], len(active_groups)
+    P = np.zeros((n, m), dtype=np.float64)
+    for col, seed in enumerate(seeds):
+        P[seed, col] = 1.0 / len(seed)
+    R = P.copy()
+    if tol > 0.0:
+        pending = np.arange(m)
+        for _ in range(iters):
+            check_stopping()
+            nxt = (1.0 - alpha) * P[:, pending] + alpha * (W @ R[:, pending])
+            diff = np.abs(nxt - R[:, pending]).sum(axis=0)
+            R[:, pending] = nxt
+            pending = pending[diff >= tol]
+            if len(pending) == 0:
+                break
+    else:
+        for _ in range(iters):
+            check_stopping()
+            R = (1.0 - alpha) * P + alpha * (W @ R)
+    for col, group in enumerate(active_groups):
+        r = R[:, col]
+        if depth <= 0:
+            out[group] = []
             continue
-        r = ppr_rank(W, seed, alpha=alpha, iters=iters, tol=tol)
-        out[group] = [keys[i] for i in np.argsort(-r)[:depth]]
+        if depth < n:
+            top = np.argpartition(-r, depth - 1)[:depth]
+            order = top[np.argsort(-r[top], kind='stable')]
+        else:
+            order = np.argsort(-r, kind='stable')[:depth]
+        out[group] = [keys[i] for i in order]
     return out

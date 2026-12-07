@@ -63,10 +63,6 @@ def _fetch_plan(store, groups):
     return stories(store).fetch_plan(groups)
 
 
-def _publish_pool(store, now):
-    return stories(store).publish_pool(now)
-
-
 def prewarm_pool(store, now, fetch_fn=None, limit=PREWARM_POOL, *, subjects=None, fetch_limit=None):
     return stories(store).prewarm(now, fetch_fn, limit, subjects=subjects, fetch_limit=fetch_limit)
 
@@ -89,10 +85,6 @@ def refresh_summary(store, subj, now, fetch_fn):
 
 def _genres_in_token(store, token):
     return stories(store).genres_in_token(token)
-
-
-def _story_songs(store, card, group, now):
-    return stories(store).songs(card, group, now)
 
 
 def decorate(store, subj):

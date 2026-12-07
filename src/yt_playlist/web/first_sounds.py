@@ -101,11 +101,21 @@ class FirstSounds:
                 present.add(recording)
                 if len(added) >= needed:
                     break
-        if added and self._append(state, playlist, added, policy['membership_revision']):
-            # Ordinary queue publication is independent of sensor delivery.
-            jobs = getattr(self.ctx, 'background_jobs', None)
-            if jobs is not None:
-                jobs.changed(playlist_id)
+        if added:
+            work = getattr(self.ctx, 'work', None)
+            if work is None or work.coordinator.current:
+                published = self._append(state, playlist, added, policy['membership_revision'])
+            else:
+                from yt_playlist.core.db_context import release_request_read
+                published = work.command(
+                    self._append, state, playlist, added, policy['membership_revision'])
+                if published:
+                    release_request_read()
+            if published:
+                # Ordinary queue publication is independent of sensor delivery.
+                jobs = getattr(self.ctx, 'background_jobs', None)
+                if jobs is not None:
+                    jobs.changed(playlist_id)
 
     @finalizer
     def _append(self, state, playlist, added, membership_revision):

@@ -28,7 +28,11 @@ def build(ctx, *, commands=None):
         if request.method == "POST":
             origin = request.headers.get("origin") or request.headers.get("referer")
             if origin:
-                source, target = urlsplit(origin), urlsplit(str(request.url))
+                try:
+                    source, target = urlsplit(origin), urlsplit(str(request.url))
+                    _ = source.port
+                except ValueError:
+                    raise HTTPException(403, "cross-origin request blocked")
                 if (source.scheme, source.netloc) != (target.scheme, target.netloc):
                     raise HTTPException(403, "cross-origin request blocked")
         return commands

@@ -53,6 +53,10 @@ jobs:
         with:
           path: packaging/macos/.sparkle/distribution.tar.xz
           key: sparkle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/macos/build.sh') }}
+      - uses: actions/cache@v4
+        with:
+          path: packaging/macos/.audio
+          key: audio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/macos/audio-versions.env', 'packaging/macos/build-audio.sh') }}
       - name: Prepare locked dependencies within their own budget
         timeout-minutes: 9
         run: python3 packaging/ci_stage.py --timeout 240 --attempts 2 macos-dependencies -- packaging/macos/build.sh --prepare-only

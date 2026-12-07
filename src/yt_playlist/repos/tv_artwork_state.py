@@ -3,6 +3,7 @@ import json
 from uuid import uuid4
 
 from yt_playlist.repos import artist_keys, worker_settings
+from yt_playlist.repos.sql import in_placeholders
 
 
 KEY = 'tv_artwork'
@@ -32,7 +33,7 @@ def read(conn, surface):
         return None
     results = state['results']
     ids = {row['artist_id'] for row in results.values()} - {None}
-    marks = ','.join('?' for _ in ids)
+    marks = in_placeholders(ids)
     stored = {identity: json.loads(raw) for identity, raw in conn.execute(
         f'SELECT id,tv_artwork FROM artists WHERE id IN ({marks}) AND tv_artwork IS NOT NULL', tuple(ids))}
     return {key: row['value'] if row['artist_id'] is None else stored[row['artist_id']][key]

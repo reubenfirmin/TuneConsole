@@ -38,8 +38,29 @@ document.addEventListener('htmx:afterSwap', (e) => {
   }
   var metaDone = false, metadataTable = null, metadataRequest = null, playsRequest = null;
   var metadataRevision = 0, readsActive = true;
+  var cellsTimer = null, playsTimer = null;
+  function stopTimers() {
+    if (cellsTimer !== null) { clearInterval(cellsTimer); cellsTimer = null; }
+    if (playsTimer !== null) { clearInterval(playsTimer); playsTimer = null; }
+  }
+  function syncTimers() {
+    if (!readsActive || document.hidden) { stopTimers(); return; }
+    var hasPlaylist = /^\/playlist\/(\d+)/.test(location.pathname) && !!document.querySelector('tr[data-vid]');
+    if (hasPlaylist && !metaDone) {
+      if (cellsTimer === null) cellsTimer = setInterval(refreshCells, 2500);
+    } else if (cellsTimer !== null) {
+      clearInterval(cellsTimer); cellsTimer = null;
+    }
+    var hasPlays = !!document.querySelector('tr[data-vid]:has(.track-plays)');
+    if (hasPlays) {
+      if (playsTimer === null) playsTimer = setInterval(refreshPlays, 2500);
+    } else if (playsTimer !== null) {
+      clearInterval(playsTimer); playsTimer = null;
+    }
+  }
   function cancelReads() {
     readsActive = false;
+    stopTimers();
     metadataRevision++; metaDone = false;
     metadataRequest?.abort(); metadataRequest = null;
     playsRequest?.abort(); playsRequest = null;
@@ -114,16 +135,7 @@ document.addEventListener('htmx:afterSwap', (e) => {
           var g = row.querySelector('.genre-display-wrap');
           if (g && !g.querySelector('.gtag')) {
             var hint = g.querySelector('.ghint');
-            if (hint) {
-              var badge = document.createElement('span');
-              badge.className = 'gtag';
-              badge.title = c.genre;
-              var label = document.createElement('span');
-              label.className = 'gtag-label';
-              label.textContent = c.genre;
-              badge.append(label);
-              hint.replaceWith(badge);
-            }
+            if (hint) hint.replaceWith(window.tcGenreBadge(c.genre));
             row.setAttribute('data-genre', String(c.genre).toLowerCase());
           }
         }
@@ -136,7 +148,7 @@ document.addEventListener('htmx:afterSwap', (e) => {
       if (facets && d.feedback_version && facets.dataset.metadataVersion !== d.feedback_version) {
         document.body.dispatchEvent(new CustomEvent('playlist-metadata-changed'));
       }
-      if (d.pending === 0) metaDone = true;   // everything resolved: stop refreshing cells
+      if (d.pending === 0) { metaDone = true; syncTimers(); }   // everything resolved: stop refreshing cells
     }).catch(function () {}).finally(function () {
       if (metadataRequest !== request) return;
       metadataRequest = null;
@@ -200,16 +212,19 @@ document.addEventListener('htmx:afterSwap', (e) => {
   window.addEventListener('playback-state', highlightCurrent);
   function resumeReads() {
     readsActive = true;
-    highlightCurrent(); refreshCells(); refreshPlays();
+    highlightCurrent(); refreshCells(); refreshPlays(); syncTimers();
   }
   window.addEventListener('app-page-changed', resumeReads);
   window.addEventListener('pageshow', resumeReads);
-  document.addEventListener('htmx:afterSwap', function () { highlightCurrent(); refreshCells(); refreshPlays(); });
-  document.addEventListener('DOMContentLoaded', function () { highlightCurrent(); refreshCells(); }, {once: true});
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) stopTimers();
+    else if (readsActive) { refreshCells(); refreshPlays(); syncTimers(); }
+  });
+  document.addEventListener('htmx:afterSwap', function () { highlightCurrent(); refreshCells(); refreshPlays(); syncTimers(); });
+  document.addEventListener('DOMContentLoaded', function () { highlightCurrent(); refreshCells(); syncTimers(); }, {once: true});
   highlightCurrent();
   refreshCells();
   refreshPlays();
-  setInterval(refreshCells, 2500);
-  setInterval(refreshPlays, 2500);
+  syncTimers();
 })();
 

@@ -62,7 +62,6 @@ def test_seed_songs_wrapping_and_restore(page, cluster_library, action_evidence,
     page.get_by_role('button', name='Explore my festival', exact=True).click()
     cluster_link = page.locator('#app-navigation-menu a[href="/clusters"]')
     expect(cluster_link).to_be_visible()
-    page.screenshot(path='/tmp/tuneconsole-root-review-1968-navigation-20261204.png', full_page=True)
     cluster_link.click()
     expect(page.locator(".cluster-graph canvas")).to_have_count(1)
     _add(page, ARTISTS[0], "artist")
@@ -100,7 +99,7 @@ def test_seed_songs_wrapping_and_restore(page, cluster_library, action_evidence,
     assert page.evaluate(seed_identity) == seeds
     assert page.evaluate(f"{DATA}.randomSeed") == saved_seed
     page.wait_for_function(f"{DATA}._pendingView == null", timeout=5000)
-    restored = page.evaluate(f"({{zoom: {DATA}._fg.zoom(), view: JSON.parse(localStorage.getItem({DATA}._canvasKey({DATA}.activeId))).view}})")
+    restored = page.evaluate(f"({{zoom: {DATA}._fg.zoom(), view: JSON.parse(localStorage.getItem(ClusterCanvases.key({DATA}.activeId))).view}})")
     assert abs(restored["zoom"] - saved_zoom) < 0.01, (saved_zoom, restored)
     for width in (1440, 1920):
         page.set_viewport_size({"width": width, "height": 1050})
@@ -151,7 +150,7 @@ def test_removing_an_artist_keeps_developed_branches(page, cluster_library):
 def curated_canvas(page, cluster_library, action_evidence):
     page.add_init_script(f"""window.canvasShape = saved => {{
       const c = {DATA};
-      const s = saved ? JSON.parse(localStorage.getItem(c._canvasKey(c.activeId))) : c._stateBlob();
+      const s = saved ? JSON.parse(localStorage.getItem(ClusterCanvases.key(c.activeId))) : c._stateBlob();
       return {{nodes: s.nodes.map(n => ({{id: n.id, parentId: n.parentId, key: n.key,
           state: n.state,
           // Optional seed fields have the same meaning before and after JSON storage.
@@ -237,7 +236,6 @@ def test_refinement_failure_preserves_canvas_and_allows_retry(page, curated_canv
 @pytest.mark.parametrize("action", ["add"])
 def test_refinement_accepts_authoritative_empty_rings(page, curated_canvas, action):
     page.set_viewport_size({"width": 1440, "height": 1050})
-    page.screenshot(path='/tmp/tuneconsole-root-review-1968-canvas-before-20261204.png', full_page=True)
     before = page.evaluate("canvasShape(false)")
     active_id = page.evaluate(f"{DATA}.activeId")
     page.route("**/clusters/expand", lambda route: route.fulfill(json={"ring": []}))
@@ -255,14 +253,12 @@ def test_refinement_accepts_authoritative_empty_rings(page, curated_canvas, acti
     assert shape["trunk"] == [2]
     page.evaluate(f"{DATA}._flushState()")
     assert page.evaluate("canvasShape(true)") == shape
-    page.screenshot(path='/tmp/tuneconsole-root-review-1968-canvas-empty-ring-20261204.png', full_page=True)
     page.reload()
     expect(page.locator(".cluster-center .cn-seed")).to_have_text(["A", "B", "C"])
     expect(page.locator('.cluster-savebar input[name="name"]')).to_have_value("Curated canvas")
     assert page.evaluate(f"{DATA}.activeId") == active_id
     assert page.evaluate("canvasShape(false)") == shape
     assert page.evaluate("canvasShape(true)") == shape
-    page.screenshot(path='/tmp/tuneconsole-root-review-1968-canvas-reloaded-20261204.png', full_page=True)
 
 
 def test_refinement_does_not_overwrite_curation_during_fetch(page, curated_canvas):
@@ -523,7 +519,7 @@ def test_shared_state_load_cannot_overwrite_a_replacement_canvas(page, curated_c
     assert page.evaluate(f"{DATA}.clusterError") == 'Current error'
     assert page.evaluate(f"{DATA}.retryAction") == {"type": "grow", "nodeId": 5}
     assert page.evaluate("viewResets") == 0
-    saved = page.evaluate(f"JSON.parse(localStorage.getItem({DATA}._canvasKey({DATA}.activeId)))")
+    saved = page.evaluate(f"JSON.parse(localStorage.getItem(ClusterCanvases.key({DATA}.activeId)))")
     assert saved["playlistName"] == state["playlistName"]
 
 

@@ -5,6 +5,7 @@ function initVizTooltip() {
   let tip = null, current = null, hideTimer = null, plainText = '';
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const cssClass = (s) => String(s || '').split(/\s+/).filter(c => /^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(c)).join(' ');
   // A copy glyph so the user can grab the tooltip's text verbatim (to paste back as an example).
   const COPY_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"'
     + ' stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -55,16 +56,18 @@ function initVizTooltip() {
     if (d.desc) lines.push(d.desc);
     let h = '<button class="vt-copy" type="button" title="Copy to clipboard" aria-label="Copy">'
           + COPY_ICON + '</button>';
-    h += '<div class="vt-title' + (d.accent ? ' ' + d.accent : '') + '"'
+    const accentClass = cssClass(d.accent);
+    h += '<div class="vt-title' + (accentClass ? ' ' + accentClass : '') + '"'
        + (dot ? ' style="--dot:' + dot + '"' : '') + '>' + esc(d.title) + '</div>';
     if (d.desc) h += '<div class="vt-desc">' + esc(d.desc) + '</div>';
     for (const row of (d.rows || [])) {
       const value = row.arrow
         ? String(row.v).split(' to ').map(esc).join(' <span class="vt-change">to</span> ')
         : esc(row.v);
+      const toneClass = cssClass(row.t);
       h += '<div class="vt-row' + (row.div ? ' vt-div' : '') + '">'
          + '<span class="vt-l">' + esc(row.l) + '</span>'
-         + '<span class="vt-v' + (row.t ? ' ' + row.t : '') + '">' + value + '</span></div>';
+         + '<span class="vt-v' + (toneClass ? ' ' + toneClass : '') + '">' + value + '</span></div>';
       if (row.n) h += '<div class="vt-n">' + esc(row.n) + '</div>';
       lines.push(row.l + ': ' + row.v + (row.n ? ', ' + row.n : ''));
     }

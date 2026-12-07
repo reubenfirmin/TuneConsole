@@ -73,7 +73,7 @@ class PlaylistRadio:
         self.checked_checkpoint = False
         self.launch_requests = {}
         self.launch_results = OrderedDict()
-        self.launch_receipts = self.persistence.launch_receipts()
+        self.launch_receipts = OrderedDict(self.persistence.launch_receipts())
         self.cancelled_launches = OrderedDict()
         self._background_steps = {}
         self._recording_fills = set()
@@ -1149,7 +1149,20 @@ class PlaylistRadio:
         # Send desired state, one way. The extension adds missing songs and
         # refreshes Music itself; the app never reads YouTube's playlist back
         # or waits for it to match the saved queue.
-        mirror = self._send_recording_membership(s, mirror)
+        try:
+            mirror = self._send_recording_membership(s, mirror)
+        except WorkClosing:
+            raise
+        except Exception:
+            if not mirror['provider_playlist_id']:
+                attempts = getattr(s, 'publish_retries', 0) + 1
+                s.publish_retries = attempts
+                if attempts <= 3:
+                    logger.warning('Radio provider playlist creation deferred (attempt %d)',
+                                   attempts, exc_info=True)
+                    return Again(0 if attempts == 1 else .5 * 2 ** (attempts - 2))
+            raise
+        s.publish_retries = 0
         self._send_recording_queue(s, mirror)
 
     def rotate_recording(self, episode_id, occurrence_id):
@@ -1318,4 +1331,7 @@ class PlaylistRadio:
             if reserved and launch.launch_id is not None:
                 with self.lock:
                     self.launch_receipts[launch.launch_id] = session.episode_id
+                    self.launch_receipts.move_to_end(launch.launch_id)
+                    while len(self.launch_receipts) > 128:
+                        self.launch_receipts.popitem(last=False)
         return reserved

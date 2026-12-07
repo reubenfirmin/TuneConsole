@@ -21,11 +21,6 @@ from yt_playlist.repos.genres import GenreRepo
 pytestmark = pytest.mark.usefixtures('native_sql_calls')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Synchronous Home input readers do not construct the web app."""
-
-
 @pytest.fixture
 def home(fresh):
     store, _ = fresh

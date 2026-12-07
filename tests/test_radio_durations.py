@@ -12,11 +12,6 @@ from tests.radio_session_support import (
 )
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """The rendered playlist router has no application background lifecycle."""
-
-
 def test_startup_prefers_known_duration_within_the_same_rotation_slot():
     from yt_playlist.rec.radio_startup import _pick_startup
 

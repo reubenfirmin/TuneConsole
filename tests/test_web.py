@@ -107,12 +107,12 @@ def test_post_with_local_origin_allowed(store):
     with c.stream("GET", f"/sync/events/{r.json()['job_id']}") as events:
         "".join(events.iter_text())
 
-def test_get_with_foreign_host_still_allowed(store):
-    # Reads are exempt: the guard only protects state-changing methods.
+def test_get_with_foreign_host_rejected(store):
+    # DNS-rebinding guard applies to all HTTP requests, including sensitive GET routes.
     store.accounts.upsert_account("main", None, True)
     app = create_app(store, lambda: {}, now_fn=lambda: 1.0)
     c = TestClient(app, base_url="http://evil.example")
-    assert c.get("/").status_code == 200
+    assert c.get("/").status_code == 400
 
 
 def test_vendored_assets_served_locally(store):
@@ -215,19 +215,20 @@ def test_remove_playlist_preserves_group(store):
     assert store.playlists.get_playlist_groups().get("PLG") == "Workout"    # grouping reattaches
 
 
-def test_toasts_region_present_on_every_page(store):
+def test_global_error_toasts_removed_from_shell(store):
+    import jinja2
     store.accounts.upsert_account("main", None, True)
     app = create_app(store, lambda: {}, now_fn=lambda: 1.0)
     c = TestClient(app, base_url="http://127.0.0.1")
-    assert 'id="toasts"' in c.get("/").text
-
-
-def test_error_toast_partial_renders(store):
-    app = create_app(store, lambda: {}, now_fn=lambda: 1.0)
-    tmpl = app.state.ctx.templates.env.get_template("_partials/error_toast.html")
-    html = tmpl.render(message="Boom")
-    assert "Boom" in html
-    assert 'hx-swap-oob="afterbegin:#toasts"' in html
+    html = c.get("/").text
+    assert 'id="toasts"' not in html
+    assert 'toast-err' not in html
+    try:
+        app.state.ctx.templates.env.get_template("_partials/error_toast.html")
+    except jinja2.TemplateNotFound:
+        pass
+    else:
+        raise AssertionError("_partials/error_toast.html should be removed")
 
 
 def _seed_search(store):

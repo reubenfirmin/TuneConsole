@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos import genre_identity
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 class GenreRepo(Repo):
@@ -31,11 +32,10 @@ class GenreRepo(Repo):
         """Current, unretired genre identities in display-name order per family."""
         families = list(dict.fromkeys(families))
         result = {family: [] for family in families}
-        for offset in range(0, len(families), 200):
-            page = families[offset:offset + 200]
+        for page in chunked(families):
             for family, key in self.conn.execute(
                     'SELECT c.family_key,c.key FROM genre_catalog c WHERE c.family_key IN ('
-                    + ','.join('?' for _ in page) + ') '
+                    + in_placeholders(page) + ') '
                     'AND c.redirect_key IS NULL '
                     'ORDER BY c.name COLLATE NOCASE', page):
                 result[family].append(key)

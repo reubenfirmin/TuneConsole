@@ -29,11 +29,6 @@ from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.repos.prepared_content import PreparedContentRepo
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Recovery checks do not construct the HTTP app or its sync daemon."""
-
-
 @pytest.fixture
 def audit_library(tmp_path, _pristine_current_schema, monkeypatch, native_sql_calls, without_query_timing):
     # This audit owns content-input recovery and aged-evidence publication.
@@ -181,7 +176,7 @@ def test_periodic_audit_repairs_a_lost_queue_in_bounded_batches(
     assert store.prepared_content.pending(1)[0][0] == key
     assert store.rec_model.content_generation() == before
     drain(p, 3000)
-    assert p.fit(3060)
+    assert p.fit(2060 + progressive.AGED_EVIDENCE_SECONDS)
     assert store.rec_model.content_generation()['library'] == before['library']
 
 
@@ -502,10 +497,11 @@ def test_audit_repairs_missing_inputs_for_previously_published_vectors(audit_lib
     assert not store.prepared_content.has_pending()
     # One repaired input is below the two-change threshold for this corpus.
     # With no new writes, the original basis reaches its aged-evidence deadline.
+    aged = 1000 + progressive.AGED_EVIDENCE_SECONDS
     assert not reopened.fit(1120)
-    assert not reopened.fit(1899)
+    assert not reopened.fit(aged - 1)
     assert store.rec_model.content_generation() == generation
-    assert reopened.due(1900) and reopened.fit(1900)
+    assert reopened.due(aged) and reopened.fit(aged)
     after = store.rec_model.content_generation()
     assert after['library'] == generation['library']
     assert after['discovered'] == generation['discovered']

@@ -100,7 +100,7 @@ class InboxFile:
     def _publish(self, row):
         validate_capture(row)
         fao.write(self._record(row), fao.Content(json.dumps(row, allow_nan=False,
-            separators=(',', ':')).encode(), durable=True))
+            separators=(',', ':')).encode()))
 
     def _upgrade(self):
         if self.version.exists() and fao.read(self.version).bytes == b'3':
@@ -126,7 +126,7 @@ class InboxFile:
                     self._publish(row)
             if self.path.exists():
                 fao.delete(self.path)
-            fao.write(self.version, fao.Content(b'3', durable=True))
+            fao.write(self.version, fao.Content(b'3'))
 
     def upgrade_records(self, transform):
         """Rewrite pending observations in place during an application upgrade.
@@ -145,7 +145,7 @@ class InboxFile:
             return 0
 
     def _save_sequence(self, value):
-        fao.write(self.sequence, fao.Content(str(value).encode(), durable=True))
+        fao.write(self.sequence, fao.Content(str(value).encode()))
 
     def append(self, row):
         with self.admission():

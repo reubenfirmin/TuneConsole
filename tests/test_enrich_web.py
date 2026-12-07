@@ -1,12 +1,11 @@
 """Tools › Enrichment page: render, live stats fragment, pause toggle."""
-from fastapi.testclient import TestClient
 from tests.enrichment_support import complete_entries, complete_discovered, seed_enrichment
 from tests.metadata_provenance_support import metadata_provenance
 import pytest
 
-from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store
+from tests.web_support import account_client
 
 
 @pytest.fixture(scope='module')
@@ -40,10 +39,7 @@ def enrichment_template_bytecode(tmp_path_factory):
 
 
 def _client(store):
-    iid = store.accounts.upsert_account("main", None, True)
-    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000.0,
-                     background_work=False)
-    return TestClient(app, base_url="http://127.0.0.1", backend_options={'use_uvloop': True})
+    return account_client(store, now=1000.0, background_work=False, backend_options={'use_uvloop': True})[0]
 
 
 def _seed(store):

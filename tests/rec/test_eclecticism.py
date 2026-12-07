@@ -271,3 +271,27 @@ def test_layers_use_the_same_reference_even_when_one_layer_is_narrow():
     assert result['layers']['likes']['score'] < 2
     assert result['layers']['listening']['score'] > 65
     assert result['layers']['likes']['score'] < result['score'] < result['layers']['listening']['score']
+
+
+def test_circular_tempo_scale_and_dispersion_match_dense_reference_and_scale_to_large_libraries():
+    import numpy as np
+    rng = np.random.default_rng(7)
+    for values in (
+        np.array([1/6, 1/2, 5/6]),
+        np.array([0.0, 0.5]),
+        np.array([0.1, 0.2, 0.25]),
+        np.sort(rng.uniform(0, 1, 17)),
+        np.sort(rng.uniform(0, 0.4, 25)),
+    ):
+        gap = np.abs(values[:, None] - values)
+        dense = 2 * np.minimum(gap, 1 - gap)
+        assert E._maximum_circular_distance(values) == pytest.approx(E._maximum_distance(dense), abs=1e-11)
+        weights = rng.uniform(0.1, 2.0, len(values))
+        weights /= weights.sum()
+        assert E._circular_dispersion(values, weights) == pytest.approx(
+            float((dense * weights[:, None] * weights).sum()), abs=1e-12)
+    large = np.sort(rng.uniform(0, 1, 2500))
+    scale = E._maximum_circular_distance(large)
+    assert 0.499 < scale <= 0.5
+    uniform = np.full(len(large), 1.0 / len(large))
+    assert 0.49 < E._circular_dispersion(large, uniform) <= scale

@@ -12,10 +12,6 @@ from . import rebuild_history
 RELEASE_VERSION = 107
 
 
-class PreparationChanged(Exception):
-    """The pending change must finish or refresh preparation before it can install."""
-
-
 @dataclass(frozen=True)
 class Context:
     now: float

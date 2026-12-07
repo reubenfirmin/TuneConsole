@@ -173,43 +173,55 @@ def _chunk_at(root, kind, publication, cache):
     path = root / relative(kind, publication)
     physical = _physical_identity(path)
     identity_key = (str(path), publication, physical)
-    encoded = None
+    cached_entry = None
     if isinstance(cache, Cache):
         with _CHUNK_LOCK:
-            encoded = _CHUNKS.get(identity_key)
-            if encoded is not None:
+            cached_entry = _CHUNKS.get(identity_key)
+            if cached_entry is not None:
                 _CHUNKS.move_to_end(identity_key)
-        logical = len(encoded) if encoded is not None else fao.read(path).info.logical_bytes
-        if logical > cache.remaining:
-            raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget')
-    if encoded is None:
-        encoded = fao.read(path, max_bytes=MAX_BYTES).bytes
+    if cached_entry is not None:
+        profiles, logical = cached_entry
+        if isinstance(cache, Cache):
+            cache.remaining -= logical
+            if cache.remaining < 0:
+                raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget')
+    else:
         digest = publication[0] if isinstance(publication, tuple) else publication
-        if hashlib.sha256(encoded).digest() != digest:
-            raise fao.CorruptFile('Musical-profile chunk differs from its publication')
-        # Retain only immutable verified bytes, never decoded mutable profiles.
+        digest_hex = digest.hex() if isinstance(digest, (bytes, bytearray)) else digest
+        max_allowed = min(MAX_BYTES, cache.remaining) if isinstance(cache, Cache) else MAX_BYTES
+        try:
+            encoded = fao.read(path, max_bytes=max_allowed, digest=digest_hex).bytes
+        except fao.FileBudgetExceeded as exc:
+            if isinstance(cache, Cache) and cache.remaining < MAX_BYTES:
+                raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget') from exc
+            raise
+        except fao.CorruptFile as exc:
+            raise fao.CorruptFile('Musical-profile chunk differs from its publication') from exc
+        logical = len(encoded)
+        if isinstance(cache, Cache):
+            cache.remaining -= logical
+            if cache.remaining < 0:
+                raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget')
+        value = json.loads(encoded)
+        if (not isinstance(value, dict) or set(value) != {'format', 'kind', 'profiles'}
+                or value['format'] != 'musical-profile-1' or value['kind'] != kind
+                or not isinstance(value['profiles'], dict) or not 0 < len(value['profiles']) <= MAX_ROWS):
+            raise fao.CorruptFile('Invalid musical-profile chunk')
+        file_pack.validate(encoded, len(value['profiles']), max_bytes=MAX_BYTES, max_rows=MAX_ROWS)
+        profiles = value['profiles']
+        # Retain verified decoded profiles keyed by physical file identity.
         # A changed/missing file is checked again even when its SQL head stayed
         # the same. Ordinary single-record reads do not fill this page cache.
         if isinstance(cache, Cache) and _physical_identity(path) == physical:
             with _CHUNK_LOCK:
-                _CHUNKS[identity_key] = encoded
-                while sum(map(len, _CHUNKS.values())) > _CHUNK_BYTES or len(_CHUNKS) > 128:
+                _CHUNKS[identity_key] = (profiles, logical)
+                while sum(item[1] for item in _CHUNKS.values()) > _CHUNK_BYTES or len(_CHUNKS) > 128:
                     _CHUNKS.popitem(last=False)
-    if isinstance(cache, Cache):
-        cache.remaining -= len(encoded)
-        if cache.remaining < 0:
-            raise WorkBudgetExceeded('Musical-profile page exceeds decompression work budget')
-    value = json.loads(encoded)
-    if (not isinstance(value, dict) or set(value) != {'format', 'kind', 'profiles'}
-            or value['format'] != 'musical-profile-1' or value['kind'] != kind
-            or not isinstance(value['profiles'], dict) or not 0 < len(value['profiles']) <= MAX_ROWS):
-        raise fao.CorruptFile('Invalid musical-profile chunk')
-    file_pack.validate(encoded, len(value['profiles']), max_bytes=MAX_BYTES, max_rows=MAX_ROWS)
     if cache is not None:
         while len(cache) >= 2:
             del cache[next(iter(cache))]
-        cache[identity] = value['profiles']
-    return value['profiles']
+        cache[identity] = profiles
+    return profiles
 
 
 def read(conn, kind, key, *, cache=None, max_bytes=MAX_BYTES):

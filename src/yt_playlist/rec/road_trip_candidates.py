@@ -4,6 +4,7 @@ This owner may call providers. It never allocates a mix, changes draft state, or
 writes playlists; the draft application service passes its snapshots to the mixer.
 """
 import json
+import logging
 import math
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ RELATED_ARTISTS = 3
 GENRE_ARTISTS = 12
 LIKE_BONUS = 8
 DURATION_LOOKUPS = 12
+
+logger = logging.getLogger(__name__)
 
 
 class MusicClient(Protocol):
@@ -221,6 +224,7 @@ def _artist_page(client, name, browse_id=None):
     except (WorkClosing, WorkBudgetExceeded):
         raise
     except Exception:
+        logger.debug('Road trip artist lookup failed for %r (%s)', name, browse_id, exc_info=True)
         return None, browse_id
 
 
@@ -274,7 +278,10 @@ def artist_context(client: MusicClient, name: str, store=None, *, browse_id=None
 def _genre_songs(client, genre, limit=GENRE_SEARCH_LIMIT):
     try:
         results = client.search(genre, filter="songs") or []
+    except (WorkClosing, WorkBudgetExceeded):
+        raise
     except Exception:
+        logger.debug('Road trip genre search failed for %r', genre, exc_info=True)
         return []
     out = []
     for row in results[:limit]:
@@ -409,6 +416,9 @@ def _resolve_durations(store, client, pool, cap=DURATION_LOOKUPS):
             details = (client.get_song(candidate["video_id"]) or {}).get("videoDetails") or {}
             seconds = details.get("lengthSeconds")
             candidate["duration"] = int(seconds) if seconds not in (None, "") else None
+        except (WorkClosing, WorkBudgetExceeded):
+            raise
         except Exception:
+            logger.debug('Road trip duration lookup failed for %s', candidate["video_id"], exc_info=True)
             candidate["duration"] = None
     return pool

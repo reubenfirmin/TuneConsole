@@ -43,15 +43,6 @@ def validate_capture(subject, provider, fields, captured, *, run_id=None, comple
         raise ValueError('Provider completion must account for its whole captured result')
 
 
-def validate_delivery(subject, provider, delivery, *, run_id=None):
-    if (delivery is None or delivery['key_contract'] == 'legacy_record' or
-            (delivery['provider'], delivery['input_entry_id'], delivery['input_recording_id'], delivery['input_video_id']) !=
-            (provider, subject['id'], subject['recording_id'], subject['video_id'])):
-        raise ValueError('Provider result has a different provider or captured input')
-    if run_id is not None and delivery['delivery_key'] != 'enrichment-result:' + run_id:
-        raise ValueError('Provider result belongs to a different run')
-
-
 def provider_wins(field, value, provider, previous, current_genre, providers):
     rank = {name: index for index, name in enumerate(providers)}
     refinement = False
@@ -110,17 +101,6 @@ def scoped_fields(subject, data):
     return {field: value for field, value in data.get('fields', {}).items()
             if field in RECORDING_FIELDS or inputs.get(field,
                 [data.get('entry_id'), data.get('input_video_id')]) == [subject['entry_id'], subject['video_id']]}
-
-
-def reusable_observation(subject, field, value, row):
-    """Return whether a retained observation can supply this exact subject."""
-    if row is None or row['value'].kind in ('unresolved', 'withdrawn'):
-        return False
-    validate_fields({field: row['value'].selected()}, {field: value})
-    if field in RECORDING_FIELDS and row['field_scope'] == 'legacy_recording':
-        return 'transfer'
-    return (row['recording_id'] == subject['recording_id'] and row['field_scope'] == scope(field)
-            and (field in RECORDING_FIELDS or row['entry_id'] == subject['entry_id']))
 
 
 def replaces_hint(layout, source, current, hints):

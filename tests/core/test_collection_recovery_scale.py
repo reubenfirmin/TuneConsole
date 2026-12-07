@@ -16,11 +16,6 @@ from yt_playlist.repos.collection_retention import FILE_OWNERS
 from tests.genre_catalog_support import bound_catalog
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These collector owners do not construct an HTTP lifespan."""
-
-
 @pytest.fixture(scope='module', autouse=True)
 def isolated_app_home(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:

@@ -47,8 +47,8 @@ def publish(root, raw, *, age=None):
     return str(path), digest, len(encoded)
 
 
-def _existing(path, *, with_age=False):
-    with fao.read(path) as stream:
+def _existing(path, *, with_age=False, digest=None):
+    with fao.read(path, max_bytes=MAX_BYTES, digest=digest) as stream:
         encoded = stream.read(MAX_BYTES + 1)
         age = stream.info
     return (encoded, age) if with_age else encoded
@@ -63,9 +63,13 @@ def publish_reserved(root, identity, raw, *, age=None):
 
 
 def read(filename, digest, *, with_age=False):
-    encoded, age = _existing(filename, with_age=True)
-    if (len(encoded) > MAX_BYTES or hashlib.sha256(encoded).hexdigest() != digest
-            or (record_id(filename) is None and Path(filename).stem != digest)):
+    if record_id(filename) is None and Path(filename).stem != digest:
+        raise ValueError('Album description file does not match its digest')
+    try:
+        encoded, age = _existing(filename, with_age=True, digest=digest)
+    except (fao.CorruptFile, fao.FileBudgetExceeded) as exc:
+        raise ValueError('Album description file does not match its digest') from exc
+    if len(encoded) > MAX_BYTES:
         raise ValueError('Album description file does not match its digest')
     value = json.loads(encoded)
     if (not isinstance(value, dict) or set(value) != {'format', 'record_json'}

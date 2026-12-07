@@ -78,4 +78,4 @@ class Projections:
                     # concurrent edit cannot be marked clean accidentally.
                     self.completed[kind] = (*fingerprint[:-1], True)
                     self.failures[kind] = 0
-                    self.retry_at[kind] = time.monotonic() + (120 if kind == 'analytics' else 30)
+                    self.retry_at[kind] = time.monotonic() + (900 if kind == 'analytics' else 30)

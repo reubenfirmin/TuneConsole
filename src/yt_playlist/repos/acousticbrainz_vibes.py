@@ -2,10 +2,11 @@
 
 from yt_playlist.repos import acousticbrainz_projection as estimates
 from yt_playlist.repos.acousticbrainz_vibe_schema import LINKED_CLASSIFIERS, VERIFIED_MATCH
+from yt_playlist.repos.sql import in_placeholders
 
 
 def matches(conn, keys):
-    marks = ','.join('?' for _ in keys)
+    marks = in_placeholders(keys)
     return {key: (source, mbid) for key, source, mbid in conn.execute(
         'SELECT r.identity_key,i.source_key,i.mbid FROM recordings r JOIN ('
         'SELECT l.recording_id,l.source_key,lower(s.entity_id) AS mbid FROM rec_musical_links l '

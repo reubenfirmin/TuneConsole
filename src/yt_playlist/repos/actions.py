@@ -5,6 +5,7 @@ import json
 from yt_playlist.repos import action_backup_inventory, action_work, playlist_scopes
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos import collection_file_writes
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 class ActionRepo(Repo):
@@ -130,13 +131,21 @@ class ActionRepo(Repo):
                 records[row['id']] = dict(row=owner, targets=[], steps=[], backups=backups)
             # Reuse the selected IDs and read the associated rows on the same
             # snapshot, even if another process updates the action's status.
-            selection = ' WHERE action_id IN (SELECT value FROM json_each(?))' if where else ''
-            ids = (json.dumps(list(records)),) if where else ()
-            for table, child_order in (('targets', 'role,position'), ('steps', 'position')):
-                for child in conn.execute(f'SELECT * FROM action_{table}{selection} ORDER BY action_id,{child_order}',
-                                          ids):
-                    if child['action_id'] in records:
-                        records[child['action_id']][table].append(dict(child))
+            if where:
+                action_ids = list(records)
+                for table, child_order in (('targets', 'role,position'), ('steps', 'position')):
+                    for batch in chunked(action_ids):
+                        for child in conn.execute(
+                            f'SELECT * FROM action_{table} WHERE action_id IN ({in_placeholders(batch)}) '
+                            f'ORDER BY action_id,{child_order}',
+                            batch,
+                        ):
+                            records[child['action_id']][table].append(dict(child))
+            else:
+                for table, child_order in (('targets', 'role,position'), ('steps', 'position')):
+                    for child in conn.execute(f'SELECT * FROM action_{table} ORDER BY action_id,{child_order}'):
+                        if child['action_id'] in records:
+                            records[child['action_id']][table].append(dict(child))
             return list(records.values())
         finally:
             if not borrowed:
@@ -308,7 +317,7 @@ class ActionRepo(Repo):
 
     @synchronized
     def uncertain_owner(self, account, remote, finished):
-        marks = ','.join('?' for _ in finished)
+        marks = in_placeholders(finished)
         row = self.conn.execute('SELECT s.action_id FROM action_targets t JOIN action_steps s ON s.target_id=t.id '
             'JOIN actions a ON a.id=s.action_id WHERE t.account_id=? AND t.provider_playlist_id_snapshot=? '
             f'AND a.status NOT IN ({marks}) '

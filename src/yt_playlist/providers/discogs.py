@@ -11,11 +11,11 @@ Linked master/release facts remain publicly readable without a token.
 """
 import logging
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.integrations.base import CredentialedAccessState, IntegrationUnavailable
+from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.controllers.access_configuration import AccessConfiguration, resolve
 from yt_playlist.integrations.discogs import DiscogsIAO, TIMEOUT_S
 from yt_playlist.providers import descriptive_tags
-from yt_playlist.providers.base import EnrichmentResult
+from yt_playlist.providers.base import EnrichmentResult, IAOProvider
 from yt_playlist.util import net
 from yt_playlist.util.matching import artist_key, recording_title
 
@@ -24,11 +24,13 @@ name = "discogs"
 logger = logging.getLogger(__name__)
 
 _iao = DiscogsIAO()
-
-
-def access(store=None):
-    source = AccessConfiguration(getattr(store, 'settings', None)).credential_source('DISCOGS_TOKEN', 'discogs_token')
-    return _iao.context(CredentialedAccessState.for_store(store, source))
+_provider = IAOProvider(
+    lambda: _iao,
+    credential=lambda store: AccessConfiguration(getattr(store, 'settings', None)).credential_source(
+        'DISCOGS_TOKEN', 'discogs_token'),
+)
+access = _provider.access
+tripped = _provider.tripped
 
 
 def token(store=None, config_path=None):
@@ -41,10 +43,6 @@ def token(store=None, config_path=None):
 def available(store=None) -> bool:
     """Track enrichment needs search credentials; linked public reads do not."""
     return token(store) is not None
-
-
-def tripped() -> bool:
-    return not _iao.availability().ready(_iao.now())
 
 
 def probe(track, store=None, tok=None) -> EnrichmentResult:

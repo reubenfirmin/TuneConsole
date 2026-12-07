@@ -1,16 +1,47 @@
 """Append-only execution history. Reading a page never loads the whole file."""
 import json
 import logging
+import os
+import tempfile
 import threading
 from pathlib import Path
 
 log = logging.getLogger(__name__)
+MAX_BYTES = 2 * 1024 * 1024
+KEEP_BYTES = 1024 * 1024
 
 
 class CommandLog:
-    def __init__(self, path):
+    def __init__(self, path, *, max_bytes=MAX_BYTES, keep_bytes=KEEP_BYTES):
         self.path = Path(path)
+        self.max_bytes = max_bytes
+        self.keep_bytes = keep_bytes
         self.lock = threading.Lock()
+
+    def _compact(self):
+        try:
+            size = self.path.stat().st_size
+        except FileNotFoundError:
+            return
+        if size <= self.max_bytes:
+            return
+        keep = min(self.keep_bytes, size)
+        with self.path.open('rb') as stream:
+            stream.seek(max(0, size - keep))
+            tail = stream.read()
+        if size > keep:
+            newline = tail.find(b'\n')
+            tail = tail[newline + 1:] if newline != -1 else b''
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix='.cmdlog-', delete=False) as out:
+                pending = Path(out.name)
+                out.write(tail)
+            os.replace(pending, self.path)
+            pending = None
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
 
     def append(self, record):
         encoded = json.dumps(record, ensure_ascii=False, allow_nan=False).encode('utf-8') + b'\n'
@@ -23,6 +54,9 @@ class CommandLog:
                     if stream.read(1) != b'\n':
                         stream.write(b'\n')
                 stream.write(encoded)
+                total = stream.tell()
+            if total > self.max_bytes:
+                self._compact()
 
     def page(self, page=0, size=20):
         page = max(0, page)

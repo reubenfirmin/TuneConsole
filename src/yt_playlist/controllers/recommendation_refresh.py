@@ -18,10 +18,6 @@ class RecommendationRefresh:
     def complete_fit(self, revision):
         self.repository.complete_fit(VERSION, revision)
 
-    @finalizer
-    def clear_fit(self):
-        self.repository.save_version(None)
-
     def revision(self):
         return self.repository.revision()
 

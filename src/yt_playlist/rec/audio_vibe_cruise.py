@@ -13,7 +13,6 @@ from statistics import mean, median
 import zlib
 
 from yt_playlist.core import audio_embedding
-from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
 from yt_playlist.core.audio_model_files import artifact_loader
 from yt_playlist.rec import audio_vibe_runtime as bounded
 
@@ -27,28 +26,24 @@ ENVIRONMENT_KEY = 'YT_PLAYLIST_AUDIO_VIBE_CRUISE_MODEL'
 MODE_KEY = 'YT_PLAYLIST_AUDIO_VIBE_CRUISE_MODE'
 
 
-def configured_path():
-    return bounded.configured(ENVIRONMENT_KEY, str(DEFAULT_PATH)) or None
-
-
-def mode():
-    value = bounded.configured(MODE_KEY, 'active')
-    return value if value in ('active', 'shadow', 'off') else 'off'
+SPEC = bounded.VibeSpecialistSpec(
+    vibe='cruise', format=FORMAT, default_path=DEFAULT_PATH,
+    environment_key=ENVIRONMENT_KEY, mode_key=MODE_KEY,
+    max_bytes=MAX_BYTES, allowed_modes=('active', 'shadow', 'off'),
+)
+configured_path = SPEC.configured_path
+mode = SPEC.mode
 
 
 def _unpack(artifact):
-    if (not isinstance(artifact, dict) or artifact.get('format') != FORMAT
-            or artifact.get('taxonomy_version') != TAXONOMY_VERSION
-            or artifact.get('feature_names') != list(audio_embedding.FEATURES)
-            or artifact.get('feature_version') != audio_embedding.VERSION
-            or not bounded.valid_hash(artifact.get('embedding_signature'))
-            or not bounded.valid_hash(artifact.get('source_plan_sha256'))
-            or artifact.get('aggregation') != 'mean_native_then_map'
-            or artifact.get('combination') != 'equal_pmemo_deam'
-            or artifact.get('score_semantics') != 'independent_uncalibrated_suitability'
-            or artifact.get('encoding') != 'zlib-json-base64'
-            or not bounded.valid_hash(artifact.get('payload_sha256'))
-            or not isinstance(artifact.get('payload'), str)):
+    bounded.validate_header(
+        artifact,
+        {'format': FORMAT, 'aggregation': 'mean_native_then_map',
+         'combination': 'equal_pmemo_deam', 'encoding': 'zlib-json-base64'},
+        label='Cruise artifact',
+        hash_keys=('embedding_signature', 'source_plan_sha256', 'payload_sha256'),
+    )
+    if not isinstance(artifact.get('payload'), str):
         raise ValueError('Incompatible Cruise artifact')
     try:
         compressed = base64.b64decode(artifact['payload'], validate=True)
@@ -89,11 +84,14 @@ def score(model, values):
         # The two movement terms meet at arousal 1/3, with a peak of 2/3.
         scores[source] = [(1.5 * min(2 * arousal, 1 - arousal) + valence) / 2
                           for arousal, valence in zip(targets['arousal'], targets['valence'], strict=True)]
-    return {'score': median(mean(pair) for pair in zip(*scores.values(), strict=True)),
-            'source_scores': {source: median(observations) for source, observations in scores.items()},
-            'native': native, 'sample_count': len(values),
-            'aggregation': 'middle_excerpt', 'sha256': model['sha256'],
-            'score_semantics': 'independent_uncalibrated_suitability'}
+    return bounded.score_result(
+        median(mean(pair) for pair in zip(*scores.values(), strict=True)),
+        native=native,
+        source_scores={source: median(observations) for source, observations in scores.items()},
+        sample_count=len(values),
+        aggregation='middle_excerpt',
+        sha256=model['sha256'],
+    )
 
 
 def apply(samples, prediction):
@@ -103,5 +101,4 @@ def apply(samples, prediction):
     original scale. Only recommendation preparation consumes suitability.
     Optional-model failures preserve the complete shared prediction.
     """
-    return bounded.apply(samples, prediction, selected_mode=mode(), path=configured_path(),
-                         loader=load, scorer=score, vibe='cruise')
+    return SPEC.apply(samples, prediction, loader=load, scorer=score)

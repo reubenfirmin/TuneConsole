@@ -10,11 +10,6 @@ from yt_playlist.core.db_handles import connect
 from yt_playlist.core.db_revisions import Revisions
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """These real SQL readers do not construct an HTTP app or its workers."""
-
-
 def test_retry_initializes_attachment_after_image_load_is_interrupted(monkeypatch):
     with closing(connect(':memory:')) as conn:
         conn.execute('CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)')

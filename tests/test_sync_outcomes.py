@@ -28,11 +28,8 @@ def disable_periodic_library_sync():
 
 
 @pytest.fixture(scope='session')
-def _pristine_current_schema():
-    # Sync outcome tests keep the complete provider responses and real writes;
-    # none of their tracks has a genre or needs the curated genre catalog.
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 class Client(FakeClient):

@@ -2,6 +2,7 @@
 import datetime as dt
 from collections import defaultdict
 from yt_playlist.core.listening_calendar import day_at, zone
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 EXACT_DAYS = ('SELECT pe.played_at,c.day FROM play_events pe '
     'JOIN play_event_calendar c ON c.event_id=pe.id WHERE pe.account_id=? '
@@ -13,9 +14,7 @@ EXACT_DAYS = ('SELECT pe.played_at,c.day FROM play_events pe '
 
 
 def _chunks(values, size):
-    values = sorted(values)
-    for offset in range(0, len(values), size):
-        yield values[offset:offset + size]
+    yield from chunked(sorted(values), size)
 
 
 def _subject_rows(conn, account_id, values, *, observations):
@@ -114,7 +113,7 @@ def reconcile_recordings(conn, recording_ids):
     if not recording_ids:
         return
     scopes = defaultdict(set)
-    marks = ','.join('?' for _ in recording_ids)
+    marks = in_placeholders(recording_ids)
     for row in conn.execute('SELECT o.account_id,o.identity_key,o.source_day,o.timezone '
                             'FROM listening_observation_subjects o JOIN accounts c ON c.id=o.account_id '
                             f'WHERE o.recording_id IN ({marks}) '

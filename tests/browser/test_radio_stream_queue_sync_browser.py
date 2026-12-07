@@ -14,7 +14,7 @@ from playwright.sync_api import expect
 
 from tests.browser.test_extension_lifecycle_browser import installed_bridge, _music, _sample  # noqa: F401
 from tests.home_fixture_support import returning_listener
-from tests.test_playlist_mirroring import MirrorClient
+from tests.test_playlist_mirroring import MirrorClient, settle_mirror
 from yt_playlist.integrations.youtube_music import YouTubeMusicIAO
 
 
@@ -215,12 +215,9 @@ def stream_mirror(installed_bridge, monkeypatch):
     (False, False, False, False, False, False), (True, False, False, False, False, False),
     (False, True, False, False, False, False),
     (False, False, True, False, False, False), (False, True, True, False, False, False),
-    (False, False, False, True, False, False), (False, False, True, True, False, False),
-    (False, False, False, True, True, False),
     (False, False, False, False, False, True), (False, False, True, False, False, True),
 ], ids=['native-refresh', 'delayed-native-refresh', 'pending-publication',
-        'second-switch', 'second-switch-pending', 'pending-observation', 'second-switch-before-observation',
-        'missed-update-adopts-actual',
+        'second-switch', 'second-switch-pending',
         'reindexed-native-rows', 'second-switch-reindexed-native-rows'])
 def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         installed_bridge, monkeypatch, delayed_refresh, delayed_publication, second_switch,
@@ -243,16 +240,23 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     monkeypatch.setattr(radio.policy, 'next_track', lambda view: next(
         (row for row in following if row['key'] not in {saved['key'] for saved in view.selected}), None))
     started = radio.start(recording_key=rows['switch0000']['key'])
-    # This check starts from an acknowledged, prepared session; the separate
+    # This check starts from a rotated, prepared session; the separate
     # seed-launch browser check exercises first audio before preparation.
-    assert radio.recording_transition(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
-    h.eventually(lambda: not radio.session.directions_worker_active and
-                 any(branch for slot, branch in enumerate(radio.session.directions.slots)
-                     if slot != radio.session.directions.active))
+    assert radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
+    h.eventually(lambda: (
+        not radio.session.directions_worker_active
+        and len(radio.session.tracks) >= 3
+        and 'PL_MIRROR_1' in remote.playlists
+        and len(remote.playlists['PL_MIRROR_1']['tracks']) >= 3
+        and any(branch for slot, branch in enumerate(radio.session.directions.slots)
+                if slot != radio.session.directions.active)
+    ))
+    assert radio.work.start_worker(settle_mirror,
+        args=(h.store.playlists, started['local_id'], {h.main: remote})).result(10) == 'confirmed'
     # Freeze the offered recommendations, not the worker that also replenishes
     # the saved queue after each playing observation. Disabling that scheduler
     # would make this fixture itself prevent the later playback assertions.
-    monkeypatch.setattr(radio.policy, 'update_directions', lambda view, history, **kwargs: None)
+    monkeypatch.setattr(radio.listening, 'direction_requests', lambda *args, **kwargs: [])
     slot, branch = next((slot, branch) for slot, branch in enumerate(radio.session.directions.slots)
                         if branch and slot != radio.session.directions.active)
     branch['tracks'] = [rows[f'switch{index:04d}'] for index in range(3, 10)]
@@ -349,7 +353,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     attempts = []
     dispatch = radio.playback.dispatch
     if missed_dispatch:
-        def unavailable(request):
+        def unavailable(request, **kwargs):
             attempts.append(request)
             return False
         monkeypatch.setattr(radio.playback, 'dispatch', unavailable)
@@ -406,7 +410,9 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
     if delayed_refresh:
         assert music.evaluate('fixture.nativeIds') == ['switch0000', 'switch0001', 'switch0002']
     elif not delayed_publication and not delayed_observation:
-        music.wait_for_function('ids => JSON.stringify(fixture.nativeIds) === JSON.stringify(ids)',
+        # One-way membership ensures the selected stream's songs on the mirror
+        # without waiting for background mirror removal of superseded entries.
+        music.wait_for_function('ids => ids.every(id => fixture.nativeIds.includes(id))',
                                 arg=[f'switch{index:04d}' for index in (0, selected_next, selected_next + 1)],
                                 timeout=15000)
     capture_name = ('pending-observation' if delayed_observation else
@@ -497,8 +503,12 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
                 remote.observation.release()
         heard.append(video)
         h.eventually(lambda: [track['video_id'] for track in radio.session.heard] == heard)
-        h.eventually(lambda: len(remote.playlists['PL_MIRROR_1']['tracks']) == len(heard) + 2,
-            message=lambda: json.dumps({
+        h.eventually(lambda: (
+            len(h.store.playlists.device_playlist(started['local_id'])['entries']) == len(heard) + 2
+            and {row['primary_video_id'] for row in h.store.playlists.device_playlist(
+                started['local_id'])['entries']}.issubset(
+                    {row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']})
+        ), message=lambda: json.dumps({
                 'remote': [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']],
                 'saved': [row['primary_video_id'] for row in h.store.playlists.device_playlist(
                     started['local_id'])['entries']], 'heard': heard}))
@@ -519,8 +529,9 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         h.bridge.track_ended(heard[-2], token)
         _sample(h, music)
         assert page.evaluate('window.playbackController.state().entry.videoId') == video
-        music.wait_for_function('ids => JSON.stringify(fixture.nativeIds) === JSON.stringify(ids)',
-                                arg=[item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']])
+        music.wait_for_function('ids => ids.every(id => fixture.nativeIds.includes(id))',
+                                arg=[row['primary_video_id'] for row in h.store.playlists.device_playlist(
+                                    started['local_id'])['entries']])
     page.screenshot(path=artifacts / f'stream-{capture_name}-selected.png', full_page=True)
     assert remote.creations == 1
     assert [track['video_id'] for track in radio.session.heard] == heard

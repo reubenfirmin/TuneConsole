@@ -12,11 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Static-source and Store checks never start the web sync worker."""
-
-
 def _source_tree(path):
     return ast.parse(path.read_text(), filename=str(path))
 

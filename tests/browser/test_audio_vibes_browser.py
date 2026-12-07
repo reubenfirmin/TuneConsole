@@ -278,7 +278,6 @@ def test_normal_app_collects_then_shows_one_compact_card_and_autosaves(
         assert box['x'] >= 0 and box['y'] >= 0 and box['y'] + box['height'] <= height
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         banner.evaluate('node => Promise.all(node.getAnimations().map(animation => animation.finished))')
-        page.screenshot(path=f'/tmp/tuneconsole-882-card-{width}-{height}.png')
     assert page.evaluate('vibeCaptures.length') == 3
     run_id = page.evaluate('JSON.parse(localStorage.getItem(' + json.dumps(RUN) + ')).id')
     saved = store.audio_vibes.samples(run_id)
@@ -500,7 +499,6 @@ def test_popup_shows_independent_scores_and_isolates_a_disabled_specialist(
     for vibe, score in expected['suitability'].items():
         expect(card.locator(f'[data-vibe-specialist="{vibe}"] output')).to_have_text(f'{score:.2f}')
     expect(page.locator('[data-audio-vibe-banner]')).to_have_css('opacity', '1')
-    page.screenshot(path='/tmp/tuneconsole-specialist-scores.png')
     monkeypatch.setenv(audio_vibe_release.MODE_KEY, 'off')
     page.reload()
     expect(visible_card(page).locator('[data-vibe-specialist="release"] output')).to_have_text('—')
@@ -597,7 +595,6 @@ def test_dismissal_suppresses_rejected_answers_without_an_empty_popup(
     assert len(records) == 2 and {row['id'] for row in records} == run_ids
     assert all(row['dismissed'] and row['dirty'] and row['sync_error']['rejected']
                and row['draft'] == ['release'] for row in records)
-    page.screenshot(path=f'/tmp/tuneconsole-audio-dismiss-rejected-{close}.png')
     reload_current_play(page, state)
     expect(banner).to_be_hidden()
     publish_run_view(page, second_id)

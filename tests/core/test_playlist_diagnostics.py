@@ -18,11 +18,6 @@ from yt_playlist.library.playlist_snapshot import is_complete_playlist, playlist
 from yt_playlist.web.radio_session import PlaylistRadio
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Keep unrelated scheduled library maintenance out of this private app."""
-
-
 @pytest.fixture(scope='module')
 def diagnostic_radio_schema():
     with bounded_consumer_schema(()) as schema:

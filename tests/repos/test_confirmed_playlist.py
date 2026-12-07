@@ -7,15 +7,9 @@ from yt_playlist.library.playlist_metadata import content_hash
 from yt_playlist.util.matching import identity_key
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
-
-
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Playlist repository checks do not construct an HTTP application."""
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 def _track(i, **extra):

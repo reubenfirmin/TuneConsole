@@ -17,9 +17,60 @@ from yt_playlist.repos.recording_selection import MIX_CONTEXT_ORDER
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.util.thumbnails import is_placeholder_art
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 YOUTUBE_RECORDING_ACTIONS = ('confirm_musicbrainz_recording', 'unlink_musicbrainz_recording', 'undo_musicbrainz_recording')
+
+
+def _local_choice_fields(conn, local_recordings, local_entries):
+    """Batch-check explicit choices for @local-recording: subjects in <=3 queries."""
+    from yt_playlist.repos import metadata_history, runtime_metadata_choices
+
+    chosen_canonical, chosen_item = set(), set()
+    if local_recordings:
+        title_code = metadata_runtime.code('title')
+        artist_code = metadata_runtime.code('artist')
+        current_ops = {}
+        rec_ids = list(local_recordings)
+        for batch in chunked(rec_ids):
+            placeholders = in_placeholders(batch)
+            for rec_id, field, operation, priority in conn.execute(
+                f"SELECT r.id, event.value->>2 AS field, event.value->>4 AS operation, "
+                f"ROW_NUMBER() OVER (PARTITION BY r.id, event.value->>2 ORDER BY event.value->>0 DESC) AS priority "
+                f"FROM recordings r, json_each(r.{metadata_history.CORRECTIONS}) event "
+                f"WHERE r.id IN ({placeholders}) AND (event.value->>2) IN ('title','artist')",
+                batch,
+            ):
+                if priority == 1:
+                    current_ops[(rec_id, field)] = operation
+                    if operation != 'reset':
+                        chosen_canonical.add((rec_id, field))
+            for rec_id, field in conn.execute(
+                f"SELECT DISTINCT s.recording_id, "
+                f"CASE c.field WHEN ? THEN 'title' WHEN ? THEN 'artist' END AS field "
+                f"FROM track_sources s JOIN {runtime_metadata_choices.VIEW} c ON c.entry_id=s.id "
+                f"WHERE s.recording_id IN ({placeholders}) AND c.kind<>0 AND c.field IN (?,?) "
+                f"AND (s.{metadata_history.CORRECTED_FIELDS}->>"
+                f"CASE c.field WHEN ? THEN 'title' WHEN ? THEN 'artist' END) IS NULL",
+                (title_code, artist_code, *batch, title_code, artist_code, title_code, artist_code),
+            ):
+                if (rec_id, field) not in current_ops:
+                    chosen_canonical.add((rec_id, field))
+    if local_entries:
+        album_code = metadata_runtime.code('album')
+        year_code = metadata_runtime.code('mb_year')
+        code_to_col = {album_code: 'album', year_code: 'mb_year'}
+        entry_ids = list(local_entries)
+        for batch in chunked(entry_ids):
+            placeholders = in_placeholders(batch)
+            for entry_id, code in conn.execute(
+                f"SELECT entry_id, field FROM {runtime_metadata_choices.VIEW} "
+                f"WHERE entry_id IN ({placeholders}) AND field IN (?,?) AND kind<>0",
+                (*batch, album_code, year_code),
+            ):
+                chosen_item.add((entry_id, code_to_col[code]))
+    return chosen_canonical, chosen_item
 
 
 class TrackRepo(Repo):
@@ -130,9 +181,10 @@ class TrackRepo(Repo):
             return version_group_rollout.apply(self.conn, links, now=now)
 
     @snapshot_read
-    def recording_relationships(self, video, *, include_musicbrainz=False, local=False):
+    def recording_relationships(self, video, *, include_musicbrainz=False, include_works=True, local=False):
         return recording_relationships.detail(self.conn, video, local_id=video if local else None,
-                                              include_musicbrainz=include_musicbrainz)
+                                              include_musicbrainz=include_musicbrainz,
+                                              include_works=include_works)
 
     @lookup_read
     def work_identifiers(self, recording_id):
@@ -150,7 +202,7 @@ class TrackRepo(Repo):
         targets = recording_relationships.musicbrainz_targets_for_sources(self.conn, references)
         if not targets:
             return {}
-        placeholders = ','.join('?' for _ in targets.values())
+        placeholders = in_placeholders(targets.values())
         displays = {}
         for row in self.conn.execute(f'''
             SELECT recording_id,album,mb_year AS year,thumbnail,video_id FROM catalog_tracks
@@ -252,7 +304,7 @@ class TrackRepo(Repo):
                 publications[identity] = fields
         if not publications:
             return []
-        placeholders = ','.join('?' for _ in publications)
+        placeholders = in_placeholders(publications)
         return [(row['id'], publications[row['local_id']]) for row in self.conn.execute(
             f'SELECT id,local_id FROM track_sources WHERE local_id IN ({placeholders})', tuple(publications))]
 
@@ -293,7 +345,7 @@ class TrackRepo(Repo):
         credits = catalog_artist_evidence.source_credits(self.conn, [row['source_id'] for row in rows]) if rows else {}
         names = {}
         if rows:
-            placeholders = ','.join('?' for _ in rows)
+            placeholders = in_placeholders(rows)
             for credit in self.conn.execute(
                     f'SELECT entry_id,credit FROM entry_artists WHERE entry_id IN ({placeholders}) '
                     'ORDER BY entry_id,position', [row['source_id'] for row in rows]):
@@ -347,7 +399,7 @@ class TrackRepo(Repo):
         if not videos:
             return {}
         result = {}
-        slots = ','.join('?' for _ in videos)
+        slots = in_placeholders(videos)
         requested = MIX_CONTEXT_ORDER.format(source='q')
         alternate = MIX_CONTEXT_ORDER.format(source='p')
         rows = self.conn.execute(
@@ -395,9 +447,15 @@ class TrackRepo(Repo):
     @lookup_read
     def recording_for_source(self, identity):
         """Resolve a source link without making its storage kind a page identity."""
-        row = self.conn.execute('''SELECT COALESCE(r.redirect_recording_id,r.id)
-            FROM track_sources s JOIN recordings r ON r.id=s.recording_id
-            WHERE s.video_id=? OR s.local_id=?''', (identity, identity)).fetchone()
+        row = self.conn.execute('''
+            SELECT COALESCE(r.redirect_recording_id,r.id)
+            FROM (
+                SELECT recording_id FROM track_sources WHERE video_id=?
+                UNION ALL
+                SELECT recording_id FROM track_sources WHERE source_type='local' AND local_id=?
+            ) s JOIN recordings r ON r.id=s.recording_id
+            LIMIT 1
+        ''', (identity, identity)).fetchone()
         return row[0] if row else None
 
     @snapshot_read
@@ -411,10 +469,15 @@ class TrackRepo(Repo):
         recording_id = resolve_recording(self.conn, recording_id)
         current = 'NOT EXISTS (SELECT 1 FROM recording_relationships n WHERE n.previous_id=l.id)'
         links = [dict(row) for row in self.conn.execute(f'''
+            WITH target_recordings(id) AS (
+                SELECT id FROM recordings WHERE id=? AND redirect_recording_id IS NULL
+                UNION ALL
+                SELECT id FROM recordings WHERE redirect_recording_id=?
+            )
             SELECT l.kind,l.work_id,l.version_group_id,l.related_recording_id
-            FROM recording_relationships l JOIN recordings r ON r.id=l.recording_id
-            WHERE COALESCE(r.redirect_recording_id,r.id)=? AND l.status='accepted' AND {current}
-        ''', (recording_id,))]
+            FROM target_recordings r JOIN recording_relationships l ON l.recording_id=r.id
+            WHERE l.status='accepted' AND {current}
+        ''', (recording_id, recording_id))]
         result = {recording_id}
         for link in links:
             if link['kind'] in ('live_of', 'remix_of', 'edit_of', 'alternate_take_of', 'cover_of'):
@@ -487,7 +550,7 @@ class TrackRepo(Repo):
         ids = tuple(dict.fromkeys(recording_ids))
         if not ids:
             return {'sources': []}
-        placeholders = ','.join('?' for _ in ids)
+        placeholders = in_placeholders(ids)
         sources = [dict(row) for row in self.conn.execute(f'''
             WITH {RATING_CTE}, reviews AS (
                 SELECT i.*,ROW_NUMBER() OVER (PARTITION BY i.input_video_id ORDER BY i.id DESC) latest
@@ -519,7 +582,7 @@ class TrackRepo(Repo):
         ids = tuple(dict.fromkeys(recording_ids))
         if not ids:
             return []
-        placeholders = ','.join('?' for _ in ids)
+        placeholders = in_placeholders(ids)
         return [dict(row) for row in self.conn.execute(f'''
             WITH releases AS (
                 SELECT album_id FROM album_tracks WHERE recording_id IN ({placeholders})
@@ -564,21 +627,13 @@ class TrackRepo(Repo):
             ORDER BY year DESC,a.title COLLATE NOCASE,a.id
         ''', (*ids, *ids))]
 
-    @lookup_read
-    def local_display_metadata(self):
-        """Share recording presentation with files, without a lookup per file.
-
-        Recording membership is already verified by the publisher. Never borrow
-        artwork by title or artist: another version can have the same name.
-        """
-        revisions = getattr(self._store, '_snapshot_revisions', None)
-        stamp = ((revisions, revisions.capture({('recordings', ''), ('track_sources', '')}),
-                  self.conn.execute('PRAGMA data_version').fetchone()[0]) if revisions else None)
-        previous = getattr(self._store, '_local_display_metadata', None)
+    def _local_display_metadata_cached(self):
+        source = getattr(self._store, '_evidence_source', self._store)
+        stamp = source.db_epoch(self.conn)
+        previous = getattr(source, '_local_display_metadata', None)
         if stamp is not None and previous is not None and previous[0] == stamp:
-            return previous[1]
-        result = {}
-        for row in self.conn.execute('''
+            return previous[1], previous[2]
+        rows = self.conn.execute('''
             SELECT l.id local_entry_id,l.local_id,l.recording_id,r.identity_key,
                    c.title,c.artist,c.album,c.mb_year,c.thumbnail
             FROM track_sources l JOIN catalog_tracks c ON c.recording_id=l.recording_id
@@ -586,21 +641,45 @@ class TrackRepo(Repo):
             JOIN track_sources s ON s.id=c.id
             WHERE l.source_type='local'
             ORDER BY l.id,(s.id=l.id) DESC,s.playback_preferred DESC,s.id
-        '''):
+        ''').fetchall()
+        local_recordings, local_entries = set(), set()
+        for row in rows:
+            if row['identity_key'].startswith('@local-recording:'):
+                local_recordings.add(row['recording_id'])
+                local_entries.add(row['local_entry_id'])
+        chosen_canonical, chosen_item = _local_choice_fields(self.conn, local_recordings, local_entries)
+        result = {}
+        for row in rows:
             display = result.setdefault(row['local_id'], {'recording_id': row['recording_id']})
+            is_unidentified = row['identity_key'].startswith('@local-recording:')
             for field, column in (('title', 'title'), ('artist', 'artist'), ('album', 'album'),
                                   ('year', 'mb_year'), ('thumbnail', 'thumbnail')):
-                if (row['identity_key'].startswith('@local-recording:')
-                        and column in ('title', 'artist', 'album', 'mb_year')
-                        and not metadata.has_choice(self.conn, row['local_entry_id'], column)):
-                    continue
+                if is_unidentified:
+                    if column in ('title', 'artist') and (row['recording_id'], column) not in chosen_canonical:
+                        continue
+                    if column in ('album', 'mb_year') and (row['local_entry_id'], column) not in chosen_item:
+                        continue
                 if field == 'thumbnail' and is_placeholder_art(row[column]):
                     continue
                 if field not in display and row[column] not in (None, ''):
                     display[field] = row[column]
+        by_recording = {row['recording_id']: row for row in result.values()}
         if stamp is not None:
-            self._store._local_display_metadata = stamp, result
-        return result
+            source._local_display_metadata = stamp, result, by_recording
+        return result, by_recording
+
+    @lookup_read
+    def local_display_metadata(self):
+        """Share recording presentation with files, without a lookup per file.
+
+        Recording membership is already verified by the publisher. Never borrow
+        artwork by title or artist: another version can have the same name.
+        """
+        return self._local_display_metadata_cached()[0]
+
+    @lookup_read
+    def local_display_metadata_by_recording(self):
+        return self._local_display_metadata_cached()[1]
 
     @snapshot_read
     def track_play_ledger(self, recording_id, *, page=0, limit=None):
@@ -826,9 +905,8 @@ class TrackRepo(Repo):
     def item_rating_inputs(self, account_id, video_ids):
         previous, unbanned = {}, {}
         video_ids = list(dict.fromkeys(video_ids))
-        for offset in range(0, len(video_ids), 500):
-            batch = video_ids[offset:offset + 500]
-            slots = ','.join('?' for _ in batch)
+        for batch in chunked(video_ids):
+            slots = in_placeholders(batch)
             previous.update((row['video_id'], dict(row)) for row in self.conn.execute(
                 f'SELECT video_id,status,source,observed_at FROM item_ratings '
                 f'WHERE account_id=? AND video_id IN ({slots})', (account_id, *batch)))
@@ -860,12 +938,17 @@ class TrackRepo(Repo):
     @snapshot_read
     def recording_rating_statuses(self, recording_id, account_id):
         return dict(self.conn.execute('''
-            SELECT ir.video_id,ir.status FROM item_ratings ir
-            JOIN track_sources s ON s.video_id=ir.video_id
-            JOIN recordings r ON r.id=s.recording_id
-            WHERE COALESCE(r.redirect_recording_id,r.id)=? AND ir.account_id=?
-              AND ir.status IN ('LIKE','DISLIKE') ORDER BY s.id
-        ''', (recording_id, account_id)))
+            WITH target_recordings(id) AS (
+                SELECT id FROM recordings WHERE id=? AND redirect_recording_id IS NULL
+                UNION ALL
+                SELECT id FROM recordings WHERE redirect_recording_id=?
+            )
+            SELECT ir.video_id,ir.status FROM target_recordings r
+            JOIN track_sources s ON s.recording_id=r.id
+            JOIN item_ratings ir ON ir.video_id=s.video_id
+            WHERE ir.account_id=? AND ir.status IN ('LIKE','DISLIKE')
+            ORDER BY s.id
+        ''', (recording_id, recording_id, account_id)))
 
     @lookup_read
     def recording_rating_status(self, recording_id):
@@ -880,10 +963,21 @@ class TrackRepo(Repo):
 
     @lookup_read
     def recording_rating_time(self, recording_id):
-        row = self.conn.execute('''SELECT MAX(observed_at) FROM item_ratings ir
-            LEFT JOIN track_sources s ON s.video_id=ir.video_id
-            JOIN recordings r ON r.id=COALESCE(ir.recording_id,s.recording_id)
-            WHERE COALESCE(r.redirect_recording_id,r.id)=?''', (recording_id,)).fetchone()
+        row = self.conn.execute('''
+            WITH target_recordings(id) AS (
+                SELECT id FROM recordings WHERE id=? AND redirect_recording_id IS NULL
+                UNION ALL
+                SELECT id FROM recordings WHERE redirect_recording_id=?
+            )
+            SELECT MAX(observed_at) FROM (
+                SELECT ir.observed_at FROM target_recordings r
+                JOIN item_ratings ir ON ir.recording_id=r.id
+                UNION ALL
+                SELECT ir.observed_at FROM target_recordings r
+                JOIN track_sources s ON s.recording_id=r.id
+                JOIN item_ratings ir ON ir.video_id=s.video_id AND ir.recording_id IS NULL
+            )
+        ''', (recording_id, recording_id)).fetchone()
         return row[0] or 0
 
     @lookup_read
@@ -896,10 +990,9 @@ class TrackRepo(Repo):
         """Read winning exact-source ratings, including actions absent from an older snapshot."""
         video_ids = list(video_ids)
         retained = {}
-        for offset in range(0, len(video_ids), 500):
-            batch = video_ids[offset:offset + 500]
+        for batch in chunked(video_ids):
             retained.update(self.conn.execute('SELECT video_id,status FROM item_ratings '
-                'WHERE account_id=? AND video_id IN (' + ','.join('?' for _ in batch) + ')',
+                'WHERE account_id=? AND video_id IN (' + in_placeholders(batch) + ')',
                 (account_id,*batch)))
         if newer_than is not None:
             retained.update(self.conn.execute('SELECT video_id,status FROM item_ratings '
@@ -965,21 +1058,29 @@ class TrackRepo(Repo):
         requested = list(dict.fromkeys(source_ids))
         if not requested:
             return {}
-        placeholders = ','.join('?' for _ in requested)
-        return {row['source']: row['identity_key'] for row in self.conn.execute(f'''
-            SELECT COALESCE(s.local_id,s.video_id) source,r.identity_key
-            FROM track_sources s JOIN recordings original ON original.id=s.recording_id
-            JOIN recordings r ON r.id=COALESCE(original.redirect_recording_id,original.id)
-            WHERE s.local_id IN ({placeholders}) OR s.video_id IN ({placeholders})
-        ''', (*requested, *requested))}
+        result = {}
+        for page in chunked(requested):
+            placeholders = in_placeholders(page)
+            for row in self.conn.execute(f'''
+                SELECT s.source,r.identity_key
+                FROM (
+                    SELECT local_id AS source,recording_id FROM track_sources
+                    WHERE source_type='local' AND local_id IN ({placeholders})
+                    UNION ALL
+                    SELECT video_id AS source,recording_id FROM track_sources WHERE video_id IN ({placeholders})
+                ) s
+                JOIN recordings original ON original.id=s.recording_id
+                JOIN recordings r ON r.id=COALESCE(original.redirect_recording_id,original.id)
+            ''', (*page, *page)):
+                result[row['source']] = row['identity_key']
+        return result
 
     @snapshot_read
     def video_identity_and_availability(self, video_ids):
         requested = list(dict.fromkeys(video_ids))
         result = {}
-        for offset in range(0, len(requested), 500):
-            page = requested[offset:offset + 500]
-            placeholders = ','.join('?' for _ in page)
+        for page in chunked(requested):
+            placeholders = in_placeholders(page)
             for row in self.conn.execute(
                     f'SELECT video_id,identity_key,available FROM catalog_tracks WHERE video_id IN ({placeholders})',
                     page):
@@ -1016,7 +1117,7 @@ class TrackRepo(Repo):
             return {}
         return {row['video_id']: row['effective_duration_s'] for row in self.conn.execute(
             'SELECT video_id,effective_duration_s FROM track_sources WHERE video_id IN ('
-            + ','.join('?' for _ in videos) + ')', tuple(videos))}
+            + in_placeholders(videos) + ')', tuple(videos))}
 
     @snapshot_read
     def duration_match_rows(self, alias):
@@ -1063,7 +1164,7 @@ class TrackRepo(Repo):
             return []
         rows = self.conn.execute('''SELECT id,recording_id,identity_key,video_id,title,artist,album,
             mb_recording_id,thumbnail,duration_s FROM catalog_tracks t WHERE id IN ('''
-            + ','.join('?' for _ in entries) + f') AND ({self._NEEDS})', tuple(entries))
+            + in_placeholders(entries) + f') AND ({self._NEEDS})', tuple(entries))
         pending = {row['id']: dict(row) for row in rows}
         return [pending[entry] for entry in entries if entry in pending]
 
@@ -1128,12 +1229,14 @@ class TrackRepo(Repo):
     @synchronized
     def track_ids_for_videos(self, video_ids) -> dict:
         """Map video_id -> track_id for tracks already in the store (latest row wins)."""
+        unique = list(dict.fromkeys(video_ids))
         out = {}
-        for vid in video_ids:
-            row = self.conn.execute(
-                "SELECT id FROM catalog_tracks WHERE video_id=? ORDER BY id DESC LIMIT 1", (vid,)).fetchone()
-            if row is not None:
-                out[vid] = row["id"]
+        for page in chunked(unique):
+            marks = in_placeholders(page)
+            for row in self.conn.execute(
+                    f'SELECT video_id, MAX(id) AS id FROM catalog_tracks WHERE video_id IN ({marks}) '
+                    'GROUP BY video_id', page):
+                out[row['video_id']] = row['id']
         return out
 
     @synchronized

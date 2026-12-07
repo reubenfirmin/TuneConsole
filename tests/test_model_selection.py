@@ -15,15 +15,9 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Model selection tests drive their workers directly."""
-
-
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 def _result(now=1000, status="applied"):

@@ -4,6 +4,7 @@
    (No reorder/remove/alternates/mood: those are playlist-only.) #}
 {% from "_partials/song_menu_button.html" import song_menu %}
 {% from '_partials/thumbnails.html' import track_thumbnail %}
+{% from '_partials/track_cells.html' import track_metadata_cells %}
 <tr class="srow{% if show_variants %} track-variant-row track-variant-group--{{ 'even' if t.variant_index is even else 'odd' }}{{ ' track-variant-group-start' if t.variant_first else ' track-variant-group-continued' }}{% endif %}" data-vid="{{ t.video_id or '' }}" data-recording-id="{{ t.recording_id or '' }}" data-title="{{ t.title|lower }}" data-artist="{{ t.artist|lower }}"
     data-plays="{{ t.plays }}" data-len="{{ t.duration or 0 }}" data-year="{{ t.year or 0 }}"
     data-genre="{{ t.genre|lower }}">
@@ -34,18 +35,7 @@
   <td class="track-variant-musicbrainz">
     {% if t.mb_reference %}<a href="https://musicbrainz.org/recording/{{ t.mb_reference }}" target="_blank" rel="noopener noreferrer" title="MusicBrainz recording {{ t.mb_reference }}">{{ t.mb_reference }}</a>{% endif %}
   </td>{% endif %}
-  <td class="num mono mb-year">
-    <div class="track-cell">
-    <span class="ydisplay">{% if (t.variant_year if show_variants else t.year) %}{{ t.variant_year if show_variants else t.year }}{% else %}<span class="muted ghint">—</span>{% endif %}</span>
-    </div>
-  </td>
-  <td class="mb-genre">
-    <div class="track-cell">
-    <span class="genre-display-wrap">{% if t.genre %}<span class="gtag" title="{{ t.genre }}"><span class="gtag-label">{{ t.genre }}</span></span>{% else %}<span class="muted ghint">—</span>{% endif %}</span>
-    </div>
-  </td>
-  <td class="num mono track-plays"><div class="track-cell">{{ t.plays or '' }}</div></td>
-  <td class="num mono"><div class="track-cell">{% if t.duration %}{{ '%d:%02d'|format(t.duration // 60, t.duration % 60) }}{% endif %}</div></td>
+  {{ track_metadata_cells(t, year_value=(t.variant_year if show_variants else t.year)) }}
   <td class="rowmenu">
     <div class="track-cell">
     {% if show_variants and t.source_link %}

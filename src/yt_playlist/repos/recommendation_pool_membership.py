@@ -5,6 +5,7 @@ import math
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.recommendation_pools import FORMAT, UnresolvedCandidate, header, owner
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
+from yt_playlist.repos.sql import in_placeholders
 
 
 def matches(conn, pool_id, prepared):
@@ -78,7 +79,7 @@ def page(conn, pool_id, *, after=-1, limit=None, band=None, genres=None, group_k
             raise ValueError('Invalid radio genre selection')
         if not genres:
             return []
-        predicate += f' AND {candidate}genre_key IN (' + ','.join('?' for _ in genres) + ')'
+        predicate += f' AND {candidate}genre_key IN (' + in_placeholders(genres) + ')'
         parameters.extend(genres)
     parameters.append(limit if limit is not None else -1)
     if group_key is not None:

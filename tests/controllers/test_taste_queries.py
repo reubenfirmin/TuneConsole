@@ -20,7 +20,7 @@ def query():
                              'list_dislikes', 'feedback_summary']),
         tracks=Mock(spec_set=['tracks_total', 'genre_distribution', 'tracks_by_keys']),
         discovery=Mock(spec_set=['discovered_tracks_by_keys']), proposals=Mock(spec_set=['get_proposals']),
-        modes=Mock(spec_set=['list_modes']), evidence=Mock(spec_set=['rec_baskets', 'eligible_keys']),
+        modes=Mock(spec_set=['list_modes']), evidence=Mock(spec_set=['basket_summary']),
         coverage=Mock(spec_set=['scope_coverage']),
         history=Mock(spec_set=['spotify_history_stats']), settings=Mock(spec_set=['get_setting']),
         readings=Mock(spec_set=['mix_choices', 'overview', 'group_view', 'groups_published', 'group_progress',
@@ -49,8 +49,7 @@ def test_health_joins_kpis_and_selection_without_loading_listening_models():
     controller, ports = query()
     ports.coverage.scope_coverage.return_value = {'library': {'total': 0, 'genre': 0, 'modeled': 0},
                                                    'unmodeled_keys': set()}
-    ports.evidence.eligible_keys.return_value = set()
-    ports.evidence.rec_baskets.return_value = ['basket']
+    ports.evidence.basket_summary.return_value = (1, {'excluded': 0, 'no_group': 0, 'awaiting_model': 0})
     ports.readings.engine.return_value = {'dimensions': 64}
     ports.readings.maintenance.return_value = {'state': 'ready'}
     result = controller.panel('health', 100)
@@ -104,8 +103,7 @@ def test_health_explains_each_unmodeled_recording_once():
     ports.coverage.scope_coverage.return_value = {
         'library': {'total': 5, 'genre': 2, 'modeled': 2},
         'unmodeled_keys': {'excluded', 'ungrouped', 'waiting'}}
-    ports.evidence.eligible_keys.return_value = {'ungrouped', 'waiting'}
-    ports.evidence.rec_baskets.return_value = [['waiting', 'modeled']]
+    ports.evidence.basket_summary.return_value = (1, {'excluded': 1, 'no_group': 1, 'awaiting_model': 1})
     ports.readings.engine.return_value = {'vectors': 99}
     result = controller.model_status()
     assert result['vectors'] == 2

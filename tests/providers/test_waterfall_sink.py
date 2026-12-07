@@ -1,5 +1,4 @@
 """Library and discovery memberships use the same catalog enrichment sink."""
-from yt_playlist.core.store import Store
 from yt_playlist.providers import waterfall
 from yt_playlist.providers.base import EnrichmentResult
 
@@ -13,8 +12,8 @@ class _FakeProvider:
                                 fields={"genre": "techno", "year": "2019", "bpm": 128.0, "label": "x"})
 
 
-def test_catalog_sink_retains_discovery_findings_and_full_answers():
-    s = Store(":memory:"); s.init_schema()
+def test_catalog_sink_retains_discovery_findings_and_full_answers(store):
+    s = store
     s.discovery.upsert_discovered_track("a|x", "v1", "A", "X", None, None, None, None, "radio:s", 100.0)
     cfg = [{"name": "fake", "enabled": True, "label": "Fake"}]
     completed = waterfall.run_waterfall(

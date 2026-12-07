@@ -302,33 +302,57 @@ def partition(payload):
     # Home edition calculation and is not sent with the chart partitions.
     cohorts = {key: {'cohort': value['cohort']} for key, value in payload['catalog'].items()
                if 'cohort' in value}
-    chunks, refs, pending = {}, [], []
+    cohort_entries = {}
+    prefix = (f'{{"schema":{json.dumps(SCHEMA, separators=(",", ":"), allow_nan=False)},'
+              f'"columns":{json.dumps(payload["columns"], separators=(",", ":"), allow_nan=False)},"rows":[')
+    chunks, refs = {}, []
+    pending_rows, pending_catalog = [], []
     pending_bytes, pending_keys = 0, set()
+    first_day = last_day = None
 
     def flush():
-        if not pending:
+        nonlocal first_day, last_day
+        if not pending_rows:
             return
-        keys = {row[-2] for row in pending}
-        data = {'schema': SCHEMA, 'columns': payload['columns'], 'rows': list(pending),
-                'catalog': {key: cohorts[key] for key in keys if key in cohorts}}
-        encoded = json.dumps(data, separators=(',', ':'), allow_nan=False)
-        key = hashlib.sha256(encoded.encode()).hexdigest()[:24]
+        encoded = f'{prefix}{",".join(pending_rows)}],"catalog":{{{",".join(pending_catalog)}}}}}'
+        encoded_bytes = encoded.encode()
+        key = hashlib.sha256(encoded_bytes).hexdigest()[:24]
         chunks[key] = encoded
-        refs.append({'key': key, 'from': pending[0][0], 'until': pending[-1][0],
-                     'bytes': len(encoded.encode())})
-        pending.clear()
+        refs.append({'key': key, 'from': first_day, 'until': last_day, 'bytes': len(encoded_bytes)})
+        pending_rows.clear()
+        pending_catalog.clear()
+        first_day = last_day = None
 
     for row in payload['rows']:
         key = row[-2]
-        size = len(json.dumps(row, separators=(',', ':')).encode()) + 1
+        row_json = json.dumps(row, separators=(',', ':'), allow_nan=False)
+        size = len(row_json.encode()) + 1
+        catalog_entry = None
         if key not in pending_keys:
-            size += len(json.dumps(cohorts.get(key, {}), separators=(',', ':')).encode()) + len(key.encode()) + 4
-        if pending and (row[0][:7] != pending[0][0][:7] or pending_bytes + size > 480*1024):
+            if key in cohorts:
+                catalog_entry = cohort_entries.get(key)
+                if catalog_entry is None:
+                    encoded_entry = (json.dumps(key, separators=(',', ':'), allow_nan=False) + ':'
+                                     + json.dumps(cohorts[key], separators=(',', ':'), allow_nan=False))
+                    catalog_entry = (encoded_entry, len(encoded_entry.encode()) + 1)
+                    cohort_entries[key] = catalog_entry
+                size += catalog_entry[1]
+            else:
+                size += len(key.encode()) + 6
+        if pending_rows and (row[0][:7] != first_day[:7] or pending_bytes + size > 480*1024):
             flush()
             pending_bytes, pending_keys = 0, set()
-        pending.append(row)
+            if key in cohorts and catalog_entry is None:
+                catalog_entry = cohort_entries[key]
+        if first_day is None:
+            first_day = row[0]
+        last_day = row[0]
+        pending_rows.append(row_json)
         pending_bytes += size
-        pending_keys.add(key)
+        if key not in pending_keys:
+            pending_keys.add(key)
+            if catalog_entry is not None:
+                pending_catalog.append(catalog_entry[0])
     flush()
     return chunks, {key: payload[key] for key in ('schema', 'built_at', 'today', 'timezone', 'columns', 'retained', 'discovery_start')} | {
         'chunks': refs, 'available': bool(payload['rows']),

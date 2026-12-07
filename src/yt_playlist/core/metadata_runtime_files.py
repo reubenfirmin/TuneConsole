@@ -281,16 +281,22 @@ def read_at(root, kind, owner, revision, *, missing=False, max_bytes=MAX_BYTES, 
     path = contract.record_path(root, reference[0]) if reference is not None else Path(root) / relative(kind, owner, revision)
     if reference is not None and (type(reference[2]) is not int or not 0 < reference[2] <= min(max_bytes, MAX_BYTES)):
         raise WorkBudgetExceeded('Runtime metadata document exceeds its byte budget')
+    limit = min(max_bytes, MAX_BYTES)
+    expected_digest = reference[1] if reference is not None else None
     try:
-        with fao.read(path) as stream:
-            encoded = stream.read(min(max_bytes, MAX_BYTES) + 1)
+        with fao.read(path, max_bytes=limit, digest=expected_digest) as stream:
+            encoded = stream.read(limit + 1)
     except FileNotFoundError:
         if missing:
             return None
         raise ValueError('Missing runtime metadata document: ' + str(path)) from None
-    if len(encoded) > min(max_bytes, MAX_BYTES):
+    except fao.FileBudgetExceeded as exc:
+        raise WorkBudgetExceeded('Runtime metadata document exceeds its byte budget') from exc
+    except fao.CorruptFile as exc:
+        raise ValueError('Runtime metadata file differs from its SQL receipt') from exc
+    if len(encoded) > limit:
         raise WorkBudgetExceeded('Runtime metadata document exceeds its byte budget')
-    if reference is not None and (len(encoded) != reference[2] or hashlib.sha256(encoded).hexdigest() != reference[1]):
+    if reference is not None and len(encoded) != reference[2]:
         raise ValueError('Runtime metadata file differs from its SQL receipt')
     return _verified_data(encoded, kind, owner, revision)
 

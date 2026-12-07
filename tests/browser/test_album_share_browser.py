@@ -21,7 +21,6 @@ def test_share_failure_stays_on_album_and_a_later_complete_export_downloads(live
     assert page.url.endswith('/album?browse=MPREb_x')
     assert page.evaluate("albumPlayer === document.querySelector('.global-now-playing')")
     expect(page.locator('#navigation-error, .toast-err, [role=alertdialog]:visible')).to_have_count(0)
-    page.screenshot(path='/tmp/tuneconsole-album-share-failure.png')
     page.unroute('**/album/MPREb_x/share.txt')
     with page.expect_download() as download:
         share.click()
@@ -29,4 +28,3 @@ def test_share_failure_stays_on_album_and_a_later_complete_export_downloads(live
     expect(status).to_have_text('Album share downloaded.')
     expect(status).to_be_visible()
     assert page.url.endswith('/album?browse=MPREb_x')
-    page.screenshot(path='/tmp/tuneconsole-album-share-success.png')

@@ -18,11 +18,6 @@ from yt_playlist.util.matching import identity_key
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Candidate/SQL checks do not construct the web application."""
-
-
 @pytest.fixture(scope='module')
 def spacing_schema():
     with bounded_consumer_schema((('ambient', 'Ambient'),)) as schema:

@@ -1,6 +1,7 @@
 """Profile heads and supported installed file references; SQL only."""
 from yt_playlist.core.schema_contract import tokens
 from yt_playlist.core.schema_inspection import definitions as schema_objects
+from yt_playlist.repos.sql import in_placeholders
 
 KINDS = {'recording': ('rec_musical_profiles', 'identity_key', 'recording_profile_files', 'recording_id'),
          'source': ('rec_musical_source_profiles', 'source_key', 'source_profile_files', 'source_key')}
@@ -38,7 +39,7 @@ def reference_rows(conn, kind, keys):
         raise ValueError('Musical profile page exceeds 512 identities')
     if not keys:
         return []
-    marks = ','.join('?' for _ in keys)
+    marks = in_placeholders(keys)
     table, key, identity = {'recording': ('recordings', 'identity_key', 'id'),
                             'source': ('rec_musical_sources', 'source_key', 'source_key')}[kind]
     rows = conn.execute(f"SELECT {key},'',musical_profile_version,musical_profile_digest,{identity},"

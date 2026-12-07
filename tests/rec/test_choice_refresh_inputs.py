@@ -14,11 +14,6 @@ from yt_playlist.rec import album_feedback_state, candidate_refresh, choice_lear
 from yt_playlist.rec.radio_intensity import VERSION as RADIO_INTENSITY_VERSION
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Fingerprint and SQL ownership checks construct no HTTP application."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('jazz', 'Jazz'), ('house', 'House'))) as schema:

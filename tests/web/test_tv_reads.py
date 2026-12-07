@@ -17,10 +17,9 @@ from yt_playlist.util.matching import search_squash
 from yt_playlist.web.routes.home_tv import playlist_items
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +69,7 @@ def test_playlist_response_stays_consistent_during_replacement_and_refreshes_nex
             return result
 
         monkeypatch.setattr(PlaylistRecipes, 'get_recipe', replace_after_recipe)
+        source._close_reader_pool(permanent=False)
         make_reader = source._make_reader
         readers = []
 
@@ -108,9 +108,16 @@ def test_playlist_response_stays_consistent_during_replacement_and_refreshes_nex
         else:
             assert all('artist_art' not in item for item in after)
 
-        assert len(readers) == 2
-        for reader in readers:
-            with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-                reader.conn.execute('SELECT 1')
+        if file_backed:
+            assert len(readers) == 1
+            assert not readers[0].conn.in_transaction
+        else:
+            assert len(readers) == 2
+            for reader in readers:
+                with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+                    reader.conn.execute('SELECT 1')
     finally:
         source.conn.close()
+    for reader in readers:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            reader.conn.execute('SELECT 1')

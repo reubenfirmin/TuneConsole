@@ -43,12 +43,6 @@ def load_inputs(reader, rows):
     return reader.musical_profiles.recording_inputs([row[0] for row in rows])
 
 
-def load_masked_inputs(reader, rows):
-    """The source/override/truncation inputs `masked_recordings` needs, by recording key."""
-    return reader.musical_profiles.recording_inputs([row[0] for row in rows],
-                                                   source_scopes=('artist', 'release'))
-
-
 def recordings(rows, *, inputs):
     """Resolve recording profiles from admitted, detached source facts."""
     result = []

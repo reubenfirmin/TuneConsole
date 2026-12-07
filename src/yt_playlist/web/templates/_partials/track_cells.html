@@ -1,0 +1,16 @@
+{# Shared track-table metadata cells used by both playlist rows and album/variant rows. #}
+{% macro track_metadata_cells(t, year_value=none, plays_class='num mono track-plays', duration_class='num mono') %}
+  {% set y = year_value if year_value is not none else t.year %}
+  <td class="num mono mb-year">
+    <div class="track-cell">
+    <span class="ydisplay">{% if y %}{{ y }}{% else %}<span class="muted ghint">—</span>{% endif %}</span>
+    </div>
+  </td>
+  <td class="mb-genre">
+    <div class="track-cell">
+    <span class="genre-display-wrap">{% if t.genre %}<span class="gtag" title="{{ t.genre }}"><span class="gtag-label">{{ t.genre }}</span></span>{% else %}<span class="muted ghint">—</span>{% endif %}</span>
+    </div>
+  </td>
+  <td class="{{ plays_class }}"><div class="track-cell">{{ t.plays or '' }}</div></td>
+  <td class="{{ duration_class }}"><div class="track-cell">{% if t.duration %}{{ '%d:%02d'|format(t.duration // 60, t.duration % 60) }}{% endif %}</div></td>
+{% endmacro %}

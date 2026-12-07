@@ -8,21 +8,32 @@ on the header + the store mutation.
 Store-mutation coverage moved here from the JSON-based test_web.py tests
 (test_playlists_group_and_delete / _copy_and_copy_merge / _delete_hides_system).
 """
-from fastapi.testclient import TestClient
+from contextlib import ExitStack
+
+import pytest
 
 from yt_playlist.rec import actions
 from yt_playlist.rec.actions import CLEANUP_SURFACE
 from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
-from yt_playlist.web.app import create_app
+from yt_playlist.web.background_jobs import BackgroundJobs
 from tests.conftest import FakeClient, _track
 from tests.template_support import playlist_rows
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import native_sql_calls, without_query_timing
+from tests.web_support import _client, make_client
 
 
-def _client(store, provider):
-    # local base_url so state-changing POSTs pass the cross-origin guard.
-    return TestClient(create_app(store, provider, now_fn=lambda: 1.0), base_url="http://127.0.0.1")
+@pytest.fixture(autouse=True)
+def playlist_clients(monkeypatch, store):
+    """Enter every TestClient so lifespan shutdown drains workers before Store/tmp_path teardown."""
+    with ExitStack() as clients:
+        def client(store, provider, **kwargs):
+            return clients.enter_context(make_client(store, provider, **kwargs))
+
+        monkeypatch.setattr(f'{__name__}._client', client)
+        yield
+
+
 
 
 def _refreshes(r):
@@ -44,6 +55,9 @@ def test_group_assigns_and_refreshes(store):
 
 def test_delete_removes_and_refreshes(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
+    # Drive the queued deletion explicitly below without background deletion racing the check.
+    monkeypatch.setattr(BackgroundJobs, "_delete", lambda self: None)
+    monkeypatch.setattr(BackgroundJobs, "_recheck", lambda self: None)
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PLA", "Alpha", 1, "h", 1.0)
     store.playlists.set_playlist_tracks(a, [store.tracks.upsert_track("v1", "S", "X", None, None, 1)])
@@ -65,6 +79,8 @@ def test_delete_refreshes_cached_cleanup_summary(store, monkeypatch, tmp_path):
     # CACHED count/thumbnails. Deleting one must refresh that cache so the card's pending-cleanup
     # icons involving the deleted playlist disappear (issue #73).
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
+    monkeypatch.setattr(BackgroundJobs, "_delete", lambda self: None)
+    monkeypatch.setattr(BackgroundJobs, "_recheck", lambda self: None)
     iid = store.accounts.upsert_account("main", None, True)
     a = store.playlists.upsert_playlist(iid, "PLA", "Rock", 4, "h", 1.0)
     b = store.playlists.upsert_playlist(iid, "PLB", "Rock copy", 4, "h", 1.0)
@@ -350,8 +366,7 @@ def test_new_playlists_use_seven_day_creation_window_not_recent_edits(store):
     store.playlist_recipes.set_recipe("recipe", {"theme": "updated recipe"}, now)
     store.playlists.set_playlist_group("generated", "Generated")
     store.playlists.mark_generated_playlist('generated')
-    c = TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: now),
-                   base_url="http://127.0.0.1")
+    c = _client(store, lambda: {iid: FakeClient()}, now=now)
     html = c.get("/playlists").text
     rows = playlist_rows(html)
     assert {row["ytm"] for row in rows if row["is_new"]} == {"today", "boundary"}

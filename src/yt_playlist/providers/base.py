@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from yt_playlist.util import genre_catalog
 from yt_playlist.repos.metadata_observations import MetadataObservation
-from yt_playlist.integrations.base import RateLimiter
+from yt_playlist.integrations.base import AccessState, CredentialedAccessState, RateLimiter
 
 
 class LookupUnavailable(Exception):
@@ -47,6 +47,31 @@ class Provider(Protocol):
     def tripped(self) -> bool:
         """Is the integration boundary currently unavailable for another request?"""
         ...
+
+
+class IAOProvider:
+    """Shared access/available/tripped bindings around a module's `_iao` instance."""
+
+    def __init__(self, get_iao, *, credential=None):
+        self._get_iao = get_iao
+        self._credential = credential
+
+    def access(self, store=None):
+        iao = self._get_iao()
+        if self._credential is not None:
+            state = CredentialedAccessState.for_store(store, self._credential(store))
+        else:
+            state = AccessState.for_store(store)
+        return iao.context(state)
+
+    def available(self, store=None) -> bool:
+        if self._credential is not None:
+            return self._credential(store)() is not None
+        return bool(self._get_iao().configured)
+
+    def tripped(self) -> bool:
+        iao = self._get_iao()
+        return not iao.availability().ready(iao.now())
 
 # --- field comparison ---------------------------------------------------------------------------
 

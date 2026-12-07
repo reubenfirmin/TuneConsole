@@ -16,7 +16,11 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.parse import urlencode
 import uuid
-import wave
+
+_PACKAGING_ROOT = str(Path(__file__).resolve().parents[1])
+if _PACKAGING_ROOT not in sys.path:
+    sys.path.insert(0, _PACKAGING_ROOT)
+from local_music_smoke import http_request, register_and_verify_local_music, write_fixture_wav
 
 APP = "com.tuneconsole.TuneConsole"
 
@@ -64,18 +68,10 @@ print(ET.parse('/app/share/metainfo/com.tuneconsole.TuneConsole.metainfo.xml').f
         assert origin, "Bundle did not configure an application update origin"
 
     def request(path, headers=None, *, method="GET", body=None):
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-        try:
-            connection.request(method, path, body=body, headers=headers or {})
-            response = connection.getresponse()
-            return response.status, b"" if response.status == 101 else response.read()
-        finally:
-            connection.close()
+        status, _, payload = http_request(port, path, method=method, headers=headers, body=body)
+        return status, payload
 
-    fixture = music / "Fixture.wav"
-    with wave.open(str(fixture), "wb") as audio:
-        audio.setparams((1, 1, 8000, 0, "NONE", ""))
-        audio.writeframes(bytes([144, 136, 128, 120, 112, 120, 128, 136]) * 5000)
+    fixture = write_fixture_wav(music)
     inside(f"""
 import os
 from pathlib import Path
@@ -138,28 +134,8 @@ with fixture.open('rb') as audio:
         assert request("/bridge/ws", headers)[0] == 101
         headers["Origin"] = "https://example.com"
         assert request("/bridge/ws", headers)[0] == 403
-        status, _ = request("/setup/local-music", {"Content-Type": "application/x-www-form-urlencoded"},
-                            method="POST", body=urlencode({"folder": str(music)}))
-        assert status == 303, f"Folder registration returned HTTP {status}"
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            status, page = request("/library/local")
-            # The current Local table keeps playback data on the track row and
-            # renders title and duration in separate cells.
-            row = re.search(rb'<tr class="srow" data-mixed-tracks=\'([^\']+)\'[^>]*>(.*?)</tr>',
-                            page, re.DOTALL)
-            if (status == 200 and row and b'Fixture' in row[2]
-                    and b'<td class="num mono col-length"><div class="track-cell">0:05</div></td>' in row[2]):
-                break
-            time.sleep(.25)
-        else:
-            raise RuntimeError("The registered WAV and its decoded duration did not appear in Library > Local")
-        entry, = json.loads(row[1])
-        media_id = entry['localId']
-        assert re.fullmatch(r'local-[0-9a-f]{32}', media_id), media_id
-        assert entry['mediaUrl'] == f'/local-audio/{media_id}'
-        status, body = request(f"/local-audio/{media_id}", {"Range": "bytes=0-63"})
-        assert status == 206 and body == fixture.read_bytes()[:64], "Local audio range did not match the fixture"
+        entry = register_and_verify_local_music(port, music, fixture, range_start=0, range_end=63)
+        media_id = entry["localId"]
 
         inside("""
 from contextlib import closing

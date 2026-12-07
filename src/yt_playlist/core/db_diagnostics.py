@@ -1,4 +1,5 @@
 """Time SQLite work separately from connection locks, without logging SQL or values."""
+from collections import deque
 from contextlib import contextmanager
 import hashlib
 from itertools import islice
@@ -12,6 +13,7 @@ import tempfile
 from time import monotonic, thread_time
 
 from yt_playlist.core.work_diagnostics import current_phase
+from yt_playlist.core.worker_coordinator import require_connection_role
 from yt_playlist.core.db_handles import Connection as HandleConnection, Cursor as HandleCursor
 from yt_playlist.repos.sqlite_lifecycle import (begin_atomic_savepoint, begin_write, record_storage_details,
     release_atomic_savepoint, rollback_atomic_savepoint)
@@ -140,10 +142,17 @@ class DiagnosticCursor(HandleCursor):
 
     def _start(self, sql):
         self._sql, self._elapsed, self._reported = sql, 0., False
+        self._buffer = deque()
+        self._batch_size = 2
+        self._exhausted = False
+
+    def close(self):
+        self._buffer.clear()
+        return super().close()
 
     def _call(self, stage, target, *args):
-        from yt_playlist.core.worker_coordinator import require_connection_role
-        require_connection_role(self.connection)
+        conn = self.connection
+        require_connection_role(conn)
         started = monotonic()
         error = None
         try:
@@ -152,9 +161,15 @@ class DiagnosticCursor(HandleCursor):
             raise
         except BaseException as exc:
             error = exc
-            _warn_storage(self.connection, exc, stage)
+            _warn_storage(conn, exc, stage)
             raise
         finally:
+            if (error is None and stage in ("execute", "executemany", "executescript")
+                    and not getattr(conn, '_is_reader', False)):
+                changes = conn.total_changes
+                if changes != getattr(conn, '_last_total_changes', 0):
+                    conn._last_total_changes = changes
+                    conn._write_epoch = getattr(conn, '_write_epoch', 0) + 1
             # Sum only time inside SQLite, excluding Python work between fetches.
             try:
                 self._elapsed += monotonic() - started
@@ -178,20 +193,71 @@ class DiagnosticCursor(HandleCursor):
         return self._call("executescript", super().executescript, sql)
 
     def fetchone(self):
+        if self._buffer:
+            return self._buffer.popleft()
+        if self._exhausted:
+            return None
         return self._call("fetchone", super().fetchone)
 
     def fetchmany(self, size=None):
-        args = () if size is None else (size,)
-        return self._call("fetchmany", super().fetchmany, *args)
+        want = self.arraysize if size is None else size
+        if not self._buffer:
+            if self._exhausted:
+                return []
+            args = () if size is None else (size,)
+            return self._call("fetchmany", super().fetchmany, *args)
+        rows = []
+        while self._buffer and len(rows) < want:
+            rows.append(self._buffer.popleft())
+        remaining = want - len(rows)
+        if remaining > 0 and not self._exhausted:
+            more = self._call("fetchmany", super().fetchmany, remaining)
+            if len(more) < remaining:
+                self._exhausted = True
+            rows.extend(more)
+        return rows
 
     def fetchall(self):
-        return self._call("fetchall", super().fetchall)
+        if not self._buffer:
+            if self._exhausted:
+                return []
+            return self._call("fetchall", super().fetchall)
+        rows = list(self._buffer)
+        self._buffer.clear()
+        if not self._exhausted:
+            rows.extend(self._call("fetchall", super().fetchall))
+            self._exhausted = True
+        return rows
+
+    def __iter__(self):
+        return self
 
     def __next__(self):
-        return self._call("iterate", super().__next__)
+        if self._buffer:
+            return self._buffer.popleft()
+        if self._exhausted:
+            raise StopIteration
+        # Ramp batch size (2 -> 16 -> 64) so short/1-row loops avoid over-fetching
+        # while multi-row scans amortize role checks, locks and monotonic() 64x.
+        batch_size = self._batch_size
+        rows = self._call("iterate", super().fetchmany, batch_size)
+        if not rows:
+            self._exhausted = True
+            raise StopIteration
+        if len(rows) < batch_size:
+            self._exhausted = True
+        elif batch_size < 64:
+            self._batch_size = 16 if batch_size == 2 else 64
+        self._buffer.extend(rows)
+        return self._buffer.popleft()
 
 
 class DiagnosticConnection(HandleConnection):
+    def __init__(self, database, *args, **kwargs):
+        self._write_epoch = 0
+        self._last_total_changes = 0
+        self._is_reader = False
+        super().__init__(database, *args, **kwargs)
     @contextmanager
     def atomic(self, *, join=False):
         """Commit an admitted unit and its receipt together across repository calls.
@@ -258,12 +324,15 @@ class DiagnosticConnection(HandleConnection):
         return super().executescript(sql)
 
     def _finish(self, sql, target, *args):
-        from yt_playlist.core.worker_coordinator import require_connection_role
         require_connection_role(self)
         started = monotonic()
         error = None
         try:
-            return target(*args)
+            result = target(*args)
+            if sql == "COMMIT":
+                self._write_epoch += 1
+                self._last_total_changes = self.total_changes
+            return result
         except BaseException as exc:
             error = exc
             _warn_storage(self, exc, 'transaction')

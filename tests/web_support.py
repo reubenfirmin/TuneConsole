@@ -2,10 +2,27 @@
 from yt_playlist.web.app import create_app
 
 
-def _client(store, provider):
+def make_client(store, provider, *, now=1.0, backend_options=None, **app_kwargs):
     from fastapi.testclient import TestClient
     # base_url is a local host so POSTs pass the cross-origin guard.
-    return TestClient(create_app(store, provider, now_fn=lambda: 1.0), base_url="http://127.0.0.1")
+    now_fn = app_kwargs.pop('now_fn', now if callable(now) else (lambda: now))
+    client_kwargs = {'base_url': 'http://127.0.0.1'}
+    if backend_options is not None:
+        client_kwargs['backend_options'] = backend_options
+    return TestClient(create_app(store, provider, now_fn=now_fn, **app_kwargs), **client_kwargs)
+
+
+def account_client(store, fake=None, *, now=1.0, account='main', backend_options=None, **app_kwargs):
+    from tests.conftest import FakeClient
+
+    iid = store.accounts.upsert_account(account, None, True)
+    fc = FakeClient() if fake is None else fake
+    client = make_client(store, lambda: {iid: fc}, now=now, backend_options=backend_options, **app_kwargs)
+    return client, iid, fc
+
+
+def _client(store, provider):
+    return make_client(store, provider)
 
 
 def complete_merge_update(client, url, **kwargs):

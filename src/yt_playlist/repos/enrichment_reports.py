@@ -8,6 +8,7 @@ from yt_playlist.repos.enrichment_sql import TRACKS_CTE, pending_coverage
 from yt_playlist.repos import metadata_file_writes
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.metadata_file_contract import revision_key
+from yt_playlist.repos.sql import in_placeholders
 
 
 class EnrichmentReportsRepo(Repo):
@@ -177,7 +178,7 @@ class EnrichmentReportsRepo(Repo):
             return []
         rows = self.conn.execute('''SELECT c.track_id,c.field,c.candidates,t.title,t.artist,t.video_id,t.mb_recording_id
             FROM enrichment_conflict c JOIN catalog_tracks t ON t.id=c.track_id
-            WHERE c.track_id IN (''' + ','.join('?' for _ in entries) + ''')
+            WHERE c.track_id IN (''' + in_placeholders(entries) + ''')
             AND c.resolved=0 AND c.field<>'energy' ORDER BY t.title,c.field''', tuple(entries)).fetchall()
         return self._conflicts(rows)
 

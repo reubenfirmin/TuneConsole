@@ -8,13 +8,14 @@ from . import served_impression_facts
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS, INTENSITY_ENERGIZE, INTENSITY_RELEASE
 from yt_playlist.core import vibe_confidence
 from yt_playlist.repos.catalog_query import (
-    library_recordings_sql, playable_source_sql, playable_tracks_sql,
+    playable_source_sql, playable_tracks_sql,
     ENRICHMENT_RECORDINGS_SQL, PLAYABLE_LIBRARY_SQL,
 )
 from yt_playlist.repos.recording_library import RECORDINGS_SQL as LIBRARY_RECORDINGS_SQL
 from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN
 from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.repos.base import Repo, lookup_read
+from yt_playlist.repos.sql import in_placeholders
 
 _METADATA = ('t.id,t.recording_id,t.identity_key AS key,t.video_id,audio.local_id,'
              't.title,t.artist,t.album,t.album_browse_id,t.thumbnail,'
@@ -23,7 +24,7 @@ _METADATA = ('t.id,t.recording_id,t.identity_key AS key,t.video_id,audio.local_i
              't.bpm,t.danceability')
 _DETAILS = _METADATA + f",COALESCE(p.plays,0) AS plays,{LIKED} AS liked,COALESCE(rr.status,'INDIFFERENT') AS rating_status"
 _RANKED = (_DETAILS + ','
-    f'NOT EXISTS({library_recordings_sql("SELECT id,identity_key FROM recordings WHERE id=t.recording_id")}) '
+    f'NOT EXISTS(SELECT 1 FROM ({LIBRARY_RECORDINGS_SQL}) l WHERE l.recording_id=t.recording_id) '
     'AS _radio_fresh')
 _AUDIO_JOIN = ' JOIN track_sources audio ON audio.id=t.id '
 _CATALOG = ' FROM catalog_tracks t ' + _AUDIO_JOIN + RATING_JOIN + 'LEFT JOIN listening_day_counts p ON p.identity_key=t.identity_key '
@@ -423,7 +424,7 @@ class RadioCatalogRepo(Repo):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        marks = ','.join('?' for _ in keys)
+        marks = in_placeholders(keys)
         rows = self.conn.execute(f'''
             WITH subjects AS MATERIALIZED (
                 SELECT id,identity_key FROM recordings WHERE identity_key IN ({marks})
@@ -495,7 +496,7 @@ class RadioCatalogRepo(Repo):
     def cluster_tracks(self, keys):
         if not keys:
             return []
-        qs = ','.join('?' for _ in keys)
+        qs = in_placeholders(keys)
         return [dict(row) for row in self.conn.execute('WITH ' + RATING_CTE + ' SELECT ' + _RANKED + _CATALOG +
             f'WHERE t.identity_key IN ({qs})' + _PLAYABLE + 'ORDER BY t.id', keys)]
 
@@ -508,7 +509,7 @@ class RadioCatalogRepo(Repo):
     def genre_tracks(self, labels, after, limit):
         if not labels:
             return []
-        qs = ','.join('?' for _ in labels)
+        qs = in_placeholders(labels)
         return [dict(row) for row in self.conn.execute('WITH ' + RATING_CTE + ' SELECT ' + _RANKED + _CATALOG +
             f'WHERE t.id>? AND t.genre IN ({qs})' + _PLAYABLE + 'ORDER BY t.id LIMIT ?',
             (after, *labels, limit))]
@@ -524,7 +525,7 @@ class RadioCatalogRepo(Repo):
         videos = list(dict.fromkeys(videos))
         if not videos:
             return {}
-        qs = ','.join('?' for _ in videos)
+        qs = in_placeholders(videos)
         return {row['video_id']: dict(row) for row in self.conn.execute(
             'SELECT ' + _METADATA + ' FROM catalog_tracks t ' + _AUDIO_JOIN +
             f'WHERE t.video_id IN ({qs})', videos)}

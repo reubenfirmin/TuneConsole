@@ -116,16 +116,3 @@ def resolve(conn, entry_id, field, observation_id, *, now=None):
         for row in for_entry(conn, entry_id, field):
             conn.execute("UPDATE metadata_conflicts SET status='user_resolved',selected_observation_id=?,"
                          'updated_at=? WHERE id=?', (observation_id, now, row['id']))
-
-
-def converge(conn, entry_id, agreeing, *, now=None):
-    """The waterfall supplies answers already compared by its field policy."""
-    now = evidence._clock(now)
-    with evidence._atomic(conn):
-        for row in for_entry(conn, entry_id):
-            field = 'year' if row['field'] == 'mb_year' else row['field']
-            refreshed = set(agreeing.get(field, {}))
-            previous = {candidate['provider'] for candidate in candidates(conn, row['id'])}
-            if row['status'] == 'unresolved' and len(refreshed) >= 2 and previous <= refreshed:
-                conn.execute("UPDATE metadata_conflicts SET status='provider_converged',updated_at=? WHERE id=?",
-                             (now, row['id']))

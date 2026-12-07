@@ -9,11 +9,6 @@ import time
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Connection handshakes construct no web application or its lifespan."""
-
-
 @pytest.mark.parametrize('factory,operation', [
     (factory, operation)
     for factory in ('Connection', 'DiagnosticConnection')

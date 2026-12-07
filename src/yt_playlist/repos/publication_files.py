@@ -4,6 +4,7 @@ import json
 from yt_playlist.repos import worker_settings
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.core.recommendation_content import FILE_IDENTITY, FILE_KIND, record_id
+from yt_playlist.repos.sql import in_placeholders
 
 OWNERS = {'home_display_files': 'home_display_publications',
           'listening_output_files': 'listening_output_publications'}
@@ -109,7 +110,7 @@ def listening_reference(conn, keys, surface, key):
     with keyed_reads(conn, RECEIPTS, keys):
         return conn.execute('SELECT f.value->>3,f.value->>4,f.value->>5 '
             f"FROM {MANIFESTS} p,json_each(p.value,'$.files') f "
-            f"WHERE p.key IN ({','.join('?' for _ in keys)}) AND f.value->>1=? AND f.value->>2=? "
+            f"WHERE p.key IN ({in_placeholders(keys)}) AND f.value->>1=? AND f.value->>2=? "
             'ORDER BY p.key LIMIT 1', (*keys, surface, key)).fetchone()
 
 
@@ -136,7 +137,7 @@ def protected(conn, table, names):
     if not installed_table(conn, table):
         relation = MANIFESTS if installed_manifests(conn) else 'settings'
         return protected_parts(conn, PREFIXES[table], names, relation=relation)
-    markers = ','.join('?' for _ in names)
+    markers = in_placeholders(names)
     return {name for name, in conn.execute(
         f'SELECT DISTINCT f.value->>3 FROM {table} p,json_each(p.files) f '
         f'WHERE f.value->>3 IN ({markers})', names)}
@@ -146,7 +147,7 @@ def protected_parts(conn, prefix, names, *, relation=MANIFESTS):
     field, position = ('parts', 1) if prefix == REPORT else ('files', 3)
     return {name for name, in conn.execute(
         f"SELECT f.value->>{position} FROM {relation} p,json_each(p.value,'$.{field}') f "
-        f"WHERE p.key GLOB ? AND f.type='array' AND f.value->>{position} IN ({','.join('?' for _ in names)})",
+        f"WHERE p.key GLOB ? AND f.type='array' AND f.value->>{position} IN ({in_placeholders(names)})",
         (prefix + '*', *names))}
 
 

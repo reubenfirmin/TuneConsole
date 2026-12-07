@@ -3,7 +3,6 @@ from pathlib import Path
 from statistics import mean
 
 from yt_playlist.core import audio_embedding
-from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
 from yt_playlist.core.audio_model_files import artifact_loader
 from yt_playlist.rec import audio_vibe_runtime as bounded
 
@@ -18,27 +17,22 @@ AGGREGATION = 'mean_clipped_activity_predictions'
 TRAINING_AGGREGATION = 'mean_embedding_per_annotated_recording'
 
 
-def configured_path():
-    return bounded.configured(ENVIRONMENT_KEY, str(DEFAULT_PATH)) or None
-
-
-def mode():
-    return 'active' if bounded.configured(MODE_KEY, 'active') == 'active' else 'off'
+SPEC = bounded.VibeSpecialistSpec(
+    vibe=VIBE, format=FORMAT, default_path=DEFAULT_PATH,
+    environment_key=ENVIRONMENT_KEY, mode_key=MODE_KEY, max_bytes=MAX_BYTES,
+)
+configured_path = SPEC.configured_path
+mode = SPEC.mode
 
 
 def validate(artifact):
-    if (not isinstance(artifact, dict) or artifact.get('format') != FORMAT
-            or artifact.get('taxonomy_version') != TAXONOMY_VERSION
-            or artifact.get('feature_version') != audio_embedding.VERSION
-            or artifact.get('feature_names') != list(audio_embedding.FEATURES)
-            or artifact.get('vibe') != VIBE or artifact.get('procedure') != 'direct'
-            or artifact.get('target_names') != TARGETS or artifact.get('weights') != [.5, .5]
-            or artifact.get('aggregation') != AGGREGATION
-            or artifact.get('training_aggregation') != TRAINING_AGGREGATION
-            or artifact.get('score_semantics') != 'independent_uncalibrated_suitability'
-            or any(not bounded.valid_hash(artifact.get(key)) for key in
-                   ('embedding_signature', 'source_model_sha256', 'source_plan_sha256'))
-            or type(artifact.get('training_rows')) is not int or artifact['training_rows'] <= 0
+    bounded.validate_header(
+        artifact,
+        {'format': FORMAT, 'vibe': VIBE, 'procedure': 'direct', 'target_names': TARGETS,
+         'weights': [.5, .5], 'aggregation': AGGREGATION, 'training_aggregation': TRAINING_AGGREGATION},
+        label='Focus model',
+    )
+    if (type(artifact.get('training_rows')) is not int or artifact['training_rows'] <= 0
             or not isinstance(artifact.get('heads'), list) or len(artifact['heads']) != len(TARGETS)):
         raise ValueError('Incompatible Focus model')
     for head in artifact['heads']:
@@ -53,12 +47,11 @@ def score(model, values):
     values = bounded.chunks(values)
     native = {target: mean(bounded.predict(head, row)[0] for row in values)
               for target, head in zip(TARGETS, model['header']['heads'], strict=True)}
-    return {'score': mean(native.values()), 'native': native, 'sample_count': len(values),
-            'aggregation': AGGREGATION, 'sha256': model['sha256'],
-            'score_semantics': 'independent_uncalibrated_suitability'}
+    return bounded.score_result(
+        mean(native.values()), native=native, sample_count=len(values),
+        aggregation=AGGREGATION, sha256=model['sha256'],
+    )
 
 
 def apply(samples, prediction):
-    path = configured_path()
-    return bounded.apply(samples, prediction, selected_mode=mode(), path=path,
-                         loader=load, scorer=score, vibe=VIBE)
+    return SPEC.apply(samples, prediction, loader=load, scorer=score)

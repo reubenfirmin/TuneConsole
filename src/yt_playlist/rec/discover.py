@@ -13,7 +13,11 @@ from yt_playlist.core.activity import check_stopping, WorkClosing
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.rec import rec_params
 from yt_playlist.rec.content_projection import ContentProjection as ContentProjection
-from yt_playlist.rec.scoring import discovery_album_facet_weights, discovery_facet_weight
+from yt_playlist.rec.scoring import (
+    discovery_album_facet_weights,
+    discovery_facet_weight,
+    discovery_facet_weight as _scoring_discovery_facet_weight,
+)
 from yt_playlist.rec.artist_bridges import anchor_values, rank_candidates as _rank_candidates
 
 
@@ -25,16 +29,6 @@ def fetch_artist_info(ctx, name, browse_id=None):
     artist page in web/routes/charts imports it from here. Module-level so tests can patch it."""
     from yt_playlist.library.discovery_composition import catalog
     return catalog(ctx).artist(name, browse_id)
-
-
-def _anchors(store, V, idx, top_n=30):
-    """[(display_name, weight, unit_vector)]: your artists weighted by play × taste-centrality, so
-    the *core* of your taste anchors discovery (not one-off saves)."""
-    seeds = store.rec_query.top_played_keys(limit=12)
-    refs = store.artists.track_keys(library=True)
-    artists = [(store.artists.key(a.get('artist_id') or a['artist']), a['plays'])
-               for a in store.charts.top_artists(top_n)]
-    return anchor_values(V, idx, seeds, refs, artists)
 
 
 def repair_artist_images(ctx, artist_ids, now):
@@ -80,14 +74,6 @@ def _scan_artist_albums(store, artist, info, owned_albums, saved, genre, now, pe
     delete/insert. Caps the artist at `per` albums in the pool."""
     from yt_playlist.library.discovery_composition import preparation
     return preparation(store).scan(artist, info, owned_albums, saved, now, per, rng, artist_id=artist_id)
-
-
-def enforce_album_bounds(store, keep_artists, per_artist, rng) -> int:
-    """#52 (no network): bound the existing album pool. Drop albums from artists not in `keep_artists`
-    (the top-N interest set), and trim each kept artist to `per_artist` (retaining unshown first, a
-    random-varied subset among ties so the kept sample spans the catalogue). Returns albums removed."""
-    from yt_playlist.library.discovery_composition import preparation
-    return preparation(store).enforce(keep_artists, per_artist, rng)
 
 
 def cleanup_discovery_pool(store, rng=None) -> dict:
@@ -209,9 +195,13 @@ def pick_discovered_artists(store, n, now, *, facet_leans=None):
     if not arts:
         return []
     axes = store.genres.feature_axes(a.get('genre') for a in arts)
-    family_weights = {family: discovery_facet_weight(store, family, now,
-        **({'leans': facet_leans} if facet_leans is not None else {}))
-        for family in {axes[a['genre']][0] if a.get('genre') else None for a in arts}}
+    families = {axes[a['genre']][0] if a.get('genre') else None for a in arts}
+    if discovery_facet_weight is _scoring_discovery_facet_weight:
+        family_weights = discovery_album_facet_weights(store, families, now, recent=facet_leans)
+    else:
+        family_weights = {family: discovery_facet_weight(store, family, now,
+            **({'leans': facet_leans} if facet_leans is not None else {}))
+            for family in families}
     return artist_values(arts, axes, family_weights, n)
 
 

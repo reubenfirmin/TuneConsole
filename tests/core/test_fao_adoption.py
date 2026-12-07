@@ -7,11 +7,6 @@ from yt_playlist.core import fao
 from yt_playlist.core.store import Store
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """File inventory and recovery do not construct an HTTP application."""
-
-
 def test_inventory_finds_file_calls_inside_unrelated_calls_and_nested_receivers(tmp_path):
     source = tmp_path / 'nested.py'
     source.write_text(

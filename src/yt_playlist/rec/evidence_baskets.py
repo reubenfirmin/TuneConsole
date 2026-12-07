@@ -27,6 +27,27 @@ def content(rows, eligible, axes):
     return grouped(families, eligible, cap=CONTENT_CAP) + grouped(years, eligible, cap=CONTENT_CAP)
 
 
+def content_summary(rows, axes, inspect_keys=()):
+    """Count eligible content baskets and report which `inspect_keys` belong to one."""
+    families, years = {}, {}
+    for row in rows:
+        key = row['key']
+        if row['genre']:
+            families.setdefault(axes[row['genre']][0], set()).add(key)
+        year = decade(row['year'])
+        if year is not None:
+            years.setdefault(year, set()).add(key)
+    count = 0
+    matched = set()
+    for groups in (families, years):
+        for keys in groups.values():
+            if 1 < len(keys) <= CONTENT_CAP:
+                count += 1
+                if inspect_keys:
+                    matched.update(keys & inspect_keys)
+    return count, matched
+
+
 def historical_coverage(*, eligible, safe_playlists, known_playlists, session_groups):
     return {'eligible_tracks': len(eligible), 'safe_playlists': len(safe_playlists),
             'known_playlists': known_playlists, 'session_baskets': session_groups,

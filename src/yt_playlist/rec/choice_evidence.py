@@ -241,12 +241,6 @@ def respond(store, opportunity_id, kind, now, *, option_id=None, action_id=None,
         action_id=action_id, visible=visible, details=details, synchronous=synchronous)
 
 
-def _respond(store, opportunity_id, kind, now, *, option_id, action_id, visible, details):
-    with group_roots.admission(store):
-        return _respond_record(store, opportunity_id, kind, now, option_id=option_id,
-                               action_id=action_id, visible=visible, details=details)
-
-
 def _respond_record(store, opportunity_id, kind, now, *, option_id, action_id, visible, details):
     from yt_playlist.library.choice_composition import evidence
     return evidence(store).respond(opportunity_id, kind, now, option_id=option_id,

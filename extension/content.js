@@ -8,6 +8,7 @@
   const SENSOR_VERSION = 4;
   const MIN_SENSOR_REVISION = 8;
   const RECEIVER_REVISION = 32;
+  const targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   const previous = window.__tcBridgeLoaded;
   if (Number.isSafeInteger(previous?.revision) && previous.revision >= RECEIVER_REVISION && !previous.stopped) return;
   // A legacy boolean guard owns anonymous listeners that cannot be removed safely. Let the
@@ -238,7 +239,7 @@
     };
     const timer = setTimeout(() => finish(null), 1250);
     sensorProbes.set(id, finish);
-    try { window.postMessage({__tcSensorProbe: {version: SENSOR_VERSION, id}}, "*"); }
+    try { window.postMessage({__tcSensorProbe: {version: SENSOR_VERSION, id}}, targetOrigin); }
     catch (e) { finish(null); }
   };
 
@@ -397,20 +398,22 @@
     });
   };
 
-  const skipAfterDislike = (videoId, sendResponse, deadline = Date.now() + 2000) => {
+  const skipAfterDislike = (videoId, sendResponse, deadline = Date.now() + 2000, playlist = undefined, queueIndex = undefined) => {
     probePlayer(current => {
       try {
-        if (current?.videoId && current.videoId !== videoId) {
+        if (current?.videoId && (current.videoId !== videoId ||
+            (playlist !== undefined && current.playlist !== playlist) ||
+            (queueIndex !== undefined && current.queueItem?.index !== queueIndex))) {
           sendResponse({ok: true, advanced: true});
         } else if ((current?.playerBar?.ratingVideoId ?? current?.playerBar?.videoId) === videoId &&
                    current.playerBar.likeStatus === "DISLIKE") {
           const result = clickNext(videoId, current, true);
-          if (result.ok) confirmNext(videoId, sendResponse);
+          if (result.ok) confirmNext(videoId, sendResponse, Date.now() + 2500, current);
           else sendResponse(result);
         } else if (!current || Date.now() >= deadline) {
           sendResponse({ok: false, error: "The player hasn’t confirmed its thumbs-down. Please try Next."});
         } else {
-          setTimeout(() => skipAfterDislike(videoId, sendResponse, deadline), 100);
+          setTimeout(() => skipAfterDislike(videoId, sendResponse, deadline, playlist, queueIndex), 100);
         }
       } catch (e) { sendResponse({ok: false, error: String(e)}); }
     });
@@ -549,7 +552,7 @@
       };
       const timer = setTimeout(finish, 750);
       sensorProbes.set(id, finish);
-      try { window.postMessage({ __tcSensorProbe: { version: SENSOR_VERSION, id } }, "*"); }
+      try { window.postMessage({ __tcSensorProbe: { version: SENSOR_VERSION, id } }, targetOrigin); }
       catch (e) { finish(); }
       return true;
     }
@@ -586,13 +589,15 @@
           }
           const result = clickRate(msg.action, msg.videoId, snapshot, msg.likeStatus);
           if (!result.ok) { reply(result); return; }
-          if (!msg.skip || msg.likeStatus !== "DISLIKE") {
+          const sameOccurrence = (msg.playlist === undefined || snapshot?.playlist === msg.playlist) &&
+            (msg.queueIndex === undefined || snapshot?.queueItem?.index === msg.queueIndex);
+          if (!msg.skip || msg.likeStatus !== "DISLIKE" || !sameOccurrence) {
             if (msg.likeStatus) confirmRating(msg.videoId, msg.likeStatus, reply);
             else reply(result);
             return;
           }
           // Let the native rating settle before skipping; it can advance playback itself.
-          skipAfterDislike(msg.videoId, reply);
+          skipAfterDislike(msg.videoId, reply, Date.now() + 2000, msg.playlist, msg.queueIndex);
         }
         catch (e) { reply({ok: false, error: String(e)}); }
       });
@@ -635,7 +640,7 @@
       });
       return true;
     }
-    if (msg.type === "playpause" || msg.type === "player-control") {
+    if (msg.type === "player-control") {
       if (msg.confirm) {
         if (msg.action === 'seek') {
           // Absolute seeking is also one operation: replaying it after a lost
@@ -699,7 +704,7 @@
       const np = domNowPlaying();
       if (np) report(np);
       try { window.postMessage({ __tcSensorProbe: { version: SENSOR_VERSION,
-        id: ++sensorProbeSerial } }, "*"); } catch (e) {}
+        id: ++sensorProbeSerial } }, targetOrigin); } catch (e) {}
       return;
     }
     if (msg.type === "refresh-view") {
@@ -835,7 +840,7 @@
   let lastPlayer = null;   // #91 latest playback point, for the pagehide goodbye
   const onMainMessage = (ev) => {
     if (receiver.stopped) return;
-    if (ev.source !== window || !ev.data) return;
+    if (ev.source !== window || ev.origin !== targetOrigin || !ev.data) return;
     // Store updates can leave a legacy MAIN-world interval in the page. Its URL-derived identity
     // must not compete with the new player-derived sensor injected without interrupting music.
     if ((ev.data.__tcPlayer || ev.data.__tcNow) && ev.data.__tcSensorVersion !== SENSOR_VERSION) return;
@@ -975,6 +980,7 @@
     reconcilePlaylistRefresh();
     // A complete MAIN snapshot is primary. Fall back when it is unavailable, incomplete, or stale.
     if (lastMainAt !== null && Date.now() - lastMainAt < 5000) return;
+    if (typeof document !== "undefined" && document.hidden && lastMain && lastMain.paused) return;
     const np = domNowPlaying();
     if (np) report(np);
   }, 2000);

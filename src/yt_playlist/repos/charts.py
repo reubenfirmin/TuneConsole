@@ -8,7 +8,11 @@ from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos import listening_views
 from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.repos import artist_catalog as artists
-from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL, PLAYABLE_LIBRARY_SQL, library_tracks_sql, playable_tracks_sql, playable_source_sql
+from yt_playlist.repos.catalog_query import is_playable_sql, playable_tracks_sql, playable_source_sql
+from yt_playlist.repos.recording_library import TRACKS_SQL as LIBRARY_TRACKS_SQL, library_tracks_sql
+from yt_playlist.repos.sql import in_placeholders
+
+_PLAYABLE_LIBRARY_SQL = playable_tracks_sql(LIBRARY_TRACKS_SQL)
 
 # Per-identity category expression for the non-playlist ticker dimensions. Each picks one
 # representative value per identity_key (duplicate YouTube sources of a song collapse to one), and
@@ -352,7 +356,7 @@ class ChartsRepo(Repo):
         rows = self.conn.execute(
             "WITH plays AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key,COUNT(*) c FROM listening_days "
             "  WHERE (:since IS NULL OR day_ts>=:since) GROUP BY identity_key), "
-            f"     names AS (SELECT identity_key,recording_id,title,artist,video_id vid,thumbnail thumb FROM ({PLAYABLE_LIBRARY_SQL})) "
+            f"     names AS (SELECT identity_key,recording_id,title,artist,video_id vid,thumbnail thumb FROM ({_PLAYABLE_LIBRARY_SQL})) "
             "SELECT n.recording_id,n.title, n.artist, n.vid, n.thumb, p.c FROM plays p JOIN names n ON n.identity_key=p.identity_key "
             "WHERE n.title <> '' ORDER BY p.c DESC, n.title LIMIT :limit",
             {"since": since, "limit": limit}).fetchall()
@@ -377,6 +381,23 @@ class ChartsRepo(Repo):
             {"since": since, "limit": limit}).fetchall()
         return [{"artist": r["artist"],"artist_id":r['artist_id'],'browse':r['browse'], "plays": r["total"], "thumbnail": r["thumb"]} for r in rows]
 
+    @snapshot_read
+    def top_artist_shares(self, limit=12) -> list[tuple[str, float]]:
+        """Top artists by play share normalized over all played artists in SQL."""
+        rows = self.conn.execute(
+            "WITH plays AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key,COUNT(*) c FROM listening_days "
+            "  GROUP BY identity_key), "
+            f"     names AS (SELECT t.identity_key,ta.artist_id FROM ({LIBRARY_TRACKS_SQL}) t "
+            f"               JOIN {self.entry_artists_table} ta ON ta.entry_id=t.id GROUP BY t.identity_key,ta.artist_id), "
+            "     ranked AS (SELECT a.name artist,SUM(p.c) total FROM names n "
+            "                JOIN plays p ON p.identity_key=n.identity_key "
+            "                JOIN artists a ON a.id=n.artist_id "
+            "                WHERE a.name<>'' GROUP BY a.id HAVING SUM(p.c)>0) "
+            "SELECT artist,total,SUM(total) OVER () all_plays FROM ranked "
+            "ORDER BY total DESC,artist LIMIT :limit",
+            {"limit": limit}).fetchall()
+        return [(r["artist"], r["total"] / r["all_plays"]) for r in rows if r["all_plays"]]
+
     @synchronized
     def story_activity(self, since) -> dict:
         """Recently heard story subjects, including imported plays and collaboration credits.
@@ -384,7 +405,10 @@ class ChartsRepo(Repo):
         Start with the bounded listening window. Repeated YouTube sources and library
         memberships must not multiply the evidence for a subject.
         """
-        tracks = library_tracks_sql('SELECT id,identity_key FROM recordings WHERE identity_key IN (SELECT identity_key FROM recent)')
+        tracks = library_tracks_sql(
+            where='r.identity_key IN (SELECT identity_key FROM recent)',
+            include_playable=False,
+        )
         rows = self.conn.execute(
             "WITH recent AS MATERIALIZED (SELECT identity_key,COUNT(*) plays,MAX(day_ts) last_played "
             "  FROM listening_days WHERE day_ts>=? GROUP BY identity_key), "
@@ -431,7 +455,7 @@ class ChartsRepo(Repo):
         genres = [g for g in (genres or []) if g]
         if not genres:
             return None
-        qs = ",".join("?" * len(genres))
+        qs = in_placeholders(genres)
         row = self.conn.execute(
             "WITH plays AS MATERIALIZED (SELECT CAST(identity_key AS TEXT) identity_key, "
             "COUNT(*) c FROM listening_days GROUP BY identity_key) "
@@ -464,16 +488,15 @@ class ChartsRepo(Repo):
             aid = artists.lookup(self.conn, artist)
             if aid is None:
                 return None
-            credited = (
-                f'SELECT DISTINCT r.id,r.identity_key FROM {self.entry_artists_table} ta '
-                'JOIN track_sources e ON e.id=ta.entry_id JOIN recordings r ON r.id=e.recording_id '
-                'WHERE ta.artist_id=?'
+            credited = library_tracks_sql(
+                where=f'r.id IN (SELECT e.recording_id FROM {self.entry_artists_table} ta '
+                      'JOIN track_sources e ON e.id=ta.entry_id WHERE ta.artist_id=?)',
             )
-            candidates = playable_tracks_sql(library_tracks_sql(credited))
+            candidates = playable_tracks_sql(credited)
             params = [aid]
         elif genres:
-            placeholders = ','.join('?' for _ in genres)
-            candidates = f'SELECT * FROM ({PLAYABLE_LIBRARY_SQL}) WHERE genre IN ({placeholders})'
+            placeholders = in_placeholders(genres)
+            candidates = f'SELECT * FROM ({_PLAYABLE_LIBRARY_SQL}) WHERE genre IN ({placeholders})'
             params = list(genres)
         else:
             return None
@@ -508,6 +531,39 @@ class ChartsRepo(Repo):
             (playlist_id, playlist_id), occurrence="pt.id", availability="COALESCE(playable.available,0)",
             ctes=ctes))
 
+    @snapshot_read
+    def playlist_track_detail(self, playlist_id, video_id):
+        """Single-row playlist detail plus 1-based position index (avoids scanning the full playlist)."""
+        match = self.conn.execute(
+            """SELECT pt.id, pt.position, t.recording_id,
+                      (SELECT COUNT(*) FROM playlist_items p2
+                       WHERE p2.playlist_id=pt.playlist_id
+                         AND (p2.position < pt.position OR (p2.position = pt.position AND p2.id <= pt.id))) AS idx
+               FROM playlist_items pt
+               JOIN track_sources t ON t.id=pt.track_source_id
+               WHERE pt.playlist_id=? AND t.video_id=?
+               ORDER BY pt.position, pt.id
+               LIMIT 1""",
+            (playlist_id, video_id),
+        ).fetchone()
+        if match is None:
+            return None
+        available = playable_source_sql('source')
+        requested = 'SELECT ? AS recording_id'
+        ctes = f'''{_page_track_ctes(requested)},
+        playable AS MATERIALIZED (
+            SELECT source.recording_id,MAX({available}) available
+            FROM track_sources source JOIN requested_recordings requested
+              ON requested.recording_id=source.recording_id GROUP BY source.recording_id
+        )'''
+        rows = self._with_artist_credits(self._tracks_detail(
+            """JOIN playlist_items pt ON pt.track_source_id=t.id
+               LEFT JOIN playable ON playable.recording_id=t.recording_id
+               WHERE pt.id=?""",
+            (match['recording_id'], match['id']), occurrence="pt.id",
+            availability="COALESCE(playable.available,0)", ctes=ctes))
+        return (int(match['idx']), rows[0]) if rows else None
+
     def _with_artist_credits(self, rows):
         """Each row carries its artist links, so a page needs no per-row lookup."""
         credits = artists.entry_credits(self.conn, self.entry_artists_table,
@@ -519,7 +575,7 @@ class ChartsRepo(Repo):
         """Catalog detail in the requested order, independent of playlist membership."""
         if not video_ids:
             return []
-        marks = ",".join("?" for _ in video_ids)
+        marks = in_placeholders(video_ids)
         tracks = self._tracks_detail(f"WHERE t.video_id IN ({marks})", tuple(video_ids))
         by_video = {t["video_id"]: t for t in tracks}
         return [by_video[video] for video in video_ids if video in by_video]
@@ -530,7 +586,7 @@ class ChartsRepo(Repo):
         predicates, params = [], []
         for column, values in (('t.recording_id', recording_ids), ('t.video_id', video_ids)):
             if values:
-                predicates.append(column + ' IN (' + ','.join('?' for _ in values) + ')')
+                predicates.append(column + ' IN (' + in_placeholders(values) + ')')
                 params.extend(values)
         if not predicates:
             return {'recordings': {}, 'plays': {}}
@@ -550,7 +606,7 @@ class ChartsRepo(Repo):
         """Read one metadata row per registered recording, including offline files."""
         if not local_ids:
             return []
-        marks = ','.join('?' for _ in local_ids)
+        marks = in_placeholders(local_ids)
         available = playable_source_sql('s')
         ctes = f'''requested_sources AS MATERIALIZED (
             SELECT s.id,s.recording_id,anchor.local_id,({available}) available,

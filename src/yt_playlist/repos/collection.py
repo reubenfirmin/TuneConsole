@@ -15,6 +15,7 @@ from yt_playlist.repos import (
 )
 
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 _PUBLISHED_OCCURRENCE_TRACKLISTS = (
@@ -75,9 +76,8 @@ class CollectionRepo(Repo):
     def tracklist_inputs(self, album_id, keys):
         inputs = {}
         keys = list(dict.fromkeys(keys))
-        for offset in range(0, len(keys), 500):
-            page = keys[offset:offset + 500]
-            placeholders = ','.join('?' for _ in page)
+        for page in chunked(keys):
+            placeholders = in_placeholders(page)
             for row in self.conn.execute('SELECT id,identity_key FROM recordings WHERE identity_key IN (' + placeholders + ')', page):
                 inputs[row['identity_key']] = {'recording_id': row['id'], 'entries': []}
             for row in self.conn.execute('SELECT DISTINCT e.id,r.identity_key FROM track_sources e '
@@ -230,10 +230,9 @@ class CollectionRepo(Repo):
     @snapshot_read
     def snapshot_inputs(self, accounts):
         accounts, result = list(dict.fromkeys(accounts)), {}
-        for offset in range(0, len(accounts), 500):
-            page = accounts[offset:offset + 500]
+        for page in chunked(accounts):
             rows = self.conn.execute('SELECT id,active,saved_album_revision AS revision FROM accounts WHERE id IN (' +
-                ','.join('?' for _ in page) + ')', page)
+                in_placeholders(page) + ')', page)
             result.update((row['id'], {'active': bool(row['active']), 'revision': row['revision']}) for row in rows)
         return result
 
@@ -287,7 +286,7 @@ class CollectionRepo(Repo):
             requested = tuple(dict.fromkeys(browse_ids))
             if not requested:
                 return set()
-            sql += ' AND p.provider_id IN (' + ','.join('?' for _ in requested) + ')'
+            sql += ' AND p.provider_id IN (' + in_placeholders(requested) + ')'
         return {row[0] for row in self.conn.execute(sql, requested)}
 
     @synchronized
@@ -314,9 +313,8 @@ class CollectionRepo(Repo):
         """Resolve only proven aliases; unknown IDs and distinct editions stay independent."""
         ids = list(set(browse_ids))
         result = {bid: bid for bid in ids}
-        for start in range(0, len(ids), 400):
-            batch = ids[start:start + 400]
-            placeholders = ','.join('?' for _ in batch)
+        for batch in chunked(ids):
+            placeholders = in_placeholders(batch)
             result.update(self.conn.execute(
                 'SELECT p.provider_id,preferred.provider_id FROM album_provider_ids p '
                 f'JOIN {PRIMARY_IDS} preferred ON preferred.album_id=p.album_id '
@@ -405,7 +403,7 @@ class CollectionRepo(Repo):
                 return {}
 
             def read():
-                placeholders = ','.join('?' for _ in requested)
+                placeholders = in_placeholders(requested)
                 return dict(self.conn.execute(
                     'WITH selected AS MATERIALIZED (SELECT p.provider_id browse_id,r.identity_key '
                     f'FROM {PRIMARY_IDS} p JOIN saved_album_memberships m ON m.album_id=p.album_id '
@@ -436,7 +434,7 @@ class CollectionRepo(Repo):
         browse_ids = list(dict.fromkeys(browse_ids))
         if not browse_ids:
             return {}
-        placeholders = ','.join('?' for _ in browse_ids)
+        placeholders = in_placeholders(browse_ids)
         rows = self.conn.execute(
             "WITH membership AS MATERIALIZED ("
             "SELECT DISTINCT p.provider_id browse,"

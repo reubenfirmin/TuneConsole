@@ -56,7 +56,7 @@ def assert_quiet_action(page, *, unconfirmed_song_action=False):
 
 
 @pytest.fixture
-def action_evidence(page, request):
+def action_evidence(page, request, tmp_path):
     root = Path(__file__).resolve().parents[2]
     web = root / 'src/yt_playlist/web'
     names = ('rating-actions.js', 'track-detail.js', 'artist-start.js', 'album-choices.js', 'app-update.js',
@@ -73,7 +73,7 @@ def action_evidence(page, request):
         '_partials/growth_home_choice.html', '_partials/tv.html',
         'actions.html', '_partials/road_trip_draft.html', 'album.html', 'playlist.html',
         '_partials/move_panel.html', '_partials/move_row.html', '_album_actions.html',
-        '_partials/liked_cell.html', '_partials/error_toast.html', '_partials/song_actions.html',
+        '_partials/liked_cell.html', '_partials/song_actions.html',
         '_partials/alternates_results.html', '_partials/pool_card.html', 'base.html',
         'playlists.html', '_partials/playlist_head.html', 'home.html', 'cleanup.html',
         '_partials/merge_body.html', '_partials/empty_row.html', '_partials/action_outcome.html',
@@ -82,7 +82,7 @@ def action_evidence(page, request):
     files.append(web / 'routes/merge.py')
     hashes = lambda: {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
     report = {'test': request.node.nodeid, 'source_before': hashes(), 'served': {}}
-    stem = '/tmp/tuneconsole-879-actions-' + hashlib.sha256(request.node.nodeid.encode()).hexdigest()[:12]
+    stem = str(tmp_path / ('actions-' + hashlib.sha256(request.node.nodeid.encode()).hexdigest()[:12]))
 
     def served(response):
         name = urlsplit(response.url).path.removeprefix('/static/')

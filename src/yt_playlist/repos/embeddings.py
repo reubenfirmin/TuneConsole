@@ -3,19 +3,10 @@ from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.repos.base import Repo, synchronized, lookup_read
 from yt_playlist.repos import embedding_file_references as references
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 
 class EmbeddingRepo(Repo):
-    @synchronized
-    def delete_spaces(self, recording_spaces, artist_spaces):
-        with self.conn.atomic():
-            for table, spaces in (('recording_embedding_files', recording_spaces),
-                                  ('artist_embedding_files', artist_spaces)):
-                if spaces is None:
-                    self.conn.execute(f'DELETE FROM {table}')
-                else:
-                    self.conn.executemany(f'DELETE FROM {table} WHERE space=?', [(space,) for space in spaces])
-
     @lookup_read
     def rows(self, name, keys=None):
         with column_group_reads(self._store, 'recordings', 'identity'):
@@ -56,12 +47,11 @@ class EmbeddingRepo(Repo):
     def insertion_orders(self, kind, space, subjects, removed):
         logical, column = references.relation(kind), kind + '_id'
         orders = {}
-        for start in range(0, len(subjects), 500):
-            batch = subjects[start:start + 500]
+        for batch in chunked(subjects):
             orders.update(self.conn.execute(f'SELECT {column},insertion_order FROM {logical} '
-                'WHERE space=? AND ' + column + ' IN (' + ','.join('?' for _ in batch) + ')', (space, *batch)))
+                'WHERE space=? AND ' + column + ' IN (' + in_placeholders(batch) + ')', (space, *batch)))
         removed = [subject for subject in removed if subject is not None]
-        excluded = (' AND ' + column + ' NOT IN (' + ','.join('?' for _ in removed) + ')') if removed else ''
+        excluded = (' AND ' + column + ' NOT IN (' + in_placeholders(removed) + ')') if removed else ''
         order = self.conn.execute(f'SELECT COALESCE(MAX(insertion_order),0) FROM {logical} '
                                   'WHERE space=?' + excluded, (space, *removed)).fetchone()[0]
         return orders, order

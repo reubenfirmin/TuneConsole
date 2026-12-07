@@ -1,5 +1,6 @@
 """Exact YouTube sources and unresolved imports share one stable source ID space."""
 from yt_playlist.core import metadata_values
+from yt_playlist.repos.sql import in_placeholders
 
 
 FIELDS = metadata_values.ITEM_FIELDS
@@ -27,7 +28,7 @@ def create(conn, recording, video, ref, title, artist, *, retain_original=True, 
             columns.append(column)
             values.append(local[column])
     return conn.execute('INSERT INTO track_sources(' + ','.join(columns) + ') VALUES (' +
-                        ','.join('?' for _ in values) + ')', values).lastrowid
+                        in_placeholders(values) + ')', values).lastrowid
 
 
 def reassign(conn, video, recording):
@@ -43,6 +44,8 @@ def prefer_playback(conn, recording, video):
 
 
 def write_field(conn, entry, field, value):
+    if field not in FIELDS:
+        raise ValueError(f'Invalid track source field: {field}')
     conn.execute(f'UPDATE track_sources SET {field}=? WHERE id=? AND {field} IS NOT ?', (value, entry, value))
 
 

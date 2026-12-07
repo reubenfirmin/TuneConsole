@@ -14,6 +14,7 @@ from yt_playlist.repos import legacy_mode_payloads, mode_offers
 from yt_playlist.repos import mode_retention
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
+from yt_playlist.repos.sql import in_placeholders
 
 
 def _centroid_bytes(value, *, encoded=False):
@@ -87,7 +88,7 @@ class ModesRepo(Repo):
     def genres_for(self, keys) -> dict:
         if not keys:
             return {}
-        q = ",".join("?" * len(keys))
+        q = in_placeholders(keys)
         rows = self.conn.execute(
             f"SELECT identity_key, MIN(genre) genre FROM ({LIBRARY_TRACKS_SQL}) "
             f"WHERE identity_key IN ({q}) AND genre IS NOT NULL AND genre<>'' "
@@ -98,7 +99,7 @@ class ModesRepo(Repo):
     def meta_for(self, keys) -> dict:
         if not keys:
             return {}
-        q = ",".join("?" * len(keys))
+        q = in_placeholders(keys)
         rows = self.conn.execute(
             f"SELECT identity_key, MIN(title) title, MIN(artist) artist FROM ({LIBRARY_TRACKS_SQL}) "
             f"WHERE identity_key IN ({q}) GROUP BY identity_key", list(keys)).fetchall()
@@ -109,7 +110,7 @@ class ModesRepo(Repo):
         """{identity_key: release_year_int} for tracks with a usable 4-digit mb_year (#63 temporal card)."""
         if not keys:
             return {}
-        q = ",".join("?" * len(keys))
+        q = in_placeholders(keys)
         library = recording_library.TRACKS_SQL
         rows = self.conn.execute(
             f"SELECT identity_key, MIN(mb_year) y FROM ({library}) "

@@ -73,10 +73,6 @@ def build(ctx):
     def home_onboard_radio(request: Request):
         return sample_fragment(ctx, request, "onboard_radio")
 
-    @router.get("/home/onboard/library")
-    def home_onboard_library(request: Request):
-        return sample_fragment(ctx, request, "onboard_library")
-
     @router.get("/home/onboard/status")
     def home_onboard_status():
         return onboarding.status(store, now_fn(), ctx.jobs, ctx.rec_worker)

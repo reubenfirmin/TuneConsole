@@ -148,20 +148,37 @@ class Cursor:
 def collection(conn, root, *, name, valid_shard, prefixes=('',)):
     # Keep at most two live directory streams per owner and eight owners in all.
     # Restart repeats the current shard; completed shard progress survives it.
-    with _LOCK:
-        prefixes = tuple(prefixes)
-        key = conn, root, name, prefixes
-        cursor = _CURSORS.pop(key, None)
-        if cursor is None:
-            cursor = Cursor(root, name, valid_shard, prefixes)
-            if len(_CURSORS) == 8:
-                _CURSORS.popitem(last=False)[1].close()
-            if hasattr(conn, '_close_callbacks'):
+    prefixes = tuple(prefixes)
+    cacheable = hasattr(conn, '_close_callbacks')
+    evicted = None
+    if cacheable:
+        with _LOCK:
+            key = conn, root, name, prefixes
+            entry = _CURSORS.pop(key, None)
+            if entry is None:
+                cursor = Cursor(root, name, valid_shard, prefixes)
+                cursor_lock = RLock()
+                entry = (cursor, cursor_lock)
+                if len(_CURSORS) == 8:
+                    evicted = _CURSORS.popitem(last=False)[1]
                 def release():
                     with _LOCK:
-                        if _CURSORS.get(key) is cursor:
+                        if _CURSORS.get(key) is entry:
                             del _CURSORS[key]
+                    with cursor_lock:
                         cursor.close()
                 conn._close_callbacks.append(release)
-        _CURSORS[key] = cursor
-        yield cursor
+            else:
+                cursor, cursor_lock = entry
+            _CURSORS[key] = entry
+        if evicted is not None:
+            with evicted[1]:
+                evicted[0].close()
+        with cursor_lock:
+            yield cursor
+    else:
+        cursor = Cursor(root, name, valid_shard, prefixes)
+        try:
+            yield cursor
+        finally:
+            cursor.close()

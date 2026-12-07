@@ -40,6 +40,8 @@ from . import radio_command_retirement
 from . import catalog_source_sweep_retirement
 from . import source_metadata_checked
 from . import compact_metadata_and_relationship_history
+from . import query_index_cleanup
+from . import metadata_delivery_view_cleanup
 from . import retire_archive_evidence_view, retire_archive_publications, retire_generic_proposals, retire_group_evidence_views, source_pin_retirement
 from .runner import Context, RELEASE_VERSION, _release_changes, release_version, validate_version
 
@@ -155,6 +157,12 @@ POST_RELEASE_CHANGES = (
     Change(289, compact_metadata_and_relationship_history.NAME,
            compact_metadata_and_relationship_history.install,
            compact_metadata_and_relationship_history.validate),
+    Change(290, query_index_cleanup.NAME,
+           query_index_cleanup.install,
+           query_index_cleanup.validate),
+    Change(291, metadata_delivery_view_cleanup.NAME,
+           metadata_delivery_view_cleanup.install,
+           metadata_delivery_view_cleanup.validate),
 )
 
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES

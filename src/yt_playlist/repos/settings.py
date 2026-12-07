@@ -146,6 +146,12 @@ class SettingsRepo(Repo):
         with setting_reads(self._store, (key,)):
             return self._get_setting(key, default)
 
+    @lookup_read
+    def get_settings(self, keys):
+        names = tuple(keys)
+        with setting_reads(self._store, names):
+            return {key: self._get_setting(key, None) for key in names}
+
     def _get_setting(self, key, default):
         for owner in (album_tuning_state,model_selection_heads,ranking_checkpoints,experiment_decision_state):
             if key in owner.KEYS:

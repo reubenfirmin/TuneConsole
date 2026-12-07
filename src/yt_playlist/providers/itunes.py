@@ -3,18 +3,12 @@
 from yt_playlist.integrations.base import AccessState
 from yt_playlist.integrations.itunes import ITunesIAO, STOREFRONT
 from yt_playlist.providers import descriptive_tags
-from yt_playlist.providers.base import EnrichmentResult
+from yt_playlist.providers.base import EnrichmentResult, IAOProvider
 
 name = 'itunes'
 _iao = ITunesIAO()
-
-
-def available(store=None):
-    return True
-
-
-def tripped():
-    return _iao.tripped()
+_provider = IAOProvider(lambda: _iao)
+available, tripped = _provider.available, _provider.tripped
 
 
 def probe(track, store=None):

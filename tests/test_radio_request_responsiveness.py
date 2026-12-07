@@ -33,11 +33,6 @@ def remote_tracks(remote):
     return [track['videoId'] for row in remote.playlists.values() for track in row['tracks']]
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """The actual ASGI preflight routes have no application background jobs."""
-
-
 @pytest.mark.parametrize('route, body', [
     ('start', {'video_id': 'fixture'}),
     ('select', {'proposal_id': 'direction', 'menu_id': 'menu'}),

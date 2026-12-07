@@ -8,10 +8,9 @@ from tests.store_fixture_support import (
 )
 
 
-@pytest.fixture(scope='module')
-def route_schema():
-    with bounded_consumer_schema((), snapshot_guards=False) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def route_schema(_pristine_empty_schema_unguarded):
+    return _pristine_empty_schema_unguarded
 
 
 @pytest.fixture

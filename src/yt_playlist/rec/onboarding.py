@@ -1,11 +1,15 @@
 """Guide new accounts until useful listening offers arrive, then retain setup completion."""
+import logging
 import random
 
+from yt_playlist.core.activity import WorkClosing
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.rec import mix_tuning, rec_params
 from yt_playlist.rec.onboarding_outputs import starter_album
 
 INTEGRATION_REMINDER_DELAY_S = 7 * 86400
+
+logger = logging.getLogger(__name__)
 
 
 def integration_reminder_due(*, recommendation_at, dismissed_at, now):
@@ -178,21 +182,9 @@ def arrival_status(store, now=None) -> dict:
             'offers_ready': mixes or albums, 'discoveries': facts.get('discoveries', 0)}}
 
 
-def prepared_albums_ready(store, now=None) -> bool:
-    """Album listeners can graduate independently of prepared mixes and fitted modes."""
-    return 'albums' in store.onboarding_progress.read()['usable']
-
-
 def initial_setup_pending(store, now=None) -> bool:
     """Keep setup until useful offers arrive once, independently of modes."""
     return not setup_completed(store)
-
-
-def cleanup_count(store) -> int:
-    """The CACHED playlist-cleanup count (the worker / cleanup page run the O(n^2) scan and cache it;
-    home only ever reads the cached number, never the scan)."""
-    from yt_playlist.rec.actions import CLEANUP_SURFACE
-    return (store.rec_proposals.get_proposals(CLEANUP_SURFACE) or {}).get("count", 0)
 
 
 def _has_synced(store) -> bool:
@@ -244,13 +236,19 @@ def radio_sample(store, client, now, n=12) -> list[dict]:
         return []
     try:
         out = _discovered_sample(store, now, n)
+    except WorkClosing:
+        raise
     except Exception:  # noqa: BLE001 - cold pool is best-effort
+        logger.warning('Onboarding discovered sample failed', exc_info=True)
         out = []
     if len(out) >= n:
         return out[:n]
     try:
         tracks = YouTubeMusicAccess.for_client(client).home_tracks()
+    except WorkClosing:
+        raise
     except Exception:  # noqa: BLE001 - keep any local tracks when the provider is unavailable
+        logger.warning('Onboarding home tracks fetch failed', exc_info=True)
         return out
     seen = {track['video_id'] for track in out}
     maximum = rec_params.max_track_duration_s(store)

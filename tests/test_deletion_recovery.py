@@ -24,11 +24,9 @@ from yt_playlist.web.app import create_app
 pytestmark = pytest.mark.usefixtures('without_query_timing')
 
 
-@pytest.fixture(scope='module')
-def _pristine_current_schema():
-    """Deletion consumes empty admitted SQL; genre preparation is independent."""
-    with bounded_consumer_schema(()) as schema:
-        yield schema
+@pytest.fixture(scope='session')
+def _pristine_current_schema(_pristine_empty_schema):
+    return _pristine_empty_schema
 
 
 @pytest.fixture

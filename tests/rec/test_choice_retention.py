@@ -25,11 +25,6 @@ from yt_playlist.library.choice_composition import resolve_context
 DAY = 86400
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Retention owns SQL and file lifetimes without HTTP startup."""
-
-
 def captured_groups(store):
     return [{**mode, 'centroid': mode['centroid'].tolist()}
             for mode in store.modes.list_modes(active_only=True)]

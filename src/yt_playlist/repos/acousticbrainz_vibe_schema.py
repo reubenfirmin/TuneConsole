@@ -28,7 +28,3 @@ FIT_COLUMNS = (
     'recording_id,vibe,score,support,source,measurement_id,prediction_id,'
     'artist_key,subgenre_key,recordings,variance')
 VERIFIED_MATCH = _verified_match()
-
-
-def uses_link_classifiers(conn):
-    return CLASSIFIER_INDEX in definitions(conn, (CLASSIFIER_INDEX,))

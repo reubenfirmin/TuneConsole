@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.integrations.base import Availability, IntegrationUnavailable, RateLimiter
+from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.util import net
 
 API = 'https://acousticbrainz.org/api/v1'
@@ -41,35 +41,10 @@ def _number(value, *, probability=False):
         raise ValueError('AcousticBrainz descriptor is outside its numeric domain')
 
 
-class AcousticBrainzIAO:
-    def __init__(self, *, now_fn=time.time, monotonic_fn=time.monotonic,
-                 open_fn=None, pacer=None):
-        self.now, self.monotonic = now_fn, monotonic_fn
-        self.open = open_fn
-        self.pacer = pacer or RateLimiter(MIN_INTERVAL)
-        self._lock = threading.RLock()
-        self._scope = ContextVar('acousticbrainz_access_scope', default=None)
-        self._availability = Availability()
-        self._failures = 0
-        self._cache, self._waits = OrderedDict(), OrderedDict()
-
-    @contextmanager
-    def context(self, state=None):
-        # `state` is a narrow AccessState (see integrations/base.py), never a Store.
-        token = self._scope.set(state) if state is not None else None
-        try:
-            yield self
-        finally:
-            if token is not None:
-                self._scope.reset(token)
-
-    def availability(self):
-        with self._lock:
-            state = self._scope.get()
-            saved = state.integration_cooldown('acousticbrainz') if state else None
-            if saved and saved['retry_at'] > self._availability.retry_at:
-                return Availability(saved['retry_at'], saved['error'])
-            return self._availability
+class AcousticBrainzIAO(BaseIAO):
+    provider_name = 'acousticbrainz'
+    min_interval = MIN_INTERVAL
+    cache_size = CACHE_SIZE
 
     def low_level(self, mbid):
         return self.get(mbid, 'low-level')
@@ -146,21 +121,34 @@ class AcousticBrainzIAO:
                 self._cache.move_to_end(key)
                 _LOG.debug('AcousticBrainz endpoint=%s outcome=cache', endpoint)
                 return deepcopy(cached[0])
+        with self._inflight.key(key):
+            with self._lock:
+                check_cancellable_work()
+                cached = self._cache.get(key)
+                if cached and self.monotonic() < cached[1]:
+                    self._cache.move_to_end(key)
+                    _LOG.debug('AcousticBrainz endpoint=%s outcome=cache', endpoint)
+                    return deepcopy(cached[0])
+                key_wait = self._waits.get(key, (Availability(), False))
             admitted = self.availability()
-            wait, outage = max(((admitted, True), self._waits.get(key, (Availability(), False))),
+            wait, outage = max(((admitted, True), key_wait),
                                key=lambda value: value[0].retry_at)
             if wait.ready(self.now()):
                 self.pacer.wait()
                 check_cancellable_work()
                 admitted = self.availability()
-                if admitted.retry_at > wait.retry_at:
-                    wait, outage = admitted, True
+                with self._lock:
+                    key_wait = self._waits.get(key, (Availability(), False))
+                wait, outage = max(((admitted, True), key_wait),
+                                   key=lambda value: value[0].retry_at)
             if not wait.ready(self.now()):
                 error = self._error(wait, outage=outage)
                 _LOG.debug('AcousticBrainz endpoint=%s outcome=deferred retry_at=%.3f',
                            endpoint, error.retry_at)
                 if cached and cached[2]:
-                    self._cache.move_to_end(key)
+                    with self._lock:
+                        if key in self._cache:
+                            self._cache.move_to_end(key)
                     return deepcopy(cached[0])
                 raise error
             request = urllib.request.Request(f'{API}/{key[0]}/{endpoint}',
@@ -184,21 +172,25 @@ class AcousticBrainzIAO:
                     _LOG.info('AcousticBrainz endpoint=%s outcome=retry retry_at=%.3f elapsed=%.3f',
                               endpoint, error.retry_at, self.monotonic() - started)
                     if cached and cached[2]:
-                        self._cache.move_to_end(key)
+                        with self._lock:
+                            if key in self._cache:
+                                self._cache.move_to_end(key)
                         return deepcopy(cached[0])
                     raise error from exc
-            self._failures = 0
-            self._availability = Availability()
             state = self._scope.get()
             if state:
                 state.clear_integration_cooldown('acousticbrainz', admitted.retry_at)
-            self._waits.pop(key, None)
             useful = bool(data)
-            self._cache[key] = (deepcopy(data), self.monotonic() +
-                                (POSITIVE_TTL if useful else MISS_TTL), useful)
-            self._cache.move_to_end(key)
-            while len(self._cache) > CACHE_SIZE:
-                self._cache.popitem(last=False)
+            cached_value = deepcopy(data)
+            with self._lock:
+                self._failures = 0
+                self._availability = Availability()
+                self._waits.pop(key, None)
+                self._cache[key] = (cached_value, self.monotonic() +
+                                    (POSITIVE_TTL if useful else MISS_TTL), useful)
+                self._cache.move_to_end(key)
+                while len(self._cache) > CACHE_SIZE:
+                    self._cache.popitem(last=False)
             _LOG.debug('AcousticBrainz endpoint=%s outcome=success elapsed=%.3f',
                        endpoint, self.monotonic() - started)
             return data
@@ -206,20 +198,12 @@ class AcousticBrainzIAO:
     def _failed(self, exc, key):
         now = self.now()
         outage = net.provider_outage(exc)
-        message = (f'AcousticBrainz HTTP {exc.code}' if isinstance(exc, urllib.error.HTTPError)
-                   else f'AcousticBrainz {type(exc).__name__}')
-        retry_at = max(now + 30, net.retry_after(exc, now))
+        message = self._http_message('AcousticBrainz', exc)
+        retry_after = net.retry_after(exc, now)
         if outage:
-            self._failures += 1
-            retry_at = max(retry_at, now + min(3600, 30 * 2 ** min(self._failures - 1, 7)))
-            state = self._scope.get()
-            if state:
-                retry_at = state.defer_integration('acousticbrainz', now=now,
-                    retry_after=retry_at, error=message)['retry_at']
-            self._availability = Availability(retry_at, message)
+            retry_at = self._handle_outage(retry_after, message, now=now)
+        else:
+            retry_at = self._backoff_deadline(retry_after, now)
         wait = Availability(retry_at, message)
-        self._waits[key] = (wait, outage)
-        self._waits.move_to_end(key)
-        while len(self._waits) > CACHE_SIZE:
-            self._waits.popitem(last=False)
+        self._record_wait(key, (wait, outage), limit=CACHE_SIZE)
         return self._error(wait, outage=outage)

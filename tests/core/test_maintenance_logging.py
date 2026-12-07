@@ -18,11 +18,6 @@ from tests.recommendation_support import publish_bundles, seed_bundle_subjects
 from tests.store_fixture_support import initialize_consumer
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Maintenance diagnostics do not construct an HTTP app."""
-
-
 @pytest.fixture
 def publication_store():
     """Real snapshot/publication diagnostics need only their settings input."""

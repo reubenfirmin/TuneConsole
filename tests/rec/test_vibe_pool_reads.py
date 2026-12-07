@@ -17,11 +17,6 @@ from yt_playlist.controllers.recommendation_proposals import RecommendationPropo
 from yt_playlist.core.proposal_codec import encode_proposals
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Prepared SQL/file readers do not start the web application."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     # Keep real typed ranks, immutable profiles and current eligibility below

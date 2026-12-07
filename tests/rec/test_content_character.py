@@ -137,8 +137,10 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
         assert dict(updated[pool])[key] != dict(first[pool])[key]
     assert similar() == 'near'
     assert store.rec_query.track_audio_features() == before
-    assert preparation.full_due(2000)
-    assert model_refresh.rebuild(store, 2000)
+    from yt_playlist.rec.progressive import AGED_EVIDENCE_SECONDS
+    aged = 1000 + AGED_EVIDENCE_SECONDS
+    assert preparation.full_due(aged)
+    assert model_refresh.rebuild(store, aged)
     assert artist_vector() != previous_artist
     assert artist_model.artist_neighbors(store, 'Artist A', topn=1)[0][0] == 'artist b'
 

@@ -87,4 +87,3 @@ def test_notification_artwork_displays_for_every_card_and_state(store, page, mon
                   image.src.endsWith('/static/nag/spotify-import.png'))''')
             elif covers == 'cached':
                 expect(cleanup.locator('.alert-cover-2 img')).to_have_count(2)
-            page.screenshot(path=f'/tmp/tuneconsole-1943-notification-artwork-{covers}.png', full_page=True)

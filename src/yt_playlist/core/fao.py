@@ -237,8 +237,9 @@ def _sync_directory(path):
 
 class _PreparedFile:
     """Same-directory bytes prepared before a short guarded publish."""
-    def __init__(self, path, pending, expected, durable=False):
+    def __init__(self, path, pending, expected, durable=False, created_dirs=()):
         self.path, self.pending, self.expected, self.durable = path, pending, expected, durable
+        self.created_dirs = created_dirs
         self.lease = _open_reader(pending)
         self.lease.__enter__()
 
@@ -251,8 +252,9 @@ class _PreparedFile:
                 raise FileChanged('Prepared publication observed a replaced source')
             if self.durable:
                 # Only recovery files authorizing an external deletion request
-                # durable publication, including directories created by callers.
-                for parent in reversed(self.path.parent.parents):
+                # durable publication. Sync only newly created directories and
+                # the target parent, never walking system ancestors to /.
+                for parent in self.created_dirs:
                     _sync_directory(parent)
             os.replace(self.pending, self.path)
             self.pending = None
@@ -281,6 +283,16 @@ def _write(path, chunks, *, max_bytes, age=None, expected=None, expected_digest=
     path = Path(path)
     if type(max_bytes) is not int or not 0 <= max_bytes <= MAX_BYTES:
         raise ValueError('Invalid managed file byte budget')
+    created_dirs = ()
+    if durable and not path.parent.exists():
+        missing = []
+        cursor = path.parent
+        while not cursor.exists() and cursor.parent != cursor:
+            missing.append(cursor)
+            cursor = cursor.parent
+        if missing:
+            missing.append(cursor)
+            created_dirs = tuple(reversed(missing))
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = None
     try:
@@ -304,7 +316,7 @@ def _write(path, chunks, *, max_bytes, age=None, expected=None, expected_digest=
             if durable:
                 os.fsync(output.fileno())
         os.utime(pending, ns=(modified, modified))
-        result = _PreparedFile(path, pending, expected, durable)
+        result = _PreparedFile(path, pending, expected, durable, created_dirs=created_dirs)
         pending = None
         return result
     finally:
@@ -392,11 +404,13 @@ class Content:
 
     @property
     def digest(self):
-        digest = hashlib.sha256()
         with self as stream:
+            digest = hashlib.sha256() if stream.digest is None else None
             while chunk := stream.read(BLOCK):
-                digest.update(chunk)
-            return stream.info.logical_bytes, digest.hexdigest()
+                if digest is not None:
+                    digest.update(chunk)
+            computed = stream.digest if digest is None else digest
+            return stream.info.logical_bytes, computed.hexdigest()
 
     def replacing(self, data):
         """Keep the source identity when preparing edited content."""

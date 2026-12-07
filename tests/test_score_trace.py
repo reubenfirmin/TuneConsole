@@ -14,11 +14,6 @@ from tests.store_fixture_support import native_sql_calls, without_query_timing
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
 
-@pytest.fixture(autouse=True)
-def disable_periodic_library_sync():
-    """Scoring traces retain actual model fitting and SQL without HTTP startup."""
-
-
 def _model(store, album=None, thumbnail=None):
     iid = store.accounts.upsert_account("main", None, True)
     # Scoring consumes completed catalog facts; provider ingestion is below its

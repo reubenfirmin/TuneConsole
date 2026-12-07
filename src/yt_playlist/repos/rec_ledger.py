@@ -11,6 +11,7 @@ from yt_playlist.repos import recording_library
 from yt_playlist.repos import recommendation_impressions, served_impression_facts
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.repos.scorecard_attribution import ScorecardFacts
+from yt_playlist.repos.sql import in_placeholders
 
 RETENTION_BATCH_SIZE = 256
 IMPRESSION_FIELDS = ('id', 'request_id', 'surface', 'lane', 'mode_id', 'identity_key', 'rank', 'score',
@@ -157,7 +158,7 @@ class RecLedgerRepo(Repo):
         with self.conn.atomic():
             self.conn.executemany(
                 'INSERT INTO rec_served_impressions(' + ','.join(columns) + ') VALUES ('
-                + ','.join('?' for _ in columns) + ') ON CONFLICT(request_id,surface,rank) DO NOTHING',
+                + in_placeholders(columns) + ') ON CONFLICT(request_id,surface,rank) DO NOTHING',
                 ((identity, *row, *facts) for identity, row, facts in rows))
 
     @finalizer
@@ -203,7 +204,7 @@ class RecLedgerRepo(Repo):
             return set()
         return {row[0] for row in self.conn.execute('SELECT id FROM rec_served_impressions WHERE '
             'policy_kind IS NOT NULL AND diagnostic_expired=0 AND id IN ('
-            + ','.join('?' for _ in identities) + ')', identities)}
+            + in_placeholders(identities) + ')', identities)}
 
     @synchronized
     def story_views(self) -> dict:

@@ -254,6 +254,9 @@ class Shard:
         self.journal = self.path.with_suffix('.events.jsonl')
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.journal.write_bytes(b'')
+        self._journal_stream = self.journal.open('ab')
+        if config is not None and hasattr(config, 'add_cleanup'):
+            config.add_cleanup(self._close_journal)
         self.report = {"schema": 2, "suite": suite, "index": index, "total": total,
                        "revision": os.environ.get("GITHUB_SHA", "local"),
                        'runtime': {'python': platform.python_version(), 'platform': platform.platform(),
@@ -322,10 +325,20 @@ class Shard:
             self.source_report['after_sources'] = self.source_hashes()
             self.write_sources()
 
+    def _close_journal(self):
+        stream = getattr(self, '_journal_stream', None)
+        if stream is not None:
+            self._journal_stream = None
+            try:
+                stream.close()
+            except OSError:
+                pass
+
     def source_hashes(self):
         paths = [*self.source_root.glob('*.py'),
                  *(self.source_root / 'src').rglob('*.py'),
-                 *(self.source_root / 'tests').rglob('*.py')]
+                 *(path for path in (self.source_root / 'tests').rglob('*.py')
+                   if not path.name.startswith('check_'))]
         return {str(path.relative_to(self.source_root)): hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in sorted(paths)}
 
@@ -339,19 +352,25 @@ class Shard:
         if self.journal_failed:
             raise OSError('Shard journal is unavailable after a recording failure')
         event = {'event': kind, 'journal_id': self.report['journal_id'], 'sequence': self.sequence, **values}
-        # Flush every transition so a killed pytest process leaves recoverable
-        # receipts. Only synchronize the completed journal: per-event fsync
-        # turns runner disk latency into work in every measured test phase.
+        # Keep the journal stream open and flush every transition so a killed
+        # pytest process leaves recoverable receipts without per-event open/close
+        # syscalls. Only synchronize the completed journal: per-event fsync turns
+        # runner disk latency into work in every measured test phase.
         try:
-            with self.journal.open('ab') as stream:
-                # Own these callables independently of product fault injection
-                # on the shared json/os modules. Real journal failures still
-                # propagate and leave the run explicitly incomplete.
-                stream.write((_journal_dumps(event, ensure_ascii=False) + '\n').encode())
-                stream.flush()
-                if kind == 'finish':
-                    self._sync(stream.fileno())
+            stream = self._journal_stream
+            if stream is None:
+                stream = self._journal_stream = self.journal.open('ab')
+            # Own these callables independently of product fault injection
+            # on the shared json/os modules. Real journal failures still
+            # propagate and leave the run explicitly incomplete.
+            stream.write((_journal_dumps(event, ensure_ascii=False) + '\n').encode())
+            stream.flush()
+            if kind == 'finish':
+                self._sync(stream.fileno())
+            elif kind == 'timing':
+                self._close_journal()
         except BaseException:
+            self._close_journal()
             self.journal_failed = True
             self.report['journal_incomplete'] = True
             self.write()

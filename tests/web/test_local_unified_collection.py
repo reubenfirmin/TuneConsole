@@ -265,7 +265,6 @@ def test_recording_page_and_playlist_actions_do_not_depend_on_audio_storage(
         assert store.playlists.device_playlist(home_id)['entries'][0]['recording_id'] == recording
         assert store.playlist_recipes.get_recipe(store.playlists.get_playlist(home_id).playlist_scope_id) == {'model': 'wheelhouse'}
         reconciled = client.post('/home/generate/reconcile', data={'launch_id': 'home-save'}).json()
-        assert reconciled.pop('pending') is False
         assert reconciled == saved
         index = client.get('/playlists')
         assert [row['id'] for row in index.context['rows']].count(playlist_id) == 1

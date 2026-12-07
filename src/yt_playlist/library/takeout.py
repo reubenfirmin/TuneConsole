@@ -47,22 +47,25 @@ def maybe_unzip(raw) -> bytes | str:
     if not data.startswith(_ZIP_MAGIC):
         return raw
     try:
-        zf = zipfile.ZipFile(io.BytesIO(data))
-        members = [m for m in zf.infolist() if not m.is_dir() and m.filename.lower().endswith(".json")]
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            members = [m for m in zf.infolist() if not m.is_dir() and m.filename.lower().endswith(".json")]
+            if not members:
+                raise TakeoutFormatError("no JSON found inside the zip (was history exported as JSON, not HTML?)")
+            named = [m for m in members if m.filename.rsplit("/", 1)[-1] == "watch-history.json"]
+            # Locale fallback: prefer the exact name; else the largest .json that is not the search history
+            # (a real export ships search-history.json alongside, and a search-heavy account could make it
+            # the biggest member).
+            candidates = [m for m in members if "search" not in m.filename.rsplit("/", 1)[-1].lower()] or members
+            pick = named[0] if named else max(candidates, key=lambda m: m.file_size)
+            if pick.file_size > _ZIP_MEMBER_CAP:
+                raise TakeoutFormatError("the history file inside the zip is unreasonably large")
+            with zf.open(pick) as f:
+                payload = f.read(_ZIP_MEMBER_CAP + 1)
+            if len(payload) > _ZIP_MEMBER_CAP:
+                raise TakeoutFormatError("the history file inside the zip is unreasonably large")
+            return payload
     except zipfile.BadZipFile as e:
         raise TakeoutFormatError("that zip could not be read; re-download the export") from e
-    if not members:
-        raise TakeoutFormatError("no JSON found inside the zip (was history exported as JSON, not HTML?)")
-    named = [m for m in members if m.filename.rsplit("/", 1)[-1] == "watch-history.json"]
-    # Locale fallback: prefer the exact name; else the largest .json that is not the search history
-    # (a real export ships search-history.json alongside, and a search-heavy account could make it
-    # the biggest member).
-    candidates = [m for m in members if "search" not in m.filename.rsplit("/", 1)[-1].lower()] or members
-    pick = named[0] if named else max(candidates, key=lambda m: m.file_size)
-    if pick.file_size > _ZIP_MEMBER_CAP:
-        raise TakeoutFormatError("the history file inside the zip is unreasonably large")
-    with zf.open(pick) as f:
-        return f.read()
 
 
 def _unzip_html_member(data: bytes) -> bytes:
@@ -70,19 +73,22 @@ def _unzip_html_member(data: bytes) -> bytes:
     member literally named watch-history.html, else the largest non-search .html member. Raises
     TakeoutFormatError when the zip has no .html member either (caller already tried .json)."""
     try:
-        zf = zipfile.ZipFile(io.BytesIO(data))
-        members = [m for m in zf.infolist() if not m.is_dir() and m.filename.lower().endswith(".html")]
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            members = [m for m in zf.infolist() if not m.is_dir() and m.filename.lower().endswith(".html")]
+            if not members:
+                raise TakeoutFormatError("no JSON or HTML watch history found inside the zip")
+            named = [m for m in members if m.filename.rsplit("/", 1)[-1] == "watch-history.html"]
+            candidates = [m for m in members if "search" not in m.filename.rsplit("/", 1)[-1].lower()] or members
+            pick = named[0] if named else max(candidates, key=lambda m: m.file_size)
+            if pick.file_size > _ZIP_MEMBER_CAP:
+                raise TakeoutFormatError("the history file inside the zip is unreasonably large")
+            with zf.open(pick) as f:
+                payload = f.read(_ZIP_MEMBER_CAP + 1)
+            if len(payload) > _ZIP_MEMBER_CAP:
+                raise TakeoutFormatError("the history file inside the zip is unreasonably large")
+            return payload
     except zipfile.BadZipFile as e:
         raise TakeoutFormatError("that zip could not be read; re-download the export") from e
-    if not members:
-        raise TakeoutFormatError("no JSON or HTML watch history found inside the zip")
-    named = [m for m in members if m.filename.rsplit("/", 1)[-1] == "watch-history.html"]
-    candidates = [m for m in members if "search" not in m.filename.rsplit("/", 1)[-1].lower()] or members
-    pick = named[0] if named else max(candidates, key=lambda m: m.file_size)
-    if pick.file_size > _ZIP_MEMBER_CAP:
-        raise TakeoutFormatError("the history file inside the zip is unreasonably large")
-    with zf.open(pick) as f:
-        return f.read()
 
 
 def load_watch_history(raw) -> tuple[list, int]:

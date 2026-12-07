@@ -16,11 +16,6 @@ from tests.store_fixture_support import file_consumer_store, without_query_timin
 pytestmark = pytest.mark.usefixtures('without_query_timing', 'native_sql_calls')
 
 
-@pytest.fixture
-def disable_periodic_library_sync():
-    """Keep unrelated library maintenance out of this real application fixture."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     from tests.store_fixture_support import bounded_consumer_schema

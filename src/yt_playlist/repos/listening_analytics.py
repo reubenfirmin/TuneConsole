@@ -9,6 +9,7 @@ from yt_playlist.repos import recommendation_impressions
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos.recording_library import ENRICHMENT_SQL, RECORDINGS_SQL as LIBRARY_RECORDINGS_SQL
 from . import recommendation_file_writes
+from yt_playlist.repos.sql import chunked, in_placeholders
 
 BATCH_SIZE = 256
 LIKED_LIBRARY_SQL = f'''SELECT r.recording_id,r.identity_key
@@ -20,6 +21,11 @@ class ListeningAnalyticsRepo(Repo):
     def reserve_file(self, surface, chunk_key, integrity):
         with self.conn.atomic():
             return recommendation_file_writes.reserve(self.conn, 'listening_output_files', surface, chunk_key, integrity)
+
+    @synchronized
+    def discard_pending_files(self, identities):
+        with self.conn.atomic():
+            return recommendation_file_writes.discard_pending(self.conn, identities)
 
     def _batches(self, sql, args=()):
         if not getattr(self._store, '_read_only', False):
@@ -90,11 +96,11 @@ class ListeningAnalyticsRepo(Repo):
     def player(self, now, *, kinds):
         with keyed_reads(self._store, 'player_events', kinds):
             yield from self._batches('SELECT * FROM player_events WHERE kind IN (' +
-                ','.join('?' for _ in kinds) + ') AND at<=? ORDER BY at,id', (*kinds, now))
+                in_placeholders(kinds) + ') AND at<=? ORDER BY at,id', (*kinds, now))
 
     def feedback(self, now, *, kinds, positive, negative):
         return self._batches('SELECT item_key,CASE WHEN kind=? THEN ? ELSE ? END kind,MIN(created_at) at '
-            'FROM rec_feedback WHERE kind IN (' + ','.join('?' for _ in kinds) + ') '
+            'FROM rec_feedback WHERE kind IN (' + in_placeholders(kinds) + ') '
             'AND created_at<=? AND artist_id IS NULL GROUP BY item_key,CASE WHEN kind=? THEN ? ELSE ? END',
             (positive, positive, negative, *kinds, now, positive, positive, negative))
 
@@ -112,11 +118,10 @@ class ListeningAnalyticsRepo(Repo):
     @snapshot_read
     def eclecticism_catalog(self, keys=None):
         result = {}
-        pages = [None] if keys is None else [keys[start:start+BATCH_SIZE] for start in range(0, len(keys), BATCH_SIZE)]
+        pages = [None] if keys is None else list(chunked(keys, BATCH_SIZE))
         for page in pages:
             page = page if page is not None else []
-            marks = ','.join('?' for _ in page)
-            where = f'WHERE e.identity_key IN ({marks})' if keys is not None else ''
+            where = f'WHERE e.identity_key IN ({in_placeholders(page)})' if keys is not None else ''
             for row in self.conn.execute(f'''
                 WITH eligible AS NOT MATERIALIZED ({ENRICHMENT_SQL})
                 SELECT r.identity_key,g.name genre,r.effective_duration_s duration
@@ -186,8 +191,9 @@ class ListeningAnalyticsRepo(Repo):
             if len(file_ids) != len(durable):
                 raise ValueError('Listening files require their pending SQL identities')
             for identity, (surface, key, filename, digest, size, _) in zip(file_ids, durable):
-                recommendation_file_writes.complete(self.conn, identity, 'listening_output_files', surface, key,
-                                                     (filename, digest, size))
+                if identity is not None:
+                    recommendation_file_writes.complete(self.conn, identity, 'listening_output_files', surface, key,
+                                                         (filename, digest, size))
             identity = listening_outputs.register(self.conn, publication, durable, keep_previous=keep_previous)
             if timezone is not None:
                 self.conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES ('listening_timezone',?)", (timezone,))
@@ -197,6 +203,10 @@ class ListeningAnalyticsRepo(Repo):
     def output_reference(self, surface, chunk_key):
         row = listening_outputs.reference(self.conn, surface, chunk_key)
         return tuple(row) if row is not None else None
+
+    @snapshot_read
+    def current_references(self):
+        return listening_outputs.current_references(self.conn)
 
     @synchronized
     def record_impressions(self, signatures, now, *, last_shown_before):

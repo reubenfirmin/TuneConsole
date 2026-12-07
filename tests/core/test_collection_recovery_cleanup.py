@@ -31,11 +31,6 @@ def finish(store, limit=2000):
     pytest.fail('Bounded collection did not complete')
 
 
-@pytest.fixture
-def disable_periodic_library_sync():
-    """Collection tests do not construct the web lifespan or sync worker."""
-
-
 @pytest.fixture(scope='module')
 def _pristine_current_schema():
     with bounded_consumer_schema((('rock', 'Rock'), ('jazz', 'Jazz'))) as source:

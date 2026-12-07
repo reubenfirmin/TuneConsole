@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-ffmpeg_version=7.1.5
-chromaprint_version=1.6.0
+# Shared with yt-playlist.spec so version bumps cannot drift.
+source ./audio-versions.env
 ffmpeg_source="ffmpeg-$ffmpeg_version.tar.xz"
 chromaprint_source="chromaprint-$chromaprint_version.tar.gz"
 fpcalc_archive="chromaprint-fpcalc-$chromaprint_version-macos-universal.tar.gz"
@@ -32,20 +32,27 @@ download "$chromaprint_source" "$chromaprint_url/$chromaprint_source" \
 download "$fpcalc_archive" "$chromaprint_url/$fpcalc_archive" \
   31f654cce8308fcb22869d043770eb66afffed95e8a548fd877f0e670c16d7ec
 
-tar -xzf "$fpcalc_archive" --strip-components 1
-tar -xzf "$chromaprint_source" "chromaprint-$chromaprint_version/LICENSE.md"
-tar -xJf "$ffmpeg_source"
-(
-  cd "ffmpeg-$ffmpeg_version"
-  export MACOSX_DEPLOYMENT_TARGET=11.0
-  ./configure --disable-autodetect --disable-debug --disable-doc --disable-network \
-    --disable-ffplay --disable-avdevice --disable-x86asm --disable-everything --enable-zlib \
-    --enable-protocol=file,pipe \
-    --enable-demuxer=aac,flac,matroska,mov,mp3,ogg,wav \
-    --enable-decoder=aac,alac,flac,mjpeg,mp3,opus,pcm_*,png,vorbis \
-    --enable-parser=aac,flac,mpegaudio,opus,vorbis \
-    --enable-encoder=mjpeg,pcm_f64le,pcm_s16le \
-    --enable-filter=aformat,anull,aresample,format,null,scale \
-    --enable-muxer=hash,image2pipe,pcm_s16le
-  make -s -j "$(sysctl -n hw.logicalcpu)" ffmpeg ffprobe
-)
+if [[ ! -x fpcalc ]]; then
+  tar -xzf "$fpcalc_archive" --strip-components 1
+fi
+if [[ ! -f "chromaprint-$chromaprint_version/LICENSE.md" ]]; then
+  tar -xzf "$chromaprint_source" "chromaprint-$chromaprint_version/LICENSE.md"
+fi
+if [[ ! -x "ffmpeg-$ffmpeg_version/ffmpeg" || ! -x "ffmpeg-$ffmpeg_version/ffprobe" || ! -f "ffmpeg-$ffmpeg_version/COPYING.LGPLv2.1" ]]; then
+  rm -rf "ffmpeg-$ffmpeg_version"
+  tar -xJf "$ffmpeg_source"
+  (
+    cd "ffmpeg-$ffmpeg_version"
+    export MACOSX_DEPLOYMENT_TARGET=11.0
+    ./configure --disable-autodetect --disable-debug --disable-doc --disable-network \
+      --disable-ffplay --disable-avdevice --disable-x86asm --disable-everything --enable-zlib \
+      --enable-protocol=file,pipe \
+      --enable-demuxer=aac,flac,matroska,mov,mp3,ogg,wav \
+      --enable-decoder=aac,alac,flac,mjpeg,mp3,opus,pcm_*,png,vorbis \
+      --enable-parser=aac,flac,mpegaudio,opus,vorbis \
+      --enable-encoder=mjpeg,pcm_f64le,pcm_s16le \
+      --enable-filter=aformat,anull,aresample,format,null,scale \
+      --enable-muxer=hash,image2pipe,pcm_s16le
+    make -s -j "$(sysctl -n hw.logicalcpu)" ffmpeg ffprobe
+  )
+fi

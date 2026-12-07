@@ -188,8 +188,11 @@ class PlaybackCommands:
             if playing.get('video_id') and playing.get('brand_known') is True:
                 account = self.identity(playing.get('brand_id') or '')
                 if account is not None:
+                    queue_index = (playing.get('queue_item') or {}).get('index')
                     playback = dict(video_id=playing['video_id'], account_id=account,
-                                    playlist=playing.get('playlist_ytm_id'), at=requested_at,
+                                    playlist=playing.get('playlist_ytm_id'),
+                                    queue_index=queue_index if type(queue_index) is int else None,
+                                    at=requested_at,
                                     position=playing.get('position'), duration=playing.get('duration'))
             return self.save_rating(recording, status, requested_at, playback=playback, **kwargs)
         try:
@@ -200,6 +203,7 @@ class PlaybackCommands:
 
     def play(self, url, intent, *, continuation=False, generated=False, playback_id=None,
              playlist_id=None, occurrence_id=None, album_id=None, radio_launch_id=None):
+        video_id = None
         try:
             query = parse_qs(urlparse(url).query)
             playlist = (query.get('list') or [''])[0].removeprefix('RDAMPL')
@@ -330,10 +334,13 @@ class PlaybackCommands:
                         self.measure( "start", self.now(), playlist_id=pl.id)
                         break
             return {"ok": True, "playback_id": playback_id} if 'playbackId' in frame else {"ok": True}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        except Exception:
+            self.logger.warning('Playback dispatch failed: video=%s playlist=%s',
+                                video_id, playlist_id, exc_info=True)
+            return {"ok": False}
 
-    async def mirror_rating(self, action, video_id, like_status, account_id, *, advance=True):
+    async def mirror_rating(self, action, video_id, like_status, account_id, *,
+                            advance=True, playlist=None, queue_index=None):
         # The provider API owns persistence for the clicked source/account.
         # Its native thumb/advance is a one-way instruction to that exact
         # target. The extension validates the current player internally; a
@@ -343,10 +350,16 @@ class PlaybackCommands:
             try:
                 identities = await asyncio.to_thread(self.accounts.get_accounts)
                 identity = next(i for i in identities if i.id == account_id)
-                self.player.send_control({
+                frame = {
                     'type': 'rate', 'action': action, 'videoId': video_id,
                     'likeStatus': like_status, 'brandId': identity.brand_account_id or '',
-                    'skip': bool(advance and like_status == 'DISLIKE')})
+                    'skip': bool(advance and like_status == 'DISLIKE'),
+                }
+                if playlist is not None:
+                    frame['playlist'] = playlist
+                if type(queue_index) is int:
+                    frame['queueIndex'] = queue_index
+                self.player.send_control(frame)
             except Exception:
                 self.logger.warning('Rating saved but native dispatch failed: video=%s',
                                     video_id, exc_info=True)

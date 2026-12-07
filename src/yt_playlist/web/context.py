@@ -30,6 +30,11 @@ async def request_form(request: Request):
     return await request.form()
 
 
+def is_htmx(request: Request) -> bool:
+    """Return True only for genuine HTMX requests (strict 'true' header value)."""
+    return request.headers.get("HX-Request") == "true"
+
+
 def form_float(value):
     """Parse a form field to float, or None when it is missing or non-numeric. Lets a handler treat
     a malformed POST (a garbage slider value) as a no-op instead of raising and returning a 500."""
@@ -77,6 +82,8 @@ class Ctx:
     # A Spotify Account Data import may spend hours resolving tracks through the extension. This
     # both prevents duplicate jobs and lets packaged-app idle shutdown keep the process alive.
     spotify_import_lock: object = field(default_factory=threading.Lock)
+    tv_refill_lock: object = field(default_factory=threading.Lock)
+    _tv_commands: object | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         from yt_playlist.controllers.worker_executions import WorkerExecutions
@@ -139,12 +146,13 @@ class Ctx:
         from yt_playlist.core.worker_coordinator import Again
         from yt_playlist.library.rating_actions import deliver
 
-        def mirror(video, status, account, advance):
+        def mirror(video, status, account, advance, *, playlist=None, queue_index=None):
             loop = getattr(self.bridge, '_loop', None)
             if loop is None or loop.is_closed():
                 return
             future = asyncio.run_coroutine_threadsafe(self.playback_commands().mirror_rating(
-                'like' if status == 'LIKE' else 'dislike', video, status, account, advance=advance), loop)
+                'like' if status == 'LIKE' else 'dislike', video, status, account,
+                advance=advance, playlist=playlist, queue_index=queue_index), loop)
             try:
                 future.result(timeout=25)
             except Exception:
@@ -472,13 +480,23 @@ class Ctx:
         from yt_playlist.core.activity import activity_for
         from yt_playlist.library import tv_launch, tv_stream
         from yt_playlist.rec import tv, tv_artwork, tv_visual
+        cached = getattr(self, '_tv_commands', None)
+        if cached is not None and cached.player is getattr(self, 'bridge', None):
+            return cached
+        refill_lock = getattr(self, 'tv_refill_lock', None)
+        if refill_lock is None:
+            refill_lock = threading.Lock()
+            try:
+                self.tv_refill_lock = refill_lock
+            except Exception:
+                pass
         inspector = tv_visual.Inspector()
         def contents(pid, *, artwork=True):
             with self.store.read_view() as reader:
                 return playlist_items(reader, pid, artwork=artwork, images=tv_artwork.images)
         refresh = lambda: self.rec_worker.trigger_tv_refresh() if self.rec_worker else None
         work = activity_for(self)
-        return TVCommands(self.store.playlists, self.store.playlist_recipes, self.store.accounts,
+        commands = TVCommands(self.store.playlists, self.store.playlist_recipes, self.store.accounts,
             self.store.settings, self.store.tv, self.store.rec_proposals, contents=contents,
             status=lambda: tv.status(self.store, self.now_fn()),
             queue=lambda **kwargs: tv.queue(self.store, self.now_fn(), **kwargs),
@@ -492,7 +510,12 @@ class Ctx:
             refill=lambda *args: work.wrap('continue TV playlist', tv_stream.refill, self.store, *args)(), refresh=refresh,
             observe=lambda *args: work.wrap('TV playback event', Ctx.playback_observations(self).observe, *args)(),
             player=self.bridge, paused=lambda: self.store.activity_paused,
-            now=self.now_fn, logger=self.logger)
+            now=self.now_fn, logger=self.logger, refill_lock=refill_lock)
+        try:
+            self._tv_commands = commands
+        except Exception:
+            pass
+        return commands
 
     def playback_commands(self, *, monotonic=time.monotonic, reader=None):
         from yt_playlist.controllers.playback_commands import PlaybackCommands
