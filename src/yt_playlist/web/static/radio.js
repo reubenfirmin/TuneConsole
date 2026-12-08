@@ -166,7 +166,7 @@ function radioHome(initial = {}) {
       return this.isPendingBranch(branch) && this.pendingSong.skipped.includes(this.songId(song));
     },
     get streamsPending() {
-      return this.state.active && !this.sessionStarting && !this.state.exhausted && !this.state.directions?.length;
+      return this.state.active && !this.sessionStarting && !this.state.directions?.length;
     },
     get directionExposure() {
       const menuId = this.state.menu_id;

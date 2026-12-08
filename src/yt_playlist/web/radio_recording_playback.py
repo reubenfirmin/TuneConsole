@@ -262,9 +262,6 @@ class RecordingRadioPlayback:
                 # recording, rechecking the actual session before appending.
                 track = self.policy.next_track(view)
                 if track is None:
-                    with self._session_lock():
-                        if not s.stop.is_set() and self._selection_state(s) == previous:
-                            s.exhausted = True
                     return
                 if not self._append_prepared(s, track, previous, versions):
                     return
@@ -284,13 +281,14 @@ class RecordingRadioPlayback:
         with self._session_lock():
             if s.stop.is_set() or self._selection_state(s) != previous:
                 return False
+            replay = bool(track.get('_radio_replay'))
             result = self.music().add_recording(s.local_id, TrackSelection(track_id=track['recording_id']),
+                                                allow_version_conflict=replay, allow_duplicate=replay,
                                                 version_policy=versions)
             if not result['added']:
                 self.reconcile(s)
                 return False
             s.tracks.append(track)
-            s.exhausted = False
             if self.dispatch_update is not None:
                 self.dispatch_update(s)
             return True

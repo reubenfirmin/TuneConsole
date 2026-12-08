@@ -76,7 +76,16 @@ class RadioDirections:
     def _allowed(self, track):
         share = getattr(self.candidates, 'tuning', {}).get('energy', .5)
         return (not track_excluded(track, self.blocked)
-                and radio_intensity.allows(track, share))
+                and (track.get('_radio_relaxed_intensity') == round(share, 4)
+                     or radio_intensity.allows(track, share)))
+
+    @staticmethod
+    def _genre_allows(genres, track):
+        if genres.allows(track):
+            return True
+        if not genres.pinned:
+            return False
+        return track.get('_radio_relaxed_genre') == (genres.key(genres.current) or True)
 
     def _genres(self, history, *, current=None):
         theme = getattr(self.candidates, 'tuning', {}).get('theme', .5)
@@ -90,18 +99,19 @@ class RadioDirections:
         return None
 
     def continue_sequence(self, history, prefix, anchor, excluded, *, depth=DEPTH, reserved=(),
-                          picker=None, prepared=False):
+                          picker=None, prepared=False, allow_relax=True):
         """Extend an unsent branch using the current candidate and feedback policy."""
         current = history[-1] if history else anchor
         genres = self._genres(history, current=current)
         catalog, versions = self._version_policy()
         selected = {*self.version_occupied, *(t['key'] for t in history)}
         selection = VersionSelection(versions, existing=selected)
-        proposal = [t for t in prefix if genres.allows(t) and selection.take(t['key'])]
+        proposal = [t for t in prefix if self._genre_allows(genres, t)
+                    and (t.get('_radio_replay') or selection.take(t['key']))]
         intensity_active = self.mix_position(history) is not None
         destination = proposal[-1] if proposal and intensity_active else anchor
         excluded = set(excluded) | self.blocked | self.retired
-        stream = (self.candidates.stream_picker(self.candidates.cluster_for(anchor))
+        stream = (self.candidates.stream_picker(self.candidates.cluster_for(anchor), anchor=anchor)
                   if prepared and len(proposal) < depth else None)
         while len(proposal) < depth:
             sequence = history + proposal
@@ -119,8 +129,15 @@ class RadioDirections:
                         feedback=self.feedback, excluded=blocked, current=current,
                         destination=[(t['key'], t['video_id']) for t in sequence],
                         recipe={'surface': 'radio', 'tuning': dict(getattr(self.candidates, 'tuning', {}))}, policy='source',
-                        mix_position=position, reserved=reserved)
-            if pick is None or not selection.take(pick['key']):
+                        mix_position=position, reserved=reserved,
+                        hard_excluded=self.blocked | {t['key'] for t in proposal},
+                        allow_relax=allow_relax)
+            if pick is None:
+                break
+            if pick.get('_radio_replay'):
+                if any(t['key'] == pick['key'] for t in proposal):
+                    break
+            elif not selection.take(pick['key']):
                 break
             proposal.append(pick)
             if intensity_active:
@@ -263,10 +280,12 @@ class RadioDirections:
 
         def stale(slot, branch):
             return (branch is None or not branch['tracks'] or force or slot == refresh_slot
-                    or genres.pinned and (not genres.allows(branch['anchor'])
-                                          or any(not genres.allows(t) for t in branch['tracks']))
-                    or any(track_excluded(t, played | self.retired) or not self._allowed(t) for t in branch['tracks'])
-                    or changed and any(track_excluded(t, used) for t in branch['tracks']))
+                    or genres.pinned and (not self._genre_allows(genres, branch['anchor'])
+                                          or any(not self._genre_allows(genres, t) for t in branch['tracks']))
+                    or any(track_excluded(t, self.blocked if t.get('_radio_replay') else played | self.retired)
+                           or not self._allowed(t) for t in branch['tracks'])
+                    or changed and any(not t.get('_radio_replay') and track_excluded(t, used)
+                                       for t in branch['tracks']))
 
         alternatives = [slot for slot in range(4) if slot != self.active and (only is None or slot == only)]
         refill = [slot for slot in alternatives if stale(slot, self.slots[slot])]
@@ -311,27 +330,31 @@ class RadioDirections:
                     scores = (target['key'], target['_recurring_baseline'], target['_recurring_projected'])
                 if target is None:
                     target = self.candidates.direction_anchor(history, anchors, excluded=exclusions | self.blocked,
-                                                               feedback=self.feedback, mix_position=position)
+                                                               feedback=self.feedback, mix_position=position,
+                                                               hard_excluded=self.blocked, allow_relax=False)
                 if target is None:
                     # A small library can share songs across alternatives; each
                     # individual continuation still contains no repeats.
                     exclusions = played | self.retired | heads
                     target = self.candidates.direction_anchor(history, anchors,
-                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position)
+                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position,
+                        hard_excluded=self.blocked, allow_relax=False)
                 if target is None:
-                    # Widen past head/anchor/energy constraints before leaving an alternative deck blank.
+                    # Try sharing heads under strict tuning before relaxing tuning constraints.
                     exclusions = played | self.retired
                     target = self.candidates.direction_anchor(history, [],
-                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=None)
+                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position,
+                        hard_excluded=self.blocked, allow_relax=True)
                 if target is None:
                     tracks = []
                     target = anchor
                 elif not tracks:
                     tracks = self.continue_sequence(history, [target], target, exclusions,
-                                                    depth=depth, prepared=prepared)
+                                                    depth=depth, prepared=prepared, allow_relax=False)
                     if len(tracks) < depth:
                         # An exclusive anchor need not have six exclusive tracks.
-                        tracks = self.continue_sequence(history, tracks, target, (), depth=depth, prepared=prepared)
+                        tracks = self.continue_sequence(history, tracks, target, (), depth=depth, prepared=prepared,
+                                                        allow_relax=True)
                 branch = self.slots[slot] = self._proposal(target, tracks)
                 if scores is not None:
                     scored_heads[branch['id']] = scores
@@ -347,14 +370,17 @@ class RadioDirections:
                     reserved = {t['key'] for other, branch in enumerate(self.slots)
                                 if other not in (slot, self.active) and branch for t in branch['tracks']}
                     repaired = self.continue_sequence(history, prefix, old['anchor'], used | reserved,
-                                                      depth=depth, prepared=prepared)
+                                                      depth=depth, prepared=prepared, allow_relax=False)
                     if not repaired:
                         repaired = self.continue_sequence(history, prefix, old['anchor'],
                                                           played | self.retired | heads,
-                                                          depth=depth, prepared=prepared)
+                                                          depth=depth, prepared=prepared, allow_relax=False)
                     if repaired and len(repaired) < depth:
                         repaired = self.continue_sequence(history, repaired, old['anchor'], (),
-                                                          depth=depth, prepared=prepared)
+                                                          depth=depth, prepared=prepared, allow_relax=True)
+                    elif not repaired:
+                        repaired = self.continue_sequence(history, prefix, old['anchor'], (),
+                                                          depth=depth, prepared=prepared, allow_relax=True)
                     if len(radio_rotation.spaced_prefix(repaired, history)) > len(prefix):
                         self.slots[slot] = self._proposal(old['anchor'], repaired)
                         changed = True
@@ -415,10 +441,11 @@ class RadioDirections:
                     if slot != self.active and branch and not force for t in branch["tracks"]}
         excluded = self.continuation_excluded | reserved if position is None else self.continuation_excluded
         proposal = self.continue_sequence(history, prefix[:depth], anchor, excluded, depth=depth, prepared=prepared,
-                                          reserved=reserved if position is not None else ())
+                                          reserved=reserved if position is not None else (),
+                                          allow_relax=not (position is None and reserved))
         if position is None and len(proposal) < depth:
             proposal = self.continue_sequence(history, proposal, anchor, self.continuation_excluded,
-                                              depth=depth, prepared=prepared)
+                                              depth=depth, prepared=prepared, allow_relax=True)
         return proposal
 
     def work_slots(self, history, transition, *, force=False):
@@ -438,10 +465,10 @@ class RadioDirections:
             if slot == self.active:
                 continue
             if (force or branch is None or not branch['tracks'] or slot == expired or self.filling
-                    or any(track_excluded(track, played) or not self._allowed(track)
-                           for track in branch['tracks'])
-                    or genres.pinned and (not genres.allows(branch['anchor'])
-                        or any(not genres.allows(track) for track in branch['tracks']))
+                    or any(track_excluded(track, self.blocked if track.get('_radio_replay') else played)
+                           or not self._allowed(track) for track in branch['tracks'])
+                    or genres.pinned and (not self._genre_allows(genres, branch['anchor'])
+                        or any(not self._genre_allows(genres, track) for track in branch['tracks']))
                     or radio_rotation.spaced_prefix(branch['tracks'], history) != branch['tracks']):
                 slots.append(slot)
         return slots
@@ -501,11 +528,18 @@ class RadioDirections:
                                             picker=picker, guide_entries=guide_entries)
                 if not tracks:
                     tracks = self.continue_sequence(history, prefix[:DEPTH], branch['anchor'], excluded,
-                                                    reserved=reserved, picker=picker)
-                if picker is not None and slot != self.active and len(tracks) < DEPTH:
-                    # A small pool can share songs across directions, as in
-                    # ordinary menu planning. Each direction still avoids repeats.
-                    tracks = self.continue_sequence(history, tracks, branch['anchor'], (), picker=picker)
+                                                    reserved=reserved, picker=picker,
+                                                    allow_relax=slot == self.active or not excluded)
+                if len(tracks) < DEPTH:
+                    if picker is not None and slot != self.active:
+                        tracks = self.continue_sequence(history, tracks, branch['anchor'], (), picker=picker,
+                                                        allow_relax=True)
+                    if len(tracks) < DEPTH:
+                        # A small or strictly-tuned pool shares songs across directions
+                        # before falling back to relaxed constraints.
+                        tracks = self.continue_sequence(history, tracks, branch['anchor'],
+                                                        self.continuation_excluded if slot == self.active else (),
+                                                        reserved=reserved, allow_relax=True)
                 branch['tracks'] = tracks
                 used.update(track['key'] for track in tracks)
             if picker is not None:

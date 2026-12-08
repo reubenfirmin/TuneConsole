@@ -171,14 +171,15 @@ def test_chosen_seed_outside_prepared_pool_keeps_its_recording_identity(poc):
     assert saved(c)['entries'][0]['identity_key'] == key
 
 
-def test_short_catalog_still_saves_useful_output_without_repeating(poc):
+def test_short_catalog_continues_by_replaying_oldest_played_track(poc):
     c, _, _, _, pool = poc
     del pool[2:]
     assert c.start()['ok']
-    _wait_for(lambda: c.session.exhausted, 'Short catalog did not settle', timeout=15)
+    settled(c)
     rows = saved(c)['entries']
-    assert 1 <= len(rows) <= 2
-    assert len({row['identity_key'] for row in rows}) == len(rows)
+    assert len(rows) == 3
+    assert [row['identity_key'] for row in rows] == [pool[0]['key'], pool[1]['key'], pool[0]['key']]
+    assert 'exhausted' not in c.status()
 
 
 def test_stop_during_preparation_prevents_session_adoption(poc, monkeypatch):

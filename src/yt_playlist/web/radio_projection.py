@@ -88,7 +88,7 @@ def upcoming_tracks(tracks, history, scheduled=(), *, excluded=()):
     heard = {track['key'] for track in history}
     queued = {track['key'] for track in scheduled}
     return [track for track in tracks if track['key'] not in excluded and
-            (track.get('saved') or track['key'] in queued or track['key'] not in heard)]
+            (track.get('saved') or track.get('_radio_replay') or track['key'] in queued or track['key'] not in heard)]
 
 
 def status_view(s: Session | None, *, active: bool, connected: bool, now: float) -> dict:
@@ -118,7 +118,7 @@ def status_view(s: Session | None, *, active: bool, connected: bool, now: float)
         "history": history, "history_count": len(history),
         "error": s.error if s else None,
         "selection_error": s.selection_error if s else None,
-        "exhausted": bool(s and s.exhausted), "connected": connected or bool(s),
+        "connected": connected or bool(s),
         "directions": directions, "menu_id": s.directions.menu_id if s and s.directions else None,
         "revision": s.directions.revision if s and s.directions else 0,
         "tuning": dict(s.candidates.tuning) if s else dict(radio_tuning.DEFAULTS),

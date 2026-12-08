@@ -65,14 +65,10 @@ class SpotifyTransfer:
 
     @contextmanager
     def operation(self):
-        if not self.reports.lock.acquire(blocking=False):
-            raise TransferRejected('busy', 'Wait for the current Spotify import to finish')
-        try:
+        with self.reports.lock:
             if self.reports.running:
                 raise TransferRejected('busy', 'Wait for the current Spotify import to finish')
             yield
-        finally:
-            self.reports.lock.release()
 
     def snapshot(self, token, *, consume=False):
         value = self.selections.get(token, self.now(), consume=consume)

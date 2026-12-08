@@ -616,13 +616,16 @@ def test_themed_uses_observed_genre_even_with_an_old_seed_and_unheard_prefix(sto
     assert not c.fits({**seed, "genre": None}, seed)
 
 
-def test_themed_exhaustion_does_not_spill_into_other_genres(store, genre_pools):
+def test_themed_exhaustion_relaxes_progressively_instead_of_stopping(store, genre_pools):
     c = candidates(store, 1)
     seed = first_track(genre_pools)
     excluded = {t["video_id"] for rows in genre_pools.values() for t in rows if t["genre"] == "Electronic"}
-    assert c.next_track([seed], excluded=excluded) is None
-    assert c.direction_anchor([seed], [seed], excluded=excluded) is None
-    assert c.next_track([{**seed, "genre": None}]) is None
+    pick = c.next_track([seed], excluded=excluded)
+    assert pick is not None and pick["genre"] == "Synthwave" and pick.get("_radio_relaxed_genre") == "electronic"
+    anchor = c.direction_anchor([seed], [seed], excluded=excluded)
+    assert anchor is not None and anchor["genre"] == "Synthwave" and anchor.get("_radio_relaxed_genre") == "electronic"
+    unknown = c.next_track([{**seed, "genre": None}])
+    assert unknown is not None and unknown["key"] != seed["key"] and unknown.get("_radio_relaxed_genre") is True
 
 
 def test_all_themed_branches_follow_a_changed_playing_genre(store, genre_pools):

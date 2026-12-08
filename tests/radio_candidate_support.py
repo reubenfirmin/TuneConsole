@@ -125,7 +125,8 @@ def intensity_inputs(monkeypatch):
 
         def tracks(surface, mode, purpose, *, allowed, excluded=(), used=(), limit=LOOKAHEAD,
                    include_display=True, sample_membership=True, prepare_page=None):
-            return deepcopy([track for track in pools[mode] if track['key'] not in used
+            source = chain.from_iterable(pools.values()) if mode is None else pools.get(mode, ())
+            return deepcopy([track for track in source if track['key'] not in used
                 and track['video_id'] not in excluded and allowed(track)][:limit])
 
         return SimpleNamespace(generation=1, current_reader=None, has_intensity=inputs_state.indexed,

@@ -58,7 +58,6 @@ class Session:
     edits: RadioEdits = field(default_factory=RadioEdits)
     error: str | None = None
     selection_error: str | None = None
-    exhausted: bool = False
     directions: RadioDirections | None = None
     directions_initial_requested: bool = False
     directions_pending: bool = False

@@ -213,14 +213,31 @@ def radio_controller(monkeypatch, store, pool):
             return pool[:n]
 
         def next_track(self, history, *, target=None, feedback=None, excluded=(), current=None,
-                       destination=(), recipe=None, policy='source', mix_position=None, reserved=()):
+                       destination=(), recipe=None, policy='source', mix_position=None, reserved=(),
+                       hard_excluded=None, allow_relax=True):
             used = {t["key"] for t in history} | set(excluded)
             ordered = list(reversed(pool)) if self.tuning["comfort"] < .5 else pool
-            return next((t for t in ordered if t['key'] not in used and t.get('video_id') not in used
+            pick = next((t for t in ordered if t['key'] not in used and t.get('video_id') not in used
                          and t['key'] not in self.blocked), None)
+            if pick is not None or not allow_relax:
+                return pick
+            hard = set(hard_excluded) if hard_excluded is not None else set(excluded)
+            latest = {}
+            for index, track in enumerate(history):
+                latest[track['key']] = (index, track)
+            replay = [track for _, track in sorted(latest.values(), key=lambda item: item[0])
+                      if not track.get('unplayed') and track['key'] not in self.blocked
+                      and track['key'] not in hard and track.get('video_id') not in hard]
+            if not replay:
+                return None
+            avoid = {history[-1]['key']}
+            chosen = next((t for t in replay if t['key'] not in avoid), replay[0])
+            return {**chosen, '_radio_replay': True}
 
-        def direction_anchor(self, history, anchors, *, excluded=(), feedback=None, mix_position=None):
-            return self.next_track(history + anchors, excluded=excluded)
+        def direction_anchor(self, history, anchors, *, excluded=(), feedback=None, mix_position=None,
+                             hard_excluded=None, allow_relax=True):
+            return self.next_track(history + anchors, excluded=excluded, hard_excluded=hard_excluded,
+                                   allow_relax=allow_relax)
 
     monkeypatch.setattr(radio_session, "RadioCandidates", Candidates)
     monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', Candidates)

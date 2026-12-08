@@ -412,7 +412,9 @@ def test_ordinary_menu_capture_has_no_vibe_purpose(ordinary_menu_client, caplog)
     ordinary_recipes = [json.loads(html.unescape(value)) for value in
                         re.findall(r"data-recipe='([^']*)'", ordinary.text)]
     assert len(ordinary_recipes) == 4
+    from tests.test_music_search import wait_for_projection
     from yt_playlist.rec import choice_evidence
+    wait_for_projection(store.playback_feedback.pending, 0)
     for displayed in ordinary_recipes:
         captured = choice_evidence.opportunity(store, displayed['opportunity_id'])
         assert captured and 'vibe' not in captured

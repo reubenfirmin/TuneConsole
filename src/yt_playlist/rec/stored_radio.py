@@ -190,7 +190,7 @@ class PreparedRadio:
         if self.generation is None:
             return []
         membership = surface == 'radio' and purpose == 'membership'
-        group = mode if membership else None
+        group = mode if membership and mode is not None else None
         pool_mode = 'all' if membership else mode
         rotate = sample_membership and membership and limit > 1
         # Rotation samples a reserve; the database read has no paging cutoff.

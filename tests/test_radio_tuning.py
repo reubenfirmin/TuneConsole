@@ -752,7 +752,7 @@ def test_partly_refreshed_stream_menu_keeps_choice_without_mixing_scores(memory_
     candidates = menu.candidates
     candidates.prepared_streams = True
     candidates.refresh_exclusions = lambda: None
-    candidates.stream_picker = lambda group: lambda *args: None
+    candidates.stream_picker = lambda group, **_kwargs: lambda *args: None
     candidates.alternative_pools = lambda history, active, retained, count, *args, **kwargs: [[] for _ in range(count)]
     candidates.tuning, candidates.now_posterior = {}, {}
     candidates.now_sampled_at = 0

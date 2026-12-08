@@ -137,12 +137,13 @@ class MusicAPI:
         return (row['id'], row['recording_id'], entry.get('recordingReference'),
                 policy, selection.source_pin_id if selection else None)
 
-    def add_recording(self, playlist_id, selection, *, allow_version_conflict=False, version_policy=None):
+    def add_recording(self, playlist_id, selection, *, allow_version_conflict=False, allow_duplicate=False,
+                      version_policy=None):
         playlist = self.playlists.device_playlist(playlist_id)
         if playlist is None:
             raise ValueError('Playlist not found')
         row, source, entry = self.select(selection)
-        if any(item['recording_id'] == row['recording_id'] for item in playlist['entries']):
+        if not allow_duplicate and any(item['recording_id'] == row['recording_id'] for item in playlist['entries']):
             return {'added': False, 'already_present': True}
         # A generator may already hold these facts for its current selection
         # pass. The write still checks their revision in the append transaction.

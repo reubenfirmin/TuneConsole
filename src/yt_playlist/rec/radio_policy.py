@@ -95,12 +95,17 @@ class RadioPolicy:
             if pick is not None and genres.allows(pick):
                 return pick
         pick = None
+        hard_excluded = view.rejected | (directions.blocked if directions else frozenset())
+        share = view.candidates.tuning['energy']
+        pinned_token = (genres.key(genres.current) or True) if genres.pinned else None
         if directions and (active := directions.slots[directions.active]):
             used = {t["key"] for t in view.selected} | excluded
-            pick = next((t for t in active["tracks"] if not track_excluded(t, used)
+            pick = next((t for t in active["tracks"]
+                         if not track_excluded(t, hard_excluded if t.get('_radio_replay') else used)
                          and t['key'] not in view.candidates.blocked
-                         and genres.allows(t)
-                         and radio_intensity.allows(t, view.candidates.tuning['energy'])
+                         and (genres.allows(t) or (genres.pinned and t.get('_radio_relaxed_genre') == pinned_token))
+                         and (radio_intensity.allows(t, share)
+                              or t.get('_radio_relaxed_intensity') == round(share, 4))
                          and (t.get('artist') or '').casefold() not in view.candidates.muted), None)
         if pick is None:
             # Apply keeps the visible previews while independent replacements
@@ -110,7 +115,8 @@ class RadioPolicy:
             pick = view.candidates.next_track(list(view.selected), excluded=excluded,
                 destination=[(t['key'], t['video_id']) for t in view.selected],
                 recipe={'surface': 'radio', 'tuning': dict(view.candidates.tuning)}, policy='source',
-                mix_position=mix_position, **({'current': view.current} if view.current is not None else {}))
+                mix_position=mix_position, hard_excluded=hard_excluded,
+                **({'current': view.current} if view.current is not None else {}))
         return pick
 
     def startup_tracks(self, view: CandidateView, count):

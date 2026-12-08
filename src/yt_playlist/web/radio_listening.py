@@ -135,7 +135,8 @@ class RadioListening:
             for track in branch['tracks']:
                 if track['key'] in seen:
                     continue
-                if track_excluded(track, excluded) or not source._allowed(track):
+                blocked = source.blocked if track.get('_radio_replay') else excluded
+                if track_excluded(track, blocked) or not source._allowed(track):
                     continue
                 tracks.append(track)
                 seen.add(track['key'])

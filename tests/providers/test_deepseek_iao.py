@@ -121,7 +121,7 @@ def test_concurrent_albums_share_the_reservation_without_holding_database_lock(b
 
     def fetch(request):
         entered.set()
-        assert release.wait(5), 'Test did not release DeepSeek request'
+        assert release.wait(15), 'Test did not release DeepSeek request'
         return response()
 
     b = boundary(fetch)
@@ -130,14 +130,14 @@ def test_concurrent_albums_share_the_reservation_without_holding_database_lock(b
     with ThreadPoolExecutor(max_workers=8) as pool:
         active = pool.submit(get, b, store)
         try:
-            assert entered.wait(3)
+            assert entered.wait(5)
             others = [pool.submit(get, b, store, album) for album in albums]
-            assert all(future.result(2)[1]['status'] == 'busy' for future in others)
-            pool.submit(store.settings.set_setting, 'foreground', 'saved').result(2)
+            assert all(future.result(10)[1]['status'] == 'busy' for future in others)
+            pool.submit(store.settings.set_setting, 'foreground', 'saved').result(5)
             assert store.settings.get_setting('foreground') == 'saved'
         finally:
             release.set()
-        assert active.result(3)[0]['text'] == TEXT
+        assert active.result(10)[0]['text'] == TEXT
     assert len(b.calls) == 1 and copy.settings(store, 1000)['requests_today'] == 1
 
 

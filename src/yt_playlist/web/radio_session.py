@@ -803,7 +803,7 @@ class PlaylistRadio:
                 if persist:
                     self._persist(current)
                     self._wake(current)
-                    self._schedule_fast_mirror_dispatch(current)
+                    self._schedule_recording_queue(current)
                 return result, menu_capture, choice_payload, entry_position, status
 
             try:
@@ -1176,9 +1176,7 @@ class PlaylistRadio:
         can keep the frontend queue occupied here.
         """
         if s is self.session and not s.stop.is_set() and self.work.accepting:
-            self._schedule_fast_mirror_dispatch(s)
-            self.work.schedule(f'radio-queue-{id(s)}', lambda: self._send_recording_queue(s),
-                               priority=BACKGROUND, parallel=True)
+            self._schedule_recording_queue(s)
             self.work.schedule(f'radio-publish-{id(s)}', lambda: self._sync_recording_queue(s),
                                priority=BACKGROUND, parallel=True)
             # Appending changes which preview recordings are already scheduled.
@@ -1194,25 +1192,11 @@ class PlaylistRadio:
                 s.membership_lock = lock
             return lock
 
-    def _schedule_fast_mirror_dispatch(self, s):
+    def _schedule_recording_queue(self, s):
+        """Deliver the one-way desired native queue on INTERACTIVE without provider I/O."""
         if s is self.session and not s.stop.is_set() and self.work.accepting:
-            self.work.schedule(f'radio-select-dispatch-{id(s)}',
-                               lambda: self._dispatch_fast_mirror(s),
+            self.work.schedule(f'radio-queue-{id(s)}', lambda: self._send_recording_queue(s),
                                priority=INTERACTIVE)
-
-    def _dispatch_fast_mirror(self, s):
-        """Send one-way updates for an already-created mirror off the BACKGROUND lane."""
-        if s is not self.session or s.stop.is_set():
-            return
-        mirror = self.ctx.store.playlists.mirror_state(s.local_id)
-        if not mirror or not mirror['provider_playlist_id']:
-            return
-        try:
-            self._sync_recording_queue(s, nonblocking=True)
-        except WorkClosing:
-            raise
-        except Exception:
-            logger.debug('Fast radio mirror dispatch deferred', exc_info=True)
 
     def _recording_queue_request(self, s, mirror):
         if (s is not self.session or s.stop.is_set() or
@@ -1259,7 +1243,7 @@ class PlaylistRadio:
         # These independent jobs only persist app intent and publish the saved
         # desired queue. The normal app slot event still owns rotation/refill.
         self.work.submit(self._persist, s)
-        self._schedule_fast_mirror_dispatch(s)
+        self._schedule_recording_queue(s)
         self.work.schedule(f'radio-publish-{id(s)}', lambda: self._sync_recording_queue(s), parallel=True)
         return True
 
@@ -1277,12 +1261,9 @@ class PlaylistRadio:
                         s.queue_command = request
             return request
 
-    def _send_recording_membership(self, s, mirror, *, nonblocking=False):
+    def _send_recording_membership(self, s, mirror):
         """One-way delivery of the saved playlist's songs; deduplicated by our own last send."""
-        lock = self._membership_lock(s)
-        if not lock.acquire(blocking=not nonblocking):
-            return mirror
-        try:
+        with self._membership_lock(s):
             mirror = self.ctx.store.playlists.mirror_state(s.local_id) or mirror
             while not s.stop.is_set():
                 key = (mirror['provider_playlist_id'], mirror['local_revision'])
@@ -1299,10 +1280,8 @@ class PlaylistRadio:
                     return latest
                 mirror = latest
             return mirror
-        finally:
-            lock.release()
 
-    def _sync_recording_queue(self, s, *, nonblocking=False):
+    def _sync_recording_queue(self, s):
         """Refresh Music's loaded tail from the ordinary playlist, without Play."""
         if s is not self.session or s.stop.is_set():
             return
@@ -1313,7 +1292,7 @@ class PlaylistRadio:
         # refreshes Music itself; the app never reads YouTube's playlist back
         # or waits for it to match the saved queue.
         try:
-            mirror = self._send_recording_membership(s, mirror, nonblocking=nonblocking)
+            mirror = self._send_recording_membership(s, mirror)
         except WorkClosing:
             raise
         except Exception:
@@ -1497,8 +1476,6 @@ class PlaylistRadio:
                     if index + 1 < len(s.tracks):
                         if entries is None:
                             retry = True
-                    elif s.exhausted:
-                        entries = []
                     else:
                         pending = True
             if retained is not None:

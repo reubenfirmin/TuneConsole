@@ -46,7 +46,6 @@
         <svg viewBox="0 0 32 24" aria-hidden="true"><path d="M3 5h5m6 0h15M3 12h16m6 0h4M3 19h8m6 0h12"/><circle cx="11" cy="5" r="3"/><circle cx="22" cy="12" r="3"/><circle cx="14" cy="19" r="3"/></svg>
       </button>
       <span class="radio-tune-announcement" role="status" x-text="tuningWorking ? 'Applying stream tuning…' : ''"></span>
-      <span class="section-note" x-show="state.exhausted">No more eligible songs for this stream.</span>
       <svg class="radio-junction" x-ref="junction" viewBox="0 0 1000 112" preserveAspectRatio="none" aria-hidden="true"
          :style="'--queue-color: ' + queueColor(connectedSlot)">
       <defs>

@@ -54,12 +54,13 @@ def _wait_prepared(radio):
     # A yielded calculation can be scheduled between admitted Activity turns.
     # Wait for the prepared queue, rather than a momentarily empty writer.
     deadline = time.monotonic() + 10
-    while (radio.session.directions_worker_active or
-           len(radio.session.tracks) < max(0, radio.session.position) + 3
-           and not radio.session.exhausted) and time.monotonic() < deadline:
+    while (radio.session.directions_worker_active
+           or id(radio.session) in radio._recording_fills
+           or id(radio.session) in radio._recording_fill_pending) and time.monotonic() < deadline:
         time.sleep(.01)
     assert not radio.session.directions_worker_active
-    assert len(radio.session.tracks) >= max(0, radio.session.position) + 3 or radio.session.exhausted
+    assert id(radio.session) not in radio._recording_fills
+    assert id(radio.session) not in radio._recording_fill_pending
     return True
 
 

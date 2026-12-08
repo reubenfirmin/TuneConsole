@@ -168,11 +168,14 @@ def test_chill_exploration_skips_intense_and_unknown_before_a_supported_gap(inte
     assert selected and selected['key'] == calm['key']
 
 
-def test_chill_cannot_escape_a_genre_pin_when_only_intense_tracks_match(intensity_inputs, request):
+def test_chill_relaxes_genre_pin_to_keep_chill_intensity_when_no_chill_tracks_match_genre(intensity_inputs, request):
     candidates = RadioCandidates(intensity_inputs.store, 1000, {'energy': .08, 'theme': 1., 'comfort': .5})
     request.addfinalizer(candidates.close)
     seed = intensity_inputs.pools['1'][0]
-    assert candidates.next_track([seed], mix_position=6) is None
+    pick = candidates.next_track([seed], mix_position=6)
+    assert pick is not None
+    assert pick.get('_radio_relaxed_genre') == 'electronic'
+    assert radio_intensity.evidence(pick) <= .58
 
 
 def test_chill_startup_uses_the_range_aware_picker(intensity_inputs, request, monkeypatch):

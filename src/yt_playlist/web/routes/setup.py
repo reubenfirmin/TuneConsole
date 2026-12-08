@@ -388,7 +388,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
 
     @router.post("/import/spotify-library/delete-report")
     async def delete_spotify_library_report():
-        if transfer.reports.lock.locked():
+        if transfer.reports.running:
             raise HTTPException(409, 'Wait for the current Spotify import to finish')
         await activity_for(ctx).to_thread(command, transfer.delete)
         return RedirectResponse("/setup?tab=import&source=spotify-library", status_code=303)

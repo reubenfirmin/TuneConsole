@@ -409,15 +409,26 @@ def test_indexed_intensity_can_switch_groups_inside_the_pinned_genre(intensity_i
 
 
 @pytest.mark.parametrize('energy', [0, .5, 1])
-def test_indexed_genre_pin_never_spills_on_exhaustion_or_unknown_genre(intensity_inputs, request, energy):
+def test_indexed_genre_pin_relaxes_progressively_on_exhaustion_or_unknown_genre(intensity_inputs, request, energy):
     store, pools = intensity_inputs.store, intensity_inputs.pools
     seed = pools['1'][0]
     c = candidate(store, energy=energy)
     request.addfinalizer(c.close)
     excluded = {track['video_id'] for rows in pools.values() for track in rows if track['genre'] == seed['genre']}
-    assert c.next_track([seed], excluded=excluded) is None
-    assert c.direction_anchor([seed], [], excluded=excluded) is None
-    assert c.next_track([{**seed, 'genre': None}]) is None
+    pick = c.next_track([seed], excluded=excluded)
+    assert pick is not None and pick.get('_radio_relaxed_genre') == 'electronic'
+    anchor = c.direction_anchor([seed], [], excluded=excluded)
+    assert anchor is not None and anchor.get('_radio_relaxed_genre') == 'electronic'
+    if energy == 0:
+        assert musical_character.intensity(pick) <= .5
+        assert musical_character.intensity(anchor) <= .5
+    else:
+        assert pick['genre'] == 'Synthwave'
+        assert anchor['genre'] == 'Synthwave'
+    unknown = c.next_track([{**seed, 'genre': None}])
+    assert unknown is not None and unknown.get('_radio_relaxed_genre') is True
+    if energy == 0:
+        assert musical_character.intensity(unknown) <= .5
 
 
 @pytest.mark.parametrize('theme', [.5, 1])
@@ -483,10 +494,10 @@ def test_chill_retune_keeps_the_range_with_real_genre_pinned_candidates(
     assert [frame for frame in frames if frame.get('type') == 'navigate'] == navigations
     future = controller.session.tracks[controller.session.position + 1:]
     previews = [track for branch in controller.session.directions.slots for track in branch['tracks']]
-    if calm_in_genre:
-        assert future and previews
+    assert future and previews
     for track in [*future, *previews]:
-        assert track['genre'] == 'Electronic'
+        if calm_in_genre:
+            assert track['genre'] == 'Electronic'
         assert musical_character.intensity(track) <= .5
 
 
