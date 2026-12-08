@@ -744,7 +744,7 @@ def wait_for_streams(work, session):
 
 def test_partly_refreshed_stream_menu_keeps_choice_without_mixing_scores(memory_store, monkeypatch):
     from experiments.investigations.recurring_choice_live import audit
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
     from yt_playlist.rec import choice_evidence, recurring_choices
     from yt_playlist.web.radio_listening import RadioListening
 
@@ -840,12 +840,12 @@ def test_filling_a_recovered_selection_keeps_its_skipped_prefix():
     menu.filling = True
     menu.continuation_excluded.add(skipped['key'])
     queue = [*history, chosen]
-    session = Session(None, candidates, 1, 'Test', phase=Phase.PLAYING, app_owned=True,
-                      tracks=queue, selected=queue,
+    session = Session(candidates, 'Test', phase=Phase.PLAYING,
+                      tracks=queue,
                       heard=history, position=0, furthest=0, directions=menu)
 
     def restore(state):
-        return radio_persistence.restore(json.loads(state), None, 1, candidates)
+        return radio_persistence.restore(json.loads(state), candidates)
 
     session = restore(radio_persistence.encode(session))
     lock, now = RLock(), lambda: 10.
@@ -912,8 +912,8 @@ def test_app_slot_decay_advances_during_preparation_and_jobs_catch_up(changes, m
     for branch in menu.slots:
         branch['tracks'] = branch['tracks'][:1]
     menu.filling = True
-    session = Session(None, candidates, None, 'Test', phase=Phase.PLAYING,
-                      app_owned=True, tracks=heard, selected=heard, heard=heard,
+    session = Session(candidates, 'Test', phase=Phase.PLAYING,
+                      tracks=heard, heard=heard,
                       position=changes, furthest=changes, transition=changes, directions=menu)
     listening = RadioListening(None, RadioPolicy(None, lambda: 10.), RLock(), lambda: 10.)
 
@@ -941,7 +941,7 @@ def test_app_slot_decay_advances_during_preparation_and_jobs_catch_up(changes, m
             assert progress(status_view(session, active=True, connected=True, now=10.)) == expected
             checkpoint = json.loads(radio_persistence.encode(session))
             assert progress(saved_view(checkpoint, active=True)) == expected
-            restored = radio_persistence.restore(checkpoint, None, None, candidates)
+            restored = radio_persistence.restore(checkpoint, candidates)
             assert progress(status_view(restored, active=True, connected=True, now=10.)) == expected
             assert 'transition' not in vars(menu)
             assert 'transition' not in vars(restored.directions)
@@ -1054,8 +1054,8 @@ def test_feedback_preserves_countdowns_and_valid_previews_at_song_eight(kind):
     candidates.tuning = radio_tuning.DEFAULTS
     candidates.retain = lambda tracks: None
     menu.update(history, [], 0)
-    session = Session(None, candidates, None, 'Test', phase=Phase.PLAYING,
-                      app_owned=True, tracks=history, selected=history, heard=history,
+    session = Session(candidates, 'Test', phase=Phase.PLAYING,
+                      tracks=history, heard=history,
                       position=0, furthest=0, directions=menu)
     listening = RadioListening(None, RadioPolicy(None, lambda: 10.), RLock(), lambda: 10.)
     with stream_workers(session, listening) as (work, jobs):
@@ -1083,7 +1083,7 @@ def test_feedback_preserves_countdowns_and_valid_previews_at_song_eight(kind):
         assert all(track['key'] != excluded for branch in session.directions.slots for track in branch['tracks'])
 
     checkpoint = json.loads(radio_persistence.encode(session))
-    restored = radio_persistence.restore(checkpoint, None, None, candidates)
+    restored = radio_persistence.restore(checkpoint, candidates)
     for view in (status_view(session, active=True, connected=True, now=10.),
                  saved_view(checkpoint, active=True),
                  status_view(restored, active=True, connected=True, now=10.)):

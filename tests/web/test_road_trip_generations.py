@@ -7,7 +7,7 @@ from tests.web.test_road_trip_routes import (
     _app, _recipe, _recipe_form, _stub_pools, road_trip_schema, store,
 )
 from tests.web.test_road_trip_routes import road_trip_schema as _pristine_current_schema
-from yt_playlist.rec import road_trip
+from tests import road_trip_support as road_trip
 from yt_playlist.controllers.road_trip_acquisition import RoadTripAcquisition
 from yt_playlist.controllers.road_trip_transitions import RoadTripTransitions
 from yt_playlist.core.activity import Activity
@@ -200,7 +200,7 @@ def test_repository_rejects_old_revision_and_deleted_draft(native_sql_calls, sto
 def test_stale_local_save_does_not_replace_newer_or_deleted_draft(native_sql_calls, store, monkeypatch, replacement):
     from types import SimpleNamespace
     from yt_playlist.core.activity import Activity
-    from yt_playlist.library.road_trip_composition import drafts
+    from yt_playlist.composition.road_trip_composition import drafts
 
     store.accounts.upsert_account('main', None, True)
     _stub_pools(monkeypatch, store)

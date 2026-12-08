@@ -464,7 +464,6 @@ def test_prepared_audio_worker_supplies_production_specialist_inputs(page, tmp_p
     assert inference['status'] == 'native_tags_only'
     assert 'moods' not in inference and 'mood_heads' not in inference['bundle']
     excerpt = sample()
-    del excerpt['traits'], excerpt['mood_versions']
     excerpt.update(tags=inference['scores'], embedding=inference['embedding'], model=inference['model'],
                    model_version=inference['model_version'], analysed_seconds=inference['analysed_seconds'],
                    audio_attributes=result['audio_attributes'], artifact_hashes={

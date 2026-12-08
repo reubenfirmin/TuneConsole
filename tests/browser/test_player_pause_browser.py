@@ -35,19 +35,22 @@ def test_pause_resume_reaches_global_player(live_app, page, path, width):
         expect(widget.locator(".hs-now")).to_have_class(re.compile(r"\bpaused\b"))
         expect(equalizer.locator("i").first).to_have_css("animation-play-state", "paused")
 
-        if path == '/artists':
-            artwork = widget.locator('.entity-thumbnail.art-track')
-            expect(artwork.locator('.entity-thumbnail-placeholder')).to_be_visible()
-            artwork.hover()
-            thumbnail_play = artwork.get_by_role('button', name='Play Pause test', exact=True)
-            expect(thumbnail_play).to_have_css('opacity', '1')
-            thumbnail_play.click()
-        else:
-            widget.get_by_role("button", name="Play", exact=True).click()
+        with page.expect_response(lambda response: '/now-playing/toggle?' in response.url) as toggled:
+            if path == '/artists':
+                artwork = widget.locator('.entity-thumbnail.art-track')
+                expect(artwork.locator('.entity-thumbnail-placeholder')).to_be_visible()
+                artwork.hover()
+                thumbnail_play = artwork.get_by_role('button', name='Play Pause test', exact=True)
+                expect(thumbnail_play).to_have_css('opacity', '1')
+                thumbnail_play.click()
+            else:
+                widget.get_by_role("button", name="Play", exact=True).click()
+        assert toggled.value.status == 200
+        assert toggled.value.json() == {'ok': True}
         frame = json.loads(extension.recv(timeout=5))
         while frame == {"ping": 1}:
             frame = json.loads(extension.recv(timeout=5))
-        assert frame == {"id": frame["id"], "type": "playpause", "action": "play", "videoId": "v_pause"}
+        assert frame == {"type": "playpause", "action": "play", "videoId": "v_pause"}
         # A transient absent player is not a resumed acknowledgement. Keep the
         # observer installed across that response and the later real status poll.
         absent = []
@@ -72,14 +75,7 @@ def test_pause_resume_reaches_global_player(live_app, page, path, width):
             assert absent == [True]
             extension.send(json.dumps({"type": "pevent", "kind": "state", "state": "playing",
                                        "videoId": "v_pause", "position": 21, "duration": 200}))
-            # A sensor update does not acknowledge this exact control command.
-            # Complete the extension protocol before accepting the UI result.
-            with page.expect_response(lambda response: '/now-playing/toggle?' in response.url) as toggled:
-                extension.send(json.dumps({'id': frame['id'], 'status': 200,
-                    'body': json.dumps({'ok': True, 'videoId': 'v_pause', 'paused': False})}))
-                page.evaluate("window.playbackStatus.refresh()")
-        assert toggled.value.status == 200
-        assert toggled.value.json() == {'ok': True, 'paused': False}
+            page.evaluate("window.playbackStatus.refresh()")
         expect(widget).to_be_visible()
         expect(widget.get_by_role("button", name="Pause", exact=True)).to_be_enabled()
         expect(page.locator('#playback-error')).to_have_count(0)

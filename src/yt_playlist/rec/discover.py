@@ -27,7 +27,7 @@ def fetch_artist_info(ctx, name, browse_id=None):
 
     Lives here (not in the web layer) so outward discovery can reach it without a rec -> web import; the
     artist page in web/routes/charts imports it from here. Module-level so tests can patch it."""
-    from yt_playlist.library.discovery_composition import catalog
+    from yt_playlist.composition.discovery_composition import catalog
     return catalog(ctx).artist(name, browse_id)
 
 
@@ -54,7 +54,7 @@ def repair_artist_images(ctx, artist_ids, now):
 
 def new_artists(ctx, limit=15, max_anchors=30):
     """Taste-pinned new artists: [{artist, score, because[anchors], fits[playlists]}], or []."""
-    from yt_playlist.library.discovery_composition import artists
+    from yt_playlist.composition.discovery_composition import artists
     return artists(ctx).query(limit, max_anchors)
 
 
@@ -63,7 +63,7 @@ def run_discovery(ctx, now, budget=25) -> dict:
     (>5 days since last scan), accumulating their unowned albums into the pool; refresh the taste-
     bridged new-artist pool; prune anything since acquired. Bounded by `budget` so each pass is cheap
     and the pools fill in over many runs rather than re-scanning everything every sync."""
-    from yt_playlist.library.discovery_composition import preparation
+    from yt_playlist.composition.discovery_composition import preparation
     return preparation(ctx.store, ctx=ctx).run(now, budget)
 
 
@@ -72,7 +72,7 @@ def _scan_artist_albums(store, artist, info, owned_albums, saved, genre, now, pe
     catalog, asks discovery_pool which to retain vs add (unshown retained, shown rotated out, slots
     filled by a uniform-random draw across the WHOLE catalog so old albums surface), then applies the
     delete/insert. Caps the artist at `per` albums in the pool."""
-    from yt_playlist.library.discovery_composition import preparation
+    from yt_playlist.composition.discovery_composition import preparation
     return preparation(store).scan(artist, info, owned_albums, saved, now, per, rng, artist_id=artist_id)
 
 
@@ -80,7 +80,7 @@ def cleanup_discovery_pool(store, rng=None) -> dict:
     """#52 one-time (and per-pass) cleanup with no network: bound the album pool to the top
     discovery_artist_limit artists x discovery_albums_per_artist albums, then prune tracks orphaned by
     the removed albums. Returns {albums_removed, tracks_removed}."""
-    from yt_playlist.library.discovery_composition import preparation
+    from yt_playlist.composition.discovery_composition import preparation
     return preparation(store).cleanup(rng)
 
 
@@ -101,7 +101,7 @@ def populate_radio_tracks(ctx, now, seeds=6, per_seed_limit=12) -> int:
     genre/year/audio are left null for the cold-enrichment worker to fill. Returns how many were added.
     Disabled unless radio_discovery_enabled is explicitly set to "1".
     Best-effort: no client/network -> 0."""
-    from yt_playlist.library.discovery_composition import catalog
+    from yt_playlist.composition.discovery_composition import catalog
     return catalog(ctx).radio(now, seeds, per_seed_limit)
 
 
@@ -110,7 +110,7 @@ def populate_discovered_tracks(ctx, now, budget=4) -> int:
     out-of-corpus candidates, tagged with the album's genre, then re-encode the pool's content
     vectors. Bounded by `budget` so each pass is cheap and the pool fills over many runs. Owned
     tracks are skipped. Returns how many candidate tracks were added/updated."""
-    from yt_playlist.library.discovery_composition import catalog
+    from yt_playlist.composition.discovery_composition import catalog
     return catalog(ctx).populate(now, budget)
 
 

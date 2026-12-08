@@ -90,7 +90,7 @@ def test_stream_projection_preserves_explicit_pending_jobs_without_count_inferen
     ]
     directions = SimpleNamespace(public=lambda *args, **kwargs: [dict(branch) for branch in branches],
                                  active=0, menu_id='menu', revision=1)
-    session = Session(None, SimpleNamespace(tuning={}), None, 'Radio', app_owned=True,
+    session = Session(SimpleNamespace(tuning={}), 'Radio',
                       directions=directions)
     visible = status_view(session, active=True, connected=True, now=10)['directions']
     assert [(branch['preparing'], branch['more_pending']) for branch in visible] == [

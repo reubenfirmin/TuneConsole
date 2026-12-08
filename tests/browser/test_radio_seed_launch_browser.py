@@ -15,7 +15,7 @@ from tests.browser.test_radio_stream_queue_sync_browser import NATIVE_QUEUE
 from tests.home_fixture_support import returning_listener
 from tests.library_image.fixtures import managed_database, report_file
 from tests.test_playlist_mirroring import MirrorClient
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.music_api import MusicAPIRepo
 
 
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.browser
 def store(tmp_path, monkeypatch):
     # The same visible workflow can run on the managed actual-library snapshot.
     database = managed_database() or tmp_path / 'library.db'
-    monkeypatch.setattr('yt_playlist.core.updatecheck._raw_version', lambda: '0.0.0.dev0')
+    monkeypatch.setattr('yt_playlist.composition.updatecheck._raw_version', lambda: '0.0.0.dev0')
     result = Store(database)
     with closing(result.conn):
         result.init_schema()

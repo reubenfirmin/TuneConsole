@@ -19,7 +19,7 @@ class ServingTasks:
 
     def home(self):
         from yt_playlist.rec import album_choices, choice_evidence, home_prepared, measurement
-        from yt_playlist.library.home_album_composition import note_preparation
+        from yt_playlist.composition.home_album_composition import note_preparation
         now = self.ctx.now_fn()
         self.stage('recommendation policy storage', measurement.maintain_storage, self.ctx.store, now)
         # Each producer captures/finalizes its context on its own snapshot.
@@ -58,7 +58,7 @@ class ServingTasks:
 
     def choices(self):
         from yt_playlist.rec import choice_evidence, daily_model_selection, model_selection
-        from yt_playlist.library import recurring_choice_composition
+        from yt_playlist.composition import recurring_choice_composition
         now = self.ctx.now_fn()
         self.stage('recurring NOW choices', recurring_choice_composition.prepare, self.ctx.store, now)
         daily = choice_evidence.daily_due(self.ctx.store, now)
@@ -73,9 +73,9 @@ class ServingTasks:
                           checkpoint=self.checkpoint)
 
     def stories(self):
-        from yt_playlist.rec import into_recently
+        from yt_playlist.composition import into_recently
         return self.stage("recent listening stories", into_recently.prepare, self.ctx.store, self.ctx.now_fn())
 
     def stories_due(self):
-        from yt_playlist.rec import into_recently
+        from yt_playlist.composition import into_recently
         return self.stage("recent story refresh check", into_recently.refresh_due, self.ctx.store, self.ctx.now_fn())

@@ -8,7 +8,7 @@ import json
 from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL
 from . import legacy_group_documents
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 NAME = 'live_flat_taste_groups'

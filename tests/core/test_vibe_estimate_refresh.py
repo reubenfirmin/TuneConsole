@@ -6,7 +6,7 @@ import pytest
 from tests.vibe_upgrade_support import save_old_measured_vibe
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap, vibe_estimate_refresh
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.mark.parametrize('cursor', [None, '', 'already-visited-recording'])

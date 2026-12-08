@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 
 from yt_playlist.core import fao, playback_inbox_file, playback_inbox_upgrade
-from yt_playlist.repos.sqlite_lifecycle import database_path, pin_schema_view
+from yt_playlist.core.sqlite_lifecycle import database_path, pin_schema_view
 
 
 def _database(conn):

@@ -10,9 +10,17 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.group_support import publish_keyed
 from tests.repository_mock_support import no_database, repository_store, transient_repository_store
-from yt_playlist.library import listening_composition as layers
-from yt_playlist.rec import embedding_vectors as embed, graduation, rec_params, scoring, taste_display, taste_viz, transient
+from yt_playlist.composition import listening_composition as layers, taste_reading_composition
+from yt_playlist.rec import embedding_vectors as embed, graduation, rec_params, scoring, taste_display, transient
 from yt_playlist.rec.layers import LayerPlays
+
+
+class _TasteReadingsProxy:
+    def __getattr__(self, name):
+        return lambda store, *args, **kwargs: taste_reading_composition.read(store, name, *args, **kwargs)
+
+
+taste_viz = _TasteReadingsProxy()
 
 
 @pytest.fixture
@@ -20,7 +28,6 @@ def learning_store(no_database):
     return transient_repository_store(
         rec_signals={'theme_rows': [], 'recent_graduations': []},
         rec_model={'weight_records': {}}, rec_query={'tracks_by_keys': {}},
-        modes={'choice_learning_rows': []},
     )
 
 
@@ -36,19 +43,8 @@ def transparency_store(no_database):
         rec_query={'genre_play_distribution': {}, 'era_play_distribution': {}},
         rec_proposals={'group_checkpoint': None},
         charts={'top_artist_shares': []},
-        modes={'list_modes': []},
         values={'conn': conn},
     )
-
-
-def _install_now_modes(store):
-    """Two orthogonal active taste modes in a 2-D content space (mirrors test_now_layer.py)."""
-    store.modes.replace_modes([
-        {"mode_id": 1, "label": "Warehouse techno", "families": [["techno", 1]],
-         "centroid": np.array([1.0, 0.0], dtype=np.float32), "size": 60, "rep_keys": []},
-        {"mode_id": 2, "label": "Chill acoustic", "families": [["folk", 1]],
-         "centroid": np.array([0.0, 1.0], dtype=np.float32), "size": 20, "rep_keys": []},
-    ], retired_ids=[], now=1.0)
 
 
 def _install_now_content_vectors(store, monkeypatch, keys, V):
@@ -199,18 +195,14 @@ def test_saved_preference_remains_clear_when_retained_activity_is_low():
     assert "this activity still needs" not in reason
 
 
-def test_other_learning_shows_choices_faded_sources_and_completed_steps(store):
-    _install_now_modes(store)
-    store.modes.log_impressions(1, [("a", 1), ("b", 2)], 10)
-    store.modes.log_pick(1, 2, 20)
+def test_other_learning_shows_faded_sources_and_completed_steps(store):
     store.rec_model.set_weight("lane:deep_cut", 2, now=100)
     graduation.graduate_facet(store, "genre:other:alternative metal", 2, 40, source_label="like")
     graduation.graduate_facet(store, "era:1990", -2, 30, source_label="dislike")
     graduation.graduate_facet(store, "artist:Unfinished", .01, 50)
     now = 100 + rec_params.get_param(store, "weight_revert_halflife_d") * 86400
     data = taste_viz.learning_progress(store, now)
-    assert data["choices"]["picked"] == 1 and data["choices"]["offered"] == 2
-    assert [row["mode_id"] for row in data["choices"]["rows"]] == [2, 1]
+    assert data["choices"] == {"rows": [], "total": 0, "offered": 0, "picked": 0}
     source = data["source_weights"]["lanes"][0]
     assert source["name"] == "deep_cut" and source["updated_at"] == 100
     assert source["saved_weight"] == 2 and source["weight"] == pytest.approx(1.5)
@@ -238,7 +230,6 @@ def test_overview_reports_recent_shifts_against_library_not_a_second_library_por
 
 def test_overview_includes_week_old_feedback_without_turning_radio_plays_into_learning(store, monkeypatch):
     now = 20 * 86400.0 + 3600
-    _install_now_modes(store)
     keys = ["radio1|artist", "radio2|artist", "radio3|artist"]
     _install_now_content_vectors(store, monkeypatch, keys, np.ones((3, 2), dtype=np.float32))
     iid = store.accounts.upsert_account("main", None, True)
@@ -663,13 +654,13 @@ def _install_tilt_space(store, monkeypatch, session, transient_dir):
     keys = ["t|techno", "j|jazz"]
     V = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
     idx = {k: i for i, k in enumerate(keys)}
-    monkeypatch.setattr(taste_viz.vectors, "load_vectors", lambda s: (keys, V, idx))
+    monkeypatch.setattr(embed, "load_vectors", lambda s: (keys, V, idx))
     store.rec_query.track_genres.return_value = {'t|techno': 'Techno', 'j|jazz': 'Jazz'}
     store.genres.feature_axes.return_value = {'Techno': ('techno', None), 'Jazz': ('jazz', None)}
     monkeypatch.setattr(layers, "layer_plays", lambda *a: LayerPlays({}, {keys[0]: 1000.0}))
     monkeypatch.setattr(transient, "recent_sources", lambda *a: ([], [(keys[1], 1000.0)], [], []))
-    monkeypatch.setattr(taste_viz.layers, "session_tilt", lambda *a: session)
-    monkeypatch.setattr(taste_viz.transient, "centroid_tilt", lambda *a, **kw: transient_dir)
+    monkeypatch.setattr(layers, "session_tilt", lambda *a: session)
+    monkeypatch.setattr(transient, "centroid_tilt", lambda *a, **kw: transient_dir)
 
 
 def test_centroid_tilt_projects_both_layers_onto_the_same_centroids(transparency_store, monkeypatch):
@@ -750,7 +741,7 @@ def test_centroid_tilt_uses_tagged_activity_and_keeps_small_comparisons_in_scale
     store = transparency_store
     keys = ['dance|artist', 'comedy1|artist', 'comedy2|artist', 'turkish|artist']
     vectors = np.array([[1, 0], [0, 1], [0, 1], [0, -1]])
-    monkeypatch.setattr(taste_viz.vectors, 'load_vectors', lambda _: (keys, vectors, dict(zip(keys, range(len(keys))))))
+    monkeypatch.setattr(embed, 'load_vectors', lambda _: (keys, vectors, dict(zip(keys, range(len(keys))))))
     store.rec_query.track_genres.return_value = dict(zip(keys, ['Hi-Nrg', 'Comedy', 'Comedy', 'Turkish']))
     store.genres.feature_axes.return_value = {'Hi-Nrg': ('other:hi nrg', None), 'Comedy': ('other:comedy', None),
                                               'Turkish': ('other:turkish', None)}
@@ -872,7 +863,7 @@ def test_engine_panel_reports_counts_without_loading_playlist_model(no_database,
     def unexpected(*args, **kwargs):
         raise AssertionError("Technical setup must not load playlist taste")
 
-    monkeypatch.setattr(taste_viz.scoring, "playlist_taste", unexpected)
+    monkeypatch.setattr(scoring, "playlist_taste", unexpected)
     panel = taste_viz.engine_panel(store)
     assert panel["vectors"] == 0
     store.rec_model.rec_vectors_count.assert_called_once_with()

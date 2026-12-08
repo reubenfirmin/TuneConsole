@@ -63,8 +63,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from yt_playlist.core import paths
-from yt_playlist.integrations.itunes import SEARCH_URL as ITUNES_SEARCH_URL
-from yt_playlist.integrations.wikidata import API as WIKIDATA_QUERY_URL
+
+ITUNES_SEARCH_URL = 'https://itunes.apple.com/search'
+WIKIDATA_QUERY_URL = 'https://query.wikidata.org/sparql'
 
 # Two distinct loggers, on purpose:
 #   • `_access`: the structured request log. Goes ONLY to the rotating network.log

@@ -11,7 +11,7 @@ import datetime as dt
 import pytest
 
 from yt_playlist.rec import trend_rollups as tr
-from yt_playlist.library import trend_composition
+from yt_playlist.composition import trend_composition
 from yt_playlist.rec import trend_statistics as stats
 
 DAY = 86400

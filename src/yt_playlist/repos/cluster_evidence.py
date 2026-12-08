@@ -3,7 +3,9 @@
 These reads know about catalogue joins and evidence eligibility. They do not
 choose explanation kinds, rank explanations, or construct surface responses.
 """
-from dataclasses import dataclass
+from yt_playlist.core.cluster_models import (
+    AlbumNeighbor, ConnectionEvidence, PlaylistNeighbor, SeedGroup, SeedMatches, SeedSong,
+)
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.recording_library import library_playback_sources_sql
 from yt_playlist.repos import genre_identity
@@ -12,55 +14,7 @@ from yt_playlist.repos import embedding_file_references
 from yt_playlist.repos.base import Repo, synchronized
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
 from yt_playlist.util.matching import search_squash
-from yt_playlist.repos.sql import in_placeholders
-
-
-@dataclass(frozen=True)
-class PlaylistNeighbor:
-    playlist_id: int
-    artist: str
-
-
-@dataclass(frozen=True)
-class AlbumNeighbor:
-    title: str
-    artist: str
-
-
-@dataclass(frozen=True)
-class ConnectionEvidence:
-    artist: str = ""
-    genre: str = ""
-    year: str = ""
-    same_artist: str | None = None
-    playlists: tuple[PlaylistNeighbor, ...] = ()
-    album: AlbumNeighbor | None = None
-    same_day: bool = False
-    path_genres: tuple[str, ...] = ()
-    path_years: tuple[str, ...] = ()
-    family: str | None = None
-    path_families: tuple[str,...] | None = None
-
-
-@dataclass(frozen=True)
-class SeedGroup:
-    name: str
-    count: int
-    keys: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class SeedSong:
-    title: str
-    artist: str
-    key: str
-
-
-@dataclass(frozen=True)
-class SeedMatches:
-    artists: tuple[SeedGroup, ...] = ()
-    playlists: tuple[SeedGroup, ...] = ()
-    songs: tuple[SeedSong, ...] = ()
+from yt_playlist.core.sql import in_placeholders
 
 
 class ClusterEvidenceRepo(Repo):

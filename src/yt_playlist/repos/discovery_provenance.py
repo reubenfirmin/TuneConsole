@@ -7,7 +7,7 @@ from yt_playlist.repos import artist_keys, catalog_keys, genre_identity
 from yt_playlist.core.artist_reconciliation import candidate
 from yt_playlist.repos.artist_reconciliation import move_image_retry, move_scan_time
 from . import discovery_candidates
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 SUBJECTS = {'track':'recording_id','artist':'artist_id','album':'album_id'}

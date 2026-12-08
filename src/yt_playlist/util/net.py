@@ -10,7 +10,18 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from contextlib import contextmanager
 from contextvars import ContextVar
-from yt_playlist.integrations.base import IntegrationUnavailable
+
+
+class IntegrationUnavailable(Exception):
+    """A retryable access failure, including the actual upstream dependency."""
+
+    def __init__(self, provider, message, retry_at, *, outage=True, deferred=False):
+        super().__init__(message)
+        self.provider = provider
+        self.retry_at = retry_at
+        self.outage = outage
+        self.deferred = deferred
+
 
 _probe_errors = ContextVar("enrichment_probe_errors", default=None)
 

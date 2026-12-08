@@ -13,7 +13,7 @@ from experiments.audio_lab_tools.evaluation import external_transfer
 from experiments.audio_lab_tools.support.external_experiment import digest, save
 from tests.rec.test_vibe_prediction import capture, controlled_measurements, drain, track
 from tests.repos.test_recording_vibes import normalized_vibe_schema, versioned_store
-from yt_playlist.core import vibe_models, vibe_provenance
+from yt_playlist.composition import vibe_models, vibe_provenance
 
 
 def test_freeze_preserves_source_database_and_detects_changed_inputs(

@@ -44,7 +44,7 @@ MODELS = (
          "A recording property outside NOW and TODAY. New audio or corrected artist, genre and album information can replace a prediction. The content worker resumes interrupted passes and queues another pass at startup and every fifteen minutes. Old score labels are ignored by readers and trigger bounded reprocessing; successful publication clears them without changing historical calculation facts. Startup changes only the SQL structure and never converts historical model files. Completed scores publish while inputs continue changing; later passes incorporate newer evidence. Publication checks canonical recording owners, and vectors require their original encoder. Historical calculations and their original evidence are preserved.",
          ("src/yt_playlist/rec/vibe_heuristic.py", "src/yt_playlist/rec/vibe_recording_rules.py",
           "src/yt_playlist/controllers/vibe_recording_preparation.py", "src/yt_playlist/repos/vibe_predictions.py",
-          "src/yt_playlist/core/vibe_provenance.py", "src/yt_playlist/rec/vibe_accuracy.py",
+          "src/yt_playlist/composition/vibe_provenance.py", "src/yt_playlist/rec/vibe_accuracy.py",
           "src/yt_playlist/core/migrations/vibe_estimate_refresh.py"),
          caution="Vibe fit and confidence are separate. Confidence describes evidence strength and agreement; it is not a calibrated probability of accuracy or enjoyment. The Vibes page charts confidence separately from predicted fit.",
          example=(("Audio score", "Song A by Artist X has a Relax score measured from sampled audio."),

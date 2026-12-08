@@ -109,9 +109,10 @@ class AnalyticsQueries:
                 'saved_ids': saved_ids, 'saved_owners': owners, 'identities': identities}
 
 class StoryQueries:
-    def __init__(self, *, proposals, settings, refresh, paused):
+    def __init__(self, *, proposals, settings, refresh, paused, mark_viewed=None):
         self.proposals, self.settings = proposals, settings
         self.refresh, self.paused = refresh, paused
+        self.mark_viewed = mark_viewed
 
     def story(self, month):
         story = (self.proposals.get_proposals('trend_rollups') or {}).get('story')
@@ -124,4 +125,7 @@ class StoryQueries:
 
     def viewed(self, month):
         if not self.paused():
-            self.settings.set_setting('recap_viewed_month', month)
+            if self.mark_viewed is not None:
+                self.mark_viewed(month)
+            else:
+                self.settings.set_setting('recap_viewed_month', month)

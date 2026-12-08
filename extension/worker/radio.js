@@ -1,12 +1,21 @@
 // The app sends desired queue state once, without a completion handshake.
 // This extension owner retains it and privately verifies/retries native work;
 // no queue result or snapshot is sent back to drive application decisions.
-function createRadioSession({pickTab, warn, report = () => false}) {
+function createRadioSession({pickTab, warn, report = () => false, hasPendingPlaylist = () => false}) {
+  const RETRY_DELAYS_MS = [400, 600, 1000, 1500, 3000];
   let lastReport = '';
-  const intent = createRetainedIntent({key: 'radio-intent', apply, warn});
+  let forceRefreshPlaylist = null;
+  const intent = createRetainedIntent({
+    key: 'radio-intent', apply, warn,
+    retryMs: attempt => RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)],
+  });
 
   async function apply(frame, {current}) {
     let result;
+    const forceRefresh = !!(forceRefreshPlaylist &&
+      (forceRefreshPlaylist === '*' || forceRefreshPlaylist === frame.playlist));
+    if (forceRefresh) forceRefreshPlaylist = null;
+    const deferRefresh = !forceRefresh && !!frame.refresh && hasPendingPlaylist(frame.playlist);
     try {
       const tab = await pickTab();
       if (!tab) throw Error("No YouTube Music tab is open.");
@@ -18,7 +27,9 @@ function createRadioSession({pickTab, warn, report = () => false}) {
       const results = await chrome.scripting.executeScript({
         target: {tabId: tab.id}, world: "MAIN",
         func: frame => window.__tcRadioSession.update(frame),
-        args: [{playlist: frame.playlist, videoIds: frame.videoIds, refresh: !!frame.refresh,
+        args: [{playlist: frame.playlist, videoIds: frame.videoIds,
+          videoIdGroups: frame.videoIdGroups ?? null,
+          refresh: !!frame.refresh && !deferRefresh, forceRefresh,
           removedCurrent: frame.removedCurrent ?? null, advanceFrom: frame.advanceFrom ?? null,
           seedPlayback: frame.seedPlayback ?? null}],
       });
@@ -31,7 +42,9 @@ function createRadioSession({pickTab, warn, report = () => false}) {
     // The log-only report below is a diagnostic for the application log; the
     // app never reads it to decide, retry, complete or acknowledge anything.
     const native = result.native || {};
-    const view = {nativeSongs: native.videoIds?.length ?? null, nativePlaylists: (native.playlistIds || []).join(',').slice(0, 120),
+    const view = {observerVersion: result.observerVersion ?? null, nativeAvailable: native.available === true,
+      selectedVideo: String(native.selectedItem?.videoId ?? '').slice(0, 16),
+      nativeSongs: native.videoIds?.length ?? null, nativePlaylists: (native.playlistIds || []).join(',').slice(0, 120),
       nativeIndex: native.selectedIndex ?? null, playerPlaylist: String(result.player?.playlist_ytm_id ?? '').slice(0, 64),
       playerVideo: String(result.player?.video_id ?? '').slice(0, 16), attempts: result.refreshRequest?.attempts ?? null,
       refreshError: String(result.refreshRequest?.error ?? '').slice(0, 200)};
@@ -48,5 +61,21 @@ function createRadioSession({pickTab, warn, report = () => false}) {
     return {...result, done: result.playback_synced === true};
   }
 
-  return {update: intent.set, tick: intent.tick, cancel: intent.cancel};
+  async function cancelTab(tabId) {
+    await chrome.scripting.executeScript({
+      target: {tabId}, world: "MAIN",
+      func: () => window.__tcRadioSession?.cancel(),
+    });
+  }
+
+  async function reconciled(playlist) {
+    forceRefreshPlaylist = playlist || '*';
+    const result = await intent.tick({resetBackoff: true});
+    // If a tick was already in flight before forceRefreshPlaylist was set,
+    // run one immediate follow-up pass to consume the forced refresh.
+    if (forceRefreshPlaylist) return intent.tick({resetBackoff: true});
+    return result;
+  }
+
+  return {update: intent.set, stage: intent.stage, tick: intent.tick, reconciled, cancel: intent.cancel, cancelTab};
 }

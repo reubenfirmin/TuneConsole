@@ -3,10 +3,11 @@ from dataclasses import replace
 import pytest
 
 from tests.group_support import publish_current, recordings
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE, PERMANENT_SURFACE, PERMANENT_WORK
 from yt_playlist.library import mix_listening
-from yt_playlist.rec import group_learning, permanent_taste, rec_params, taste_viz, transient
+from yt_playlist.composition import taste_reading_composition
+from yt_playlist.rec import group_learning, permanent_taste, rec_params, transient
 
 DAY = 86400
 
@@ -142,7 +143,7 @@ def test_generated_completions_add_weak_dated_support_after_publication(file_bac
         'tracks': {recording: {choice_day: (f'{account}:{second}', 1.)}},
     }, second + 230)
     learned = _complete(store, second + 230)
-    evidence = taste_viz.read(store, 'facet_evidence', axis, learned['through'])['events']
+    evidence = taste_reading_composition.read(store, 'facet_evidence', axis, learned['through'])['events']
     assert [(vote['source'], vote['amount']) for vote in evidence if vote['vote_day'] == choice_day] == [
         ('Track choice', 1.)]
     assert learned['facets'][axis]['days'] == 4
@@ -260,7 +261,7 @@ def test_listening_learns_the_exact_group_across_taste_layers(file_backed_store,
     assert_mix_prefers_heard(quiet)
     assert heard_axis not in mix_listening.recent_group_leans(store, quiet)
 
-    progress = taste_viz.learning_progress(store, quiet)
+    progress = taste_reading_composition.read(store, 'learning_progress', quiet)
     group_rows = next(card['rows'] for card in progress['groups'] if card['title'] == 'Music groups')
     assert any(row['facet'] == heard_axis and row['name'] == heard['name'] and row['weight'] > 1.
                for row in group_rows)

@@ -26,7 +26,7 @@ def test_album_preparation_keeps_completed_inputs_then_grooms_new_evidence(
             commands.append(coordinator.submit(
                 lambda: store.collection.add_saved_album(later), priority=URGENT))
             coordinator.checkpoint()
-            assert commands[0].done()
+            commands[0].result(5)
         return context
 
     monkeypatch.setattr(choice_evidence, 'model_context', capture_context)

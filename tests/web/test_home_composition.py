@@ -149,7 +149,8 @@ def test_failed_home_visit_does_not_advance_only_some_cards(file_backed_store, c
 def test_prepared_albums_and_stories_arrive_when_their_tab_opens(
         file_backed_store, home_routes_only, without_metadata_providers):
     from tests.onboarding_support import publish_personal_album
-    from yt_playlist.rec import album_choices, album_tuning, choice_evidence, into_recently
+    from yt_playlist.rec import album_choices, album_tuning, choice_evidence
+    from yt_playlist.composition import into_recently
 
     store = file_backed_store
     client = client_for(store)

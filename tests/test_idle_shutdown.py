@@ -224,7 +224,7 @@ def test_last_tab_close_drains_owned_work_then_exits(idle_app, clock, monkeypatc
             job = ctx.jobs.get(response.json()["job_id"])
             assert job.album_browse == "BID" and job.playlist_id is None
     elif kind == "fresh_pool":
-        from yt_playlist.library import mode_composition, pool_composition
+        from yt_playlist.composition import mode_composition, pool_composition
 
         def head(kind):
             assert kind == 'fresh' and stages == ["populating", "populated"]

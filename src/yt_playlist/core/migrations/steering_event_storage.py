@@ -1,6 +1,6 @@
 """Move taste steering observations onto the existing player event stream."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 PREVIOUS_NAME = 'record_session_taste_steering'
@@ -11,6 +11,8 @@ KIND = 'taste_steering'
 _PREVIOUS_ACCOUNT = 'account_id INTEGER NOT NULL REFERENCES accounts(id)'
 _ACCOUNT = ("account_id INTEGER REFERENCES accounts(id) "
             "CHECK(account_id IS NOT NULL OR kind='taste_steering')")
+_ACCOUNT_WITH_MOOD = ("account_id INTEGER REFERENCES accounts(id) "
+                      "CHECK(account_id IS NOT NULL OR kind IN ('taste_steering','recommendation_sound'))")
 _COLUMNS = (
     'taste_axis_id INTEGER REFERENCES taste_axes(id)',
     'feedback_direction INTEGER',
@@ -54,5 +56,6 @@ def install(conn, _context):
 
 def validate(conn):
     installed = definitions(conn, ('player_events', RETIRED, RETIRED_INDEX))
-    if set(installed) != {'player_events'} or _ACCOUNT not in installed['player_events']:
+    sql = installed.get('player_events', '')
+    if set(installed) != {'player_events'} or (_ACCOUNT not in sql and _ACCOUNT_WITH_MOOD not in sql):
         raise MigrationError('Taste steering does not use the player event stream')

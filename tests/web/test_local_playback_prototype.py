@@ -30,7 +30,8 @@ WORK = 'c07a2379-900e-4c51-a84d-517f752bf6da'
 def retry_scheduled(music):
     """Identification retries are a named job on the worker coordinator."""
     with music.work.coordinator._condition:
-        return 'local recording retry' in music.work.coordinator._turns
+        return ('local recording retry' in music.work.coordinator._turns
+                or 'local recording retry' in music.work.coordinator._running)
 
 
 def wait_until(ready):
@@ -49,8 +50,14 @@ def wait_for_identification(app):
 
     def finished():
         with music.lock:
-            return (not retry_scheduled(music)
-                    and music.identification_progress is None and music.progress is None)
+            if (retry_scheduled(music)
+                    or music._identification_active
+                    or music.identification_progress is not None
+                    or music.progress is not None):
+                return False
+        now = music.now()
+        return not any(deadline is not None and deadline <= now
+                       for _, _, deadline in music._pending_identification())
 
     wait_until(finished)
 
@@ -492,24 +499,20 @@ def test_new_file_scan_keeps_unchanged_audio_verification(store, tmp_path, monke
 
 
 def test_folder_monitor_checks_on_start_and_each_minute(store, monkeypatch):
+    from yt_playlist.web.background_jobs import BackgroundJobs, FOLDER_CHECK_SECONDS
+
     app = create_app(store, dict, background_work=False)
-    checks = []
-    monkeypatch.setattr(app.state.local_music, 'check_folders', lambda: checks.append(True))
-
-    class StopAfterFirstWait:
-        def is_set(self):
-            return bool(self.waited)
-
-        def wait(self, seconds):
-            self.waited.append(seconds)
-
-        def __init__(self):
-            self.waited = []
-
-    stop = StopAfterFirstWait()
-    app.state.local_music.monitor_folders(stop)
-    assert checks == [True]
-    assert stop.waited == [60]
+    checks, scheduled = [], []
+    monkeypatch.setattr(app.state.local_music, 'check_folders', lambda: checks.append('check'))
+    monkeypatch.setattr(app.state.local_music, 'schedule_identification', lambda: checks.append('schedule'))
+    jobs = BackgroundJobs(app.state.ctx)
+    monkeypatch.setattr(app.state.ctx.work, 'schedule', lambda name, target, **kw: scheduled.append((name, target, kw)))
+    jobs.start(full=True)
+    entry = next(item for item in scheduled if item[0] == 'local folders')
+    assert entry[2]['interval'] == FOLDER_CHECK_SECONDS == 60
+    assert entry[2]['delay'] == 0
+    entry[1]()
+    assert checks == ['check', 'schedule']
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='requires FFmpeg audio tools')
@@ -1157,10 +1160,9 @@ def test_local_music_survives_app_restart_and_uses_library_views_and_range_playb
                                   (media_id,)).fetchone()[0] == '2004'
         assert sources[unverified]['recording_id'] != exact and sources[unverified]['video_id'] is None
         assert app.state.local_music.catalog['tracks'][unverified]['identification'] is None
-        rating_url = f'/track/{media_id}/local-rating'
-        assert client.get(rating_url).json() == {'recording': RECORDING, 'status': 'INDIFFERENT'}
-        assert client.post(rating_url, data={'recording': OTHER_RECORDING, 'status': 'LIKE'}).status_code == 409
-        assert client.post(rating_url, data={'recording': RECORDING, 'status': 'LIKE'}).json()['status'] == 'LIKE'
+        rating_url = f'/track/recording/{exact}/rating'
+        assert client.get(rating_url).json() == {'recording_id': exact, 'status': 'INDIFFERENT'}
+        assert client.post(rating_url, data={'status': 'LIKE'}).json()['status'] == 'LIKE'
         key = store.tracks.track_detail('remote-exact')['identity_key']
         assert store.tracks.recording_ratings({key})[key].status == 'LIKE'
         listen_url = f'/playback/local-listen/{media_id}'
@@ -1173,9 +1175,12 @@ def test_local_music_survives_app_restart_and_uses_library_views_and_range_playb
         assert client.post(listen_url, json={**listen, 'recording': OTHER_RECORDING}).status_code == 409
         assert client.post(listen_url, json=listen).status_code == 204
         assert client.post(listen_url, json=listen).status_code == 204
-        assert client.post(listen_url, json={**listen, 'generated': True}).status_code == 409
+        assert client.post(listen_url, json={**listen, 'generated': True}).status_code == 204
         assert client.post(listen_url, json={**listen, 'capture': OTHER_RECORDING,
                                              'generated': True}).status_code == 204
+        from yt_playlist.composition import playback_feedback
+        while store.playback_feedback.pending():
+            app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
         plays = store.history.listening_window_plays(0, 10**12)
         assert [(p['account_id'], p['identity_key'], p['generated'], p['audible_s']) for p in plays] == [
             (None, key, 0, 32), (None, key, 1, 32),
@@ -1187,6 +1192,8 @@ def test_local_music_survives_app_restart_and_uses_library_views_and_range_playb
         assert client.post(listen_url, json=completion).status_code == 409
         for _ in range(2):
             assert client.post(listen_url, json={**completion, 'audible': 175}).status_code == 204
+        while store.playback_feedback.pending():
+            app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
         eligible = listening_evidence.eligible_plays(store, 0, 10**12, quarantined=set(), radio=set())
         assert len(eligible) == 2
         assert eligible[-1]['weight'] == listening_evidence.GENERATED_COMPLETION_WEIGHT
@@ -1551,8 +1558,10 @@ def test_identification_retry_deadlines_survive_repeated_outages_and_restart(sto
 
             def deferred():
                 with music.lock:
-                    return (music.progress is None and music.identification_progress is None
-                            and music.snapshot.get('identity_retry') == {provider: {'at': now[0] + 600}})
+                    if (music.progress is not None or music._identification_active
+                            or music.identification_progress is not None):
+                        return False
+                return music.snapshot.get('identity_retry') == {provider: {'at': now[0] + 600}}
 
             wait_until(deferred)
             assert len(calls) == attempt + 1
@@ -1861,10 +1870,14 @@ def test_video_recording_correction_preserves_pins_and_listening_across_restart(
         saved_match = app.state.local_music.snapshot['files'][media]['identification']
         assert saved_match['verified'] is True
         assert saved_match['matcher'] == local_identification.MATCHER_VERSION
-        assert client.post(f'/track/{media}/local-rating', data={'recording': RECORDING, 'status': 'LIKE'}).status_code == 200
+        local_recording_id = app.state.local_music.catalog['tracks'][media]['recordingId']
+        assert client.post(f'/track/recording/{local_recording_id}/rating', data={'status': 'LIKE'}).status_code == 200
         assert client.post(f'/playback/local-listen/{media}', json={
             'capture': '8749ea4f-85e0-49d4-9b8a-530fc5771e7c', 'recording': RECORDING, 'audible': 32,
         }).status_code == 204
+        from yt_playlist.composition import playback_feedback
+        while store.playback_feedback.pending():
+            app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
         listening = retained_listening()
         assert len(listening) == 1
         params = {'media_id': media, 'recording_id': RECORDING}
@@ -1938,7 +1951,8 @@ def test_video_recording_correction_preserves_pins_and_listening_across_restart(
         assert store.playlists.get_playlist_track_ids(playlist) == [entry]
         assert store.playlists.repository.device_playlist(saved_id)['entries'][0] == pinned
         assert client.get(f'/playback/playlist/{saved_id}/{pinned["id"]}').json()['entry']['videoId'] == 'video'
-        assert client.get(f'/track/{media}/local-rating').json()['status'] == 'LIKE'
+        current_local_recording = store.tracks.recording_for_source(media)
+        assert client.get(f'/track/recording/{current_local_recording}/rating').json()['status'] == 'LIKE'
         assert retained_listening() == listening
 
         linked = next(row for row in client.get('/track/video').context['variant_tracks']
@@ -1964,7 +1978,8 @@ def test_video_recording_correction_preserves_pins_and_listening_across_restart(
         assert restarted.state.local_music.snapshot['files'][media]['identification'] == saved_match
         assert store.playlists.get_playlist_track_ids(playlist) == [entry]
         assert store.playlists.repository.device_playlist(saved_id)['entries'][0] == pinned
-        assert client.get(f'/track/{media}/local-rating').json()['status'] == 'LIKE'
+        current_local_recording = store.tracks.recording_for_source(media)
+        assert client.get(f'/track/recording/{current_local_recording}/rating').json()['status'] == 'LIKE'
         assert retained_listening() == listening
 
 

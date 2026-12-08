@@ -6,7 +6,7 @@ import pytest
 
 from yt_playlist.core import fao
 from yt_playlist.core.evidence_paths import record_path
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_pinned_preparation_reader_publishes_context_through_the_original_writer(file_backed_store):

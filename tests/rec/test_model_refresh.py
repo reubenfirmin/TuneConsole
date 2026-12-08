@@ -18,10 +18,11 @@ import numpy as np
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
+from yt_playlist.composition import mode_composition
 from yt_playlist.repos.model_state import RecordingModelUpdate
-from yt_playlist.core.store import Store
-from yt_playlist.rec import (account_growth, artist_model, embedding_training as embed,
-                             model_refresh, model_calculations, mode_inputs, mode_surfaces, rec_params, taste_modes)
+from yt_playlist.composition.store import Store
+from yt_playlist.composition import mode_composition
+from yt_playlist.rec import account_growth, artist_model, embedding_training as embed, model_refresh, model_calculations, mode_inputs, rec_params, mode_inputs as mode_surfaces
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.web.app import create_app
 from tests.home_fixture_support import (
@@ -77,7 +78,7 @@ def native_model_input_sql():
 
     with pytest.MonkeyPatch.context() as patch:
         for operation in ('execute', 'executemany'):
-            patch.setattr(DiagnosticConnection, operation, getattr(sqlite3.Connection, operation))
+            patch.setattr(DiagnosticConnection, operation, getattr(Connection, operation))
         patch.setattr(DiagnosticConnection, 'cursor', Connection.cursor)
         yield
 
@@ -99,8 +100,8 @@ def refresh_costs(monkeypatch, record_property):
     totals, lock = {}, threading.Lock()
     for owner, name in (
         (model_refresh, 'rebuild'), (model_refresh, 'prepare'),
-        (embed, 'build_vectors_from_baskets'), (taste_modes, 'prepare_modes'),
-        (mode_surfaces, 'prepare_bundles'), (mode_inputs, '_calculate_bundles'),
+        (embed, 'build_vectors_from_baskets'),
+        (mode_composition, 'prepare_bundles'), (mode_inputs, '_calculate_bundles'),
         (mode_inputs, '_publish_typed_bundles'),
     ):
         original = getattr(owner, name)
@@ -204,9 +205,12 @@ def test_changed_source_keeps_last_good_generation_and_notification(
         return prepared
 
     monkeypatch.setattr(model_calculations, 'calculate', changed)
-    assert model_refresh.rebuild(store, 2001) is None
+    # Iterative workers apply completed calculations rather than discarding
+    # them for concurrent metadata edits, while leaving pending changes queued
+    # for the next grooming pass.
+    assert model_refresh.rebuild(store, 2001) is not None
     assert store.tracks.get_track_enrichment(tids[1])[0] == 'Ambient'
-    assert store.rec_model.content_generation() == before
+    assert store.rec_model.content_generation()['generation'] != before['generation']
     assert store.rec_refresh.has_pending_changes()
     assert initial_generation_template.source.rec_model.content_generation() == before
     assert initial_generation_template.source.tracks.get_track_enrichment(tids[1])[0] == 'Techno'
@@ -243,14 +247,15 @@ def test_enrichment_stamps_allow_full_model_and_pool_publication(store, monkeypa
     assert model_refresh.rebuild(store, 2000) is not None
     calculate.assert_called_once()
     assert not store.rec_refresh.has_pending_changes()
-    assert mode_surfaces.prepare_bundles(store, 2000) is not None
+    assert mode_composition.prepare_bundles(store, 2000) is not None
     assert store.recommendations.head('home') is not None
 
 
 @pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 def test_failed_publication_rolls_back_models_settings_clusters_and_notification(
         rollback_store, model_catalog_template, monkeypatch):
-    from yt_playlist.core import embedding_files, embeddings, fao
+    from yt_playlist.core import fao
+    from yt_playlist.repos import embedding_files, embeddings
 
     # Files and failed SQL publication stay real; snapshot coordination is
     # uncontended below this rollback-and-retry workflow.
@@ -263,8 +268,6 @@ def test_failed_publication_rolls_back_models_settings_clusters_and_notification
     assert not store.rec_refresh.has_pending_changes()
     before = store.rec_model.content_generation()
     assert before['coherent'] and before['generation'] and before['library']
-    modes = [(m['mode_id'], m['centroid'].tobytes()) for m in store.modes.list_modes()]
-    assert modes == []
     vectors = {name: embeddings.rows(store.conn, name) for name in embeddings.SPACES}
     assert all(rows for name, rows in vectors.items() if name != 'rec_discovered_content_vectors')
     settings = {key: store.settings.get_setting(key) for key in (
@@ -293,7 +296,7 @@ def test_failed_publication_rolls_back_models_settings_clusters_and_notification
 
     def selected():
         tables = {table: [tuple(row) for row in store.conn.execute(f'SELECT * FROM {table} ORDER BY 1,2')]
-                  for table in ('recording_embedding_files', 'artist_embedding_files', 'legacy_mode_payloads')}
+                  for table in ('recording_embedding_files', 'artist_embedding_files')}
         tables['model_settings'] = dict(store.conn.execute(
             "SELECT key,value FROM settings WHERE key IN ('recording_model_state','artist_model_state')"))
         return tables
@@ -335,7 +338,6 @@ def test_failed_publication_rolls_back_models_settings_clusters_and_notification
         assert {key: store.settings.get_setting(key) for key in settings} == settings
         assert store.rec_refresh.version() == fit_version
         assert store.rec_model.content_generation() == before
-        assert [(m['mode_id'], m['centroid'].tobytes()) for m in store.modes.list_modes()] == modes
         assert store.rec_refresh.revision() == revision and store.rec_refresh.has_pending_changes()
     finally:
         store.conn.execute('DROP TRIGGER IF EXISTS fail_training')
@@ -439,7 +441,8 @@ def test_background_fit_leaves_event_loop_and_last_good_home_available(
     expected_cards = {
         f'gen-{lane}': {(track['key'], track['video_id']) for track in tracks}
         for lane, tracks in {**library_pools, 'fresh': fresh}.items()}
-    assert account_growth.has_access(account_growth.view(store, 2000), 'directions')
+    from yt_playlist.rec import growth_access
+    assert growth_access.has_access(account_growth.view(store, 2000), 'directions')
     app = create_app(store, lambda: {}, now_fn=lambda: 2000, background_work=False)
     ctx = SimpleNamespace(store=store, work=Activity(), now_fn=lambda: 2000,
                           logger=logging.getLogger(__name__))

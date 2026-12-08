@@ -1,4 +1,5 @@
 """Enrichment waits in the coordinator, preserving the actual work to apply."""
+from contextlib import nullcontext
 import threading
 from unittest.mock import Mock
 
@@ -6,7 +7,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.enrichment_drain import EnrichmentBatch
-from yt_playlist.controllers.artwork import Artwork
+from yt_playlist.providers.artwork import Artwork
 from yt_playlist.core.worker_coordinator import WorkerCoordinator
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -25,7 +26,8 @@ def test_enrichment_runs_after_grooming_without_another_admission_gate(kind):
                                        lambda: False, lambda **kwargs: None)
     else:
         state.due_artwork_retries.return_value = [{'entry_id': 7, 'release_ids': ['release']}]
-        tracks.catalog_subject.return_value = {'id': 7, 'title': 'Song'}
+        state.subject_guard.return_value = nullcontext()
+        tracks.catalog_subject.return_value = {'id': 7, 'recording_id': 7, 'title': 'Song'}
         lookup.return_value.url, lookup.return_value.status = 'cover.jpg', 'found'
         execute = Artwork(state, tracks, lookup, Mock(), now=lambda: 100).retry_due
 

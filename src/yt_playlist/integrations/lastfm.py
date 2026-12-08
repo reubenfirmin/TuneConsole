@@ -57,6 +57,7 @@ class LastFmIAO(BaseIAO):
         self._locks = {scope: threading.RLock() for scope in ('api', 'pages')}
         self._availability = {'api': Availability(), 'pages': Availability()}
         self._failures = {'api': 0, 'pages': 0}
+        self._cred_failures = OrderedDict()
         self._waits = {scope: OrderedDict() for scope in self._locks}
         self._cache = {scope: OrderedDict() for scope in self._locks}
         self._inflight = {scope: InFlight() for scope in self._locks}
@@ -180,9 +181,9 @@ class LastFmIAO(BaseIAO):
                              lambda response: response.read().decode('utf-8', 'replace'),
                              bool, timeout, endpoint='album-page')
 
-    def _error(self, scope, availability, *, outage=True):
+    def _error(self, scope, availability, *, outage=True, deferred=False):
         error = IntegrationUnavailable(self._provider(scope), availability.error,
-                                       availability.retry_at, outage=outage)
+                                       availability.retry_at, outage=outage, deferred=deferred)
         net.record_probe_failure(error)
         return error
 
@@ -226,7 +227,7 @@ class LastFmIAO(BaseIAO):
                 wait, outage = max(((availability, True), key_wait, cred_wait),
                                    key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
-                error = self._error(scope, wait, outage=outage)
+                error = self._error(scope, wait, outage=outage, deferred=True)
                 _LOG.debug('Last.fm request endpoint=%s outcome=deferred retry_at=%.3f',
                            endpoint, error.retry_at)
                 if cached and cached[2]:
@@ -274,6 +275,7 @@ class LastFmIAO(BaseIAO):
                     waits.pop(key, None)
                     if credential:
                         waits.pop(('credential', credential), None)
+                        self._cred_failures.pop(credential, None)
                     cache[key] = (cached_value, self.monotonic() +
                                   (POSITIVE_TTL if positive else MISS_TTL), positive)
                     cache.move_to_end(key)
@@ -307,6 +309,11 @@ class LastFmIAO(BaseIAO):
             # Honor an explicit page Retry-After without waiting for five failures.
             shared = shared or scope == 'pages' and (net.retry_after(exc, now) > now
                 or isinstance(exc, urllib.error.HTTPError) and exc.code == 429)
+        elif auth and credential:
+            with self._locks[scope]:
+                failures = self._cred_failures.get(credential, 0) + 1
+                bounded_put(self._cred_failures, credential, failures, CACHE_SIZE)
+            retry_at = max(retry_at, now + min(3600, 30 * 2 ** min(failures - 1, 7)))
         wait = Availability(retry_at, message)
         if shared:
             state = self._scope.get()

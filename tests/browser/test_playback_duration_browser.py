@@ -15,7 +15,7 @@ pytestmark = pytest.mark.browser
 def test_radio_learns_exact_video_length_and_keeps_progress_across_navigation(installed_bridge):
     from tests.home_fixture_support import returning_listener
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
 
     h = installed_bridge
     _use_playlist_mirror(h)

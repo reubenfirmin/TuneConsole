@@ -6,7 +6,7 @@ from collections import Counter, deque
 
 import numpy as np
 
-from yt_playlist.library import analysis
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.util.duration import ago as _ago
 from yt_playlist.util.matching import normalize
 from yt_playlist.rec import artist_variety, embedding_vectors as vectors, mix_tuning, rec_params, vector_math
@@ -67,8 +67,11 @@ def for_you(store, now, limit=24, include_traces=False, *, mix_listening=None) -
         and genre/era weights (falls back to plain rotation co-occurrence until the model is built)
       - deep cuts: the most-neglected track of each artist you play a lot
     """
-    from yt_playlist.library.surface_composition import queries
+    from yt_playlist.composition.surface_composition import queries
     return queries(store, mix_listening=mix_listening).wheelhouse(now, limit, include_traces)
+
+
+_DEFAULT_FOR_YOU = for_you
 
 
 # HOME CARD: "Comfort" ("Comfort listening"). Most-played favourites that have gone quiet.
@@ -79,7 +82,7 @@ def comfort_listening(store, now, limit=24) -> list[ForYouItem]:
     rest, including listening in generated queues. Rank quiet favorites by plays,
     honoring the for_you suppression set (dismissed/snoozed/muted).
     """
-    from yt_playlist.library.surface_composition import queries
+    from yt_playlist.composition.surface_composition import queries
     return queries(store).comfort(now, limit)
 
 
@@ -170,10 +173,27 @@ def taste_sample(store, now, limit=8, pool_factor=8) -> list[ForYouItem]:
     'refresh sample'. Unlike for_you (a deterministic ranking), this draws a deeper matching pool and
     samples from it, so every refresh is a new set even when the knobs are unchanged.
     """
-    pool = for_you(store, now, limit=limit * pool_factor, include_traces=True)
-    if len(pool) <= limit:
-        return pool
-    return [pool[i] for i in sorted(random.sample(range(len(pool)), limit))]  # keep ranked order in-slice
+    if for_you is not _DEFAULT_FOR_YOU:
+        pool = for_you(store, now, limit=limit * pool_factor, include_traces=True)
+        if len(pool) <= limit:
+            return pool
+        return [pool[i] for i in sorted(random.sample(range(len(pool)), limit))]
+    if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
+        with store.read_view() as reader:
+            return taste_sample(reader, now, limit, pool_factor)
+    from yt_playlist.library import personal_scores
+    from yt_playlist.composition.surface_composition import queries
+    from yt_playlist.rec import scoring
+
+    scored = personal_scores.collaborative(store, now)
+    pool = queries(store).wheelhouse(now, limit=limit * pool_factor, include_traces=False, prepared=scored)
+    selected = pool if len(pool) <= limit else [pool[i] for i in sorted(random.sample(range(len(pool)), limit))]
+    if scored is not None and selected:
+        item_traces = scoring.traces_for_keys(store, scored, [item.key for item in selected])
+        for item in selected:
+            item.trace = item_traces.get(item.key)
+        scoring.attach_context_contributions(store, scored.taste, selected)
+    return selected
 
 
 def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
@@ -186,14 +206,17 @@ def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
     if not getattr(store, '_read_only', False) and not store._lock.held_by_current_thread:
         with store.read_view() as reader:
             return taste_comparison(reader, now, keys, limit)
-    pt = playlist_taste(store, now=now)
-    model_keys, V, idx = vectors.load_vectors(store)
-    if not pt or V is None:
+    from yt_playlist.library import personal_scores
+    from yt_playlist.composition.surface_composition import queries
+    from yt_playlist.rec import scoring
+
+    scored = personal_scores.collaborative(store, now)
+    if scored is None:
         return []
-    scores, traces = score_with_traces(store, pt, model_keys, V, idx, now)
-    served = for_you(store, now, limit=limit, include_traces=True)
+    served = queries(store).wheelhouse(now, limit=limit, include_traces=False, prepared=scored)
     current = {item.key: (rank, item) for rank, item in enumerate(served, 1)}
     wanted = list(dict.fromkeys([*(keys or []), *current]))
+    traces = scoring.traces_for_keys(store, scored, [key for key in wanted if key in scored.index])
     meta = store.rec_query.tracks_by_keys([key for key in wanted if key in traces])
     suppressed = store.rec_model.suppressed_keys("for_you", now)
     muted = store.rec_model.muted_artists()
@@ -201,7 +224,7 @@ def taste_comparison(store, now, keys=None, limit=24) -> list[dict]:
         now=now, revert_halflife_d=rec_params.get_param(store, "weight_revert_halflife_d"))
     genres = store.rec_query.track_genres(wanted)
     genre_axes = store.genres.feature_axes(genres.values())
-    return comparison_values(wanted, current, scores, traces, meta, suppressed, muted, weights, genres, genre_axes)
+    return comparison_values(wanted, current, scored.scores, traces, meta, suppressed, muted, weights, genres, genre_axes)
 
 
 def comparison_values(wanted, current, scores, traces, meta, suppressed, muted, weights, genres, genre_axes):
@@ -412,7 +435,7 @@ def explore_for_you(store, now, limit=24, *, mix_listening=None) -> list[ForYouI
     no matter how well it fits. That's the Wheelhouse's job, not Catalog's. Owned tracks without
     vectors remain eligible, ranked by novelty after the model-ranked candidates.
     """
-    from yt_playlist.library.surface_composition import queries
+    from yt_playlist.composition.surface_composition import queries
     return queries(store, mix_listening=mix_listening).catalog(now, limit)
 
 

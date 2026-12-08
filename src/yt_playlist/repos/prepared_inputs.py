@@ -1,6 +1,6 @@
 """Persist typed accepted content inputs independently of provider updates."""
 import math
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 SCOPES = ('library', 'discovered')

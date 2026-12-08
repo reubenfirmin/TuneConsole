@@ -6,15 +6,14 @@ import sqlite3
 
 import pytest
 
-from tests.file_custody_support import expire_file
+from tests.file_custody_support import collect_collections, expire_file
 from yt_playlist.core import collection_recovery
 from yt_playlist.repos import sync_state
 from yt_playlist.repos import album_feedback_storage, album_catalog as albums, genre_identity
 from yt_playlist.repos import radio_storage
 from yt_playlist.repos.model_state import RecordingModelUpdate
-from yt_playlist.library.retention_composition import collect_collections
 from yt_playlist.core.migrations import current, migrate, registry
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library import sync_outcomes
 from yt_playlist.rec import album_feedback
 from yt_playlist.rec import album_tuning
@@ -46,8 +45,8 @@ def test_scoped_feedback_does_not_withdraw_another_accounts_legacy_fallback(stor
     second = store.accounts.upsert_account('Second',None,False)
     with store.conn:
         album = albums.observe(store.conn, 'release')
-        store.conn.execute('INSERT INTO album_feedback(album_id,source_browse_id,response,created_at,'
-            'legacy_author_unknown) VALUES (?,\'release\',\'more\',1,1)', (album,))
+        store.conn.execute('INSERT INTO album_feedback(album_id,source_browse_id,response,created_at) '
+            'VALUES (?,\'release\',\'more\',1)', (album,))
     album_feedback.set_feedback(store,'release','reject',2,account_id=first)
     assert [row['response'] for row in album_feedback_storage.rows(store.conn,account_id=first)]==['reject']
     assert [row['response'] for row in album_feedback_storage.rows(store.conn,account_id=second)]==['more']
@@ -78,27 +77,26 @@ def test_draft_revision_fences_other_connection_and_allows_local_only_draft(tmp_
 
 
 def test_radio_stale_worker_cannot_overwrite_stop_or_replay_pending_write(store):
-    account = store.accounts.upsert_account('Main',None,True)
-    state = {'version':2,'episode_id':'episode','identity':account,'phase':'appending','playlist':'RADIO',
-             'tracks':[{'video_id':'one','title':'One','artist':'Artist'}],'pending':{'video_id':'two'},
-             'pending_sent':True,'pending_started_at':10,'position':0}
-    with store.conn:
-        revision = radio_storage.save(store.conn,state,expected=None,now=10)
-    loaded,token = radio_storage.load(store.conn)
-    assert token==revision
-    assert loaded['episode_id']==state['episode_id'] and loaded['phase']==state['phase']
-    assert [track['video_id'] for track in loaded['tracks']]==['one']
-    assert loaded['tracks'][0]['recording_id']==store.tracks.track_detail('one')['recording_id']
-    assert loaded['pending']['video_id']=='two'
-    assert loaded['pending']['recording_id']==store.tracks.track_detail('two')['recording_id']
-    assert loaded['pending_sent'] is True
-    with store.conn:
-        newer = radio_storage.save(store.conn,{**state,'phase':'stopped','stopped':True},expected=token,now=11)
-    with pytest.raises(ValueError,match='changed'),store.conn:
-        radio_storage.save(store.conn,state,expected=token,now=12)
-    assert radio_storage.load(store.conn)[1]==newer
-    assert radio_storage.load(store.conn)[0]['phase']=='stopped'
-    assert store.conn.execute('SELECT state FROM radio_queue_items ORDER BY position DESC LIMIT 1').fetchone()[0]=='pending'
+    account = store.accounts.upsert_account('Main', None, True)
+    one_id = store.tracks.upsert_track('one', 'One', 'Artist')
+    one_rec = store.tracks.recording_for_source('one')
+    playlist_id = store.playlists.create_device_playlist(
+        'On Air', [(one_id, one_rec, None)], account_id=account, generated=True, now=10)
+    state = {'version': 2, 'episode_id': 'episode', 'identity': None, 'app_owned': True,
+             'local_id': playlist_id, 'phase': 'playing', 'playlist': None,
+             'tracks': [{'video_id': 'one', 'title': 'One', 'artist': 'Artist', 'recording_id': one_rec}],
+             'position': 0}
+    revision = store.radio_checkpoints.save(json.dumps(state), expected=None)
+    loaded, token = store.radio_checkpoints.load()
+    assert token == revision
+    assert loaded['episode_id'] == state['episode_id'] and loaded['phase'] == state['phase']
+    assert [track['video_id'] for track in loaded['tracks']] == ['one']
+    assert loaded['tracks'][0]['recording_id'] == one_rec
+    newer = store.radio_checkpoints.save(json.dumps({**state, 'phase': 'stopped', 'stopped': True}), expected=token)
+    with pytest.raises(ValueError, match='changed'):
+        store.radio_checkpoints.save(json.dumps(state), expected=token)
+    assert store.radio_checkpoints.load()[1] == newer
+    assert store.radio_checkpoints.load()[0]['phase'] == 'stopped'
 
 
 def test_sync_interruption_and_superseded_completion(store):
@@ -107,7 +105,7 @@ def test_sync_interruption_and_superseded_completion(store):
     result = {'status':'failed','accounts':{str(account):{'status':'failed','resources':{
               'history':{'status':'failed','message':'offline'}}}},'resources':{}}
     sync_outcomes.finish_attempt(store,result,100,expected_revision=first)
-    assert sync_outcomes.SyncSchedule(store,101,automatic=True).previous(account,'history')['retry_at']==400
+    assert sync_outcomes.Schedule(store.sync.state(),101,automatic=True).previous(account,'history')['retry_at']==400
     second = sync_outcomes.begin_attempt(store,200)
     assert sync_state.read(store.conn)['accounts'][str(account)]['resources']['history']['status']=='failed'
     third = sync_outcomes.begin_attempt(store,201)

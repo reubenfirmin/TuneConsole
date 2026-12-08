@@ -11,9 +11,10 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import fao, profile_files as owner
+from yt_playlist.core import fao
+from yt_playlist.repos import profile_files as owner
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.profile_paths import record_path
 
 

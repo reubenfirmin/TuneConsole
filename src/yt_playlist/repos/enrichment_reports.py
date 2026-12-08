@@ -8,7 +8,7 @@ from yt_playlist.repos.enrichment_sql import TRACKS_CTE, pending_coverage
 from yt_playlist.repos import metadata_file_writes
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.core.metadata_file_contract import revision_key
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 class EnrichmentReportsRepo(Repo):

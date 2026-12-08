@@ -286,17 +286,6 @@ PARAMS = [
               "How much each day of repeated listening changes saved preferences. "
               "The default learns more slowly from plays than from deliberate slider choices.",
               0.0, 1.0, 0.01, 0.08),
-    ParamSpec("modes_k", "Listening styles: starting groups", "discovery",
-              "Number of track groups tested when finding listening styles. "
-              "Higher finds more specific styles; lower keeps them broader.",
-              4, 40, 1, 14, integer=True),
-    ParamSpec("modes_min_members", "Listening styles: minimum tracks", "discovery",
-              "Minimum tracks a group needs to count as a listening style. Smaller groups are discarded.",
-              10, 200, 5, 40, integer=True),
-    ParamSpec("modes_match_threshold", "Listening styles: matching threshold", "discovery",
-              "Similarity required to recognize a listening style after rebuilding. "
-              "Higher is more likely to treat a changed group as a new style.",
-              0.0, 1.0, 0.05, 0.60),
     ParamSpec("modes_pool_limit", "Listening styles: tracks considered", "discovery",
               "Minimum ranked tracks requested when grouping recommendations by listening style. "
               "Library recommendations also consider every modeled track so smaller genres can fill a mix.",
@@ -346,7 +335,7 @@ PARAMS = [
 PARAMS_BY_NAME = {p.name: p for p in PARAMS}
 
 # Installed preferences and historical comparisons can still read these values.
-LEGACY_MODE_PARAMS = frozenset({'modes_k', 'modes_min_members', 'modes_match_threshold', 'ppr_ab_share'})
+LEGACY_MODE_PARAMS = frozenset({'ppr_ab_share'})
 
 # #114: the everyday controls. Other discovery knobs are grouped into visible feature sections.
 SEMANTIC_PARAMS = ("breadth_bias", "play_transient_w", "like_transient_w", "audio_transient_w")

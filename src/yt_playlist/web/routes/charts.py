@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
-from yt_playlist.library.analytics_composition import queries
+from yt_playlist.composition.analytics_composition import queries
 from yt_playlist.web import analytics_views as views
 from yt_playlist.web.commands import journal_endpoint
 from yt_playlist.web.analytics_views import more_albums as _more_albums

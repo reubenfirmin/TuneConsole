@@ -41,10 +41,9 @@ const data = new Map(), storage = {getItem:k=>data.get(k)||null,setItem:(k,v)=>d
 const saved = ClusterCanvases.snapshot({nodes,nextId:5,rootId:1,trunk:[2],subHues:{2:138},subHueN:2},
   {allowedFamilies:['Techno'],boosted:['a'],playlistName:'Night mix',saveMode:'trunk',journey:'auto',journeyName:'Pick for me',randomSeed:0},
   {z:0.7,cx:20,cy:30});
-const raw = JSON.stringify(saved); data.set('tc:cluster',raw);
-const canvases = ClusterCanvases.open(storage); canvases.migrate();
-const id = canvases.active();
-if (!id || data.has('tc:cluster') || data.get(ClusterCanvases.key(id))!==raw || canvases.list()[0].label!=='Night mix') throw Error('legacy migration');
+const canvases = ClusterCanvases.open(storage);
+const id = canvases.write(saved,null);
+if (!id || canvases.list()[0].label!=='Night mix') throw Error('save canvas');
 const decoded = ClusterCanvases.decode(canvases.read(id),()=>{throw Error('random seed regenerated');});
 if (decoded.randomSeed!==0 || decoded.view.z!==0.7 || decoded.boosted[0]!=='a') throw Error('restore controls');
 canvases.write({...saved,playlistName:'Renamed'},id);
@@ -52,7 +51,7 @@ if (canvases.list().length!==1 || canvases.list()[0].label!=='Renamed') throw Er
 const other = canvases.write(saved,null); canvases.remove(id);
 if (canvases.list().length!==1 || !canvases.read(other) || canvases.read(id) || canvases.active()) throw Error('remove scope');
 const unavailable = ClusterCanvases.open({getItem(){throw Error('disabled');},setItem(){throw Error('disabled');},removeItem(){throw Error('disabled');}});
-unavailable.migrate(); unavailable.write(saved,null);
+unavailable.write(saved,null);
 if (unavailable.read(id)!==null || unavailable.list().length) throw Error('unavailable storage');
 if (ClusterCanvases.decode({v:2,nodes},()=>0)!==null) throw Error('unsupported version');
 `,context);

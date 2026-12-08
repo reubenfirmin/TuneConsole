@@ -12,14 +12,14 @@ from tests.conftest import FakeClient, _track
 from tests.repository_mock_support import no_database, repository_store
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.controllers.sync import LibrarySync
-from yt_playlist.library import sync
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.library import ratings
 from yt_playlist.library.sync_outcomes import RETRY_BASE_S, sync_due
 from yt_playlist.repos import sync_state
 from yt_playlist.repos import playlist_scopes
 from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.sync import SyncRepo
 from yt_playlist.web.background_jobs import BackgroundJobs
 
@@ -391,10 +391,10 @@ def test_reconnect_retry_survives_queued_work_or_retirement(store, monkeypatch, 
             held.result(5)
             retry.result(5)
         else:
-            store._recommendation_retirement_pending = True
+            store.activity_paused = True
             background._sync()
             assert not ctx.jobs.get(1)
-            store._recommendation_retirement_pending = False
+            store.activity_paused = False
             background._sync()
     finally:
         release.set()
@@ -435,7 +435,7 @@ def test_first_sync_starts_without_waiting_for_periodic_poll(store, monkeypatch,
         client_provider=lambda: {iid: client}, now_fn=lambda: 100,
         rec_worker=None, enrich_worker=None, flag_auth_expired=None, clear_auth_expired=None,
         logger=logging.getLogger(__name__))
-    from yt_playlist.library.sync_composition import commands
+    from yt_playlist.composition.sync_composition import commands
     command = commands(ctx)
     original = command._run
 
@@ -521,3 +521,71 @@ def test_slow_update_check_cannot_delay_an_extension_connection(store, monkeypat
     finally:
         finish_update.set()
     assert ctx.work.wait(0)
+
+
+def test_2263_deleted_gc_playlist_shell_is_dropped_without_skipping_or_retrying(file_backed_store):
+    import json
+    from yt_playlist.integrations.youtube_music_errors import PlaylistBrowseShell
+    from yt_playlist.util.action_kinds import GC_GENERATED
+
+    store = file_backed_store
+    iid = store.accounts.upsert_account('Main', None, True)
+    client = CountedClient(2)
+    client.partial = {'PL1'}
+    sync.sync_all(store, {iid: client}, 100)
+
+    # Simulate GC deletion: local playlist removed and executed gc_generated deletion action recorded,
+    # while stale playlist_listing.entries (or a ghost YTM tile) still lists PL1 whose browse returns a shell.
+    pl1 = next((p for p in store.playlists.get_playlists() if p.provider_playlist_id == 'PL1'), None)
+    if pl1 is not None:
+        store.playlists.remove_playlist(pl1.id)
+    action_id = store.actions.record_action(
+        GC_GENERATED,
+        json.dumps({'ytm': 'PL1', 'title': 'Playlist 1'}),
+        '{}',
+        'executed',
+        json.dumps({'deletions': [{'identity': iid, 'ytm': 'PL1', 'title': 'Playlist 1', 'phase': 'complete'}]}),
+        150.0,
+    )
+    assert action_id
+    assert store.actions.has_completed_deletion(iid, 'PL1')
+
+    def browse_shell(pid, limit=None):
+        client.reads[pid] = client.reads.get(pid, 0) + 1
+        if pid == 'PL1':
+            raise PlaylistBrowseShell('playlist', 'playlist snapshot browse returned only page metadata', {}, 1)
+        return CountedClient.get_playlist(client, pid, limit=limit)
+
+    client.get_playlist = browse_shell
+    before_reads = client.reads['PL1']
+    result = sync.sync_all(store, {iid: client}, 500, automatic=True)
+    resources = result['accounts'][str(iid)]['resources']
+    # Known-deleted playlist is tried at most once (no 3x retry), then dropped cleanly.
+    assert client.reads['PL1'] == before_reads + 1
+    assert resources['playlists']['skipped'] == 0
+    assert resources['playlists']['status'] == 'complete'
+    assert 'PL1' not in resources['playlists']['items']
+    assert all(e['playlistId'] != 'PL1' for e in resources['playlist_listing']['entries'])
+    assert not sync_due(store, 530, 86400)
+
+
+def test_2263_active_playlist_browse_shell_still_skips_and_preserves_cache(file_backed_store):
+    from yt_playlist.integrations.youtube_music_errors import PlaylistBrowseShell
+
+    store = file_backed_store
+    iid = store.accounts.upsert_account('Main', None, True)
+    client = CountedClient(2)
+    sync.sync_all(store, {iid: client}, 100)
+
+    def browse_shell(pid, limit=None):
+        if pid == 'PL1':
+            raise PlaylistBrowseShell('playlist', 'playlist snapshot browse returned only page metadata', {}, 1)
+        return CountedClient.get_playlist(client, pid, limit=limit)
+
+    client.get_playlist = browse_shell
+    # PL1 is still present in certified listing and has no completed deletion -> must be skipped conservatively.
+    result = sync.sync_all(store, {iid: client}, 90000, automatic=True)
+    resources = result['accounts'][str(iid)]['resources']
+    assert resources['playlists']['skipped'] == 1
+    assert resources['playlists']['items']['PL1']['status'] == 'failed'
+    assert any(p.provider_playlist_id == 'PL1' for p in store.playlists.get_playlists())

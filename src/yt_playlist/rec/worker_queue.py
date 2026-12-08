@@ -22,6 +22,21 @@ class Job(StrEnum):
     GROUPS = "groups"
     MODEL_HEALTH = "model_health"
     LIBRARY_TASTE = "library_taste"
+    ECLECTICISM = "eclecticism"
+
+
+NON_VISIBLE_JOBS = frozenset({
+    Job.EVIDENCE_STORAGE,
+    Job.RETENTION,
+    Job.CHOICES,
+    Job.ANALYTICS,
+    Job.GROUPS,
+    Job.TV,
+    Job.MODEL_HEALTH,
+    Job.LIBRARY_TASTE,
+    Job.ECLECTICISM,
+    Job.TASTE,
+})
 
 
 @dataclass
@@ -77,9 +92,7 @@ class PendingJobs:
     @property
     def visible(self):
         """Measurements, summaries and shadow groups do not show a model refresh."""
-        return any(job not in {Job.EVIDENCE_STORAGE, Job.RETENTION, Job.CHOICES,
-                               Job.ANALYTICS, Job.GROUPS, Job.TV, Job.MODEL_HEALTH, Job.LIBRARY_TASTE, Job.TASTE}
-                   for job in self.pending)
+        return any(job not in NON_VISIBLE_JOBS for job in self.pending)
 
     def has(self, job: Job):
         return job in self.pending

@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 from yt_playlist.core.bridge import Bridge
-from yt_playlist.core.identities import build_client
+from yt_playlist.integrations.identities import build_client
 
 
 class FakeConn:

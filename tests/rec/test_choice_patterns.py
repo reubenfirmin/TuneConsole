@@ -1,4 +1,10 @@
+from yt_playlist.composition import playback_feedback
 from yt_playlist.rec import choice_evidence as choices
+
+
+def drain(store):
+    while playback_feedback.drain(store, limit=128):
+        pass
 
 
 def test_recorded_mix_lanes_genres_and_radio_changes_use_the_selected_menus(store):
@@ -24,6 +30,7 @@ def test_recorded_mix_lanes_genres_and_radio_changes_use_the_selected_menus(stor
     choices.respond(store, switch, 'choice', 211, option_id='new')
     choices.respond(store, switch, 'start', 212, option_id='new', details={'video_id': 'new'})
 
+    drain(store)
     patterns = choices.compile_report(store, 220)['patterns']
     assert [(row['name'], row['count']) for row in patterns['mixes']['lanes']] == [
         ('Wheelhouse', 1), ('From your catalog', 0), ('Fresh', 2), ('Comfort', 0)]
@@ -37,6 +44,7 @@ def test_recorded_mix_lanes_genres_and_radio_changes_use_the_selected_menus(stor
 
     choices.respond(store, switch, 'withdraw', 221,
                     details={'action_id': f'{switch}:choice:new'})
+    drain(store)
     assert choices.compile_report(store, 222)['patterns']['radio']['changes'] == 0
 
 

@@ -73,7 +73,7 @@ def test_installed_stylesheet_delivery(page, request):
                       body_background=page.locator('body').evaluate('el => getComputedStyle(el).backgroundColor'))
         source = Path(__file__).resolve().parents[2] / 'src/yt_playlist/web/static/app-styles.css'
         report['source_sha256'] = sha256(source.read_bytes()).hexdigest()
-        assert css.ok and css.headers['cache-control'] == 'no-cache'
+        assert css.ok and 'immutable' in css.headers['cache-control']
         assert report['stylesheet_sha256'] == report['source_sha256']
         page.reload(wait_until='domcontentloaded')
         assert page.locator('link[rel="stylesheet"]').get_attribute('href') == href

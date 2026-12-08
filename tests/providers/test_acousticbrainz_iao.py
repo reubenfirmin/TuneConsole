@@ -25,6 +25,10 @@ MBID = '12345678-1234-1234-1234-123456789abc'
 OTHER = '22345678-1234-1234-1234-123456789abc'
 
 
+def _enrich(mbid):
+    return ab._features(*ab._read(mbid))
+
+
 def http(code, headers=None, body=None):
     return urllib.error.HTTPError('https://acousticbrainz.org/api/v1/', code,
                                   'controlled error', headers or {}, body)
@@ -58,7 +62,7 @@ def test_both_entry_points_share_detached_cache_and_complete_metadata(boundary, 
     result = ab.probe({'mb_recording_id': MBID}, store)
     assert result.fields['bpm'] == 128 and result.fields['danceability'] == .92
     assert len(b.calls) == 2
-    assert ab.enrich(MBID.upper())['bpm'] == 128
+    assert _enrich(MBID.upper())['bpm'] == 128
     with ab.access(store):
         low = b.iao.low_level(MBID)
     low.clear()
@@ -80,7 +84,7 @@ def test_outage_is_shared_between_endpoints_and_other_recordings(boundary, store
     b = boundary(fetch)
     with net.probe_errors() as errors:
         assert ab.probe({'mb_recording_id': MBID}, store).fields == {'mb_recording_id': MBID}
-        assert ab.enrich(OTHER) == ab._empty()
+        assert _enrich(OTHER) == ab._empty()
     assert len(b.calls) == 1 and len(errors) == 4
     assert all(error.provider == 'acousticbrainz' and error.retry_at == 1030 for error in errors)
     assert store.enrichment_state.integration_cooldown('acousticbrainz')['retry_at'] == 1030
@@ -135,12 +139,12 @@ def test_only_missing_endpoint_is_negative_cached(boundary, endpoint):
         return descriptors(request)
     b = boundary(fetch)
     with net.probe_errors() as errors:
-        first = ab.enrich(MBID)
-        assert ab.enrich(MBID) == first
+        first = _enrich(MBID)
+        assert _enrich(MBID) == first
     assert not errors and len(b.calls) == 2 and not ab.tripped()
     assert first['bpm' if endpoint == 'high-level' else 'danceability'] is not None
     b.clock[0] += access.MISS_TTL
-    ab.enrich(MBID)
+    _enrich(MBID)
     assert len(b.calls) == 3 and b.calls[-1][0].full_url.endswith(endpoint)
 
 
@@ -252,20 +256,20 @@ def test_absent_optional_fields_and_supported_numeric_strings_remain_valid(bound
 ])
 def test_malformed_refresh_retains_last_good_and_recovers_without_blocking_other_work(boundary, endpoint, bad):
     b = boundary()
-    before = ab.enrich(MBID)
+    before = _enrich(MBID)
     b.clock[0] += access.POSITIVE_TTL
     b.iao.open = lambda request, **kwargs: io.StringIO(json.dumps(
         bad if MBID in request.full_url and request.full_url.endswith(endpoint) else descriptors(request)))
     with net.probe_errors() as errors:
-        assert ab.enrich(MBID) == before
-        assert ab.enrich(OTHER) == before
+        assert _enrich(MBID) == before
+        assert _enrich(OTHER) == before
     assert len(errors) == 1 and not errors[0].outage and not ab.tripped()
     # The malformed endpoint is not stamped as a fresh day-long cache entry.
     assert b.iao._cache[(MBID, endpoint)][1] <= b.clock[0]
     b.clock[0] += 30
     b.iao.open = lambda request, **kwargs: io.StringIO(json.dumps(descriptors(request)))
     with net.probe_errors() as errors:
-        assert ab.enrich(MBID) == before
+        assert _enrich(MBID) == before
     assert not errors and b.iao._cache[(MBID, endpoint)][1] == b.clock[0] + access.POSITIVE_TTL
 
 
@@ -275,12 +279,12 @@ def test_malformed_refresh_retains_last_good_and_recovers_without_blocking_other
 def test_malformed_half_is_pending_but_unrelated_half_is_usable(boundary, bad):
     b = boundary(lambda request: bad if request.full_url.endswith('high-level') else LOWLEVEL)
     with net.probe_errors() as errors:
-        assert ab.enrich(MBID)['bpm'] == 128
-        assert ab.enrich(MBID)['danceability'] is None
+        assert _enrich(MBID)['bpm'] == 128
+        assert _enrich(MBID)['danceability'] is None
     assert len(errors) == 2 and all(not net.provider_outage(error) for error in errors)
     assert len(b.calls) == 2 and len(b.iao._cache) == 1
     b.clock[0] += 30
-    ab.enrich(MBID)
+    _enrich(MBID)
     assert len(b.calls) == 3
 
 
@@ -291,8 +295,8 @@ def test_malformed_low_level_does_not_block_high_level_or_another_recording(boun
         return descriptors(request)
     b = boundary(fetch)
     with net.probe_errors() as errors:
-        feat = ab.enrich(MBID)
-        assert ab.enrich(OTHER)['bpm'] == 128
+        feat = _enrich(MBID)
+        assert _enrich(OTHER)['bpm'] == 128
     assert feat['bpm'] is None and feat['danceability'] == .92
     assert len(errors) == 1 and not net.provider_outage(errors[0])
     assert len(b.calls) == 4
@@ -314,20 +318,20 @@ def test_success_does_not_clear_a_newer_persisted_host_deadline(boundary, store)
 
 def test_stale_successful_halves_remain_useful_and_pending_through_failure(boundary):
     b = boundary()
-    assert ab.enrich(MBID)['danceability'] == .92
+    assert _enrich(MBID)['danceability'] == .92
     b.clock[0] += access.POSITIVE_TTL
 
     def fail(request):
         raise http(503)
     b.iao.open = fail
     with net.probe_errors() as errors:
-        feat = ab.enrich(MBID)
+        feat = _enrich(MBID)
     assert feat['bpm'] == 128 and feat['danceability'] == .92
     assert len(errors) == 2
     b.clock[0] += 30
     b.iao.open = lambda request, **kwargs: io.StringIO(json.dumps(descriptors(request)))
     with net.probe_errors() as errors:
-        assert ab.enrich(MBID)['danceability'] == .92
+        assert _enrich(MBID)['danceability'] == .92
     assert not errors
 
 
@@ -356,7 +360,7 @@ def test_cancellation_propagates_without_retry_or_miss(boundary, failure):
         raise failure
     b = boundary(fetch)
     with net.probe_errors() as errors, pytest.raises(type(failure)):
-        ab.enrich(MBID)
+        _enrich(MBID)
     assert not errors and not b.iao._cache and not b.iao._waits
 
 

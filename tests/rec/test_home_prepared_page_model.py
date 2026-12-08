@@ -58,27 +58,25 @@ def _fail():
 
 def test_card_record_gate_rejects_other_paths_without_calling_mixes_ready():
     assert home_prepared.card_record_gate('/home/other', activity_paused=False,
-        read_only=False, mixes_ready=_fail) is False
+        mixes_ready=_fail) is False
 
 
-def test_card_record_gate_rejects_while_paused_or_read_only_without_calling_mixes_ready():
+def test_card_record_gate_rejects_while_paused_without_calling_mixes_ready():
     assert home_prepared.card_record_gate('/', activity_paused=True,
-        read_only=False, mixes_ready=_fail) is False
-    assert home_prepared.card_record_gate('/', activity_paused=False,
-        read_only=True, mixes_ready=_fail) is False
+        mixes_ready=_fail) is False
 
 
 def test_card_record_gate_defers_to_mixes_ready_only_for_the_root_path():
     assert home_prepared.card_record_gate('/', activity_paused=False,
-        read_only=False, mixes_ready=lambda: True) is True
+        mixes_ready=lambda: True) is True
     assert home_prepared.card_record_gate('/', activity_paused=False,
-        read_only=False, mixes_ready=lambda: False) is False
+        mixes_ready=lambda: False) is False
 
 
 def test_card_record_gate_other_allowed_paths_skip_mixes_ready():
     for path in ('/home/cards', '/home/refresh-cards'):
         assert home_prepared.card_record_gate(path, activity_paused=False,
-            read_only=False, mixes_ready=_fail) is True
+            mixes_ready=_fail) is True
 
 
 def test_polling_schedule_stops_once_live_or_not_waiting_or_vibe_pending():

@@ -162,13 +162,13 @@ def test_setup_offers_local_export_import_without_oauth(store, spotify_clients):
     assert "This can take several days" in body
     assert "Playlist1.json" in body and "YourLibrary.json" in body
     assert 'hx-post="/import/spotify-library"' in body
-    assert 'hx-post="/import/spotify/v2"' in body
+    assert 'hx-post="/import/spotify"' in body
     assert "Client ID" not in body and "/spotify/connect" not in body
 
 
 def test_file_import_adds_history_and_replaces_form_with_report(store, spotify_clients):
     client = _client(store, spotify_clients)
-    response = client.post("/import/spotify/v2", files={
+    response = client.post("/import/spotify", files={
         "file": ("my_spotify_data.zip", _payload(), "application/zip")})
     assert response.status_code == 200
     assert "Spotify import complete" in response.text
@@ -240,7 +240,7 @@ def test_history_import_updates_recent_taste_and_preserves_saved_preferences(sto
     client = spotify_clients(app, base_url='http://127.0.0.1:8123')
 
     # Choosing a file alone is sufficient; no additional permission or certification fields.
-    response = client.post('/import/spotify/v2', files={
+    response = client.post('/import/spotify', files={
         'file': ('history.zip', _payload(), 'application/zip')})
     assert response.status_code == 200 and 'Spotify import complete' in response.text
     assert refreshes == []
@@ -253,7 +253,7 @@ def test_history_import_updates_recent_taste_and_preserves_saved_preferences(sto
     weights = store.rec_model.get_weights(now=now)
     assert weights['genre:techno'] == 1.5
 
-    client.post('/import/spotify/v2', files={'file': ('history.zip', _payload(), 'application/zip')})
+    client.post('/import/spotify', files={'file': ('history.zip', _payload(), 'application/zip')})
     assert client.get('/').status_code == 200
     assert store.history.spotify_history_stats()['events'] == 1
     assert transient.play_facet_leans(store, now) == recent_leans
@@ -331,30 +331,35 @@ def test_select_then_import_saves_actual_results_and_original_failures(store, sp
 
 
 def test_matching_is_background_and_single_use(store, spotify_clients):
+    from yt_playlist.composition.spotify_transfer_composition import commands
+
     iid = store.accounts.upsert_account("main", None, True)
     entered, release = threading.Event(), threading.Event()
     song = _track("yt-song", "Song", "Artist")
 
     class HeldClient(FakeClient):
-        def search(self, query, filter="songs"):
+        def search(self, query, filter="songs", *, ignore_spelling=False):
             entered.set()
             assert release.wait(5)
-            return super().search(query, filter)
+            return super().search(query, filter, ignore_spelling=ignore_spelling)
 
     remote = HeldClient(search_results=[song], catalog={"yt-song": song})
     web = spotify_clients(create_app(store, lambda: {iid: remote}, background_work=False))
     token, _ = _select_library(web)
     data = {"selection_token": token, "identity_id": iid, "playlist_index": "0"}
+    ctx = web.app.state.ctx
     try:
         assert web.post("/import/spotify-library/start", data=data).status_code == 200
         assert entered.wait(2)
-        assert web.app.state.ctx.spotify_import_lock.locked()
+        assert commands(ctx).reports.running
+        assert "spotify_transfer" in ctx.work.active
         assert remote.created == []
         assert web.post("/import/spotify-library/delete-report", follow_redirects=False).status_code == 409
         assert web.post("/import/spotify-library/start", data=data).status_code == 410
     finally:
         release.set()
     assert _wait_for_library_job(web)["status"] == "done"
+    assert not commands(ctx).reports.running
     assert len(remote.created) == 1
 
 

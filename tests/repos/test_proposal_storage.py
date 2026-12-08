@@ -4,7 +4,7 @@ from contextlib import nullcontext
 
 import pytest
 
-from yt_playlist.core import home_offers, home_outputs, listening_outputs
+from yt_playlist.repos import home_offers, home_outputs, listening_outputs
 from yt_playlist.repos import choice_learning_publications as choice_learning_state
 from yt_playlist.repos import recommendation_work
 from yt_playlist.repos import recommendation_requests

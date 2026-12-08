@@ -1,6 +1,6 @@
 """Store local compositions and recording relationships with reversible edits."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 from yt_playlist.repos.worker_settings import save
 
 NAME = 'recording_relationships'

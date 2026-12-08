@@ -77,14 +77,9 @@
   {% set has_notices = show_takeout_nag or actions or show_intro or show_lastfm_nudge or
       show_identities_nudge or show_backend_update or recap or spotify_library_job or show_acoustid_nudge %}
   <div class="home-dashboard"
+       :data-panel="panel"
        :class="{'is-radio': panel === 'radio', 'is-unlocks': panel === 'unlocks'}"
-       x-data="{ panel: '{{ home_default_panel }}', openingPanel: '{{ home_default_panel }}', albumTuningReady: false,
-                 openPanel(p) { this.openingPanel = p; const content = this.$el.closest('.home-dashboard').querySelector('[data-dash=' + p + '] > [hx-trigger=home-area-open]'); if (!content || content.dataset.loaded) this.panel = p; },
-                 go(p) { if (!areaAccessible(p)) p = 'unlocks'; this.openPanel(p); history.replaceState(null, '', '#' + p); window.dispatchEvent(new Event('hashchange')); saveHomePanel(p); },
-                 fromHash() { const destination = homePanel(location.hash.slice(1)); if ([...this.$el.querySelectorAll('[data-dash]')].some(el => el.dataset.dash === destination)) this.openPanel(destination); },
-                 homeAreaLoaded(el, event, area) { if (event.detail.elt !== el) return; finishHomeArea(el, event); if (this.openingPanel !== area) return; if (event.detail.xhr.status === 409) this.go('unlocks'); if (el.dataset.loaded) { this.panel = area; if (area === 'unlocks') refresh(true); } },
-                 moveFocus(event, step) { const tabs = [...event.currentTarget.querySelectorAll('[role=tab]')].filter(tab => tab.getClientRects().length); tabs[(tabs.indexOf(event.target) + step + tabs.length) % tabs.length]?.focus({preventScroll: true}); },
-                 revealTab(event) { const nav = event.currentTarget, tab = event.target.getBoundingClientRect(), view = nav.getBoundingClientRect(), padding = parseFloat(getComputedStyle(nav).scrollPaddingInlineStart) || 0; nav.scrollLeft += Math.min(0, tab.left - view.left - padding) + Math.max(0, tab.right - view.right + padding); } }"
+       x-data="homeDashboard('{{ home_default_panel }}')"
        @hashchange.window="fromHash()"
        @album-tuning-ready.window="albumTuningReady = true"
        x-init="$nextTick(() => fromHash())">
@@ -138,7 +133,7 @@
       {% if area == home_default_panel and area != 'notices' and not home_panel_deferred %}
       {% include '_partials/home_panel.html' %}
       {% else %}
-      <div hx-get="/?panel={{ area }}&amp;fragment=1{% if area == 'radio' and home_radio_launch %}&amp;radio_playlist={{ home_radio_launch|urlencode }}{% endif %}" hx-trigger="home-area-open" hx-swap="innerHTML"
+      <div hx-get="/?panel={{ area }}&amp;fragment=1{% if area == 'radio' and home_radio_launch %}&amp;radio_playlist={{ home_radio_launch|urlencode }}{% endif %}{% if area == 'directions' and home_prepare_attempt %}&amp;prepare_attempt={{ home_prepare_attempt }}{% endif %}" hx-trigger="home-area-open" hx-swap="innerHTML"
            {% if area == 'notices' %}data-refresh-on-open{% endif %}
            {% if area == home_default_panel and not home_panel_deferred %}data-loaded="1"{% endif %}
            {% if area == home_default_panel and home_panel_deferred %}aria-busy="true"{% endif %}
@@ -146,8 +141,8 @@
            @app-page-leaving.window="cancelHomeArea($el)"
            @pagehide.window="cancelHomeArea($el)"
            @pageshow.window="if ($event.persisted && openingPanel === '{{ area }}') loadHomeArea($el)"
-           @htmx:before-swap.camel="refreshHomeForAssetChange($event)"
-           {% if area == 'tv' %}@htmx:after-swap.camel="mountHomeTv($el)"{% endif %}
+           @htmx:before-swap.camel="prepareHomeAreaSwap($el, $event, '{{ area }}')"
+           @htmx:after-swap.camel="settleHomeAreaSwap($el, $event, '{{ area }}')"
            @htmx:after-request.camel="homeAreaLoaded($el, $event, '{{ area }}')">{% if area == home_default_panel %}{% if home_panel_deferred %}{% include '_partials/home_skeleton.html' %}{% else %}{% include '_partials/home_panel.html' %}{% endif %}{% endif %}</div>
       {% endif %}
     </section>

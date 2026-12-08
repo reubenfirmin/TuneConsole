@@ -12,7 +12,7 @@ from tests.store_fixture_support import (
 
 import pytest
 from fastapi.testclient import TestClient
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient
 from tests.web_support import account_client
@@ -245,21 +245,8 @@ def test_prepared_albums_cannot_skip_the_foundation_when_choosing_a_format(store
     assert not onboarding.setup_completed(store)
 
 
-def test_onboard_radio_fragment_ok(store):
-    _synced_thin(store)
-    _, c = _client(store)
-    assert c.get("/home/onboard/radio").status_code == 200
-
-
-def test_onboard_done_dismisses(store):
-    _synced_thin(store)
-    _, c = _client(store)
-    assert c.post("/onboard/done").status_code in (200, 204)
-    assert store.settings.get_setting("onboard_dismissed") == "1"
-
-
 def test_first_mix_polls_until_verified_songs_arrive(store, home_routes_only):
-    from yt_playlist.library.sync import sync_identity
+    from tests.sync_support import sync_identity
     from tests.conftest import _track
 
     fake, c = _client(store)
@@ -305,7 +292,7 @@ def test_first_mix_is_available_while_album_sync_is_blocked(store):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from tests.conftest import _track
-    from yt_playlist.library.sync import sync_all
+    from tests.sync_support import sync_all
 
     _, c = _client(store)
     iid = store.accounts.get_accounts()[0].id
@@ -423,8 +410,6 @@ def test_setup_banner_tracks_import_then_models_across_pages(store):
     assert setup["phase"] == "learn" and not setup["complete"]
     assert setup["total"] == 1 and setup["genres"] == 1
     assert setup["modes"] == 0
-    store.modes.replace_modes([{"mode_id": 1, "label": "House", "families": [["house", 1]],
-        "centroid": np.array([1.0], dtype=np.float32), "size": 5, "rep_keys": []}], [], 1000)
     assert not client.get("/home/onboard/status").json()["setup"]["complete"]
     assert 'id="onboarding-feed"' in client.get("/").text
     from tests.onboarding_support import publish_live_mix_inputs
@@ -483,7 +468,6 @@ def test_live_offer_readiness_agrees_between_home_and_setup_without_modes(store)
     store.settings.set_setting("last_sync_at", "1000")
     reserve = early_journey(store)
     publish_live_mix_inputs(store, fresh_reserve=reserve)
-    assert store.modes.list_modes(active_only=True) == []
 
     # A sparse account already has a usable personal mix on a direct Home visit.
     html = client.get("/").text
@@ -507,7 +491,8 @@ def test_completed_setup_survives_offer_loss_and_a_database_restart(
     from tests.conftest import seed_catalog_track
     from tests.onboarding_support import publish_personal_album, publish_personal_mix
     from unittest.mock import Mock
-    from yt_playlist.core import home_outputs, sqlite_database as store_module
+    from yt_playlist.core import sqlite_database as store_module
+    from yt_playlist.repos import home_outputs
     from yt_playlist.core import migrations
     from yt_playlist.rec import onboarding
 
@@ -682,18 +667,13 @@ def test_imported_likes_and_dismissal_cannot_open_an_empty_home(store):
         assert "arrival-feature" not in html
 
 
-@pytest.mark.parametrize("with_mode", [False, True])
-def test_unusable_prepared_offers_do_not_end_setup(store, with_mode, home_routes_only):
-    import numpy as np
+def test_unusable_prepared_offers_do_not_end_setup(store, home_routes_only):
     from tests.home_fixture_support import publish_menu
     from yt_playlist.rec import onboarding
     from yt_playlist.library import onboarding_upgrade_outputs
 
     _, client = _client(store)
     store.settings.set_setting("last_sync_at", "1000")
-    if with_mode:
-        store.modes.replace_modes([{"mode_id": 1, "label": "House", "families": [],
-            "centroid": np.array([1.0]), "size": 5, "rep_keys": []}], [], 1000)
     publish_menu(store, count=3, tracks_per_card=1, surface='home_tuned')
     assert not onboarding_upgrade_outputs.mixes_ready(store, 1000)
     assert onboarding.initial_setup_pending(store, 1000)

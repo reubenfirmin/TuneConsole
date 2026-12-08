@@ -13,7 +13,7 @@ import logging
 from yt_playlist.core.accounts import client_for
 from yt_playlist.core.action_errors import ActionInputError
 
-from yt_playlist.library import analysis
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.library import ratings
 from yt_playlist.library.executor import (
     MergePlan, add_tracks_to_playlist, apply_result, copy_or_move_playlist,

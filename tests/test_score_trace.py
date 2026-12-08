@@ -3,7 +3,7 @@ import pytest
 
 from yt_playlist.rec import embedding_vectors as embed, rec_params, scoring, surfaces
 from yt_playlist.controllers.taste_experiments import TasteExperiments
-from yt_playlist.library.surface_composition import queries
+from yt_playlist.composition.surface_composition import queries
 from yt_playlist.library.taste_experiment_preview import compare
 from tests import model_support
 from tests.recommendation_support import seed_publication_subjects

@@ -4,7 +4,7 @@ from datetime import datetime
 
 from yt_playlist.core.activity import activity_for
 from yt_playlist.controllers.account_configuration import AccountConfiguration, IdentityMissing, LastIdentity
-from yt_playlist.controllers.enrichment_configuration import EnrichmentConfiguration
+from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
 from yt_playlist.controllers.description_configuration import DescriptionConfiguration
 from yt_playlist.controllers.identity_checks import IdentityChecks
 from urllib.parse import quote
@@ -18,7 +18,7 @@ from yt_playlist.library.takeout import TakeoutFormatError, _ZIP_MEMBER_CAP as T
 from yt_playlist.library.spotify_data import SpotifyDataFormatError, _TOTAL_CAP as SPOTIFY_DATA_UPLOAD_CAP
 from yt_playlist.library.spotify_library import SpotifyLibraryFormatError
 from yt_playlist.controllers.spotify_library import _TOTAL_CAP as SPOTIFY_LIBRARY_UPLOAD_CAP
-from yt_playlist.library.spotify_transfer_composition import commands as transfer_commands
+from yt_playlist.composition.spotify_transfer_composition import commands as transfer_commands
 from yt_playlist.controllers.spotify_transfer import TransferRejected
 from yt_playlist.providers import acoustid, discogs, enrichment, lastfm
 from yt_playlist.rec import album_descriptions
@@ -187,7 +187,7 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         response = await save_secret_form(
             request, lambda key: store.settings.set_setting(acoustid.KEY, key))
         if response.status_code == 204:
-            ctx.local_music.schedule_identification(reset=True)
+            await activity_for(ctx).to_thread(ctx.local_music.schedule_identification, reset=True)
         return response
 
     @router.post('/settings/discogs-token')
@@ -261,7 +261,6 @@ def build(ctx, *, identity_checks=None) -> APIRouter:
         return RedirectResponse(f"/setup?tab=identities&flash={quote(msg)}", status_code=303)
 
     @router.post("/import/spotify")
-    @router.post("/import/spotify/v2")
     async def import_spotify_route(request: Request):
         async with request.form() as form:
             up = form.get("file")

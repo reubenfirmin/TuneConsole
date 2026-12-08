@@ -16,7 +16,7 @@ from tests.store_fixture_support import without_query_timing
 from yt_playlist.core.activity import Activity, check_stopping
 from yt_playlist.core.db_reads import MAX_READERS
 from yt_playlist.rec import account_growth, growth_access
-from yt_playlist.library import vibes_access_composition
+from yt_playlist.composition import vibes_access_composition
 from yt_playlist.web.context import Ctx
 from yt_playlist.web.radio_state import LaunchAdmission
 from yt_playlist.web.database_reads import DatabaseReadMiddleware

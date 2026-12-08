@@ -27,6 +27,9 @@ def test_taste_navigation_replaces_superseded_chart_factories(store, page, reque
         route.fulfill(response=response, body=html)
 
     def chart_script(route):
+        if not any(name in route.request.url for name in ('taste-liked-heatmap.js', 'taste-eclecticism.js')):
+            route.continue_()
+            return
         script_requests.append(route.request.url)
         if 'retained-version' in route.request.url:
             if 'liked-heatmap' in route.request.url:

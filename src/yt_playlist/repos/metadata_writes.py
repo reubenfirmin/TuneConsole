@@ -9,7 +9,7 @@ from yt_playlist.repos import runtime_metadata_choices
 from yt_playlist.repos import recording_metadata
 from yt_playlist.repos import metadata_history
 from yt_playlist.util import genre_catalog
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def selected_source(conn, entry_id, field):

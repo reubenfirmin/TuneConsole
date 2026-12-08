@@ -1,12 +1,13 @@
 """Scheduled grooming consumes choices retained after a completed calculation."""
 import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 from tests.rec.test_recurring_retention import DAY, report  # noqa: F401
 from yt_playlist.core.activity import Activity
-from yt_playlist.core.playback_feedback import drain
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.rec import choice_evidence, recurring_choices, recurring_listening_fit
 from yt_playlist.rec.rec_worker import GROOM_INTERVAL_S, RecWorker
 from yt_playlist.rec.worker_tasks import ServingTasks
@@ -54,6 +55,7 @@ def test_scheduled_pass_consumes_retained_choice_without_event_trigger(report, m
     work = Activity()
     work.coordinator.writer = store
     work.coordinator.clock = lambda: tick[0]
+    work.coordinator._thread = threading.current_thread()
     monkeypatch.setattr(work.coordinator, 'start', lambda: None)
     worker = RecWorker(SimpleNamespace(store=store, work=work, client_provider=dict,
         now_fn=lambda: clock[0] + tick[0], logger=logging.getLogger(__name__)))

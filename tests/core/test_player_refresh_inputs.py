@@ -34,7 +34,7 @@ def test_skip_snapshot_tracks_consumed_event_kinds(player_store, kind):
     with store.read_snapshot() as snapshot:
         snapshot.store.player_events.recent_skips_with_ts(0)
         event(store, kind)
-        assert snapshot.publish(lambda: None) is (kind not in ('track_exit', 'bye'))
+        assert snapshot.publish(lambda: None, validate_inputs=True) is (kind not in ('track_exit', 'bye'))
 
 
 def test_reclassifying_or_deleting_a_consumed_event_invalidates_snapshot(player_store):
@@ -46,10 +46,10 @@ def test_reclassifying_or_deleting_a_consumed_event_invalidates_snapshot(player_
             snapshot.store.player_events.recent_skips_with_ts(0)
             store.conn.execute(sql, (row,))
             store.conn.commit()
-            assert not snapshot.publish(lambda: None)
+            assert not snapshot.publish(lambda: None, validate_inputs=True)
     row = event(store, 'bye')
     with store.read_snapshot() as snapshot:
         snapshot.store.player_events.recent_skips_with_ts(0)
         store.conn.execute('DELETE FROM player_events WHERE id=?', (row,))
         store.conn.commit()
-        assert not snapshot.publish(lambda: None)
+        assert not snapshot.publish(lambda: None, validate_inputs=True)

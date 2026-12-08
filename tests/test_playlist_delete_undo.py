@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.test_playlist_mirroring import MirrorClient, _local, _video
+from tests.test_playlist_mirroring import MirrorClient, _local, _video, settle_mirror
 from yt_playlist.core.playlist_backup_files import PlaylistBackupFiles
 from yt_playlist.library import playlist_undo
 from yt_playlist.library.playlist_deletion import (
@@ -44,7 +44,7 @@ def _mixed(store, tmp_path):
     store.playlists.set_playlist_group(scope, 'Saved group')
     store.playlist_recipes.set_recipe(scope, {'model': 'test', 'facets': {}}, 1)
     provider = MirrorClient()
-    assert store.playlists.reconcile_mirror(playlist, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {account: provider}) == 'confirmed'
     return account, playlist, provider
 
 
@@ -88,7 +88,7 @@ def test_ordinary_delete_undo_restores_song_order_and_exact_choices(store, tmp_p
             assert store.playlists.playlist_provenance(restored.playlist_scope_id)['origin'] == 'tuneconsole'
             assert [track['videoId'] for track in provider.playlists[restored.provider_playlist_id]['tracks']] == [
                 'one', 'two']
-            assert store.playlists.reconcile_mirror(restored.id, clients) == 'confirmed'
+            assert settle_mirror(store.playlists, restored.id, clients) == 'confirmed'
 
 
 def test_mixed_undo_keeps_unpublished_songs_and_remote_additions(store, tmp_path):

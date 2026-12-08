@@ -32,7 +32,7 @@ def apply(store, row):
             _record_window(store, record, data['window'], now)
         return result
     if kind == 'choice_response':
-        from yt_playlist.library.choice_composition import responses
+        from yt_playlist.composition.choice_composition import responses
         result = responses(store).respond(now=now, synchronous=True, **data)
         if result is None:
             raise RuntimeError('Listening response awaits its opportunity')
@@ -98,7 +98,7 @@ def _apply(store, row):
 
 def _album_catalog(store, data):
     from yt_playlist.library.album_catalog import remember_album
-    from yt_playlist.library.album_fetch import is_owned_youtube_album
+    from yt_playlist.util.music_catalog import is_owned_youtube_album
     from yt_playlist.util.duration import parse_duration
     from yt_playlist.util.thumbnails import best_thumb
 

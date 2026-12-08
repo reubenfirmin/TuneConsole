@@ -13,24 +13,8 @@ class PendingCommands:
         self.projection, self.poll_tv, self.groups = projection, poll_tv, groups
         self.execute = execute
 
-    def retirement_pending(self):
-        return getattr(self.store, '_recommendation_retirement_pending', False)
-
     def observations_pending(self):
         return self.store.choice_capture.has_choice_captures()
-
-    def cleanup(self, batch):
-        from yt_playlist.rec import candidate_refresh, recommendation_retirement
-        from yt_playlist.rec.worker_queue import Job
-        pending = self.retirement_pending()
-        if Job.RETENTION in batch:
-            pending |= self.store.recommendations.retirement_pending()
-        if pending or (any(job in batch for job in (Job.FULL, Job.BUNDLES))
-                       and candidate_refresh.check_due(self.store, self.now())):
-            self.stage('recommendation cleanup', recommendation_retirement.drain, self.store, self.now())
-
-    def cleanup_failed(self):
-        self.store._recommendation_retirement_pending = True
 
     def evidence(self, *, should_yield):
         from yt_playlist.rec import choice_evidence
@@ -168,14 +152,13 @@ class MaintenanceCommands:
 
     def choices_due(self):
         """Check retained choices on every scheduled pass, without gating publication."""
-        from yt_playlist.library import recurring_choice_composition
         from yt_playlist.rec import choice_evidence, daily_model_selection
         from yt_playlist.rec import recurring_choices
         now = self.now()
         fit = recurring_choices.publication(self.store)
         return (fit is None or now >= fit['document']['expires_at']
                 or fit['document']['watermark'] != self.store.rec_ledger.evidence().generation()
-                or recurring_choice_composition.listening_changed(self.store, fit['document'], now)
+                or recurring_choices.listening_changed(self.store, fit['document'], now)
                 or choice_evidence.daily_due(self.store, now) or daily_model_selection.due(self.store, now))
 
     def tv_due(self, dirty):
@@ -194,7 +177,7 @@ class CollectionCommands:
         return playlist_gc_retry.next_retry_at(self.store)
 
     def generated(self, full):
-        from yt_playlist.library import playlist_generated
+        from yt_playlist.library import generated_acquisition as playlist_generated
         retry = self.next_retry()
         due = full or retry is not None and retry <= self.now()
         clients = (self.clients() or {}) if due else {}

@@ -3,7 +3,7 @@ import json
 from html.parser import HTMLParser
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library import ratings
 from tests.taste_support import _client
 from tests.derived_rating_support import seed_dislike, seed_like
@@ -115,8 +115,9 @@ def test_unban_survives_retained_ratings_sync_and_restart_then_accepts_new_disli
         ratings.reconcile_pending(store, iid, None)
         ratings.record_observations(store, iid, {'banned': 'DISLIKE'}, source='sync', now=220)
         assert store.tracks.item_rating(iid, 'banned') == originals[iid]
-    # Passive player readouts likewise cannot replace a deliberate local allowance.
-    ratings.record_observations(store, other, {'banned': 'DISLIKE'}, source='action', now=230)
+    # Sync readouts cannot replace a deliberate local allowance; an explicit
+    # TuneConsole UI dislike (source='action') is handled separately below.
+    ratings.record_observations(store, other, {'banned': 'DISLIKE'}, source='sync', now=230)
     assert key not in store.rec_model.disliked_identity_keys()
     store.conn.close()
     store = Store(path)

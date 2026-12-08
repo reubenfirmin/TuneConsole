@@ -5,7 +5,7 @@ from yt_playlist.repos.catalog_query import (
 )
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read
 from yt_playlist.repos.enrichment_sql import pending_coverage
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 _SCOPE = f'WITH scope AS ({recording_library.ENRICHMENT_SQL}) '
 

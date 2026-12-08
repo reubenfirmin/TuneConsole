@@ -11,7 +11,7 @@ from tests.rec.test_summary_maintenance import worker_for, tick
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.library import live_plays, ratings
 from yt_playlist.rec import listening_analytics as analytics, maintenance
-from yt_playlist.core.playback_feedback import drain
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.repos.listening_analytics import ListeningAnalyticsRepo
 from yt_playlist.rec.listening_policy import PLAYER_KINDS
 from yt_playlist.controllers import analytics_preparation
@@ -127,7 +127,7 @@ def test_local_pool_run_starts_calendar_after_ten_year_spotify_import(store, mon
     from types import SimpleNamespace
     from unittest.mock import Mock
     from tests.conftest import FakeClient
-    from yt_playlist.library import discovery_composition
+    from yt_playlist.composition import discovery_composition
     from yt_playlist.rec.rec_worker import RecWorker
     from yt_playlist.web.context import Ctx
 
@@ -145,12 +145,12 @@ def test_local_pool_run_starts_calendar_after_ten_year_spotify_import(store, mon
     worker = RecWorker(ctx)
     monkeypatch.setattr(worker, '_start_loop', lambda: None)
     try:
-        # A scheduled poll held for retirement has not run a pool. Releasing
+        # A scheduled poll held for explicit pause has not run a pool. Releasing
         # that hold must still allow the first empty pass to establish day 0.
-        store._recommendation_retirement_pending = True
+        store.activity_paused = True
         assert worker.work.worker('discovery', worker._discover, started, skip_empty=True)() is None
         assert analytics.build(store, NOW)['discovery_start'] is None
-        store._recommendation_retirement_pending = False
+        store.activity_paused = False
         # Exercise the ordinary worker and its shared execution ledger. A real
         # pool pass with no candidates still establishes this installation's day 0.
         result = worker.work.worker('discovery', worker._discover, started, skip_empty=True)()
@@ -388,16 +388,25 @@ def test_worker_schedules_telemetry_separately_and_throttles_it(store, monkeypat
 def test_conflicting_sources_keep_last_good_and_scans_require_private_reader(store, monkeypatch):
     iid = seed(store)
     assert analytics.build(store, NOW)
-    encoded = store.listening_analytics.encoded()
     original = analytics_preparation.calculate
 
-    def conflict(analytics_port, playlists, settings, player_events, now, **kwargs):
+    def concurrent_tick(analytics_port, playlists, settings, player_events, now, **kwargs):
         assert analytics_port.repository.conn is not store.conn
         result = original(analytics_port, playlists, settings, player_events, now, **kwargs)
         event(store, iid, 'tick', NOW, 10)
         return result
 
-    monkeypatch.setattr(analytics_preparation, 'calculate', conflict)
+    monkeypatch.setattr(analytics_preparation, 'calculate', concurrent_tick)
+    assert analytics.build(store, NOW) is not None
+    encoded = store.listening_analytics.encoded()
+
+    def schema_change(analytics_port, playlists, settings, player_events, now, **kwargs):
+        result = original(analytics_port, playlists, settings, player_events, now, **kwargs)
+        with store.conn:
+            store.conn.execute('CREATE TABLE analytics_schema_guard (value TEXT)')
+        return result
+
+    monkeypatch.setattr(analytics_preparation, 'calculate', schema_change)
     assert analytics.build(store, NOW) is None
     assert store.listening_analytics.encoded() == encoded
     with pytest.raises(RuntimeError, match='private worker snapshot'):

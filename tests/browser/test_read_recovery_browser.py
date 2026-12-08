@@ -15,7 +15,7 @@ from tests.live_server import LiveServer
 from yt_playlist.core.activity import WorkBudgetExceeded, work_budget
 from yt_playlist.core.lock_diagnostics import database_operation
 from yt_playlist.web.app import create_app
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 
 
 @pytest.fixture
@@ -30,6 +30,7 @@ def recovery_app(file_backed_store, monkeypatch):
     state = SimpleNamespace(remaining=2, attempts=[], expired_reads=[], mutations=0, confirmed_mutations=0)
     original = store.collection.collection_artists
     timed_read = ContextVar('timed_read', default=None)
+    active_events = []
     gate = store._analytics_readers
     acquire, release = gate.acquire, gate.release
 
@@ -38,11 +39,16 @@ def recovery_app(file_backed_store, monkeypatch):
         events = timed_read.get()
         if acquired and events is not None:
             events.append('acquired')
+            active_events.append(events)
         return acquired
 
     def release_reader(*args, **kwargs):
         release(*args, **kwargs)
         events = timed_read.get()
+        if events is None and active_events:
+            events = active_events.pop(0)
+        elif events in active_events:
+            active_events.remove(events)
         if events is not None:
             events.append('released')
 

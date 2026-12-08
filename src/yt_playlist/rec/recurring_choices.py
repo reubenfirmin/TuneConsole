@@ -28,6 +28,21 @@ def publication(store):
     return value if isinstance(value, dict) else None
 
 
+def listening_inputs(store, now):
+    return [*store.prepared_content.counters(), store.player_events.latest_id(),
+            store.player_events.steering_revision(now) or 0]
+
+
+def listening_changed(store, previous, now, *, inputs=None):
+    old = previous.get('listening_inputs')
+    inputs = listening_inputs(store, now) if inputs is None else inputs
+    return (old is None or len(old) != len(inputs) or old[:2] != inputs[:2]
+            or old[3] != inputs[3] or old[2] > inputs[2]
+            # An already-recorded exit can become eligible as the replay's
+            # time window advances, without the latest event ID changing.
+            or store.player_events.completion_evidence_added(old[2], previous['at'], now))
+
+
 def context(now, timezone, *, history=(), started_at=None, previous_at=None, axes=None, play_count=None,
             trajectory=()):
     clock = datetime.fromtimestamp(now, zone(timezone))

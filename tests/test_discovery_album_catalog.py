@@ -4,7 +4,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from yt_playlist.library.discovery_composition import catalog
+from yt_playlist.composition.discovery_composition import catalog
 
 
 def test_background_intake_backfills_old_fetches_and_keeps_unavailable_totals_unknown(store, monkeypatch):
@@ -24,7 +24,7 @@ def test_background_intake_backfills_old_fetches_and_keeps_unavailable_totals_un
         None, None, None, 'partial', 1000)
     client = Mock(spec_set=['get_album'])
     client.get_album.side_effect = responses.__getitem__
-    monkeypatch.setattr('yt_playlist.library.discovery_composition.embedding_vectors.build_discovered_content_vectors',
+    monkeypatch.setattr('yt_playlist.composition.discovery_composition.embedding_vectors.build_discovered_content_vectors',
                         Mock())
     command = catalog(SimpleNamespace(store=store, client_provider=lambda: {1: client}, now_fn=lambda: 1000,
                                       logger=Mock()))
@@ -51,7 +51,7 @@ def test_failed_or_empty_catalog_response_is_not_marked_as_retained(store, monke
     store.discovery.upsert_discovered_album('retry', 'Artist', 'Retry album', None, None, 1000)
     client = Mock(spec_set=['get_album'])
     client.get_album.side_effect = [OSError('unavailable'), {}, {'title': 'Retry album', 'trackCount': 11}]
-    monkeypatch.setattr('yt_playlist.library.discovery_composition.embedding_vectors.build_discovered_content_vectors',
+    monkeypatch.setattr('yt_playlist.composition.discovery_composition.embedding_vectors.build_discovered_content_vectors',
                         Mock())
     command = catalog(SimpleNamespace(store=store, client_provider=lambda: {1: client}, now_fn=lambda: 1000,
                                       logger=Mock()))
@@ -83,7 +83,7 @@ def test_failed_albums_do_not_starve_later_album_count_backfill(store, monkeypat
         return {'title': 'Available album', 'trackCount': 12}
 
     client.get_album.side_effect = response
-    monkeypatch.setattr('yt_playlist.library.discovery_composition.embedding_vectors.build_discovered_content_vectors',
+    monkeypatch.setattr('yt_playlist.composition.discovery_composition.embedding_vectors.build_discovered_content_vectors',
                         Mock())
     ctx = SimpleNamespace(store=store, client_provider=lambda: {1: client}, now_fn=lambda: 1000,
                           logger=Mock())

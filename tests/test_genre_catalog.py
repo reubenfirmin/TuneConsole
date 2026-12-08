@@ -20,7 +20,7 @@ def _pristine_current_schema():
 
 @pytest.fixture
 def store(_pristine_current_schema):
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     database = Store(':memory:')
     with closing(database.conn):

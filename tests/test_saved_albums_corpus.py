@@ -2,7 +2,7 @@
 (metadata alone doesn't), fetched incrementally, once per album."""
 import pytest
 
-from yt_playlist.library import sync
+from tests import sync_support as sync
 from yt_playlist.library.album_catalog import remember_album
 from yt_playlist.util.matching import identity_key
 from tests.conftest import FakeClient

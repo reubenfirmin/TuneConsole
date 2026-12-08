@@ -3,8 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import playback_feedback
-from yt_playlist.library import live_plays, player_events
+from yt_playlist.composition import playback_feedback
+from yt_playlist.library import live_plays
+from tests import player_event_support as player_events
 
 
 def setup_listen(store, listen_id='first', *, at=1000, **extra):

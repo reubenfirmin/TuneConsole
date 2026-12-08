@@ -12,9 +12,13 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import threading
 import time
 
 from .activity import check_cancellable_work
+
+_SYNCED_DIRS_LOCK = threading.Lock()
+_SYNCED_DIRS = set()
 
 
 def _try_file_lock(stream, *, exclusive):
@@ -116,6 +120,13 @@ def _info(stream):
 def _stat(path):
     with Path(path).open('rb') as stream:
         return _info(stream)
+
+
+def _current_identity(path):
+    try:
+        return _identity(path.stat())
+    except FileNotFoundError:
+        return False
 
 
 def _exists(path):
@@ -235,6 +246,9 @@ def _sync_directory(path):
             os.close(descriptor)
 
 
+sync_directory = _sync_directory
+
+
 class _PreparedFile:
     """Same-directory bytes prepared before a short guarded publish."""
     def __init__(self, path, pending, expected, durable=False, created_dirs=()):
@@ -247,17 +261,42 @@ class _PreparedFile:
         if self.pending is None:
             raise RuntimeError('Prepared publication has already been consumed')
         with _publication(self.path):
-            identity = _identity(self.path.stat()) if _exists(self.path) else False
+            identity = _current_identity(self.path)
             if self.expected is not None and identity != self.expected:
                 raise FileChanged('Prepared publication observed a replaced source')
             if self.durable:
                 # Only recovery files authorizing an external deletion request
-                # durable publication. Sync only newly created directories and
-                # the target parent, never walking system ancestors to /.
-                for parent in self.created_dirs:
-                    _sync_directory(parent)
+                # durable publication. Sync up to two ancestor directories
+                # (e.g. data-dir parent and data-dir for backups/) once per
+                # directory inode+ctime, without walking system ancestors to /.
+                # Target directory itself is synced after os.replace below.
+                target_dir = self.path.parent.resolve()
+                ancestors = []
+                cursor = target_dir.parent
+                for _ in range(2):
+                    if cursor == cursor.parent:
+                        break
+                    ancestors.append(cursor)
+                    cursor = cursor.parent
+                for directory in reversed(ancestors):
+                    dir_stat = directory.stat()
+                    dir_key = (str(directory), dir_stat.st_dev, dir_stat.st_ino, dir_stat.st_ctime_ns)
+                    with _SYNCED_DIRS_LOCK:
+                        if dir_key in _SYNCED_DIRS:
+                            continue
+                    _sync_directory(directory)
+                    with _SYNCED_DIRS_LOCK:
+                        if len(_SYNCED_DIRS) >= 4096:
+                            _SYNCED_DIRS.clear()
+                        _SYNCED_DIRS.add(dir_key)
+            if os.name == 'nt' and self.lease is not None:
+                self.lease.__exit__(None, None, None)
+                self.lease = None
             os.replace(self.pending, self.path)
             self.pending = None
+            if os.name == 'nt':
+                self.lease = _open_reader(self.path)
+                self.lease.__enter__()
             if self.durable:
                 _sync_directory(self.path.parent)
         # The prepared inode remains leased after rename until this context
@@ -283,16 +322,6 @@ def _write(path, chunks, *, max_bytes, age=None, expected=None, expected_digest=
     path = Path(path)
     if type(max_bytes) is not int or not 0 <= max_bytes <= MAX_BYTES:
         raise ValueError('Invalid managed file byte budget')
-    created_dirs = ()
-    if durable and not path.parent.exists():
-        missing = []
-        cursor = path.parent
-        while not cursor.exists() and cursor.parent != cursor:
-            missing.append(cursor)
-            cursor = cursor.parent
-        if missing:
-            missing.append(cursor)
-            created_dirs = tuple(reversed(missing))
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = None
     try:
@@ -316,7 +345,7 @@ def _write(path, chunks, *, max_bytes, age=None, expected=None, expected_digest=
             if durable:
                 os.fsync(output.fileno())
         os.utime(pending, ns=(modified, modified))
-        result = _PreparedFile(path, pending, expected, durable, created_dirs=created_dirs)
+        result = _PreparedFile(path, pending, expected, durable)
         pending = None
         return result
     finally:
@@ -355,7 +384,7 @@ def read_cache(path, *, max_bytes):
 def prepare(path, content):
     """Prepare a temporary file; the caller chooses when to publish or close."""
     path = Path(path)
-    expected = _identity(path.stat()) if _exists(path) else False
+    expected = _current_identity(path)
     if isinstance(content, bytes):
         chunks = (memoryview(content)[i:i+BLOCK] for i in range(0,len(content),BLOCK))
         return _write(path, chunks, max_bytes=MAX_BYTES, expected=expected)
@@ -444,11 +473,17 @@ def delete(path, *, expected=None, missing_ok=True):
                 unlock = _try_file_lock(stream, exclusive=True)
                 if unlock is None:
                     return False
-                try:
-                    path.unlink()
-                    return True
-                finally:
+                if os.name == 'nt':
                     unlock()
+                else:
+                    try:
+                        path.unlink()
+                        return True
+                    finally:
+                        unlock()
+            if os.name == 'nt':
+                path.unlink()
+                return True
         except FileNotFoundError:
             if not missing_ok:
                 raise

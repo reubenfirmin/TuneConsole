@@ -1,6 +1,7 @@
 """One incomplete YouTube source per resumable catalog-provider pass."""
 import json
 
+from yt_playlist.util.music_catalog import OWNED_RELEASE_PREFIX
 from yt_playlist.repos import artist_credit_storage, catalog_artist_evidence, catalog_grooming, worker_settings
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
 
@@ -71,10 +72,11 @@ def prepare_subject(conn, cursor, *, retained_only=False, year_only=False):
     # YouTube release-native evidence is owned by its exact album browse ID;
     # completed responses without a year also finish this lookup.
     if year_only:
-        missing = [f"(NULLIF(s.album_browse_id,'') IS NOT NULL AND NOT {YEAR_CAPTURED})"]
+        missing = [f"(NULLIF(s.album_browse_id,'') IS NOT NULL "
+                   f"AND s.album_browse_id NOT LIKE '{OWNED_RELEASE_PREFIX}%' AND NOT {YEAR_CAPTURED})"]
     # A complete provider answer settles its remaining gaps. Saved evidence
     # costs no request, so the retained pass still considers those sources.
-    unchecked = '' if year_only or retained_only else 'AND s.metadata_checked_at IS NULL'
+    unchecked = '' if retained_only else 'AND s.metadata_checked_at IS NULL'
     row = conn.execute(f'''SELECT s.id FROM track_sources s
         WHERE s.id>? AND s.source_type='youtube' AND s.effective_available IS NOT 0
           AND ({' OR '.join(missing)}) {unchecked}

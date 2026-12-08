@@ -58,6 +58,14 @@ class RadioCheckpointRepo(Repo):
         with self.conn.atomic():
             return launch_id is None or self._record_launch(launch_id, episode)
 
+    @lookup_read
+    def resolve_track_source(self, recording_id, video_id):
+        row = self.conn.execute('''
+            SELECT id,recording_id FROM track_sources WHERE recording_id=?
+            ORDER BY CASE WHEN video_id=? THEN 0 ELSE 1 END,id LIMIT 1
+        ''', (recording_id, video_id)).fetchone()
+        return dict(row) if row is not None else None
+
     @synchronized
     def upgrade_native_owner(self, owner, playlist_id, *, expected):
         """Upgrade the exact selected native owner inside its checkpoint transaction."""

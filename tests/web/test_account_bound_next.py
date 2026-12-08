@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient
 from tests.playback_feedback_support import paused_recording
 from tests.test_rating_capture import eventually
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes.bridge import _now_playing_snapshot
 
@@ -65,7 +65,7 @@ def test_dislike_dispatches_account_bound_next_without_a_capability_report(file_
 
 @pytest.mark.parametrize('advance_path', ['native-thumb', 'explicit-next'])
 def test_native_dislike_can_advance_without_teaching_a_skip(file_backed_store, monkeypatch, advance_path):
-    from yt_playlist.library.player_events import handle_player_event
+    from tests.player_event_support import handle_player_event
 
     store = file_backed_store
     account = store.accounts.upsert_account('Main', 'main-brand', True)
@@ -91,7 +91,7 @@ def test_native_dislike_can_advance_without_teaching_a_skip(file_backed_store, m
             assert result == {'ok': True, 'recording_id': 1, 'status': 'DISLIKE'}
             eventually(lambda: len(commands) == 1)
             assert commands == [{'type': 'rate', 'action': 'dislike', 'videoId': 'song',
-                                 'likeStatus': 'DISLIKE', 'brandId': 'main-brand', 'skip': True}]
+                                 'likeStatus': 'DISLIKE', 'brandId': 'main-brand', 'playlist': 'PL', 'skip': True}]
             # These independent history frames cannot complete a command or
             # dispatch a fallback Next. A native thumb may advance by itself.
             if advance_path == 'explicit-next':
@@ -146,7 +146,7 @@ def test_dislike_advance_marker_requires_matching_playback_and_intent(file_backe
 
 @pytest.mark.parametrize('failure', ['disconnected', 'rejected'])
 def test_dislike_intent_and_skip_exemption_survive_provider_failure(file_backed_store, failure):
-    from yt_playlist.library.player_events import handle_player_event
+    from tests.player_event_support import handle_player_event
     from yt_playlist.library.rating_actions import attribute
 
     store = file_backed_store
@@ -197,7 +197,7 @@ def test_dislike_intent_and_skip_exemption_survive_provider_failure(file_backed_
             eventually(lambda: not list(store.choice_capture.file.rows(kind='recording_rating')))
             eventually(lambda: len(frames) == 1)
             assert frames[0] == {'type': 'rate', 'action': 'dislike', 'videoId': 'song',
-                                 'likeStatus': 'DISLIKE', 'brandId': 'main-brand', 'skip': True}
+                                 'likeStatus': 'DISLIKE', 'brandId': 'main-brand', 'playlist': 'PL', 'skip': True}
             assert provider.rated == [('song', 'DISLIKE')]
             assert len(store.player_events.player_events_since(0, kind='next')) == 1
             assert ctx.bridge._pending == {}

@@ -1,6 +1,6 @@
 """Permit identified artist redirects supported by retained provider lookups."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 NAME = 'artist_provider_reconciliation'

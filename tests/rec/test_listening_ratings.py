@@ -1,6 +1,6 @@
 """Rating evidence, honest denominators, and variety across qualified readings."""
 from tests.conftest import seed_catalog_track
-from tests.rec.test_listening_editions import NOW, Repo, add, data
+from tests.rec.test_listening_editions import NOW, Repo, add, data, prepare_edition
 from yt_playlist.library import ratings
 from yt_playlist.rec import listening_analytics, listening_editions, listening_insights
 
@@ -134,7 +134,7 @@ def exploring():
 
 def test_another_deeper_artist_cannot_repeat_the_theme_when_likes_offer_new_analysis():
     payload, repo = exploring(), Repo()
-    first = listening_editions.prepare(payload, repo, NOW)
+    first = prepare_edition(payload, repo, NOW)
     assert [s['family'] for s in first['stories']].count('deeper') == 1
     repo.edition = first
     lead = first['stories'][0]
@@ -142,14 +142,14 @@ def test_another_deeper_artist_cannot_repeat_the_theme_when_likes_offer_new_anal
     # Rating evidence arrives while this reading remains held.
     for day in ('2026-10-22', '2026-10-23', '2026-10-24'):
         add(payload, 'rated', 'Other', day, 30, rated=30, liked=21)
-    assert listening_editions.prepare(payload, repo, NOW+3600) == first
-    following = listening_editions.prepare(payload, repo, NOW+21601)
+    assert prepare_edition(payload, repo, NOW+3600) == first
+    following = prepare_edition(payload, repo, NOW+21601)
     assert following['stories'][0]['family'] == 'liked_starts'
     assert any(s['family'] == 'deeper' for s in following['stories'])  # useful support survives cooldown
     repo.edition = following
     repo.views.update({s['id']: NOW+21601 for s in following['stories']})
     repo.views['hero:'+following['stories'][0]['id']] = NOW+21601
-    assert listening_editions.prepare(payload, repo, NOW+86400)['stories'] == following['stories']
+    assert prepare_edition(payload, repo, NOW+86400)['stories'] == following['stories']
 
 
 def test_unchanged_collection_keeps_identity_across_week_boundary():
@@ -199,7 +199,7 @@ def test_reported_sparse_share_and_single_heart_do_not_displace_four_useful_anal
         'recent_subjects': [['artist:Ada', 'ratings:collection', 'format:albums', 'discovery:recent']]}
     for story in listening_insights.candidates(payload):
         repo.views.update({story['id']: NOW, 'hero:'+story['id']: NOW, 'family:'+story['family']: NOW})
-    edition = listening_editions.prepare(payload, repo, NOW+60)
+    edition = prepare_edition(payload, repo, NOW+60)
     assert len(edition['stories']) == 4
     families = {s['family'] for s in edition['stories']}
     assert len(families) == 4
@@ -207,8 +207,8 @@ def test_reported_sparse_share_and_single_heart_do_not_displace_four_useful_anal
     assert families & {'deeper', 'return'}
     assert '2 hearts and 6 skulls' in find(payload, 'rating_collection')['evidence']
     repo.edition = edition
-    assert listening_editions.prepare(payload, repo, NOW+3600) == edition
-    assert listening_editions.prepare(payload, repo, NOW+86400)['stories'] == edition['stories']
+    assert prepare_edition(payload, repo, NOW+3600) == edition
+    assert prepare_edition(payload, repo, NOW+86400)['stories'] == edition['stories']
 
 
 def test_exact_17_of_279_and_one_heart_alone_never_earn_a_feature():
@@ -216,7 +216,7 @@ def test_exact_17_of_279_and_one_heart_alone_never_earn_a_feature():
     add(payload, 'song', 'Artist', '2026-10-23', 279, rated=17, liked=7)
     add(payload, 'glory', 'Laika', '2026-10-24', 0, hearts=1)
     assert listening_insights.candidates(payload) == []
-    assert not listening_editions.prepare(payload, Repo(), NOW)['available']
+    assert not prepare_edition(payload, Repo(), NOW)['available']
 
 
 def test_slow_earned_heart_requires_several_distinct_earlier_listening_days():
@@ -257,14 +257,14 @@ def test_slow_heart_refreshes_an_existing_held_card_without_changing_its_identit
     for day in ('2024-04-28', '2024-04-30', '2025-03-27'):
         add(payload, 'flott flyt', 'Diskjokke', day)
     add(payload, 'flott flyt', 'Diskjokke', '2026-10-24', hearts=1)
-    first = listening_editions.prepare(payload, repo, NOW)
+    first = prepare_edition(payload, repo, NOW)
     assert len(first['stories']) == 1
     old = {**first['stories'][0], 'title': 'Flott Flyt. A slow-earned heart.',
            'since': '2026-10-11', 'timeline': [{**first['stories'][0]['timeline'][0],
                                             'counts': {'2026-10-24': 1}}]}
     old.pop('decision_day')
     repo.edition = {**first, 'version': listening_editions.VERSION-1, 'stories': [old]}
-    refreshed = listening_editions.prepare(payload, repo, NOW+60)
+    refreshed = prepare_edition(payload, repo, NOW+60)
     assert refreshed['id'] == first['id']
     assert refreshed['version'] == listening_editions.VERSION
     assert refreshed['stories'] == first['stories']
@@ -300,15 +300,15 @@ def test_rating_story_song_details_reconcile_with_confirmed_actions_and_daily_to
     ratings.record_observations(store, iid, {'nativevid': 'LIKE'}, source='action', now=NOW-10)
     payload = listening_analytics.build(store, NOW+3)
     story = find(payload, 'rating_actions')
-    assert story['rating_counts'] == {'hearts': 8, 'skulls': 8, 'clears': 0, 'skips': 0}
-    assert story['evidence'] == '16 ratings and 0 skips over the past two weeks.'
-    assert story['rating_track_count'] == 8
+    assert story['rating_counts'] == {'hearts': 9, 'skulls': 8, 'clears': 0, 'skips': 0}
+    assert story['evidence'] == '17 ratings and 0 skips over the past two weeks.'
+    assert story['rating_track_count'] == 9
     assert len(story['rating_tracks']) == 6
-    assert story['rating_other_counts'] == {'hearts': 2, 'skulls': 2, 'clears': 0, 'skips': 0}
+    assert story['rating_other_counts'] == {'hearts': 3, 'skulls': 3, 'clears': 0, 'skips': 0}
     for kind, total in story['rating_counts'].items():
         assert sum(row[kind] for row in story['rating_days']) == total
         assert sum(row[kind] for row in story['rating_tracks']) + story['rating_other_counts'][kind] == total
-    assert all(row['name'].startswith('Song ') and row['video_id'].startswith('actionvid')
+    assert all(row['video_id'].startswith('actionvid') or row['video_id'] == 'nativevid'
                for row in story['rating_tracks'])
     assert story['rating_tracks'][0]['last_day'] == '2026-10-24'
 

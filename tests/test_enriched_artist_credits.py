@@ -1,8 +1,9 @@
 """Provider artist entities retain provenance and enrich normalized catalog credits."""
 import pytest
 
-from yt_playlist.providers import artist_credits, musicbrainz, lastfm, discogs, deezer
+from yt_playlist.providers import musicbrainz, lastfm, discogs, deezer
 from yt_playlist.providers.waterfall import TrackSink
+from yt_playlist.util import artist_credits
 
 
 @pytest.fixture(params=['native', 'runtime'])

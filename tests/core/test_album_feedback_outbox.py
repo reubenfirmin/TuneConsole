@@ -15,12 +15,12 @@ from tests.core.test_collection_owner_writes import (
 )
 from tests.core.test_predecessor_writes import consumer_installed as installed
 from tests.store_fixture_support import native_sql_calls, without_query_timing
-from yt_playlist.core import schema_inspection
+from yt_playlist.repos import schema_inspection
 from yt_playlist.repos import album_feedback_outbox as outbox
 from yt_playlist.repos import album_feedback_storage
 from yt_playlist.core.activity import Activity, WorkBudgetExceeded, WorkClosing, cancellable_work
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import album_feedback, group_roots
 from yt_playlist.rec.rec_worker import RecWorker
 

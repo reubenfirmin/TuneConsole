@@ -169,7 +169,7 @@ def _num(d, key):
 
 def _read(mbid):
     """Read endpoints independently so partial failures retain the successful half."""
-    from yt_playlist.controllers.provider_acquisition import acousticbrainz_read
+    from yt_playlist.providers.provider_acquisition import acousticbrainz_read
     return acousticbrainz_read(mbid, _read_endpoint, _record_failure, logger)
 
 
@@ -203,10 +203,5 @@ def _features(low, high):
         else:
             feat[name] = _num(value, parts[-1])
     return feat
-
-
-def enrich(mbid):
-    """Compatibility projection; probe() additionally preserves source observations."""
-    return _features(*_read(mbid))
 
 

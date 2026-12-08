@@ -3,7 +3,7 @@ control on its cold items (which carry a key); the other proto cards are unaffec
 import numpy as np
 import pytest
 
-from yt_playlist.rec import home_cards, mode_surfaces as ms
+from yt_playlist.rec import home_cards, mode_inputs as ms
 from tests.conftest import FakeClient
 from tests.home_fixture_support import (
     home_control_routes, home_routes_only, publish_cards, service, without_metadata_providers,
@@ -31,16 +31,11 @@ def _client(store):
 def test_fresh_cold_item_is_offered_without_per_track_controls(store):
     # The Fresh mix exposes its tracks as a playable selection. Seed enough
     # cold recordings for the card to render and retain their identities.
-    store.modes.replace_modes([
-        {"mode_id": 1, "label": "a", "families": [["house", 1]],
-         "centroid": np.array([1.0, 0.0], dtype=np.float32), "size": 80, "rep_keys": []},
-    ], retired_ids=[], now=1000.0)
     cold = [{"key": f"cold|{i}", "video_id": f"v{i}", "title": f"Cold Song {i}",
              "artist": f"Cold Artist {i}", "album": "", "thumbnail": None,
              "plays": 0, "reason": "New", "lane": "cold", "genre": "House"} for i in range(6)]
-    payload = {"1": {surf: (cold if surf == "fresh" else []) for surf in ms.CARD_SURFACES}}
     seed_publication_subjects(store, cold, discoveries=[item['key'] for item in cold])
-    publish_bundles(store, payload, 1000.0, fresh=cold)
+    publish_bundles(store, {'all': {'fresh': cold}}, 1000.0, fresh=cold)
     # Render a real assembled fresh menu. Repeated worker menu preparation is
     # below this HTTP-control boundary and has its own preparation owners.
     result = service(store).cards(home_cards.CardsRequest(1000, record=False))

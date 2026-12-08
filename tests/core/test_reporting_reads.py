@@ -2,7 +2,7 @@
 import sqlite3
 from contextlib import closing
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_report_reads_commits_between_queries_without_opening_a_transaction(file_backed_store, monkeypatch):

@@ -11,7 +11,7 @@ import uvicorn
 from tests.browser_fixtures import _free_port
 from tests.live_server import LiveServer
 from tests.conftest import FakeClient
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.web.app import create_app
 from yt_playlist.web import app as app_module
 
@@ -61,13 +61,13 @@ def test_history_cleanup_with_available_cards_keeps_library_quiet_and_writable(n
 
 def test_cleanup_pending_after_recovery_does_not_keep_the_frontend_paused(notice_app, store, page):
     url, _ = notice_app
-    store._recommendation_retirement_pending = True
+    store.activity_paused = True
     store._evidence_recovery_pending = True
     page.goto(url + '/playlists')
     banner = page.locator('#storage-maintenance')
     expect(banner).to_have_text('Optimizing app storage; some recommendations are temporarily unavailable.')
     page.wait_for_function('document.documentElement.dataset.libraryWritesPaused === "true"')
-    store._recommendation_retirement_pending = False
+    store.activity_paused = False
     # The existing page must recover while cleanup still awaits another worker
     # turn. Clearing pending intent or restarting the frontend is unnecessary.
     expect(banner).to_be_hidden()
@@ -107,7 +107,7 @@ def test_single_line_notice_with_sidebar_and_without_polling(
         record_property('notice_delivered_polls', polls)
         return state
 
-    store._recommendation_retirement_pending = True
+    store.activity_paused = True
     page.set_viewport_size({'width': width, 'height': 900})
     # Advance only the polling schedule. Every poll still reaches the real
     # server; production animation and status rendering remain enabled.
@@ -149,7 +149,7 @@ def test_single_line_notice_with_sidebar_and_without_polling(
     assert page.request.post(url + '/sync').status == 503
 
     if width == 1536:
-        store._recommendation_retirement_pending = False
+        store.activity_paused = False
         store._evidence_recovery_pending = True
         store._evidence_recovery_failed = True
         assert poll()['warning']
@@ -158,7 +158,7 @@ def test_single_line_notice_with_sidebar_and_without_polling(
         store._evidence_recovery_failed = False
 
     store._evidence_recovery_pending = False
-    store._recommendation_retirement_pending = False
+    store.activity_paused = False
     preparing = True
     monkeypatch.setattr(type(ctx.enrich_worker), 'busy', property(lambda _: preparing))
     assert not poll()['active']

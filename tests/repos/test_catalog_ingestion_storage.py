@@ -2,7 +2,7 @@
 import pytest
 
 from yt_playlist.core.migrations import regular
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def ingest(store):

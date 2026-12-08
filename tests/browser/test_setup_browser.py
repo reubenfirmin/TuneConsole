@@ -13,9 +13,9 @@ from playwright.sync_api import expect
 from tests.live_server import LiveServer
 from tests.web.test_history_import_jobs import REPORT
 from tests.web.test_setup_identities import CheckedClient
-from yt_playlist.core.runtime import Runtime
+from yt_playlist.composition.runtime import Runtime
 from yt_playlist.library import takeout
-from yt_playlist.library.spotify_transfer_composition import reports
+from yt_playlist.composition.spotify_transfer_composition import reports
 from yt_playlist.web.app import create_app
 
 pytestmark = pytest.mark.browser
@@ -78,7 +78,7 @@ def live_identity_setup(store, tmp_path, monkeypatch):
     store.settings.set_setting("last_sync_at", "1.0")
     runtime = Runtime(store, tmp_path / "config.toml")
     clients = {"main": CheckedClient("Main account"), "Brand": CheckedClient("My brand", handle="@mybrand")}
-    monkeypatch.setattr("yt_playlist.core.runtime.build_client", lambda cfg, bridge: clients[cfg.label])
+    monkeypatch.setattr("yt_playlist.composition.runtime.build_client", lambda cfg, bridge: clients[cfg.label])
     runtime.apply_setup([{"label": "main", "credential_ref": "browser.json", "is_master": True}])
     app = create_app(store, runtime.clients, now_fn=lambda: 1.0, setup=runtime)
     with _live_server(app) as base:
@@ -226,7 +226,8 @@ def test_spotify_transfer_status_keeps_previous_import_date(live_identity_setup,
     account = t.store.accounts.get_accounts()[0]
     transfer = reports(t.ctx)
     summary = page.locator('#setup-import-summary')
-    with transfer.lock:
+    transfer.running = True
+    try:
         transfer.save({
             'account_id': account.id, 'status': 'running', 'phase': 'import', 'playlists_found': 3,
             'track_entries': 82, 'albums_found': 2, 'estimate_label': 'about 5 minutes',
@@ -239,6 +240,8 @@ def test_spotify_transfer_status_keeps_previous_import_date(live_identity_setup,
             'Spotify library import is running in the background.')
         page.screenshot(path=str(Path(request.config.getoption('output')) /
                                  'setup-spotify-prior-and-running.png'))
+    finally:
+        transfer.running = False
 
     for job, role, action in (
         ({'status': 'done', 'report': {}}, 'link', 'View latest Spotify import report'),

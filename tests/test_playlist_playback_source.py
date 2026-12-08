@@ -111,7 +111,7 @@ const fetch = async path => {
   if (!body) throw Error('Unexpected request ' + path);
   return {ok: true, json: async () => body};
 };
-const context = vm.createContext({window, document, fetch, URL, URLSearchParams,
+const context = vm.createContext({window, document, fetch, URL, URLSearchParams, CustomEvent,
   AbortSignal, AbortController, performance, setTimeout, clearTimeout, console, crypto});
 vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
 const source = {async start(entry) {starts.push(entry.source);}, async stop() {},

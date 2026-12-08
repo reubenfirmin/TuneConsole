@@ -21,7 +21,7 @@ EXT = Path(__file__).resolve().parents[1] / "extension"
     "closed_return_tab", "superseded", "late_player", "missing_receiver", "pending_reply",
     "manual_switch_during_retry", "closed_youtube", "new_tab", "paused_before_wait",
     "old_play_before_wait", "stalled_before_wait", "unverified_before_wait", "wrong_queue_before_wait",
-    "continuation_silent", "continuation_playing", "continuation_supersedes_launch", "radio_recovery_silent",
+    "continuation_silent", "continuation_playing", "continuation_supersedes_launch",
     "foreground_native_song", "foreground_native_playlist", "foreground_heartbeat_song", "foreground_heartbeat_playlist",
     "foreground_native_redirect_song", "foreground_heartbeat_redirect_song",
     "native_song_before_wait", "native_playlist_before_wait",
@@ -34,9 +34,8 @@ def test_rescue_restores_tuneconsole_without_overriding_user_navigation(scenario
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const scenario = process.argv[1];
-const radioRecovery = scenario === 'radio_recovery_silent' ? {playlist: 'PLREQUESTED', videoId: 'song'} : null;
 const continuation = scenario.startsWith('continuation_');
-const staysInBackground = continuation || !!radioRecovery;
+const staysInBackground = continuation;
 const foregroundSignal = scenario.startsWith('foreground_');
 const nativeBeforeWait = scenario.startsWith('native_');
 const songOnly = scenario.includes('_song');
@@ -64,7 +63,7 @@ const activeTab = () => [...tabs.values()].find(t => t.active && t.windowId === 
 const play = () => {
   tabs.get(2).audible = true;
   onMessage({type: 'play', paused: false, videoId: 'requested', playlist: 'PLREQUESTED',
-    metadataVerified: true}, {tab: tabs.get(2)});
+    metadataVerified: true}, {tab: tabs.get(2), url: tabs.get(2).url});
 };
 const context = vm.createContext({
   URL, console: { log() {}, warn() {} },
@@ -118,7 +117,6 @@ const context = vm.createContext({
       onRemoved: event(),
     },
     scripting: { executeScript: async details => {
-      if (radioRecovery && details.args?.[0] === radioRecovery) return [{result: true}];
       injections.push(details);
     } },
     storage: { session: { get: async () => ({}) } },
@@ -161,7 +159,7 @@ const signalPlayback = async (overrides = {}) => {
     await playback.navigate('https://music.youtube.com/watch?v=previous&list=PLREQUESTED');
     await advance(100);
   }
-  await playback.navigate(target, null, radioRecovery, continuation, false, playbackId);
+  await playback.navigate(target, null, continuation, false, playbackId);
   assert.equal(tabs.get(2).url, dispatchedTarget);
   injections.length = 0; // The pre-navigation beforeunload guard is separate from sensor repair.
   if (scenario === "app_before_nudge") activate(1);

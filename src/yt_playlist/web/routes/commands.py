@@ -5,7 +5,6 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from yt_playlist.core.command_contract import CommandDefinition, TriggerKind, TRIGGERS, TRIGGER_HELP
-from yt_playlist.repos.commands import CommandsRepo
 
 
 class Track(BaseModel):
@@ -89,7 +88,7 @@ def build(ctx):
             if context.keys() & {'id', 'kind', 'timestamp', 'recording_id', 'video_id', 'local_id'}:
                 raise ValueError('Event context cannot replace the event identity or selected track')
             if request.playlist_id is not None:
-                playlist = CommandsRepo(ctx.store).playlist(request.playlist_id)
+                playlist = commands.playlist(request.playlist_id)
                 if playlist is None:
                     raise ValueError('Playlist no longer exists')
                 context['playlist'] = playlist

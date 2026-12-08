@@ -4,13 +4,15 @@ import pytest
 
 from tests.conftest import seed_catalog_track
 from tests.group_support import publish_keyed
-from yt_playlist.library import listening_composition as layers
-from yt_playlist.rec import embedding_vectors, rec_params, taste_viz
+from yt_playlist.composition import listening_composition as layers, taste_reading_composition
+from yt_playlist.rec import embedding_vectors, rec_params
 
 
-@pytest.mark.parametrize('consumer', [
-    layers.now_mode_mix, layers.session_mode_mix, layers.evidence_coverage, taste_viz.mode_layers,
-])
+def _mode_layers(store, now):
+    return taste_reading_composition.read(store, 'mode_layers', now)
+
+
+@pytest.mark.parametrize('consumer', [_mode_layers])
 @pytest.mark.parametrize('quiet', [False, True])
 def test_recent_layers_read_and_decode_only_window_keys_once(store, monkeypatch, consumer, quiet):
     monkeypatch.setenv('TZ', 'UTC')
@@ -34,16 +36,13 @@ def test_recent_layers_read_and_decode_only_window_keys_once(store, monkeypatch,
     track_keys = dict.fromkeys((key, video) for key, video, _ in old + imported + live)
     for key, video in track_keys:
         seed_catalog_track(store, key, video, 'Artist', video_id=video)
-    observed = consumer is taste_viz.mode_layers
+    observed = consumer is _mode_layers
     if observed:
         publish_keyed(store, [('Jazz', [key for key, _video in track_keys], .5)])
     rec_params.set_param(store, 'now_min_events', 2)
     store.rec_model.replace_rec_content_vectors([
         (key, np.array([1., 0.], dtype=np.float32).tobytes())
         for key, _video in track_keys])
-    store.modes.replace_modes([{'mode_id': 1, 'label': 'A', 'families': [['house', 1]],
-        'centroid': np.array([1., 0.], dtype=np.float32), 'size': len(track_keys), 'rep_keys': []}],
-        retired_ids=[], now=now)
     history = {'play_events_since': [], 'listening_window_plays': []}
     generations, decoded = [], []
     generation = store.rec_model.content_generation

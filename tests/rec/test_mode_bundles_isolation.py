@@ -12,9 +12,10 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.activity import Activity
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
-from yt_playlist.rec import candidate_refresh, embedding_vectors as embed, mode_inputs, mode_surfaces, surfaces, vibe_pools
+from yt_playlist.composition import mode_composition
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import candidate_refresh, embedding_vectors as embed, mode_inputs, surfaces, vibe_pools, mode_inputs as mode_surfaces
 from tests import model_support
 from tests.group_support import publish_keyed
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
@@ -112,9 +113,6 @@ def _seed_model(store):
         'title': 'Song', 'artist': 'Artist', 'genre': 'House'}])
     model_support.build_content_model(store)
     keys, vectors, _ = embed.load_content_vectors(store)
-    store.modes.replace_modes([{"mode_id": 1, "label": "House", "families": [["house", 1]],
-        "centroid": vectors[0], "size": 1, "rep_keys": keys,
-        "space": embed.content_space_id(store)}], retired_ids=[], now=1)
     store._isolation_group, = set(publish_keyed(store, [('House', keys, .8)]).values())
     return keys
 
@@ -136,8 +134,6 @@ def _seed(store):
 def _assert_content_inputs(store, original):
     assert embed.content_space_id(store) == embed.content_space_id(original)
     assert store.rec_model.get_rec_content_vectors() == original.rec_model.get_rec_content_vectors()
-    assert list(map(tuple, store.conn.execute("SELECT * FROM legacy_mode_payloads ORDER BY mode_id"))) == list(
-        map(tuple, original.conn.execute("SELECT * FROM legacy_mode_payloads ORDER BY mode_id")))
 
 
 def _saved(store):
@@ -206,12 +202,12 @@ def test_mutation_during_calculation_finishes_and_serving_applies_current_exclus
         return result
 
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", mutate)
-    result = mode_surfaces.prepare_bundles(store, 100)
+    result = mode_composition.prepare_bundles(store, 100)
     assert result is not None and result['all']['explore']
     assert store.recommendations.heads() != store._isolation_saved_heads
     assert 'song|artist' in home_exclusions(store, {'song|artist'}, 100)
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", calculate)
-    assert mode_surfaces.prepare_bundles(store, 100) is not None
+    assert mode_composition.prepare_bundles(store, 100) is not None
     # The ranked pool can retain a disliked recording; current serving filters
     # still reject it, as the current group Home path tests independently.
     assert any(row['key'] == 'song|artist' for row in store.recommendations.page('home', 'all', 'explore'))
@@ -229,7 +225,7 @@ def test_bundle_failure_rolls_back_both_surfaces(database):
         store.conn.execute("CREATE TEMP TRIGGER reject_fresh BEFORE UPDATE OF selected ON main.recommendation_generation_surfaces "
             "WHEN NEW.selected=1 AND NEW.surface='fresh' BEGIN SELECT RAISE(ABORT,'rejected bundles'); END")
     with pytest.raises(sqlite3.IntegrityError, match="rejected bundles"):
-        mode_surfaces.prepare_bundles(store, 100)
+        mode_composition.prepare_bundles(store, 100)
     _saved(store)
     # Neither surface may expose the failed build until publication commits.
     assert [tuple(row) for row in store.conn.execute(
@@ -239,7 +235,7 @@ def test_bundle_failure_rolls_back_both_surfaces(database):
 
 
 def test_build_publishes_ranked_pools_without_policy_identity(database):
-    payload = mode_surfaces.prepare_bundles(database, 100)
+    payload = mode_composition.prepare_bundles(database, 100)
     assert payload['all']['explore']
     assert all('pool_policy' not in track for track in payload['all']['explore'])
     columns = {row['name'] for row in database.conn.execute('PRAGMA table_info(recommendation_generations)')}
@@ -253,40 +249,41 @@ def test_bundle_publication_finishes_despite_home_views_during_calculation_and_s
         result = calculate(reader, now)
         database.settings.set_setting("last-library-sync", str(now))
         database.rec_ledger.bump_card_view('cards', now)
-        database.modes.log_impressions(1, [('wheelhouse', 1)], now)
         return result
 
     stage = database.recommendations.stage
     def view_while_staging(*args, **kwargs):
         database.rec_ledger.bump_card_view('cards', 101)
-        database.modes.log_impressions(2, [('explore', 1)], 101)
         return stage(*args, **kwargs)
 
     monkeypatch.setattr(database.recommendations, 'stage', view_while_staging)
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", write_unrelated)
-    assert mode_surfaces.prepare_bundles(database, 100) is not None
+    assert mode_composition.prepare_bundles(database, 100) is not None
     assert database.recommendations.heads() != database._isolation_saved_heads
     assert database.recommendations.head('home')['id']
-    assert database.modes.impression_counts() == {1: 2}
     assert candidate_refresh.due(database, 101)
 
 
 def test_radio_and_trend_updates_do_not_discard_ranked_pools(database, monkeypatch):
+    import json
+
     account = database.accounts.upsert_account('Radio', None, True)
+    playlist_id = database.playlists.create_device_playlist(
+        'Radio', [], account_id=account, generated=True, allow_empty=True)
     calculate = mode_inputs._calculate_bundles
 
     def update_playback(reader, now):
         result = calculate(reader, now)
-        from yt_playlist.repos import radio_storage
-        with database.conn:
-            radio_storage.save(database.conn, {'version': 2, 'episode_id': 'unrelated-radio',
-                'identity': account, 'phase': 'playing', 'position': 2, 'tracks': []},
-                expected=None, now=now)
+        database.radio_checkpoints.save(json.dumps({
+            'version': 2, 'episode_id': 'unrelated-radio',
+            'identity': None, 'app_owned': True, 'local_id': playlist_id,
+            'phase': 'playing', 'position': 2, 'tracks': [],
+        }), expected=None)
         database.rec_proposals.put_proposals("trend_rollups", {"updated": now}, now)
         return result
 
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", update_playback)
-    assert mode_surfaces.prepare_bundles(database, 100) is not None
+    assert mode_composition.prepare_bundles(database, 100) is not None
     assert database.recommendations.pool('home', 'all', 'explore') is not None
     assert database.rec_proposals.get_proposals("trend_rollups") == {"updated": 100}
 
@@ -301,7 +298,7 @@ def test_changed_home_genres_leave_captured_pools_intact_and_next_round_due(data
         return result
 
     monkeypatch.setattr(mode_inputs, "_calculate_bundles", change_preferences)
-    assert mode_surfaces.prepare_bundles(database, 100) is not None
+    assert mode_composition.prepare_bundles(database, 100) is not None
     assert database.recommendations.heads() != database._isolation_saved_heads
     assert candidate_refresh.due(database, 101)
 
@@ -321,7 +318,7 @@ def test_missing_pools_publish_during_reenrichment_and_import(database, monkeypa
         return result
 
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', enrich_and_import)
-    result = mode_surfaces.prepare_bundles(database, 100)
+    result = mode_composition.prepare_bundles(database, 100)
     assert result is not None
     assert result['all']['explore']
     assert [row['key'] for row in database.recommendations.candidate_page(
@@ -339,6 +336,6 @@ def test_replacing_model_during_ranking_keeps_the_captured_publication(database,
         return result
 
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', replace_model)
-    assert mode_surfaces.prepare_bundles(database, 100) is not None
+    assert mode_composition.prepare_bundles(database, 100) is not None
     assert database.recommendations.heads() != database._isolation_saved_heads
     assert database.recommendations.pool('home', 'all', 'explore')

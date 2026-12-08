@@ -8,10 +8,10 @@ import pytest
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
 from tests.web_consumer_support import install_routes, route_schema, route_store
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library import executor, playlist_undo, playlist_backups
 from yt_playlist.library.undo_conflicts import playlist_state
-from yt_playlist.library.sync import refresh_playlist
+from tests.sync_support import refresh_playlist
 from yt_playlist.util.action_kinds import APPLY_MERGE, COPY_PLAYLIST, UNDO
 
 
@@ -351,7 +351,7 @@ def test_partial_recovery_remains_visible_and_retryable_after_action_log_reload(
     client = RecoveryClient({"SOURCE": ["a", "b"]})
     iid, aid = _deleted(store, client)
     client.reject_add = True
-    web = TestClient(create_app(store, lambda: {iid: client}), base_url="http://127.0.0.1")
+    web = TestClient(create_app(store, lambda: {iid: client}, now_fn=lambda: 3), base_url="http://127.0.0.1")
     response = web.post(f"/undo/{aid}")
     assert response.status_code == 200
     assert "Undo incomplete" in response.text
@@ -384,7 +384,7 @@ def test_action_log_hides_native_recovery_diagnostic_and_resumes_saved_progress(
         raise RuntimeError(diagnostic)
 
     monkeypatch.setattr(playlist_undo, '_restore_saved_backup', failed_refresh)
-    with TestClient(create_app(store, lambda: {iid: provider}), base_url='http://127.0.0.1') as web:
+    with TestClient(create_app(store, lambda: {iid: provider}, now_fn=lambda: 3), base_url='http://127.0.0.1') as web:
         response = web.post(f'/undo/{aid}', follow_redirects=False)
         assert response.status_code == 303
         assert 'flasherr' not in response.headers['location']
@@ -417,7 +417,7 @@ def test_action_log_retains_human_conflict_without_displaying_diagnostics(store)
     provider = RecoveryClient({'COPY': ['a', 'b']})
     iid, aid = _copy(store, provider)
     provider._tracks['COPY'].append(_track('later', 'Later', 'Artist'))
-    with TestClient(create_app(store, lambda: {iid: provider}), base_url='http://127.0.0.1') as web:
+    with TestClient(create_app(store, lambda: {iid: provider}, now_fn=lambda: 3), base_url='http://127.0.0.1') as web:
         response = web.post(f'/undo/{aid}')
         assert response.status_code == 200
         assert 'created playlist has changed' in response.text

@@ -18,9 +18,9 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core import collection_recovery as recovery
 from yt_playlist.controllers.collection_retention import CollectionCollector
-from yt_playlist.core import activity, fao
+from yt_playlist.core import activity, fao, work_budget
 from yt_playlist.core.activity import Activity, WorkBudgetExceeded
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def finish(store, limit=2000):
@@ -239,7 +239,7 @@ def test_sql_deadline_interrupts_owner_scan_and_preserves_its_batch(
         return interrupted
 
     with monkeypatch.context() as deadline:
-        deadline.setattr(activity, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        deadline.setattr(work_budget, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
         store.conn.set_trace_callback(trace)
         store.conn.set_progress_handler(progress, 1000)
         try:
@@ -260,7 +260,8 @@ def test_sql_deadline_interrupts_owner_scan_and_preserves_its_batch(
 
 
 def test_worker_continues_local_batches_without_clients(file_backed_store, monkeypatch):
-    from yt_playlist.library import playlist_generated
+    from yt_playlist.composition.worker_composition import collection_commands
+    from yt_playlist.library import generated_acquisition as playlist_generated
     from yt_playlist.rec import discover, rec_worker
 
     store = file_backed_store
@@ -278,24 +279,13 @@ def test_worker_continues_local_batches_without_clients(file_backed_store, monke
     before = store.playlists.device_playlist(mirrored)
     orphaned = [Path(recovery.publish(store.conn, 'playlist-recipe', f'orphan-{i}', {'value': i})[0])
                 for i in range(3)]
-    clock, waits, batches, discoveries, generated_batches = [0], [], [], [], []
+    clock, batches, discoveries, generated_batches = [0], [], [], []
     maintain = store.retention.collections.maintain
     generated = playlist_generated.gc_generated_playlists
 
     def collect():
         batches.append(clock[0])
         return maintain()
-
-    class Stop:
-        def wait(self, seconds):
-            waits.append(seconds)
-            clock[0] += seconds
-            store.settings.set_setting('between local batches', str(clock[0]))
-            assert len(batches) < 20, 'Local collection did not finish'
-            return len(batches) > 1 and not store.retention.collection_recovery_pending()
-
-        def is_set(self):
-            return False
 
     def collect_generated(store, clients, now, **kwargs):
         assert clients == {}
@@ -304,18 +294,25 @@ def test_worker_continues_local_batches_without_clients(file_backed_store, monke
         return result
 
     monkeypatch.setattr(store.retention.collections, 'maintain', collect)
-    monkeypatch.setattr(rec_worker, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(playlist_generated, 'gc_generated_playlists', collect_generated)
     monkeypatch.setattr(discover, 'gc_discovery', lambda ctx, now: discoveries.append(now) or {})
     worker = rec_worker.RecWorker.__new__(rec_worker.RecWorker)
     worker.ctx = SimpleNamespace(store=store, client_provider=lambda: {},
         now_fn=lambda: clock[0], logger=logging.getLogger(__name__))
-    worker.work, worker._stop = Activity(), Stop()
-    worker.gc_initial_s, worker.gc_tick_s = 0, 86400
-    worker._gc_loop()
+    worker.work = Activity()
+    worker._stop = threading.Event()
+    commands = collection_commands(worker)
+    commands.generated(True)
+    commands.discoveries()
+    for _ in range(20):
+        commands.recovery()
+        store.settings.set_setting('between local batches', str(clock[0]))
+        if not commands.recovery_pending():
+            break
+        clock[0] += 60
+    else:
+        pytest.fail('Local collection did not finish')
     assert len(batches) > 1 and batches[0] == 0 and max(batches) < 86400
-    assert waits[0] == 0 and all(delay == 60 for delay in waits[1:-1])
-    assert clock[0] == 86400  # Discovery keeps its original daily deadline.
     assert discoveries == [0]
     assert not any(path.exists() for path in orphaned)
     assert len(generated_batches) == 1

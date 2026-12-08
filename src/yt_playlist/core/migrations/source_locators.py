@@ -4,7 +4,7 @@ This change adds storage only. The later local-source cutover imports the
 old registry and retires the temporary null-kind guards.
 """
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 NAME = 'source_storage_kind_and_locator'

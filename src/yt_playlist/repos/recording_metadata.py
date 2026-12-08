@@ -3,7 +3,6 @@ from yt_playlist.core import metadata_values
 from yt_playlist.repos import catalog_metadata
 from yt_playlist.repos import metadata_history
 from yt_playlist.repos import runtime_metadata_choices
-from yt_playlist.core.schema_inspection import definitions
 
 
 CANONICAL_FIELDS = metadata_values.CANONICAL_FIELDS
@@ -13,28 +12,11 @@ CANONICAL_COLUMNS = {
     'effective_genre_key': 'TEXT',
     'effective_unresolved_genre': 'TEXT',
 }
-SELECTION_COLUMNS = {
-    **CANONICAL_COLUMNS,
-    'effective_album': 'TEXT',
-    'effective_duration_s': 'INTEGER',
-    'effective_mb_year': 'TEXT',
-    'playback_video_id': 'TEXT',
-    'playback_is_discovered': 'INTEGER',
-}
-COLUMNS = {**SELECTION_COLUMNS, 'primary_credit_artist_id': 'INTEGER'}
 OVERRIDES = "'edit','resolve','reset'"
 
 
-def installed(conn):
-    return bool(definitions(conn, ('recording_metadata_state',)))
-
-
-def ready(conn):
-    return bool(conn.execute('SELECT ready FROM recording_metadata_state WHERE id=1').fetchone()[0])
-
-
 def has_choice(conn, entry, field):
-    choices = live_choice_sql(_choice_inputs('track_sources', owned_history=True))
+    choices = live_choice_sql(_choice_inputs())
     row = conn.execute(f'''SELECT EXISTS(WITH {choices} SELECT 1 FROM choices WHERE field=?)
         FROM recordings WHERE id=(SELECT recording_id FROM track_sources WHERE id=?)''', (field, entry)).fetchone()
     return bool(row and row[0])
@@ -44,24 +26,15 @@ def live_choice_sql(sql):
     return sql.replace('metadata_runtime_choices', runtime_metadata_choices.VIEW)
 
 
-def _choice_inputs(source='catalog_entries', *, owned_history=False):
+def _choice_inputs():
     fields = ','.join(f"'{field}'" for field in CANONICAL_FIELDS)
     codes = ','.join(str(catalog_metadata.CODES[field]) for field in CANONICAL_FIELDS)
-    choice_view = runtime_metadata_choices.VIEW if source == 'track_sources' else 'metadata_runtime_choices'
     field_names = ' '.join(f"WHEN {catalog_metadata.CODES[field]} THEN '{field}'" for field in CANONICAL_FIELDS)
-    corrections = f'''SELECT a.field,a.value,a.genre_key,a.operation,
-                       ROW_NUMBER() OVER (PARTITION BY a.field ORDER BY a.id DESC) AS priority
-                FROM catalog_metadata_audit a
-                WHERE a.recording_id=recordings.id AND a.operation IN ({OVERRIDES})
-                  AND a.field IN ({fields})'''
-    uncorrected = f'''NOT EXISTS (SELECT 1 FROM catalog_metadata_audit a WHERE a.entry_id=s.id
-                              AND a.field=CASE c.field {field_names} END AND a.operation IN ({OVERRIDES}))'''
-    if owned_history:
-        corrections = f'''SELECT event.value->>2 AS field,{metadata_history.value_sql('event.value')} AS value,
-                    event.value->>6 AS genre_key,event.value->>4 AS operation,
-                    ROW_NUMBER() OVER (PARTITION BY event.value->>2 ORDER BY event.value->>0 DESC) AS priority
-                FROM json_each(recordings.{metadata_history.CORRECTIONS}) event WHERE (event.value->>2) IN ({fields})'''
-        uncorrected = f'(s.{metadata_history.CORRECTED_FIELDS}->>CASE c.field {field_names} END) IS NULL'
+    corrections = f'''SELECT event.value->>2 AS field,{metadata_history.value_sql('event.value')} AS value,
+                event.value->>6 AS genre_key,event.value->>4 AS operation,
+                ROW_NUMBER() OVER (PARTITION BY event.value->>2 ORDER BY event.value->>0 DESC) AS priority
+            FROM json_each(recordings.{metadata_history.CORRECTIONS}) event WHERE (event.value->>2) IN ({fields})'''
+    uncorrected = f'(s.{metadata_history.CORRECTED_FIELDS}->>CASE c.field {field_names} END) IS NULL'
     return f'''
         current_choices AS (
             SELECT field,value,genre_key,operation FROM (
@@ -71,7 +44,7 @@ def _choice_inputs(source='catalog_entries', *, owned_history=False):
             SELECT CASE c.field {field_names} END AS field,
                    COALESCE(c.number_value,c.text_value) AS value, c.genre_key,
                    c.id AS sequence
-            FROM {source} s JOIN {choice_view} c ON c.entry_id=s.id
+            FROM track_sources s JOIN {runtime_metadata_choices.VIEW} c ON c.entry_id=s.id
             WHERE s.recording_id=recordings.id AND c.kind<>0 AND c.field IN ({codes})
               AND {uncorrected}
         ), choices AS (
@@ -84,7 +57,7 @@ def _choice_inputs(source='catalog_entries', *, owned_history=False):
         )'''
 
 
-def _resolved_values(reset_field, folded):
+def _resolved_values(reset_field):
     aggregates = []
     values = []
     for field in CANONICAL_FIELDS:
@@ -98,9 +71,7 @@ def _resolved_values(reset_field, folded):
             continue
         base = f'recordings.{field}'
         if field in ('title', 'artist'):
-            fallback = (f'ELSE first.{field}' if folded else
-                        f'WHEN first.video_id IS NOT NULL THEN y.{field} ELSE u.{field}')
-            base = f'CASE WHEN first.id IS NULL THEN {base} {fallback} END'
+            base = f'CASE WHEN first.id IS NULL THEN {base} ELSE first.{field} END'
         values.append(f'CASE WHEN c.has_{field} THEN c.{field} ELSE {base} END')
     values.extend(('CASE WHEN c.has_genre THEN c.genre_key ELSE recordings.genre_key END',
                    'CASE WHEN c.has_genre THEN CASE WHEN c.genre_key IS NULL THEN c.genre END '
@@ -108,57 +79,17 @@ def _resolved_values(reset_field, folded):
     return ','.join(aggregates), ','.join(values)
 
 
-def _refresh(target, *, reset_field=None, folded=False, preparation_table=None, owned_history=False):
-    aggregates, values = _resolved_values(reset_field, folded)
-    if folded:
-        source = 'track_sources'
-        first_source = 'SELECT id,title,artist FROM track_sources WHERE recording_id=recordings.id ORDER BY id LIMIT 1'
-        table = 'recordings'
-        if preparation_table is not None:
-            table = f'"{preparation_table}" AS recordings'
-            source = 'catalog_entries'
-            first_source = '''SELECT e.id, COALESCE(y.title,u.title) title, COALESCE(y.artist,u.artist) artist
-                FROM catalog_entries e LEFT JOIN youtube_items y ON y.video_id=e.video_id
-                LEFT JOIN unresolved_items u ON u.entry_id=e.id
-                WHERE e.recording_id=recordings.id ORDER BY e.id LIMIT 1'''
-        return f'''UPDATE {table} SET ({','.join(CANONICAL_COLUMNS)})=(
-            WITH first_source AS ({first_source}), {_choice_inputs(source, owned_history=owned_history)},
-            canonical AS (SELECT {aggregates} FROM choices)
-            SELECT {values} FROM canonical c LEFT JOIN first_source first ON 1
-        ) WHERE id IN ({target});'''
-    return f'''UPDATE recordings SET ({','.join(SELECTION_COLUMNS)})=(
-        WITH library AS (
-            SELECT MIN(e.id) FILTER (WHERE y.video_id IS NOT NULL AND y.available IS NOT 0) AS playable,
-                   MIN(e.effective_mb_year) FILTER (
-                       WHERE e.effective_mb_year GLOB '[0-9][0-9][0-9][0-9]*') AS year
-            FROM catalog_entries e
-            JOIN library_memberships m ON m.entry_id=e.id
-            LEFT JOIN youtube_items y ON y.video_id=e.video_id
-            WHERE e.recording_id=recordings.id AND e.effective_ready=1
-        ), discovery AS (
-            SELECT e.id
-            FROM discovery_memberships m
-            JOIN catalog_entries e ON e.id=m.entry_id
-            WHERE m.recording_id=recordings.id AND e.recording_id=recordings.id
-              AND e.effective_ready=1 AND e.video_id IS NOT NULL AND e.effective_available IS NOT 0
-        ), first_source AS (
-            SELECT id,video_id FROM catalog_entries
-            WHERE recording_id=recordings.id AND effective_ready=1 ORDER BY id LIMIT 1
-        ), {_choice_inputs()},
+def _refresh(target, *, reset_field=None):
+    aggregates, values = _resolved_values(reset_field)
+    first_source = 'SELECT id,title,artist FROM track_sources WHERE recording_id=recordings.id ORDER BY id LIMIT 1'
+    return f'''UPDATE recordings SET ({','.join(CANONICAL_COLUMNS)})=(
+        WITH first_source AS ({first_source}), {_choice_inputs()},
         canonical AS (SELECT {aggregates} FROM choices)
-        SELECT {values}, e.effective_album,e.effective_duration_s,
-               CASE WHEN l.playable IS NULL THEN e.effective_mb_year ELSE l.year END,
-               CASE WHEN l.playable IS NOT NULL OR d.id IS NOT NULL THEN e.video_id END,
-               l.playable IS NULL AND d.id IS NOT NULL
-        FROM canonical c CROSS JOIN library l LEFT JOIN discovery d ON l.playable IS NULL
-        LEFT JOIN first_source first ON 1
-        LEFT JOIN catalog_entries e ON e.id=COALESCE(l.playable,d.id,first.id)
-        LEFT JOIN youtube_items y ON y.video_id=first.video_id
-        LEFT JOIN unresolved_items u ON u.entry_id=first.id
+        SELECT {values} FROM canonical c LEFT JOIN first_source first ON 1
     ) WHERE id IN ({target});'''
 
 
-def _refresh_credits(target, source='catalog_entries', *, recordings='recordings',
+def _refresh_credits(target, source='track_sources', *, recordings='recordings',
                      additional='recording_additional_artists'):
     return (
         f'''UPDATE {recordings} SET primary_credit_artist_id=(
@@ -174,50 +105,31 @@ def _refresh_credits(target, source='catalog_entries', *, recordings='recordings
     )
 
 
-def triggers(*, folded=False):
+def triggers():
     from yt_playlist.repos import track_sources
 
-    source = 'track_sources' if folded else 'catalog_entries'
     def trigger(name, event, table, statements, when=''):
         return name, f'CREATE TRIGGER {name} AFTER {event} ON {table} {when} BEGIN {statements} END'
 
     def refresh_credits(target):
-        return '; '.join(_refresh_credits(target, source)) + ';'
+        return '; '.join(_refresh_credits(target, 'track_sources')) + ';'
 
-    def refresh(target):
-        return _refresh(target, folded=folded, owned_history=folded)
-
-    columns = track_sources.SOURCE_COLUMNS if folded else catalog_metadata.COLUMNS
-    yield trigger('recording_metadata_entry_values', 'UPDATE OF ' + ','.join(columns),
-                  source, refresh('NEW.recording_id'), '' if folded else 'WHEN NEW.effective_ready=1')
-    if folded:
-        provider_fields = ('title', 'artist', 'genre_key', 'unresolved_genre',
-                           *(field for field in metadata_values.RECORDING_FIELDS if field != 'genre'))
-        yield trigger('recording_metadata_provider_values', 'UPDATE OF ' + ','.join(provider_fields),
-                      'recordings', refresh('NEW.id'))
-    yield trigger('recording_metadata_entry_moved', 'UPDATE OF recording_id', source,
-                  refresh('OLD.recording_id, NEW.recording_id' if folded else 'OLD.recording_id')
+    yield trigger('recording_metadata_entry_values', 'UPDATE OF ' + ','.join(track_sources.SOURCE_COLUMNS),
+                  'track_sources', _refresh('NEW.recording_id'))
+    provider_fields = ('title', 'artist', 'genre_key', 'unresolved_genre',
+                       *(field for field in metadata_values.RECORDING_FIELDS if field != 'genre'))
+    yield trigger('recording_metadata_provider_values', 'UPDATE OF ' + ','.join(provider_fields),
+                  'recordings', _refresh('NEW.id'))
+    yield trigger('recording_metadata_entry_moved', 'UPDATE OF recording_id', 'track_sources',
+                  _refresh('OLD.recording_id, NEW.recording_id')
                   + refresh_credits('OLD.recording_id, NEW.recording_id'),
                   'WHEN OLD.recording_id IS NOT NEW.recording_id')
-    yield trigger('recording_metadata_entry_removed', 'DELETE', source,
-                  refresh('OLD.recording_id') + refresh_credits('OLD.recording_id'))
+    yield trigger('recording_metadata_entry_removed', 'DELETE', 'track_sources',
+                  _refresh('OLD.recording_id') + refresh_credits('OLD.recording_id'))
     fields = ','.join(f"'{field}'" for field in CANONICAL_FIELDS)
     yield trigger('recording_metadata_audit_insert', 'INSERT', 'catalog_metadata_audit',
-                  refresh('NEW.recording_id'),
+                  _refresh('NEW.recording_id'),
                   f'WHEN NEW.operation IN ({OVERRIDES}) AND NEW.field IN ({fields})')
-
-    if not folded:
-        for event, row in (('INSERT', 'NEW'), ('DELETE', 'OLD')):
-            yield trigger('recording_metadata_library_' + event.lower(), event, 'library_memberships',
-                          refresh(f'SELECT recording_id FROM {source} WHERE id={row}.entry_id'))
-        yield trigger('recording_metadata_library_update', 'UPDATE OF entry_id', 'library_memberships',
-                      refresh(f'SELECT recording_id FROM {source} WHERE id IN (OLD.entry_id, NEW.entry_id)'),
-                      'WHEN OLD.entry_id IS NOT NEW.entry_id')
-
-        for event, target in (('INSERT', 'NEW.recording_id'), ('DELETE', 'OLD.recording_id'),
-                              ('UPDATE OF entry_id,recording_id', 'OLD.recording_id, NEW.recording_id')):
-            yield trigger('recording_metadata_discovery_' + event.split()[0].lower(), event, 'discovery_memberships',
-                          refresh(target))
 
     for event, target in (
         ('INSERT', 'id=NEW.entry_id'),
@@ -225,7 +137,7 @@ def triggers(*, folded=False):
         ('UPDATE OF artist_id,entry_id', 'id IN (OLD.entry_id,NEW.entry_id)'),
     ):
         yield trigger('recording_metadata_credit_' + event.split()[0].lower(), event, 'entry_artists',
-                      refresh_credits(f'SELECT recording_id FROM {source} WHERE ' + target))
+                      refresh_credits('SELECT recording_id FROM track_sources WHERE ' + target))
 
     changed = ' OR '.join(f'OLD.{field} IS NOT NEW.{field}' for field in CANONICAL_COLUMNS)
     yield trigger('recording_metadata_preview_invalidate', 'UPDATE OF ' + ','.join(CANONICAL_COLUMNS), 'recordings',
@@ -239,7 +151,7 @@ def reset_value(conn, recording, field):
         raise ValueError(f'Invalid canonical metadata field: {field}')
     # Restore this field's selected provider value before appending the reset.
     # The audit insert refreshes the row under the same write reservation.
-    sql = _refresh('?', reset_field=field, folded=True, owned_history=True)
+    sql = _refresh('?', reset_field=field)
     conn.execute(live_choice_sql(sql), (recording,))
     if field == 'genre':
         return conn.execute(

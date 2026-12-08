@@ -3,10 +3,6 @@ import json
 import time
 
 
-def available(conn):
-    return conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='album_track_occurrences'").fetchone() is not None
-
-
 def associate(conn, album_id, entry_id, provider, *, first_seen=None, last_seen=None):
     conn.execute('INSERT INTO album_item_observations(album_id,entry_id,provider,first_seen,last_seen) VALUES (?,?,?,?,?) '
         'ON CONFLICT(album_id,entry_id,provider) WHERE entry_id IS NOT NULL DO UPDATE SET '

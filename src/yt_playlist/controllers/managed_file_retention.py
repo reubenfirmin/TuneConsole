@@ -5,7 +5,7 @@ import time
 
 from yt_playlist.core import fao, file_collection
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
-from yt_playlist.core.managed_file_candidates import Orphans, Pending, prune_retired_tree
+from yt_playlist.repos.managed_file_candidates import Orphans, Pending, prune_retired_tree
 from yt_playlist.core.worker_coordinator import finalizer
 
 
@@ -83,7 +83,8 @@ class ManagedFileRetention:
             while completed < total:
                 position = work.position
                 for root, domain, path, info in work.candidates(now):
-                    removed += self._collect(work, root, domain, path, info)
+                    owner = work.owner(root, domain, path)
+                    removed += self._collect(work, root, domain, path, info, owner)
                 if work.position != position:
                     completed += 1
                 if time.monotonic() >= deadline:
@@ -96,7 +97,8 @@ class ManagedFileRetention:
                     break
         else:
             for root, domain, path, info in work.candidates(now):
-                removed += self._collect(work, root, domain, path, info)
+                owner = work.owner(root, domain, path)
+                removed += self._collect(work, root, domain, path, info, owner)
         if self.pending_roots:
             pending = getattr(self.database, '_managed_file_pending', None)
             if pending is None:
@@ -185,6 +187,8 @@ class ManagedFileRetention:
                             except FileNotFoundError:
                                 removable.append(file_address)
                                 continue
+                            except fao.CorruptFile:
+                                continue
                             if info.mtime_ns / 1e9 > cutoff:
                                 continue
                             try:
@@ -229,6 +233,8 @@ class ManagedFileRetention:
                                 info = fao.read(path).info
                             except FileNotFoundError:
                                 removable.append(row_id)
+                                continue
+                            except fao.CorruptFile:
                                 continue
                             if info.mtime_ns / 1e9 > cutoff:
                                 continue
@@ -281,7 +287,7 @@ class ManagedFileRetention:
                                             removable.append(row_id)
                                         elif not path.exists():
                                             removable.append(row_id)
-                                except (FileNotFoundError, fao.FileChanged):
+                                except (FileNotFoundError, fao.FileChanged, fao.CorruptFile):
                                     if not path.exists():
                                         removable.append(row_id)
                         if removable:
@@ -294,14 +300,12 @@ class ManagedFileRetention:
         return removed
 
     @finalizer
-    def _collect(self, work, root, domain, path, info):
+    def _collect(self, work, root, domain, path, info, owner=None):
         # Only this candidate's ownership check and deletion exclude publishers;
-        # filesystem enumeration never reserves the writer.
+        # filesystem enumeration and bz2 envelope decoding never reserve the writer.
         deleted = 0
-        owner = None
         with self.repository.reservation(domain), work.collecting(root) as admitted:
             if admitted:
-                owner = work.owner(root, domain, path)
                 if not self.repository.required(domain, path, owner):
                     deleted = work.remove(path, info)
         if deleted and domain == 'metadata-runtime' and isinstance(owner, tuple) and owner[0] == 'receipt':

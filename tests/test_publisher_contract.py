@@ -289,21 +289,19 @@ def test_preflight_reports_exact_failing_service_without_exposing_response(monke
     checked = []
     monkeypatch.setattr(release_services.shutil, "which", lambda tool: "/bin/" + tool)
     monkeypatch.setattr(backend, "run", lambda *args: None)
-    monkeypatch.setattr(release_services, "rehearse", lambda *args: None)
-    monkeypatch.setattr(release_services, "pages_permissions", lambda *args: checked.append("pages"))
     monkeypatch.setattr(backend, "require_reconciled_channels", lambda *args: checked.append("recovery"))
     monkeypatch.setattr(backend, "snapshot", lambda *args: checked.append("baseline"))
 
-    def denied(image):
+    def denied(target):
         raise urllib.error.URLError("credential=do-not-print")
 
-    monkeypatch.setattr(release_services, "registry_permissions", denied)
-    with pytest.raises(RuntimeError, match="GHCR package push"):
-        release_services.preflight(backend, "v1.2.3", "a" * 40, "publisher-contract-test", stable=True)
+    monkeypatch.setattr(release_services, "pages_permissions", denied)
+    with pytest.raises(RuntimeError, match="Cloudflare Pages Write"):
+        release_services.preflight(backend, "v1.2.3", "a" * 40, stable=True)
     output = capsys.readouterr().out
-    assert "GHCR package push" in output
+    assert "Cloudflare Pages Write" in output
     assert "do-not-print" not in output
-    assert checked == ["pages", "recovery", "baseline"]
+    assert checked == ["recovery", "baseline"]
 
 
 def test_pages_write_check_requires_an_actual_grant(monkeypatch):
@@ -411,22 +409,15 @@ def test_registry_completes_ghcr_singular_upload_without_query(monkeypatch, caps
 def test_registry_failure_identifies_the_operation_and_status_without_remote_details(monkeypatch, capsys, stage, operation, status):
     import traceback
 
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     registry = Registry(monkeypatch)
     registry.failure = stage
     registry.failure_status = status
-    backend = Backend("owner/repo")
-    monkeypatch.setattr(release_services.shutil, "which", lambda tool: "/bin/" + tool)
-    monkeypatch.setattr(backend, "run", lambda *args: None)
-    monkeypatch.setattr(release_services, "rehearse", lambda *args: None)
-    pages = []
-    monkeypatch.setattr(release_services, "pages_permissions", lambda *args: pages.append(True))
-    with pytest.raises(RuntimeError, match="GHCR package push") as failure:
-        release_services.preflight(backend, "v1.2.3", "a" * 40, "probe", stable=False)
+    with pytest.raises(release_services.RegistryPreflightError) as failure:
+        release_services.registry_permissions("ghcr.io/owner/repo")
     output = capsys.readouterr().out + "".join(traceback.format_exception(failure.value))
     assert f"GHCR {operation} (HTTP {status})" in output
     assert "do-not-print" not in output and "blobs/uploads" not in output
-    assert len(registry.requests) == stage + 1 and pages == [True]
+    assert len(registry.requests) == stage + 1
 
 
 @pytest.mark.parametrize("stage,status", [(0, 202), (1, 200), (2, 200), (3, 200), (3, 202)])
@@ -488,15 +479,12 @@ def test_preflight_reports_all_service_failures_and_checks_stable_baseline(monke
         checked.append(service)
         raise urllib.error.HTTPError("https://example.com/?credential=secret", 403, "secret", {}, None)
 
-    monkeypatch.setattr(release_services, "rehearse", lambda *args: denied("github"))
-    monkeypatch.setattr(release_services, "registry_permissions", lambda *args: denied("registry"))
     monkeypatch.setattr(release_services, "pages_permissions", lambda *args: denied("pages"))
     monkeypatch.setattr(backend, "snapshot", lambda *args: denied("baseline"))
     with pytest.raises(RuntimeError) as failure:
-        release_services.preflight(backend, "v1.2.3", "a" * 40, "publisher-contract-test", stable=True)
-    assert checked == ["github", "registry", "pages", "baseline"]
-    for service in ("GitHub contents write", "GHCR package push", "Cloudflare Pages Write",
-                    "recoverable stable-channel baseline"):
+        release_services.preflight(backend, "v1.2.3", "a" * 40, stable=True)
+    assert checked == ["pages", "baseline"]
+    for service in ("Cloudflare Pages Write", "recoverable stable-channel baseline"):
         assert service in str(failure.value)
     output = capsys.readouterr().out
     assert "HTTP 403" in output and "secret" not in output
@@ -509,12 +497,12 @@ def test_non_pr_preflight_never_runs_publisher_or_registry_rehearsals(monkeypatc
     checked = []
     monkeypatch.setattr(release_services.shutil, "which", lambda tool: "/bin/" + tool)
     monkeypatch.setattr(backend, "run", lambda *args: None)
-    monkeypatch.setattr(release_services, "rehearse", lambda *args: pytest.fail("Publisher tests run only on PRs"))
+    assert not hasattr(release_services, "rehearse")
     monkeypatch.setattr(release_services, "registry_permissions", lambda *args: pytest.fail("Registry tests run only on PRs"))
     monkeypatch.setattr(release_services, "pages_permissions", lambda *args: checked.append("pages"))
     monkeypatch.setattr(backend, "require_reconciled_channels", lambda *args: checked.append("recovery"))
     monkeypatch.setattr(backend, "snapshot", lambda *args: checked.append("baseline"))
-    release_services.preflight(backend, "v1.2.3", "a" * 40, None, stable=True)
+    release_services.preflight(backend, "v1.2.3", "a" * 40, stable=True)
     assert checked == ["pages", "recovery", "baseline"]
 
 

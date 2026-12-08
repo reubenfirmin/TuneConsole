@@ -1,6 +1,6 @@
 """Serialized job dispatch over feature commands and scheduler-owned retry state."""
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.rec.worker_queue import Job
+from yt_playlist.rec.worker_queue import Job, NON_VISIBLE_JOBS
 
 
 class PendingDispatch:
@@ -46,30 +46,9 @@ class PendingDispatch:
                     self.running(False)
                     return
                 batch = self.jobs.drain()
-                self.active(any(job not in {Job.EVIDENCE_STORAGE, Job.RETENTION,
-                    Job.CHOICES, Job.ANALYTICS, Job.GROUPS, Job.TV, Job.MODEL_HEALTH, Job.LIBRARY_TASTE, Job.TASTE}
-                    for job in batch))
+                self.active(any(job not in NON_VISIBLE_JOBS for job in batch))
             full = Job.FULL in batch
-            retirement = self.commands.retirement_pending()
-            if not retirement:
-                self.taste(batch)
-            yield
-            try:
-                self.commands.cleanup(batch)
-            except WorkClosing:
-                raise
-            except Exception:
-                self.commands.cleanup_failed()
-                with self.lock:
-                    for job, payload in batch.items():
-                        if job != Job.RETENTION:
-                            self.jobs.merge(job, payload)
-                    self.jobs.pending.pop(Job.RETENTION, None)
-                    self.jobs.retry[Job.RETENTION].failed(self.clock(), base=5, cap=300)
-                    self.active(False)
-                    self.running(False)
-                self.logger.warning('Recommendation cleanup will retry before preparation', exc_info=True)
-                return
+            self.taste(batch)
             yield
             if Job.EVIDENCE_STORAGE in batch:
                 state = self.jobs.retry[Job.EVIDENCE_STORAGE]
@@ -87,7 +66,13 @@ class PendingDispatch:
             if Job.RETENTION in batch:
                 state = self.jobs.retry[Job.RETENTION]
                 state.retry_at = float('inf')
-                state.retry_at = self.execute(Job.RETENTION, self.commands.retention)
+                try:
+                    state.retry_at = self.execute(Job.RETENTION, self.commands.retention)
+                except WorkClosing:
+                    raise
+                except Exception:
+                    state.failed(self.clock(), base=5, cap=300)
+                    self.logger.warning('Retention maintenance failed; continuing other preparation', exc_info=True)
                 yield
             if full and self.clock() < self.jobs.retry[Job.FULL].retry_at:
                 self.jobs.retry[Job.FULL].dirty = True
@@ -104,8 +89,6 @@ class PendingDispatch:
                 except Exception:
                     self.logger.warning('rating subject update failed', exc_info=True)
                 yield
-            if retirement:
-                self.taste(batch)
             try:
                 if Job.PREPARE in batch:
                     prepared = self.execute(Job.PREPARE, self.commands.prepare)
@@ -130,7 +113,7 @@ class PendingDispatch:
                 yield
             for job, name in ((Job.TRENDS, 'trends'), (Job.CLEANUP, 'cleanup'),
                               (Job.ANALYTICS, 'analytics'), (Job.MODEL_HEALTH, 'model_health'),
-                              (Job.LIBRARY_TASTE, 'library_taste')):
+                              (Job.LIBRARY_TASTE, 'library_taste'), (Job.ECLECTICISM, 'eclecticism')):
                 if job in batch:
                     self.commands.projection(name)
                     yield

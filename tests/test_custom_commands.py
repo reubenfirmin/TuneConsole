@@ -510,8 +510,8 @@ def test_argument_whitespace_is_preserved(commands, store):
 
 def test_live_observation_and_player_exit_invoke_without_history_replay(commands, store):
     from yt_playlist.controllers.playback_observations import admit
-    from yt_playlist.core import playback_feedback
-    from yt_playlist.library.playback_composition import observations
+    from yt_playlist.composition import playback_feedback
+    from yt_playlist.composition.playback_composition import observations
 
     song(store, 'One')
     for kind in ('now_playing', 'play_complete', 'playback_ended'):

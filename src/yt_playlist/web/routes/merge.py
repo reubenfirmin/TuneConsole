@@ -142,22 +142,6 @@ def build(ctx) -> APIRouter:
         url = urlunsplit((ret.scheme, ret.netloc, ret.path, query, ret.fragment))
         return Response(status_code=200, headers={"HX-Redirect": url})
 
-    @router.post("/dupe/delete")
-    def dupe_delete(source: int = Form(...), target: int = Form(...)):
-        # One-shot delete for the dupes table: plan + remote-verified delete in a single call,
-        # returning JSON so the row can be removed without a page reload. The remote verify in
-        # execute_planned makes rapid-fire deletes safe (refuses if the kept copy lacks a track).
-        try:
-            title = ctx.work.command(ctx.ops().delete_dupe, source, target)
-        except ActionInputError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=422)
-        except Exception:  # noqa: BLE001
-            logger.exception("inline dupe delete failed")
-            return JSONResponse({"ok": False}, status_code=503)
-        # no page reload on this path, so keep the home card's cached pending-cleanup icons honest
-        ctx.work.command(refresh_cleanup, store, now_fn())
-        return JSONResponse({"ok": True, "deleted": title})
-
     @router.post("/dupe/keep-one")
     def dupe_keep_one(request: Request, keep: int = Form(...)):
         # Collapse a cluster of identical playlists to one: delete every other copy with the same
@@ -200,12 +184,5 @@ def build(ctx) -> APIRouter:
             return Response(status_code=503, headers={"HX-Reswap": "none"})
         ctx.work.command(refresh_cleanup, store, now_fn())
         return HTMLResponse("")
-
-    @router.get("/dupe/{a}/{b}")
-    def dupe_detail(a: int, b: int):
-        # back-compat: the pairwise compare is just the 2-playlist case of the N-way editor
-        if not ctx.merge_drafts().available((a, b)):
-            raise HTTPException(status_code=404, detail="playlist not found")
-        return RedirectResponse(f"/merge?ids={a},{b}&return=/cleanup%23overlaps", status_code=307)
 
     return router

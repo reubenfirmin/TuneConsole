@@ -8,7 +8,8 @@ from tests.group_support import publish_current, recordings
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store, without_query_timing
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.rec import album_choices, choice_evidence, embedding_vectors, rec_params, scoring, taste_viz
+from yt_playlist.composition import taste_reading_composition
+from yt_playlist.rec import album_choices, choice_evidence, embedding_vectors, rec_params, scoring
 from yt_playlist.rec.taste_context import PlaylistTaste
 
 
@@ -54,7 +55,7 @@ def test_saved_album_only_library_seeds_both_spaces_without_history(store):
         assert taste.weights == pytest.approx([.5, .5])  # Length is not preference strength.
         assert all(source["kind"] == "album" and source["saved"] for source in taste.sources)
         assert all(source["return_days"] == 0 for source in taste.sources)
-    panel = taste_viz.playlist_influence_panel(store)
+    panel = taste_reading_composition.read(store, 'playlist_influence_panel')
     assert panel["basis"] == "interests"
     assert panel["show"] is False  # Equal album weights have no relative difference to explain.
     assert panel["contexts"] == []
@@ -369,7 +370,7 @@ def test_confirmed_album_queue_returns_use_track_coverage_and_corrections_withou
     choice_evidence.respond(store, failed, 'start', start + 2 * 86400 + 2, option_id='record',
                             details={'video_id': 'unrelated'})
     now = start + 3 * 86400
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
     while playback_feedback.drain(store):
         pass
     choice_evidence.compile_report(store, now)

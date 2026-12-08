@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from yt_playlist.library import trend_composition
+from yt_playlist.composition import trend_composition
 from yt_playlist.rec import trend_rollups, trend_statistics as stats
 from yt_playlist.rec.recap_metrics import month_bounds, profile
 

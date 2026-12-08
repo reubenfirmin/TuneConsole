@@ -10,7 +10,7 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store
 from tests.test_playlist_mirroring import settle_mirror
 from yt_playlist.library import tv_stream
-from yt_playlist.library.playlist_generated import create_generated_playlist
+from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.rec import tv
 from yt_playlist.web.app import create_app
 from yt_playlist.util.matching import identity_key
@@ -451,7 +451,7 @@ def test_launch_completes_on_first_call_with_async_unconfirmed_membership(
     selected = items[20:32]
     dispatched = []
     monkeypatch.setattr(client, 'ensure_playlist_items',
-                        lambda pid, reqs: dispatched.append((pid, [r['videoId'] for r in reqs])))
+                        lambda pid, reqs, *, exact=False: dispatched.append((pid, [r['videoId'] for r in reqs])))
     if indexing_404:
         original_get = client.get_playlist
         def unindexed(pid, limit=None):
@@ -478,7 +478,7 @@ def test_refill_allows_pending_async_prefix_and_still_rejects_remote_edits(store
     selected = items[20:32]
     dispatched = []
     monkeypatch.setattr(client, 'ensure_playlist_items',
-                        lambda pid, reqs: dispatched.append((pid, [r['videoId'] for r in reqs])))
+                        lambda pid, reqs, *, exact=False: dispatched.append((pid, [r['videoId'] for r in reqs])))
     pid, token = tv_launch.start(store, {iid: client}, 'async-refill', selected, 20)
     playlist = store.playlists.get_playlist(pid)
     # Simulate extension having landed only the first three videos so far.

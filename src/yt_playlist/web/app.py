@@ -15,7 +15,8 @@ from markupsafe import Markup, escape
 from jinja2 import DictLoader
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
-from yt_playlist.web.fao_static import HOME_SHELL_SCRIPTS, STATIC_BUNDLES, ManagedStaticFiles
+from starlette.requests import ClientDisconnect
+from yt_playlist.web.fao_static import APP_SHELL_SCRIPTS, HOME_SHELL_SCRIPTS, STATIC_BUNDLES, ManagedStaticFiles
 from yt_playlist.web.app_shutdown import drain_application
 from yt_playlist.core import fao
 from yt_playlist.core.db_reads import MAX_READERS
@@ -24,12 +25,12 @@ from fastapi.templating import Jinja2Templates
 from yt_playlist.web.icons import arrow_icon
 
 from yt_playlist.core.bridge import Bridge
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
 from yt_playlist.core.storage_maintenance import RETIREMENT_MESSAGE, StorageMaintenance
 from yt_playlist.core.work_diagnostics import CpuDiagnostics
 from yt_playlist.library.local_music import LocalMusic
-from yt_playlist.library.update_composition import acquire_shutdown
+from yt_playlist.composition.update_composition import acquire_shutdown
 from yt_playlist.rec.journeys import JOURNEY_LABELS
 from yt_playlist.rec.taste_display import group_label
 from yt_playlist.web.radio_session import PlaylistRadio
@@ -45,7 +46,7 @@ from yt_playlist.web.routes.home import preload_templates as preload_home_templa
 from yt_playlist.web.routes import local_music as local_music_routes
 from yt_playlist.web.routes import playlist_playback as playlist_playback_routes
 from yt_playlist.rec import home_vibe
-from yt_playlist.library import vibes_access_composition
+from yt_playlist.composition import vibes_access_composition
 
 
 home_vibe.configure_access(vibes_access_composition.allowed)
@@ -245,14 +246,18 @@ def create_app(store, client_provider, *, now_fn=time.time,
     # version was constant ("0") across rebuilds and browsers kept running a stale app.js. Evaluated
     # Once per template response, memoized by file identity so a dev edit still
     # busts without a restart. Every asset URL in that response shares its token.
+    shell_files = ({f'{name}.js' for name in HOME_SHELL_SCRIPTS if name != 'home'}
+                   | {'audio-vibe-collection.js', 'audio-vibe-cards.js', 'storage-maintenance.js'})
+
     class _AssetVersion:
         _key = None
         _val = "0"
+        _shell = "0"
         _frozen = False
 
-        def __str__(self):
+        def _refresh(self):
             if self._frozen:
-                return self._val
+                return
             try:
                 entries = []
                 with os.scandir(static_dir) as scan:
@@ -266,19 +271,33 @@ def create_app(store, client_provider, *, now_fn=time.time,
                 key = tuple(item[2] for item in entries)
                 if key != self._key:
                     h = hashlib.md5()
+                    shell = hashlib.md5()
                     h.update(template_digest.digest())
-                    for _, p, _ in entries:
-                        h.update(fao.read(p).bytes)
-                    self._val, self._key = h.hexdigest()[:12], key
+                    for name, p, _ in entries:
+                        data = fao.read(p).bytes
+                        h.update(data)
+                        if name in shell_files:
+                            shell.update(name.encode())
+                            shell.update(data)
+                    self._val, self._shell, self._key = h.hexdigest()[:12], shell.hexdigest()[:12], key
                 if not updatecheck._is_editable_install():
                     self._frozen = True
-                return self._val
             except (OSError, ValueError):
-                return "0"
+                self._val = self._shell = "0"
+
+        def __str__(self):
+            self._refresh()
+            return self._val
+
+        def context(self):
+            self._refresh()
+            return {"asset_v": self._val, "shell_v": self._shell}
     asset_version = _AssetVersion()
+    templates.env.globals['app_shell_scripts'] = ' '.join(APP_SHELL_SCRIPTS)
     templates.env.globals['home_shell_scripts'] = ' '.join(HOME_SHELL_SCRIPTS)
     templates.env.globals["asset_v"] = asset_version
-    templates.context_processors.append(lambda request: {"asset_v": str(asset_version)})
+    templates.env.globals["shell_v"] = ""
+    templates.context_processors.append(lambda request: asset_version.context())
     from yt_playlist.core.features import listening_charts_enabled
     templates.env.globals['listening_charts_enabled'] = listening_charts_enabled()
     templates.env.globals["arrow_icon"] = arrow_icon
@@ -294,6 +313,8 @@ def create_app(store, client_provider, *, now_fn=time.time,
                                  detail_link_config=LINK_CONFIG)
     from yt_playlist.web.artist_links import navigation
     templates.env.globals['artist_links'] = navigation(store.artists)
+    from yt_playlist.web.mix_scaffolding import mix_scaffold_swatches
+    templates.env.globals['mix_scaffold_swatches'] = mix_scaffold_swatches
 
     @app.middleware("http")
     async def guard_state_changes(request: Request, call_next):
@@ -339,10 +360,11 @@ def create_app(store, client_provider, *, now_fn=time.time,
                     return PlainTextResponse("cross-origin request blocked", status_code=403)
             ctx = getattr(app.state, "ctx", None)
             playback_request = request.url.path in (
-                '/play', '/album/play', '/home/generate', '/home/generate/reconcile', '/track/like', '/now-playing/next', '/now-playing/rate', '/now-playing/toggle',
+                '/play', '/album/play', '/home/generate', '/home/generate/reconcile', '/now-playing/next', '/now-playing/rate', '/now-playing/toggle',
                 '/radio/start', '/radio/stop', '/radio/select', '/radio/tune', '/radio/seen',
                 '/home/tv/takeover', '/heartbeat', '/goodbye') or (
-                request.url.path.startswith('/home/tv/playlist/') and request.url.path.endswith('/event'))
+                request.url.path.startswith('/home/tv/playlist/') and request.url.path.endswith('/event')) or (
+                request.url.path.startswith('/track/recording/') and request.url.path.endswith('/rating'))
             if ctx is not None and ctx.store.activity_paused and not playback_request:
                 return PlainTextResponse(RETIREMENT_MESSAGE, status_code=503)
             if (ctx is not None and ctx.updater is not None
@@ -367,12 +389,18 @@ def create_app(store, client_provider, *, now_fn=time.time,
             if release is not None:
                 release()
 
+    @app.exception_handler(ClientDisconnect)
+    async def client_disconnected(request, error):
+        return Response(status_code=499)
+
     @app.exception_handler(WorkClosing)
     async def closing_work(request, error):
         return PlainTextResponse('TuneConsole is closing.', status_code=503)
 
     @app.exception_handler(WorkBudgetExceeded)
     async def busy_publication(request, error):
+        from yt_playlist.core.db_context import release_request_read
+        release_request_read(failed=True)
         logging.getLogger(__name__).warning('Request budget exceeded for %s %s: %s',
             request.method, request.url.path, error)
         if request.method == 'GET':
@@ -465,8 +493,8 @@ def create_app(store, client_provider, *, now_fn=time.time,
             status['banner_message'] = 'Preparing library data. Features will appear as they are ready.'
         return status
     @app.post('/early-adopter-notice/dismiss', status_code=204)
-    def dismiss_early_adopter_notice():
-        store.settings.set_setting('early_adopter_notice', '')
+    async def dismiss_early_adopter_notice():
+        await ctx.work.to_thread(store.settings.set_setting, 'early_adopter_notice', '')
 
     @app.get('/storage-maintenance/status')
     def storage_maintenance_status():
@@ -534,15 +562,8 @@ def create_app(store, client_provider, *, now_fn=time.time,
     app.state.local_music = LocalMusic(store, ctx.work, stop.is_set, now=ctx.now_fn,
         youtube=lambda: YouTubeMusicAccess.for_client(catalog_client(ctx.clients())))
     ctx.local_music = app.state.local_music
-    from yt_playlist.controllers.custom_commands import CustomCommands
-    from yt_playlist.core.command_log import CommandLog
-    from yt_playlist.core.paths import logs_dir
-    from yt_playlist.library.music_api_composition import music_api
-    from yt_playlist.repos.commands import CommandsRepo
-    ctx.custom_commands = CustomCommands(store.settings, CommandLog(logs_dir() / 'command-executions.jsonl'),
-        lambda recording: music_api(ctx).metadata(recording), CommandsRepo(store).resolve,
-        already_liked=CommandsRepo(store).already_liked,
-        work=ctx.work, now=ctx.now_fn, lock=store._lock)
+    from yt_playlist.composition.command_composition import custom_commands
+    ctx.custom_commands = custom_commands(ctx)
     store.custom_commands = ctx.custom_commands
     templates.env.globals['has_local_folders'] = app.state.local_music.has_folders
     include_commands(app, local_music_routes.build(ctx, app.state.local_music), ctx.work)

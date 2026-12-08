@@ -85,16 +85,15 @@ def test_transient_decay_preserves_unknown_denominator_and_negative_artist_safet
     np.testing.assert_allclose(tilt, [.5, 0.])
 
 
-def test_detached_walk_conserves_mass_including_isolated_tracks_and_rejects_stale_modes():
+def test_detached_walk_conserves_mass_including_isolated_tracks():
     graph = ppr.transition_from_baskets([['a', 'b'], ['isolated']])
     _, transition, index = graph
     ranks = ppr.ppr_rank(transition, [index['isolated']], iters=100)
     assert ranks.sum() == pytest.approx(1.)
     assert ranks[index['isolated']] == pytest.approx((1 - .85) / (1 - .85 / 3))
     assert ranks[index['a']] == pytest.approx(ranks[index['b']])
-    modes = [{'mode_id': 7, 'centroid': np.ones(3)}]
-    assert ppr.rankings_from_inputs(modes, graph, (['a', 'b'], np.eye(2), {'a': 0, 'b': 1}),
-        alpha=.85, iters=10, tol=0., depth=3) == {}
+    assert ppr.rankings_from_members({'empty': ['missing']}, graph,
+        alpha=.85, iters=10, tol=0., depth=3) == {'empty': []}
 
 
 def test_mood_components_keep_missing_audio_neutral_and_do_not_renormalize_decay():
@@ -109,7 +108,7 @@ def test_mood_components_keep_missing_audio_neutral_and_do_not_renormalize_decay
 
 
 def test_freshness_tracks_decay_configuration_and_deadlines_without_source_writes():
-    inputs = dict(choices={}, bandit={}, choice_decay=False, album_feedback={}, models={}, home={}, exposure={})
+    inputs = dict(choices={}, choice_decay=False, album_feedback={}, models={}, home={}, exposure={})
     ranking = {'records': {}, 'params': {'comfort_min_plays': 4}}
     neutral = candidate_refresh.preference_fingerprint(ranking, now=0, **inputs)
     assert candidate_refresh.preference_fingerprint(ranking, now=3600, **inputs) == neutral
@@ -132,10 +131,7 @@ def preparation_inputs():
         artist_profiles={}, artist_baskets=[], track_count=0)
 
 
-def test_model_fingerprints_chain_through_new_content_and_reuse_unchanged_fits(monkeypatch):
-    from yt_playlist.rec import mode_discovery
-    discover = Mock(side_effect=AssertionError('the vector fit must not cluster fixed modes'))
-    monkeypatch.setattr(mode_discovery, 'discover_from_inputs', discover)
+def test_model_fingerprints_chain_through_new_content_and_reuse_unchanged_fits():
     captured = preparation_inputs()
     first = model_refresh.calculate(captured, 100, new_generation=lambda: 'first')
     recording = first['recording']
@@ -153,7 +149,6 @@ def test_model_fingerprints_chain_through_new_content_and_reuse_unchanged_fits(m
     assert changed['recording'].generation == 'changed'
     assert changed['vectors']['rec_content_vectors'] != first['vectors']['rec_content_vectors']
     assert 'modes' not in changed and 'settings' not in changed
-    discover.assert_not_called()
 
 
 def test_detached_budget_rejection_precedes_numerical_fitting(monkeypatch):

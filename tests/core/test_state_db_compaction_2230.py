@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 
 from yt_playlist.core.migrations import compact_metadata_and_relationship_history, migrate, regular, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import metadata_history, metadata_writes as metadata, recording_relationships
 
 

@@ -21,7 +21,7 @@ def decode(state: dict) -> dict:
 
 def encode(s: Session) -> str:
     directions = s.directions
-    state = {"version": 2, "phase": s.phase.value, "playlist": s.playlist, "local_id": s.local_id,
+    state = {"version": 2, "phase": s.phase.value, "playlist": None, "local_id": s.local_id,
         "identity": None, "title": s.title, "episode_id": s.episode_id, "app_owned": True,
         "started_at": s.started_at, "tracks": s.tracks, "position": s.position, "furthest": s.furthest,
         "heard": s.heard, "transition": s.transition,
@@ -48,16 +48,15 @@ def encode(s: Session) -> str:
     return json.dumps(state, sort_keys=True)
 
 
-def restore(state: dict, client, identity, candidates) -> Session:
+def restore(state: dict, candidates) -> Session:
     state = decode(state)
     if not state.get('app_owned'):
         raise ValueError('Native Radio checkpoint must be upgraded before restoration')
-    s = Session(None, candidates, None, state["title"], app_owned=True, phase=state["phase"])
-    for key in ("playlist", "local_id", "episode_id", "started_at", "tracks", "position",
+    s = Session(candidates, state["title"], phase=state["phase"])
+    for key in ("local_id", "episode_id", "started_at", "tracks", "position",
                 "heard", "transition", "choices"):
         if key in state:
             setattr(s, key, state[key])
-    s.selected = list(s.tracks)
     s.furthest = state.get("furthest", s.position)
     s.launch_id = state.get("launch_id")
     s.seed_playback_id = state.get('seed_playback_id')
@@ -145,8 +144,8 @@ class RadioPersistence:
         """
         if self.paused():
             return None
-        with self.lock, store._lock:
-            with store.conn.atomic():
+        with self.lock:
+            with self.checkpoints.native_upgrade_transaction():
                 state = self.load()
                 if not state or state.get('app_owned'):
                     return state
@@ -170,10 +169,8 @@ class RadioPersistence:
                     else:
                         entries = []
                         for track in tracks:
-                            source = store.conn.execute('''
-                                SELECT id,recording_id FROM track_sources WHERE recording_id=?
-                                ORDER BY CASE WHEN video_id=? THEN 0 ELSE 1 END,id LIMIT 1
-                            ''', (track.get('recording_id'), track.get('video_id'))).fetchone()
+                            source = self.checkpoints.resolve_track_source(
+                                track.get('recording_id'), track.get('video_id'))
                             if source is None:
                                 raise ValueError('Saved Radio recording no longer has a canonical source')
                             entries.append((source['id'], source['recording_id'], track.get('recording_reference'),
@@ -199,6 +196,15 @@ class RadioPersistence:
             # A failed import/repoint retains the old checkpoint and playlists.
             self.revision, self.last_saved, self.transient = revision, encoded, None
         return decode(state)
+
+    def save_if_dirty(self, session: Session):
+        """Avoid entering the SQLite writer on idle monitor ticks when unchanged."""
+        encoded = self.snapshot(session)
+        if encoded is None:
+            return
+        if encoded == self.last_saved and self.transient is None:
+            return
+        self.save(session)
 
     @finalizer
     def save(self, session: Session, *, store=None, now=None):
@@ -232,12 +238,15 @@ class RadioPersistence:
             self._write(json.dumps(state, sort_keys=True))
 
     def _write(self, encoded):
+        if encoded == self.last_saved and self.transient is None:
+            return
         # Keep an unsaved app session in memory while writes are paused or its
         # ordinary playlist has not yet been assigned.
-        state = json.loads(encoded)
-        if self.paused() or ('local_id' in state and state['local_id'] is None):
-            self.transient = encoded
-            return
+        if self.paused() or '"local_id": null' in encoded:
+            state = json.loads(encoded)
+            if self.paused() or ('local_id' in state and state['local_id'] is None):
+                self.transient = encoded
+                return
         if encoded != self.last_saved or self.transient is not None:
             self.revision = self.checkpoints.save(encoded, expected=self.revision)
         if encoded != self.last_saved:

@@ -15,9 +15,9 @@ from tests.store_fixture_support import (
     use_native_sql_calls, without_query_timing,
 )
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core import embedding_files, schema_inspection
+from yt_playlist.repos import embedding_files, schema_inspection
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import daily_model_selection as daily, model_selection, model_setup
 from yt_playlist.util.matching import identity_key
 
@@ -476,7 +476,6 @@ def test_budget_retry_preserves_completed_candidate_predictions(library, monkeyp
     interrupted = daily.maintain(store, now + 5)
     assert interrupted_fits == [3]
     assert interrupted['status'] == 'running' and len(interrupted['_evaluations']) == 1
-    model_selection.recover_interrupted(store)
     monkeypatch.setattr(daily, '_evaluate', original)
     assert complete(library, start=now + 65)['status'] == 'applied'
     assert [dim for dim, _, _ in library['calls']] == [2, 3, 3]
@@ -515,7 +514,6 @@ def test_file_database_reopen_resumes_completed_candidate(file_backed_store, mon
         reopened.init_schema()
     try:
         library['store'] = reopened
-        model_selection.recover_interrupted(reopened)
         assert reopened.model_selection.latest_daily_selection()['id'] == run['id']
         assert complete(library, start=library['now'] + 5)['status'] == 'applied'
         assert [dim for dim, _, _ in library['calls']] == [2, 3, 3]

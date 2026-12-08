@@ -10,10 +10,9 @@ from uuid import uuid4
 
 from yt_playlist.core.music_api_contract import TrackSelection
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.rec import onboarding
 from yt_playlist.rec.radio_startup import eligible_seeds
-from yt_playlist.repos.music_api import MusicAPIRepo
 from yt_playlist.util.version_policy import VersionSelection
 
 LOOKAHEAD = 3
@@ -83,7 +82,7 @@ class FirstSounds:
         with self.ctx.store.read_view() as reader:
             policy = reader.tracks.version_policy(
                 destination=[track['identity_key'] for track in saved])
-            sources = MusicAPIRepo(reader).sources_for({track['recording_id'] for track in candidates})
+            sources = music_api(self.ctx, store=reader).sources_for({track['recording_id'] for track in candidates})
             versions = VersionSelection(policy)
             present = {track['recording_id'] for track in saved}
             added = []

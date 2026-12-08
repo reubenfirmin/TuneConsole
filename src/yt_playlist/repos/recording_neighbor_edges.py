@@ -2,6 +2,9 @@
 from contextlib import closing
 import sqlite3
 
+from yt_playlist.core.sql import chunked, in_placeholders
+
+
 def neighbors(conn, recording_id, *, limit=32):
     """Both orientations of an unordered pair use indexed endpoint lookups."""
     return [tuple(row) for row in conn.execute('''
@@ -12,6 +15,28 @@ def neighbors(conn, recording_id, *, limit=32):
           FROM recording_neighbor_edges WHERE recording_b_id=?
         ORDER BY likeness DESC,evidence_support DESC,recording_b_id LIMIT ?
     ''', (recording_id, recording_id, limit))]
+
+
+def neighbors_many(conn, recording_ids, *, limit=32):
+    """Batch-load incident edges for a cohort of recordings in chunked queries."""
+    ids = list(dict.fromkeys(recording_ids))
+    result = {rid: [] for rid in ids}
+    for batch in chunked(ids):
+        marks = in_placeholders(batch)
+        for src, other, likeness, support in conn.execute(f'''
+            SELECT recording_a_id,recording_b_id,likeness,evidence_support
+              FROM recording_neighbor_edges WHERE recording_a_id IN ({marks})
+            UNION ALL
+            SELECT recording_b_id,recording_a_id,likeness,evidence_support
+              FROM recording_neighbor_edges WHERE recording_b_id IN ({marks})
+        ''', (*batch, *batch)):
+            result[src].append((other, likeness, support))
+    for rid, rows in result.items():
+        if rows:
+            rows.sort(key=lambda row: (-row[1], -row[2], row[0]))
+            if len(rows) > limit:
+                result[rid] = rows[:limit]
+    return result
 
 
 def adjacent_groups(conn, group_id, *, limit=32):

@@ -1,5 +1,6 @@
 """Exercise On Air's ordinary playlist through the actual /play handoff."""
 from copy import deepcopy
+import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -43,6 +44,12 @@ CONTEXT_FIELDS = [('playlistId', 'occurrenceId'), (), ('playlistId',), ('occurre
 CONTEXT_NAMES = ['complete', 'omitted', 'playlist-only', 'occurrence-only']
 
 
+def _next_from(rows):
+    ordered = tuple(rows)
+    return lambda view: next((row for row in ordered
+                              if row['key'] not in {track['key'] for track in view.selected}), None)
+
+
 def _wait_prepared(radio):
     # A yielded calculation can be scheduled between admitted Activity turns.
     # Wait for the prepared queue, rather than a momentarily empty writer.
@@ -61,7 +68,7 @@ def test_on_air_prefers_youtube_after_selection_and_prepares_it_during_a_local_o
         store, tmp_path, monkeypatch, opener):
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist
     from yt_playlist.repos import track_sources
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
 
     store.tracks.publish_local_music(snapshot(tmp_path), 10)
     local = store.conn.execute("SELECT id,recording_id FROM track_sources WHERE local_id='local-file-0'").fetchone()
@@ -267,8 +274,7 @@ def test_application_rotation_refills_once_and_native_status_identifies_the_exac
         ctx = app.state.ctx
         radio = ctx.radio
         rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
-        successors = iter(rows[f'autoplay-{index}'] for index in range(1, 5))
-        monkeypatch.setattr(radio.policy, 'next_track', lambda _: next(successors, None))
+        monkeypatch.setattr(radio.policy, 'next_track', _next_from(rows[f'autoplay-{index}'] for index in range(1, 5)))
         started = radio.start(recording_key=rows['autoplay-0']['key'])
         _wait_prepared(radio)
         _settle(client, store, started['local_id'], {account: remote})
@@ -359,8 +365,7 @@ def test_native_output_after_consecutive_unplayed_occurrences_can_be_highlighted
     with TestClient(app, base_url='http://localhost') as client:
         radio = app.state.ctx.radio
         rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
-        successors = iter(rows[f'failed-{index}'] for index in range(1, 7))
-        monkeypatch.setattr(radio.policy, 'next_track', lambda _: next(successors, None))
+        monkeypatch.setattr(radio.policy, 'next_track', _next_from(rows[f'failed-{index}'] for index in range(1, 7)))
         started = radio.start(recording_key=rows['failed-0']['key'])
         radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])
         assert _wait_prepared(radio)
@@ -379,7 +384,7 @@ def test_native_output_after_consecutive_unplayed_occurrences_can_be_highlighted
             pending = radio.recording_transition(started['episode_id'], third['occurrenceId'],
                                                 advance=True, unplayed=True, unplayed_reason='media_decode')
         fourth, = pending['entries']
-        assert settle_mirror(store.playlists, started['local_id'], {account: remote}) == 'confirmed'
+        _settle(client, store, started['local_id'], {account: remote})
         assert radio.session.position == 0
         assert [track['key'] for track in radio.session.heard] == [rows['failed-0']['key']]
         commands = Ctx.playback_commands(app.state.ctx)
@@ -612,8 +617,7 @@ def test_missing_ids_do_not_borrow_unrelated_on_air_context(store, monkeypatch, 
     with TestClient(app, base_url='http://localhost') as client:
         radio = app.state.ctx.radio
         rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
-        successors = iter(rows[f'guard-{index}'] for index in range(1, 3))
-        monkeypatch.setattr(radio.policy, 'next_track', lambda _: next(successors, None))
+        monkeypatch.setattr(radio.policy, 'next_track', _next_from(rows[f'guard-{index}'] for index in range(1, 3)))
         started = radio.start(recording_key=rows['guard-0']['key'])
         request = {'url': 'https://music.youtube.com/watch?v=guard-0', 'mixed': True, 'generated': True}
         if request_kind == 'ordinary':
@@ -638,7 +642,7 @@ def test_missing_ids_do_not_borrow_unrelated_on_air_context(store, monkeypatch, 
             response = client.post('/play', json=request).json()
             assert response['ok'], response
             frame = extension.receive_json()
-            while frame == {'ping': 1}:
+            while frame == {'ping': 1} or frame.get('type') == 'radio-session':
                 frame = extension.receive_json()
             assert 'list' not in parse_qs(urlparse(frame['url']).query)
             if request_kind in ('explicit_playlist', 'foreign_playlist'):
@@ -661,27 +665,35 @@ def test_retained_player_recovery_cannot_dispatch_after_a_new_user_action(store,
     with TestClient(app, base_url='http://localhost') as client:
         ctx = app.state.ctx
         rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
-        successors = iter(rows[f'cancel-{index}'] for index in range(1, 3))
-        monkeypatch.setattr(ctx.radio.policy, 'next_track', lambda _: next(successors, None))
+        monkeypatch.setattr(ctx.radio.policy, 'next_track', _next_from(rows[f'cancel-{index}'] for index in range(1, 3)))
         started = ctx.radio.start(recording_key=rows['cancel-0']['key'])
         _wait_prepared(ctx.radio)
-        readback = remote.get_playlist
+        publish_items = remote.ensure_playlist_items
+        create_playlist = remote.create_playlist
         cancelled = []
 
-        def read_and_cancel(identity, limit=None):
-            result = readback(identity, limit=limit)
-            ready = len(result.get('tracks') or []) == 3
-            if readback_ready and not ready:
-                remote.stale_reads = 0
-            if (ready if readback_ready else remote.stale_reads > 0) and not cancelled:
+        def trigger_cancel():
+            if not cancelled:
                 cancelled.append(len(sent))
                 if cancel == 'another_play':
                     ctx.bridge.begin_playback_intent()
                 else:
                     ctx.radio.stop(episode_id=started['episode_id'])
+
+        def create_and_cancel(*args, **kwargs):
+            identity = create_playlist(*args, **kwargs)
+            if not readback_ready:
+                trigger_cancel()
+            return identity
+
+        def ensure_and_cancel(identity, items, *, exact=False):
+            result = publish_items(identity, items, exact=exact)
+            if readback_ready and len(remote.playlists[identity]['tracks']) == 3:
+                trigger_cancel()
             return result
 
-        monkeypatch.setattr(remote, 'get_playlist', read_and_cancel)
+        monkeypatch.setattr(remote, 'create_playlist', create_and_cancel)
+        monkeypatch.setattr(remote, 'ensure_playlist_items', ensure_and_cancel)
         sent = []
         # Keep send_control's real playback-intent check, and observe only
         # frames that actually pass it and reach the connected transport.
@@ -716,15 +728,22 @@ def test_on_air_plays_before_delayed_readback_then_keeps_one_growing_queue(store
     with TestClient(app, base_url='http://localhost') as client:
         radio = app.state.ctx.radio
         rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
-        successors = iter(rows[f'delayed-{index}'] for index in range(1, 5))
-        monkeypatch.setattr(radio.policy, 'next_track', lambda _: next(successors, None))
+        successors = [rows[f'delayed-{index}'] for index in range(1, 5)]
+        monkeypatch.setattr(
+            radio.policy,
+            'next_track',
+            lambda view: next(
+                (t for t in successors if t['key'] not in {row['key'] for row in view.selected}),
+                None,
+            ),
+        )
         started = radio.start(recording_key=rows['delayed-0']['key'])
         first = started['entries'][0]
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as extension:
-            # Dispatch before provider membership is confirmed. Independent
-            # preparation may already have appended the saved forward window.
+            # Playlist-first launch creates the provider playlist immediately
+            # without waiting on delayed YouTube readback.
             _, initial = _dispatch(client, extension, first)
-            assert initial == {'v': ['delayed-0']}
+            assert initial == {'v': ['delayed-0'], 'list': ['PL_MIRROR_1'], 'index': ['0']}
             assert store.playlists.mirror_state(started['local_id'])['mirror_attempt']
             _wait_prepared(radio)
             remote.stale_reads = 0
@@ -745,7 +764,7 @@ def test_on_air_plays_before_delayed_readback_then_keeps_one_growing_queue(store
             _, continued = _dispatch(client, extension, second, continuation=True)
             assert continued == {'v': ['delayed-1'], 'list': ['PL_MIRROR_1'], 'index': ['1']}
             assert radio.rotate_recording(started['episode_id'], second['occurrenceId'])['ok']
-            _wait_for_directions(radio)
+            _wait_prepared(radio)
             remote.stale_reads = 0
             _settle(client, store, started['local_id'], {account: remote})
             assert remote.writes == writes + 1
@@ -792,7 +811,8 @@ def test_mix_tape_plays_before_native_confirmation_and_recovers_one_complete_que
     with TestClient(app, base_url='http://localhost') as client:
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as extension:
             _, query = _dispatch(client, extension, first)
-            assert query == {'v': ['first']}
+            assert query == ({'v': ['first']} if disconnected else
+                             {'v': ['first'], 'list': ['PL_MIRROR_1'], 'index': ['0']})
             clients[account] = remote
             remote.stale_reads = 0
             _settle(client, store, playlist, clients)
@@ -828,7 +848,7 @@ def test_ordinary_on_air_prepares_independently_of_native_output(store, monkeypa
         assert any(branch['tracks'] for branch in radio.status()['directions'])
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as extension:
             frame, query = _dispatch(client, extension, first)
-            assert query == {'v': ['original-0']}
+            assert query == {'v': ['original-0'], 'list': ['PL_MIRROR_1'], 'index': ['0']}
             _settle(client, store, started['local_id'], {account: remote})
             extension.send_json(dict(type='play', videoId='original-0', playbackId=frame['playbackId'],
                 playlist='PL_MIRROR_1', brandKnown=True, brandId='', paused=False,
@@ -858,14 +878,13 @@ def test_on_air_grows_one_youtube_playlist_across_local_songs_retry_and_resume(s
         rows = store.radio_catalog.starter_library_tracks(600)
         by_video = {row['video_id']: row for row in rows if row['video_id']}
         local = next(row for row in rows if row['local_id'])
-        successors = iter((local, by_video['cloud-two'], by_video['cloud-three']))
-        monkeypatch.setattr(radio.policy, 'next_track', lambda _: next(successors, None))
+        monkeypatch.setattr(radio.policy, 'next_track', _next_from((local, by_video['cloud-two'], by_video['cloud-three'])))
         started = radio.start(recording_key=by_video['cloud-one']['key'])
         assert started['ok'] and started['app_owned'] and _wait_prepared(radio)
         first, = started['entries']
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as extension:
             first_frame, query = _dispatch(client, extension, first)
-            assert query == {'v': ['cloud-one']}
+            assert query == {'v': ['cloud-one'], 'list': ['PL_MIRROR_1'], 'index': ['0']}
             scope = store.playlists.get_playlist(started['local_id']).playlist_scope_id
             assert first_frame['playlistContext'] == scope
 
@@ -945,7 +964,7 @@ def test_disconnected_mirror_does_not_block_playback_or_substitute_a_different_s
             assert query == {'v': ['one']}
             remote = MirrorClient()
             clients[account] = remote
-            assert settle_mirror(store.playlists, playlist, clients) == 'confirmed'
+            _settle(client, store, playlist, clients)
             _, query = _dispatch(client, extension, entry)
             assert query['list'] == ['PL_MIRROR_1']
             _video(store, 'other-source')
@@ -954,3 +973,84 @@ def test_disconnected_mirror_does_not_block_playback_or_substitute_a_different_s
             _, query = _dispatch(client, extension, {**entry, 'videoId': 'other-source'})
             assert query == {'v': ['other-source']}
             assert remote.creations == 1
+
+
+def test_create_first_mirror_respects_reconcile_mirror_ownership(store):
+    account = store.accounts.upsert_account('main', None, True)
+    playlist = store.playlists.create_device_playlist(
+        'Generated Songs', [_video(store, 'one'), _video(store, 'two')],
+        account_id=account, generated=True)
+    entered, release = threading.Event(), threading.Event()
+    remote = MirrorClient()
+    create_playlist = remote.create_playlist
+
+    def slow_create(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return create_playlist(*args, **kwargs)
+
+    remote.create_playlist = slow_create
+    results = {}
+
+    def run_reconcile():
+        results['reconcile'] = store.playlists.reconcile_mirror(playlist, {account: remote})
+
+    worker = threading.Thread(target=run_reconcile)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert store.playlists.create_first_mirror(playlist, {account: remote}) is None
+        assert playlist in store.playlists._mirroring
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert results['reconcile'] in ('pending_update', 'confirmed')
+    assert playlist not in store.playlists._mirroring
+    assert remote.creations == 1
+
+
+def test_concurrent_create_first_mirror_waits_and_returns_linked_playlist(store):
+    account = store.accounts.upsert_account('main', None, True)
+    playlist = store.playlists.create_device_playlist(
+        'Generated Songs', [_video(store, 'one'), _video(store, 'two')],
+        account_id=account, generated=True)
+    occurrence = store.playlists.device_playlist(playlist)['entries'][0]['id']
+    entered, release = threading.Event(), threading.Event()
+    remote = MirrorClient()
+    create_playlist = remote.create_playlist
+
+    def slow_create(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return create_playlist(*args, **kwargs)
+
+    remote.create_playlist = slow_create
+    first_result = {}
+
+    def run_first():
+        first_result['value'] = store.playlists.create_first_mirror(
+            playlist, {account: remote}, first=(occurrence, 'one'))
+
+    worker = threading.Thread(target=run_first)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        waiter_result = {}
+
+        def run_second():
+            waiter_result['value'] = store.playlists.create_first_mirror(
+                playlist, {account: remote}, first=(occurrence, 'one'))
+
+        waiter = threading.Thread(target=run_second)
+        waiter.start()
+        time.sleep(0.05)
+        release.set()
+        waiter.join(timeout=5)
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert first_result['value'] == {'provider_id': 'PL_MIRROR_1', 'index': 0}
+    assert waiter_result['value'] == {'provider_id': 'PL_MIRROR_1', 'index': 0}
+    assert remote.creations == 1
+    assert playlist not in store.playlists._mirroring

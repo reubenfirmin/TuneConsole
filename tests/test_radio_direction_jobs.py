@@ -32,8 +32,8 @@ def session():
     menu = RadioDirections(candidates, tracks[0])
     menu.update(tracks[:1], [], 0)
     queue = [tracks[0], *menu.slots[menu.active]['tracks'][:2]]
-    s = Session(None, candidates, None, 'Test', phase=Phase.PLAYING, app_owned=True,
-                tracks=queue, selected=list(queue), heard=tracks[:1],
+    s = Session(candidates, 'Test', phase=Phase.PLAYING,
+                tracks=queue, heard=tracks[:1],
                 position=0, furthest=0, transition=3, directions=menu)
     listening = RadioListening(None, RadioPolicy(None, lambda: 10.),
                                DomainLock('Radio test state', reentrant=True), lambda: 10.)
@@ -131,7 +131,6 @@ def test_queue_growth_is_an_ordinary_refill_input_and_preserves_saved_prefix():
     # The ordinary queue owner commits another successor after planning read it.
     committed = s.directions.slots[0]['tracks'][2]
     s.tracks.append(committed)
-    s.selected.append(committed)
     assert listening.publish_direction(s, initial)
     assert s.directions.slots[0]['tracks'][:3] == s.tracks[1:]
     assert len(s.directions.slots[0]['tracks']) == 6
@@ -141,7 +140,6 @@ def test_committed_later_occurrence_of_heard_song_survives_publication():
     s, listening = session()
     repeated = s.tracks[0]
     s.tracks.append(repeated)
-    s.selected.append(repeated)
     result = listening.prepare_direction(s, 0, cancelled=lambda: False)
     assert listening.publish_direction(s, result)
     assert s.directions.slots[0]['tracks'][:3] == s.tracks[1:]
@@ -208,7 +206,7 @@ def test_independent_head_conflict_keeps_saved_prefix_and_refills_useful_tail(mo
     shared = dict(key='199', video_id='199', title='199', artist='Artist 199')
     # The committed app queue is authoritative even when an alternative was
     # calculated before its new active head became visible in the stream menu.
-    s.tracks[1] = s.selected[1] = shared
+    s.tracks[1] = shared
     calls, useful, snapshots = {}, [], []
 
     def completed(session, slot, **kwargs):

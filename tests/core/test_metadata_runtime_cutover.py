@@ -10,9 +10,9 @@ from yt_playlist.core.migrations import metadata_runtime_cutover, retire_metadat
 from yt_playlist.core.migrations import migrate
 from yt_playlist.core.migrations import regular, schema_bootstrap
 from yt_playlist.core.migrations.runner import Context
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core import destination_schema
-from yt_playlist.core import metadata_runtime_files
+from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.migrations.metadata_runtime_cutover import NATIVE_FORMAT
 from yt_playlist.repos import metadata_runtime, metadata_native
 from yt_playlist.core.migrations import (

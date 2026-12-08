@@ -3,27 +3,26 @@ from contextlib import ExitStack
 import json
 from operator import itemgetter
 
-from yt_playlist.core import recommendation_outputs, vibe_confidence
+from yt_playlist.core import vibe_confidence
+from yt_playlist.repos import recommendation_outputs
 from yt_playlist.repos import recording_selection
 from yt_playlist.repos.recording_library import library_playback_sources_sql, local_playable_sql
 from yt_playlist.repos import recommendation_chunks, recommendation_pool_membership
 from yt_playlist.repos.catalog_query import IS_PLAYABLE_SQL, LIBRARY_RECORDINGS_SQL
 from yt_playlist.core.db_revisions import column_group_reads
-from yt_playlist.repos.recommendation_build_state import release_pool
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos import listening_views
 from yt_playlist.repos.rating_queries import liked_music_selection, LIKED, RATING_JOIN
 from .base import Repo, lookup_read, snapshot_read, synchronized
 from . import recommendation_publication as publication, recommendation_file_writes
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 class RecommendationPublicationsRepo(Repo):
     @finalizer
     def reserve_file(self, build, surface, chunk_key, integrity):
         with publication.staging_write(self) as conn:
-            publication._touch(conn, build)
             return recommendation_file_writes.reserve(conn, recommendation_chunks.OWNER, surface, chunk_key, integrity)
 
     @snapshot_read
@@ -69,88 +68,45 @@ class RecommendationPublicationsRepo(Repo):
         return BundleInputs(self.conn).pool_matches(identity, prepared)
 
     @finalizer
-    def claim(self, plan, digest, *, owner=None):
-        return publication.claim(self, plan, digest, owner=owner)
+    def start_build(self, plan, digest):
+        return publication.start_build(self, plan, digest)
 
-    @lookup_read
-    def staged_slots(self, build, slots):
-        if len(slots) > publication.SLOT_BATCH_ROWS:
-            raise ValueError('Recommendation slot lookup exceeds its batch budget')
-        result = {}
-        for slot in slots:
-            row = self.conn.execute('SELECT p.content_digest FROM recommendation_surface_pools m '
-                'JOIN recommendation_pools p ON p.id=m.pool_id WHERE m.generation_id=? AND m.surface=? '
-                'AND m.mode_key=? AND m.purpose=?',
-                (build.generation_id, slot.surface, slot.mode_key, slot.purpose)).fetchone()
-            if row:
-                result[slot.surface, slot.mode_key, slot.purpose] = row[0]
-        return result
+    def release_build(self, build):
+        return publication.release_build(self, build)
 
     @finalizer
     def begin_pool(self, build, prepared):
         return publication.begin_pool(self, build, prepared)
-
-    @lookup_read
-    def pool_size(self, identity):
-        return self.conn.execute('SELECT count(*) FROM recommendation_candidates WHERE pool_id=?', (identity,)).fetchone()[0]
 
     @finalizer
     def append_pool(self, build, identity, candidates, start):
         if len(candidates) > publication.BATCH_ROWS:
             raise ValueError('Recommendation pool append exceeds its batch budget')
         with publication.staging_write(self) as conn:
-            publication._touch(conn, build)
             recommendation_pool_membership.append(conn, identity, candidates, start)
 
     @lookup_read
     def verify_pool(self, identity, prepared):
-        # Staging owns an unfinished pool, and sealed membership is immutable.
-        # Check that indexed owner without cloning the whole memory database.
         return recommendation_pool_membership.verify(self.conn, identity, prepared)
 
     @finalizer
-    def attach_pool(self, build, slot, identity):
-        with publication.staging_write(self) as conn:
-            publication._touch(conn, build)
-            conn.execute('UPDATE recommendation_pools SET complete=1 WHERE id=? AND complete=0', (identity,))
-            conn.execute('INSERT INTO recommendation_surface_pools '
-                '(generation_id,surface,mode_key,purpose,pool_id) VALUES (?,?,?,?,?)',
-                (build.generation_id, slot.surface, slot.mode_key, slot.purpose, identity))
-            release_pool(conn, build.generation_id, identity)
-
-    @lookup_read
-    def staged_outputs(self, build, outputs):
-        if len(outputs) > publication.OUTPUT_BATCH_ROWS:
-            raise ValueError('Recommendation output lookup exceeds its batch budget')
-        result = {}
-        for output in outputs:
-            row = self.conn.execute(f'SELECT content_digest FROM {recommendation_chunks.VIEW} WHERE generation_id=? '
-                'AND surface=? AND chunk_key=?', (build.generation_id, output.surface, output.chunk_key)).fetchone()
-            if row:
-                result[output.surface, output.chunk_key] = row[0]
-        return result
+    def attach_pool(self, build, slot, identity, content_digest):
+        return publication.attach_pool(self, build, slot, identity, content_digest)
 
     @finalizer
     def record_outputs(self, plan, build, files):
         if len(files) > publication.OUTPUT_BATCH_ROWS:
             raise ValueError('Recommendation manifest write exceeds its batch budget')
         with publication.staging_write(self) as conn:
-            publication._touch(conn, build)
             for output, file, identity in files:
                 recommendation_file_writes.complete(conn, identity, recommendation_chunks.OWNER, output.surface, output.chunk_key, file)
                 publication._output(conn, plan, build.generation_id, output, file[0], identity)
 
     @finalizer
-    def ready(self, plan, build):
-        with publication.staging_write(self) as conn:
-            publication._touch(conn, build)
-            publication._ready(conn, plan, build.generation_id)
-
-    @finalizer
     @synchronized
-    def publish(self, build, at, *, retire_surfaces=()):
+    def publish(self, plan, build, at, *, retire_surfaces=()):
         with self.conn.atomic():
-            result = publication.finish(self.conn, build, at)
+            result = publication.finish(self.conn, plan, build, at)
             if retire_surfaces:
                 self.conn.execute('UPDATE recommendation_generation_surfaces SET selected=0 WHERE selected=1 AND surface IN (' +
                                   in_placeholders(retire_surfaces) + ')', tuple(retire_surfaces))
@@ -170,7 +126,7 @@ class RecommendationPublicationsRepo(Repo):
 
     @snapshot_read
     def retirement_pending(self):
-        return publication.retirement_pending(self.conn)
+        return publication.retirement_pending(self.conn, store=self._store)
 
     def checkpoint_retirement(self):
         """Best-effort WAL copy after a bounded turn has released its writer."""
@@ -818,12 +774,12 @@ class RecommendationPublicationsRepo(Repo):
             pages.append((mode, purpose, pool, rows))
         return generation, pages
 
-    @synchronized
     @finalizer
+    @synchronized
     def retain(self, kind, external_key, generation_id):
         return publication.retain(self.conn, kind, external_key, generation_id)
 
-    @synchronized
     @finalizer
+    @synchronized
     def release(self, kind, external_key):
         return publication.release(self.conn, kind, external_key)

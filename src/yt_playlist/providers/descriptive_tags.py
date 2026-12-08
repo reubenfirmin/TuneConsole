@@ -1,5 +1,5 @@
 """Retain bounded native tags; descriptive filtering belongs to profile resolution."""
-from yt_playlist.repos.metadata_observations import MetadataObservation
+from yt_playlist.core.metadata_observations import MetadataObservation
 
 MAX_TAGS = 128  # Covers every genre claim in a non-truncated Wikidata response.
 

@@ -5,15 +5,14 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.repos.model_state import RecordingModelUpdate
-from yt_playlist.rec import (content_model, embedding_training as training, embedding_vectors as embed, measurement,
-                             model_refresh, mode_inputs, mode_surfaces, rec_params, rec_worker, taste_modes)
+from yt_playlist.rec import content_model, embedding_training as training, embedding_vectors as embed, measurement, model_refresh, mode_inputs, rec_params, rec_worker, mode_inputs as mode_surfaces
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls, without_query_timing,
 )
-from yt_playlist.core import schema_inspection
-from yt_playlist.library import mode_composition
-from yt_playlist.core.store import Store
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition import mode_composition
+from yt_playlist.composition.store import Store
 from yt_playlist.core.worker_coordinator import BACKGROUND
 
 
@@ -30,19 +29,9 @@ def _seed_library(store, *, per_genre=27):
          'title': f'{genre} {i}', 'artist': 'Artist', 'genre': genre}
         for genre in ('Techno', 'Jazz', 'Rock') for i in range(per_genre)])
     tracks = [row[0] for row in store.conn.execute('SELECT id FROM recordings ORDER BY id')]
-    rec_params.set_param(store, "modes_k", 3)
-    rec_params.set_param(store, "modes_min_members", 20)
     store.history.import_play_events(iid, [(f"techno {i}|artist", f"Techno-{i}", 2000.0)
                                    for i in range(4)])
     assert model_refresh.rebuild(store, 1000.0) is not None
-    _, vectors, index = embed.load_content_vectors(store)
-    store.modes.replace_modes([
-        {'mode_id': mid, 'label': genre, 'families': [[genre.lower(), 1]],
-         'centroid': vectors[index[f'{genre.lower()} 0|artist']].copy(),
-         'space': embed.content_space_id(store), 'size': per_genre,
-         'rep_keys': [f'{genre.lower()} 0|artist']}
-        for mid, genre in enumerate(('Techno', 'Jazz', 'Rock'), 1)], [], 1000.)
-    assert len(store.modes.list_modes(active_only=True)) == 3
     return tracks
 
 
@@ -127,7 +116,7 @@ def test_content_update_refreshes_original_models_and_places_track(store, librar
     with monkeypatch.context() as initial:
         initial.setattr(mode_inputs, '_calculate_bundles', lambda reader, now:
             ({'all': {'wheelhouse': existing}}, []))
-        mode_surfaces.prepare_bundles(store, 1000.0)
+        mode_composition.prepare_bundles(store, 1000.0)
     space = embed.content_space_id(store)
     # Metadata ingestion is below repair of the model and candidate pools.
     seed_publication_subjects(store, [{'key': 'zz extra|artist', 'video_id': 'extra',
@@ -142,10 +131,8 @@ def test_content_update_refreshes_original_models_and_places_track(store, librar
               store.rec_query.tracks_by_keys(store.rec_query.library_keys()).items()]
     monkeypatch.setattr(mode_inputs, '_rank_pools', lambda *args, **kwargs:
                         {'wheelhouse': ranked, 'explore': ranked, 'comfort': ranked, 'fresh': []})
-    assert mode_surfaces.prepare_bundles(store, 2000) is not None
+    assert mode_composition.prepare_bundles(store, 2000) is not None
     assert embed.content_space_id(store) == space
-    assert {m['mode_id'] for m in taste_modes.live_modes(store)} == {
-        m['mode_id'] for m in store.modes.list_modes(active_only=True)}
     assert key in store.rec_model.content_vectors_by_keys([key])
     assert key in _pool_keys(store, 'wheelhouse')
 
@@ -163,7 +150,7 @@ def test_current_groups_are_not_recomputed_at_every_startup(store, library, monk
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', ranked)
     saved = None
     if prepared:
-        mode_surfaces.prepare_bundles(store, 1000.0)
+        mode_composition.prepare_bundles(store, 1000.0)
         saved = _pool_keys(store, 'wheelhouse')
     else:
         assert store.recommendations.head('home') is None
@@ -172,15 +159,12 @@ def test_current_groups_are_not_recomputed_at_every_startup(store, library, monk
         raise AssertionError("Startup must reuse the saved model and current groups")
 
     monkeypatch.setattr(content_model, "build_library_content", forbidden)
-    monkeypatch.setattr(taste_modes, "prepare_modes", forbidden)
     generation = store.rec_model.content_generation()
-    groups = store.modes.list_modes()
     worker = _worker(store)
     monkeypatch.setattr(worker, '_start_loop', lambda: None)
     worker._refresh_bundles()
     assert store.rec_model.content_generation() == generation
     assert store.recommendations.head('home') is not None
-    assert [m['mode_id'] for m in store.modes.list_modes()] == [m['mode_id'] for m in groups]
     if prepared:
         assert _pool_keys(store, 'wheelhouse') == saved
 
@@ -192,7 +176,7 @@ def test_startup_repairs_absent_discovery_songs_while_reusing_saved_groups(store
     # Discovery encoding and the subsequent worker's ranking remain real.
     with monkeypatch.context() as initial:
         initial.setattr(mode_inputs, '_calculate_bundles', lambda *args: ({}, []))
-        mode_surfaces.prepare_bundles(store, 1000)
+        mode_composition.prepare_bundles(store, 1000)
     discoveries = [{'key': f'new {i}|new artist {i}', 'video_id': f'v{i}',
         'title': f'New {i}', 'artist': f'New artist {i}', 'genre': 'Jazz', 'year': '2020'}
         for i in range(12)]
@@ -219,7 +203,6 @@ def test_startup_repairs_absent_discovery_songs_while_reusing_saved_groups(store
                     store.rec_query.tracks_by_keys(store.rec_query.library_keys()).items()]
     for name in ('for_you', 'explore_for_you', 'comfort_listening'):
         monkeypatch.setattr(surfaces, name, lambda *args, **kwargs: library_pool)
-    monkeypatch.setattr(taste_modes, "prepare_modes", forbidden)
     monkeypatch.setattr(training, "build_vectors_from_baskets", forbidden)
     worker = _worker(store)
     monkeypatch.setattr(worker, '_start_loop', lambda: None)

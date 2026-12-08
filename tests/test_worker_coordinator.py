@@ -238,9 +238,14 @@ def test_background_reads_are_independent_and_only_finalize_can_write(coordinato
             store.conn.execute("INSERT INTO settings(key,value) VALUES('forbidden','value')")
         with pytest.raises(RuntimeError, match='requires a reader'):
             raw.execute('SELECT 1')
-        reader = store.conn
+        from yt_playlist.core.db_context import _REQUEST_READ
+        scope = _REQUEST_READ.get()
+        assert scope is not None and scope._view is not None
         finalize(store.settings.set_setting, 'phase-test', 'published')
-        assert store.conn is not raw and store.conn is not reader
+        # finalize() releases the borrowed reader so the next read re-acquires
+        # a fresh committed view (reusing a pooled connection is expected).
+        assert scope._view is None
+        assert store.conn is not raw
         assert store.settings.get_setting('phase-test') == 'published'
 
     coordinator.submit(background).result(5)
@@ -423,12 +428,16 @@ def test_pending_publication_root_survives_worker_reader_replacement(coordinator
     generation = publish_bundles(store, {'all': {}}, now=1000)
 
     def background():
-        reader = store.conn
+        from yt_playlist.core.db_context import _REQUEST_READ
+        scope = _REQUEST_READ.get()
+        _ = store.conn
+        assert scope is not None and scope._view is not None
         captured, close = group_roots.pending_roots(store).capture(
             lambda: {'recommendation_generations': [generation]}, 1001, sql_only=True)
         assert captured == {'recommendation_generations': [generation]}
         assert close in store._connection._before_close_callbacks
-        assert store.conn is not reader
+        # capture() finalized on the writer, releasing the borrowed reader view.
+        assert scope._view is None
         finalize(lambda: None)
         assert len(store.group_evidence.identities('pending', '', 128)) == 1
         close()

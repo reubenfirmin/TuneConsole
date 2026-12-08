@@ -14,10 +14,10 @@ import pytest
 
 from tests.conftest import FakeClient
 from tests.test_local_source_storage import snapshot
-from tests.test_playlist_mirroring import MirrorClient
+from tests.test_playlist_mirroring import MirrorClient, settle_mirror
 from yt_playlist.controllers.music_api import MusicAPI
 from yt_playlist.controllers.recommendation_jobs import CollectionCommands
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.music_api_contract import PlayMusic
 from yt_playlist.core.playlist_backup_files import PlaylistBackupFiles
 from yt_playlist.library import generated_acquisition, recording_playlists, playlist_undo
@@ -165,7 +165,7 @@ def test_local_listen_protects_only_its_playlist_through_the_shared_routes(store
         pid = recording_playlists.save_generated(store, local_case.api, 'Played mix',
             [{'recording_id': local_case.recording, 'video_id': 'exact-upload'}], account_id=account, now=1)
         provider = MirrorClient()
-        assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'confirmed'
+        assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
     else:
         pid = save_generated(store, local_case, 'Played mix', account)
     unplayed = save_generated(store, local_case, 'Same songs, never played', account)
@@ -183,7 +183,8 @@ def test_local_listen_protects_only_its_playlist_through_the_shared_routes(store
         # HTTP acknowledges durable capture. Projection rejects a conflicting
         # reuse of the listen ID without moving its original playlist evidence.
         assert web.post(requests[-1]['path'], json=changed).status_code == 204
-        local_case.app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
+        while store.playback_feedback.pending():
+            local_case.app.state.ctx.work.run_worker('playback_feedback', playback_feedback.drain, store)
     events = [dict(row) for row in store.conn.execute('SELECT * FROM play_events')]
     assert len(events) == 1 and events[0]['audible_s'] == 1 and events[0]['local_completed_at'] is not None
     assert events[0]['membership_ref_id'] == pid and events[0]['account_id'] is None
@@ -216,7 +217,7 @@ def test_youtube_playlist_listen_survives_cleanup_after_playback_stops(store, lo
     unplayed = save_generated(store, local_case, 'Same song, never played', owner)
     provider = MirrorClient() if ownership == 'mirrored' else None
     if provider:
-        assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'confirmed'
+        assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
     else:
         assert store.playlists.get_playlist(pid).provider_playlist_id is None
     scope = store.playlists.get_playlist(pid).playlist_scope_id
@@ -248,6 +249,8 @@ def test_youtube_playlist_listen_survives_cleanup_after_playback_stops(store, lo
             direct = web.post('/play', json={'url': navigation['url'], 'mixed': True}).json()
             assert direct['ok'] is True
             direct_navigation = socket.receive_json()
+            while direct_navigation.get('type') != 'navigate':
+                direct_navigation = socket.receive_json()
             assert 'playlistContext' not in direct_navigation
             direct_frames = run_playlist_scenario('playlist_context_capture', direct_navigation)
             assert all('playlistContext' not in frame for frame in direct_frames)
@@ -275,6 +278,8 @@ def test_local_cleanup_rechecks_changes_and_requires_a_complete_backup(store, lo
             track = local_case.app.state.local_music.catalog['tracks']['local-file-0']
             assert local_case.app.state.local_music.record_listen('local-file-0', str(uuid4()),
                 track['recordingReference'], .6, True, False, 'UTC', playlist_id=pid) == 'accepted'
+            while store.playback_feedback.pending():
+                assert playback_feedback.drain(store)
         elif change == 'adopt':
             store.playlists.set_playlist_provenance(scope, origin='tuneconsole', adopted=True)
         elif change == 'active':
@@ -337,9 +342,11 @@ def test_local_playlist_listen_survives_a_later_account_and_mirror(store, local_
     track = local_case.app.state.local_music.catalog['tracks']['local-file-0']
     assert local_case.app.state.local_music.record_listen('local-file-0', str(uuid4()),
         track['recordingReference'], .6, True, False, 'UTC', playlist_id=pid) == 'accepted'
+    while store.playback_feedback.pending():
+        assert playback_feedback.drain(store)
     account = store.accounts.upsert_account('Main', None, True)
     provider = MirrorClient()
-    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
     assert store.charts.get_playlist_playback_stats() == {pid: (NOW, 1)}
     assert generated_acquisition.gc_generated_playlists(store, {account: provider}, NOW + 1) == []
     assert store.playlists.get_playlist(pid) is not None and provider.playlists
@@ -361,7 +368,7 @@ def test_local_cleanup_keeps_playlist_when_its_recovery_record_cannot_be_saved(s
 
 
 def test_live_player_protects_paused_playlist_until_stop_or_disconnect(store, local_case):
-    from yt_playlist.library.worker_composition import collection_commands
+    from yt_playlist.composition.worker_composition import collection_commands
 
     pid = save_generated(store, local_case)
     worker = SimpleNamespace(ctx=local_case.app.state.ctx,

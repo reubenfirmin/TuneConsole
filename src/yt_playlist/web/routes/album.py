@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.activity import activity_for
+from yt_playlist.core.worker_coordinator import URGENT
 from yt_playlist.web.album_art import cover_and_mosaic
 from yt_playlist.web.context import Ctx
 from yt_playlist.util.navigation import playlist_url
@@ -35,7 +36,7 @@ def build(ctx):
         if await run_in_threadpool(_needs_publish, browse):
             prepared = activity_for(ctx).start_worker(commands.context,
                 args=(browse, opportunity), kwargs={**kwargs, 'publish': True},
-                name='prepare album page')
+                name='prepare album page', priority=URGENT)
             return await asyncio.shield(asyncio.wrap_future(prepared))
         return await run_in_threadpool(commands.context, browse, opportunity, **kwargs)
 
@@ -146,7 +147,7 @@ def build(ctx):
         if not browse:
             return rejected('album_required')
         try:
-            from yt_playlist.library.music_api_composition import music_api
+            from yt_playlist.composition.music_api_composition import music_api
             result = await activity_for(ctx).to_thread(commands.create_playlist, browse, name, music_api(ctx))
         except ActionInputError as exc:
             return rejected(exc.code)

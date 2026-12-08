@@ -1,7 +1,7 @@
 """Lineage and capture queries for offline Vibe audits."""
 
 from .schema_catalog import catalog_rows
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def contributor_measurements(conn, inputs, limit):

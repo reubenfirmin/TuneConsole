@@ -3,13 +3,9 @@ from yt_playlist.repos import genre_identity
 from yt_playlist.repos.genre_contract import OWNERS, expression
 
 
-def read_expression(conn, alias, table):
-    return expression(alias)
-
-
 def read(conn, table, subject):
     column = OWNERS[table]
-    selected = read_expression(conn, 's', table)
+    selected = expression('s')
     row = conn.execute(f'SELECT {selected} FROM {table} s WHERE {column}=?', (subject,)).fetchone()
     return row[0] if row is not None else None
 

@@ -10,7 +10,8 @@ import pytest
 from tests.legacy_recommendation_fixture_support import recommendations
 from tests.repos.test_typed_recommendation_publication import plan, publish
 from tests.test_mode_refresh_worker import scheduled
-from yt_playlist.core import file_collection, recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import file_collection, recommendation_pools as pools
+from yt_playlist.repos import recommendation_outputs as outputs
 from yt_playlist.core.activity import WorkClosing
 from yt_playlist.rec import choice_evidence, group_roots, rec_worker
 from yt_playlist.rec.worker_queue import Job
@@ -75,8 +76,9 @@ def test_interrupted_pool_batch_rolls_back_its_rows_and_fence(recommendations, m
 def test_file_batches_resume_after_a_retained_reader_and_keep_build_outputs(recommendations):
     store = recommendations
     publish(store, plan(store))
-    build = store.recommendations.claim(plan(store, 'building'))
-    store.recommendations.stage(plan(store, 'building'), build)
+    building_plan = plan(store, 'building')
+    with store.recommendations.build(building_plan) as build:
+        store.recommendations.stage(building_plan, build)
     kept = {Path(row[0]) for row in store.conn.execute('SELECT filename FROM recommendation_chunks')}
     stale = [Path(outputs.publish(outputs.directory(store.conn), outputs.encode('orphan', str(i), i))[0])
              for i in range(3)]

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from tests.home_fixture_support import returning_listener
 from yt_playlist.library import listening_window
-from yt_playlist.library import vibes_access_composition
+from yt_playlist.composition import vibes_access_composition
 from yt_playlist.rec import account_growth, home_vibe, mix_tuning
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes.home_views import HomeViews

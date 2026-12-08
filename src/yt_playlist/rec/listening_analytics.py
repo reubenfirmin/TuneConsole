@@ -1,7 +1,7 @@
 """Journal capture and prepared listening analytics entry points."""
 import json
 
-from yt_playlist.library.listening_analytics_composition import preparation, calculate_from_reader
+from yt_playlist.composition.listening_analytics_composition import preparation, calculate_from_reader
 from yt_playlist.rec.listening_calculations import SCHEMA, FORMATS, FIELDS, number, document, partition
 
 

@@ -92,10 +92,11 @@ def test_radio_selection_owns_genre_reads_while_sync_owns_writer(installed, monk
 @pytest.mark.parametrize('installed', [107], indirect=True)
 def test_radio_checkpoint_uses_admitted_schema(installed):
     store, _ = installed
-    account = store.accounts.upsert_account('Radio', None, True)
+    store.accounts.upsert_account('Radio', None, True)
+    playlist_id = store.playlists.create_device_playlist('Radio', [], generated=True, allow_empty=True)
     persistence = RadioPersistence(store.radio_checkpoints)
-    session = Session(None, SimpleNamespace(tuning={}), account, 'Radio',
-                      phase=Phase.STOPPED, playlist='PROBE', local_id=1)
+    session = Session(SimpleNamespace(tuning={}), 'Radio',
+                      phase=Phase.STOPPED, local_id=playlist_id)
     queries = []
     store.conn.set_trace_callback(queries.append)
     try:

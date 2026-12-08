@@ -227,7 +227,7 @@ def test_projection_admission_releases_rejected_jobs(file_backed_store, monkeypa
     monotonic = 100
     monkeypatch.setattr(maintenance, 'time', SimpleNamespace(monotonic=lambda: monotonic))
     scheduled_kinds, accepting = [], False
-    expected = {'trends': True, 'cleanup': True, 'analytics': True, 'library_taste': True}
+    expected = {'trends': True, 'cleanup': True, 'analytics': True, 'library_taste': True, 'eclecticism': True}
     def schedule(kinds):
         scheduled_kinds.append(dict(kinds))
         return accepting
@@ -242,12 +242,12 @@ def test_projection_admission_releases_rejected_jobs(file_backed_store, monkeypa
     assert scheduled_kinds == [expected, expected] and projections.active == set(expected)
     summary = projections.run('library_taste')
     assert summary is not None and store.rec_proposals.library_taste_summary() == summary
-    assert projections.active == {'trends', 'cleanup', 'analytics'}
+    assert projections.active == {'trends', 'cleanup', 'analytics', 'eclecticism'}
     monotonic += 31
     projections.poll()
     assert scheduled_kinds == [expected, expected]
     projections.run('trends')
-    assert projections.active == {'cleanup', 'analytics'} and projections.completed['trends'][-1]
+    assert projections.active == {'cleanup', 'analytics', 'eclecticism'} and projections.completed['trends'][-1]
 
 
 def test_shutdown_cancels_disposable_jobs_and_rejects_rebuild(scheduled, monkeypatch):

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from yt_playlist.web.app import create_app
-from yt_playlist.rec import into_recently
+from yt_playlist.composition import into_recently
 from yt_playlist.controllers.story_preparation import StoryPreparation
 from yt_playlist.providers import wikipedia
 from tests.conftest import FakeClient
@@ -15,8 +15,8 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer,
     native_sql_calls, reuse_reporting_reader,
 )
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
 from tests.web_support import make_client
 
 NOW = 1_800_000_000
@@ -943,16 +943,18 @@ def test_story_connection_uses_recent_recording_instead_of_artists_dominant_old_
 
 def test_only_visible_known_stories_count_and_fragment_polls_do_not_count_again(store, monkeypatch):
     from tests.home_fixture_support import returning_listener
+    from tests.test_music_search import wait_for_projection
 
     returning_listener(store, 'vibes')
     _prepare_usable_stories(store, monkeypatch, 3)
-    client = _client(store)
-    for _ in range(2):
-        assert client.get('/home/into-recently').status_code == 200
-    assert store.rec_ledger.story_views() == {}
-    for subjects in [['artist:Band'], ['artist:Band', 'artist:Unknown'], ['artist:Band']]:
-        assert client.post('/home/into-recently/impressions', json={'subjects': subjects}).status_code == 204
-    assert store.rec_ledger.story_views() == {'artist:Band': {'views': 1, 'last_shown': NOW}}
+    with _client(store) as client:
+        for _ in range(2):
+            assert client.get('/home/into-recently').status_code == 200
+        assert store.rec_ledger.story_views() == {}
+        for subjects in [['artist:Band'], ['artist:Band', 'artist:Unknown'], ['artist:Band']]:
+            assert client.post('/home/into-recently/impressions', json={'subjects': subjects}).status_code == 204
+        wait_for_projection(store.playback_feedback.pending, 0)
+        assert store.rec_ledger.story_views() == {'artist:Band': {'views': 1, 'last_shown': NOW}}
 
 
 @pytest.mark.parametrize('cache_failure', [False, True], ids=['delayed-cache', 'failed-cache'])
@@ -1050,7 +1052,7 @@ def test_visible_story_acknowledgement_returns_while_writer_is_busy(file_backed_
 def test_story_variety_waits_for_next_edition_and_survives_restart(
         tmp_path, monkeypatch, native_sql_calls):
     from tests.genre_catalog_support import bound_catalog
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     bound_catalog(monkeypatch, entries=())
     subjects = [{'kind': 'artist', 'subject': f'artist:Band {i}', 'display': f'Band {i}'} for i in range(15)]

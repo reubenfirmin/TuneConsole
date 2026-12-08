@@ -191,7 +191,8 @@ def test_stream_song_play_dispatches_the_selected_saved_occurrence(page, radio_u
     def play(route):
         plays.append(route.request.post_data_json['url'])
         remote['playing'] = {'video_id': chosen['video_id'], 'playback_id': 'stream-play',
-                             'paused': False, 'output_ready': True}
+                             'paused': False, 'output_ready': True, 'queue_entry': entry}
+        api.playing = remote['playing']
         route.fulfill(json={'ok': True, 'playback_id': 'stream-play'})
 
     def observe(route):

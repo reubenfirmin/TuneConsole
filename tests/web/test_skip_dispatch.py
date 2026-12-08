@@ -45,7 +45,15 @@ def test_skip_dispatch_never_enters_worker_or_creates_browser_reply(store, monke
             assert ctx.bridge._pending == {}
             assert frames == ([{'type': 'next', 'videoId': 'repeat', 'brandId': 'main',
                                'playlist': 'PL', 'queueIndex': 3}] if connected else [])
-            assert client.post('/now-playing/next', json={'videoId': 'stale'}).json() == {'ok': False}
+            # A different videoId still dispatches one-way without context guards;
+            # an empty videoId is rejected.
+            assert client.post('/now-playing/next', json={'videoId': 'stale'}).json() == {'ok': connected}
+            assert frames == ([
+                {'type': 'next', 'videoId': 'repeat', 'brandId': 'main', 'playlist': 'PL', 'queueIndex': 3},
+                {'type': 'next', 'videoId': 'stale'},
+            ] if connected else [])
+            assert client.post('/now-playing/next', json={'videoId': ''}).json() == {
+                'ok': False, 'error': 'displayed video ID is required'}
         finally:
             release.set()
             future.result(5)

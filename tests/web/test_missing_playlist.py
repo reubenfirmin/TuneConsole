@@ -29,7 +29,7 @@ def missing(store, monkeypatch, tmp_path):
 
 def test_production_http_404_removes_only_the_empty_local_entry(missing, store, monkeypatch, tmp_path):
     from types import SimpleNamespace
-    from yt_playlist.core.identities import build_client
+    from yt_playlist.integrations.identities import build_client
 
     class Bridge:
         def execute(self, *args):

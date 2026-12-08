@@ -8,7 +8,7 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.repository_mock_support import no_database, transient_repository_store
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.rec import home_cards, measurement, mode_surfaces, stored_home
+from yt_playlist.rec import home_cards, measurement, stored_home, mode_inputs as mode_surfaces
 
 
 @pytest.fixture(scope='session')
@@ -113,7 +113,6 @@ def test_chosen_genres_reach_ranker_and_stay_on_final_recipe(home_store, monkeyp
     assert result.protos[0]["recipe"]["genre_request"] == {"kind": "chosen_genres", "include": ["jazz"]}
     assert result.protos[0]["recipe"]["ranker"] == "musical-group"
     assert result.protos[0]["recipe"]["group_id"] == "group"
-    home_store.modes.log_impressions.assert_not_called()
 
 
 def test_home_reuses_group_selection_until_recording_version_inputs_change(home_store, monkeypatch):

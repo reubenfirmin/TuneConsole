@@ -4,7 +4,9 @@ import pytest
 
 from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.core import fao
-from yt_playlist.library import executor, playlist_undo, sync, playlist_generated
+from yt_playlist.library import executor, playlist_undo
+from tests import sync_support as sync
+from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.library.playlist_metadata import GENERATED_DESCRIPTION, PROMOTED_DESCRIPTION
 
 

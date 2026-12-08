@@ -9,12 +9,13 @@ from yt_playlist.repos import playlist_scope_state as scope_state, track_sources
 from yt_playlist.repos.playlist_entry_rules import resolved_recording_id_sql
 from yt_playlist.repos.music_api import MusicAPIRepo
 from yt_playlist.core.action_errors import ActionInputError
+from yt_playlist.core.action_policy import UNDO_RETENTION_SECONDS
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos.recording_relationships import revision as version_revision
 
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.repos.models import Playlist
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 _FIRST_TRACK_THUMBNAIL = (
@@ -423,10 +424,10 @@ class PlaylistRepo(Repo):
     @synchronized
     def edit_device_playlist(self, playlist_id, revision, action, *, occurrence=None, title='',
                              added=(), membership_revision=None, before=None,
-                             source_policy=None, source_pin_id=None):
+                             source_policy=None, source_pin_id=None, now=None):
         with self.conn.atomic():
             row = self.conn.execute(
-                f'SELECT title,local_revision,edit_undo,playlist_scope_id FROM playlists WHERE id=? AND {_LOCAL_OWNER}',
+                f'SELECT title,local_revision,edit_undo,last_changed,playlist_scope_id FROM playlists WHERE id=? AND {_LOCAL_OWNER}',
                 (playlist_id,)).fetchone()
             if row is None:
                 return False
@@ -440,8 +441,13 @@ class PlaylistRepo(Repo):
             name = row['title']
             undo = json.dumps({'title': name, 'entries': prior})
             items = [item.copy() for item in prior]
+            current_time = time.time() if now is None else now
             if action == 'undo':
                 if not row['edit_undo']:
+                    return True
+                if (row['last_changed'] is not None
+                        and row['last_changed'] < current_time - UNDO_RETENTION_SECONDS):
+                    self.conn.execute('UPDATE playlists SET edit_undo=NULL WHERE id=?', (playlist_id,))
                     return True
                 restored = json.loads(row['edit_undo'])
                 name = restored['title']
@@ -499,23 +505,28 @@ class PlaylistRepo(Repo):
                 self.conn.executemany(
                     f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
                     ((item[0], playlist_id, position, *item[1:]) for position, item in enumerate(items)))
-            now = time.time()
             self.conn.execute('UPDATE playlists SET title=?,track_count=?,local_revision=?, '
                               'edit_undo=?,last_seen=?,last_changed=? WHERE id=?',
-                              (name, len(items), uuid4().hex, undo, now, now, playlist_id))
+                              (name, len(items), uuid4().hex, undo, current_time, current_time, playlist_id))
             self.conn.execute(
                 f"UPDATE main.playlists AS p SET thumbnail={_FIRST_TRACK_THUMBNAIL} "
                 "WHERE p.id=? AND NULLIF(p.thumbnail, '') IS NULL", (playlist_id,))
             return True
 
     @snapshot_read
-    def mirror_batch(self, after=0, limit=12):
+    def mirror_batch(self, after=0, limit=12, *, dirty_only=False):
         """Bounded cursor over ordinary playlists; each pass sees new evidence."""
-        return [row[0] for row in self.conn.execute('''
+        dirty = (
+            " AND (s.provider_playlist_id IS NULL OR p.mirror_attempt IS NOT NULL "
+            "OR p.mirror_baseline IS NULL "
+            "OR json_extract(p.mirror_baseline,'$.local_revision') IS NOT p.local_revision)"
+            if dirty_only else ''
+        )
+        return [row[0] for row in self.conn.execute(f'''
             SELECT p.id FROM playlists p JOIN playlist_scopes s ON s.id=p.playlist_scope_id
             WHERE p.is_current=1 AND p.id>? AND
               (s.kind='app' OR (s.kind='shared' AND p.account_id IS NOT NULL
-               AND s.provider_playlist_id NOT IN ('LM','SE')))
+               AND s.provider_playlist_id NOT IN ('LM','SE'))){dirty}
             ORDER BY p.id LIMIT ?
         ''', (after, limit))]
 
@@ -593,11 +604,20 @@ class PlaylistRepo(Repo):
 
     @finalizer
     @synchronized
-    def set_mirror_attempt(self, playlist_id, revision, attempt):
+    def set_mirror_attempt(self, playlist_id, revision, attempt, *, require_unlinked=False):
         with self.conn.atomic():
-            changed = self.conn.execute('''
-                UPDATE playlists SET mirror_attempt=? WHERE id=? AND is_current=1 AND local_revision=?
-            ''', (json.dumps(attempt) if attempt is not None else None, playlist_id, revision))
+            if require_unlinked:
+                changed = self.conn.execute('''
+                    UPDATE playlists SET mirror_attempt=?
+                    WHERE id=? AND is_current=1 AND local_revision=?
+                      AND mirror_attempt IS NULL
+                      AND EXISTS (SELECT 1 FROM playlist_scopes s
+                                  WHERE s.id=playlists.playlist_scope_id AND s.provider_playlist_id IS NULL)
+                ''', (json.dumps(attempt) if attempt is not None else None, playlist_id, revision))
+            else:
+                changed = self.conn.execute('''
+                    UPDATE playlists SET mirror_attempt=? WHERE id=? AND is_current=1 AND local_revision=?
+                ''', (json.dumps(attempt) if attempt is not None else None, playlist_id, revision))
             return changed.rowcount == 1
 
     @finalizer
@@ -775,11 +795,11 @@ class PlaylistRepo(Repo):
         with self.conn.atomic():
             playlist_cleanup_state.save(self.conn, account_id, remote, state)
 
-    @synchronized
+    @lookup_read
     def playlist_reference(self, ytm, account_id=None):
         return resolve(self.conn,ytm,account_id)
 
-    @synchronized
+    @lookup_read
     def playlist_provenance(self, ytm, *, account_id=None) -> dict:
         return scope_state.provenance(self.conn, resolve(self.conn, ytm, account_id))
 
@@ -796,16 +816,16 @@ class PlaylistRepo(Repo):
         with self.conn.atomic():
             scope_state.adopt(self.conn, ensure(self.conn, ytm), description)
 
-    @synchronized
+    @lookup_read
     def is_quarantined_playlist(self, ytm, *, account_id=None) -> bool:
         ytm = resolve(self.conn,ytm,account_id)
         return self.conn.execute('SELECT 1 FROM quarantined_playlists WHERE playlist_scope_id=?', (ytm,)).fetchone() is not None
 
-    @synchronized
+    @snapshot_read
     def quarantined_playlist_scope_ids(self) -> frozenset[int]:
         return frozenset(row[0] for row in self.conn.execute('SELECT playlist_scope_id FROM quarantined_playlists'))
 
-    @synchronized
+    @snapshot_read
     def playlist_video_types(self, playlist_id):
         return [row[0] for row in self.conn.execute(
             "SELECT t.video_type FROM playlist_tracks pt JOIN catalog_tracks t ON t.id=pt.track_id "
@@ -1068,7 +1088,7 @@ class PlaylistRepo(Repo):
             (playlist_id,)).fetchall()
         return [r["track_id"] for r in rows]
 
-    @synchronized
+    @snapshot_read
     def playlist_ids_for_video(self, video_id) -> set[int]:
         """Exact-video membership for the song destination picker, without loading every track."""
         rows = self.conn.execute(
@@ -1118,7 +1138,7 @@ class PlaylistRepo(Repo):
             self.conn.execute("UPDATE main.playlists SET is_current=0 WHERE id=? AND is_current=1", (playlist_id,))
             return True
 
-    @synchronized
+    @snapshot_read
     def get_playlists(self, *, quarantined_only=False) -> list[Playlist]:
         join = ('JOIN quarantined_playlists q ON q.playlist_scope_id=p.playlist_scope_id '
                 if quarantined_only else '')
@@ -1168,12 +1188,20 @@ class PlaylistRepo(Repo):
             row["track_count"], row["content_hash"], row["first_seen"],
             row["last_seen"], row["last_changed"], row["thumbnail"], row["created_at"], row["created_at_source"], row["playlist_scope_id"], bool(row["edit_undo"]))
 
-    @synchronized
+    @lookup_read
     def get_playlist_for_account(self, account_id, provider_playlist_id) -> Playlist | None:
         """Resolve a remote target afresh after sync may have replaced its local row."""
         row = self.conn.execute(
             "SELECT id FROM active_playlists WHERE account_id=? AND provider_playlist_id=?",
             (account_id, provider_playlist_id)).fetchone()
+        return self.get_playlist(row[0]) if row else None
+
+    @lookup_read
+    def get_playlist_by_provider_id(self, provider_playlist_id) -> Playlist | None:
+        """Indexed lookup by provider playlist ID without scanning all playlists."""
+        row = self.conn.execute(
+            "SELECT id FROM active_playlists WHERE provider_playlist_id=? LIMIT 1",
+            (provider_playlist_id,)).fetchone()
         return self.get_playlist(row[0]) if row else None
 
     @snapshot_read
@@ -1188,14 +1216,17 @@ class PlaylistRepo(Repo):
         return self.get_playlist(row[0]) if row else None
 
     def playback_context_entries(self, playlist_id):
-        from yt_playlist.library.playback_context import member_rows
-        return member_rows(MusicAPIRepo(self._store).member_sources('playlist', playlist_id))
+        members = MusicAPIRepo(self._store).member_sources('playlist', playlist_id)
+        return [{'id': member['occurrence_id'], 'recording_id': member['recording_id'],
+                 **member['metadata'],
+                 'youtube_ids': [source['video_id'] for source in member['sources'] if source.get('video_id')]}
+                for member in members]
 
-    @synchronized
+    @snapshot_read
     def get_playlist_track_keys(self, playlist_id) -> set[str]:
         return self.get_playlists_track_keys((playlist_id,)).get(playlist_id, set())
 
-    @synchronized
+    @snapshot_read
     def get_playlists_track_keys(self, playlist_ids) -> dict[int, set[str]]:
         requested = list(dict.fromkeys(playlist_ids))
         result = {pid: set() for pid in requested}
@@ -1266,7 +1297,7 @@ class PlaylistRepo(Repo):
         return {'id': playlist_id, 'videos': [video for video in videos if video is not None],
                 'unresolved': None in videos}
 
-    @synchronized
+    @snapshot_read
     def get_playlist_tracks_with_meta(self, playlist_id) -> list[tuple]:
         rows = self.conn.execute(
             "SELECT t.identity_key, t.video_id, t.title, t.artist, t.duration_s, t.available "
@@ -1296,10 +1327,10 @@ class PlaylistRepo(Repo):
                 self.conn.execute('BEGIN IMMEDIATE')
             scope_state.set_hidden(self.conn, ensure(self.conn, ytm, account_id), False)
 
-    @synchronized
+    @snapshot_read
     def get_hidden_playlists(self) -> set:
         return scope_state.hidden(self.conn)
 
-    @synchronized
+    @snapshot_read
     def get_playlist_groups(self) -> dict:
         return scope_state.groups(self.conn)

@@ -3,7 +3,7 @@ import pytest
 
 from tests.web.test_road_trip_routes import _app, _recipe, road_trip_http
 from yt_playlist.library.local_music import file_revision
-from yt_playlist.library.road_trip_composition import transitions
+from yt_playlist.composition.road_trip_composition import transitions
 from yt_playlist.rec import road_trip_candidates as candidates
 
 

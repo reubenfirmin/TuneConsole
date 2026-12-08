@@ -10,7 +10,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.audio_model_support import save_measured_vibe
-from yt_playlist.rec import autotune_run, eval_recs, scorecard
+from yt_playlist.rec import eval_recs, scorecard
 
 
 @pytest.mark.parametrize('width', [1440])
@@ -348,17 +348,6 @@ def test_model_health_groups_results_and_explains_tuning(health_live_app, store,
                          "by_ownership": {"cold": {"played": 2, "impressions": 8, "powered": False}},
                          "by_metadata": {"genre": {"missing": {"played": 1, "impressions": 5,
                                                                   "powered": False}}}})
-    store.settings.set_setting(autotune_run.RESULT_SETTING, json.dumps({
-        "ran_at": 1_792_512_000,
-        "winner": {"method": "svd", "dim": 64, "recall": .34},
-        "previous": {"method": "svd", "dim": 48, "recall": .29},
-        "grid": [{"method": "svd", "dim": 64, "recall": .34},
-                 {"method": "svd", "dim": 48, "recall": .29},
-                 {"method": "item2vec", "dim": 64, "recall": 0, "failed": True}],
-        "metric": "causal_temporal_recall", "in_sample": False,
-        "recs": {"compared": 15,
-                 "added": [{"title": "A new track with an extended title", "artist": "New artist"}],
-                 "dropped": [{"title": "A previous suggestion", "artist": "Another artist"}]}}))
     run = {"ran_at": 1_792_512_000, "status": "applied", "reason": "Improved predictions across multiple test periods.",
            "previous": {"method": "svd", "dim": 48}, "selected": {"method": "svd", "dim": 64},
            "comparison": {"eligible": True, "trials": 120, "windows": 3, "previous_score": .29, "score": .34},
@@ -435,7 +424,6 @@ def test_model_health_groups_results_and_explains_tuning(health_live_app, store,
     table = page.get_by_role("table", name="Automatic model comparison", exact=True)
     expect(table).to_be_visible()
     expect(table.get_by_role("row").filter(has_text="Track co-occurrence")).to_contain_text("Not enough evidence")
-    expect(page.get_by_text("A new track with an extended title", exact=True)).to_be_visible()
     expect(page.locator(".selection-history details")).to_have_count(0)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.get_by_role("link", name="Back to Model health", exact=True).click()
@@ -609,10 +597,6 @@ def test_automatic_selection_explains_waiting_and_empty_measurements(live_app, s
             store.tracks.upsert_track(f"selection-{i}", f"Track {i}", "Artist", None, 200)
         store.rec_model.replace_rec_vectors([(f"track {i}|artist", np.ones(2, dtype=np.float32).tobytes()) for i in range(100)])
         store.settings.set_setting("rec_dim", "128")
-        store.settings.set_setting(autotune_run.RESULT_SETTING, json.dumps({
-            "ran_at": -1000, "winner": {"method": "svd", "dim": 128, "recall": .787},
-            "previous": {"method": "svd", "dim": 128, "recall": .787},
-            "grid": [], "recs": {"compared": 0}}))
     if state == "paused":
         store.settings.set_setting("rec_selection_paused", "1")
     page.set_viewport_size({"width": width, "height": 1000})
@@ -656,18 +640,17 @@ def test_model_selection_restore_and_resume_controls(live_app, store, page, monk
     run_id = store.model_selection.start_selection(1, result)
     store.model_selection.save_selection(run_id, result, rows=[("new|artist", np.ones(3, dtype=np.float32).tobytes())])
 
-    def complete_restore(self):
-        requested = store.settings.get_setting("rec_selection_restore")
-        if requested:
-            store.model_selection.restore_model_selection(int(requested), 2)
-
-    monkeypatch.setattr(RecWorker, "trigger", complete_restore)
     page.goto(live_app + "/taste#health")
     page.get_by_role("button", name="Restore previous model", exact=True).click()
     page.get_by_role("dialog").get_by_role("button", name="Confirm", exact=True).click()
-    expect(page.get_by_role("heading", name="Automatic selection paused", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Restoring previous model", exact=True)).to_be_visible()
+    requested = store.settings.get_setting("rec_selection_restore")
+    assert requested == str(run_id)
+    assert store.model_selection.restore_model_selection(int(requested), 2) is True
     assert store.rec_model.get_rec_vectors() == old
     assert store.settings.get_setting("rec_dim") == "2"
+    page.reload()
+    expect(page.get_by_role("heading", name="Automatic selection paused", exact=True)).to_be_visible()
     page.get_by_role("button", name="Resume automatic selection", exact=True).click()
     expect(page.get_by_role("heading", name="Previous model restored", exact=True)).to_be_visible()
     assert store.settings.get_setting("rec_selection_paused") == ""

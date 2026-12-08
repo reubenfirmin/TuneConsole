@@ -114,6 +114,7 @@ class History:
     def _subject(self, key, video):
         return play_subject(key, video, self.repository.subject_facts(key, video))
 
+    @finalizer
     def record_play_event(self, account_id, identity_key, video_id, played_at,
                           playlist_ytm_id=None, like_status=None, *, source_timezone=None,
                           context_choice=False, report_observation=False, verified_album=None,
@@ -176,6 +177,7 @@ class History:
             new = row is None
             return (new, new or not row['live']) if report_observation else new
 
+    @finalizer
     def record_local_listen(self, media_id, capture, reference, audible, generated, completed, played_at, timezone,
                             *, playlist_id=None, publish_progress=True):
         with self.guard(), self.repository.transaction():
@@ -201,6 +203,7 @@ class History:
 
     def import_listening_events(self, account_id, rows, *, source='takeout', source_timezone=None):
         from itertools import batched
+        self._calendar(account_id, source_timezone)
         added_days = added_events = 0
         for batch in batched(rows, 128):
             checkpoint()
@@ -293,7 +296,7 @@ class History:
         Never retain device, location, private listens or the uploaded ZIP. This
         file survives replacing/deleting the separate library-import report.
         """
-        with self.guard(), self.source_files.retained():
+        with self.source_files.retained():
             document = next((row for row in self.repository.spotify_source_documents() if row['id'] == account), None)
             sources = self._spotify_sources(document) if document else {}
             for row in rows:
@@ -393,6 +396,9 @@ class History:
 
     def taste_play_extent(self, through):
         return self.repository.taste_play_extent(through)
+
+    def taste_play_signature(self, through):
+        return self.repository.taste_play_signature(through)
 
     def next_taste_like(self, after):
         return self.repository.next_taste_like(after)

@@ -59,14 +59,20 @@ def radio_ui(home_pages_only, live_app, store, page):
     def observe(track):
         # The ordinary player publishes the selected recording after observing
         # its audio. Artwork consumes that event for both local and cloud audio.
-        entry = {'source': 'youtube', 'videoId': track['video_id'],
-                 'recordingId': track['recording_id'], 'recordingKey': track['key'],
-                 'title': track['title'], 'artist': track['artist'],
-                 'thumbnail': track['thumbnail'],
-                 'radio': {'episode_id': api.state['episode_id']}}
-        page.evaluate('''entry => window.dispatchEvent(new CustomEvent('playback-state', {
-            detail: {entry, paused: false, starting: false, index: 0, length: 1}
-        }))''', entry)
+        queue_entry = {'source': 'youtube', 'videoId': track['video_id'],
+                       'recordingId': track['recording_id'], 'recordingKey': track['key'],
+                       'title': track['title'], 'artist': track['artist'],
+                       'thumbnail': track['thumbnail'],
+                       'radio': {'episode_id': api.state['episode_id']}}
+        api.playing = {'video_id': track['video_id'], 'title': track['title'],
+                       'artist': track['artist'], 'thumbnail': track['thumbnail'],
+                       'paused': False, 'output_ready': True, 'queue_entry': queue_entry}
+        page.evaluate('''entry => {
+            window.dispatchEvent(new CustomEvent('playback-state', {
+                detail: {entry, paused: false, starting: false, index: 0, length: 1}
+            }));
+            return window.playbackStatus?.refresh();
+        }''', queue_entry)
 
     api.observe = observe
 
@@ -91,8 +97,13 @@ def radio_ui(home_pages_only, live_app, store, page):
         request = route.request.post_data_json
         api.plays.append(request)
         token = request.get('playbackId') or f'fixture-playback-{len(api.plays)}'
-        api.playing = {'video_id': parse_qs(urlsplit(request['url']).query)['v'][0],
-                       'playback_id': token, 'paused': False, 'output_ready': True}
+        vid = parse_qs(urlsplit(request['url']).query)['v'][0]
+        track = next((t for t in tracks if t['video_id'] == vid), None)
+        queue_entry = ({**entry(track), 'radio': {'episode_id': api.state['episode_id']}}
+                       if track and api.state.get('episode_id') else None)
+        api.playing = {'video_id': vid, 'playback_id': token, 'paused': False, 'output_ready': True,
+                       **({'title': track['title'], 'artist': track['artist'], 'thumbnail': track['thumbnail'],
+                           'queue_entry': queue_entry} if track else {})}
         route.fulfill(json={'ok': True, 'playback_id': token})
 
     def takeover(route):

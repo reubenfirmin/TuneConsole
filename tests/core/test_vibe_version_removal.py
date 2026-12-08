@@ -9,12 +9,17 @@ import pytest
 
 from tests.genre_catalog_support import bound_catalog
 from tests.test_audio_vibes import sample
-from yt_playlist.core import destination_schema, fao, vibe_model_files, vibe_models, vibe_provenance
+from yt_playlist.core import destination_schema, fao, vibe_model_files
+from yt_playlist.composition import vibe_provenance
+from yt_playlist.composition import vibe_models
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.migrations import radio_command_retirement, vibe_version_removal
-from yt_playlist.core.migrations import source_metadata_checked
-from yt_playlist.core.store import Store
+from yt_playlist.core.migrations import action_history_retention, consolidate_schema_triggers
+from yt_playlist.core.migrations import drop_dead_schema_columns, optimize_schema_views, query_index_cleanup
+from yt_playlist.core.migrations import radio_command_retirement, retire_legacy_modes_and_mood_events
+from yt_playlist.core.migrations import simplify_recommendation_publication, slow_sql_indexes
+from yt_playlist.core.migrations import source_metadata_checked, vibe_version_removal
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import vibe_score_labels
 
 
@@ -152,12 +157,35 @@ def test_database_that_already_completed_old_cutover_still_opens(tmp_path, monke
     store = Store(tmp_path / 'already-converted.db')
     with closing(store.conn) as conn:
         document = destination_schema.definition()
+        statements = retire_legacy_modes_and_mood_events.predecessor(document['destination_statements'])
+        statements = simplify_recommendation_publication.predecessor(statements)
+        statements = drop_dead_schema_columns.predecessor(statements)
+        statements = optimize_schema_views.predecessor(statements)
+        statements = consolidate_schema_triggers.predecessor(statements)
+        added_indexes = (*query_index_cleanup.ADDED_INDEXES, *slow_sql_indexes.ADDED_INDEXES)
+        statements = tuple(
+            sql.replace(action_history_retention.NEW_WHEN, action_history_retention.OLD_WHEN, 1)
+            if sql.startswith(f'CREATE TRIGGER {action_history_retention.TRIGGER} ') else sql
+            for sql in statements
+            if not any(sql.startswith(f'CREATE INDEX {idx} ') or sql.startswith(f'CREATE UNIQUE INDEX {idx} ')
+                       for idx in added_indexes)
+        )
+        release_idx = {
+            sql.split()[3 if sql.startswith('CREATE UNIQUE INDEX ') else 2].strip('"'): sql
+            for sql in destination_schema.release_definition()['statements']
+            if sql.startswith(('CREATE INDEX ', 'CREATE UNIQUE INDEX '))
+        }
+        statements = (*statements, *(release_idx[name] for name in query_index_cleanup.DROPPED_INDEXES))
         statements = source_metadata_checked.predecessor(
-            vibe_version_removal.without_labels(document['destination_statements']))
+            vibe_version_removal.without_labels(statements))
         if applied == 285:
             statements = radio_command_retirement.predecessor(statements)
+        seeds = [
+            sql.replace(');', ',NULL);') if sql.startswith('INSERT INTO "vibe_definitions" VALUES(') else sql
+            for sql in document['destination_seeds']
+        ]
         with conn.atomic():
-            schema_bootstrap.install(conn, statements, document['destination_seeds'],
+            schema_bootstrap.install(conn, statements, seeds,
                                      document['regular_history'][:applied], 2.)
         history = list(map(tuple, conn.execute('SELECT * FROM schema_changes')))
         store.init_schema()

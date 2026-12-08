@@ -32,6 +32,15 @@ def resolve(conn, label):
     return None, 'ambiguous_genre' if matches else 'unknown_genre'
 
 
+def prepare_metadata_value(conn, field, value, *, unit=None):
+    from yt_playlist.core import metadata_values
+    prepared = metadata_values.prepare_value(field, value, unit=unit)
+    if field == 'genre' and prepared.kind == 'value':
+        genre, reason = resolve(conn, value)
+        return metadata_values.Value(prepared.kind, text=value, genre_key=genre, resolution_reason=reason)
+    return prepared
+
+
 def matching_keys(conn, label, normalized):
     return {row[0] for row in conn.execute(
         'WITH matches(key) AS (SELECT key FROM genre_catalog WHERE key=? OR name=? COLLATE NOCASE '

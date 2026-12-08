@@ -7,114 +7,87 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}TuneConsole{% endblock %}</title>
   <meta name="app-asset-version" content="{{ asset_v }}">
+  <meta name="app-shell-version" content="{{ shell_v|default('') }}">
   <!-- Vendored from npm (see package.json); refresh with `npm run sync-assets`. Served locally
        so nothing is fetched from a third-party CDN at runtime. -->
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ asset_v }}"
         data-playing-href="/static/favicon-playing.svg?v={{ asset_v }}">
   <link rel="stylesheet" href="/static/app-styles.css?v={{ asset_v }}">
   <script defer src="/static/storage-maintenance.js?v={{ asset_v }}"></script>
-  {% if path.startswith('/enrich') %}
-  <script src="/static/enrichment-runs.js?v={{ asset_v }}"></script>
-  {% endif %}
-  {% block page_assets %}{% endblock %}
   <script type="application/json" id="detail-link-config">{{ detail_link_config|tojson }}</script>
-  {% if path != '/' %}
-  <script src="/static/detail-links.js?v={{ asset_v }}"></script>
-  <script src="/static/vendor/htmx.min.js"></script>
-  {% endif %}
   {% if path.startswith(('/playlist', '/album', '/merge', '/compare', '/dupe', '/setup', '/move')) %}
-  <script src="/static/vendor/sortable.min.js"></script>
+  <script defer src="/static/vendor/sortable.min.js"></script>
   {% endif %}
   {# d3-force graph layout for the Clusters canvas and Taste map. Order matters: d3-force reads its deps off the
      global `d3`, so dispatch/quadtree/timer must load first. #}
   {% if path.startswith(('/clusters', '/model-admin', '/taste')) %}
-  <script src="/static/vendor/d3-dispatch.min.js"></script>
-  <script src="/static/vendor/d3-quadtree.min.js"></script>
-  <script src="/static/vendor/d3-timer.min.js"></script>
-  <script src="/static/vendor/d3-force.min.js"></script>
+  <script defer src="/static/vendor/d3-dispatch.min.js"></script>
+  <script defer src="/static/vendor/d3-quadtree.min.js"></script>
+  <script defer src="/static/vendor/d3-timer.min.js"></script>
+  <script defer src="/static/vendor/d3-force.min.js"></script>
   {% if path.startswith(('/clusters', '/model-admin')) %}
   {# Clusters canvas renderer (global `ForceGraph`); bundles its own d3-force, draws on demand. #}
-  <script src="/static/vendor/force-graph.min.js"></script>
+  <script defer src="/static/vendor/force-graph.min.js"></script>
   {% endif %}
-  {% endif %}
-  <!-- CSS token -> canvas bridge; must load before any script that paints. -->
-  {% if path != '/' %}
-  <script src="/static/theme.js?v={{ asset_v }}"></script>
-  <script src="/static/read-recovery.js?v={{ asset_v }}"></script>
-  <script src="/static/playback-status.js?v={{ asset_v }}"></script>
-  <script src="/static/playback-controller.js?v={{ asset_v }}"></script>
-  <script src="/static/queue-slot-delivery.js?v={{ asset_v }}"></script>
-  <script src="/static/radio-queue.js?v={{ asset_v }}"></script>
-  <script src="/static/playlist-queue.js?v={{ asset_v }}"></script>
-  <script src="/static/music-client-player.js?v={{ asset_v }}"></script>
   {% endif %}
   <script type="module"{% if path == '/' %} async{% endif %} src="/static/audio-vibe-collection.js?v={{ asset_v }}"></script>
   {% set setup_pending = false if read_recovery else initial_setup_pending() %}
-  {% if path != '/' %}
-  <script src="/static/setup-status.js?v={{ asset_v }}"></script>
-  <script src="/static/playback-controls.js?v={{ asset_v }}"></script>
-  <script src="/static/album-player.js?v={{ asset_v }}"></script>
-  <script src="/static/album-library.js?v={{ asset_v }}"></script>
-  {% if path.startswith('/playlist/') %}<script src="/static/playlist-player.js?v={{ asset_v }}"></script>
-  <script defer data-page-script src="/static/home-discovery.js?v={{ asset_v }}"></script>{% endif %}
-  <script src="/static/app.js?v={{ asset_v }}"></script>
-  {% if path.startswith('/merge') %}
-  <script src="/static/merge-editor.js?v={{ asset_v }}"></script>
-  {% endif %}
-  <script src="/static/music-search.js?v={{ asset_v }}"></script>
-  {% endif %}
-  {% if path != '/' %}
-  <script src="/static/app-navigation.js?v={{ asset_v }}"></script>
-  {% if path.startswith('/album') %}<script src="/static/listening-choices.js?v={{ asset_v }}"></script>{% endif %}
-  <script src="/static/rating-actions.js?v={{ asset_v }}"></script>
-  <script src="/static/player-card.js?v={{ asset_v }}"></script>
-  <script src="/static/album-listening.js?v={{ asset_v }}"></script>
-  <script defer src="/static/onboarding-playback.js?v={{ asset_v }}"></script>
-  <script src="/static/song-actions.js?v={{ asset_v }}"></script>
-  <script src="/static/custom-commands.js?v={{ asset_v }}"></script>
-  {% if path.startswith(('/track/', '/playlist', '/album', '/artist', '/taste')) or path == '/library/local' %}
-  <script src="/static/track-detail.js?v={{ asset_v }}"></script>
-  {% endif %}
-  {% if path == '/enrich' %}
-  <script src="/static/genre-editor.js?v={{ asset_v }}"></script>
-  {% endif %}
-  <script src="/static/visualization-tooltips.js?v={{ asset_v }}"></script>
-  {% if path.startswith(('/track/', '/playlist', '/album', '/artist', '/cleanup', '/taste', '/discovery', '/worker-audit')) %}
-  <script src="/static/table-controls.js?v={{ asset_v }}"></script>
-  {% endif %}
-  {% if path.startswith(('/track/', '/playlist', '/move')) %}
-  <script src="/static/library-playlists.js?v={{ asset_v }}"></script>
-  {% endif %}
-  {% if path.startswith(('/playlist/', '/album')) %}
-  <script src="/static/enrichment-panel.js?v={{ asset_v }}"></script>
-  {% endif %}
-  {% if path.startswith(('/track/', '/playlist/', '/album', '/artist', '/taste', '/discovery')) %}
-  <script src="/static/track-tables.js?v={{ asset_v }}"></script>
-  {% endif %}
-  {% endif %}
   <template id="mix-launch-loader">{% include "_partials/mix_launch_loader.html" %}</template>
   {% if path == '/' %}
   <script defer src="/static/home-shell.js?v={{ asset_v }}" data-includes="{{ home_shell_scripts }}" data-page-scripts="home"></script>
   {% else %}
-  <script src="/static/playlist-generation.js?v={{ asset_v }}"></script>
+  <script defer src="/static/app-shell.js?v={{ asset_v }}" data-includes="{{ app_shell_scripts }}"></script>
+  {% if path.startswith('/enrich') %}
+  <script defer src="/static/enrichment-runs.js?v={{ asset_v }}"></script>
+  <script defer src="/static/genre-editor.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith('/playlist/') %}
+  <script defer src="/static/playlist-player.js?v={{ asset_v }}"></script>
+  <script defer src="/static/playlist-modals.js?v={{ asset_v }}"></script>
+  <script defer data-page-script src="/static/home-discovery.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith('/merge') %}
+  <script defer src="/static/merge-editor.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith('/album') %}
+  <script defer src="/static/listening-choices.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith(('/track/', '/playlist', '/album', '/artist', '/taste')) or path == '/library/local' %}
+  <script defer src="/static/track-detail.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith(('/track/', '/playlist', '/album', '/artist', '/cleanup', '/taste', '/discovery', '/worker-audit')) %}
+  <script defer src="/static/table-controls.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith(('/track/', '/playlist', '/move')) %}
+  <script defer src="/static/library-playlists.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith(('/playlist/', '/album')) %}
+  <script defer src="/static/enrichment-panel.js?v={{ asset_v }}"></script>
+  {% endif %}
+  {% if path.startswith(('/track/', '/playlist/', '/album', '/artist', '/taste', '/discovery')) %}
+  <script defer src="/static/track-tables.js?v={{ asset_v }}"></script>
   {% endif %}
   {% if path.startswith('/road_trip') %}
-  <script src="/static/road-trip.js?v={{ asset_v }}"></script>
+  <script defer src="/static/playlist-generation.js?v={{ asset_v }}"></script>
+  <script defer src="/static/road-trip.js?v={{ asset_v }}"></script>
   {% endif %}
   {% if path.startswith('/setup') %}
-  <script src="/static/setup.js?v={{ asset_v }}"></script>
+  <script defer data-page-script src="/static/setup.js?v={{ asset_v }}"></script>
   {% endif %}
   {# Classic canvas owners precede their Alpine adapter; all are feature-only. #}
   {% if path.startswith('/clusters') %}
-  <script src="/static/cluster-state.js?v={{ asset_v }}"></script>
-  <script src="/static/cluster-storage.js?v={{ asset_v }}"></script>
-  <script src="/static/cluster-renderer.js?v={{ asset_v }}"></script>
-  <script src="/static/cluster.js?v={{ asset_v }}"></script>
+  <script defer src="/static/cluster-state.js?v={{ asset_v }}"></script>
+  <script defer src="/static/cluster-storage.js?v={{ asset_v }}"></script>
+  <script defer src="/static/cluster-renderer.js?v={{ asset_v }}"></script>
+  <script defer src="/static/cluster.js?v={{ asset_v }}"></script>
   {% endif %}
   {% if path.startswith('/taste') %}
-  <script data-page-script src="/static/taste-eclecticism.js?v={{ asset_v }}"></script>
-  <script data-page-script src="/static/taste-liked-heatmap.js?v={{ asset_v }}"></script>
+  <script defer data-page-script src="/static/taste-page.js?v={{ asset_v }}"></script>
+  <script defer data-page-script src="/static/taste-eclecticism.js?v={{ asset_v }}"></script>
+  <script defer data-page-script src="/static/taste-liked-heatmap.js?v={{ asset_v }}"></script>
   {% endif %}
+  {% endif %}
+  {% block page_assets %}{% endblock %}
   <script defer src="/static/vendor/alpine.min.js"></script>
 </head>
 <body data-player-tour-dismissed="{{ 'true' if player_tour_dismissed() else 'false' }}">

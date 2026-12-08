@@ -15,8 +15,7 @@ from yt_playlist.core.activity import check_cancellable_work, WorkBudgetExceeded
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core import album_choice_capture as albums, mix_choice_policy as mix_choices
 from yt_playlist.controllers.choice_context import ChoiceContexts
-from yt_playlist.rec.choice_context import context_manifest as _context_manifest, learning_context
-from yt_playlist.library.choice_composition import resolve_context
+from yt_playlist.composition.choice_composition import resolve_context
 from yt_playlist.rec import group_roots, recommendation_roots
 
 logger = logging.getLogger(__name__)
@@ -53,7 +52,7 @@ def present(store, format, options, now, *, context, window, episode_id=None, vi
 
 def opportunity(store, identity):
     """Exact serving metadata, including an offer awaiting its worker write."""
-    from yt_playlist.library.choice_composition import responses
+    from yt_playlist.composition.choice_composition import responses
     return responses(store).opportunity(identity)
 
 
@@ -124,7 +123,7 @@ def freeze_context(store, context):
         pinned.add(identity)
         return identity
 
-    return {'artifact': publish(_context_manifest(ledger, context, publish=publish))}
+    return {'artifact': publish(ChoiceContexts(ledger).manifest(context, publish=publish))}
 
 
 def _model_context(store, now, *, facet_leans=None):
@@ -229,20 +228,20 @@ def _issue(store, record, context, *, reuse=False):
 
 
 def _issue_record(store, record, context, *, reuse=False):
-    from yt_playlist.library.choice_composition import evidence
+    from yt_playlist.composition.choice_composition import evidence
     return evidence(store).issue(record, context, reuse=reuse)
 
 
 def respond(store, opportunity_id, kind, now, *, option_id=None, action_id=None, visible=(), details=None,
             synchronous=False):
     """Queue an observation, or persist a durable intent under nonblocking admission."""
-    from yt_playlist.library.choice_composition import responses
+    from yt_playlist.composition.choice_composition import responses
     return responses(store).respond(opportunity_id, kind, now, option_id=option_id,
         action_id=action_id, visible=visible, details=details, synchronous=synchronous)
 
 
 def _respond_record(store, opportunity_id, kind, now, *, option_id, action_id, visible, details):
-    from yt_playlist.library.choice_composition import evidence
+    from yt_playlist.composition.choice_composition import evidence
     return evidence(store).respond(opportunity_id, kind, now, option_id=option_id,
         action_id=action_id, visible=visible, details=details)
 
@@ -269,13 +268,13 @@ def safe_respond(*args, **kwargs):
 
 def album_playback_context(store, msg, now, *, account_id=None):
     """Resolve a recent deliberate album queue without treating navigation as playback."""
-    from yt_playlist.library.choice_composition import playback
+    from yt_playlist.composition.choice_composition import playback
     return playback(store).album_context(msg, now, account_id=account_id)
 
 
 def record_playback(store, msg, now, *, account_id=None):
     """Called only after an eligible, verified new live play, never a heartbeat/navigation."""
-    from yt_playlist.library.choice_composition import playback
+    from yt_playlist.composition.choice_composition import playback
     return playback(store).record(msg, now, account_id=account_id)
 
 
@@ -292,7 +291,6 @@ def refresh_report(store, now):
     generation = store.rec_ledger.evidence().generation()
     inputs = hashlib.sha256(canonical({
         'bandit': choice_bandit.parameters(store),
-        'modes': choice_bandit.generation(store.modes.list_modes(active_only=True)),
         'groups': live_group_queries.membership_digest(store.conn),
         'group_learning': group_learning.POLICY,
         'halflife': rec_params.get_param(store, 'choice_halflife_d'),
@@ -315,7 +313,7 @@ def refresh_report(store, now):
 
 def compile_report(store, now, *, refresh=None):
     """Rebuild compact descriptive/predictive findings; never infer missing actions as rejection."""
-    from yt_playlist.library.choice_composition import reports
+    from yt_playlist.composition.choice_composition import reports
     return reports(store).compile(now, refresh=refresh)
 
 
@@ -337,7 +335,7 @@ def replay(store, now, predictor=None):
     menus; a candidate proposing different menus needs controlled prospective exposure.
     No candidate is fitted or published into serving by this interface.
     """
-    from yt_playlist.library.choice_composition import replay as command
+    from yt_playlist.composition.choice_composition import replay as command
     return command(store).run(now, predictor)
 
 
@@ -385,7 +383,7 @@ def _maintain_storage(store, now, *, required_bytes=0, protected_artifacts=(), s
     The short grace protects in-flight preparation between artifact publication
     and its proposal transaction. Durable evidence uses its independent retention.
     """
-    from yt_playlist.library.choice_composition import storage
+    from yt_playlist.composition.choice_composition import storage
     return storage(getattr(store, '_evidence_source', store)).run(now,
         required_bytes=required_bytes, protected_artifacts=protected_artifacts, should_yield=should_yield)
 

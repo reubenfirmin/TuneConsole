@@ -64,10 +64,16 @@ def test_mix_launch_waits_for_writable_local_owner(store, htmx):
     finally:
         store.conn.execute('PRAGMA query_only=OFF')
         store.activity_paused = False
+    from tests.test_playlist_mirroring import settle_mirror
+
     with TestClient(app, base_url='http://127.0.0.1') as client:
         response = client.post('/home/generate', headers=headers, data=data)
         assert response.status_code == 200, response.text
     local, = store.playlists.get_playlists()
     assert [row['video_id'] for row in store.charts.playlist_tracks_detail(local.id)] == ['song']
-    assert local.provider_playlist_id == provider.created[0][0]
+    assert local.provider_playlist_id is None
+    assert provider.created == []
+    assert settle_mirror(store.playlists, local.id, {account: provider}) == 'confirmed'
+    mirrored = store.playlists.get_playlist(local.id)
+    assert mirrored.provider_playlist_id == provider.created[0][0]
     assert len(provider.created) == 1

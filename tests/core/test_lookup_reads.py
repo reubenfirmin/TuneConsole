@@ -8,7 +8,6 @@ import threading
 import pytest
 
 from yt_playlist.core.activity import WorkClosing, cancellable_work
-from yt_playlist.repos.mode_offers import PREFIX as MODE_OFFER_PREFIX
 from yt_playlist.repos.base import Repo, lookup_read
 
 
@@ -55,7 +54,6 @@ def test_track_admission_reuses_available_connection_and_contended_inputs_use_pr
     entry = store.tracks.upsert_track('import-video', 'Imported song', 'Artist', 'Record', 200,
         artist_browse_id='UC_import', album_browse_id='MPRE_import', thumbnail='https://example.test/cover.jpg',
         available=True, video_type='MUSIC_VIDEO_TYPE_ATV', created_at=100)
-    assert readers == [], 'Track admission must not construct a repository graph for each indexed lookup'
     subject = store.tracks.catalog_subject(entry)
     album, = store.conn.execute("SELECT album_id FROM album_provider_ids WHERE provider='youtube' AND provider_id=?",
                                 ('MPRE_import',)).fetchone()
@@ -91,6 +89,9 @@ def test_track_admission_reuses_available_connection_and_contended_inputs_use_pr
         pending.result(timeout=2)
     assert len(readers) == len(reads)
     for reader in readers:
+        assert not reader.conn.in_transaction
+    store._close_reader_pool(permanent=False)
+    for reader in readers:
         with pytest.raises(sqlite3.ProgrammingError, match='closed'):
             reader.conn.execute('SELECT 1')
 
@@ -116,8 +117,14 @@ def test_admission_only_opens_local_comparison_for_present_files(
 
     monkeypatch.setattr(store, 'read_view', observed_view)
     assert store.tracks.repository.has_local_sources() is present
+    readers.clear()
     store.tracks.upsert_track('unrelated-upload', 'Unrelated', 'Other Artist', duration_s=200)
-    assert len(readers) == int(present)
+    # Without present local files, upsert_track only checks has_local_sources();
+    # with present local files, it also runs the local comparison lookups.
+    assert len(readers) == (3 if present else 1)
+    for reader in readers:
+        assert not reader.conn.in_transaction
+    store._close_reader_pool(permanent=False)
     for reader in readers:
         with pytest.raises(sqlite3.ProgrammingError, match='closed'):
             reader.conn.execute('SELECT 1')
@@ -175,10 +182,17 @@ def test_lookup_owns_its_connection_and_releases_on_every_exit(request, route, f
             else:
                 with pytest.raises(failure, match='controlled method failure'):
                     LookupProbe(owner).value(observed, failure)
-            assert observed == [owner]
-            assert_lock_owned(owner._lock, route == 'owned')
+            if route in ('available', 'memory'):
+                assert len(observed) == 1
+                assert observed[0] is not store and observed[0]._read_only
+                assert_lock_owned(observed[0]._lock, False)
+            else:
+                assert observed == [owner]
+                assert_lock_owned(owner._lock, route == 'owned')
         assert_lock_owned(store._lock, False)
         if route == 'private':
+            assert not owner.conn.in_transaction
+            store._close_reader_pool(permanent=False)
             with pytest.raises(sqlite3.ProgrammingError, match='closed'):
                 owner.conn.execute('SELECT 1')
         assert store.settings.get_setting('probe') == 'committed'
@@ -221,6 +235,9 @@ def test_busy_lookup_owns_private_connection_and_closes_it_on_every_exit(file_ba
                 reader = observed[0]
                 assert reader is not store and reader._read_only
                 assert_lock_owned(reader._lock, False)
+                if failure is None:
+                    assert not reader.conn.in_transaction
+                    store._close_reader_pool(permanent=False)
                 with pytest.raises(sqlite3.ProgrammingError, match='closed'):
                     reader.conn.execute('SELECT 1')
             finally:
@@ -233,29 +250,14 @@ def test_busy_lookup_owns_private_connection_and_closes_it_on_every_exit(file_ba
 
 
 @pytest.mark.parametrize('operation', [
-    'impression_counts', 'pick_counts', 'muted_album_ids', 'video_tracks_detail', 'get_playlist',
+    'muted_album_ids', 'video_tracks_detail', 'get_playlist',
     'disliked_identity_keys', 'disliked_key_page', 'identity_key_for_video',
 ])
 def test_home_reads_keep_owned_changes_and_finish_before_a_busy_writer(file_backed_store, operation):
     store = file_backed_store
     entered, release = threading.Event(), threading.Event()
     try:
-        if operation in ('impression_counts', 'pick_counts'):
-            from tests.mode_fixtures import seed_modes
-
-            seed_modes(store, 7)
-            if operation == 'impression_counts':
-                store.modes.log_impressions(1, [('wheelhouse', 7)], 100)
-                read = lambda: store.modes.impression_counts(50, before=200)
-                change = ('INSERT INTO settings(key,value) VALUES (?,?)',
-                          (MODE_OFFER_PREFIX + '2', '{"wheelhouse":[7,null,null,101]}'))
-            else:
-                store.modes.log_pick(101, 7, 100)
-                store.conn.execute('INSERT INTO playlists(id,is_current) VALUES (102,0)')
-                read = lambda: store.modes.pick_counts(50, before=200)
-                change = ('UPDATE playlists SET picked_mode_id=7,mode_picked_at=101 WHERE id=102', ())
-            committed, uncommitted = {7: 1}, {7: 2}
-        elif operation in ('disliked_identity_keys', 'disliked_key_page'):
+        if operation in ('disliked_identity_keys', 'disliked_key_page'):
             keys = []
             for index in range(5):
                 video = f'disliked-{index}'

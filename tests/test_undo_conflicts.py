@@ -7,7 +7,7 @@ from tests.test_undo_order import OccurrenceClient, isolated_data_dir
 from tests.test_playlist_mirroring import MirrorClient
 from yt_playlist.library import executor, playlist_undo, playlist_creation
 from yt_playlist.library.undo_conflicts import playlist_state
-from yt_playlist.library.sync import refresh_playlist
+from tests.sync_support import refresh_playlist
 from yt_playlist.util.action_kinds import APPLY_MERGE, COPY_PLAYLIST
 
 

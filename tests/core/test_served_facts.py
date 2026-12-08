@@ -7,9 +7,10 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import fao, served_facts as facts
+from yt_playlist.core import fao
+from yt_playlist.repos import served_facts as facts
 from yt_playlist.core.file_collection import retained_reader
-from yt_playlist.core.served_files import ServedFiles
+from yt_playlist.repos.served_files import ServedFiles
 from yt_playlist.rec import scorecard
 from yt_playlist.controllers.recommendation_ledger import RESPONSE_RETAIN_DAYS
 
@@ -53,7 +54,7 @@ def test_reports_preserve_captured_attribution_after_diagnostic_expiry(store, mo
 
 
 def test_foreground_write_completes_while_diagnostic_file_is_staging(file_backed_store, monkeypatch):
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     store = file_backed_store
     entered, written = threading.Event(), threading.Event()
     traces, failures = [], []

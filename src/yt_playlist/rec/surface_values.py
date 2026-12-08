@@ -24,7 +24,15 @@ class ForYouItem:
     recording_id: int | None = None
 
 
-def neighborhood_keys(scores, seeds, limit):
+def neighborhood_keys(scores, seeds, limit, *, order=None):
+    if order is not None:
+        out = []
+        for key in order:
+            if key not in seeds:
+                out.append(key)
+                if len(out) >= limit:
+                    break
+        return out
     return [key for key in sorted(scores, key=lambda key: -scores[key]) if key not in seeds][:limit]
 
 

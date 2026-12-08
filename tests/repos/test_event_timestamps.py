@@ -8,7 +8,7 @@ from tests.store_fixture_support import initialize_consumer
 
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture

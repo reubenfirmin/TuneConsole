@@ -219,7 +219,7 @@ def app_for(store, clients):
 
 def wait_for_projection(read, expected, store=None):
     """Run the observation worker's turns (the app here has no background jobs) until the read matches."""
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
     deadline = time.monotonic() + 5
     while True:
         if store is not None:
@@ -271,7 +271,7 @@ def test_search_play_uses_the_shared_recording_player_and_only_counts_confirmed_
                 recording = store.tracks.recording_for_source('exact-song')
                 assert entry['recordingId'] == recording
                 assert entry['listeningChoice'] == 'search:' + action
-                assert choice_evidence.compile_report(store, 1001)['intent']['rows']['search']['played'] == 0
+                assert choice_evidence.compile_report(store, 1001)['intent']['rows']['search']['songs_played'] == 0
                 socket.send_json({'id': command['id'], 'status': outcome})
                 assert future.result(timeout=5).json()['status'] == outcome
         if source == 'catalog':
@@ -280,13 +280,14 @@ def test_search_play_uses_the_shared_recording_player_and_only_counts_confirmed_
             assert store.enrichment_state.source_observation(
                 source_id, 'youtube', 'release', 'MPREfavorite', 'year') == '2001'
         wait_for_projection(lambda: choice_evidence.compile_report(store, 1001)['intent']['rows']['search'],
-                            dict(chosen=1, played=int(outcome == 'playing'), liked=0))
+                            dict(days=1, sessions=1, songs_played=int(outcome == 'playing'),
+                                 finished=0, skipped=0, liked=0))
         if outcome == 'playing':
             response = client.post(f'/track/recording/{recording}/rating', data={
                 'status': 'LIKE', 'advance': 'false', 'listening_choice': entry['listeningChoice']})
             assert response.json()['ok'] is True
             wait_for_projection(lambda: choice_evidence.compile_report(store, 1002)['intent']['rows']['search'],
-                                dict(chosen=1, played=1, liked=1))
+                                dict(days=1, sessions=1, songs_played=1, finished=0, skipped=0, liked=1))
     assert not fake.writes
 
 
@@ -305,7 +306,7 @@ def test_search_save_reconciliation_keeps_the_original_choice_after_restart(stor
         assert client.post('/search/songs/save', json=checking).json()['state'] == 'saved'
         assert client.post('/search/songs/save', json=checking).json()['state'] == 'saved'
         wait_for_projection(lambda: choice_evidence.compile_report(store, 1001)['intent']['rows']['search'],
-                            dict(chosen=1, played=0, liked=0), store)
+                            dict(days=1, sessions=1, songs_played=0, finished=0, skipped=0, liked=0), store)
         offer = next(row for row in store.rec_ledger.evidence().records('opportunity') if row['format'] == 'search')
         assert offer['id'] == 'search:' + original
     assert len(fake.writes) == 1
@@ -657,7 +658,7 @@ def test_catalog_pending_save_matches_both_account_and_video(store):
 
 
 def test_song_only_onboarding_keeps_the_draft_and_builds_exact_first_set(store):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
 
     account = store.accounts.upsert_account('main', None, True)
     store.settings.set_setting('last_sync_at', '999')
@@ -709,7 +710,7 @@ def test_query_cannot_supply_a_save_token_or_an_unreturned_video(store):
 
 def test_native_song_sync_imports_ownership_without_inventing_ratings_and_retries_independently(store):
     from yt_playlist.integrations.youtube_music_errors import PlaylistSnapshot
-    from yt_playlist.library.sync import sync_all
+    from tests.sync_support import sync_all
     from yt_playlist.library.sync_outcomes import sync_due
 
     account = store.accounts.upsert_account('main', None, True)
@@ -773,18 +774,29 @@ def test_native_snapshot_cannot_restore_a_later_confirmed_removal(store, monkeyp
             captured = fake.search('favorite')
             if when in ('read', 'pending'):
                 remove()
-            return captured + ([{'videoId': 'missing-title'}] if when == 'partial' else [])
+            if when == 'partial':
+                filler = [
+                    {'videoId': f'filler-{index}', 'title': f'Filler {index}',
+                     'artists': [{'name': 'Filler artist', 'id': 'UCfiller'}]}
+                    for index in range(24)
+                ]
+                return captured + filler + [{'videoId': 'missing-title'}]
+            return captured
 
-        original = store.tracks.upsert_track
+        original = store.tracks.upsert_tracks_batch
+        removed_during_import = False
 
         def import_after_removal(*args, **kwargs):
-            remove()
+            nonlocal removed_during_import
+            if not removed_during_import:
+                removed_during_import = True
+                remove()
             return original(*args, **kwargs)
 
         fake.get_library_songs = captured_listing
         with monkeypatch.context() as patch:
             if when in ('import', 'partial'):
-                patch.setattr(store.tracks, 'upsert_track', import_after_removal)
+                patch.setattr(store.tracks, 'upsert_tracks_batch', import_after_removal)
             outcome, auth_bad = _sync_saved_songs(store, account, fake, 1001.)
         assert outcome['status'] == ('failed' if when == 'partial' else 'complete')
         assert not auth_bad

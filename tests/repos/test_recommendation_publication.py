@@ -30,7 +30,6 @@ def canonical_vector_owners(store):
 def test_publication_owners_commit_their_own_writes(store):
     store.rec_refresh.enqueue()
     revision = store.rec_refresh.revision()
-    store.modes.publish_generation([], [])
     store.rec_refresh.acknowledge(revision)
     assert store.rec_refresh.revision() is None
     assert not store.conn.in_transaction
@@ -53,7 +52,7 @@ def test_model_state_failure_keeps_published_vectors_and_pending_queue_for_retry
     calculate = Mock(return_value=prepared)
     monkeypatch.setattr(model_calculations, 'calculate', calculate)
     with store.conn:
-        store.conn.execute("CREATE TRIGGER fail_model_state BEFORE UPDATE ON settings WHEN NEW.key='recording_model_state' "
+        store.conn.execute("CREATE TEMP TRIGGER fail_model_state BEFORE UPDATE ON settings WHEN NEW.key='recording_model_state' "
                            "BEGIN SELECT RAISE(ABORT,'late publication failure'); END")
     with pytest.raises(sqlite3.IntegrityError, match='late publication failure'):
         model_refresh.rebuild(store, 10)
@@ -114,7 +113,7 @@ def test_empty_target_removes_a_space_and_invalidates_its_readers(store):
         changes = snapshot.store.rec_model.prepare_training_changes({'rec_vectors': []})
         assert_prepared_changes(changes, {'rec_vectors': VectorChanges((), ('song',))})
         assert snapshot.publish_ordered(lambda: store.rec_model.publish_training_generation(changes))
-        assert not previous.publish(lambda: pytest.fail('missed changed vector space'))
+        assert not previous.publish(lambda: pytest.fail('missed changed vector space'), validate_inputs=True)
     assert store.rec_model.get_rec_vectors() == []
 
 
@@ -124,7 +123,7 @@ def test_concurrent_model_write_invalidates_prepared_delta(store):
     with store.read_snapshot() as snapshot:
         changes = snapshot.store.rec_model.prepare_training_changes({'rec_vectors': [('song', new)]})
         store.rec_model.replace_rec_vectors([('song', latest)])
-        assert not snapshot.publish_ordered(lambda: store.rec_model.publish_training_generation(changes))
+        assert not snapshot.publish_ordered(lambda: store.rec_model.publish_training_generation(changes), validate_inputs=True)
     assert store.rec_model.get_rec_vectors() == [('song', latest)]
 
 

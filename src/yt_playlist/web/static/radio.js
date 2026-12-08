@@ -27,6 +27,7 @@ function radioHome(initial = {}) {
   return Object.defineProperties({
     state, seeds, visible: false, loading: !seeds.length, busy: false, resolving: !!state.resolving,
     playback: globalThis.window?.playbackController?.state?.(),
+    bridgeStatus: globalThis.window?.playbackStatus?.snapshot || null,
     loaded: !!seeds.length, seedRequest: null, seedRetryAt: 0,
     timer: null, playlistKey: '', playlistSessionId: null, destroyed: false,
     playlistRequest: null,
@@ -51,7 +52,7 @@ function radioHome(initial = {}) {
       {key: 'energy', low: 'Chill', high: 'Full On', color: 'var(--radio-queue-3)'},
     ],
     get currentEntry() {
-      const playback = globalThis.window?.playbackStatus?.snapshot;
+      const playback = this.bridgeStatus || globalThis.window?.playbackStatus?.snapshot;
       const entry = this.playback?.entry?.source === 'local' ? this.playback.entry :
         playback?.connected && playback.now_playing?.queue_entry;
       return entry && this.state.episode_id != null && entry.radio?.episode_id === this.state.episode_id ? entry : null;
@@ -151,7 +152,10 @@ function radioHome(initial = {}) {
     },
     recordCoverLoaded(element) { coverLoad?.loaded(element); },
     recordCoverError(element) { coverLoad?.failed(element); },
-    syncRecordPlayback() { this.markPlayingRow(this.state); },
+    syncRecordPlayback(data) {
+      if (data !== undefined) this.bridgeStatus = data;
+      this.markPlayingRow(this.state);
+    },
     isPendingBranch(branch) {
       return this.pendingSong?.slot === branch.slot && !this.pendingSong.failed;
     },
@@ -395,6 +399,12 @@ function radioHome(initial = {}) {
       // is pending. Lost delivery is not a rejection or a reason to show seeds.
     },
     init() {
+      this._resumePoll = () => {
+        if (!this.destroyed && this.visible && !document.hidden) this.poll();
+      };
+      document.addEventListener('visibilitychange', this._resumePoll);
+      window.addEventListener('focus', this._resumePoll);
+      window.addEventListener('pageshow', this._resumePoll);
       this.syncRecordPlayback(window.playbackStatus?.snapshot);
       this.initArtwork();
       this.publishSessionState();
@@ -477,7 +487,12 @@ function radioHome(initial = {}) {
     destroy() {
       this.destroyed = true;
       clearTimeout(this.timer);
-      if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
+      this.timer = null;
+      if (this._resumePoll) {
+        document.removeEventListener('visibilitychange', this._resumePoll);
+        window.removeEventListener('focus', this._resumePoll);
+        window.removeEventListener('pageshow', this._resumePoll);
+      }
       this.seedRequest?.abort();
       this.playlistRequest?.controller.abort();
       coverLoad?.cancel();
@@ -696,6 +711,9 @@ function radioHome(initial = {}) {
           this.finishLaunch();
           if (this.showSeeds) this.focusSeedWhenReady(previousFocus);
           await this.refresh().catch(error => console.debug('[Radio] refresh deferred', error));
+          if (!this.destroyed && this.visible && !this.timer && (!document.hidden || this.streamsPending)) {
+            this.timer = setTimeout(() => this.poll(), 2000);
+          }
         }
       }
     },
@@ -846,21 +864,19 @@ function radioHome(initial = {}) {
     },
     async poll() {
       clearTimeout(this.timer);
+      this.timer = null;
       if (this.destroyed || !this.visible) return;
-      if (!this._onVisibility) {
-        this._onVisibility = () => {
-          if (!document.hidden && !this.destroyed && this.visible) this.poll();
-        };
-        document.addEventListener('visibilitychange', this._onVisibility);
-      }
-      if (document.hidden) return;
+      if (document.hidden && !this.streamsPending) return;
       if (!this.busy) this.loadSeeds();
       try { if (!this.busy) await this.refresh(); }
       catch (error) {
         console.debug('[Radio] refresh deferred', error);
         this.loading = false;
       }
-      if (!this.destroyed && this.visible && !document.hidden) this.timer = setTimeout(() => this.poll(), 2000);
+      if (!this.destroyed && this.visible && (!document.hidden || this.streamsPending)) {
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => this.poll(), 2000);
+      }
     },
   }, Object.getOwnPropertyDescriptors(radioArtwork()));
 }

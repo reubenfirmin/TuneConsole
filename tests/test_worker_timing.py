@@ -266,7 +266,7 @@ def test_malformed_phase_record_does_not_hide_later_runs_or_intervals(tmp_path):
 
 def test_scheduled_and_requested_worker_facts_reach_the_normal_audit_route(
         tmp_path, file_backed_store, monkeypatch):
-    from yt_playlist.core import updatecheck
+    from yt_playlist.composition import updatecheck
     from yt_playlist.web.app import create_app
     monkeypatch.setattr(updatecheck, 'is_dev_install', lambda: True)
     clock, executions = measured(tmp_path)

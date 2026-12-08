@@ -37,12 +37,12 @@ def assert_header_layout(page):
 
 
 def test_playlist_conflict_does_not_add_a_banner_or_order_choices(store, page):
-    from tests.test_playlist_mirroring import MirrorClient, _playlist
+    from tests.test_playlist_mirroring import MirrorClient, _playlist, settle_mirror
 
     account = store.accounts.upsert_account('Main', None, True)
     pid = _playlist(store, account, 'one', 'two')
     provider = MirrorClient()
-    assert store.playlists.reconcile_mirror(pid, {account: provider}) == 'confirmed'
+    assert settle_mirror(store.playlists, pid, {account: provider}) == 'confirmed'
     remote = store.playlists.get_playlist(pid).provider_playlist_id
     saved = store.playlists.device_playlist(pid)
     store.playlists.edit_device_playlist(pid, saved['content_hash'], 'remove',

@@ -4,7 +4,8 @@ from itertools import combinations as original_combinations
 from fastapi.testclient import TestClient
 import pytest
 
-from yt_playlist.library import analysis
+from yt_playlist.controllers.cleanup import prepare_cleanup
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.repos.models import CleanupPreferences, Playlist, PlaylistMemberships
 from yt_playlist.web.app import create_app
 
@@ -105,12 +106,12 @@ def test_memberships_preferences_and_video_kinds_share_a_snapshot(file_backed_st
 
         with monkeypatch.context() as patch:
             patch.setattr(type(store.overlaps), 'cleanup_preferences', change_after_memberships)
-            result = analysis.analyze_cleanup(analysis.prepare_cleanup(store))
+            result = analysis.analyze_cleanup(prepare_cleanup(store))
         assert len(result.groups) == 1
         assert result.groups[0].track_count == 1
         assert result.analysis.memberships.kinds['A'] == 'mixed'
         assert result.analysis.preferences.ignored == {}
-        assert analysis.analyze_cleanup(analysis.prepare_cleanup(store)).summary().count == 1  # A is tiny; B dismissed
+        assert analysis.analyze_cleanup(prepare_cleanup(store)).summary().count == 1  # A is tiny; B dismissed
     finally:
         store.conn.close()
 

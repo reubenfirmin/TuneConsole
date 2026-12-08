@@ -128,7 +128,7 @@ def test_no_external_cdn_in_pages(store):
     c = TestClient(app)
     body = c.get("/cleanup").text
     assert "unpkg.com" not in body and "cdn.jsdelivr" not in body
-    assert "/static/vendor/htmx.min.js" in body
+    assert "/static/app-shell.js" in body and "vendor/htmx.min" in body
 
 
 def test_tools_menu_has_one_playlist_organizer_for_any_identity_count(store):

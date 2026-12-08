@@ -10,24 +10,25 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.rec.test_choice_bandit import modes
 from tests.genre_catalog_support import bound_catalog
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, native_sql_calls,
 )
-from yt_playlist.core import fao, schema_inspection
+from yt_playlist.composition import playback_feedback
+from yt_playlist.core import fao
+from yt_playlist.repos import schema_inspection
 from yt_playlist.core.evidence_record_files import EvidenceRecordFiles
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence as choices, choice_retention
-from yt_playlist.rec.choice_context import checkpoint, learning_context
-from yt_playlist.library.choice_composition import resolve_context
+from yt_playlist.controllers.choice_context import ChoiceContexts
+from yt_playlist.core.choice_checkpoints import checkpoint
+from yt_playlist.composition.choice_composition import resolve_context
 
 DAY = 86400
 
 
 def captured_groups(store):
-    return [{**mode, 'centroid': mode['centroid'].tolist()}
-            for mode in store.modes.list_modes(active_only=True)]
+    return []
 
 
 def captured(store, oid='menu', at=100, *, groups=None, format='mixes', diagnostic_repeat=40_000):
@@ -38,6 +39,8 @@ def captured(store, oid='menu', at=100, *, groups=None, format='mixes', diagnost
                         opportunity_id=oid)
     choices.respond(store, oid, 'visible', at + 1, visible=['one', 'two'])
     choices.respond(store, oid, 'choice', at + 2, option_id='one', action_id=oid + ':pick')
+    while playback_feedback.drain(store, limit=128):
+        pass
     return store.rec_ledger.evidence().get('opportunity', oid)
 
 
@@ -124,7 +127,6 @@ def restarting_library(tmp_path, monkeypatch, native_sql_calls):
 def test_compaction_preserves_learning_predictions_withdrawals_and_restart(restarting_library):
     store = restarting_library
     path = store._db_path
-    modes(store)
     original = captured(store)
     before = choices.compile_report(store, 103)
     evaluated = choices.replay(store, 103)
@@ -135,8 +137,10 @@ def test_compaction_preserves_learning_predictions_withdrawals_and_restart(resta
     assert checkpoint(ledger, original['context'])['watermark'] == before['watermark']
     assert ledger.get('artifact', original['context']) is None
     assert ledger.get('opportunity', original['id']) == original
-    assert learning_context(store, original['context']) == {'at':100,'precision':'theme-raw-genres-v1'}
-    assert choices.compile_report(store, 103)['bandit'] == before['bandit']
+    assert ChoiceContexts(store.rec_ledger.evidence()).learning(original['context']) == {'at':100,'precision':'theme-raw-genres-v1'}
+    after = choices.compile_report(store, 103)
+    assert after['formats'] == before['formats']
+    assert after['home_format'] == before['home_format']
     assert choices.replay(store, 103) == evaluated
     store.conn.close()
     store = Store(path)
@@ -144,11 +148,16 @@ def test_compaction_preserves_learning_predictions_withdrawals_and_restart(resta
     with schema_inspection.reuse_tables(store.conn):
         store.init_schema()
     try:
-        assert choices.compile_report(store, 103)['bandit'] == before['bandit']
+        reopened = choices.compile_report(store, 103)
+        assert reopened['formats'] == before['formats']
+        assert reopened['home_format'] == before['home_format']
         choices.respond(store, 'menu', 'withdraw', 32 * DAY, details={'action_id': 'menu:pick'})
+        while playback_feedback.drain(store, limit=128):
+            pass
         assert choices.compile_report(store, 32 * DAY)['formats']['mixes']['choices'] == 0
         assert choices.compile_report(store, 103)['formats']['mixes']['choices'] == 1
-        assert not choices.respond(store, 'menu', 'choice', 33 * DAY, option_id='one', action_id='menu:pick')
+        assert not choices.respond(store, 'menu', 'choice', 33 * DAY, option_id='one',
+                                   action_id='menu:pick', synchronous=True)
         class Candidate:
             def predict(self, *args):
                 pytest.fail('A released diagnostic context was passed to a custom predictor')
@@ -161,7 +170,6 @@ def test_compaction_preserves_learning_predictions_withdrawals_and_restart(resta
 
 
 def test_failed_learning_publication_never_acknowledges_or_releases(store, monkeypatch):
-    modes(store)
     offer = captured(store)
     age_artifacts(store)
     def fail(*args, **kwargs):
@@ -200,12 +208,11 @@ def test_warm_retention_reuses_verified_offers_and_checkpoints(store, monkeypatc
 
 @pytest.fixture
 def retention_trial(store, monkeypatch):
-    modes(store)
     groups = captured_groups(store)
     # The compaction and failed-publication tests above own real learning
     # publication. This case owns repeated SQL/file retention under its byte cap.
     publish = Mock(return_value={'watermark': 'acknowledged-learning-generation'})
-    from yt_playlist.library import choice_composition
+    from yt_playlist.composition import choice_composition
     monkeypatch.setattr(choice_composition, 'reports', lambda database:
         SimpleNamespace(compile=lambda now: publish(database, now)))
     # Exercise the byte limit during a trial, well before the 30-day age limit.

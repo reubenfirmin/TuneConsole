@@ -7,7 +7,7 @@ import pytest
 
 from tests.test_radio_checkpoint_upgrade import _saved_native
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.web.radio_persistence import RadioPersistence
 
 

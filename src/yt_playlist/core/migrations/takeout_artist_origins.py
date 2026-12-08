@@ -1,6 +1,6 @@
 """Attribute imported artists to the existing Takeout import record."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 NAME = 'takeout_artist_origins'
 OLD_KINDS = "'discovery','spotify_export','spotify_model','legacy_unknown'"

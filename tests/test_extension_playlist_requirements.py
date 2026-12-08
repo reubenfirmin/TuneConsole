@@ -121,7 +121,7 @@ def test_known_source_presence_cannot_trigger_a_backend_add(store, monkeypatch, 
     playlist = store.playlists.create_device_playlist('Songs',
         [one, one, two] if repeated else [one, two], account_id=account, generated=True)
     browser = MirrorClient()
-    monkeypatch.setattr(browser, 'ensure_playlist_items', lambda identity, items: None)
+    monkeypatch.setattr(browser, 'ensure_playlist_items', lambda identity, items, *, exact=False: None)
     assert store.playlists.reconcile_mirror(playlist, {account: browser}) == 'pending_update'
     browser.add_playlist_items('PL_MIRROR_1', ['one', 'alternate-two'])
     writes = browser.writes

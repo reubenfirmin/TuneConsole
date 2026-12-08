@@ -9,7 +9,7 @@ from tests.repository_mock_support import no_database
 from yt_playlist.controllers.settings import Settings
 from yt_playlist.core.recommendation_files import RecommendationFiles
 from yt_playlist.core.collection_recovery import RecoveryFiles
-from yt_playlist.core import experiment_decision_state
+from yt_playlist.repos import experiment_decision_state
 from yt_playlist.repos import spotify_job_state
 from yt_playlist.repos import taste_control_state
 from yt_playlist.repos.settings import SettingsRepo
@@ -37,20 +37,20 @@ def test_saved_output_files_precede_the_settings_write(settings, method):
     settings.files.publish_reserved.side_effect = lambda identity, encoded, **kwargs: events.append('file') or ('output', 'digest', len(encoded))
     writer = getattr(settings.repository, method)
     writer.side_effect = lambda *args, **kwargs: events.append('sql')
-    values = {'rec_autotune_result': '{ "ran_at": 12 }', 'personal': 'value'}
+    values = {'radio_seed_offer': '{ "tracks": [], "menu_id": "m1" }', 'personal': 'value'}
     getattr(settings, method)(values)
     assert events == ['file', 'sql']
     prepared, durable, identities = writer.call_args.kwargs['outputs']
     assert writer.call_args.args == (values,)
-    assert prepared['rec_autotune_result']['observed'] == 12
-    assert durable['rec_autotune_result'][:2] == ('output', 'digest')
-    assert identities == {'rec_autotune_result': 42}
+    assert prepared['radio_seed_offer']['value'] == {'tracks': [], 'menu_id': 'm1'}
+    assert durable['radio_seed_offer'][:2] == ('output', 'digest')
+    assert identities == {'radio_seed_offer': 42}
 
 
 def test_file_failure_keeps_settings_and_saved_output_unchanged(settings):
     settings.files.publish_reserved.side_effect = OSError('full disk')
     with pytest.raises(OSError):
-        settings.set_values({'rec_autotune_result': '{}', 'personal': 'new'})
+        settings.set_values({'radio_seed_offer': '{"tracks": []}', 'personal': 'new'})
     settings.repository.set_values.assert_not_called()
 
 
@@ -74,11 +74,11 @@ def test_native_read_uses_detached_reference_and_missing_file_uses_default(setti
     reference = {'filename': 'output', 'content_digest': 'digest', 'byte_size': 10}
     settings.repository.output_document.return_value = reference
     settings.files.read.return_value = 'original text'
-    assert settings.get_setting('rec_autotune_result', 'fallback') == 'original text'
-    settings.files.read.assert_called_once_with(reference, surface='rec_autotune_result', chunk_key='')
+    assert settings.get_setting('radio_seed_offer', 'fallback') == 'original text'
+    settings.files.read.assert_called_once_with(reference, surface='radio_seed_offer', chunk_key='')
     settings.repository.get_setting.assert_not_called()
     settings.files.read.side_effect = FileNotFoundError('expired')
-    assert settings.get_setting('rec_autotune_result', 'fallback') == 'fallback'
+    assert settings.get_setting('radio_seed_offer', 'fallback') == 'fallback'
 
 
 def test_empty_selection_does_not_read_the_old_setting(settings):

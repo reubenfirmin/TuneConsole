@@ -3,7 +3,7 @@ from contextlib import nullcontext
 
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.core.metadata_file_contract import owner_key, revision_key
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def reserve(conn, record):

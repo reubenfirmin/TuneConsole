@@ -7,7 +7,7 @@ import pytest
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.core.migrations.runner import validate_version
 from yt_playlist.core.migrations.registry import MIGRATIONS
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import model_refresh
 
 

@@ -20,8 +20,8 @@ def test_home_scans_assets_once_and_detects_same_size_zero_mtime_edits(store, tm
     for names, extension, _, _ in STATIC_BUNDLES.values():
         for name in names:
             filename = name + extension
-            if filename not in replacements:
-                path = static / filename
+            path = static / filename
+            if filename not in replacements and not path.exists():
                 path.parent.mkdir(exist_ok=True)
                 path.symlink_to(web / 'static' / filename)
     for name, content in replacements.items():

@@ -48,8 +48,15 @@ def test_on_air_youtube_preference_and_local_opener_handoff(installed_bridge, tm
     rows = h.store.radio_catalog.starter_library_tracks(600)
     seed = next(row for row in rows if row['recording_id'] == local['recording_id'])
     by_video = {row['video_id']: row for row in rows if row['video_id']}
-    successors = iter(by_video[f'source{index:05d}'] for index in range(1, 4))
-    monkeypatch.setattr(ctx.radio.policy, 'next_track', lambda _: next(successors, None))
+    successors = [by_video[f'source{index:05d}'] for index in range(1, 4)]
+    monkeypatch.setattr(
+        ctx.radio.policy,
+        'next_track',
+        lambda view: next(
+            (t for t in successors if t['key'] not in {row['key'] for row in view.selected}),
+            None,
+        ),
+    )
     base = h.worker.evaluate('TC_CONFIG.appOrigin')
     page = h.context.new_page()
     page.goto(base + '/artists')
@@ -74,21 +81,27 @@ def test_on_air_youtube_preference_and_local_opener_handoff(installed_bridge, tm
         h.eventually(lambda: 'PL_MIRROR_1' in remote.playlists)
         assert not requests  # Queue preparation must never take audio ownership.
         assert music.evaluate('document.querySelector("video").paused')
-        assert [item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']] == [
-            'source00001', 'source00002']
+        h.eventually(lambda: [item['videoId'] for item in remote.playlists['PL_MIRROR_1']['tracks']] == [
+            'source00001', 'source00002'])
     page.wait_for_function('window.playbackController.state()?.paused === false')
     h.eventually(lambda: ctx.radio.session.position == 0)
     if dual_source:
+        h.eventually(lambda: len(remote.playlists['PL_MIRROR_1']['tracks']) == 3)
         music.evaluate('''() => {
-            document.querySelector('ytmusic-player').playerApi.getPlayerState = () => 0;
-            document.querySelector('video').pause(); fixture.sample();
+            fixture.videoId = 'source00001';
+            fixture.title = 'Song 1';
+            const url = new URL(location.href);
+            url.searchParams.set('v', fixture.videoId);
+            url.searchParams.set('index', '1');
+            history.replaceState({}, '', url);
+            fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
         }''')
+        _sample(h, music)
     else:
         page.evaluate('document.querySelector("audio").currentTime = 59.9')
-    index = 1 if dual_source else 0
-    music.wait_for_url(f'**/watch?v=source00001&list=PL_MIRROR_1&index={index}&tcPlayback=*', timeout=20000)
-    music.wait_for_function('window.fixture && window.__tcNowPoller')
-    _sample(h, music)
+        music.wait_for_url('**/watch?v=source00001&list=PL_MIRROR_1&index=0&tcPlayback=*', timeout=20000)
+        music.wait_for_function('window.fixture && window.__tcNowPoller')
+        _sample(h, music)
     page.wait_for_function('''() => window.playbackController.state()?.index === 1
         && !window.playbackController.state().paused && !window.playbackController.state().starting''', timeout=15000)
     assert page.evaluate('Array.from(document.querySelectorAll("audio")).every(audio => audio.paused)')
@@ -98,8 +111,9 @@ def test_on_air_youtube_preference_and_local_opener_handoff(installed_bridge, tm
     h.eventually(lambda: len([row for row in h.store.history.play_events_since(0)
                              if row['video_id'] == 'source00001']) == 1)
     assert remote.creations == 1
-    assert [item['recording_id'] for item in h.store.playlists.device_playlist(started['local_id'])['entries']] == [
+    expected_recordings = [
         seed['recording_id'], *(by_video[f'source{n:05d}']['recording_id'] for n in range(1, 4))]
+    h.eventually(lambda: [item['recording_id'] for item in h.store.playlists.device_playlist(started['local_id'])['entries']] == expected_recordings)
     music.close()
     page.close()
 
@@ -117,28 +131,38 @@ def test_on_air_forward_playlist_survives_delayed_indexing_and_first_transition(
         h.store.tracks.upsert_track(f'forward{index:04d}', f'Song {index}', f'Artist {index}',
                                     duration_s=180, available=True)
     rows = {row['video_id']: row for row in h.store.radio_catalog.starter_library_tracks(600)}
-    successors = iter(rows[f'forward{index:04d}'] for index in range(1, 5))
-    monkeypatch.setattr(ctx.radio.policy, 'next_track', lambda _: next(successors, None))
+    successors = [rows[f'forward{index:04d}'] for index in range(1, 5)]
+    pick_next = lambda view: next(
+        (t for t in successors if t['key'] not in {row['key'] for row in view.selected}),
+        None,
+    )
+    monkeypatch.setattr(ctx.radio.policy, 'next_track', pick_next)
     base = h.worker.evaluate('TC_CONFIG.appOrigin')
     page = h.context.new_page()
     if retained_old_player:
         # The December 2 live report kept a document opened before occurrence
         # IDs were added to /play. Restarting Python cannot replace that JS.
-        source = Path('src/yt_playlist/web/static/playback-controller.js').read_text()
         fields = 'playlistId: entry.playlistId ?? null, occurrenceId: entry.occurrenceId ?? null,'
-        assert source.count(fields) == 1
         retained_fields = ', '.join(f'{field}: entry.{field} ?? null' for field in context_fields)
-        page.route('**/static/playback-controller.js*', lambda route: route.fulfill(
-            content_type='text/javascript', body=source.replace(fields, retained_fields + ',' if retained_fields else '')))
+        def _old_player_bundle(route):
+            body = route.fetch().text()
+            assert body.count(fields) == 1
+            route.fulfill(content_type='text/javascript',
+                          body=body.replace(fields, retained_fields + ',' if retained_fields else ''))
+        page.route('**/static/app-shell.js*', _old_player_bundle)
     page.goto(base + '/artists')
     page.wait_for_function('!!window.playbackController')
     music = _music(h, '?playing=true&v=prior')
+    primary_player = Path('tests/browser/fixtures/music_player.html').read_text().replace(
+        "params.get('brand') || 'brand-A'", "params.get('brand') || ''")
+    music.route('https://music.youtube.com/watch?*', lambda route: route.fulfill(
+        content_type='text/html', body=primary_player))
     if retained_old_player:
         page.evaluate('window.__retainedPlayer = window.playbackController')
         h.restart_backend()
         ctx = h.app.state.ctx
         monkeypatch.setattr(ctx, 'client_provider', lambda: {h.main: remote})
-        monkeypatch.setattr(ctx.radio.policy, 'next_track', lambda _: next(successors, None))
+        monkeypatch.setattr(ctx.radio.policy, 'next_track', pick_next)
         assert page.evaluate('window.__retainedPlayer === window.playbackController')
     navigations = []
     music.on('framenavigated', lambda frame: navigations.append(frame.url) if frame == music.main_frame else None)
@@ -163,12 +187,14 @@ def test_on_air_forward_playlist_survives_delayed_indexing_and_first_transition(
         'forward0000', 'forward0001', 'forward0002']
 
     music.evaluate('''() => {
-        document.querySelector('ytmusic-player').playerApi.getPlayerState = () => 0;
-        document.querySelector('video').pause();
-        fixture.sample();
+        fixture.videoId = 'forward0001';
+        fixture.title = 'Song 1';
+        const url = new URL(location.href);
+        url.searchParams.set('v', fixture.videoId);
+        url.searchParams.set('index', '1');
+        history.replaceState({}, '', url);
+        fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
     }''')
-    music.wait_for_url('**/watch?v=forward0001&list=PL_MIRROR_1&index=1&tcPlayback=*', timeout=20000)
-    music.wait_for_function('window.fixture && window.__tcNowPoller')
     _sample(h, music)
     page.wait_for_function('''() => {
         const state = window.playbackController.state();
@@ -186,7 +212,7 @@ def test_on_air_forward_playlist_survives_delayed_indexing_and_first_transition(
     if retained_old_player:
         # The original document and player remain loaded through launch and
         # transition. Server recovery must not depend on refreshing either.
-        assert len(requests) == 2
+        assert len(requests) == 1
         assert all({field for field in ('playlistId', 'occurrenceId') if field in request} == set(context_fields)
                    for request in requests)
         assert page.evaluate('window.__retainedPlayer === window.playbackController')
@@ -212,8 +238,15 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
         h.store.tracks.upsert_track(f'native{index:04d}', f'Song {index}', f'Artist {index}',
                                     duration_s=180, available=True)
     rows = {row['video_id']: row for row in h.store.radio_catalog.starter_library_tracks(600)}
-    successors = iter(rows[f'native{index:04d}'] for index in range(1, 6))
-    monkeypatch.setattr(ctx.radio.policy, 'next_track', lambda _: next(successors, None))
+    successors = [rows[f'native{index:04d}'] for index in range(1, 6)]
+    monkeypatch.setattr(
+        ctx.radio.policy,
+        'next_track',
+        lambda view: next(
+            (t for t in successors if t['key'] not in {row['key'] for row in view.selected}),
+            None,
+        ),
+    )
     base = h.worker.evaluate('TC_CONFIG.appOrigin')
     page = h.context.new_page()
     page.goto(base + ('/#radio' if on_air_visible else '/artists'))
@@ -312,7 +345,7 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
         native = Ctx.playback_commands(ctx).native_radio_entry(h.bridge.now_playing)
         assert native is not None or ctx.radio.session.position == index, {
             'playing': h.bridge.now_playing, 'position': ctx.radio.session.position,
-            'identity': ctx.radio.session.identity, 'native': native,
+            'local_id': ctx.radio.session.local_id, 'native': native,
             'state': page.evaluate('window.playbackController.state()'),
             'mirror': h.store.playlists.mirror_state(started['local_id']),
         }
@@ -342,7 +375,10 @@ def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
 
     assert [row['videoId'] for row in remote.playlists['PL_MIRROR_1']['tracks']] == [
         f'native{index:04d}' for index in range(6 if pointer_next else 5)]
-    assert remote.creations == 1 and remote.writes == (4 if pointer_next else 3)
+    assert remote.creations == 1 and remote.writes == (4 if pointer_next else 3), {
+        'creations': remote.creations, 'writes': remote.writes,
+        'playlists': list(remote.playlists.keys()),
+    }
     assert len(h.store.playlists.device_playlist(started['local_id'])['entries']) == (6 if pointer_next else 5)
     other.close()
     music.close()

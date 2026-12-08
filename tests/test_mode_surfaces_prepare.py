@@ -3,7 +3,8 @@ from dataclasses import replace
 import pytest
 from tests.derived_rating_support import seed_dislike
 from tests.group_support import publish_current as publish, publish_keyed, recordings
-from yt_playlist.rec import home_vibe, surfaces, vibe_pools, mode_surfaces as ms
+from yt_playlist.rec import home_vibe, surfaces, vibe_pools
+from yt_playlist.composition import mode_composition as ms, pool_composition
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_tuning import DEFAULTS
 from yt_playlist.rec.vibe_pool_contract import GENRE_RESERVE, POOL_LIMIT
@@ -63,9 +64,9 @@ def test_prepare_buckets_by_published_membership(monkeypatch, store):
 
 
 def test_worker_publication_keeps_discoveries_in_grouped_on_air_rotation(store, monkeypatch):
-    from tests.radio_session_support import play, radio_controller
+    from tests.radio_session_support import play, radio_controller, wait_for_preparation
     from yt_playlist.library import generated_acquisition
-    from yt_playlist.web import radio_session
+    from yt_playlist.web import radio_recording_playback, radio_session
 
     now = 1_700_000_000
     tracks = [dict(key=key, title=key, artist=f'Artist {key}', video_id=f'v-{key}',
@@ -93,24 +94,28 @@ def test_worker_publication_keeps_discoveries_in_grouped_on_air_rotation(store, 
         finally:
             candidates.close()
 
+    details = store.radio_catalog.details([t['video_id'] for t in tracks])
+    hydrated = [{**t, **details[t['video_id']]} for t in tracks]
     create = generated_acquisition.create_generated_playlist
-    with radio_controller(monkeypatch, store, tracks) as (controller, remote, _, _, _):
+    with radio_controller(monkeypatch, store, hydrated) as (controller, remote, _, _, _):
         monkeypatch.setattr(radio_session, 'RadioCandidates', RadioCandidates)
+        monkeypatch.setattr(radio_recording_playback, 'RadioCandidates', RadioCandidates)
         monkeypatch.setattr(generated_acquisition, 'create_generated_playlist', create)
         remote.get_song = lambda _: {'videoDetails': {'lengthSeconds': '200'}}
         controller.ctx.now_fn = lambda: now + 2
         started = controller.start(seed_video_id='v-seed')
         assert started['ok'], started
-        assert len(remote.creations) == 1
-        assert remote.ids == ['v-seed']
-        assert not remote.adds
+        wait_for_preparation(controller)
+        assert [t['video_id'] for t in controller.session.tracks][:1] == ['v-seed']
 
         play(controller, 'v-seed')
-        assert any(track['_radio_rotation_slot'] == 'new' for track in controller.session.tracks)
-        for video in remote.ids[1:]:
-            play(controller, video)
-        assert len(remote.ids) > 3
-        assert 'v-blocked' not in remote.ids
+        wait_for_preparation(controller)
+        assert any(track.get('_radio_rotation_slot') == 'new' for track in controller.session.tracks)
+        for track in list(controller.session.tracks)[1:]:
+            play(controller, track['video_id'])
+            wait_for_preparation(controller)
+        assert len(controller.session.tracks) > 3
+        assert 'v-blocked' not in [t['video_id'] for t in controller.session.tracks]
 
 
 def test_worker_publication_continues_themed_from_singleton_into_same_genre(store):
@@ -155,7 +160,7 @@ def test_fresh_refresh_discards_pools_without_live_models_or_candidates(store):
         "_meta": {"full_pools": True}, "_ppr": {"1": ["owned"]},
     }, 1, fresh=old)
 
-    fresh_pool.prepare(store, 10)  # No discoveries remain.
+    pool_composition.prepare_fresh(store, 10)  # No discoveries remain.
 
     assert fresh_pool.pick(store, 10) == []
     assert store.recommendations.framing('home')['presence'] == 0

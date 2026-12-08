@@ -5,7 +5,7 @@ import pytest
 
 from yt_playlist.core import collection_recovery
 from yt_playlist.repos import discovery_provenance as provenance
-from yt_playlist.library.retention_composition import collect_collections
+from tests.file_custody_support import collect_collections
 from yt_playlist.core.migrations import current
 from tests.store_fixture_support import native_sql_calls, without_query_timing
 

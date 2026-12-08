@@ -8,7 +8,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import zlib
 
-from yt_playlist.repos.sqlite_lifecycle import configure_workspace
+from yt_playlist.core.sqlite_lifecycle import configure_workspace
 
 
 _ARTIFACT = Path(__file__).with_name('migrations') / 'workspaces.json'

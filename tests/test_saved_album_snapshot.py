@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.config import AccountConfig
-from yt_playlist.core.identities import build_client
-from yt_playlist.library import sync
+from yt_playlist.integrations.identities import build_client
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 
 

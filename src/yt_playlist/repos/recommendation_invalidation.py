@@ -1,5 +1,5 @@
 """Invalidate stored recommendation projections in the caller's transaction."""
-from yt_playlist.core.content_preparation_state import REFRESH_REVISION
+from yt_playlist.repos.content_preparation_state import REFRESH_REVISION
 from yt_playlist.repos.worker_settings import increment
 
 SERVING_SURFACES = ('album_prepared', 'home_discovery',
@@ -17,7 +17,7 @@ def _invalidate_selection(conn):
 
 
 def clear_display(conn, *, retain_serving=False):
-    from yt_playlist.core import home_outputs, home_revisit_progress, listening_outputs
+    from yt_playlist.repos import home_outputs, home_revisit_progress, listening_outputs
     surfaces = home_outputs.SURFACES - set(SERVING_SURFACES) if retain_serving else home_outputs.SURFACES
     home_outputs.clear(conn, surfaces)
     if not retain_serving:
@@ -26,13 +26,13 @@ def clear_display(conn, *, retain_serving=False):
 
 
 def clear_findings(conn, *, retain_serving=False):
-    from yt_playlist.core import recommendation_reports
+    from yt_playlist.repos import recommendation_reports
     from . import choice_learning_publications as choice_learning_state
     choice_learning_state.clear(conn)
     surfaces = recommendation_reports.SURFACES - {'listening_choices'} if retain_serving else recommendation_reports.SURFACES
     recommendation_reports.clear(conn, surfaces)
     if not retain_serving:
-        from yt_playlist.core.tv_output_retention import clear_disposable
+        from yt_playlist.repos.tv_output_retention import clear_disposable
         clear_disposable(conn)
     conn.execute("UPDATE recommendation_generation_surfaces SET selected=0 WHERE selected=1 AND surface LIKE 'home_pool:%'")
 

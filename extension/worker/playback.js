@@ -1,6 +1,6 @@
 // Owns playback selection, pending observations, the ordered relay, and one rescue episode.
 // All tab creation/navigation uses musicTabs.coordinate(); controls never create tabs.
-function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
+function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radioSession = null}) {
   const playingTabs = new Set(), mediaMutedTabs = new Set(), pendingPlays = new Map();
   const pausedObservations = new Map();
   const listeningOutput = new Map();
@@ -213,17 +213,25 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     }));
   }
 
-  async function navigate(url, launchId, radioRecovery, continuation = false, generated = false, playbackId = null,
+  async function stageNavigate(url, launchId, continuation = false, generated = false, playbackId = null,
       playlistContext = null, albumContext = null) {
     // A new selection supersedes controls for the preceding occurrence. Persist
     // before attempting browser work so suspension cannot silently drop it.
     await loadContext();
     await Promise.all([controls.cancel(), seeking.cancel(), skipping.cancel()]);
-    return navigation.set({url, launchId, radioRecovery, continuation, generated, playbackId,
+    await navigation.stage({url, launchId, continuation, generated, playbackId,
       playlistContext, albumContext});
+    return () => navigation.tick();
   }
 
-  async function applyNavigation({url, launchId, radioRecovery, continuation, generated, playbackId,
+  async function navigate(url, launchId, continuation = false, generated = false, playbackId = null,
+      playlistContext = null, albumContext = null) {
+    const run = await stageNavigate(url, launchId, continuation, generated, playbackId,
+      playlistContext, albumContext);
+    return run();
+  }
+
+  async function applyNavigation({url, launchId, continuation, generated, playbackId,
       playlistContext, albumContext}, {current, checkpoint, state}) {
     let target;
     try { target = new URL(url); if (target.origin !== origin) return {ok: false, done: true}; }
@@ -239,16 +247,6 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
       const admittedAt = Date.now();
       const tab = await pickTab();
       if (!current()) return {ok: false};
-      if (radioRecovery) {
-        if (!tab || tab.pendingUrl) return {ok: false};
-        const [check] = await chrome.scripting.executeScript({
-          target: {tabId: tab.id}, world: "MAIN",
-          func: ({playlist, videoId}) => window.__tcRadioSession?.recoveryCurrent(playlist, videoId),
-          args: [radioRecovery],
-        });
-        if (!current()) return {ok: false};
-        if (check?.result !== true) return {ok: false, done: true};
-      }
       const selectedAt = Date.now();
       const context = playbackId && typeof playlistContext === 'string' ? playlistContext : null;
       const album = playbackId && Number.isSafeInteger(albumContext) && albumContext > 0 ? albumContext : null;
@@ -267,12 +265,12 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
         playbackTabId = tab.id;
         requestedPlayback ||= requestedTrack(tab.id);
         saveContext();
-        armRescue(prepareRescue(tab.id, url, launchId, !continuation && !radioRecovery));
+        armRescue(prepareRescue(tab.id, url, launchId, !continuation));
         return {ok: true, done: true};
       }
       requestedPlayback = null;
       saveContext();
-      const allowForeground = !continuation && !radioRecovery;
+      const allowForeground = !continuation;
       const report = (method, dispatchedAt = null) => {
         if (typeof launchId !== 'string' || !launchId || launchId.length > 64) return;
         send({type: 'radio-launch-timing', launchId, method, receivedAt, admittedAt, selectedAt, dispatchedAt});
@@ -288,7 +286,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
           if (!fromPage) {
             const documentId = await musicTabs.suppressBeforeUnload(tab.id);
             if (!current()) return {ok: false};
-            if (continuation || radioRecovery) episode.departingDocument = documentId;
+            if (continuation) episode.departingDocument = documentId;
             requestedPlayback = requestedTrack(tab.id, documentId);
             saveContext();
             if (!(await checkpoint({tabId: tab.id, dispatched: true}))) return {ok: false};
@@ -326,7 +324,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     }).catch(e => warn("Navigate failed", e));
   }
 
-  async function next(videoId, brandId, ratingAdvance, playlist, queueIndex) {
+  async function stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex) {
     const message = {type: "next", videoId};
     if (brandId !== undefined) message.brandId = brandId;
     if (ratingAdvance === true) message.ratingAdvance = true;
@@ -335,7 +333,13 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     // One ID names one native advance, including retries after worker restart.
     message.intentId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     await seeking.cancel();
-    return skipping.set(message);
+    await skipping.stage(message);
+    return () => skipping.tick();
+  }
+
+  async function next(videoId, brandId, ratingAdvance, playlist, queueIndex) {
+    const run = await stageNext(videoId, brandId, ratingAdvance, playlist, queueIndex);
+    return run();
   }
 
   async function applyNext(message, {current, checkpoint, state}) {
@@ -369,14 +373,21 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     } catch (error) { return {ok: false, error: String(error)}; }
   }
 
-  async function playPause(frame = {}) {
-    if (!['play', 'pause', 'seek'].includes(frame.action)) return {ok: false};
+  async function stagePlayPause(frame = {}) {
+    if (!['play', 'pause', 'seek'].includes(frame.action)) return () => ({ok: false});
     if (frame.action === 'pause') {
       await navigation.cancel();
       cancelRescue();
     }
-    return (frame.action === 'seek' ? seeking : controls).set({...frame,
+    const slot = frame.action === 'seek' ? seeking : controls;
+    await slot.stage({...frame,
       ...(frame.action === 'seek' ? {intentId: `${Date.now()}-${Math.random().toString(36).slice(2)}`} : {})});
+    return () => slot.tick();
+  }
+
+  async function playPause(frame = {}) {
+    const run = await stagePlayPause(frame);
+    return run();
   }
 
   async function applyControl(frame, {current, checkpoint, state}) {
@@ -459,8 +470,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     saveContext();
     return musicTabs.coordinate(async () => {
       for (const tab of await musicTabs.list()) {
-        await chrome.scripting.executeScript({target: {tabId: tab.id}, world: 'MAIN',
-          func: () => window.__tcRadioSession?.cancel()});
+        if (radioSession) await radioSession.cancelTab(tab.id);
         const {result: receiver} = await ensureReadySensor({
           tabId: tab.id, probe: () => sensors.ping(tab.id, false),
           ready: r => r.reply?.receiverRevision >= 11, inject: id => sensors.inject(id),
@@ -688,6 +698,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn}) {
     if (rescue && rescue.tabId === tabId) cancelRescue();
   }
 
-  return {pickTab, navigate, rate: ratings.rate, next, playPause, pauseForTv, refreshView, receive, removed, cancelRescue, tick,
+  return {pickTab, navigate, stageNavigate, rate: ratings.rate, next, stageNext, playPause, stagePlayPause,
+    pauseForTv, refreshView, receive, removed, cancelRescue, tick,
     get drained() { return relay; }};
 }

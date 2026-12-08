@@ -77,7 +77,8 @@ def worker(directory):
     from .external_propagation import current_inputs
     from experiments.audio_lab_tools.legacy import audio_vibe_model
     from yt_playlist.rec import musical_character
-    from yt_playlist.core import policy_documents, recommendation_outputs
+    from yt_playlist.core import policy_documents
+    from yt_playlist.repos import recommendation_outputs
     from .consumer_replay import evaluate
     before = replay_runtime.runtime_hashes()
     replay_storage.verify(CAMPAIGN, pinned['payload_manifest_sha256'])

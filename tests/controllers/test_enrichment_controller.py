@@ -12,7 +12,7 @@ from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
 from yt_playlist.repos.metadata_runtime import Capture
 from yt_playlist.repos.metadata_observations import SubjectChanged
 from yt_playlist.core.metadata_values import Value
-from yt_playlist.core.metadata_runtime_files import RuntimeMetadataFiles
+from yt_playlist.repos.metadata_runtime_files import RuntimeMetadataFiles
 from yt_playlist.repos.enrichment import EnrichmentRepo
 from yt_playlist.repos.enrichment_state import EnrichmentStateRepo
 

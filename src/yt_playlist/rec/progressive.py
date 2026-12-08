@@ -15,7 +15,7 @@ import time
 import uuid
 
 from yt_playlist.core.activity import check_stopping, WorkBudgetExceeded
-from yt_playlist.core import embeddings
+from yt_playlist.repos import embeddings
 from yt_playlist.repos import content_work
 from yt_playlist.core.db_revisions import column_group_reads
 from yt_playlist.repos.model_state import RecordingModelUpdate
@@ -309,7 +309,8 @@ class Preparation:
                 keys = snapshot.store.prepared_content.missing_unqueued(
                     self.budget.batch, after=self._repair_after)
                 snapshot.release_reader()
-                if not snapshot.publish(lambda: self.store.prepared_content.enqueue_missing(keys)):
+                if not snapshot.publish(lambda: self.store.prepared_content.enqueue_missing(keys),
+                                        validate_inputs=True):
                     self._repair_after = None
                     return False
             self._repair_needed = len(keys) == self.budget.batch
@@ -342,7 +343,7 @@ class Preparation:
                 or (now >= self.retry_fit_at and self._basis_reason(now) is not None))
 
     def capture(self, now):
-        from yt_playlist.library.preparation_composition import source_commands
+        from yt_playlist.composition.preparation_composition import source_commands
         return self.turns.capture(source_commands(self), now)
 
     def _start_capture(self, pending, now):
@@ -475,7 +476,9 @@ class Preparation:
                     return False
                 generation = encode_basis(inputs, discoveries, axes, uuid.uuid4().hex)
                 del corpus, inputs, content, audio, keys, discoveries
-                reader.rec_model.content_generation(keys=[])  # competing model/basis publisher guard
+                prior_generation = reader.rec_model.recording_state().generation
+                prior_heads = (reader.embeddings.head('rec_content_vectors'),
+                               reader.embeddings.head('rec_discovered_content_vectors'))
                 recording = RecordingModelUpdate(encoder=generation['model'], generation=generation['generation'],
                     genre_revision=generation['revision'], input_fingerprint=generation['inputs'])
                 changes = reader.rec_model.prepare_training_changes({
@@ -489,10 +492,20 @@ class Preparation:
                 settings = {BASIS_STATE: json.dumps(state),
                             FIT_STATE: json.dumps({'state': 'ready', 'attempted_at': now,
                                 'estimated_bytes': estimated, 'memory_bytes': self.budget.memory_bytes})}
+                installed = False
+
                 def publish():
+                    nonlocal installed
+                    if (self.store.rec_model.recording_state().generation != prior_generation
+                            or self.store.rec_model.recording_encoder() != raw_model
+                            or (self.store.embeddings.head('rec_content_vectors'),
+                                self.store.embeddings.head('rec_discovered_content_vectors')) != prior_heads):
+                        return
                     self.store.rec_model.publish_training_generation(changes)
                     self.store.rec_model.publish_model_state(recording=recording, related_settings=settings)
-                if snapshot.publish_ordered(publish):
+                    installed = True
+
+                if snapshot.publish_ordered(publish) and installed:
                     self._record('published', reason)
                     return True
                 self._defer(now, 'prepared-corpus-changed')

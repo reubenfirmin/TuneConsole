@@ -6,8 +6,10 @@ from fastapi.testclient import TestClient
 from yt_playlist.controllers.taste_experiments import PREFIX, TasteExperiments
 from yt_playlist.core.rating_feedback import Rating
 from yt_playlist.repos import radio_provenance
-from yt_playlist.library.listening_composition import layer_plays
-from yt_playlist.rec import embedding_vectors as embed, graduation, rec_params, taste_viz, transient
+from yt_playlist.composition.listening_composition import layer_plays
+from yt_playlist.composition import taste_reading_composition
+from yt_playlist.controllers.taste_readings import TasteReadings
+from yt_playlist.rec import embedding_vectors as embed, graduation, rec_params, transient
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient, seed_catalog_track
 from tests.group_support import publish_keyed
@@ -97,8 +99,8 @@ def test_taste_shell_and_overview_do_not_compute_hidden_tabs(store, monkeypatch)
         raise AssertionError("Hidden tab data was loaded")
 
     monkeypatch.setattr(store.rec_evidence, "rec_baskets", unexpected)
-    monkeypatch.setattr(taste_viz, "model_transparency", unexpected)
-    monkeypatch.setattr(taste_viz, "generated_playlists", unexpected)
+    monkeypatch.setattr(TasteReadings, "model_transparency", unexpected)
+    monkeypatch.setattr(TasteReadings, "generated_playlists", unexpected)
     monkeypatch.setattr(embed, "load_vectors", unexpected)
     assert c.get("/taste").status_code == 200
     response = c.get("/taste/panels/overview")
@@ -291,12 +293,10 @@ def test_taste_page_has_one_bar_of_section_tabs(store):
 
 
 def test_learning_tab_does_not_load_style_or_similarity_models(store, monkeypatch):
-    from yt_playlist.rec import taste_viz
-
     def unexpected(*args, **kwargs):
         raise AssertionError("Learning must not load the other tabs' models")
 
-    monkeypatch.setattr(taste_viz, "model_transparency", unexpected)
+    monkeypatch.setattr(TasteReadings, "model_transparency", unexpected)
     monkeypatch.setattr(embed, "load_content_vectors", unexpected)
     monkeypatch.setattr(embed, "load_vectors", unexpected)
     store.rec_signals.bump_theme("artist:AC:DC", .6, 1.0)
@@ -339,7 +339,7 @@ def test_recent_activity_and_scoring_use_every_eligible_track_in_the_window(stor
     })
     store.rec_model.record_feedback('other', 'liked-00|artist', 'like', 'action', scope='repeat', now=now - day)
 
-    reading = taste_viz.learning_progress(store, now)
+    reading = taste_reading_composition.read(store, 'learning_progress', now)
     _, play_inputs, like_inputs, _ = transient.recent_sources(store, now)
     assert dict(play_inputs)['recent-00|artist'] == recent[0][2]
     assert dict(like_inputs)['liked-00|artist'] == now
@@ -370,13 +370,11 @@ def test_recent_activity_and_scoring_use_every_eligible_track_in_the_window(stor
 
 
 def test_model_health_kpis_render_without_loading_listening_models(store, monkeypatch):
-    from yt_playlist.rec import taste_viz
-
     def unexpected(*args, **kwargs):
         raise AssertionError("Model KPIs must not load listening models")
 
-    monkeypatch.setattr(taste_viz, "centroid_tilt_panel", unexpected)
-    monkeypatch.setattr(taste_viz, "playlist_influence_panel", unexpected)
+    monkeypatch.setattr(TasteReadings, "centroid_tilt_panel", unexpected)
+    monkeypatch.setattr(TasteReadings, "playlist_influence_panel", unexpected)
     monkeypatch.setattr(embed, "load_vectors", unexpected)
     store.settings.set_setting("rec_embed_method", "item2vec")
     store.settings.set_setting("rec_dim", "64")
@@ -394,14 +392,13 @@ def test_model_health_kpis_render_without_loading_listening_models(store, monkey
 
 def test_taste_listening_readings_have_separate_destinations(store, monkeypatch):
     import numpy as np
-    from yt_playlist.rec import taste_viz
 
     def unexpected(*args, **kwargs):
         raise AssertionError("This reading must not load the other reading's model")
 
     client = _client(store)
     with monkeypatch.context() as m:
-        m.setattr(taste_viz, "playlist_influence_panel", unexpected)
+        m.setattr(TasteReadings, "playlist_influence_panel", unexpected)
         sound = client.get("/taste/viz/recent-sound")
         assert sound.status_code == 200
         assert "No listening or choices with genre information yet" in sound.text
@@ -421,7 +418,7 @@ def test_taste_listening_readings_have_separate_destinations(store, monkeypatch)
         assert 'aria-label="Jazz"' in sound.text
         assert 'No listening or choices with genre information yet' not in sound.text
     with monkeypatch.context() as m:
-        m.setattr(taste_viz, "centroid_tilt_panel", unexpected)
+        m.setattr(TasteReadings, "centroid_tilt_panel", unexpected)
         influence = client.get("/taste/viz/playlist-influence")
         assert influence.status_code == 200
         assert influence.text.strip() == ""  # No influence breakdown before there is evidence.

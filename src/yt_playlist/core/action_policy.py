@@ -7,7 +7,9 @@ from yt_playlist.util.action_kinds import COPY_PLAYLIST, is_undoable
 OPERATIONS = {'backup': 'restore_backup', 'keeper': 'restore_keeper', 'copy': 'delete_copy',
               'local_copy': 'delete_copy'}
 CLAIM_SECONDS = 60
+UNDO_RETENTION_SECONDS = 7 * 86400
 FINISHED = ('undone', 'cancelled')
+SETTLED_STATUSES = ('executed', 'undone', 'failed', 'cancelled')
 
 
 def decode(raw, *, draft=False):
@@ -30,12 +32,22 @@ def generated_copy(action):
     return isinstance(params, dict) and params.get('source') == 'recommendations' and 'group' in params
 
 
-def require_undoable(action):
+def undo_expired(action, now, *, retention_seconds=UNDO_RETENTION_SECONDS):
+    """Settled executed actions expire after the 7-day undo window; active recoveries stay resumable."""
+    if action is None or now is None or action.status != 'executed':
+        return False
+    settled_at = action.executed_at if action.executed_at is not None else action.created_at
+    return settled_at is not None and settled_at < now - retention_seconds
+
+
+def require_undoable(action, *, now=None):
     if action is None:
         raise ValueError('No such action')
     if (not is_undoable(action.kind) or generated_copy(action)
             or action.status not in ('executed', 'delete_failed', 'undo_failed', 'undoing')):
         raise ValueError(f'action {action.id} ({action.kind}/{action.status}) is not undoable')
+    if undo_expired(action, now):
+        raise ValueError(f'action {action.id} undo window has expired')
 
 
 def imported_pending(action, step):

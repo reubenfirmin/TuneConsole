@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
-from yt_playlist.core import recommendation_setting_outputs
+from yt_playlist.repos import recommendation_setting_outputs
 from yt_playlist.rec import choice_evidence, radio_startup
 from yt_playlist.web.app import create_app
 

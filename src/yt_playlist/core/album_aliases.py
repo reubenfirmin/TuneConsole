@@ -1,8 +1,31 @@
 """Reconcile exact provider representations, never releases inferred from a title."""
 import hashlib
 import json
-from yt_playlist.library.album_fetch import shareable_album_tracks
+from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.util.duration import parse_duration
+
+
+def shareable_album_tracks(album):
+    """A complete ordered response, with a shareable video for every advertised track.
+
+    Neither album endpoint has a supported generic continuation API here. Decline unfinished
+    responses rather than exporting a prefix or silently dropping unsupported/unavailable items.
+    """
+    tracks = album.get("tracks") if isinstance(album, dict) else None
+    if not isinstance(tracks, list) or not tracks or album.get("continuation") or album.get("continuations"):
+        raise ActionInputError('album_tracklist_unavailable')
+    count = album.get("trackCount")
+    if count is not None:
+        try:
+            complete = int(str(count).replace(",", "")) == len(tracks)
+        except (TypeError, ValueError):
+            complete = False
+        if not complete:
+            raise ActionInputError('album_tracklist_incomplete')
+    if any(not isinstance(track, dict) or not isinstance(track.get("videoId"), str)
+           or not track["videoId"].strip() for track in tracks):
+        raise ActionInputError('album_unshareable')
+    return tracks
 
 
 def _text(value):

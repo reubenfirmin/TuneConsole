@@ -9,7 +9,7 @@ import sqlite3
 import time
 
 from .activity import check_cancellable_work
-from yt_playlist.repos.sqlite_lifecycle import begin_write, busy_timeout, reserve_joined_writer, set_busy_timeout
+from yt_playlist.core.sqlite_lifecycle import begin_write, busy_timeout, reserve_joined_writer, set_busy_timeout
 
 
 class _AdmissionBusy(Exception):
@@ -55,9 +55,11 @@ def _reserved_unit(conn):
     try:
         begin_write(conn)
         yield
-        conn.commit()
+        if conn.in_transaction:
+            conn.commit()
     except BaseException:
-        conn.rollback()
+        if conn.in_transaction:
+            conn.rollback()
         raise
 
 

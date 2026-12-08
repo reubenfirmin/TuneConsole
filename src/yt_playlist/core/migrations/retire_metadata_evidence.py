@@ -190,15 +190,14 @@ def install(conn, _context):
     _selection_guards(conn)
     for statement in source_metadata.guards():
         conn.execute(statement)
-    for name, statement in recording_metadata.triggers(folded=True):
+    for name, statement in recording_metadata.triggers():
         if name in REPLACED_TRIGGERS:
             conn.execute(statement)
     canonical = ','.join(f"'{field}'" for field in recording_metadata.CANONICAL_FIELDS)
     conn.execute('CREATE TRIGGER recording_metadata_corrections_refresh AFTER UPDATE OF '
                  'metadata_corrections ON recordings WHEN NEW.metadata_corrections IS NOT '
                  'OLD.metadata_corrections AND (NEW.metadata_corrections->\'$[#-1]\')->>2 IN ('
-                 + canonical + ') BEGIN ' + recording_metadata._refresh('NEW.id', folded=True,
-                 owned_history=True) + ' END')
+                 + canonical + ') BEGIN ' + recording_metadata._refresh('NEW.id') + ' END')
     if conn.execute('PRAGMA foreign_key_check').fetchone():
         raise MigrationError('Metadata retirement left an invalid foreign key')
 

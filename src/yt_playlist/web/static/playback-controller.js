@@ -81,6 +81,7 @@
     #pendingListens = new Map();
     #listenRequests = new Set();
     #listenRetryCount = new Map();
+    #listenTimers = new Map();
     #sources;
     #report;
     #rememberQueue;
@@ -106,6 +107,8 @@
       if (rememberQueue) {
         this.#restore();
         window.addEventListener('pagehide', () => {
+          for (const timer of this.#listenTimers.values()) clearTimeout(timer);
+          this.#listenTimers.clear();
           if (this.#current && !this.#current.restored) this.#checkpoint();
           this.#commandEvent(this.#current, 'playback_ended');
         });
@@ -115,6 +118,14 @@
           this.#report(this.state());
         });
       }
+      window.addEventListener('radio-state', ({detail}) => {
+        if (detail?.active === false && detail.episode_id && this.#current?.restored === true &&
+            this.#current.entry?.radio?.episode_id === detail.episode_id) {
+          this.#entries = [];
+          this.#current = null;
+          this.#publish();
+        }
+      });
       window.addEventListener('tv-playback-state', () => this.#releaseIfIdle());
       window.addEventListener('online', () => this.#retryPendingListens());
       window.addEventListener('local-song-metadata-updated', ({detail}) => {
@@ -319,6 +330,8 @@
     async #deliverListen(capture) {
       const entry = this.#pendingListens.get(capture);
       if (!entry || this.#listenRequests.has(capture)) return;
+      clearTimeout(this.#listenTimers.get(capture));
+      this.#listenTimers.delete(capture);
       this.#listenRequests.add(capture);
       const result = await submitListen(entry.mediaUrl, entry.pending);
       this.#listenRequests.delete(capture);
@@ -340,7 +353,11 @@
       } else {
         const failures = (this.#listenRetryCount.get(capture) ?? 0) + 1;
         this.#listenRetryCount.set(capture, failures);
-        setTimeout(() => { void this.#deliverListen(capture); }, Math.min(60000, 1000 * 2 ** (failures - 1)));
+        const timer = setTimeout(() => {
+          this.#listenTimers.delete(capture);
+          void this.#deliverListen(capture);
+        }, Math.min(60000, 1000 * 2 ** (failures - 1)));
+        this.#listenTimers.set(capture, timer);
       }
     }
 
@@ -423,11 +440,13 @@
               const choice = entry;
               this.#current = null;
               this.#publish();
-              if (window.location.pathname === `/playlist/${choice.playlistId}`) {
-                window.dispatchEvent(new CustomEvent('playlist-source-choice-needed', {detail: {
-                  occurrence: choice.occurrenceId, title: choice.title,
-                }}));
-              } else {
+              const dispatched = typeof CustomEvent === 'function'
+                ? window.dispatchEvent(new CustomEvent('playlist-source-choice-needed', {
+                    cancelable: true,
+                    detail: {playlistId: choice.playlistId, occurrence: choice.occurrenceId, title: choice.title},
+                  }))
+                : true;
+              if (dispatched) {
                 window.location.assign(`/playlist/${choice.playlistId}?source=${choice.occurrenceId}`);
               }
               return;
@@ -489,7 +508,7 @@
           start.awaitingOutput = true;
           this.#checkpoint();
         }, observation => this.#nativeYouTube(start, observation),
-        nextEntries[index + 1]?.source === 'local');
+        nextEntries[index + 1]?.source === 'local' || entry.localAfter === true);
         start.playbackId = started?.playbackId;
         // This preallocated ID belongs only to the initial dispatch. Later
         // explicit replays must acquire a new request identity.
@@ -691,9 +710,10 @@
       if (automatic && current.nativePlaylist && occurrenceId && !current.unplayed &&
           !reconcileRemoteEnd && current.entry.source === 'youtube' && entries[index]?.source === 'youtube') {
         // The companion already has the desired successor and handles Music's
-        // native boundary. Adopt its independent playing observation instead
-        // of racing it with a second navigation.
+        // native boundary. Disarm any local-crossing poll and adopt its
+        // independent playing observation instead of racing with Play.
         this.#entries = entries;
+        this.#followYouTubeBoundary(current);
         current.awaitingNative = true;
         this.#publish();
         return;
@@ -781,6 +801,16 @@
       return true;
     }
 
+    #pruneRadioLaunches() {
+      if (this.#radioLaunches.size <= 32) return;
+      for (const [id, launch] of this.#radioLaunches) {
+        if (this.#radioLaunches.size <= 32) break;
+        if (launch.finished || launch.cancelled || launch.selection !== this.#selection) {
+          this.#radioLaunches.delete(id);
+        }
+      }
+    }
+
     #cancelPendingRadioLaunch(keepId) {
       for (const [launchId, launch] of this.#radioLaunches) {
         if (launchId === keepId || launch.finished || launch.cancelled || launch.selection !== this.#selection) continue;
@@ -830,10 +860,13 @@
     async reconcileRadioLaunch(launchId, request = {}) {
       // An interrupted POST has an unknown outcome. Read the original job;
       // retrying Play or resubmitting preparation would create a second launch.
-      if (!this.#radioLaunches.has(launchId)) this.#radioLaunches.set(launchId, {
-        selection: this.#selection, kind: request.playlist_id != null ? 'playlist' : 'seed',
-        sent: this.#current?.entry.radioLaunchId === launchId,
-      });
+      if (!this.#radioLaunches.has(launchId)) {
+        this.#radioLaunches.set(launchId, {
+          selection: this.#selection, kind: request.playlist_id != null ? 'playlist' : 'seed',
+          sent: this.#current?.entry.radioLaunchId === launchId,
+        });
+        this.#pruneRadioLaunches();
+      }
       const response = await fetch('/radio/launch/' + encodeURIComponent(launchId), {
         cache: 'no-store', signal: AbortSignal.timeout(8000),
       });
@@ -870,6 +903,7 @@
         this.#cancelPendingRadioLaunch();
         const selection = ++this.#selection;
         this.#radioLaunches.set(request.launch_id, {selection, kind: 'playlist', sent: false});
+        this.#pruneRadioLaunches();
         try {
           return await this.#finishRadioLaunch(request.launch_id, await post('/radio/start', request));
         } catch (error) {
@@ -900,6 +934,7 @@
       }
       const selection = this.#selection;
       this.#radioLaunches.set(request.launch_id, {selection, kind: 'seed', sent: true});
+      this.#pruneRadioLaunches();
       let state;
       try {
         // The seed plays from its own one-song playlist. Start adopts that
@@ -975,6 +1010,8 @@
             // A failed, identified resume is different from missing telemetry.
             // Silence the old output before asking Radio for its next song.
             await this.#releaseSource(current);
+            current.unplayed = true;
+            current.unplayedReason = error.message;
             return this.#continue(current, true, false, this.#selection);
           }
           throw error;
@@ -1014,8 +1051,17 @@
           current.position = position;
           this.#checkpoint();
           window.playbackStatus?.refresh();
+        } else if (current.entry.source === 'youtube') {
+          const duration = current.entry.duration;
+          current.position = Math.max(0, Math.min(seconds, Number.isFinite(duration) ? duration : seconds));
+          this.#checkpoint();
+          window.playbackStatus?.refresh();
         }
       });
+    }
+
+    #hasLocalSuccessor(current) {
+      return this.#entries[current.index + 1]?.source === 'local' || current.entry.localAfter === true;
     }
 
     #followYouTubeBoundary(current) {
@@ -1023,7 +1069,7 @@
       // Worker results can reveal a local successor after the seed dispatch.
       // Arm only that source crossing; attaching identity never replays audio.
       this.#sources.youtube.adopt?.(current.entry, () => this.#advance(current, true), current.playbackId,
-        this.#entries[current.index + 1]?.source === 'local', () => this.#advance(current, true, true),
+        this.#hasLocalSuccessor(current), () => this.#advance(current, true, true),
         sample => this.#nativeYouTube(current, sample));
     }
 
@@ -1042,8 +1088,15 @@
       if (this.#pauseUnrelatedYouTube(current, observation)) return true;
       if (this.#current === current && observation.connected &&
           matchesYouTubePlayback(playing, current.entry.videoId, current.playbackId)) {
-        if (this.#nativeContextEntry(current, playing))
+        const contextEntry = this.#nativeContextEntry(current, playing);
+        if (contextEntry) {
           current.nativePlaylist = playing.playlist_ytm_id;
+          const localAfter = contextEntry.localAfter === true;
+          if (localAfter !== (current.entry.localAfter === true)) {
+            current.entry = {...current.entry, localAfter};
+            this.#followYouTubeBoundary(current);
+          }
+        }
         if (current.awaitingOutput && !this.#pauseRequested && !current.pauseCommand) {
           if (playing.output_ready && playing.paused === false && !playing.ended &&
               !playing.muted && !playing.tab_muted && playing.volume !== 0 && !playing.resume_unverified) {
@@ -1144,6 +1197,7 @@
             this.#pauseUnrelatedYouTube(local, {connected: data.connected, playing})) return;
         // A heartbeat can still describe the state before an in-flight Play or
         // Pause. Its response must not replace the listener's pending intent.
+        const matchingNewOutput = local.awaitingOutput && local.playbackId && playing?.playback_id === local.playbackId;
         if (this.#starting || local.releasing || local.pauseCommand ||
             (!local.started && this.#pauseRequested && !local.restored && playing?.ended !== true) ||
             (!matchesYouTubePlayback(playing, local.entry.videoId, local.playbackId,
@@ -1151,7 +1205,7 @@
               !this.#nativeYouTubeEntry(local, {connected: data.connected, playing})) ||
             typeof playing.paused !== 'boolean' ||
             !Number.isFinite(age) || age < 0 || age >= (data.now_playing ? 8 : 300) ||
-            (local.acquiredAt !== undefined && requestedAt - age * 1000 < local.acquiredAt)) return;
+            (!matchingNewOutput && local.acquiredAt !== undefined && requestedAt - age * 1000 < local.acquiredAt)) return;
         const reconcile = async () => {
           if (this.#current !== local || this.#starting) return;
           const recovering = local.failed || local.pauseFromFailure;
@@ -1232,14 +1286,18 @@
       if (window.tvPlaybackControls?.active()) return window.tvPlaybackControls.snapshot();
       const status = this.nativeStatus();
       const playing = status?.connected && !status.last_known_player &&
-        (status.now_playing || (status.resumable_player?.ended !== true && status.resumable_player) || status.radio_resume);
+        (status.now_playing || (status.resumable_player?.ended !== true && status.resumable_player));
       return playing?.video_id ? playing : null;
     }
 
     command(action, expectedVideo) {
       const native = this.nativeStatus();
       const actual = native?.connected && native.now_playing;
-      if (action === 'next' && actual?.video_id &&
+      const localNext = action === 'next' && this.#current?.entry.source === 'youtube' &&
+        !this.#current.contextPaused && this.#hasLocalSuccessor(this.#current) &&
+        (!expectedVideo || this.#current.entry.videoId === expectedVideo) &&
+        (!actual?.video_id || matchesYouTubePlayback(actual, this.#current.entry.videoId, this.#current.playbackId));
+      if (!localNext && action === 'next' && actual?.video_id &&
           (!expectedVideo || actual.video_id === expectedVideo)) {
         // A YouTube Skip is an extension command, even while an app queue is
         // attached. Its song-change event will advance that queue. Do not
@@ -1270,8 +1328,8 @@
       if (tv?.active()) return (!expectedVideo || expectedVideo === tv.snapshot().video_id) && tv.command(action);
       const status = this.nativeStatus();
       if (!status || status.last_known_player) return false;
-      const playing = (status.connected && (status.now_playing ||
-        (status.resumable_player?.ended !== true && status.resumable_player))) || status.radio_resume;
+      const playing = status.connected && (status.now_playing ||
+        (status.resumable_player?.ended !== true && status.resumable_player));
       if (!playing?.video_id || (expectedVideo && playing.video_id !== expectedVideo)) return false;
       if (action === 'next' && !status.now_playing) return false;
       const nativeAction = action === 'toggle' ? (playing.paused ? 'play' : 'pause') : action;
@@ -1280,7 +1338,7 @@
       if (this.#nativeAction) return this.#nativeAction;
       this.#nativeAction = this.#whileOwned(() => this.#enqueue(() => {
         const current = this.nativeStatus();
-        const target = current?.now_playing || current?.resumable_player || current?.radio_resume;
+        const target = current?.now_playing || current?.resumable_player;
         if (current?.last_known_player || target?.video_id !== playing.video_id ||
             target.playback_id !== playing.playback_id || target.playlist_ytm_id !== playing.playlist_ytm_id ||
             target.queue_item?.index !== playing.queue_item?.index) return false;
@@ -1301,19 +1359,14 @@
       let url = '/now-playing/next';
       let body = {videoId};
       if (action !== 'next') {
-        if (!status.now_playing && !status.resumable_player) {
-          url = '/radio/resume';
-          body = {playlist_id: playing.playlist_ytm_id, video_id: videoId, episode_id: playing.radio_session_id};
-        } else {
-          const params = new URLSearchParams({action, videoId});
-          if (!status.now_playing) params.set('resume', 'true');
-          if (action === 'play' && playing.playlist_ytm_id) {
-            params.set('playlist', playing.playlist_ytm_id);
-            if (Number.isSafeInteger(playing.queue_item?.index)) params.set('queueIndex', playing.queue_item.index);
-          }
-          url = '/now-playing/toggle?' + params;
-          body = null;
+        const params = new URLSearchParams({action, videoId});
+        if (!status.now_playing) params.set('resume', 'true');
+        if (action === 'play' && playing.playlist_ytm_id) {
+          params.set('playlist', playing.playlist_ytm_id);
+          if (Number.isSafeInteger(playing.queue_item?.index)) params.set('queueIndex', playing.queue_item.index);
         }
+        url = '/now-playing/toggle?' + params;
+        body = null;
       }
       if (body) {
         options.headers = {'Content-Type': 'application/json'};
@@ -1527,8 +1580,16 @@
       const params = new URLSearchParams({videoId: entry.videoId, position});
       return (await command('/now-playing/seek?' + params)).position;
     }
+    let watchTarget = null;
     function followBoundary(next, onEnded, playbackId, boundary = false, onUncertainEnd, onNative) {
+      if (boundary && watching && !watching.signal.aborted &&
+          watchTarget?.videoId === next?.videoId && watchTarget?.playbackId === playbackId) {
+        entry = next;
+        return;
+      }
       watching?.abort();
+      watching = null;
+      watchTarget = null;
       clearTimeout(interval);
       entry = next;
       // This is the sole YouTube completion monitor: a following local file
@@ -1536,6 +1597,7 @@
       // YouTube. Ordinary YouTube queues have no application completion loop.
       if (!boundary) return;
       watching = new AbortController();
+      watchTarget = {videoId: next?.videoId, playbackId};
       const watchSignal = watching.signal;
       let uncertain = null;
       let uncertainDeadline = 0;
@@ -1617,7 +1679,7 @@
           (position > 0 ? '&t=' + Math.floor(position) : '');
         const dispatch = command('/play', {
               signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
-              headers: {'Content-Type': 'application/json'},
+              headers: {'Content-Type': 'application/json', 'X-Playback-Client': clientAsset},
               body: JSON.stringify({url, continuation, generated: entry.generated === true, mixed: true,
                 playlistId: entry.playlistId ?? null, occurrenceId: entry.occurrenceId ?? null,
                 albumId: entry.albumId ?? null,
@@ -1650,12 +1712,20 @@
       async stop({pause = true, handoff = false} = {}) {
         watching?.abort();
         watching = null;
+        watchTarget = null;
         clearTimeout(interval);
         if (entry && pause) {
           // Source crossings require silence before starting local output.
           // An ordinary stop only dispatches Pause, with no extension reply.
-          if (handoff) await command('/home/tv/takeover');
-          else await command('/now-playing/toggle?' + new URLSearchParams({action: 'pause', videoId: entry.videoId}));
+          try {
+            if (handoff) await command('/home/tv/takeover');
+            else await command('/now-playing/toggle?' + new URLSearchParams({action: 'pause', videoId: entry.videoId}));
+          } catch (error) {
+            // If the extension bridge is explicitly disconnected, no YouTube
+            // player is reachable to pause; release cleanly instead of trapping.
+            const status = await observe().catch(() => null);
+            if (status?.connected !== false) throw error;
+          }
         }
         if (pause) entry = null;
       },
@@ -1663,6 +1733,7 @@
   }
 
   window.playbackController = new PlaybackController({rememberQueue: true});
+  window.playbackController.clientAsset = clientAsset;
 
   document.addEventListener('click', event => {
     const play = event.target.closest?.('[data-mixed-playlist], [data-mixed-index]');

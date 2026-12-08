@@ -11,7 +11,7 @@ from tests.recommendation_support import publish_bundles, seed_publication_subje
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, reuse_reporting_reader,
 )
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.web.app import create_app
 from tests.conftest import FakeClient, _track
 
@@ -71,26 +71,26 @@ def _rendered_mix_selections(markup):
         r"id=\"gen-body-([\w-]+)\"[^>]*\bdata-tracks='([^']*)'", markup)}
 
 
-@pytest.mark.parametrize('route', ['/?panel=mixes', '/home/cards'])
+@pytest.mark.parametrize('route', ['/?panel=directions&fragment=1', '/home/cards'])
 def test_live_fresh_uses_published_genre_and_era_summary(store, monkeypatch, route):
     import re
 
     from yt_playlist.rec import recipes, taste_analysis
 
-    client = _client(store, prepare=False)
-    returning_listener(store, 'mixes', now=1000)
-    tracks = publish_live_mix_inputs(store, tracks_per_lane=12)
-    account = store.accounts.get_master_account().id
-    store.history.record_history_plays(account, 900, [tracks[0]['key']], source_timezone='UTC')
-    summary = taste_analysis.prepare_library_summary(store, 1000)
-    assert summary['breadth']['families']
+    with _client(store, prepare=False) as client:
+        returning_listener(store, 'mixes', now=1000)
+        tracks = publish_live_mix_inputs(store, tracks_per_lane=12)
+        account = store.accounts.get_master_account().id
+        store.history.record_history_plays(account, 900, [tracks[0]['key']], source_timezone='UTC')
+        summary = taste_analysis.prepare_library_summary(store, 1000)
+        assert summary['breadth']['families']
 
-    def reread_history(*args, **kwargs):
-        pytest.fail('Home already loaded the published genre and era summary')
+        def reread_history(*args, **kwargs):
+            pytest.fail('Home already loaded the published genre and era summary')
 
-    monkeypatch.setattr(recipes, 'taste_breadth', reread_history)
-    monkeypatch.setattr(recipes, 'era_distribution', reread_history)
-    response = client.get(route)
+        monkeypatch.setattr(recipes, 'taste_breadth', reread_history)
+        monkeypatch.setattr(recipes, 'era_distribution', reread_history)
+        response = client.get(route)
     assert response.status_code == 200
     cards = dict(re.findall(r'<section[^>]+id="gen-([\w-]+)"[^>]*>(.*?)</section>', response.text, re.S))
     assert set(cards) == {'wheelhouse', 'explore', 'fresh', 'comfort'}
@@ -111,8 +111,8 @@ def test_home_visit_ticks_card_rotation_but_previews_dont(store):
     c = _client(store)
     dao = store.rec_ledger
     assert dao.card_views("wheelhouse") == 0
-    c.get("/")
-    c.get("/")
+    c.get("/?panel=directions&fragment=1")
+    c.get("/?panel=directions&fragment=1")
     assert dao.card_views("wheelhouse") == 2 and dao.card_views("new_artists") == 0
     c.post("/home/breadth", data={"breadth_bias": "0.5"})  # previews must not advance rotation
     c.post("/home/steer", data={"axis": "genre:Rock", "weight": "1.5"})
@@ -138,24 +138,25 @@ def test_home_sends_cards_while_menu_persistence_is_blocked(store, monkeypatch, 
     app = _client(store, prepare=False).app
     surface = 'choice_window:mixes'
     newer = {'opportunity_id': 'newer-offer', 'window': '2'}
+    from yt_playlist.library import observation_projection
     started, release, completed = Event(), Event(), Event()
-    save = store.rec_proposals.put_proposals
+    record_window = observation_projection._record_window
 
-    def hold_save(name, value, now):
-        if name != surface:
-            return save(name, value, now)
+    def hold_save(target_store, record, window, now):
+        if 'choice_window:' + record['format'] != surface:
+            return record_window(target_store, record, window, now)
         started.set()
         assert release.wait(10)
-        save(name, value, now)
+        record_window(target_store, record, window, now)
         completed.set()
 
-    monkeypatch.setattr(store.rec_proposals, 'put_proposals', hold_save)
+    monkeypatch.setattr(observation_projection, '_record_window', hold_save)
     with socket.create_server(('127.0.0.1', 0)) as listener:
         port = listener.getsockname()[1]
         config = uvicorn.Config(app, log_config=None, lifespan='off', ws='none', http='h11')
         with LiveServer(uvicorn.Server(config), sockets=[listener]):
             try:
-                with urlopen(f'http://127.0.0.1:{port}/', timeout=5) as response:
+                with urlopen(f'http://127.0.0.1:{port}/?panel=directions&fragment=1', timeout=5) as response:
                     assert response.status == 200
                     page = response.read()
                     assert b'id="home-mode-cards"' in page
@@ -164,10 +165,9 @@ def test_home_sends_cards_while_menu_persistence_is_blocked(store, monkeypatch, 
                     assert len(offers) == 4 and len(set(offers)) == 1
                     displayed = offers[0].decode()
                 assert started.wait(5)
-                assert store.rec_ledger.card_views('cards') == 0
                 assert store.rec_proposals.get_proposals(surface) is None
                 if newer_menu:
-                    save(surface, newer, 1001)
+                    store.rec_proposals.put_proposals(surface, newer, 1001)
             finally:
                 release.set()
             assert completed.wait(5)
@@ -202,35 +202,6 @@ def test_home_is_default_route(store):
     html = c.get("/").text
     assert "Library synced" not in html and "not yet" not in html
     assert "hs-refresh" not in html
-
-
-def test_next_home_visit_expires_a_day_old_theme_menu(store):
-    from tests.mode_fixtures import seed_modes
-    from tests.home_fixture_support import returning_listener
-    seed_modes(store,1)
-    returning_listener(store, 'mixes', now=1000)
-    from yt_playlist.rec import rec_params
-    from yt_playlist.rec.home_prepared import MENU_MAX_AGE_S
-    from yt_playlist.rec.home_cards import _epoch
-    rec_params.set_param(store, "erosion_view_cap", 10)
-    dao = store.rec_ledger
-    dao.bump_card_view("cards", 1000.0)
-    store.modes.log_impressions(0, [("wheelhouse", 1)], 1000.0)
-    clock = [1000.0 + MENU_MAX_AGE_S - 1]
-    iid = store.accounts.upsert_account('main', None, True)
-    publish_menu(store, clock[0], tracks_per_card=1)
-    client = TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: clock[0]),
-                        base_url='http://127.0.0.1')
-    assert client.get("/").status_code == 200
-    assert _epoch(store, "cards") == 0
-    clock[0] += 1
-    assert client.get("/").status_code == 200
-    assert _epoch(store, "cards") == 1
-
-    # Fragment previews do not advance the new menu, even if its previous menu was old.
-    views = dao.card_views("cards")
-    assert client.get("/home/cards").status_code == 200
-    assert dao.card_views("cards") == views
 
 
 def test_home_does_not_call_unheard_saved_albums_a_rediscovery(store):
@@ -323,8 +294,9 @@ def test_home_renders_for_you_and_no_sync_elsewhere(store):
     assert {track['key'] for track in _rendered_mix_selections(cards)['wheelhouse']} == expected
 
     home = c.get("/").text
-    assert {track['key'] for track in _rendered_mix_selections(home)['wheelhouse']} == expected
     assert 'class="home-status card card--status is-live global-now-playing"' in home
+    panel = c.get("/?panel=directions&fragment=1").text
+    assert {track['key'] for track in _rendered_mix_selections(panel)['wheelhouse']} == expected
 
     # Now Playing belongs to the shared layout, not Home, so it follows the user across the app.
     playlists = c.get("/playlists")
@@ -364,33 +336,34 @@ def test_home_page_has_steering_and_fingerprint(store):
     store.settings.set_setting("onboard_dismissed", "1")          # graduated user: testing the normal feed, not onboarding
     _publish_existing_listener_mix(store)
     app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000.0)
-    c = TestClient(app, base_url="http://127.0.0.1")
-    response = c.get("/")
-    assert response.status_code == 200
-    html = response.text
-    assert 'id="fingerprint"' in html
-    assert 'aria-label="Tune these mixes"' in html
-    assert 'aria-controls="fp-dialog"' in html
-    assert 'id="fp-genre-bars"' not in html
-    assert '/home/steer' not in html
-    dialog = c.get('/home/fingerprint?dialog=true')
-    assert dialog.status_code == 200
-    assert 'id="fp-genre-bars"' in dialog.text
-    assert 'type="range"' in dialog.text
-    assert '/home/steer' in dialog.text
-    assert '/home/breadth' in dialog.text
-    assert '/taste' in html
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        shell = c.get("/")
+        assert shell.status_code == 200 and '/taste' in shell.text
+        response = c.get("/?panel=directions&fragment=1")
+        assert response.status_code == 200
+        html = response.text
+        assert 'id="fingerprint"' in html
+        assert 'aria-label="Tune these mixes"' in html
+        assert 'aria-controls="fp-dialog"' in html
+        assert 'id="fp-genre-bars"' not in html
+        assert '/home/steer' not in html
+        dialog = c.get('/home/fingerprint?dialog=true')
+        assert dialog.status_code == 200
+        assert 'id="fp-genre-bars"' in dialog.text
+        assert 'type="range"' in dialog.text
+        assert '/home/steer' in dialog.text
+        assert '/home/breadth' in dialog.text
 
 
 def test_home_steer_writes_lean_not_permanent_weight(store):
     iid = store.accounts.upsert_account("main", None, True)
     _publish_existing_listener_mix(store)
     app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1000.0)
-    c = TestClient(app, base_url="http://127.0.0.1")
-    r = c.post("/home/steer", data={"axis": "genre:techno", "weight": "1.5"})
-    assert r.status_code == 200
-    assert 'id="home-mode-cards"' in r.text
-    assert 'id="home-feed"' not in r.text
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        r = c.post("/home/steer", data={"axis": "genre:techno", "weight": "1.5"})
+        assert r.status_code == 200
+        assert 'id="home-mode-cards"' in r.text
+        assert 'id="home-feed"' not in r.text
     assert "genre:techno" not in store.rec_model.get_weights()      # NOT a permanent write anymore
     # permanent is neutral (1.0) so effective target 1.5 -> lean 1.5
     assert store.rec_model.get_lean("genre:techno") == 1.5
@@ -548,7 +521,7 @@ def test_home_breadth_bar_is_interactive(store):
     store.history.record_history_plays(iid, 1.0, ["song|band"], source_timezone="UTC")
     c = _client(store, prepare=False)
     _publish_existing_listener_mix(store)
-    feed = c.get("/")
+    feed = c.get("/?panel=directions&fragment=1")
     assert feed.status_code == 200 and 'aria-controls="fp-dialog"' in feed.text
     assert 'name="breadth_bias"' not in feed.text
     dialog = c.get('/home/fingerprint?dialog=true')

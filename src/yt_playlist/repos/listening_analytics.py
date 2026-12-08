@@ -3,13 +3,13 @@ from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.db_revisions import keyed_reads
 from contextlib import nullcontext
 
-from yt_playlist.core import listening_outputs
+from yt_playlist.repos import listening_outputs
 from yt_playlist.repos import live_group_queries, rating_actions
 from yt_playlist.repos import recommendation_impressions
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos.recording_library import ENRICHMENT_SQL, RECORDINGS_SQL as LIBRARY_RECORDINGS_SQL
 from . import recommendation_file_writes
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 BATCH_SIZE = 256
 LIKED_LIBRARY_SQL = f'''SELECT r.recording_id,r.identity_key
@@ -46,12 +46,12 @@ class ListeningAnalyticsRepo(Repo):
                 cursor.close()
 
     def catalog_rows(self):
-        from yt_playlist.repos import genre_classifications
+        from yt_playlist.repos import genre_contract
         if not getattr(self._store, '_read_only', False):
             raise RuntimeError('Listening analytics requires a private worker snapshot')
         with self._lock:
             check_cancellable_work()
-            genre = genre_classifications.read_expression(self.conn, 'r', 'recordings')
+            genre = genre_contract.expression('r')
             artists = self.entry_artists_table
         # Retained provenance survives graduation into the Library. Current pool
         # membership cannot tell us where a song was originally introduced.
@@ -76,6 +76,12 @@ class ListeningAnalyticsRepo(Repo):
                 'LEFT JOIN recordings r ON r.id=y.recording_id '
                 'LEFT JOIN item_ratings ir ON ir.account_id=a.account_id AND ir.video_id=a.video_id '
                 'WHERE a.at<=? ORDER BY a.at,a.id', (now,))
+
+    @snapshot_read
+    def history_counts(self):
+        plays = self.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0]
+        observations = self.conn.execute('SELECT COUNT(*) FROM listening_observations').fetchone()[0]
+        return plays, observations
 
     @snapshot_read
     def impressions(self):

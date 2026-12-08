@@ -1,9 +1,9 @@
 import pytest
-from yt_playlist.core.runtime import Runtime
+from yt_playlist.composition.runtime import Runtime
 
 
 def _stub_ytmusic(monkeypatch):
-    import yt_playlist.core.runtime as runtime
+    import yt_playlist.composition.runtime as runtime
     monkeypatch.setattr(runtime, 'build_client', lambda *a, **k: object())
 
 

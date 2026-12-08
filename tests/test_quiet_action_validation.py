@@ -30,7 +30,7 @@ def _check_unknown_mirror_creation(case, playlist, monkeypatch, kind, after, cap
     # to the playlist under test instead of grooming the unrelated fixtures.
     with monkeypatch.context() as fault:
         fault.setattr(mirror, 'create_playlist', fail_create)
-        fault.setattr(store.playlists.repository, 'mirror_batch', lambda *_: [playlist])
+        fault.setattr(store.playlists.repository, 'mirror_batch', lambda *_, **__: [playlist])
         ctx = case['app'].state.ctx
         # Scheduled turns log provider faults and leave their durable unknown
         # result for reconciliation. Calling a turn directly exposes its Future.
@@ -60,10 +60,12 @@ def quiet_actions(store, monkeypatch):
 
 
 @pytest.mark.parametrize('kind,after', [('value', False), ('json', True)])
-def test_rating_provider_error_keeps_the_local_rating_and_retries_delivery_quietly(quiet_actions, kind, after, caplog):
+def test_rating_provider_error_keeps_the_local_rating_and_retries_delivery_quietly(quiet_actions, monkeypatch, kind, after, caplog):
     case, provider, store = quiet_actions, quiet_actions['main'], quiet_actions['store']
+    monkeypatch.setattr(case['app'].state.ctx, '_deliver_ratings', lambda: None)
     provider.fault, provider.kind, provider.after = 'rate_song', kind, after
-    response = case['http'].post('/track/like', data={'video_id': 'owned-song', 'on': '1'})
+    recording = store.tracks.recording_for_source('owned-song')
+    response = case['http'].post(f'/track/recording/{recording}/rating', data={'status': 'LIKE'})
     # The click is saved locally and answered without waiting for the provider.
     assert response.status_code == 200 and response.json()['status'] == 'LIKE'
     assert DIAGNOSTIC not in response.text
@@ -150,7 +152,8 @@ def test_storage_value_error_is_logged_instead_of_reclassified_as_validation(qui
         raise ValueError(DIAGNOSTIC)
     if boundary == 'recording':
         monkeypatch.setattr(case['store'].tracks, 'recording_for_source', fail)
-        response = case['http'].post('/track/like', data={'video_id': 'owned-song', 'on': '1'})
+        response = case['http'].post('/now-playing/rate', json={
+            'action': 'like', 'videoId': 'owned-song', 'likeStatus': 'LIKE'})
         assert response.status_code == 200 and response.json() == {'ok': False}
     else:
         monkeypatch.setattr(case['store'].playlists, 'get_playlist', fail)

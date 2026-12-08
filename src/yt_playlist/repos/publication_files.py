@@ -4,7 +4,7 @@ import json
 from yt_playlist.repos import worker_settings
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.core.recommendation_content import FILE_IDENTITY, FILE_KIND, record_id
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 OWNERS = {'home_display_files': 'home_display_publications',
           'listening_output_files': 'listening_output_publications'}

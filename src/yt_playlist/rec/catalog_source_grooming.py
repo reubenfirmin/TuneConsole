@@ -10,6 +10,7 @@ from yt_playlist.core.worker_coordinator import checkpoint
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, YouTubeMusicResponseError
 from yt_playlist.integrations.base import IntegrationUnavailable
+from yt_playlist.util.music_catalog import is_owned_youtube_album
 from yt_playlist.util.music_catalog import release_year, source_fields
 from yt_playlist.repos.catalog_source_grooming import FIELDS, LOOKUP_FIELDS, correction_fields
 
@@ -54,13 +55,13 @@ def _lookup(source_id, method, identity, failures=None, **options):
         return {}, True
     except (KeyError, IndexError, TypeError, ValueError, YouTubeMusicResponseError) as error:
         # A completed response that the SDK cannot parse supplies no proof.
-        # Finish this source so later sources and artist investigations run;
-        # missing fields remain eligible on the next hourly sweep. Transport
-        # failures still retain the pending position through run_one above.
+        # Record the check so permanently unsupported/unparseable sources do
+        # not hammer YouTube every hour or on every restart. Transport failures
+        # still retain the pending position through run_one above.
         logger.warning('Unparseable YouTube %s response for source %s (%s): %s: %s',
                        method.__name__, source_id, identity, type(error).__name__,
                        str(error).partition('\n')[0][:240])
-        return {}, False
+        return {}, True
     except YouTubeMusicError as error:
         # The lookup did not complete, so it says nothing about this source.
         # Leave it unchecked for a later pass instead of holding every source behind it.
@@ -73,12 +74,12 @@ def _lookup(source_id, method, identity, failures=None, **options):
     if not isinstance(response, dict) or not isinstance(response.get('tracks') or [], list):
         logger.warning('Invalid YouTube %s response for source %s (%s)',
                        method.__name__, source_id, identity)
-        return {}, False
+        return {}, True
     tracks = response.get('tracks') or []
     if any(not isinstance(row, dict) for row in tracks):
         logger.warning('Invalid YouTube %s track rows for source %s (%s)',
                        method.__name__, source_id, identity)
-        return {**response, 'tracks': [row for row in tracks if isinstance(row, dict)]}, False
+        return {**response, 'tracks': [row for row in tracks if isinstance(row, dict)]}, True
     return response, True
 
 
@@ -98,7 +99,9 @@ def _run_one(store, now, youtube, failures=None):
     missing = {field for field in FIELDS if source[field] in (None, '')
                and not any(corrected.get(key) for key in correction_fields(field))}
     fields, evidence = {}, {}
-    year_missing = bool(year_only and source['album_browse_id'] and not source['year_captured'])
+    year_missing = bool(year_only and source['album_browse_id']
+                        and not is_owned_youtube_album(source['album_browse_id'])
+                        and not source['year_captured'])
 
     def retain_year(value, release, path):
         nonlocal year_missing
@@ -174,7 +177,7 @@ def _run_one(store, now, youtube, failures=None):
                          'title': row.get('title'), **source_fields(row)}
                 accept(values, proof)
         release = source['album_browse_id'] or fields.get('album_browse_id')
-        if release and ('album' in missing - fields.keys() or year_missing):
+        if release and not is_owned_youtube_album(release) and ('album' in missing - fields.keys() or year_missing):
             if not retain_partial():
                 return False
             album, complete = _lookup(source['id'], youtube.get_album, release, failures)

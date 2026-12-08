@@ -13,11 +13,12 @@ from statistics import median
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from yt_playlist.core import audio_embedding, audio_vibe_metadata, sample_files
+from yt_playlist.core import audio_embedding
+from yt_playlist.repos import audio_vibe_metadata, sample_files
 from experiments.audio_lab_tools.legacy import audio_vibe_external, audio_vibe_model
 from yt_playlist.rec import home_vibe, musical_profiles
 from yt_playlist.repos import research_audio
-from yt_playlist.repos.sqlite_lifecycle import begin_read, enable_query_only
+from yt_playlist.core.sqlite_lifecycle import begin_read, enable_query_only
 
 from ..support.external_experiment import OUT, digest, normalize, save, stamp
 from ..evaluation.external_ranking import average_precision

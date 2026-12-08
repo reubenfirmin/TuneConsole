@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
-from yt_playlist.core.macos_update import MacOSUpdater, launch_arguments
+from yt_playlist.composition.macos_update import MacOSUpdater, launch_arguments
 from yt_playlist.web.jobs import SyncJobs
 
 

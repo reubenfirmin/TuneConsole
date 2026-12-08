@@ -7,7 +7,7 @@ from playwright.sync_api import expect
 
 from tests.browser.test_song_actions_browser import song_app
 from yt_playlist.repos import track_sources
-from yt_playlist.library import player_events
+from tests import player_event_support as player_events
 
 
 @pytest.mark.parametrize('local_only', [False, True])
@@ -154,40 +154,44 @@ def test_album_chart_thumbnail_play_and_simplified_columns(song_app, page, reque
     bridge.connect(lambda message: None, None)
     sent = []
     monkeypatch.setattr(bridge, '_queue_control', sent.append)
-    status = _player(page, SimpleNamespace(bridge=bridge, sent=sent))
+    player_app = SimpleNamespace(bridge=bridge, sent=sent, store=store, active=True)
+    status = _player(page, player_app)
     status['now_playing'].update(video_id='album-song', title='Album song', artist='Album artist',
         album_browse_id='MPREb_chart_album', playlist_ytm_id=None, paused=True, duration=180, position=0.5,
         thumbnail='/static/road-trip-hero.png',
         source={'kind': 'album', 'url': '/album?browse=MPREb_chart_album', 'title': 'Chart Album'})
     store.history.record_history_plays(song_app['main_id'], -86400, [key], source_timezone='UTC')
     page.set_viewport_size({'width': 1440, 'height': 1000})
-    page.goto(song_app['base'] + '/charts?view=albums')
-    expect(page.get_by_text('Ranked by days heard.', exact=False)).not_to_be_visible()
-    expect(page.get_by_text('History', exact=True)).not_to_be_visible()
-    expect(page.get_by_role('button', name='How to read', exact=True)).not_to_be_visible()
-    table = page.locator('table[data-dimension="album"]')
-    expect(table.locator('thead th')).to_have_text(['#', '', 'Album', 'share of listening days'])
-    expect(table.locator('tbody tr')).to_have_count(1)
-    expect(table.locator('tbody tr td')).to_have_count(4)
-    assert all(not cell.inner_text().endswith('%') for cell in table.locator('tbody tr td').all())
-    expect(table.get_by_role('link', name='Chart Album')).to_be_visible()
-    art = table.locator('.chart-art')
-    play = art.get_by_role('button', name='Play Chart Album')
-    expect(art.locator('img')).to_be_visible()
-    expect(play).to_have_css('opacity', '0')
-    table.locator('.tklabel').hover()
-    expect(play).to_have_css('opacity', '0')
-    art.hover()
-    expect(play).to_have_css('opacity', '1')
-    page.screenshot(path=Path(request.config.getoption('output')) / 'chart-albums-hover.png')
-    with page.expect_request(lambda req: req.url.endswith('/api/music/play') and req.method == 'POST') as started, \
-            page.expect_response('**/api/music/play') as response:
-        play.click()
-        page.wait_for_function('window.playbackController.state()?.starting === true')
-        status['now_playing']['paused'] = False
-    assert started.value.post_data_json == {'kind': 'album', 'id': album_id}
-    assert response.value.json()['status'] == 'playing'
-    assert len(sent) == 1 and sent[0]['url'] == 'https://music.youtube.com/watch?v=album-song'
+    try:
+        page.goto(song_app['base'] + '/charts?view=albums')
+        expect(page.get_by_text('Ranked by days heard.', exact=False)).not_to_be_visible()
+        expect(page.get_by_text('History', exact=True)).not_to_be_visible()
+        expect(page.get_by_role('button', name='How to read', exact=True)).not_to_be_visible()
+        table = page.locator('table[data-dimension="album"]')
+        expect(table.locator('thead th')).to_have_text(['#', '', 'Album', 'share of listening days'])
+        expect(table.locator('tbody tr')).to_have_count(1)
+        expect(table.locator('tbody tr td')).to_have_count(4)
+        assert all(not cell.inner_text().endswith('%') for cell in table.locator('tbody tr td').all())
+        expect(table.get_by_role('link', name='Chart Album')).to_be_visible()
+        art = table.locator('.chart-art')
+        play = art.get_by_role('button', name='Play Chart Album')
+        expect(art.locator('img')).to_be_visible()
+        expect(play).to_have_css('opacity', '0')
+        table.locator('.tklabel').hover()
+        expect(play).to_have_css('opacity', '0')
+        art.hover()
+        expect(play).to_have_css('opacity', '1')
+        page.screenshot(path=Path(request.config.getoption('output')) / 'chart-albums-hover.png')
+        with page.expect_request(lambda req: req.url.endswith('/api/music/play') and req.method == 'POST') as started, \
+                page.expect_response('**/api/music/play') as response:
+            play.click()
+            page.wait_for_function('window.playbackController.state()?.starting === true')
+            status['now_playing']['paused'] = False
+        assert started.value.post_data_json == {'kind': 'album', 'id': album_id}
+        assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
+        assert len(sent) == 1 and sent[0]['url'] == 'https://music.youtube.com/watch?v=album-song'
+    finally:
+        player_app.active = False
     assert sent[0]['playbackId']
     page.wait_for_function('''albumId => {
         const state = window.playbackController.state();

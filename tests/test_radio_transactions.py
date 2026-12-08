@@ -143,7 +143,7 @@ def test_repeated_launch_id_reads_one_saved_queue_without_replaying_dispatch(poc
 
 
 def test_seed_choice_is_saved_once_without_manufacturing_a_listen(poc):
-    from yt_playlist.core.playback_feedback import drain
+    from yt_playlist.composition.playback_feedback import drain
     from yt_playlist.rec import choice_evidence
 
     controller, _, _, _, pool = poc

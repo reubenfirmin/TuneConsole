@@ -4,7 +4,7 @@ from yt_playlist.util import genre_map
 from yt_playlist.rec import actions, embed, graduation, rec_params, scoring, surfaces, taste_analysis
 from tests import model_support
 from yt_playlist.util import duration
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_wheelhouse_excludes_play_recency_lane(store):
@@ -281,7 +281,7 @@ def test_complete_playlist_rejects_genreless_related_artist_candidate(store, mon
 
 def test_completion_uses_provider_only_artist_evidence_and_retains_genre_eligibility(store):
     from tests.conftest import FakeClient
-    from yt_playlist.library.suggestion_composition import suggestions
+    from yt_playlist.composition.suggestion_composition import suggestions
 
     account = store.accounts.upsert_account('main', None, True)
     entries = []
@@ -297,7 +297,7 @@ def test_completion_uses_provider_only_artist_evidence_and_retains_genre_eligibi
     store.playlists.set_playlist_tracks(target, entries[:1])
     page = {'related': {'results': [{'title': 'Peer', 'browseId': channel}
                                      for channel in ('UCother000', 'UCpeer0000')]}}
-    service = suggestions(store, None, lambda: {1: FakeClient(artists={'UCseed0000': page})})
+    service = suggestions(store, lambda: {1: FakeClient(artists={'UCseed0000': page})})
     result = service.completion(target, 1000)['suggestions']
     assert [row.video_id for row in result] == ['peer']
     channel = store.artists.provider_identity('UCpeer0000')

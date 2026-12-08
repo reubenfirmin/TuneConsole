@@ -3,7 +3,7 @@ from yt_playlist.core.activity import check_cancellable_work
 from . import served_impression_facts
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, synchronized
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def _chunks(values):

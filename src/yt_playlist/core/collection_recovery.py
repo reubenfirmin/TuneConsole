@@ -1,25 +1,19 @@
 """Managed files for collection records and installed recovery state."""
 import hashlib
-from pathlib import Path
-import tempfile
 from functools import wraps
 
+from . import file_paths
 from .packed_documents import publish_encoded as _publish_encoded
 from .file_collection import retained_reader
 from .collection_files import FORMAT, KINDS, MAX_BYTES, RecoveryFiles, encode, read, record_id
-from yt_playlist.repos.connection import database_filename
 
 
 def root_for_database(database, memory_key):
-    if database:
-        path = Path(database).resolve()
-        return path.with_name(path.name + '.collections')
-    return Path(tempfile.gettempdir()) / 'tuneconsole-collections' / memory_key
+    return file_paths.root_for_database(database, memory_key, 'collections')
 
 
 def directory(conn):
-    database = database_filename(conn)
-    return root_for_database(database, getattr(conn, '_policy_memory_key', str(id(conn))))
+    return file_paths.directory(conn, 'collections')
 
 
 def pinned_read(method):

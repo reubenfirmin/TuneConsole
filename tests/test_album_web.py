@@ -141,7 +141,7 @@ def test_refresh_excludes_the_held_four_without_editing_their_ledger(store, retu
     publish_album_pool(store, records(), 1)
     album_choices_page(c, store)
     original, = store.rec_ledger.evidence().records('opportunity')
-    response = c.post('/home/album-choices/refresh', data={'opportunity_id': original['id']})
+    response = c.post('/home/album-choices/tune', data={'opportunity_id': original['id'], 'novelty': '50'})
     assert response.status_code == 200
     wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     newer = [row for row in store.rec_ledger.evidence().records('opportunity') if row['id'] != original['id']]
@@ -152,8 +152,7 @@ def test_refresh_excludes_the_held_four_without_editing_their_ledger(store, retu
     assert len(store.rec_ledger.evidence().records('opportunity')) == 2
 
 
-@pytest.mark.parametrize('endpoint', ['refresh', 'tune'])
-def test_album_refresh_closes_only_the_requesting_tabs_offer(store, endpoint, returning_album_listener):
+def test_album_refresh_closes_only_the_requesting_tabs_offer(store, returning_album_listener):
     from tests.rec.test_album_menu import records
     c, _fc, _iid = _client(store)
     publish_album_pool(store, records(), 1, context={'revision': 'a'})
@@ -165,14 +164,12 @@ def test_album_refresh_closes_only_the_requesting_tabs_offer(store, endpoint, re
     assert store.rec_proposals.get_proposals('choice_window:albums')['opportunity_id'] == second['id']
     for held in (first, second):
         choice_evidence.respond(store, held['id'], 'visible', 1, visible=[held['options'][0]['id']])
-    form = {'opportunity_id': first['id']}
-    if endpoint == 'tune':
-        form['novelty'] = '50'
-    assert c.post('/home/album-choices/' + endpoint, data=form).status_code == 200
+    form = {'opportunity_id': first['id'], 'novelty': '50'}
+    assert c.post('/home/album-choices/tune', data=form).status_code == 200
     wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     # Retrying this tab's request must neither close the other tab nor duplicate
     # the close, even after the response has rendered a third offer.
-    assert c.post('/home/album-choices/' + endpoint, data=form).status_code == 200
+    assert c.post('/home/album-choices/tune', data=form).status_code == 200
     wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     closed = [row for row in store.rec_ledger.evidence().records('response') if row['kind'] == 'close']
     assert [row['opportunity_id'] for row in closed] == [first['id']]
@@ -187,7 +184,7 @@ def test_album_refresh_without_a_valid_held_offer_does_not_close_latest(store, p
     publish_album_pool(store, records(), 1)
     assert album_choices_page(c, store).status_code == 200
     choice_evidence.issue(store, 'mixes', [{'id': 'mix'}], 1, context={}, opportunity_id='wrong-format')
-    assert c.post('/home/album-choices/refresh', data={'opportunity_id': previous}).status_code == 200
+    assert c.post('/home/album-choices/tune', data={'opportunity_id': previous, 'novelty': '50'}).status_code == 200
     wait_for_projection(lambda: store.playback_feedback.pending(), 0)
     assert not store.rec_ledger.evidence().records('response')
 
@@ -571,8 +568,9 @@ def test_successive_deliberate_album_selections_from_one_menu_are_retained(store
         'browse-to-same-exact'])
 def test_like_credits_the_verified_album_queue_even_when_the_video_repeats(
         store, first_report, second_report, second_start):
-    from yt_playlist.core import playback_feedback
-    from yt_playlist.library import live_plays, player_events
+    from yt_playlist.composition import playback_feedback
+    from yt_playlist.library import live_plays
+    from tests import player_event_support as player_events
 
     client, remote, account = _client(store)
     first_album, first_queue = 'MPREb_x', 'OLAK5uy_album'
@@ -655,7 +653,7 @@ def test_later_album_selection_cannot_claim_an_earlier_unattributed_play(store):
 
 def test_socket_album_switch_keeps_both_already_admitted_starts(store, monkeypatch):
     from threading import Event
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
     from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
     client, remote, account = _client(store)
@@ -765,7 +763,7 @@ def test_saved_album_folds_in_durations_and_renders_liked_and_plays(store):
 
 @pytest.mark.parametrize('connected', [True, False])
 def test_owning_one_file_does_not_shorten_a_youtube_album(store, connected):
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
     from yt_playlist.core.music_api_contract import PlayMusic
     from yt_playlist.repos import album_tracklists
 

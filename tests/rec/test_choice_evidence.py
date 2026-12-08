@@ -1,7 +1,7 @@
 import pytest
 
-from yt_playlist.core import playback_feedback
-from yt_playlist.core.store import Store
+from yt_playlist.composition import playback_feedback
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence as choices
 
 
@@ -274,22 +274,47 @@ def test_projection_deadlines_admit_future_evidence_and_parameter_changes(store)
     assert choices.refresh_report(store, 100)['source_opportunities'] == 0
 
 
-def test_bandit_expiry_preempts_periodic_refresh_and_mode_changes_refresh_immediately(store):
-    from tests.rec.test_choice_bandit import modes, menu
-    modes(store)
-    oid = menu(store)
-    choices.respond(store, oid, 'visible', 101, visible=['one', 'two'])
-    choices.respond(store, oid, 'choice', 102, option_id='one')
+def test_bandit_expiry_preempts_periodic_refresh_and_group_changes_refresh_immediately(store):
+    from tests.group_support import publish_keyed
+    from tests.recommendation_support import seed_publication_subjects
+    from yt_playlist.rec import rec_params
+
+    tracks = [dict(key=key, title=key, artist='Artist', video_id=f'v-{key}', genre=genre)
+              for key, genre in (('jazz-1', 'Jazz'), ('jazz-2', 'Jazz'),
+                                 ('house-1', 'House'), ('house-2', 'House'))]
+    seed_publication_subjects(store, tracks)
+    groups = publish_keyed(store, [('Jazz', ['jazz-1', 'jazz-2'], .1), ('House', ['house-1', 'house-2'], .9)], now=1)
+    group_ids = list(dict.fromkeys(groups.values()))
+    oid = choices.issue(store, 'mixes', [
+        {'id': f'group:{group_ids[0]}', 'group_id': group_ids[0], 'genres': ['Jazz']},
+        {'id': f'group:{group_ids[1]}', 'group_id': group_ids[1], 'genres': ['House']}],
+        100, context={'at': 100})
+    choices.respond(store, oid, 'visible', 101, visible=[f'group:{group_ids[0]}', f'group:{group_ids[1]}'])
+    choices.respond(store, oid, 'choice', 102, option_id=f'group:{group_ids[0]}')
     project_observations(store)
-    report = choices.refresh_report(store, 103)
-    expiry = report['bandit']['expires_at']
+    choices.refresh_report(store, 103)
+    bandit = store.rec_proposals.get_proposals('group_choice_bandit')
+    assert bandit and bandit['picked'] == 1
+    expiry = bandit['expires_at']
+    assert expiry == 100 + rec_params.get_param(store, 'bandit_window_d') * 86400
     near_expiry = choices.refresh_report(store, expiry - 30)
-    assert near_expiry['bandit']['rows']
+    assert store.rec_proposals.get_proposals('group_choice_bandit')['picked'] == 1
     assert near_expiry['refresh']['next_at'] == expiry
-    assert not choices.refresh_report(store, expiry)['bandit']['rows']
-    choices.refresh_report(store, 104)
-    modes(store, flipped=True)
-    assert choices.refresh_report(store, 105)['bandit']['rows']
+    choices.refresh_report(store, expiry)
+    assert store.rec_proposals.get_proposals('group_choice_bandit')['picked'] == 0
+    before_change = choices.refresh_report(store, 104)
+    member_groups = [row[0] for row in store.conn.execute(
+        'SELECT DISTINCT group_id FROM group_members WHERE group_id IS NOT NULL ORDER BY group_id').fetchall()]
+    current_group = store.conn.execute(
+        "SELECT group_id FROM group_members WHERE recording_id=(SELECT id FROM recordings WHERE identity_key='jazz-2')").fetchone()[0]
+    other_group = next(gid for gid in member_groups if gid != current_group)
+    with store.conn:
+        store.conn.execute(
+            "UPDATE group_members SET group_id=? WHERE recording_id=(SELECT id FROM recordings WHERE identity_key='jazz-2')",
+            (other_group,))
+    after_change = choices.refresh_report(store, 105)
+    assert after_change['refresh']['inputs'] != before_change['refresh']['inputs']
+    assert after_change['at'] == 105
 
 
 def test_unrelated_visibility_does_not_republish_effectively_unchanged_interest(store):

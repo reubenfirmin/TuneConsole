@@ -74,7 +74,7 @@ def test_opening_mix_controls_checks_vibes_on_demand(live_app, store, page, monk
     store.tv_preparation.record_draw([])
     evaluated = []
 
-    from yt_playlist.library import vibes_access_composition
+    from yt_playlist.composition import vibes_access_composition
     allowed = vibes_access_composition.allowed
     def saved_access(reader, now):
         evaluated.append(now)
@@ -418,7 +418,7 @@ def test_vibe_reset_after_reload_does_not_poll_an_old_receipt(live_mix_tapes, li
 @pytest.mark.parametrize('interruption', ['503', 'timeout'])
 def test_board_read_recovery_replaces_the_board_once(live_mix_tapes, live_app, page, stalled_routes, interruption):
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
-    page.route(live_app + '/', incomplete_board_route)
+    page.route(live_app + '/?panel=directions&fragment=1', incomplete_board_route)
     requests = []
 
     def answer(route):
@@ -452,7 +452,7 @@ def test_board_read_recovery_replaces_the_board_once(live_mix_tapes, live_app, p
 
 def test_latest_vibe_cancels_a_stalled_board_read(live_mix_tapes, live_app, page, stalled_routes):
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
-    page.route(live_app + '/', incomplete_board_route)
+    page.route(live_app + '/?panel=directions&fragment=1', incomplete_board_route)
     background_read = '**/home/cards?prepare_attempt=1'
     page.route(background_read, lambda route: stalled_routes.append(route))
     with page.expect_request(background_read):

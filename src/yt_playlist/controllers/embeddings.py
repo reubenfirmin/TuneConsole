@@ -4,7 +4,8 @@ import sqlite3
 import time
 import uuid
 
-from yt_playlist.core import embeddings, file_collection
+from yt_playlist.core import file_collection
+from yt_playlist.repos import embeddings
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work
 from yt_playlist.core.worker_coordinator import finalizer
 

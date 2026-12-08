@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.library import application_lifecycle as lifecycle
+from yt_playlist.composition import application_lifecycle as lifecycle
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

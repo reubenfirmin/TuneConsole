@@ -1,6 +1,7 @@
 """Local folder setup and playback through the TuneConsole app shell."""
 
 from collections import OrderedDict
+from collections import Counter
 import heapq
 from pathlib import Path
 import re
@@ -202,17 +203,29 @@ def build(ctx, music):
         # including ratings and play counts. Read only the visible page, not the whole folder.
         details = {track['requested_local_id']: track for track in
                    music.store.charts.registered_album_tracks([row['id'] for row in visible])}
+        catalog = music.catalog
+        recording_counts = Counter(
+            track['recordingId'] for track in catalog['tracks'].values()
+            if track.get('recordingId') is not None)
+        copies = catalog['copies']
         for row in visible:
             detail = details.get(row['id'], {})
             if row['identified'] and detail:
                 row.update({field: detail[field] for field in ('title', 'artist', 'album', 'year')})
                 row['entry'] = {**row['entry'], **{field: row[field] for field in
                     ('title', 'artist', 'album', 'year')}}
-            row.update(recording_id=detail.get('recording_id'), video_id=detail.get('video_id'),
+            recording_id = detail.get('recording_id')
+            ref = row['entry'].get('recordingReference')
+            show_file = (
+                (recording_id is not None and recording_counts.get(recording_id, 0) > 1)
+                or (ref is not None and len(copies.get(ref, ())) > 1)
+            )
+            row.update(recording_id=recording_id, video_id=detail.get('video_id'),
                        genre=detail.get('genre') or '', plays=detail.get('plays') or 0,
                        liked=bool(detail.get('liked')), local_id=row['id'],
                        rating_status=detail.get('rating_status', 'INDIFFERENT'),
                        local_metadata=not row['identified'],
+                       show_file=show_file,
                        thumbnail=row['entry'].get('thumbnail'))
         parameters = {'q': q, 'page': page, 'status': status, 'sort': sort, 'direction': direction}
 
@@ -354,6 +367,12 @@ def build(ctx, music):
             if cached is not None:
                 artwork_cache.move_to_end(cache_key)
         if cached is not None:
+            if not music._file_current(Path(row['root']), row):
+                with artwork_cache_lock:
+                    removed = artwork_cache.pop(cache_key, None)
+                    if removed is not None:
+                        artwork_cache_bytes -= len(removed)
+                raise HTTPException(404)
             image = cached
         else:
             with artwork_slots:

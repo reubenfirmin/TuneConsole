@@ -41,17 +41,6 @@ def restore(row, value, *, token=False):
     return result
 
 
-def save(conn,value,*,legacy=False):
-    """An absent token starts a job; a token admits only its current revision."""
-    from yt_playlist.core import entity_names
-    value = entity_names.account_document(value)
-    conn.execute('UPDATE settings SET value=value WHERE 0')
-    prepared = prepare(value, capture(conn, value.get('account_id') if isinstance(value, dict) else None), legacy=legacy)
-    reference = collection_recovery.publish(conn,'spotify-import',prepared['identity'],
-                                            {key:value[key] for key in OPAQUE if key in value})
-    return register(conn, prepared, reference)
-
-
 def capture(conn, account):
     head = current(conn)
     known = conn.execute('SELECT id FROM accounts WHERE id=?', (account,)).fetchone() if account is not None else None
@@ -107,20 +96,6 @@ def register(conn, prepared, reference):
         worker_settings.save(conn, CURRENT, str(identity))
     spotify_records.save(conn, key, {**row, **dict(zip(columns, data))})
     return revision
-
-
-def get(conn,key,default=None):
-    from yt_playlist.core import entity_names
-    value = load(conn)
-    return json.dumps(entity_names.external_account_document(value)) if value is not None else default
-
-
-def put(conn,values,*,legacy=False):
-    raw = values.get(KEY)
-    if raw:
-        save(conn,json.loads(raw),legacy=legacy)
-    else:
-        clear(conn)
 
 
 def clear(conn):

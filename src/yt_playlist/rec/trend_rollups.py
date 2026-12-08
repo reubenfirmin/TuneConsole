@@ -3,7 +3,7 @@
 Calculations use detached rows from a private read snapshot. Monthly statistics and recap
 assembly have separate owners; only this pipeline publishes their result.
 """
-from yt_playlist.library import trend_composition
+from yt_playlist.composition import trend_composition
 from yt_playlist.controllers.trend_preparation import day_counts
 
 

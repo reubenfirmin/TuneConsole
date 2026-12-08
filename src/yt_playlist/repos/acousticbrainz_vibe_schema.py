@@ -1,5 +1,5 @@
 """Storage for verified classifier inputs and their current fitted Vibe scores."""
-from yt_playlist.core.schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 INPUTS = 'acousticbrainz_vibe_inputs'
 ESTIMATES = 'acousticbrainz_vibe_estimates'

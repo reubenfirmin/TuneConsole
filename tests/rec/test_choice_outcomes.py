@@ -4,15 +4,22 @@ from types import SimpleNamespace
 import pytest
 
 from tests.playback_feedback_support import paused_recording
-from yt_playlist.core import playback_feedback
-from yt_playlist.library import player_events
-from yt_playlist.library.choice_composition import playback
+from yt_playlist.composition import playback_feedback
+from tests import player_event_support as player_events
+from yt_playlist.composition.choice_composition import playback
 from yt_playlist.rec import choice_evidence as choices
 
 
+def drain(store):
+    while playback_feedback.drain(store, limit=128):
+        pass
+
+
 def menu(store, oid='menu', now=100, size=4):
-    return choices.issue(store, 'albums', [{'id': 'record', 'tracks': [
+    result = choices.issue(store, 'albums', [{'id': 'record', 'tracks': [
         {'video_id': f'video-{i}'} for i in range(size)]}], now, context={}, opportunity_id=oid)
+    drain(store)
+    return result
 
 
 def test_player_ingest_attributes_only_confirmed_exact_account_queue_and_track(store):
@@ -25,9 +32,10 @@ def test_player_ingest_attributes_only_confirmed_exact_account_queue_and_track(s
     assert player_events.handle_player_event(SimpleNamespace(store=store), {
         'kind': 'track_exit', 'playlist': 'OLAK-record', 'videoId': 'video-0',
         'position': 180, 'duration': 200}, 103)
+    drain(store)
     event = store.rec_ledger.evidence().records('response')[0]
     assert event['details']['kind'] == 'track_exit'
-    assert not playback(store).observe(iid, 'OLAK-record', 'video-0', 'track_exit', 180, 200,
+    assert not playback(store, synchronous=True).observe(iid, 'OLAK-record', 'video-0', 'track_exit', 180, 200,
                                        event['details']['player_event_id'], 104)
     assert not playback(store).observe(iid, 'OLAK-record', 'video-0', 'track_exit', 180, 200, 4, 22000)
 
@@ -40,6 +48,7 @@ def test_episode_counts_and_track_coverage_are_normalized_and_missing_endings_st
     for index in range(size // 2):
         choices.respond(store, oid, 'experience', 103 + index, option_id='record',
             action_id=f'track-{index}', details={'video_id': f'video-{index}'})
+    drain(store)
     row = choices.compile_report(store, 200)['formats']['albums']
     assert row['mean_track_coverage'] == .5
     assert row['observed_exit_episodes'] == row['completion_episodes'] == 0
@@ -48,6 +57,7 @@ def test_episode_counts_and_track_coverage_are_normalized_and_missing_endings_st
         choices.respond(store, oid, 'experience', 210 + index, option_id='record',
             action_id=f'exit-{index}', details={'video_id': f'video-{index}', 'kind': 'track_exit',
                                                'position': 190, 'duration': 200})
+    drain(store)
     row = choices.compile_report(store, 300)['formats']['albums']
     assert row['observed_exit_episodes'] == row['completion_episodes'] == 1
     assert row['unknown_ending_episodes'] == 0
@@ -58,16 +68,19 @@ def test_fresh_choice_on_another_day_is_a_return_but_continuation_and_tab_close_
     choices.respond(store, first, 'choice', 101, option_id='record')
     choices.respond(store, first, 'start', 102, option_id='record')
     choices.respond(store, first, 'start', 86500, option_id='record', action_id='autoplay-next-day')
+    drain(store)
     assert choices.compile_report(store, 86501)['formats']['albums']['returns'] == 0
     second = menu(store, oid='revisit', now=86600)
     choices.respond(store, second, 'choice', 86601, option_id='record')
     choices.respond(store, second, 'start', 86602, option_id='record')
     choices.respond(store, second, 'experience', 86603, option_id='record', details={
         'video_id': 'video-0', 'kind': 'bye', 'position': 20, 'duration': 200})
+    drain(store)
     row = choices.compile_report(store, 86700)['formats']['albums']
     assert row['returns'] == 1
     assert row['early_exit_episodes'] == 0
     choices.respond(store, second, 'withdraw', 86701, details={'action_id': 'revisit:choice:record'})
+    drain(store)
     assert choices.compile_report(store, 86702)['formats']['albums']['returns'] == 0
 
 
@@ -80,6 +93,7 @@ def test_automatic_continuation_extends_experience_without_a_new_choice_or_start
     playback(store).bind(iid, 'radio-queue', 'one', oid, 'direction', 102)
     playback(store).continue_playback(iid, 'radio-queue', 'two', 200)
     assert playback(store).observe(iid, 'radio-queue', 'two', 'track_exit', 180, 200, 5, 400)
+    drain(store)
     row = choices.compile_report(store, 401)['formats']['radio']
     assert row['choices'] == row['starts'] == row['independent_episodes'] == 1
     assert row['completion_episodes'] == 1 and row['returns'] == 0
@@ -120,13 +134,15 @@ def test_app_playlist_outcome_keeps_the_observed_account_and_context(app_playbac
     if defer:
         assert playback_feedback.drain(store) == 1
         assert not store.playback_feedback.pending()
+    else:
+        drain(store)
     event, = store.player_events.player_events_since(103, kind)
-    assert (event['account_id'], event['playlist_ytm_id']) == (case.account, case.scope)
+    assert (event['account_id'], event['playlist_ytm_id']) == (case.account, 'PLplaying')
     outcome, = [row for row in store.rec_ledger.evidence().records('response')
         if row['kind'] == 'experience' and row['details'].get('kind')]
     assert (outcome['opportunity_id'], outcome['option_id']) == (case.opportunity, 'record')
     assert outcome['details'] == {'player_event_id': store.player_events.latest_id(), 'video_id': 'video-0',
-        'playlist': case.scope, 'account_id': case.account, 'kind': kind, 'position': position,
+        'playlist': 'PLplaying', 'account_id': case.account, 'kind': kind, 'position': position,
         'duration': 200, 'start_at': 101}
     assert 'Listening outcome attribution failed' not in caplog.text
 
@@ -168,7 +184,7 @@ def test_app_binding_handoff_preserves_account_playlist_and_video_boundaries(app
 @pytest.mark.parametrize('defer', [False, True])
 @pytest.mark.parametrize('boundary', ['account', 'playlist', 'video', 'expired'])
 def test_app_event_does_not_borrow_another_listening_choice(app_playback_choice, boundary, defer, caplog):
-    from yt_playlist.library.choice_composition import playback
+    from yt_playlist.composition.choice_composition import playback
 
     case = app_playback_choice
     store = case.store
@@ -190,9 +206,13 @@ def test_app_event_does_not_borrow_another_listening_choice(app_playback_choice,
         assert player_events.handle_player_event(SimpleNamespace(store=store), frame, now)
     if defer:
         assert playback_feedback.drain(store) == 1
+    else:
+        drain(store)
     event, = store.player_events.player_events_since(now, 'track_exit')
+    expected_playlist = (case.other_scope if boundary == 'playlist'
+                         else None if boundary == 'video' else 'PLplaying')
     assert (event['account_id'], event['playlist_ytm_id'], event['video_id']) == (
-        case.other if boundary == 'account' else case.account, frame['playlistContext'], frame['videoId'])
+        case.other if boundary == 'account' else case.account, expected_playlist, frame['videoId'])
     assert not [row for row in store.rec_ledger.evidence().records('response')
         if row['kind'] == 'experience' and row['details'].get('kind')]
     assert 'Listening outcome attribution failed' not in caplog.text

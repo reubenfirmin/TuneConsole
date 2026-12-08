@@ -63,8 +63,8 @@ def build_app(*, updater=None):
     """Construct the ASGI app from on-disk config. Importable so uvicorn --reload can re-import it."""
     started = time.perf_counter()
     from yt_playlist.core.bridge import Bridge
-    from yt_playlist.core.store import Store
-    from yt_playlist.core.runtime import Runtime
+    from yt_playlist.composition.store import Store
+    from yt_playlist.composition.runtime import Runtime
     from yt_playlist.web.app import create_app
     imported = time.perf_counter()
 

@@ -41,7 +41,7 @@ def protected_identities():
 
 
 def prediction_evidence(conn):
-    from yt_playlist.core import vibe_provenance
+    from yt_playlist.composition import vibe_provenance
     from ..replay.repo_sources import audio as queries
 
     fits, predictions = queries.checkpoint_predictions(conn)
@@ -61,7 +61,7 @@ def freeze(database):
     from ..training import train_vibes
     from ..training.external_training import folds
     from ..evaluation.external_transfer import SNAPSHOT
-    from yt_playlist.core import sample_files
+    from yt_playlist.repos import sample_files
     from yt_playlist.repos import audio_annotations
     from ..replay import repo_sources
 

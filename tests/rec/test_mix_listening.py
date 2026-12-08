@@ -3,9 +3,11 @@ from datetime import datetime, timezone
 import numpy as np
 import pytest
 
-from yt_playlist.library import listening_composition, mix_listening
+from yt_playlist.library import mix_listening
+from yt_playlist.composition import listening_composition
 from yt_playlist.rec import candidate_refresh, embedding_vectors, rec_params
-from yt_playlist.rec import scoring, surfaces, taste_viz, transient
+from yt_playlist.composition import taste_reading_composition
+from yt_playlist.rec import scoring, surfaces, transient
 from tests.conftest import seed_catalog_track
 
 
@@ -140,7 +142,7 @@ def test_generated_completion_carries_from_today_to_recent(file_backed_store, mo
     assert listening_composition.layer_plays(store, tomorrow).today == {}
     selected = dict(transient.recent_sources(store, tomorrow)[1])
     assert selected == {'selected': now - 40, 'finished': transient.CompletedPlay(now - 300, .5)}
-    generated, = [event for event in taste_viz.learning_progress(store, tomorrow)['events']
+    generated, = [event for event in taste_reading_composition.read(store, 'learning_progress', tomorrow)['events']
                   if event['kind'] == 'play' and event['keys'] == ['finished']]
     assert generated['at'] == now - 300 and generated['completed_generated']
     assert generated['original'] == rec_params.get_param(store, 'play_transient_w') * .5

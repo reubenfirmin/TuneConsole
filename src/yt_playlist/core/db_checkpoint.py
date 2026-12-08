@@ -8,7 +8,7 @@ import logging
 import sqlite3
 
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
-from yt_playlist.repos.sqlite_lifecycle import passive_wal_checkpoint, set_wal_autocheckpoint, wal_autocheckpoint
+from yt_playlist.core.sqlite_lifecycle import passive_wal_checkpoint, set_wal_autocheckpoint, wal_autocheckpoint
 
 log = logging.getLogger(__name__)
 

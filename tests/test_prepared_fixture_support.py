@@ -11,10 +11,11 @@ import pytest
 from tests.prepared_fixture_support import capture_template, coordinates, historical_template, prepared_template, roots
 from tests.rec.test_home_prepared import service
 from tests.store_fixture_support import bounded_consumer_schema, without_query_timing
-from yt_playlist.core import evidence_ledger, file_collection, profile_files
+from yt_playlist.core import evidence_ledger, file_collection
+from yt_playlist.repos import profile_files
 from yt_playlist.repos import profile_file_references
 from yt_playlist.core.profile_paths import record_path
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import home_prepared, musical_profiles
 
 
@@ -143,7 +144,7 @@ def test_open_prepared_consumer_keeps_private_writes_and_real_snapshot_guards(
             with target.read_snapshot() as snapshot:
                 assert snapshot.store.settings.get_setting('private_input') == 'prepared'
                 target.settings.set_setting('private_input', 'private write')
-                assert not snapshot.publish(lambda: pytest.fail('Published stale cloned input'))
+                assert not snapshot.publish(lambda: pytest.fail('Published stale cloned input'), validate_inputs=True)
             with target.read_snapshot() as snapshot:
                 assert snapshot.store.settings.get_setting('private_input') == 'private write'
                 assert snapshot.publish(lambda: None)
@@ -175,7 +176,7 @@ def test_cloning_replaced_schema_does_not_copy_guards_for_retired_owners(
             with target.read_snapshot() as snapshot:
                 assert snapshot.store.settings.get_setting('replacement_input') == 'prepared'
                 target.settings.set_setting('replacement_input', 'changed')
-                assert not snapshot.publish(lambda: pytest.fail('Missed replacement-schema write'))
+                assert not snapshot.publish(lambda: pytest.fail('Missed replacement-schema write'), validate_inputs=True)
             assert template.source.settings.get_setting('replacement_input') == 'prepared'
 
 
@@ -211,7 +212,7 @@ def test_historical_input_clone_keeps_completed_files_private_and_snapshot_write
                 with target.read_snapshot() as snapshot:
                     assert snapshot.store.settings.get_setting('continued_input') == 'private'
                     target.settings.set_setting('continued_input', 'changed')
-                    assert not snapshot.publish(lambda: pytest.fail('Lost cloned input write guard'))
+                    assert not snapshot.publish(lambda: pytest.fail('Lost cloned input write guard'), validate_inputs=True)
                 assert continued.source.settings.get_setting('continued_input') == 'private'
 
 
@@ -244,7 +245,7 @@ def test_restoring_identical_schema_fences_old_readers_and_preserves_write_guard
             with target.read_snapshot() as current:
                 assert value(current.store) == 'template value'
                 target.settings.set_setting('fixture_input', 'after restore')
-                assert not current.publish(lambda: pytest.fail('Missed a real post-restore write'))
+                assert not current.publish(lambda: pytest.fail('Missed a real post-restore write'), validate_inputs=True)
             with target.read_snapshot() as current:
                 assert value(current.store) == 'after restore'
                 assert current.publish(lambda: None)
@@ -278,7 +279,7 @@ def test_restored_schema_with_added_owner_gets_real_revision_guards(
             assert snapshot.store.conn.execute('SELECT value FROM fixture_added_owner').fetchone()[0] == 'template value'
             with store.conn:
                 store.conn.execute("UPDATE fixture_added_owner SET value='new value'")
-            assert not snapshot.publish(lambda: pytest.fail('New owner was not guarded'))
+            assert not snapshot.publish(lambda: pytest.fail('New owner was not guarded'), validate_inputs=True)
         with store.read_snapshot() as snapshot:
             assert snapshot.store.conn.execute('SELECT value FROM fixture_added_owner').fetchone()[0] == 'new value'
             assert snapshot.publish(lambda: None)
@@ -445,12 +446,6 @@ def test_home_seed_templates_keep_matching_unprepared_inputs(
             assert reader.conn.execute('SELECT count(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 18 * tracks_per_lane
             assert reader.conn.execute(
                 'SELECT count(*) FROM recordings WHERE discovery_entry_id IS NOT NULL').fetchone()[0] == 6 * tracks_per_lane
-            modes = reader.modes.list_modes()
-            assert len(modes) == 6
-            for mid, (mode, genre) in enumerate(zip(modes, genres)):
-                assert (mode['mode_id'], mode['label'], mode['size']) == (mid, genre, 50)
-                assert mode['families'] == mode['rep_keys'] == []
-                np.testing.assert_array_equal(mode['centroid'], centroids[mid])
             assert reader.conn.execute('PRAGMA foreign_key_check').fetchall() == []
         assert getattr(reader, '_fixture_bundle_payload', {}) == bundle
     assert template.source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
@@ -511,7 +506,6 @@ def test_home_candidate_templates_keep_private_complete_inputs(
         assert home is None
     else:
         count, modes = (20, 6) if template_name == 'genre_candidates_template' else (8, 2)
-        assert len(template.source.modes.list_modes(active_only=True)) == modes
         for mid in map(str, range(modes)):
             lanes = {'wheelhouse', 'explore', 'comfort', 'fresh'} if modes == 6 else {
                 'wheelhouse', 'explore', 'comfort'}
@@ -633,7 +627,7 @@ def test_radio_genre_template_keeps_complete_private_inputs(
 
 
 def measured_bundle_keys(bundle):
-    from yt_playlist.rec import home_vibe, mode_surfaces, musical_character
+    from yt_playlist.rec import home_vibe, musical_character, mode_inputs as mode_surfaces
 
     assert set(bundle['_vibes']['pools']) == set(home_vibe.PRESETS)
     for mid in range(6):

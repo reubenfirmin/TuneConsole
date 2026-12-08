@@ -1,6 +1,6 @@
 """SQL reservations for immutable, bounded prediction provenance packs."""
 from yt_playlist.repos import collection_file_writes
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def next_id(conn):
@@ -20,14 +20,9 @@ def file_reference(conn, file_id):
                        (file_id,)).fetchone()
 
 
-def provenance_head(conn, prediction_id, *, legacy):
-    if legacy:
-        return conn.execute('SELECT f.input_fingerprint,f.byte_size,f.state,f.file_id,g.generation '
-                           'FROM prediction_provenance f LEFT JOIN prediction_model_generations g USING(prediction_id) '
-                           'WHERE f.prediction_id=?', (prediction_id,)).fetchone()
-    else:
-        return conn.execute('SELECT provenance_fingerprint,provenance_bytes,provenance_state,provenance_file_id,'
-                           'model_generation FROM predictions WHERE id=?', (prediction_id,)).fetchone()
+def provenance_head(conn, prediction_id):
+    return conn.execute('SELECT provenance_fingerprint,provenance_bytes,provenance_state,provenance_file_id,'
+                       'model_generation FROM predictions WHERE id=?', (prediction_id,)).fetchone()
 
 
 def ready_marker(conn, prediction_id):
@@ -53,42 +48,15 @@ def artist_exists(conn, aid):
     return conn.execute('SELECT 1 FROM artists WHERE id=?', (aid,)).fetchone() is not None
 
 
-def has_marker(conn, prediction_id, *, legacy):
-    markers = ('SELECT prediction_id FROM prediction_provenance WHERE prediction_id=?' if legacy else
-               'SELECT id FROM predictions WHERE id=? AND provenance_state IS NOT NULL')
-    return conn.execute(markers, (prediction_id,)).fetchone() is not None
+def has_marker(conn, prediction_id):
+    return conn.execute(
+        'SELECT id FROM predictions WHERE id=? AND provenance_state IS NOT NULL',
+        (prediction_id,)).fetchone() is not None
 
 
-def publish_markers(conn, markers_to_write, *, legacy):
-    if legacy:
-        conn.executemany("INSERT INTO prediction_provenance(input_fingerprint,byte_size,prediction_id,state) "
-                         "VALUES (?,?,?,'ready') ON CONFLICT(prediction_id) DO NOTHING", markers_to_write)
-    else:
-        conn.executemany("UPDATE predictions SET provenance_fingerprint=?,provenance_bytes=?,"
-                         "provenance_state='ready' WHERE id=? AND provenance_state IS NULL", markers_to_write)
-
-
-def has_sql_links(conn):
-    return bool(conn.execute('SELECT 1 FROM prediction_inputs LIMIT 1').fetchone()
-                or conn.execute('SELECT 1 FROM prediction_artists LIMIT 1').fetchone())
-
-
-def installed_links(conn, limit):
-    rows = conn.execute('SELECT prediction_id FROM prediction_inputs UNION '
-                        'SELECT prediction_id FROM prediction_artists ORDER BY 1 LIMIT ?', (limit,)).fetchall()
-    values = []
-    for pid, in rows:
-        inputs = [row[0] for row in conn.execute('SELECT measurement_id FROM prediction_inputs '
-                                                'WHERE prediction_id=? ORDER BY measurement_id', (pid,))]
-        artists = [row[0] for row in conn.execute('SELECT artist_id FROM prediction_artists '
-                                                 'WHERE prediction_id=? ORDER BY artist_id', (pid,))]
-        values.append((pid, inputs, artists))
-    return values
-
-
-def remove_installed_links(conn, pid):
-    conn.execute('DELETE FROM prediction_inputs WHERE prediction_id=?', (pid,))
-    conn.execute('DELETE FROM prediction_artists WHERE prediction_id=?', (pid,))
+def publish_markers(conn, markers_to_write):
+    conn.executemany("UPDATE predictions SET provenance_fingerprint=?,provenance_bytes=?,"
+                     "provenance_state='ready' WHERE id=? AND provenance_state IS NULL", markers_to_write)
 
 
 def references(conn):

@@ -69,11 +69,11 @@ const ownership = {
         radio_queue_items radio_seed_output
     `,
     rec_model_selection_runs: `
-        content_full_checkpoint model_autotune_output model_selection_heads
+        content_full_checkpoint model_selection_heads
         rec_model_forecasts rec_model_previous_vectors
     `,
     rec_served_impressions: `
-        rec_feedback rec_response_events taste_mode_offers
+        rec_feedback rec_response_events
     `,
     recordings: `
         catalog_tracks collection_file_writes item_recording_associations rec_musical_links
@@ -97,11 +97,11 @@ const ownership = {
     spotify_import_jobs: 'spotify_transfer_receipts',
     sync_cursors: 'collection_file_writes',
     taste_axes: `
-        mood_events recommendation_gradient_events taste_comparison_baselines taste_settings_checkpoints
+        recommendation_gradient_events taste_comparison_baselines taste_settings_checkpoints
         player_events
     `,
     taste_groups: `
-        group_members recording_neighbor_edges legacy_mode_payloads
+        group_members recording_neighbor_edges
     `,
     track_sources: `
         entry_artists item_ratings
@@ -111,6 +111,7 @@ const ownership = {
         tv_append_intents tv_artist_artwork tv_artist_requests tv_continuation_items tv_continuation_receipts
         tv_pool_items tv_preparation_state tv_visual_results
     `,
+    vibe_definitions: '',
 };
 
 export const entityDescriptions = new Map(Object.entries({

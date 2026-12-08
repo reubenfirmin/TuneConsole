@@ -1,8 +1,8 @@
-from yt_playlist.library.sync import sync_identity, sync_all
+from tests.sync_support import sync_identity, sync_all
 from yt_playlist.library.playlist_metadata import content_hash
-from yt_playlist.library import sync as sync_mod
+from tests import sync_support as sync_mod
 from yt_playlist.controllers import library_synchronization as sync_acquisition
-from yt_playlist.library import playlist_generated
+from yt_playlist.library import generated_acquisition as playlist_generated
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema
 
@@ -196,7 +196,7 @@ def test_sync_identity_no_truncation_beyond_defaults(store, monkeypatch):
 
 
 def test_sync_keeps_local_playlist_when_it_is_gone_from_remote(store):
-    import yt_playlist.library.sync as sync
+    import tests.sync_support as sync
     from tests.conftest import FakeClient, _track
     iid = store.accounts.upsert_account("main", None, True)
     # stale row in the store that the remote library no longer lists

@@ -12,7 +12,7 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, native_sql_calls
 from yt_playlist.core import activity
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.library import vibes_access_composition
+from yt_playlist.composition import vibes_access_composition
 from yt_playlist.rec import account_growth, musical_character
 from yt_playlist.web.routes import radio_session as routes
 
@@ -390,5 +390,6 @@ def test_saved_session_presence_is_independent_of_provider_output_but_stop_is_ex
         assert restored.persistence.load() == checkpoint
     stopped = controller.stop()
     assert stopped['ok'] and stopped['stopped'] and not stopped['active']
+    assert controller.work.wait(10)
     state = restored.state()
     assert state['stopped'] and not state['active'] and state['tuning'] == values

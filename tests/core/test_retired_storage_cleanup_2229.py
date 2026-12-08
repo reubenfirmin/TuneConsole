@@ -6,7 +6,7 @@ import pytest
 
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
 from yt_playlist.core import file_collection
-from yt_playlist.core.managed_file_candidates import prune_retired_tree
+from yt_playlist.repos.managed_file_candidates import prune_retired_tree
 
 
 @pytest.fixture(scope='module')

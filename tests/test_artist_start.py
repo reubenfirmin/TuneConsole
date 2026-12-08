@@ -145,7 +145,7 @@ def test_empty_owned_library_with_incidental_history_reaches_artist_setup(
     from types import SimpleNamespace
     from yt_playlist.repos import sync_state
     from yt_playlist.library import live_plays as live_ingestion
-    from yt_playlist.library.sync import sync_all
+    from tests.sync_support import sync_all
 
     fake = EmptyLibraryCatalog()
     fake.likes_readable = likes_readable
@@ -180,7 +180,7 @@ def test_empty_owned_library_with_incidental_history_reaches_artist_setup(
 
 
 def test_artist_setup_requires_picks_and_live_play_from_the_generated_first_set(store):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
 
     fake = Catalog()
     for page in fake._artists.values():

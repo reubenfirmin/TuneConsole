@@ -1,7 +1,7 @@
 """Retain reversible YouTube source recording decisions alongside their identifier evidence."""
 
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 NAME = 'upload_recording_reviews'

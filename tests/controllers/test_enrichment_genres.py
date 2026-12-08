@@ -1,6 +1,6 @@
 """Track tag ranking, catalog mapping, and provider agreement stay separate."""
 
-from yt_playlist.controllers import enrichment_genres
+from yt_playlist.providers import enrichment_genres
 from yt_playlist.core.enrichment_selection_policy import selected_genre
 from yt_playlist.providers import genres
 from yt_playlist.providers.base import EnrichmentResult

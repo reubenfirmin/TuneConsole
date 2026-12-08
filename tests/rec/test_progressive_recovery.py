@@ -15,16 +15,12 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator,
     native_sql_calls, reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.rec import content_model, embedding_vectors, progressive, taste_modes
+from yt_playlist.rec import content_model, embedding_vectors, progressive
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core import (
-    activity,
-    content_preparation_state,
-    schema_inspection,
-    sqlite_database as store_core,
-)
+from yt_playlist.core import activity, sqlite_database as store_core
+from yt_playlist.repos import content_preparation_state, schema_inspection
 from yt_playlist.repos import content_work
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.repos.prepared_content import PreparedContentRepo
 
@@ -85,29 +81,6 @@ def test_preallocated_encoding_preserves_exact_vectors_and_empty_rows():
     assert matrix.dtype == np.float32 and matrix.flags.c_contiguous
     empty = content_model.build_library_content(content_model.ContentInputs(['empty'], {'empty': (None, None)}, {}))
     assert empty.keys == [] and empty.matrix.shape == (0, 0)
-
-
-def test_matrix_reuse_preserves_exact_modes_without_decoding_again(store, monkeypatch):
-    catalog(store, 96)
-    inputs = embedding_vectors.content_inputs(store)
-    keys, matrix, model = content_model.build_library_content(inputs)
-    generation = {'model': json.dumps(model),
-                  'library': [(key, matrix[i].tobytes()) for i, key in enumerate(keys)]}
-    genres = {key: value[0] for key, value in inputs.content.items()}
-    expected = taste_modes.prepare_modes(store, 1000, k=3, min_members=8,
-                                          snapshot=generation, genres=genres)
-    assert expected is not None
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError('The already encoded matrix was decoded again')
-
-    monkeypatch.setattr(embedding_vectors, 'load_content_vectors', unexpected)
-    actual = taste_modes.prepare_modes(store, 1000, k=3, min_members=8,
-        snapshot=generation, genres=genres, vector_space=(keys, matrix, {}))
-    def serialized(prepared):
-        modes, retired = prepared
-        return [{**mode, 'centroid': mode['centroid'].tobytes()} for mode in modes], retired
-    assert serialized(actual) == serialized(expected)
 
 
 def _repair_after_losing_a_queue_prefix(store):

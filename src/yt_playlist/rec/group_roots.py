@@ -7,7 +7,7 @@ conservative root, never a recorded offer whose publication was collected.
 import threading
 import time
 
-from yt_playlist.core.prepared_references import FIELDS, PREPARED, context
+from yt_playlist.controllers.prepared_references import FIELDS, PREPARED, context
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.group_admission import source, admission, writer
 from yt_playlist.rec import recommendation_roots

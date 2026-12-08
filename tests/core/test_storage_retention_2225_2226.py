@@ -9,17 +9,8 @@ import time
 import pytest
 
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
-from yt_playlist.core import (
-    collection_recovery,
-    embedding_files,
-    embeddings,
-    fao,
-    file_collection,
-    metadata_runtime_files,
-    profile_files,
-    recommendation_content,
-    recommendation_outputs,
-)
+from yt_playlist.core import collection_recovery, fao, file_collection, recommendation_content
+from yt_playlist.repos import embedding_files, embeddings, metadata_runtime_files, profile_files, recommendation_outputs
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.recommendation_files import RecommendationFiles
 from yt_playlist.repos import metadata_file_writes, recommendation_file_writes
@@ -352,21 +343,97 @@ def test_2226_detached_ready_recommendation_receipts_reclaimed_without_touching_
 def test_2226_dead_receipt_queries_use_index_order_without_temp_btree(store):
     managed_repo = store.retention.managed.repository
     enrichment_repo = store.enrichment_state.repository
-    calls = [
-        ('detached_recommendation_receipts', lambda: managed_repo.detached_recommendation_receipts(0, limit=256)),
-        ('unselected_metadata_receipts', lambda: enrichment_repo.unselected_metadata_receipts(limit=256)),
-        ('unselected_evidence_receipts', lambda: managed_repo.unselected_evidence_receipts(limit=256)),
+    reader_calls = [
+        ('detached_recommendation_receipts', lambda repo: repo.detached_recommendation_receipts(0, limit=256)),
+        ('unselected_evidence_receipts', lambda repo: repo.unselected_evidence_receipts(limit=256)),
     ]
-    for name, fn in calls:
+    for name, fn in reader_calls:
         captured = []
-        store.conn.set_trace_callback(captured.append)
-        try:
-            assert fn() == []
-        finally:
-            store.conn.set_trace_callback(None)
+        with store.read_view() as view:
+            view.conn.set_trace_callback(captured.append)
+            try:
+                assert fn(view.retention.managed.repository) == []
+            finally:
+                view.conn.set_trace_callback(None)
         selects = [sql for sql in captured if sql.lstrip().upper().startswith('SELECT ')]
         assert len(selects) == 1, f'{name} emitted unexpected queries: {captured}'
         plan = [row['detail'] for row in store.conn.execute('EXPLAIN QUERY PLAN ' + selects[0]).fetchall()]
         joined = ' | '.join(plan)
         assert 'ix_collection_file_address' in joined, f'{name} plan: {joined}'
         assert 'TEMP B-TREE' not in joined.upper(), f'{name} triggered temp B-tree sort: {joined}'
+
+    captured = []
+    store.conn.set_trace_callback(captured.append)
+    try:
+        assert enrichment_repo.unselected_metadata_receipts(limit=256) == []
+    finally:
+        store.conn.set_trace_callback(None)
+    selects = [sql for sql in captured if sql.lstrip().upper().startswith('SELECT ')]
+    assert len(selects) == 1, f'unselected_metadata_receipts emitted unexpected queries: {captured}'
+    plan = [row['detail'] for row in store.conn.execute('EXPLAIN QUERY PLAN ' + selects[0]).fetchall()]
+    joined = ' | '.join(plan)
+    assert 'ix_collection_file_address' in joined, f'unselected_metadata_receipts plan: {joined}'
+    assert 'TEMP B-TREE' not in joined.upper(), f'unselected_metadata_receipts triggered temp B-tree sort: {joined}'
+
+
+def test_2260_managed_file_lifecycle_runs_under_background_worker_coordinator(store):
+    from yt_playlist.core.activity import Activity
+    from yt_playlist.core.worker_coordinator import BACKGROUND
+
+    now = 5_000_000.0
+    expired_mtime = now - 7200
+
+    with atomic_write(store):
+        ev_id = store.conn.execute(
+            "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status,selected) "
+            "VALUES('listening-evidence',json_array('artifact','ev1'),?,8,'ready',0)",
+            ('a' * 64,),
+        ).lastrowid
+        rec_id = store.conn.execute(
+            "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status) "
+            "VALUES('recommendation-output',json_array(90010,'prepared_outputs','home','0'),?,9,'ready')",
+            ('b' * 64,),
+        ).lastrowid
+        pending_id = store.conn.execute(
+            "INSERT INTO collection_file_writes(kind,owner_id,content_digest,byte_size,file_status,selected) "
+            "VALUES('profile','recording',?,16,'pending',0)",
+            ('c' * 64,),
+        ).lastrowid
+
+    rec_addr = store.conn.execute('SELECT file_address FROM collection_file_writes WHERE id=?', (rec_id,)).fetchone()[0]
+    ev_root = Path(store._db_path).resolve().with_name(Path(store._db_path).name + '.evidence')
+    ev_path = ev_root / 'artifact' / f'{ev_id % 256:02x}' / f'{ev_id}.json'
+    fao.write(ev_path, b'{"ev":1}')
+    _set_times(ev_path, mtime_s=expired_mtime, ctime_s=now)
+
+    rec_root = Path(store._db_path).resolve().with_name(Path(store._db_path).name + '.recommendations')
+    rec_path = recommendation_content.record_path(rec_root, rec_addr)
+    fao.write(rec_path, b'{"rec":1}')
+    _set_times(rec_path, mtime_s=expired_mtime, ctime_s=now)
+
+    activity = Activity()
+    activity.coordinator.writer = store
+    try:
+        # First pass records pending watermark and prunes dead ready evidence/recommendation receipts.
+        activity.start_worker(
+            lambda: store.retention.maintain_managed_files(now),
+            name='rec: managed file lifecycle',
+            worker='retention_maintenance',
+            priority=BACKGROUND,
+        ).result(timeout=10)
+        # Second pass after grace window prunes pending receipts up to watermark.
+        activity.start_worker(
+            lambda: store.retention.maintain_managed_files(now + 4000),
+            name='rec: managed file lifecycle',
+            worker='retention_maintenance',
+            priority=BACKGROUND,
+        ).result(timeout=10)
+    finally:
+        activity.close_admission('shutdown')
+        activity.wait(5)
+        activity.coordinator.shutdown()
+
+    assert not ev_path.exists()
+    assert not rec_path.exists()
+    for row_id in (ev_id, rec_id, pending_id):
+        assert store.conn.execute('SELECT 1 FROM collection_file_writes WHERE id=?', (row_id,)).fetchone() is None

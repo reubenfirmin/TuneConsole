@@ -70,15 +70,23 @@ def assemble(source, now, counts, meta, months, *, artist_first=None):
 
 
 class TrendPreparation:
-    def __init__(self, *, snapshot, publish):
+    def __init__(self, *, snapshot, publish, capture_destination=None, destination_valid=None):
         self.snapshot, self.publish = snapshot, publish
+        self.capture_destination = capture_destination
+        self.destination_valid = destination_valid
 
     def build(self, now):
         with self.snapshot() as source:
+            destination = self.capture_destination(source) if self.capture_destination is not None else None
             payload = calculate(source, now)
             encoded = json.dumps(payload)
-            if not source.is_current():
-                return None
-            if source.publish_ordered(lambda: self.publish(encoded, now)):
+            applied = False
+            def commit():
+                nonlocal applied
+                if self.destination_valid is not None and not self.destination_valid(destination):
+                    return
+                self.publish(encoded, now)
+                applied = True
+            if source.publish_ordered(commit) and applied:
                 return payload
             return None

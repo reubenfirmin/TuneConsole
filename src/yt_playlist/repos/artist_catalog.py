@@ -10,7 +10,7 @@ from yt_playlist.repos.discovery_sources import reconcile_artist as reconcile_di
 from yt_playlist.repos.artist_reconciliation import move_lastfm_cache
 from yt_playlist.repos.recommendation_invalidation import artist_reconciled
 from yt_playlist.util.matching import normalize
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def token(artist_id):

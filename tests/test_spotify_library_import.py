@@ -6,7 +6,7 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library.spotify_library import (SpotifyLibraryFormatError,
                                                   find_album_candidates,
                                                   import_spotify_library,
@@ -819,7 +819,7 @@ def test_spotify_import_reports_imported_with_async_extension_handoff_and_skips_
     client = SongClient()
     dispatched = []
     monkeypatch.setattr(client, 'ensure_playlist_items',
-                        lambda pid, reqs: dispatched.append((pid, [r['videoId'] for r in reqs])))
+                        lambda pid, reqs, *, exact=False: dispatched.append((pid, [r['videoId'] for r in reqs])))
     raw = _playlists_zip(('Async mix', ['One', 'Two']))
 
     report = import_spotify_library(store, raw, client, identity, 100)

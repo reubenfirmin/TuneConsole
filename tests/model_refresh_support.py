@@ -29,8 +29,6 @@ def seed(store, *, distinct_albums=False, track_count=96, mode_count=3):
             pid = store.playlists.upsert_playlist(iid, f'p{i}', f'Playlist {i}', size, '', 1)
             store.playlists.set_playlist_tracks(pid, (tids + tids)[offset:offset + size])
         store.settings.set_setting('rec_dim', '16')
-        rec_params.set_param(store, 'modes_k', mode_count)
-        rec_params.set_param(store, 'modes_min_members', 8)
     # History commits after the completed catalog input, through its own owner.
     store.history.import_play_events(iid, [(items[i]['key'], f'v{i}', 1000 + i)
                                          for i in range(8)])

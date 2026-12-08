@@ -15,7 +15,7 @@ from yt_playlist.web.radio_state import Phase, Session
 
 
 def test_lifecycle_rejects_restarting_a_stopped_session():
-    session = Session(None, None, None, 'Radio', app_owned=True, phase=Phase.PLAYING)
+    session = Session(None, 'Radio', phase=Phase.PLAYING)
     session.request_stop()
     session.move(Phase.STOPPED)
     session.settle()

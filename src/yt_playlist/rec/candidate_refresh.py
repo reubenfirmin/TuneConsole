@@ -3,7 +3,7 @@ import hashlib
 import json
 
 from yt_playlist.rec import album_feedback_state, artist_model, choice_learning, home_vibe, musical_character, rec_params
-from yt_playlist.core.ranking_checkpoints import CHECKED_AT
+from yt_playlist.repos.ranking_checkpoints import CHECKED_AT
 from yt_playlist.core.rec_model_policy import session_identity
 from yt_playlist.library.listening_window import listening_window
 from yt_playlist.library import mix_listening
@@ -64,7 +64,7 @@ def preferences(store, now, *, include_exposure=True):
 def _preferences(store, now, include_exposure, listening):
     ranking = ranking_configuration(store)
     ranking['listener_layers'] = listener_inputs(store, now)
-    choices, bandit = store.rec_proposals.choice_refresh_inputs()
+    choices = store.rec_proposals.choice_refresh_inputs()
     recording = store.rec_model.recording_state()
     models = {'content': recording.generation, 'collaborative': recording.fit_fingerprint}
     if include_exposure:
@@ -81,7 +81,7 @@ def _preferences(store, now, include_exposure, listening):
                           'rec_vectors', 'rec_content_vectors', 'rec_discovered_content_vectors',
                           'rec_artist_vectors', 'rec_artist_content_vectors')})
         ranking['mix_listening'] = listening
-    return preference_fingerprint(ranking, choices=choices, bandit=bandit,
+    return preference_fingerprint(ranking, choices=choices,
         choice_decay=choice_learning.transient_active(store, choices, now),
         album_feedback=album_feedback_state.state(store),
         models=models,
@@ -98,7 +98,7 @@ def listener_inputs(store, now):
             'steering': store.rec_model.get_session_weights(now)}
 
 
-def preference_fingerprint(ranking, *, choices, bandit, choice_decay, album_feedback, models,
+def preference_fingerprint(ranking, *, choices, choice_decay, album_feedback, models,
                            home, now, exposure):
     """Freshness identity from captured inputs; wall-clock decay never needs a source write."""
     records = ranking['records']
@@ -110,8 +110,6 @@ def preference_fingerprint(ranking, *, choices, bandit, choice_decay, album_feed
                    for axis, row in records.items())
     configuration = {**ranking,
                      'choices': choices.get('interest_version'),
-                     'bandit': bandit.get('state_version'),
-                     'bandit_active': bandit.get('expires_at') is None or now < bandit['expires_at'],
                      'album_feedback': album_feedback,
                      'models': models, 'home': home,
                      'decay_tick': int(now // DECAY_TICK_S) if decaying or choice_decay else None}

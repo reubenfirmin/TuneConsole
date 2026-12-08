@@ -3,7 +3,8 @@ from collections import Counter
 
 import pytest
 
-from yt_playlist.rec import road_trip, road_trip_candidates as candidates
+from yt_playlist.rec import road_trip_candidates as candidates
+from tests import road_trip_support as road_trip
 from yt_playlist.rec import road_trip_axes as axes
 from tests.conftest import FakeClient
 from tests.road_trip_support import _recipe, _stub_pools, complete_draft, no_network

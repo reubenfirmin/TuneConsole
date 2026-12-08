@@ -3,10 +3,17 @@ from fastapi import APIRouter, BackgroundTasks, Request, Response
 from jinja2.meta import find_referenced_templates
 
 from yt_playlist.controllers.home_query import PANELS, PanelLocked
-from yt_playlist.library.home_query_composition import open_home
+from yt_playlist.composition.home_query_composition import open_home
 from yt_playlist.web.home_timing import opening
 from yt_playlist.web.radio_projection import home_view as radio_home_view
-from yt_playlist.web.routes import home_artist_start, home_board, home_discovery, home_generation, home_growth, home_onboarding, home_tuning, home_tv
+from yt_playlist.web.routes.home_artist_start import build as _build_artist_start
+from yt_playlist.web.routes.home_board import build as _build_board
+from yt_playlist.web.routes.home_discovery import build as _build_discovery
+from yt_playlist.web.routes.home_generation import build as _build_generation
+from yt_playlist.web.routes.home_growth import build as _build_growth
+from yt_playlist.web.routes.home_onboarding import build as _build_onboarding
+from yt_playlist.web.routes.home_tuning import build as _build_tuning
+from yt_playlist.web.routes.home_tv import build as _build_tv
 from yt_playlist.web.routes.home_views import HomeViews, PoolJobs, after_response, card_view, prepare_attempt
 from yt_playlist.web.update_labels import update_instruction
 from yt_playlist.web.artist_links import navigation, radio_navigation
@@ -41,14 +48,14 @@ def page_view(model, artists):
 def build(ctx) -> APIRouter:
     router = APIRouter()
     views = HomeViews(ctx)
-    router.include_router(home_board.build(ctx, views))
-    router.include_router(home_tuning.build(ctx, views))
-    router.include_router(home_discovery.build(ctx, views))
-    router.include_router(home_onboarding.build(ctx))
-    router.include_router(home_artist_start.build(ctx))
-    router.include_router(home_growth.build(ctx))
-    router.include_router(home_generation.build(ctx))
-    router.include_router(home_tv.build(ctx))
+    router.include_router(_build_board(ctx, views))
+    router.include_router(_build_tuning(ctx, views))
+    router.include_router(_build_discovery(ctx, views))
+    router.include_router(_build_onboarding(ctx))
+    router.include_router(_build_artist_start(ctx))
+    router.include_router(_build_growth(ctx))
+    router.include_router(_build_generation(ctx))
+    router.include_router(_build_tv(ctx))
 
     @router.get('/')
     def home_page(request: Request, background: BackgroundTasks, panel: str | None = None, fragment: bool = False):

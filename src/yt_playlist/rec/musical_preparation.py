@@ -28,7 +28,7 @@ def source_step(store, now, *, batch=32, seconds=2):
             check_stopping()
             if snapshot.publish_ordered(lambda: store.musical_profiles.publish_source(
                     key, pending, ids, payload, profiles.VERSION,
-                    profiles.digest(profile), now, batch)):
+                    profiles.digest(profile), now, batch), validate_inputs=True):
                 return True
     except WorkBudgetExceeded:
         pass

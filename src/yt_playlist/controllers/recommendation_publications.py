@@ -1,7 +1,6 @@
 """Recommendation publication workflows and current-catalog projections."""
 from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
-import hashlib
 
 from yt_playlist.core import artist_policy, bundle_plan, clicked_pool_policy, recommendation_plan
 from yt_playlist.core.activity import check_cancellable_work
@@ -30,11 +29,10 @@ def prepare_bundle(repository, bundle, fresh, *, previous=None, reuse_existing=F
 
 
 class RecommendationPublications:
-    def __init__(self, repository, query, discovery, modes, files):
+    def __init__(self, repository, query, discovery, files):
         self.repository = repository
         self.query = query
         self.discovery = discovery
-        self.modes = modes
         self.files = files
         self._facts_cache = None
 
@@ -63,10 +61,10 @@ class RecommendationPublications:
         plan = self.prepare_clicked_pool(surface, value, at, input_revision=input_revision)
         if plan is None:
             return self.repository.clear_surface(surface)
-        build = self.claim(plan)
-        self.remember_clicked_pool_parameters(build.generation_id, value['parameters'], at)
-        self.stage(plan, build)
-        return self.publish(build, plan.created_at)
+        with self.build(plan) as build:
+            self.remember_clicked_pool_parameters(build.generation_id, value['parameters'], at)
+            self.stage(plan, build)
+            return self.publish(plan, build, plan.created_at)
 
     def clicked_pool_present(self, surface):
         return self.repository.clicked_pool_header(surface) is not None
@@ -94,8 +92,14 @@ class RecommendationPublications:
         return prepare_bundle(self.repository, bundle, fresh, previous=previous.repository,
                               reuse_existing=True, **options)
 
-    def claim(self, plan, *, owner=None):
-        return self.repository.claim(plan, recommendation_plan.validate(plan), owner=owner)
+    @contextmanager
+    def build(self, plan):
+        """Start a private recommendation build and unregister it on exit or failure."""
+        active = self.repository.start_build(plan, recommendation_plan.validate(plan))
+        try:
+            yield active
+        finally:
+            self.repository.release_build(active)
 
     def stage(self, plan, build, *, still_current=None, checkpoint=None):
         if recommendation_plan.validate(plan) != build.plan_digest:
@@ -105,46 +109,26 @@ class RecommendationPublications:
             if still_current is not None and not still_current():
                 return False
             slots = plan.slots[start:start + recommendation_plan.SLOT_BATCH_ROWS]
-            existing = self.repository.staged_slots(build, slots)
             for slot in slots:
                 check_cancellable_work()
                 if checkpoint is not None:
                     checkpoint()
-                digest = existing.get((slot.surface, slot.mode_key, slot.purpose))
-                if digest is not None:
-                    if digest != slot.pool.content_digest:
-                        raise ValueError('Recommendation staged pool selection changed')
-                    continue
                 identity = staged_pools.get(slot.pool.content_digest)
                 if identity is None:
                     identity = self._stage_pool(build, slot.pool, still_current=still_current, checkpoint=checkpoint)
                 if identity is None:
                     return False
-                self.repository.attach_pool(build, slot, identity)
-                # Attaching seals the immutable pool. Other slots in this call
-                # can reuse its verification; retries verify their inputs anew.
-                staged_pools[slot.pool.content_digest] = identity
+                attached = self.repository.attach_pool(build, slot, identity, slot.pool.content_digest)
+                staged_pools[slot.pool.content_digest] = attached
         for start in range(0, len(plan.outputs), recommendation_plan.OUTPUT_BATCH_ROWS):
             if still_current is not None and not still_current():
                 return False
             outputs = plan.outputs[start:start + recommendation_plan.OUTPUT_BATCH_ROWS]
-            existing = self.repository.staged_outputs(build, outputs)
-            pending = []
-            for output in outputs:
-                check_cancellable_work()
-                digest = existing.get((output.surface, output.chunk_key))
-                if digest is not None:
-                    if digest != hashlib.sha256(output.encoded).hexdigest():
-                        raise ValueError('Recommendation staged output changed')
-                else:
-                    pending.append(output)
-            if not pending:
-                continue
             # Files become durable before their bounded SQL manifest. The file
             # lifetime spans that gap, without holding a database transaction.
             with self.files.retained():
                 files = []
-                for output in pending:
+                for output in outputs:
                     check_cancellable_work()
                     integrity = self.files.describe(output.encoded)
                     identity = self.repository.reserve_file(build, output.surface, output.chunk_key, integrity)
@@ -155,7 +139,6 @@ class RecommendationPublications:
                 checkpoint()
         if still_current is not None and not still_current():
             return False
-        self.repository.ready(plan, build)
         return True
 
     def _stage_pool(self, build, prepared, *, still_current=None, checkpoint=None):
@@ -163,10 +146,6 @@ class RecommendationPublications:
         if not sealed:
             if checkpoint is not None:
                 checkpoint()
-            if count is None:
-                count = self.repository.pool_size(identity)
-            if count > len(prepared.candidates):
-                raise ValueError('Recommendation candidate prefix exceeds its plan')
             for start in range(count, len(prepared.candidates), recommendation_plan.BATCH_ROWS):
                 if still_current is not None and not still_current():
                     return None
@@ -178,8 +157,8 @@ class RecommendationPublications:
         self.repository.verify_pool(identity, prepared)
         return identity
 
-    def publish(self, build, at, *, retire_surfaces=()):
-        return self.repository.publish(build, at, retire_surfaces=retire_surfaces)
+    def publish(self, plan, build, at, *, retire_surfaces=()):
+        return self.repository.publish(plan, build, at, retire_surfaces=retire_surfaces)
 
     def cleanup(self):
         return self.repository.cleanup()
@@ -414,7 +393,7 @@ class RecommendationPublications:
         videos = list(dict.fromkeys(current['video_id'] for key in missing
             if (current := owned.get(key) or discovered.get(key)) and current.get('video_id')))
         details = self.repository.candidate_details(videos) if videos else {}
-        years = self.modes.years_for(missing) if missing else {}
+        years = self.query.years_for(missing) if missing else {}
         plays = self.repository.candidate_play_counts(missing) if missing else {}
         facts = {key: cache[key] for key in keys if cache is not None and key in cache}
         for key in missing:

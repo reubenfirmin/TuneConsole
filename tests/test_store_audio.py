@@ -1,4 +1,4 @@
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_fresh_schema_has_audio_columns():

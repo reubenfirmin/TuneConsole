@@ -6,7 +6,7 @@ import pytest
 
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.migrations import regular, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_installed_app_playlist_gets_scope_without_changing_members(tmp_path, monkeypatch):
@@ -56,6 +56,8 @@ def test_installed_app_playlist_gets_scope_without_changing_members(tmp_path, mo
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
         # Retain the guard against assigning an unrelated playlist owner later.
+        with conn.atomic():
+            conn.execute("INSERT INTO playlist_scopes(id,kind) VALUES ('other','app')")
         with pytest.raises(sqlite3.IntegrityError, match='immutable'):
             with conn.atomic():
                 conn.execute("UPDATE playlists SET playlist_scope_id='other' WHERE id=?", (playlist,))

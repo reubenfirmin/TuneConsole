@@ -27,7 +27,7 @@ class RecWorker:
     def __init__(self, ctx, discovery_tick_s=1800, gc_tick_s=86400, gc_initial_s=60,
                  *, enabled=True, groom_interval_s=GROOM_INTERVAL_S):
         from yt_playlist.rec import home_vibe
-        from yt_playlist.library import vibes_access_composition
+        from yt_playlist.composition import vibes_access_composition
         home_vibe.configure_access(vibes_access_composition.allowed)
         self.ctx = ctx
         self.groom_interval_s = groom_interval_s
@@ -48,7 +48,6 @@ class RecWorker:
         self._mix_selection_prepared = False
         self.work = activity_for(ctx)
         limit_native_threads()
-        model_selection.recover_interrupted(ctx.store)
         from yt_playlist.rec.maintenance import Projections
         self.projections = Projections(ctx.store, ctx.now_fn, ctx.logger, accepting=self._accepting,
                                        schedule=self._schedule_projections, execute=self._stage,
@@ -59,7 +58,7 @@ class RecWorker:
         from yt_playlist.rec.retention_maintenance import Retention
         self.retention = Retention(ctx.store, ctx.now_fn, ctx.logger, execute=self._stage,
                                    monotonic=lambda: time.monotonic(), worker_run=self.work.worker_run)
-        from yt_playlist.rec.model_refresh import FitCache
+        from yt_playlist.rec.model_calculations import FitCache
         self._fit_cache = FitCache()
         if self.enabled:
             with ctx.store._lock:
@@ -87,7 +86,7 @@ class RecWorker:
                 ('catalog grooming', self._poll_catalog_groom),
                 ('projections', self.projections.poll)):
             self._periodic(name, target, 5.0, .5)
-        from yt_playlist.library.worker_composition import collection_commands
+        from yt_playlist.composition.worker_composition import collection_commands
         commands = collection_commands(self)
         self._periodic('generated collection', lambda: commands.generated(True),
                        self.gc_tick_s, self.gc_initial_s)
@@ -102,6 +101,7 @@ class RecWorker:
             try:
                 commands.discoveries()
             except WorkBudgetExceeded:
+                self.ctx.logger.info('GC: discovery pool deferred; retrying')
                 return Again(min(60, self.gc_tick_s))
 
         self._periodic('collection recovery', recovery, self.gc_tick_s, self.gc_initial_s)
@@ -130,8 +130,10 @@ class RecWorker:
         try:
             worked = self.work.run_worker('catalog_work_evidence', catalog_work_grooming.run_one,
                 self.ctx.store, self.ctx.now_fn(), clients=self.ctx.client_provider, skip_empty=True)
-        except IntegrationUnavailable:
-            return Again(60)
+        except IntegrationUnavailable as error:
+            retry_at = getattr(error, 'retry_at', None)
+            delay = max(60.0, min(300.0, retry_at - self.ctx.now_fn())) if isinstance(retry_at, (int, float)) else 60.0
+            return Again(delay)
         return Again(2 if worked else 60)
 
     def _reconcile_history(self):
@@ -142,12 +144,13 @@ class RecWorker:
         """Read accumulated evidence on the clock, independently of request activity."""
         if not self._accepting():
             return
-        from yt_playlist.library.worker_composition import maintenance_commands
+        from yt_playlist.composition.worker_composition import maintenance_commands
         from yt_playlist.rec import mix_tuning
         mix_tuning.expire(self.ctx.store, self.ctx.now_fn())
         commands = maintenance_commands(self)
         now, retry = time.monotonic(), self.jobs.retry
         self._prepare_mix_listening()
+        self._prepare_personal_scores()
         self._schedule(
             full=now >= retry[Job.FULL].retry_at and commands.full_due(retry[Job.FULL].dirty),
             prepare=now >= retry[Job.PREPARE].retry_at and self.preparation.due(self.ctx.now_fn()),
@@ -192,6 +195,18 @@ class RecWorker:
 
         return self.work.worker('mix_listening', refresh, skip_empty=True)()
 
+    def _prepare_personal_scores(self):
+        from yt_playlist.library import personal_scores
+
+        if not self._accepting():
+            return
+
+        def refresh():
+            with cancellable_work(self._stop.is_set):
+                return personal_scores.prepare(self.ctx.store, self.ctx.now_fn())
+
+        return self.work.worker('personal_scores', refresh, skip_empty=True)()
+
     def _poll_mix_selection(self):
         from yt_playlist.repos import recording_selection
 
@@ -213,7 +228,7 @@ class RecWorker:
                                lambda: self.ctx.store.tracks.groom_catalog_batch(now))()
 
     def _poll_tv(self):
-        from yt_playlist.library.worker_composition import maintenance_commands
+        from yt_playlist.composition.worker_composition import maintenance_commands
         state = self.jobs.retry[Job.TV]
         if self.jobs.has(Job.TV) or time.monotonic() < state.retry_at:
             return
@@ -256,11 +271,13 @@ class RecWorker:
         try:
             self.work.run_worker('discovery', self._discover, self.ctx.now_fn(), skip_empty=True)
         except WorkBudgetExceeded:
-            return Again(min(60, self.discovery_tick_s))
+            delay = min(60, self.discovery_tick_s)
+            self.ctx.logger.info('Discovery deferred by read deadline; retrying in %ss', delay)
+            return Again(delay)
 
     def _discover(self, now):
         from yt_playlist.rec import discover
-        if getattr(self.ctx.store, '_recommendation_retirement_pending', False):
+        if getattr(self.ctx.store, 'activity_paused', False):
             return None
         self._discovering = True
         try:
@@ -316,6 +333,9 @@ class RecWorker:
     def trigger_health_refresh(self):
         self.projections.request('model_health')
 
+    def trigger_eclecticism_refresh(self):
+        self.projections.request('eclecticism')
+
     @property
     def health_refresh_failed(self):
         return self.projections.failed('model_health')
@@ -332,11 +352,9 @@ class RecWorker:
 
     def _schedule(self, *, full, ratings=False, trends=False, cleanup=False, bundles=False, home=False,
                   stories=False, artist_images=(), prepare=False, choices=False, analytics=False, groups=False, tv=False,
-                  model_health=False, library_taste=False, evidence_storage=False, retention=False, taste=False):
+                  model_health=False, library_taste=False, eclecticism=False, evidence_storage=False, retention=False,
+                  taste=False):
         with self._lock:
-            if getattr(self.ctx.store, '_recommendation_retirement_pending', False):
-                if not retention or time.monotonic() < self.jobs.retry[Job.RETENTION].retry_at:
-                    return False
             recovery = ((evidence_storage or retention) and self.enabled and not self._stop.is_set()
                         and self.work.accepting
                         and not getattr(self.ctx.store, '_activity_paused', False))
@@ -346,8 +364,8 @@ class RecWorker:
                          Job.CLEANUP: cleanup, Job.BUNDLES: bundles, Job.HOME: home, Job.STORIES: stories,
                          Job.ARTWORK: artist_images, Job.CHOICES: choices, Job.ANALYTICS: analytics,
                          Job.GROUPS: groups, Job.TV: tv, Job.MODEL_HEALTH: model_health, Job.LIBRARY_TASTE: library_taste,
-                         Job.EVIDENCE_STORAGE: evidence_storage, Job.RETENTION: retention,
-                         Job.TASTE: taste or ratings or home}
+                         Job.ECLECTICISM: eclecticism, Job.EVIDENCE_STORAGE: evidence_storage,
+                         Job.RETENTION: retention, Job.TASTE: taste or ratings or home}
             for job, payload in requested.items():
                 if payload:
                     self.jobs.merge(job, payload)
@@ -404,7 +422,7 @@ class RecWorker:
             raise
 
     def _run_pending(self):
-        from yt_playlist.library.worker_composition import pending_commands
+        from yt_playlist.composition.worker_composition import pending_commands
         from yt_playlist.rec.worker_dispatch import PendingDispatch
         return PendingDispatch(self.jobs, pending_commands(self), stop=self._stop,
             lock=self._lock,
@@ -460,7 +478,7 @@ class RecWorker:
 
     def _prepare_groups(self):
         """Shadow work runs after serving jobs; background arrivals cannot starve it."""
-        from yt_playlist.library.worker_composition import group_commands
+        from yt_playlist.composition.worker_composition import group_commands
         state = self.jobs.retry[Job.GROUPS]
         if time.monotonic() < state.retry_at:
             state.dirty = True
@@ -493,7 +511,8 @@ class RecWorker:
             return self._prepare_bundles(execution)
 
     def _prepare_bundles(self, execution):
-        from yt_playlist.rec import candidate_refresh, mode_surfaces, recommendation_retirement
+        from yt_playlist.composition import mode_composition
+        from yt_playlist.rec import candidate_refresh
         store = self.ctx.store
         # Model fitting can succeed while ranking fails. Keep the pool's retry
         # clock separate so it cannot stall ratings or reset its own backoff.
@@ -505,14 +524,11 @@ class RecWorker:
                 if execution is not None:
                     execution.record = False
                 return None
-        # A failed cleanup has not started ranking and must not consume its
-        # hourly retry interval. Direct preparation callers share this gate.
-        self._stage('recommendation cleanup', recommendation_retirement.drain, store, self.ctx.now_fn())
         with self._lock:
             state.dirty = False
             state.started(time.monotonic())
         try:
-            result = self._stage("cluster surfaces and PPR", mode_surfaces.prepare_scheduled,
+            result = self._stage("cluster surfaces and PPR", mode_composition.scheduled,
                                  store, self.ctx.now_fn(), checkpoint=self.work.checkpoint)
         except WorkClosing:
             raise
@@ -537,6 +553,7 @@ class RecWorker:
             # Assemble the captured output through Home's existing worker.
             self._schedule(full=False, home=True)
             self._schedule(full=False, groups=True)
+            self._poll_retention()
         return result
 
     def _rebuild(self):
@@ -545,7 +562,7 @@ class RecWorker:
             return self._fit_models(execution)
 
     def _fit_models(self, execution):
-        from yt_playlist.library.worker_composition import model_commands
+        from yt_playlist.composition.worker_composition import model_commands
         with self._lock:
             state = self.jobs.retry[Job.FULL]
             if time.monotonic() < state.retry_at:

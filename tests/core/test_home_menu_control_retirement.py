@@ -8,7 +8,7 @@ from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.core.migrations import regular, schema_bootstrap
 from yt_playlist.core.migrations import retire_home_menu_controls as retirement
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 RETIREMENT_VERSION = next(change.version for change in regular.CHANGES if change.name == retirement.NAME)

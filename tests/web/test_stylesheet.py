@@ -20,9 +20,13 @@ def test_stylesheet_supports_conditional_and_head_requests(store):
     with TestClient(app, base_url='http://127.0.0.1') as client:
         result = client.get('/static/app-styles.css')
         assert result.status_code == 200
+        assert result.headers['cache-control'] == 'no-cache'
         assert result.headers['content-type'].startswith('text/css')
         assert len(result.content) == int(result.headers['content-length'])
         assert result.content == (STATIC / 'app-styles.css').read_bytes()
+        versioned = client.get('/static/app-styles.css', params={'v': 'abcdef123456'})
+        assert versioned.status_code == 200
+        assert 'immutable' in versioned.headers['cache-control']
         cached = client.get('/static/app-styles.css', headers={'If-None-Match': result.headers['etag']})
         assert cached.status_code == 304 and not cached.content
         head = client.head('/static/app-styles.css')

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.web.first_sounds import FirstSounds
 
 

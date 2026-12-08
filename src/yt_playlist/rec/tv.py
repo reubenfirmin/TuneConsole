@@ -239,19 +239,47 @@ def refresh(store):
         store._tv_refresh_requested = getattr(store, '_tv_refresh_requested', 0) + 1
 
 
+def _filter_publish_payload(store, payload, now):
+    """Revalidate item eligibility and source availability against current live state before write."""
+    items = payload.get('items') or []
+    if not items:
+        return payload
+    allowed = eligible(store, items, None, now)
+    keys = [t['source_key'] for t in allowed if t.get('source_key')]
+    if keys:
+        # Check live catalog availability without re-invoking seed_tracks:
+        # only keys known in the recordings/discovery catalog can be invalidated
+        # by source removal; mocked synthetic seed keys remain governed by eligible().
+        available = (set(store.rec_query.tracks_by_keys(keys))
+                     | set(store.discovery.discovered_tracks_by_keys(keys, available_only=True)))
+        known_recordings = {
+            row[0] for row in store.conn.execute(
+                f"SELECT identity_key FROM recordings WHERE identity_key IN ({','.join('?' for _ in keys)})",
+                keys,
+            )
+        }
+        allowed = [t for t in allowed
+                   if not t.get('source_key')
+                   or t['source_key'] in available
+                   or t['source_key'] not in known_recordings]
+    if len(allowed) == len(items):
+        return payload
+    return {**payload, 'items': allowed}
+
+
 class Preparation(TVPoolPreparation):
     def __init__(self, store):
-        # Session continuity guides tuning and Home menu selection at capture time.
-        # Progress ticks during search cannot change recording eligibility.
-        super().__init__(snapshot=lambda: store.read_snapshot(
-                allow_stale_keys=frozenset({('player_events', 'key:tick')})),
+        super().__init__(snapshot=store.read_snapshot,
             cached=lambda: cached(store),
             requested=lambda: getattr(store, '_tv_refresh_requested', 0),
             publish=lambda payload, now: store.rec_proposals.publish_prepared_home(
                 json.dumps(payload, separators=(',', ':')), now, surface=SURFACE),
             record=store.tv_preparation.record, prepare=_prepare,
             expiry=lambda reader, now: reader.rec_model.next_suppression_change(now),
-            tuning=mix_tuning.remaining, max_age=lambda: MAX_AGE, retry_seconds=lambda: SEARCH_RETRY_S)
+            current_expiry=lambda now: store.rec_model.next_suppression_change(now),
+            tuning=mix_tuning.remaining, max_age=lambda: MAX_AGE, retry_seconds=lambda: SEARCH_RETRY_S,
+            candidate_head=lambda: store.recommendations.head('home'),
+            filter_payload=lambda payload, now: _filter_publish_payload(store, payload, now))
 
 
 def _prepare(reader, client, now, previous, publish):
@@ -313,7 +341,7 @@ def _prepare(reader, client, now, previous, publish):
             fallback = {'schema': SCHEMA, 'key': key, 'at': now,
                 'items': items[-MAX_POOL:], 'attempted': sorted(attempted),
                 'offset': offset, 'state': 'searching', 'retry_at': 0}
-            publish(fallback)
+            publish(fallback, require_items=True)
         raise
     check_cancellable_work()
     seen = {t['video_id'] for t in items}

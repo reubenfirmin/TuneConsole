@@ -12,14 +12,13 @@ import pytest
 
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core import destination_schema
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import credit_retention
 from yt_playlist.repos import association_work
-from yt_playlist.repos import mode_retention
 from yt_playlist.core.metadata_contract import ACTIVE, EXPIRY
 from yt_playlist.core.migrations import Migration, current, registry, regular, schema_definition, schema_bootstrap
 from yt_playlist.core.migrations import recording_relationship_storage, retire_playlist_export
-from yt_playlist.core import content_preparation_state as content
+from yt_playlist.repos import content_preparation_state as content
 from yt_playlist.repos import recording_selection
 
 
@@ -39,8 +38,6 @@ def _assert_fresh_settings(conn):
     assert settings.pop(association_work.SERIAL) == '0'
     assert settings.pop(recording_relationship_storage.REVISION) == '0'
     assert json.loads(settings.pop(EXPIRY)) == {'gc_cursor': 0, 'gc_after': 0, 'gc_shard': 0}
-    assert settings.pop(mode_retention.HIGH_WATER) == '0'
-    assert json.loads(settings.pop(mode_retention.CHECKPOINT)) == {'enabled': 0, 'cursor': 0, 'next_scan_at': 0}
     assert json.loads(settings.pop(credit_retention.CHECKPOINT)) == {
         'enabled': 0, 'cursor': 0, 'completed': 0, 'next_scan_at': 0}
     for key in ('playlist_recipe_id_high_water', 'playlist_canvas_id_high_water',
@@ -65,7 +62,7 @@ def _assert_fresh_schema(conn):
     objects = dict(conn.execute('SELECT name,type FROM sqlite_schema'))
     retired = ('album_menu_controls', 'metadata_runtime_state', 'taste_mode_retention',
                'model_selection_heads', 'taste_mode_retired_payloads', 'content_full_checkpoint',
-               'group_preparation_state')
+               'group_preparation_state', 'mood_events', 'legacy_mode_payloads', 'taste_mode_offers')
     assert not set(retired).intersection(objects)
     expected = schema_definition._schema_contract(destination_schema.statements())
     for name, kind in (('accounts', 'table'), ('listening_days', 'view'), ('playlists_scope_insert', 'trigger')):
@@ -86,7 +83,7 @@ def _assert_fresh_schema(conn):
 
 
 def _cold_admission(path, reopening):
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     assert path.exists() == reopening
     with pytest.MonkeyPatch.context() as patch:

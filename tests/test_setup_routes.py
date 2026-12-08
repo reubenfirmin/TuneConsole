@@ -143,38 +143,19 @@ def test_setup_page_alpine_attr_well_formed(store):
 
 # --- streaming sync (background job + SSE) ---
 
-def test_saving_identity_definitions_does_not_clear_expired_session(monkeypatch):
-    from fastapi import FastAPI
-    from yt_playlist.controllers.accounts import Accounts
-    from yt_playlist.repos.accounts import AccountRepo
-    from yt_playlist.web.context import Ctx
-    from yt_playlist.web.jobs import SyncJobs
-    from yt_playlist.web.routes import setup
-
-    # This resource check owns definition saving and authentication state.
-    # Import execution has its own held-work/SQL owners.
-    monkeypatch.setattr(setup, 'HistoryImports',
-                        lambda ctx: Mock(spec_set=['run', 'status']))
-    iid = 1
-    repository = Mock(spec_set=AccountRepo)
-    repository.auth_expirations.return_value = {}
-    repository.flag_auth_expiration.return_value = {iid: 'Main'}
-    repository.get_accounts.return_value = [SimpleNamespace(id=iid)]
-    store = SimpleNamespace(settings=None, genres=None, album_notes=None,
-                            accounts=Accounts(repository, paused=lambda: False))
+def test_saving_identity_definitions_does_not_clear_expired_session(store):
+    iid = store.accounts.upsert_account('Main', None, True)
     rt = _FakeRuntime(store, configured=True)
-    ctx = Ctx(store, rt.clients, lambda: 1.0, Mock(), SyncJobs(), setup=rt)
-    ctx.flag_auth_expired(iid, 'Main')
-    app = FastAPI()
-    app.include_router(setup.build(ctx))
-    with TestClient(app) as c:
+    app = create_app(store, rt.clients, now_fn=lambda: 1.0, setup=rt, background_work=False)
+    ctx = app.state.ctx
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        ctx.flag_auth_expired(iid, 'Main')
         r = c.post("/setup", data={"label": ["main"],
                                    "brand_account_id": [""], "master": "0"}, follow_redirects=False)
     assert r.status_code == 303
     assert r.headers["location"].startswith("/setup?tab=identities&flash=")
     assert ctx.auth_expired == {iid: "Main"}
+    assert store.accounts.auth_expirations() == {iid: "Main"}
     assert rt.applied[0]['label'] == 'main'
-    repository.flag_auth_expiration.assert_called_once_with(iid, 'Main')
-    repository.clear_auth_expirations.assert_not_called()
 
 

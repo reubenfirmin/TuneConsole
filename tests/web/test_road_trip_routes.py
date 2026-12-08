@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from yt_playlist.controllers.road_trip_transitions import RoadTripFacts
-from yt_playlist.rec import road_trip as road_trip_rec
+from tests import road_trip_support as road_trip_rec
 from yt_playlist.rec import road_trip_candidates as candidates
 from yt_playlist.rec import scorecard
 from yt_playlist.rec.road_trip_state import ROW_FIELDS
@@ -27,9 +27,10 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, native_sql_calls,
     reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
-from yt_playlist.library import playlist_generated, recording_playlists
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
+from yt_playlist.library import recording_playlists
+from yt_playlist.library import generated_acquisition as playlist_generated
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
@@ -158,6 +159,8 @@ def test_draft_serving_and_generated_save_are_measured_without_counting_progress
     _stub_pools(monkeypatch, store)
     rid = _recipe(store)
     assert c.post(f"/road_trip/recipes/{rid}/build").status_code == 200
+    from tests.test_music_search import wait_for_projection
+    wait_for_projection(store.playback_feedback.pending, 0)
     draft = store.road_trip.get_road_trip_draft(rid)
     impressions, _ = store.rec_ledger.scorecard_inputs(999, 1001)
     rows = sorted((row for row in impressions if row['surface'] == 'road_trip'), key=lambda row: row['rank'])
@@ -175,6 +178,7 @@ def test_draft_serving_and_generated_save_are_measured_without_counting_progress
     assert scorecard.recommendation_scorecard(store, 999, 1001)["impressions"] == before
     response = c.post(f"/road_trip/draft/{rid}/save")
     assert response.status_code == 200 and "Couldn't save" not in response.text
+    wait_for_projection(store.playback_feedback.pending, 0)
     pid = int(store.road_trip.get_road_trip_recipe(rid)['last_playlist_id'].split(':')[1])
     assert [t['video_id'] for t in store.charts.playlist_tracks_detail(pid)] == [t['video_id'] for t in tracks]
     score = scorecard.recommendation_scorecard(store, 999, 1001)
@@ -312,7 +316,7 @@ def test_build_returns_your_half_immediately_then_fills_in_theirs(store, monkeyp
     assert "Adding their tracks" in r.text               # and the page says so, and polls
     assert "/progress" in r.text
 
-    from yt_playlist.library.update_composition import acquire_shutdown as acquire_restart_locks
+    from yt_playlist.composition.update_composition import acquire_shutdown as acquire_restart_locks
     ctx = c.app.state.ctx
     assert acquire_restart_locks(ctx)[0] is None
     assert "road_trip" in ctx.work.active
@@ -601,7 +605,7 @@ def test_library_genre_slider_counts_yours_and_blend_together(store, monkeypatch
     assert client.post(f'/road_trip/recipes/{rid}/build').status_code == 200
 
     for share, expected_notice in [('50', False), ('25', True)]:
-        response = client.post(f'/road_trip/draft/{rid}/tilt/v2', data={
+        response = client.post(f'/road_trip/draft/{rid}/tilt', data={
             'party': 'mine', 'axis': 'genre:Rock', 'share': share})
         assert response.status_code == 200
         draft = store.road_trip.get_road_trip_draft(rid)

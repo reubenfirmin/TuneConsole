@@ -4,7 +4,6 @@ import threading
 
 from tests.core.test_bridge import loop
 from tests.test_playlist_mirroring import MirrorClient, _playlist, _video, settle_mirror
-from tests.radio_session_support import poc, play
 from yt_playlist.core.bridge import Bridge
 from yt_playlist.core.worker_coordinator import URGENT, WorkerCoordinator
 from yt_playlist.integrations.youtube_music import YouTubeMusicIAO
@@ -68,36 +67,3 @@ def test_mirror_read_handoff_keeps_new_user_order(store, loop):
         bridge.disconnect()
         coordinator.shutdown()
         assert coordinator.join(2)
-
-
-def test_radio_monitor_hands_off_browser_wait_and_does_not_revive_stopped_session(poc, loop, monkeypatch):
-    controller, _, _, workers, _ = poc
-    controller.start()
-    play(controller, 'v2')
-    session = controller.session
-    bridge, frames = Bridge(), []
-    sent = threading.Event()
-
-    async def send(frame):
-        frames.append(frame)
-        sent.set()
-
-    bridge.connect(send, loop)
-    monkeypatch.setattr(controller.ctx.bridge, 'request_control_sync', bridge.request_control_sync)
-    turn = next(args[0] for args, options in workers if options['name'].startswith('radio-session-'))
-    turn()  # First scheduled turn yields its observation delay.
-    coordinator = controller.work.coordinator
-    coordinator.writer = controller.ctx.store
-    waiting = coordinator.submit(turn)
-    try:
-        assert sent.wait(2)
-        coordinator.submit(controller.stop, priority=URGENT).result(2)
-        assert session.stop.is_set() and not waiting.done()
-        previous = session.browser
-        bridge.resolve(frames[0]['id'], 200, json.dumps({'ok': True, 'player': {
-            'playlist_ytm_id': session.playlist, 'video_id': 'v3', 'paused': False}}))
-        waiting.result(2)
-        assert session.browser is previous and session.stopped_by_user
-        assert len(frames) == 1
-    finally:
-        bridge.disconnect()

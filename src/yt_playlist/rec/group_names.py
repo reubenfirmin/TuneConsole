@@ -223,6 +223,8 @@ def refreshed_live(evidence, memberships, definitions, *, metadata=None, reserve
     Existing identities and representative songs survive when still in their
     group. Only descriptions whose supported facts changed need a SQL write.
     """
+    if not definitions:
+        return {}
     metadata = metadata or {}
     recordings = [row.sound for row in evidence]
     grouped = defaultdict(list)

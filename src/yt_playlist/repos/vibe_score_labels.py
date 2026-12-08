@@ -1,5 +1,5 @@
 """Retired labels are cleanup work, never part of a score's identity."""
-from yt_playlist.core.schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 UNREFERENCED = '''NOT EXISTS (SELECT 1 FROM measurements WHERE model_version_id=label.id) AND
     NOT EXISTS (SELECT 1 FROM predictions WHERE policy_version_id=label.id) AND

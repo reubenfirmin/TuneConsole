@@ -11,7 +11,7 @@ from yt_playlist.core.native_metadata_policy import source_key
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
 from yt_playlist.util.matching import normalize
 from yt_playlist.util.song_versions import TITLE_QUALIFIER, song_family, song_title as _song_title
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 STATE = 'catalog_relationship_groom_v1'
@@ -321,7 +321,7 @@ def _work_subject(conn, recording):
     # General enrichment may retain a work suggestion from a more recent
     # recording lookup than its selected recording identifier. Investigate
     # that reference as a lead, corroborating it against each source as usual.
-    from yt_playlist.providers.musicbrainz import recording_id_from_reference
+    from yt_playlist.util.musicbrainz_ids import recording_id_from_reference
     for (evidence,) in conn.execute(f'''
         SELECT l.evidence FROM recording_relationships l
         WHERE l.recording_id=? AND l.kind='performance_of' AND l.source='musicbrainz'

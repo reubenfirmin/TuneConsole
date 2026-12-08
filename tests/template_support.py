@@ -22,7 +22,9 @@ def web_templates(*, directory='src/yt_playlist/web/templates'):
     templates.env.globals['player_tour_dismissed'] = lambda: True
     # Isolated templates have no catalog to resolve missing credits. Tests that
     # exercise navigation supply already projected identity links explicitly.
+    from yt_playlist.web.mix_scaffolding import mix_scaffold_swatches
     templates.env.globals['artist_links'] = lambda subject, album=False: subject.get('artist_links', [])
+    templates.env.globals['mix_scaffold_swatches'] = mix_scaffold_swatches
     return templates
 
 

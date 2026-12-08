@@ -6,12 +6,12 @@ from unittest.mock import Mock
 import pytest
 
 from tests.store_fixture_support import file_consumer_store  # noqa: F401
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.controllers.discovery_catalog import DiscoveryCatalog
 from yt_playlist.controllers.library_synchronization import _sync_history
 from yt_playlist.library.album_catalog import remember_album
-from yt_playlist.library.sync_composition import synchronization
+from yt_playlist.composition.sync_composition import synchronization
 from yt_playlist.rec import catalog_source_grooming, onboarding
 from yt_playlist.util.music_catalog import song, source_fields
 from tests.test_waterfall import FakeProv, _cfg, _run

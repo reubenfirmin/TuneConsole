@@ -3,7 +3,7 @@ import json
 import uuid
 
 from yt_playlist.core.album_description_files import MAX_BYTES
-from yt_playlist.rec import paid_description_policy as policy
+from yt_playlist.core import paid_description_policy as policy
 
 
 class AlbumDescriptions:

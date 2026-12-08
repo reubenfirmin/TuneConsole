@@ -1,5 +1,5 @@
 """Local fingerprint lookup through the standard TuneConsole credential sources."""
-from yt_playlist.controllers.access_configuration import AccessConfiguration
+from yt_playlist.providers.access_configuration import AccessConfiguration
 from yt_playlist.integrations.acoustid import AcoustIDIAO
 
 

@@ -143,6 +143,9 @@ class RecommendationQuery:
     def track_audio_features(self):
         return self.repository.track_audio_features()
 
+    def audio_feature_keys(self, keys):
+        return self.repository.audio_feature_keys(keys)
+
     def tracks_by_keys(self, keys, **options):
         return self._credited(self.repository.tracks_by_keys(keys, **options))
 
@@ -164,3 +167,9 @@ class RecommendationQuery:
 
     def playlist_track_genres(self, playlist_id):
         return self.repository.playlist_track_genres(playlist_id)
+
+    def genres_for(self, keys):
+        return self.repository.genres_for(keys)
+
+    def years_for(self, keys):
+        return self.repository.years_for(keys)

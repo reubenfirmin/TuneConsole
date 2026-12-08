@@ -2,8 +2,8 @@
 import json
 import pytest
 
-from yt_playlist.core import playback_feedback
-from yt_playlist.library import player_events
+from yt_playlist.composition import playback_feedback
+from tests import player_event_support as player_events
 from yt_playlist.util.matching import identity_key
 
 

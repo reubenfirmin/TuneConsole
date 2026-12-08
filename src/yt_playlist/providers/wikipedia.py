@@ -109,7 +109,7 @@ def _fetch_summary(kind, display, artist_genres):
     """Return a summary or confirmed miss; raise LookupUnavailable on retryable failures.
 
     Story lookups pass recent recording genres to resolve same-name articles."""
-    from yt_playlist.controllers.wikipedia_acquisition import summary
+    from yt_playlist.providers.wikipedia_acquisition import summary
     from types import SimpleNamespace
     policy = SimpleNamespace(matches_subject=matches_subject, project_summary=project_summary)
     select = None if artist_genres is None else lambda candidates, ambiguous: _select_artist_summary(
@@ -169,7 +169,7 @@ def _fetch_artwork(display):
     Require a matching musician article and original file identity; unrelated
     people, disambiguation pages and unattributed files cannot become scenery.
     """
-    from yt_playlist.controllers.wikipedia_acquisition import artwork
+    from yt_playlist.providers.wikipedia_acquisition import artwork
     from types import SimpleNamespace
     policy = SimpleNamespace(matches_subject=matches_subject, artwork_filename=artwork_filename,
                              project_artwork=project_artwork)

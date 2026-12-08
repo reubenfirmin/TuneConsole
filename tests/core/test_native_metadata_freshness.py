@@ -7,12 +7,12 @@ import pytest
 
 from tests.core.test_metadata_runtime import entry, runtime_store
 from tests.test_audio_vibes import sample
-from yt_playlist.core import metadata_runtime_files as files
+from yt_playlist.repos import metadata_runtime_files as files
 from yt_playlist.core import native_metadata_policy
 from yt_playlist.repos import metadata_native
 from yt_playlist.repos import content_work
 from yt_playlist.repos.metadata_observations import MetadataObservation
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def observation(value=.8, **changes):
@@ -42,12 +42,12 @@ def test_vibe_capture_guards_source_file_without_blocking_its_own_provenance(run
         facts = snapshot.store.vibe_predictions.repository.input_facts(['song|artist'])
         assert facts['song|artist']['sources']['video']['sources'][0]['file']
         store.vibe_predictions.repository.reserve_provenance([{'digest': bytes(32), 'size': 1}])
-        assert snapshot.publish(lambda: None)
+        assert snapshot.publish(lambda: None, validate_inputs=True)
 
     with store.read_snapshot() as snapshot:
         snapshot.store.vibe_predictions.repository.input_facts(['song|artist'])
         record(store, track, [observation(.1)], 'second', 20)
-        assert not snapshot.publish(lambda: pytest.fail('Published stale source file'))
+        assert not snapshot.publish(lambda: pytest.fail('Published stale source file'), validate_inputs=True)
 
 
 def test_newer_identical_delivery_blocks_older_changes_and_changed_replay(runtime_store):
@@ -200,7 +200,7 @@ def test_a_reader_consuming_the_delivery_token_still_guards_it(runtime_store):
                                               (source(),)).fetchone()
         assert row[0] == 'first'
         record(store, track, [observation()], 'newest', 30)
-        assert not snapshot.publish(lambda: pytest.fail('Published stale delivery bookkeeping'))
+        assert not snapshot.publish(lambda: pytest.fail('Published stale delivery bookkeeping'), validate_inputs=True)
 
 
 @pytest.mark.parametrize('change', [dict(provider='other'), dict(scope='artist'), dict(entity_id='other-id')])

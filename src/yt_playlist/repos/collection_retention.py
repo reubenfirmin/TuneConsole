@@ -9,7 +9,7 @@ from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.collection_owners import OWNERS, OWNER_KEYS, PLAYLIST_DOCUMENTS, TASTE_CONTROLS
 from yt_playlist.repos.collection_recovery_epoch import revision
 from .base import Repo, synchronized
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 FILE_OWNERS = (
@@ -78,7 +78,6 @@ class OwnershipScan:
 
 
 class CollectionRetentionRepo(Repo):
-    @synchronized
     def active(self):
         return not self._store.activity_paused
 

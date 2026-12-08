@@ -24,10 +24,7 @@ function generationReturnKey(id, pathname, tuning) {
 function generationRetainedReturn(node) {
   const tuning = generationTuning(node);
   const retained = JSON.parse(sessionStorage.getItem(generationReturnKey(node.id, location.pathname, tuning)));
-  if (generationHasTracks(retained)) return retained;
-  if (!tuning) return null;
-  const earlier = JSON.parse(sessionStorage.getItem(generationReturnKey(node.id, location.pathname)));
-  return generationHasTracks(earlier) && generationSelectionKey(earlier.id, earlier.tracks) === generationKey(node) ? earlier : null;
+  return generationHasTracks(retained) ? retained : null;
 }
 
 function generationHasTracks(context) {
@@ -86,9 +83,13 @@ function genReturnToMix(id, context = null, focus = true) {
         } else tile.classList.add('no-art');
         return tile;
       }));
-      try { sessionStorage.setItem(generationKey(node), 'uncertain'); } catch (_) {}
+      const key = generationKey(node);
+      try { sessionStorage.setItem(key, 'uncertain'); } catch (_) {}
       generationRestoredCards.set(node, context);
-      generationFailure({node, context, uncertain: true});
+      const record = {node, key, context, token: crypto.randomUUID(), sent: true, uncertain: true};
+      generationWindows.set(node.id, record);
+      if (!context.launchId) generationRecover(record);
+      else generationFailure(record);
       if (focus) node.scrollIntoView({block: 'center', behavior: 'smooth'});
       return true;
     }
@@ -138,7 +139,10 @@ function genReturnToMix(id, context = null, focus = true) {
     node.querySelectorAll('.gen-refresh').forEach(button => { button.disabled = true; });
     // These are the attempted choices, not a newly sampled preview. Keep its
     // existing unresolved-create guard and provide direct song playback.
-    generationFailure({node, context, uncertain:true});
+    const record = {node, key: generationKey(node), context, token: crypto.randomUUID(), sent: true, uncertain: true};
+    generationWindows.set(node.id, record);
+    if (!context.launchId) generationRecover(record);
+    else generationFailure(record);
     generationRestoredCards.set(node, context);
   }
   if (!focus) return true;
@@ -148,18 +152,55 @@ function genReturnToMix(id, context = null, focus = true) {
   return true;
 }
 
+function generationClearNodeStorage(node) {
+  if (!node?.id) return;
+  try {
+    const prefix = 'tc-generation:' + node.id + ':';
+    const lane = 'tc-mix-return:' + location.pathname + '#' + node.id;
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith(prefix) || key === lane || key.startsWith(lane + ':')) sessionStorage.removeItem(key);
+    }
+    const target = JSON.parse(sessionStorage.getItem('tc-mix-return'));
+    if (target?.id === node.id && new URL(target.returnUrl, location.origin).pathname === location.pathname) {
+      sessionStorage.removeItem('tc-mix-return');
+    }
+  } catch (_) {}
+}
+
+function generationEnableControls(node) {
+  if (!node?.isConnected) return;
+  const hasTracks = !!node.querySelector('.gen-play, [hx-post="/home/generate"]');
+  node.querySelectorAll('[hx-post="/home/generate"], .gen-refresh, .gen-rm').forEach(button => {
+    button.disabled = false;
+  });
+  if (hasTracks) {
+    node.querySelectorAll('.gen-poster').forEach(button => { button.disabled = false; });
+  }
+}
+
 function generationRestoreReturn() {
   try {
     let target = JSON.parse(sessionStorage.getItem('tc-mix-return'));
     if (target && new URL(target.returnUrl, location.origin).pathname !== location.pathname) target = null;
     if (target?.tracks) {
-      if (target.explicitReturn) genReturnToMix(target.id, target);
+      if (target.saved || target.playlist_url || target.device_url) {
+        sessionStorage.removeItem('tc-mix-return');
+        target = null;
+      } else if (target.explicitReturn) genReturnToMix(target.id, target);
       else generationRememberReturn(target, true);
     }
     document.querySelectorAll('.gen-card[id], .starter-mix[id], .artist-first-set[id], .rt-draft[id]').forEach(node => {
       if (generationRestoredCards.has(node)) return;
       const context = generationRetainedReturn(node);
-      if (context) genReturnToMix(node.id, context, !generationReturnRestored && target?.id === node.id
+      if (!context) return;
+      // An already-saved mix completed its navigation; returning to Home must
+      // clear its stale marker instead of locking the card disabled.
+      if (context.saved || context.playlist_url || context.device_url) {
+        generationClearNodeStorage(node);
+        generationEnableControls(node);
+        return;
+      }
+      genReturnToMix(node.id, context, !generationReturnRestored && target?.id === node.id
         && (target.tuning || '') === (context.tuning || ''));
     });
   } catch (_) {}
@@ -167,6 +208,21 @@ function generationRestoreReturn() {
 document.addEventListener('DOMContentLoaded', generationRestoreReturn);
 // SPA swaps settle before Alpine initializes the new board's focus scope.
 document.addEventListener('htmx:afterSettle', () => Alpine.nextTick(generationRestoreReturn));
+// Browser Back (bfcache) can restore a Home snapshot whose Play button was
+// disabled by hx-disabled-elt="this" right before window.location.assign().
+window.addEventListener('pageshow', event => {
+  if (!event.persisted) return;
+  document.querySelectorAll('.gen-card[id], .starter-mix[id], .artist-first-set[id], .rt-draft[id]').forEach(node => {
+    const active = generationWindows.get(node.id);
+    if (active?.navigating) {
+      genComplete(active.token);
+      return;
+    }
+    if (!node.dataset.generationPending) generationEnableControls(node);
+  });
+  generationRestoreReturn();
+  generationRestoreUnresolved();
+});
 
 function generationContext(node) {
   const payload = node.querySelector('.gen-card-body');
@@ -279,18 +335,20 @@ function generationFailure(record) {
   // A late failure belongs to the attempted selection even if the card has changed.
   if (generationOwnsCard(record)) {
     generationSettled(record.node);
-    if (record.context.launchId) record.context = generationRememberReturn(record.context);
-    if (!record.context.saved && !record.context.playlist_url && !record.context.device_url) {
-      record.node.querySelector('[data-generation-error]')?.remove();
+    if (record.context.saved || record.context.playlist_url || record.context.device_url) {
+      generationRecover(record);
+      return;
     }
+    if (record.context.launchId) record.context = generationRememberReturn(record.context);
+    record.node.querySelector('[data-generation-error]')?.remove();
     record.node.querySelectorAll('[hx-post="/home/generate"], .gen-poster, .gen-refresh, .gen-rm').forEach(button => {
       button.disabled = true;
     });
     if (record.context.launchId) {
-      if (record.token === record.context.launchId && !record.checkedReceipt &&
-          !record.context.saved && !record.context.playlist_url && !record.context.device_url) generationCheckReceipt(record);
+      if (!record.checkedReceipt) generationCheckReceipt(record);
       return;
     }
+    generationRecover(record);
   }
 }
 
@@ -299,18 +357,10 @@ function generationFailure(record) {
 function generationRecover(record) {
   const node = record.node;
   genComplete(record.token);
-  try {
-    const prefix = 'tc-generation:' + node.id + ':';
-    const lane = 'tc-mix-return:' + location.pathname + '#' + node.id;
-    for (const key of Object.keys(sessionStorage)) {
-      if (key.startsWith(prefix) || key === lane || key.startsWith(lane + ':')) sessionStorage.removeItem(key);
-    }
-  } catch (_) {}
+  generationClearNodeStorage(node);
   generationRestoredCards.delete(node);
   node.querySelector('[data-generation-error]')?.remove();
-  node.querySelectorAll('[hx-post="/home/generate"], .gen-poster, .gen-refresh, .gen-rm').forEach(button => {
-    button.disabled = false;
-  });
+  generationEnableControls(node);
 }
 
 async function generationCheckReceipt(record) {
@@ -318,10 +368,15 @@ async function generationCheckReceipt(record) {
   record.checkedReceipt = record.checkingReceipt = true;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
+  let retryableError = false;
   try {
     const response = await fetch('/home/generate/reconcile', {method: 'POST', signal: controller.signal,
       body: new URLSearchParams({launch_id: record.context.launchId})});
-    const receipt = response.ok && await response.json();
+    if (!response.ok) {
+      retryableError = true;
+      return;
+    }
+    const receipt = await response.json();
     if (receipt === null && generationOwnsCard(record) && !record.context.saved &&
         !record.context.playlist_url && !record.context.device_url) {
       // The server has no save for this launch, so nothing was written: the
@@ -347,16 +402,32 @@ async function generationCheckReceipt(record) {
         document.dispatchEvent(new CustomEvent('generated-playlist-saved', {detail: {launch_id: record.token}}));
         window.location.assign(receipt.playlist_url);
       }
+    } else {
+      generationRecover(record);
     }
-  } catch (error) { console.debug('saved mix receipt check deferred', error); }
-  finally {
+  } catch (error) {
+    retryableError = true;
+    console.debug('saved mix receipt check deferred', error);
+  } finally {
     clearTimeout(timer);
     record.checkingReceipt = false;
+    if (retryableError && generationOwnsCard(record) && generationWindows.get(record.node.id) === record) {
+      record.reconcileErrors = (record.reconcileErrors || 0) + 1;
+      if (record.reconcileErrors < 3) {
+        record.checkedReceipt = false;
+        setTimeout(() => generationCheckReceipt(record), 1000 * record.reconcileErrors);
+      } else {
+        // Never trap the Mix Tape play button disabled indefinitely when
+        // receipt reconciliation cannot reach the server.
+        generationRecover(record);
+      }
+      return;
+    }
     if (record.waitingSave && generationOwnsCard(record)) {
       if (Date.now() < record.saveDeadline) setTimeout(() => generationCheckReceipt(record), 700);
       else {
         const destination = record.context.playlist_url;
-        genComplete(record.token);
+        generationRecover(record);
         if (destination) window.location.assign(destination);
       }
     }
@@ -555,7 +626,10 @@ document.addEventListener('htmx:afterRequest', event => {
     clearTimeout(record.timer);
     generationFailure(record);
     // HTMX restores disabled elements after dispatching its lifecycle events.
-    setTimeout(() => generationFailure(record), 0);
+    // Only re-apply if the record is still active and has not already recovered.
+    setTimeout(() => {
+      if (generationWindows.get(record.node.id) === record) generationFailure(record);
+    }, 0);
   }
 });
 
@@ -569,6 +643,7 @@ function genComplete(token, uncertain = false) {
       generationRememberReturn(record.context, true);
       generationRestoredCards.set(record.node, record.context);
     } else {
+      generationEnableControls(record.node);
       try { sessionStorage.removeItem(record.key); } catch (_) {}
       try {
         const pathname = new URL(record.context.returnUrl, location.origin).pathname;

@@ -4,17 +4,17 @@ from pydantic import BaseModel, Field
 
 from yt_playlist.core.activity import work_budget
 from yt_playlist.core.db_reads import READ_SECONDS
-from yt_playlist.rec import access, album_tuning, home_prepared, into_recently
+from yt_playlist.rec import access, album_tuning, home_prepared, story_rules
 from yt_playlist.web.context import request_form
 from yt_playlist.web.commands import journal_endpoint
 from yt_playlist.web.routes.home_access import guard, state as growth_state
 from yt_playlist.controllers.album_menu import familiarity as _familiarity
-from yt_playlist.library.home_album_composition import album_menu
-from yt_playlist.library.home_query_composition import navigation, panel_access
+from yt_playlist.composition.home_album_composition import album_menu
+from yt_playlist.composition.home_query_composition import navigation, panel_access
 
 
 class StoryImpressions(BaseModel):
-    subjects: list[str] = Field(max_length=into_recently.MAX_STORIES)
+    subjects: list[str] = Field(max_length=story_rules.MAX_STORIES)
 
 
 class ChoiceResponse(BaseModel):
@@ -61,14 +61,6 @@ def build(ctx, views):
         return templates.TemplateResponse(request, "_partials/album_choices.html",
                                           album_context(ctx, views, now_fn()))
 
-    def rotate_album_choices(previous=''):
-        menu.rotate(now_fn(), previous)
-
-    @router.post("/home/album-choices/refresh", dependencies=[Depends(guard(ctx, 'album-choices'))])
-    def refresh_album_choices(request: Request, form=Depends(request_form)):
-        rotate_album_choices(form.get('opportunity_id', ''))
-        return home_album_choices(request)
-
     @router.post('/home/album-choices/tune', dependencies=[Depends(guard(ctx, 'album-choices'))])
     def tune_album_choices(request: Request, form=Depends(request_form)):
         try:
@@ -111,12 +103,6 @@ def build(ctx, views):
     def home_discovery(request: Request):
         return templates.TemplateResponse(request, "_partials/home_discovery.html",
                                           views.discovery_context(now_fn()))
-
-    @router.get('/home/revisit', dependencies=[Depends(guard(ctx, 'rediscover'))])
-    def home_revisit(request: Request):
-        now = now_fn()
-        return templates.TemplateResponse(request, '_partials/rediscover.html',
-            home_prepared.revisit(store, now))
 
     @router.get("/home/discover", dependencies=[Depends(guard(ctx, 'discover'))])
     def home_discover(request: Request):

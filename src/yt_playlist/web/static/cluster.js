@@ -12,15 +12,15 @@
 // node objects. State set through the reactive proxy (prune/boost) shares storage with the raw object.
 function rawColl(o) { try { Object.defineProperty(o, '__v_skip', { value: true }); } catch (e) {} return o; }
 
-function clusterCanvas(familyLabels = {}) {
+function clusterCanvas(familyLabels = {}, {draft = false} = {}) {
   // force-graph centers the graph at the ORIGIN (0,0) — there is no fixed "world" like the old DOM
   // canvas had. The central node is pinned at CENTER, so CENTER must be 0; pinning it at WORLD/2 (the
   // old value) stranded it ~5000px from its own cluster, forcing zoom-to-fit to zoom way out (tiny cards).
   const CENTER = 0;
   const LINK_D = 215, NODE_R = 128;          // spoke length; collision radius
   const {CARD_W, CARD_H, CEN_W} = ClusterGeometry;
-  const renderer = createClusterRenderer();
-  const canvasStorage = ClusterCanvases.open(localStorage);
+  const renderer = draft ? null : createClusterRenderer();
+  const canvasStorage = draft ? null : ClusterCanvases.open(localStorage);
   return {
     nodes: [], nextId: 1, rootId: null,
     query: '', results: [], seedSel: -1, genreSel: -1,
@@ -100,7 +100,6 @@ function clusterCanvas(familyLabels = {}) {
 
       const params = new URLSearchParams(location.search);
       const from = params.get('from'), seed = params.get('seed');
-      canvasStorage.migrate();              // fold any single legacy canvas into the multi-canvas set
       this._refreshSwitcher();
       if (from) {
         history.replaceState(null, '', location.pathname);
@@ -525,7 +524,9 @@ function clusterCanvas(familyLabels = {}) {
       // Refine an isolated draft. Its intermediate feeds/writes never reach the live graph or
       // localStorage, including when a later parent's request fails after earlier ones succeeded.
       try {
-        const draft = Object.assign(clusterCanvas(familyLabels), JSON.parse(JSON.stringify(this._stateBlob())),
+        const draft = Object.assign(
+          clusterCanvas(familyLabels, {draft: true}),
+          JSON.parse(JSON.stringify(this._stateBlob())),
           {_subHueN: this._subHueN, exhaustedIds: [...this.exhaustedIds]});
         draft._feed = () => draft._recomputeTopology();
         draft.persist = () => {};

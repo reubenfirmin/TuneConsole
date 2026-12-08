@@ -5,7 +5,7 @@ import pytest
 
 from tests.test_youtube_release_year import known_source, supplied_year, RELEASE, VIDEO
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.mark.parametrize('interrupted', [False, True])

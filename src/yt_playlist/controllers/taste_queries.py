@@ -15,10 +15,10 @@ class TasteQueries:
     PANELS = frozenset({'overview', 'groups', 'profile', 'vibes', 'generated', 'learning', 'patterns', 'health',
                         'feedback', 'settings'})
 
-    def __init__(self, model, tracks, discovery, proposals, modes, evidence, history, settings,
+    def __init__(self, model, tracks, discovery, proposals, evidence, history, settings,
                  *, coverage, readings, parameter, breadth, ranked, tuning):
         self.model, self.tracks, self.discovery, self.proposals = model, tracks, discovery, proposals
-        self.modes, self.evidence, self.history, self.settings = modes, evidence, history, settings
+        self.evidence, self.history, self.settings = evidence, history, settings
         self.readings, self.parameter, self.breadth = readings, parameter, breadth
         self.ranked, self.tuning = ranked, tuning
         self.coverage = coverage
@@ -115,8 +115,7 @@ class TasteQueries:
                 'served': self.readings.scorecard(now - 30 * 86400, now)}
 
     def selection(self, now, *, limit=6):
-        return {'selection': self.readings.selection(now, limit=limit),
-                'autotune_result': self.readings.autotune()}
+        return {'selection': self.readings.selection(now, limit=limit)}
 
     def vibe_fit(self):
         return self.readings.vibe_training()
@@ -134,13 +133,7 @@ class TasteQueries:
         if panel == 'groups':
             return self.grouping()
         if panel == 'profile':
-            modes = []
-            if not self.readings.groups_published():
-                rows = self.modes.list_modes(active_only=True)
-                metadata = self.tracks.tracks_by_keys([key for mode in rows for key in mode['rep_keys']])
-                modes = [{'label': row['label'], 'size': row['size'], 'fresh': now - row['first_seen'] < 2 * 86400,
-                          'tracks': [metadata[key] for key in row['rep_keys'] if key in metadata]} for row in rows]
-            return {'viz': self.readings.transparency(now), 'modes': modes,
+            return {'viz': self.readings.transparency(now), 'modes': [],
                     'liked_landscape': self.readings.liked_landscape(now),
                     'eclecticism': self.readings.eclecticism(now)}
         if panel == 'vibes':

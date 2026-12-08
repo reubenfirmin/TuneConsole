@@ -18,6 +18,7 @@ from tests.browser.test_extension_lifecycle_browser import installed_bridge, _mu
 from tests.live_server import LiveServer
 from tests.metadata_provenance_support import provider_result
 from yt_playlist.integrations.acoustid import FingerprintMatch
+from yt_playlist.composition import mode_composition
 from yt_playlist.library import local_identification, local_music
 from yt_playlist.providers import acoustid, coverart, musicbrainz
 from yt_playlist.web.app import create_app
@@ -39,7 +40,7 @@ def audio_fixture(seconds, *, silent=False):
 @pytest.mark.parametrize('feature', ['mix-tape', 'radio'])
 def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, monkeypatch, page, pytestconfig, feature):
     from tests.home_fixture_support import returning_listener
-    from yt_playlist.rec import mode_surfaces
+    from yt_playlist.rec import mode_inputs as mode_surfaces
     from yt_playlist.repos import recording_selection
 
     music = tmp_path / 'music'
@@ -165,7 +166,7 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
                 page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'ordinary-recording-radio.png')
                 assert len(page.context.pages) == 1 and not store.accounts.get_accounts()
                 return
-            assert mode_surfaces.prepare_bundles(store, 2200) is not None
+            assert mode_composition.prepare_bundles(store, 2200) is not None
             page.goto(f'{base}/?panel=directions')
             card = page.locator('#gen-explore')
             selected = card.locator('[data-tracks]').evaluate('card => JSON.parse(card.dataset.tracks)')
@@ -1539,7 +1540,7 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
     def video_sample():
         return {'video_id': remote[-1], 'playback_id': playback['id'],
                 'title': 'First YouTube', 'artist': 'Artist',
-                'paused': False, 'position': 0.1, 'output_ready': True} if remote else None
+                'paused': False, 'position': 0.1, 'output_ready': True, 'snapshot_age': 0} if remote else None
 
     def video_state(route):
         route.fulfill(json={'connected': True, 'seen_at': monotonic(), 'playing': video_sample()})
@@ -1834,6 +1835,17 @@ def test_existing_dock_controls_continue_mixed_playback_after_navigation(mixed_a
         remote['id'] = None
         route.fulfill(json={'ok': True})
 
+    remote_titles = {'video-a': 'First YouTube', 'video-b': 'Second YouTube'}
+
+    def bridge_status(route):
+        video = remote['id']
+        playing = ({'video_id': video, 'playback_id': remote['playback_id'],
+                    'title': remote_titles.get(video, video), 'artist': 'Artist',
+                    'paused': False, 'position': 0.1, 'output_ready': True, 'snapshot_age': 0}
+                   if video and video != 'before-local' else None)
+        route.fulfill(json={'connected': True, 'now_playing': playing})
+
+    page.route('**/bridge/status', bridge_status)
     page.route('**/bridge/track-end', extension_state)
     page.route(f'{base}/play', start_youtube)
     page.route('**/home/tv/takeover', stop_youtube)
@@ -1950,7 +1962,7 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
     page.goto(base + created.json()['href'])
     expect(page.get_by_role('heading', name='Mixed extension test', exact=True)).to_be_visible()
     dock = page.locator('.global-now-playing')
-    page.locator('.pl-play').first.click()
+    page.locator('#playlist-track-body .pl-play').first.click()
     expect(dock.locator('.hs-now-title')).to_have_text('A Local')
     page.wait_for_function('document.querySelector("audio")?.paused === false')
     assert remote.locator('video').evaluate('(video) => video.paused')

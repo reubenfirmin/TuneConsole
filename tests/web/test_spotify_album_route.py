@@ -36,6 +36,7 @@ def album_import_routes(monkeypatch, without_metadata_providers, home_page_bytec
     from yt_playlist.web import app as webapp
 
     install_routes(monkeypatch, 'setup')
+    monkeypatch.setattr('yt_playlist.providers.musicbrainz.linked_releases', lambda url: [])
     templates = webapp.Jinja2Templates
 
     def compiled_templates(*args, **kwargs):

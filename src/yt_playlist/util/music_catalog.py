@@ -5,6 +5,11 @@ from yt_playlist.util.duration import parse_duration
 
 VIDEO_ID = re.compile(r'[A-Za-z0-9_-]{3,150}\Z')
 ARTIST_ID = re.compile(r'UC[A-Za-z0-9_-]{6,98}\Z')
+OWNED_RELEASE_PREFIX = "FEmusic_library_privately_owned_release_detail"
+
+
+def is_owned_youtube_album(browse_id: str | None) -> bool:
+    return (browse_id or "").startswith(OWNED_RELEASE_PREFIX)
 
 # Stable across sources and query types: creator, recording, release, collection.
 # Missing sections simply disappear without changing the remaining order.

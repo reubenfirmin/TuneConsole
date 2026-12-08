@@ -12,7 +12,7 @@ from yt_playlist.repos import album_playback_context
 from yt_playlist.repos import album_catalog as albums, album_tracklists
 from yt_playlist.core.migrations import registry
 from yt_playlist.core.migrations.runner import validate_version
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 OLD = 'MPREb_KUo26z3y6bY'

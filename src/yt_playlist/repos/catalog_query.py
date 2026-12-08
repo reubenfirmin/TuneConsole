@@ -27,28 +27,20 @@ def playable_source_sql(alias='s'):
             f"OR (NULLIF(trim({alias}.video_id),'') IS NOT NULL AND {alias}.effective_available IS NOT 0))")
 
 
-def library_recordings_sql(recordings_sql='SELECT id,identity_key FROM recordings', *, include_listening=True,
-                           installed_redirect_table=False):
+def library_recordings_sql(recordings_sql='SELECT id,identity_key FROM recordings', *, include_listening=True):
     """One row per recording, optionally restricted to a caller's recording set."""
-    listens = ('OR EXISTS (SELECT 1 FROM eligible_listening_evidence l WHERE l.recording_id=r.id)'
-               if include_listening else '')
-    retired = ('SELECT 1 FROM recording_redirects d WHERE d.retired_id=r.id' if installed_redirect_table else
-               'SELECT 1 FROM recordings d WHERE d.id=r.id AND d.redirect_recording_id IS NOT NULL')
-    return f'''
-        WITH collection_albums AS MATERIALIZED ({COLLECTION_ALBUMS_SQL})
-        SELECT r.id recording_id,r.identity_key
-        FROM ({recordings_sql}) r
-        WHERE NOT EXISTS ({retired})
-          AND (
-            EXISTS (SELECT 1 FROM track_sources e WHERE e.recording_id=r.id AND e.library_origin IS NOT NULL)
-            {listens}
-            OR EXISTS (
-                SELECT 1 FROM album_track_occurrences o
-                JOIN albums a ON a.current_tracklist_id=o.tracklist_id
-                JOIN collection_albums c ON c.album_id=a.id
-                WHERE o.recording_id=r.id)
-          )
-    '''
+    flags = ('(d.has_saved_source OR d.has_eligible_listen OR d.in_collection_album)'
+             if include_listening else '(d.has_saved_source OR d.in_collection_album)')
+    if recordings_sql == 'SELECT id,identity_key FROM recordings':
+        return (
+            'SELECT d.id recording_id,d.identity_key FROM recordings d '
+            f'WHERE d.redirect_recording_id IS NULL AND {flags}'
+        )
+    return (
+        f'SELECT r.id recording_id,r.identity_key FROM ({recordings_sql}) r '
+        'JOIN recordings d ON d.id=r.id '
+        f'WHERE d.redirect_recording_id IS NULL AND {flags}'
+    )
 
 
 def library_tracks_sql(recordings_sql='SELECT id,identity_key FROM recordings', *, include_listening=True):
@@ -59,16 +51,21 @@ def library_tracks_sql(recordings_sql='SELECT id,identity_key FROM recordings', 
 
 
 def enrichment_recordings_sql(recordings_sql='SELECT id,identity_key FROM recordings'):
-    return f'''
-        WITH requested AS ({recordings_sql}),
-        library AS MATERIALIZED ({library_recordings_sql('SELECT id,identity_key FROM requested')})
-        SELECT r.id AS recording_id,r.identity_key,l.recording_id IS NOT NULL in_library,
-               d.discovery_entry_id IS NOT NULL in_discovery
-        FROM requested r LEFT JOIN library l ON l.recording_id=r.id
-        JOIN recordings d ON d.id=r.id
-        WHERE (l.recording_id IS NOT NULL OR d.discovery_entry_id IS NOT NULL)
-          AND d.redirect_recording_id IS NULL
-    '''
+    in_lib = '(d.has_saved_source OR d.has_eligible_listen OR d.in_collection_album)'
+    if recordings_sql == 'SELECT id,identity_key FROM recordings':
+        return (
+            f'SELECT d.id AS recording_id,d.identity_key,{in_lib} in_library,'
+            'd.discovery_entry_id IS NOT NULL in_discovery '
+            'FROM recordings d '
+            f'WHERE d.redirect_recording_id IS NULL AND ({in_lib} OR d.discovery_entry_id IS NOT NULL)'
+        )
+    return (
+        f'WITH requested AS ({recordings_sql}) '
+        f'SELECT r.id AS recording_id,r.identity_key,{in_lib} in_library,'
+        'd.discovery_entry_id IS NOT NULL in_discovery '
+        'FROM requested r JOIN recordings d ON d.id=r.id '
+        f'WHERE d.redirect_recording_id IS NULL AND ({in_lib} OR d.discovery_entry_id IS NOT NULL)'
+    )
 
 
 def enrichment_tracks_sql(recordings_sql='SELECT id,identity_key FROM recordings', *, scope_sql=None):

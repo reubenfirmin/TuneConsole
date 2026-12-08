@@ -9,7 +9,7 @@ from tests.browser_fixtures import _free_port
 from tests.conftest import FakeClient
 from tests.live_server import LiveServer
 from yt_playlist.core.onboarding_progress import MAIN_PATH
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.web.app import create_app
 
 

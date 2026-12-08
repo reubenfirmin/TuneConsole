@@ -9,7 +9,9 @@ account is the one thing every install shares, so the marker lives there and syn
 import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.library import playlist_generated, sync, playlist_metadata
+from yt_playlist.library import playlist_metadata
+from yt_playlist.library import generated_acquisition as playlist_generated
+from tests import sync_support as sync
 from yt_playlist.repos.base import GENERATED_GROUP
 from tests.conftest import FakeClient, _track
 

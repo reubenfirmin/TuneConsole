@@ -41,8 +41,8 @@ def test_history_batch_reconciles_once_with_one_exact_lookup_per_scope(store, mo
     finally:
         store.conn.set_trace_callback(None)
     assert added == 0
-    assert len(calls) == 1
-    assert len(calls[0]['observations']) == size
+    assert len(calls) == (size + 127) // 128
+    assert sum(len(call['observations']) for call in calls) == size
     lookups = [statement for statement in sql if statement.startswith('SELECT pe.played_at,c.day')]
     assert len(lookups) == size
     assert all('pe.played_at>=' in statement and 'pe.played_at<' in statement for statement in lookups)

@@ -7,7 +7,6 @@ from playwright.sync_api import expect
 
 from tests.group_support import library
 from tests.recommendation_support import seed_publication_subjects
-from tests.test_mode_profiles import _groups
 from yt_playlist.rec import embedding_vectors as embed
 from yt_playlist.rec import choice_evidence
 
@@ -142,8 +141,10 @@ def test_library_group_chart_keeps_all_groups_visible(store, monkeypatch, reques
     segments = chart.locator('.layer-ribbon .seg')
     expect(segments).to_have_count(359)
     assert segments.last.get_attribute('aria-label').startswith('Area 359, 0.')
+    expect(chart.locator('.layer-ribbon')).to_be_visible()
     ribbon = chart.locator('.layer-ribbon').bounding_box()
     last = segments.last.bounding_box()
+    assert ribbon is not None and last is not None
     assert last['width'] > 0
     assert last['x'] + last['width'] <= ribbon['x'] + ribbon['width'] + 1
     chart.screenshot(path=str(Path(request.config.getoption('output')) / f'music-groups-all-{width}.png'))
@@ -173,6 +174,9 @@ def test_choice_totals_survive_a_changed_group_publication(store, request, page)
     choice_evidence.respond(store, switch, 'choice', now + 4, option_id='jazz')
     choice_evidence.respond(store, switch, 'start', now + 5, option_id='jazz',
                             details={'video_id': 'next-song'})
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store):
+        pass
     choice_evidence.compile_report(store, now + 6)
     state = store.rec_proposals.get_proposals('group_choice_bandit')
     assert state['picked'] == 3
@@ -225,6 +229,9 @@ def test_repeated_stream_transitions_show_distinct_frequencies(store, request, p
         ], -100 + index * 2, context={}, episode_id=f'radio-{index}',
             opportunity_id=f'switch-{index}')
         choice_evidence.respond(store, opportunity, 'choice', -99 + index * 2, option_id='chosen')
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store):
+        pass
     assert [row['count'] for row in choice_evidence.compile_report(store, 1)['patterns']['radio']['transitions']] == [3, 2, 1]
 
     live_app = request.getfixturevalue('live_app')
@@ -259,6 +266,9 @@ def test_stream_genre_choices_show_recurring_sides_of_unique_pairs(store, reques
             {'id': 'chosen', 'intent': 'direction', 'tracks': [{'genre': destination}]}],
             -100 + index * 2, context={}, opportunity_id=f'unique-switch-{index}')
         choice_evidence.respond(store, opportunity, 'choice', -99 + index * 2, option_id='chosen')
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store):
+        pass
     choice_evidence.compile_report(store, 1)
     live_app = request.getfixturevalue('live_app')
     page.set_viewport_size({'width': 1440, 'height': 1000})
@@ -276,107 +286,6 @@ def test_stream_genre_choices_show_recurring_sides_of_unique_pairs(store, reques
         page.set_viewport_size({'width': width, 'height': 1000})
         summary.screenshot(path=str(Path(request.config.getoption('output')) / f'stream-genre-directions-{width}.png'))
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-
-
-@pytest.mark.parametrize("width", [1440, 1024])
-def test_mix_groups_explain_composition_and_choice_uncertainty(live_app, store, page, width, request):
-    _groups(store)
-    keys = []
-    vector = np.eye(5, dtype=np.float32)[2]
-    for i in range(12):
-        tid = store.tracks.upsert_track(f"techno-{i}", f"Techno track {i}", "Artist", None, None)
-        store.tracks.set_track_genre(tid, "Techno")
-        store.tracks.set_track_year(tid, 2015)
-        keys.append(f"techno track {i}|artist")
-    modes = store.modes.list_modes()
-    modes.append({"mode_id": 3, "label": "techno", "families": [["techno", 12]],
-                  "size": 12, "centroid": vector, "rep_keys": keys[:3],
-                  "space": embed.content_space_id(store)})
-    store.modes.replace_modes(modes, [], 1)
-    store.rec_model.replace_rec_content_vectors(store.rec_model.get_rec_content_vectors() + [(k, vector.tobytes()) for k in keys])
-    for epoch in range(61):
-        store.modes.log_impressions(epoch, [("fresh", 3)], 1)
-    for pid in range(22):
-        store.modes.log_pick(pid, 3, 1)
-    store.modes.log_impressions(62, [("fresh", 1)], 1)
-    errors = []
-    page.on("pageerror", lambda error: errors.append(str(error)))
-    page.set_viewport_size({"width": width, "height": 1000})
-    page.goto(live_app + "/taste#generated")
-    section = page.locator('[aria-labelledby="generation-learning-title"]')
-    expect(section.get_by_role("table", name="Music groups and mix choices")).to_be_visible()
-    rows = section.locator(".choice-chart-row")
-    expect(rows).to_have_count(3)
-    # Untried groups have no score, even though the sampler's unused prior is 50/100.
-    expect(rows.locator(".choice-group-head > strong")).to_have_text([
-        "Techno · 2010s", "2010s Blend", "House · 2020s"])
-    expect(section.locator('.choice-period')).to_have_text('Older mix records · Last 90 days · 3 groups')
-    expect(section.get_by_role('columnheader')).to_have_text([
-        'Music group', 'Choice score\n0\n50\n100', 'Mixes included', 'Mixes created'], use_inner_text=True)
-    evidence = [{detail['l']: detail['v'] for detail in json.loads(row.get_attribute('data-tip'))['rows']}
-                for row in rows.all()]
-    assert evidence[0]['Estimated range'] == '29–44'
-    assert evidence[0]['Mixes included'] == '61' and evidence[0]['Mixes created'] == '22'
-    assert evidence[1]['House'] == '40%' and evidence[2]['House'] == '100%'
-    # Position the chart before hover; an unfinished smooth scroll dismisses
-    # the tooltip and moves its source away from the stationary pointer.
-    rows.nth(0).evaluate("row => row.scrollIntoView({block: 'center', behavior: 'instant'})")
-    rows.nth(0).hover()
-    tip = page.locator('.viz-tip.on')
-    expect(tip).to_contain_text('Estimated range29–44')
-    expect(tip).to_be_visible()
-    expect(tip).to_have_css('opacity', '1')
-    page.screenshot(path=str(Path(request.config.getoption('output')) /
-                             f'taste-choice-pointer-tooltip-{width}.png'))
-    # Park the pointer off the chart before exercising keyboard navigation.
-    page.mouse.move(0, 0)
-    expect(tip).to_have_count(0)
-    rows.nth(0).locator('.choice-estimate').focus()
-    expect(tip).to_contain_text('Estimated range29–44')
-    expect(tip).to_be_visible()
-    expect(tip).to_have_css('opacity', '1')
-    page.keyboard.press('Tab')
-    expect(tip).to_contain_text('House40%')
-    expect(tip).to_be_visible()
-    expect(tip).to_have_css('opacity', '1')
-    page.screenshot(path=str(Path(request.config.getoption('output')) /
-                             f'taste-choice-keyboard-tooltip-{width}.png'))
-    expect(rows.nth(2).locator(".choice-dot, .choice-band")).to_have_count(0)
-    expect(rows.nth(2)).to_contain_text("Untried")
-    expect(section.locator('.choice-reading-key, .choice-interval, .generation-calculation, details, input')).to_have_count(0)
-    section.get_by_text('Mixes included', exact=True).hover()
-    expect(tip).to_contain_text('Inclusion does not confirm that you saw the mix')
-    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    if width >= 1040:
-        main = page.locator("main.page-taste").bounding_box()
-        assert abs(main["x"] + main["width"] - width) < 1
-    for row in rows.all():
-        bounds = row.bounding_box()
-        assert bounds["x"] >= 0 and bounds["x"] + bounds["width"] <= width
-        centers = row.evaluate("""el => Array.from(el.querySelectorAll(
-            '.choice-style, .choice-range, .choice-band, .choice-dot, .choice-estimate > .mono, .choice-count'
-        ), item => { const r = item.getBoundingClientRect(); return r.y + r.height / 2; })""")
-        assert max(centers) - min(centers) < 1
-    page.get_by_role('tab', name='Listening choices', exact=True).focus()
-    page.mouse.move(0, 0)
-    expect(tip).to_have_count(0)
-    page.screenshot(path=str(Path(request.config.getoption('output')) / f'taste-groups-{width}.png'), full_page=True)
-
-    page.get_by_role('tab', name='Overview', exact=True).click()
-    choices = page.locator('#taste-overview-panel .taste-choice-summary')
-    expect(choices.get_by_role('heading', name='Your mix preferences')).to_be_visible()
-    expect(choices).not_to_contain_text('There isn’t a clear preference to compare yet')
-    expect(choices).not_to_contain_text('Techno · 2010s')
-
-    for epoch in range(63, 123):
-        store.modes.log_impressions(epoch, [('fresh', 1)], 1)
-    page.reload()
-    expect(choices.get_by_role('heading', name='Your mix preferences')).to_be_visible()
-    expect(choices).not_to_contain_text('Techno · 2010s')
-    choices.scroll_into_view_if_needed()
-    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    page.screenshot(path=str(Path(request.config.getoption('output')) / f'taste-choice-overview-{width}.png'))
-    assert errors == []
 
 
 def test_current_choice_chart_distinguishes_seen_music_and_response_evidence(store, request, page):
@@ -418,6 +327,12 @@ def test_current_choice_chart_distinguishes_seen_music_and_response_evidence(sto
             # A later response to the same option is still one selected option.
             choice_evidence.respond(store, oid, 'choice', at + 2, option_id=option)
             choice_evidence.respond(store, oid, 'choice', at + 3, option_id=option)
+    from yt_playlist.composition import playback_feedback
+    import time
+    deadline = time.monotonic() + 5
+    while store.playback_feedback.pending() and time.monotonic() < deadline:
+        if not playback_feedback.drain(store):
+            time.sleep(0.01)
     choice_evidence.compile_report(store, 1.)
     page.reload()
     expect(section.locator('.choice-period')).to_have_text('Last 90 days · 2 groups')
@@ -484,6 +399,12 @@ def test_choice_names_match_saved_preferences_through_overview(store, request, p
         factor = 1.05 if index == 0 else .9
         store.rec_signals.log_graduation(f'group:{group["group_id"]}',
                                         'dated-support', 2, factor, factor, 1.)
+    from yt_playlist.composition import playback_feedback
+    import time
+    deadline = time.monotonic() + 5
+    while store.playback_feedback.pending() and time.monotonic() < deadline:
+        if not playback_feedback.drain(store):
+            time.sleep(0.01)
     choice_evidence.compile_report(store, 1.)
     live_app = request.getfixturevalue('live_app')
     page.set_viewport_size({'width': 1440, 'height': 1000})

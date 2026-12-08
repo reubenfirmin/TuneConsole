@@ -11,10 +11,10 @@ import pytest
 from tests.test_radio_catalog import catalog_track
 from tests.musical_support import publish_intensities
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
-from yt_playlist.library import player_events
+from yt_playlist.composition.store import Store
+from tests import player_event_support as player_events
 from yt_playlist.rec import eligibility, radio_tuning
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections

@@ -5,7 +5,7 @@ import pytest
 
 from tests.test_mode_refresh_worker import scheduled
 from yt_playlist.rec import candidate_refresh, rec_worker
-from yt_playlist.library import mode_composition
+from yt_playlist.composition import mode_composition
 from yt_playlist.controllers.recommendation_jobs import MaintenanceCommands
 from yt_playlist.rec.worker_queue import Job
 

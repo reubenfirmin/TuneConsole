@@ -5,7 +5,7 @@ from tests.audio_model_support import save_measured_vibe
 from tests.genre_catalog_support import bound_catalog
 from tests.musical_support import record_acousticbrainz
 from yt_playlist.core.migrations import migrate, regular, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_upgrade_prefers_saved_prediction_and_preserves_refresh_progress(tmp_path, monkeypatch):

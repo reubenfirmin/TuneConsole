@@ -26,7 +26,7 @@ async function fixture(ids=['legacy']) {
     video_id:'first',title:'First song',position:1,duration:240,paused:false,snapshot_age:0}}},
     addEventListener:(name,fn)=>{listeners[name]=fn}};
   const context={window,navigator:{},location:{pathname:'/audio-vibes'},
-    document:{querySelector:()=>root},fixtureCards:{
+    document:{querySelector:()=>root,addEventListener(){}},fixtureCards:{
     accept:value=>cards.push(structuredClone(value)),tick(){}},
     localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
     AbortController, console, crypto:require('node:crypto').webcrypto,

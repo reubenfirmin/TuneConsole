@@ -7,7 +7,7 @@ from yt_playlist.core.provider_queries import recording_mbid as mbid
 from yt_playlist.integrations.wikidata import WikidataIAO, MAX_ROWS, entity_id
 from yt_playlist.providers import descriptive_tags, genres, musicbrainz
 from yt_playlist.providers.base import EnrichmentResult, IAOProvider
-from yt_playlist.repos.metadata_observations import MetadataObservation
+from yt_playlist.core.metadata_observations import MetadataObservation
 from yt_playlist.util.matching import is_remix, recording_title
 
 name = 'wikidata'
@@ -131,14 +131,13 @@ def probe(track, store=None):
     recording = mbid(track.get('mb_recording_id'))
     if not recording:
         return EnrichmentResult(name, {}, deferred_reason='Waiting for a MusicBrainz recording ID.')
-    from yt_playlist.controllers.provider_acquisition import wikidata_enrich
+    from yt_playlist.providers.provider_acquisition import wikidata_enrich
     matcher = genres.snapshot(store) if store is not None else None
 
     def saved_work():
         if store is None or not track.get('recording_id'):
             return None
-        from yt_playlist.repos.recording_relationships import genre_work
-        candidate, blocked = genre_work(store.conn, track['recording_id'], recording)
+        candidate, blocked = store.enrichment_state.genre_work(track['recording_id'], recording)
         # A false candidate stops the fallback without replacing a listener's
         # rejected or conflicting work association with a fresh network answer.
         if blocked:

@@ -79,4 +79,4 @@ def test_many_unknown_formats_have_bounded_warning_payload_and_memory(listening_
     assert len(caplog.records[0].args[2]) == 8
     assert caplog.records[0].args[3] == 492
     assert len(listening_history._bucket_warnings) == 128
-    listening_history.repository.record_days.assert_called_once_with(identity, 86400, [], 'UTC')
+    listening_history.repository.record_days.assert_not_called()

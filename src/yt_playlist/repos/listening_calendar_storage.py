@@ -2,7 +2,7 @@
 import datetime as dt
 from collections import defaultdict
 from yt_playlist.core.listening_calendar import day_at, zone
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 EXACT_DAYS = ('SELECT pe.played_at,c.day FROM play_events pe '
     'JOIN play_event_calendar c ON c.event_id=pe.id WHERE pe.account_id=? '

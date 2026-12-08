@@ -92,7 +92,6 @@ def test_routes_audit_mode_offers_previews_and_refreshes(
             modes.append({'mode_id': mode_id, 'label': lane, 'families': [('jazz', 1)],
                           'centroid': [1.0], 'size': 1, 'rep_keys': [key]})
         offers.append(proto)
-    store.modes.replace_modes(modes, retired_ids=[], now=1000)
 
     def completed(reader):
         protos = deepcopy(offers)

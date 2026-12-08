@@ -27,9 +27,14 @@ def playback_playlists(bridge):
     if bridge is None or not bridge.connected:
         return set()
     active = set(getattr(bridge, 'pending_playlists', tuple)())
-    playing = getattr(bridge, 'now_playing', None) or {}
-    observed_at = getattr(bridge, 'now_playing_seen_at', None)
-    paused = getattr(bridge, 'resumable_player', None) or {}
+    if hasattr(bridge, 'player_snapshot'):
+        playing, observed_at, paused, _ = bridge.player_snapshot()
+        playing = playing or {}
+        paused = paused or {}
+    else:
+        playing = getattr(bridge, 'now_playing', None) or {}
+        observed_at = getattr(bridge, 'now_playing_seen_at', None)
+        paused = getattr(bridge, 'resumable_player', None) or {}
     if observed_at is not None and time.monotonic() - observed_at <= PLAYBACK_PRESENCE_S:
         active.add(playing.get('playlist_ytm_id'))
     if paused.get('paused'):
@@ -96,24 +101,87 @@ class Bridge:
     def connected(self) -> bool:
         return self._send is not None
 
-    def observe_player(self, snapshot):
+    def observe_player(self, snapshot, *, seen_at=None):
         """Publish presentation, retaining end correlation for local handoffs only.
 
         Ordinary extension commands are one-way. This sensor state cannot
         complete, retry or prepare a song/playlist command. A YouTube/local
         source transition alone may use it to coordinate audio ownership.
         """
+        copied = dict(snapshot)
+        timestamp = time.monotonic() if seen_at is None else seen_at
         with self._lock:
-            self.now_playing = snapshot
-            self.now_playing_seen_at = time.monotonic()
-            self.resumable_player = dict(snapshot)
-            self.resumable_player_seen_at = self.now_playing_seen_at
-            if (self._mixed_playback and snapshot.get('output_ready')
-                    and snapshot.get('video_id')
-                    and (snapshot.get('playback_id') == self._mixed_playback[1]
-                         or (snapshot.get('video_id') == self._mixed_playback[0]
-                             and snapshot.get('playback_id') is None))):
+            self.now_playing = copied
+            self.now_playing_seen_at = timestamp
+            self.resumable_player = dict(copied)
+            self.resumable_player_seen_at = timestamp
+            if (self._mixed_playback and copied.get('output_ready')
+                    and copied.get('video_id')
+                    and (copied.get('playback_id') == self._mixed_playback[1]
+                         or (copied.get('video_id') == self._mixed_playback[0]
+                             and copied.get('playback_id') is None))):
                 self._mixed_output_observed = True
+            return copied
+
+    def player_snapshot(self):
+        """Return immutable copies of current player snapshots under self._lock."""
+        with self._lock:
+            return (
+                dict(self.now_playing) if self.now_playing is not None else None,
+                self.now_playing_seen_at,
+                dict(self.resumable_player) if self.resumable_player is not None else None,
+                self.resumable_player_seen_at,
+            )
+
+    def expire_now_playing(self, expected_seen_at):
+        """Atomically expire stale now_playing only if no newer observation arrived."""
+        with self._lock:
+            if self.now_playing_seen_at == expected_seen_at:
+                self.now_playing = None
+                self.now_playing_seen_at = None
+                return True
+            return False
+
+    def touch_now_playing(self, *, seen_at=None):
+        timestamp = time.monotonic() if seen_at is None else seen_at
+        with self._lock:
+            if self.now_playing is not None:
+                self.now_playing_seen_at = timestamp
+
+    def clear_players(self):
+        with self._lock:
+            self.now_playing = None
+            self.now_playing_seen_at = None
+            self.resumable_player = None
+            self.resumable_player_seen_at = None
+
+    def update_player_state(self, playback_id, video_id, *, paused, ended=None, seen_at=None):
+        """Copy-on-write state update for matching player snapshots under self._lock."""
+        with self._lock:
+            now = time.monotonic() if seen_at is None else seen_at
+            for attr, seen_attr in (('now_playing', 'now_playing_seen_at'),
+                                    ('resumable_player', 'resumable_player_seen_at')):
+                player = getattr(self, attr)
+                if player is None or player.get('playback_id') != playback_id:
+                    continue
+                nv = player.get('video_id')
+                if video_id and nv and video_id != nv:
+                    continue
+                updated = {**player, 'paused': paused}
+                if ended is not None:
+                    updated['ended'] = ended
+                    if ended:
+                        setattr(self, seen_attr, now)
+                setattr(self, attr, updated)
+
+    def bye_player(self, playback_id):
+        with self._lock:
+            if (self.now_playing or {}).get('playback_id') == playback_id:
+                self.now_playing = None
+                self.now_playing_seen_at = None
+            if (self.resumable_player or {}).get('playback_id') == playback_id:
+                self.resumable_player = None
+                self.resumable_player_seen_at = None
 
     def track_ended(self, video_id: str, playback_id):
         with self._lock:
@@ -339,10 +407,17 @@ class Bridge:
         # Called with the intent lock so older handoffs cannot overtake newer Play.
         sending = self._send(payload)
         try:
-            asyncio.run_coroutine_threadsafe(sending, self._loop)
+            future = asyncio.run_coroutine_threadsafe(sending, self._loop)
         except RuntimeError:
             sending.close()
             raise BridgeError('player command could not be queued', outcome='not-dispatched') from None
+        def _log_send_error(done):
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.warning('Bridge control send failed: type=%s', payload.get('type'), exc_info=exc)
+        future.add_done_callback(_log_send_error)
         if payload.get('type') == 'navigate':
             query = parse_qs((payload.get('url') or '').partition('?')[2].partition('#')[0])
             playlist = (query.get('list') or [None])[0]

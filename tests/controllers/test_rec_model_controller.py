@@ -11,7 +11,8 @@ from yt_playlist.controllers.embeddings import Embeddings
 from yt_playlist.controllers.genres import Genres
 from yt_playlist.controllers.player_events import PlayerEvents
 from yt_playlist.controllers.rec_model import RecommendationModel
-from yt_playlist.core import collection_recovery, embeddings
+from yt_playlist.core import collection_recovery
+from yt_playlist.repos import embeddings
 from yt_playlist.repos.model_state import ArtistModelState, ArtistModelUpdate, RecordingModelState, RecordingModelUpdate, UNCHANGED
 from yt_playlist.core.rating_feedback import Rating
 from yt_playlist.core.rec_model_policy import VectorChanges

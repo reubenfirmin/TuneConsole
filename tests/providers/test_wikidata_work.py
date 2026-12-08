@@ -11,7 +11,7 @@ import pytest
 
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.musicbrainz import MusicBrainzIAO
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.providers import enrichment, musicbrainz, waterfall, wikidata
 from yt_playlist.repos import recording_relationships
 from yt_playlist.util import net

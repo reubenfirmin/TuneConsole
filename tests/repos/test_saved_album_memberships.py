@@ -5,7 +5,7 @@ from tests.genre_catalog_support import bound_catalog
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, native_sql_calls, without_query_timing,
 )
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture(autouse=True)

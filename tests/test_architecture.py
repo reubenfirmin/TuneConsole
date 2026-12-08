@@ -89,10 +89,10 @@ def _flat_repository_references(tree, methods, *, imports=None):
     # Known fixture/context names remain useful, but constructor assignments and
     # aliases must also work for reader/writer/repaired and fixture dictionaries.
     stores = {"store", "db", "store2", "ctx.store", "self.store", "self.ctx.store"}
-    constructors = {"Store", "yt_playlist.core.store.Store"}
+    constructors = {"Store", "yt_playlist.composition.store.Store"}
     forwarded_methods = methods - {"get"}
     for node in _import_nodes(tree) if imports is None else imports:
-        if isinstance(node, ast.ImportFrom) and node.module == "yt_playlist.core.store":
+        if isinstance(node, ast.ImportFrom) and node.module == "yt_playlist.composition.store":
             constructors.update(a.asname or a.name for a in node.names if a.name == "Store")
 
     def reference(node):
@@ -182,7 +182,7 @@ def _flat_repository_references(tree, methods, *, imports=None):
 
 def test_repository_guard_finds_store_aliases_and_fixture_lookups():
     tree = ast.parse('''
-from yt_playlist.core.store import Store as CatalogStore
+from yt_playlist.composition.store import Store as CatalogStore
 reader = CatalogStore("data.db")
 writer = reader
 repaired = writer
@@ -288,7 +288,7 @@ def _repository_methods():
     # than an eagerly parsed index of every application implementation.
     repositories = [_source_tree(path) for path in (SOURCE / 'yt_playlist' / 'repos').rglob('*.py')]
     construction = [_source_tree(SOURCE / 'yt_playlist' / path) for path in
-                    ('core/store.py', 'core/sqlite_database.py', 'library/store_composition.py')]
+                    ('composition/store.py', 'core/sqlite_database.py', 'composition/store_composition.py')]
     methods = {node.name for tree in repositories
                for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name.endswith('Repo')
                for node in cls.body if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
@@ -350,7 +350,7 @@ def test_callers_name_repository_owners_and_retired_modules_stay_retired(paths):
 def test_persistence_and_playlist_primitives_do_not_import_their_consumers():
     modules = _modules()
     playlist_primitives = {"yt_playlist.library.playlist_metadata", "yt_playlist.library.playlist_writes",
-                          "yt_playlist.library.playlist_mutation", "yt_playlist.library.sync"}
+                          "yt_playlist.library.playlist_mutation", "yt_playlist.controllers.library_synchronization"}
     for name in modules:
         if not (name.startswith('yt_playlist.repos.') or name in playlist_primitives
                 or name == 'yt_playlist.rec.ordering'):
@@ -366,7 +366,7 @@ def test_persistence_and_playlist_primitives_do_not_import_their_consumers():
 
 
 def _persistence_consumers(tree, module):
-    forbidden = ("yt_playlist.core.store", "yt_playlist.rec", "yt_playlist.web")
+    forbidden = ("yt_playlist.composition.store", "yt_playlist.rec", "yt_playlist.web")
     return {dependency for dependency in _imports(tree, module)
             if any(dependency == prefix or dependency.startswith(prefix + ".") for prefix in forbidden)}
 
@@ -378,13 +378,13 @@ def test_persistence_guard_catches_absolute_local_and_relative_policy_imports():
         'def recent(self):\n    from yt_playlist.rec import progressive_features',
         'from ..rec.progressive_features import recent',
         'from .. import rec',
-        'from ..core.store import Store',
+        'from ..composition.store import Store',
         'from ..web import app',
         'if enabled:\n    pass\nelse:\n    from yt_playlist.rec import surfaces',
         'try:\n    pass\nexcept Exception:\n    import yt_playlist.web\nfinally:\n    pass',
         'try:\n    pass\nexcept* Exception:\n    from .. import rec',
         'try:\n    pass\nexcept Exception:\n    pass\nelse:\n    from ..web import app',
-        'try:\n    pass\nfinally:\n    from ..core.store import Store',
+        'try:\n    pass\nfinally:\n    from ..composition.store import Store',
         'match value:\n    case 1:\n        from .. import rec',
         'async def lookup():\n    async with owner:\n        from ..web import app',
     ):
@@ -425,7 +425,7 @@ def test_embedding_calculations_stay_detached_from_storage_and_serving():
         imports = set(_imports(tree, name))
         assert not imports & forbidden, name
         assert not any(dependency.startswith(("yt_playlist.repos", "yt_playlist.web",
-                                              "yt_playlist.core.store")) for dependency in imports), name
+                                              "yt_playlist.composition.store")) for dependency in imports), name
         for node in ast.walk(tree):
             if isinstance(node, ast.arg):
                 assert node.arg not in {"store", "reader", "session"}, name
@@ -581,7 +581,9 @@ def test_public_repository_sql_methods_use_a_connection_guard():
     for name, tree in _modules().items():
         if not name.startswith("yt_playlist.repos."):
             continue
-        for cls in [node for node in tree.body if isinstance(node, ast.ClassDef)]:
+        for cls in [node for node in tree.body if isinstance(node, ast.ClassDef)
+                    and (cls_is_repo := (node.name.endswith('Repo') or any(
+                        isinstance(base, ast.Name) and base.id in {'Repo', '_Repo'} for base in node.bases)))]:
             for method in [node for node in cls.body if isinstance(node, ast.FunctionDef)]:
                 if method.name.startswith("_"):
                     continue
@@ -592,16 +594,16 @@ def test_public_repository_sql_methods_use_a_connection_guard():
 
 def test_recommendation_services_keep_http_and_acquisition_out_of_policy():
     modules = _modules()
-    for name in ("yt_playlist.rec.home_cards", "yt_playlist.rec.road_trip",
+    for name in ("yt_playlist.rec.home_cards", "yt_playlist.rec.road_trip_rules",
                  "yt_playlist.rec.road_trip_candidates", "yt_playlist.rec.road_trip_mix"):
         imports = set(_imports(modules[name]))
         assert not any(i.startswith(("yt_playlist.web", "fastapi", "starlette")) for i in imports), name
         if name.endswith("road_trip_mix"):
             assert not any(i.startswith(("yt_playlist.providers", "yt_playlist.repos",
                                          "yt_playlist.core", "yt_playlist.library")) for i in imports), name
-            assert not imports & {"yt_playlist.rec.road_trip", "yt_playlist.rec.road_trip_candidates"}
+            assert not imports & {"yt_playlist.rec.road_trip_rules", "yt_playlist.rec.road_trip_candidates"}
         if name.endswith("road_trip_candidates"):
-            assert not imports & {"yt_playlist.rec.road_trip", "yt_playlist.rec.road_trip_mix"}
+            assert not imports & {"yt_playlist.rec.road_trip_rules", "yt_playlist.rec.road_trip_mix"}
 
 
 def test_cluster_presentation_consumes_detached_facts_without_database_access():

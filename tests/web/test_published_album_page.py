@@ -35,7 +35,9 @@ def _pristine_current_schema():
 
 
 @pytest.fixture
-def album_routes(monkeypatch, home_page_bytecode):
+def album_routes(monkeypatch, home_page_bytecode, request):
+    if 'store' in request.fixturenames:
+        request.getfixturevalue('store')
     from yt_playlist.web import app as webapp
     from yt_playlist.web.routes import album, app_update, audio_vibes
 

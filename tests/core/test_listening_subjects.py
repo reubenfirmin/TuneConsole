@@ -41,7 +41,7 @@ def test_exact_coarse_unknown_video_sources_and_private_summary(store):
         assert snapshot.store.trends.first_play_map('artist')
         with store.conn:
             listening.remove_source(store.conn,'takeout',account)
-        assert not snapshot.publish(lambda: pytest.fail('Stale snapshot was published'))
+        assert not snapshot.publish(lambda: pytest.fail('Stale snapshot was published'), validate_inputs=True)
     assert store.conn.execute('SELECT count(*) FROM play_events').fetchone()[0]==2
     assert store.trends.first_play_map('track')[key]==18262
 

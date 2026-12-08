@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
 from tests.test_rating_capture import eventually
-from yt_playlist.core import playback_feedback
-from yt_playlist.core.store import Store
+from yt_playlist.composition import playback_feedback
+from yt_playlist.composition.store import Store
 from yt_playlist.web.app import create_app
 
 

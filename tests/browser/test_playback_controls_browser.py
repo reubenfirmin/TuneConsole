@@ -33,13 +33,10 @@ def test_album_space_and_media_actions_reach_the_connected_player(live_artist_ap
 
         def commanded(action, paused):
             frame = json.loads(extension.recv(timeout=5))
-            assert frame['type'] == 'playpause'
-            assert frame.get('action', 'toggle') == action
-            with page.expect_response('**/now-playing/toggle?*') as response:
-                heartbeat(paused)
-                extension.send(json.dumps({'id': frame['id'], 'status': 200,
-                    'body': json.dumps({'ok': True, 'paused': paused, 'videoId': 'v1'})}))
-            assert response.value.json() == {'ok': True, 'paused': paused}
+            while frame == {'ping': 1}:
+                frame = json.loads(extension.recv(timeout=5))
+            assert frame == {'type': 'playpause', 'action': action, 'videoId': 'v1'}
+            heartbeat(paused)
             page.evaluate('window.playbackStatus.refresh()')
             expect(player.get_by_role('button', name='Play' if paused else 'Pause', exact=True)).to_be_visible()
             expect(page).to_have_url(base + '/album?browse=MPREb_x')
@@ -53,15 +50,21 @@ def test_album_space_and_media_actions_reach_the_connected_player(live_artist_ap
         play = page.locator('.track-table .pl-play').first
         play.click()
         expect(play).to_be_focused()
-        with page.expect_request('**/now-playing/toggle?*', timeout=3000):
+        with page.expect_response('**/now-playing/toggle?*', timeout=3000) as response:
             page.keyboard.press('Space')
+        assert response.value.json() == {'ok': True}
         commanded('pause', True)
-        with page.expect_request('**/now-playing/toggle?*', timeout=3000):
+        with page.expect_response('**/now-playing/toggle?*', timeout=3000) as response:
             page.keyboard.press('MediaPlayPause')
+        assert response.value.json() == {'ok': True}
         commanded('play', False)
-        page.evaluate('() => { window.mediaActions.pause(); }')
+        with page.expect_response('**/now-playing/toggle?*', timeout=3000) as response:
+            page.evaluate('() => { window.mediaActions.pause(); }')
+        assert response.value.json() == {'ok': True}
         commanded('pause', True)
-        page.evaluate('() => { window.mediaActions.play(); }')
+        with page.expect_response('**/now-playing/toggle?*', timeout=3000) as response:
+            page.evaluate('() => { window.mediaActions.play(); }')
+        assert response.value.json() == {'ok': True}
         commanded('play', False)
         # A different page and browser history restore the same document controls.
         page.goto(base + '/artists')
@@ -69,5 +72,7 @@ def test_album_space_and_media_actions_reach_the_connected_player(live_artist_ap
         page.go_back()
         expect(player).to_be_visible()
         page.locator('.track-table .pl-play').first.focus()
-        page.keyboard.press('Space')
+        with page.expect_response('**/now-playing/toggle?*', timeout=3000) as response:
+            page.keyboard.press('Space')
+        assert response.value.json() == {'ok': True}
         commanded('pause', True)

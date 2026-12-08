@@ -2,7 +2,7 @@
 
 from yt_playlist.repos import acousticbrainz_projection as estimates
 from yt_playlist.repos.acousticbrainz_vibe_schema import LINKED_CLASSIFIERS, VERIFIED_MATCH
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def matches(conn, keys):
@@ -34,9 +34,9 @@ def training_rows(conn):
 def estimate_page(conn, cursor, limit):
     return conn.execute(
         f'WITH page AS (SELECT id AS recording_id,{estimates.COLUMN} FROM recordings '
-        f'WHERE id>? AND {estimates.PRESENT} ORDER BY id LIMIT ?) '
+        f'WHERE id>? AND redirect_recording_id IS NULL AND {estimates.PRESENT} ORDER BY id LIMIT ?) '
         f"SELECT page.recording_id,i.classifiers,e.key AS vibe,{estimates.SCORE} AS score,"
-        "e.type='array' AS labeled FROM page "
+        "e.type='array' AS labeled,i.source_key,i.mbid FROM page "
         f'JOIN ({LINKED_CLASSIFIERS}) i USING(recording_id) JOIN json_each(page.{estimates.COLUMN}) e '
         'ORDER BY page.recording_id,e.key', (int(cursor or 0), limit)).fetchall()
 

@@ -14,12 +14,12 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator,
     native_sql_calls, without_query_timing,
 )
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
+from yt_playlist.composition import pool_composition
+from yt_playlist.composition import mode_composition
 from yt_playlist.enrich.enrich_worker import EnrichWorker
-from yt_playlist.library import playlist_generated
-from yt_playlist.rec import (content_model, embedding_training as training, embedding_vectors as embed,
-                             fresh_pool, home_cards, home_prepared, mode_surfaces, model_refresh,
-                             recipes, surfaces, taste_analysis, vibe_pools)
+from yt_playlist.library import generated_acquisition as playlist_generated
+from yt_playlist.rec import content_model, embedding_training as training, embedding_vectors as embed, fresh_pool, home_cards, home_prepared, model_refresh, recipes, surfaces, taste_analysis, vibe_pools, mode_inputs as mode_surfaces
 from yt_playlist.rec.scoring import PlaylistTaste
 from yt_playlist.util.matching import identity_key
 
@@ -68,14 +68,8 @@ def _use_completed_catalog(store, monkeypatch, tracks):
     monkeypatch.setattr(store.tracks, 'upsert_track', already_ingested)
 
 
-@pytest.mark.parametrize("with_modes", [False, True])
-def test_fresh_waits_for_metadata_then_generates_a_playlist_without_a_model(store, monkeypatch, with_modes):
+def test_fresh_waits_for_metadata_then_generates_a_playlist_without_a_model(store, monkeypatch):
     iid = store.accounts.upsert_account("main", None, True)
-    if with_modes:
-        store.modes.replace_modes([
-            {"mode_id": 1, "label": "House", "families": [["house", 1]],
-             "centroid": np.array([1., 0.], dtype=np.float32), "size": 50, "rep_keys": []},
-        ], retired_ids=[], now=1)
     tracks = [dict(key=identity_key(f'Unenriched {i}', f'Unknown artist {i}'),
                    title=f'Unenriched {i}', artist=f'Unknown artist {i}', video_id=f'new{i}')
               for i in range(12)]
@@ -83,7 +77,7 @@ def test_fresh_waits_for_metadata_then_generates_a_playlist_without_a_model(stor
     seed_publication_subjects(store, tracks, discoveries=keys, now=100)
 
     # Discovery alone supplies no ranking evidence. Keep the tracks queued for enrichment.
-    mode_surfaces.prepare_bundles(store, 200)
+    mode_composition.prepare_bundles(store, 200)
     assert fresh_pool.pick(store, 200) == []
     pending = store.discovery.get_discovered_tracks()
     assert {r["identity_key"] for r in pending} == set(keys)
@@ -93,7 +87,7 @@ def test_fresh_waits_for_metadata_then_generates_a_playlist_without_a_model(stor
     entries = store.tracks.track_ids_for_videos(track['video_id'] for track in tracks)
     for entry in entries.values():
         store.enrichment.apply_provider_fields(entry, 'musicbrainz', {'year': '2000'}, now=225)
-    fresh_pool.prepare(store, 250)
+    pool_composition.prepare_fresh(store, 250)
     picked = fresh_pool.pick(store, 250)
     assert {t["key"] for t in picked} == set(keys)
     assert all(not t["genre"] and t["year"] == 2000 and t["score"] is None for t in picked)
@@ -178,12 +172,15 @@ def unrelated_recommendation_inputs(monkeypatch):
 
 
 def _forbid_retraining(monkeypatch):
+    from yt_playlist.composition import mode_composition, pool_composition
+
     def forbidden(*args, **kwargs):
         raise AssertionError('An enrichment update must reuse saved models and rankings')
 
     monkeypatch.setattr(training, 'build_vectors_from_baskets', forbidden)
     monkeypatch.setattr(content_model, 'build_library_content', forbidden)
-    monkeypatch.setattr(fresh_pool, 'prepare', forbidden)
+    monkeypatch.setattr(pool_composition, 'prepare_fresh', forbidden)
+    monkeypatch.setattr(mode_composition, 'scheduled', forbidden)
 
 
 @pytest.mark.parametrize('signal', ['genre', 'year', 'audio'])
@@ -241,7 +238,7 @@ def test_enrichment_updates_fresh_ranks_and_generated_playlist(store, monkeypatc
     # Enrichment only notifies the worker. The background pass reuses the library
     # encoder and original ranker before publishing the updated discovery pools.
     assert model_refresh.rebuild(store, 500) is not None
-    assert mode_surfaces.prepare_bundles(store, 500) is not None
+    assert mode_composition.prepare_bundles(store, 500) is not None
     assert store.rec_model.recording_encoder() == inputs.model
     ranked = _pool(store, 'home', 'all', 'fresh')
     assert {t['key'] for t in ranked} == set(changed + reference)

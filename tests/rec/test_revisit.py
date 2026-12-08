@@ -5,6 +5,7 @@ from tests.conftest import seed_catalog_track
 from tests.store_fixture_support import bounded_consumer_schema, native_sql_calls, without_query_timing
 from tests.test_recommend import _seed_album
 from yt_playlist.repos import artist_catalog as artists
+from yt_playlist.composition import pool_composition
 from yt_playlist.library import ratings
 from yt_playlist.rec import home_prepared, surfaces
 
@@ -73,11 +74,11 @@ def test_comfort_requires_a_quiet_liked_or_often_played_song(store):
 
 @pytest.mark.parametrize('source', ['generated', 'calendar'])
 def test_comfort_rechecks_real_listening_when_prepared_pool_is_reused(store, source):
-    from yt_playlist.rec import library_pool, vibe_pools
+    from yt_playlist.rec import library_pool_inputs as library_pool, vibe_pools
     iid = store.accounts.upsert_account('Main', None, True)
     key = song(store, iid, 'favorite', plays=4, age=60)
     parameters = {'lane': 'comfort', 'epoch': 0, 'include_genres': [], 'avoid_genres': []}
-    library_pool.prepare(store, NOW, parameters)
+    pool_composition.prepare_library(store, NOW, parameters)
     prepared = library_pool.pick(store, NOW, parameters)
     assert [t['key'] for t in prepared] == [key]
     if source == 'generated':

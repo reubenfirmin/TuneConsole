@@ -12,7 +12,7 @@ Linked master/release facts remain publicly readable without a token.
 import logging
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.integrations.base import IntegrationUnavailable
-from yt_playlist.controllers.access_configuration import AccessConfiguration, resolve
+from yt_playlist.providers.access_configuration import AccessConfiguration, resolve
 from yt_playlist.integrations.discogs import DiscogsIAO, TIMEOUT_S
 from yt_playlist.providers import descriptive_tags
 from yt_playlist.providers.base import EnrichmentResult, IAOProvider
@@ -149,12 +149,20 @@ def _has_track(tracklist, artists, wanted_title, wanted_artist):
 
 def enrich(title, artist, tok=None, *, observations=None, credits=None, genre_tags=None):
     """Return the earliest matched release year, if one exists."""
-    from yt_playlist.controllers.provider_acquisition import discogs_enrich
+    from yt_playlist.providers.provider_acquisition import discogs_enrich
     from types import SimpleNamespace
     policy = SimpleNamespace(_matches_release=_matches_release, needs_tracklist=needs_tracklist,
         _record_failure=_record_failure, project=project, logger=logger)
     return discogs_enrich(policy, _search, release_details, title, artist, tok,
                           observations=observations, credits=credits, genre_tags=genre_tags)
+
+
+def _release_formats(result, release):
+    formats = {str(value).casefold() for value in result.get('format') or []}
+    for medium in (release or {}).get('formats') or []:
+        formats.add(str(medium.get('name') or '').casefold())
+        formats.update(str(value).casefold() for value in medium.get('descriptions') or [])
+    return formats
 
 
 def _genre_basis(result, release, title, artist):
@@ -167,10 +175,7 @@ def _genre_basis(result, release, title, artist):
     """
     if not release or not _matches_release(result, title, artist):
         return None
-    formats = {str(value).casefold() for value in result.get('format') or []}
-    for medium in release.get('formats') or []:
-        formats.add(str(medium.get('name') or '').casefold())
-        formats.update(str(value).casefold() for value in medium.get('descriptions') or [])
+    formats = _release_formats(result, release)
     if formats & {'album', 'compilation', 'ep', 'lp', 'mini-album'}:
         return None
     tracklist = release.get('tracklist') or []
@@ -191,6 +196,7 @@ def project(results, title, artist, *, observations=None, genre_tags=None):
         tags = [{'name': value, 'kind': field} for field in ('style', 'genre')
                 for value in ((release.get(field + 's') or []) if detailed_tags else result.get(field) or [])]
         genre_basis = _genre_basis(result, release, title, artist)
+        formats = _release_formats(result, release)
         if genre_basis and genre_tags is not None:
             genre_tags.extend(tag['name'] for tag in tags if tag['name'] not in genre_tags)
         descriptive_tags.retain(observations, scope='release', entity_id=result.get('id'), tags=tags,
@@ -198,7 +204,8 @@ def project(results, title, artist, *, observations=None, genre_tags=None):
             match_evidence={'method': 'matched_release_or_tracklist',
                             'basis': basis, 'input_title': title, 'input_artist': artist,
                             'release_id': result.get('id'), 'release_title': result.get('title'),
-                            'genre_basis': genre_basis})
+                            'genre_basis': genre_basis,
+                            'compilation': bool(formats & {'compilation'})})
     years = [int(str(r.get("year"))) for r, _release in results
              if str(r.get("year") or "").isdigit() and 1900 <= int(r["year"]) <= 2099]
     return str(min(years)) if years else None

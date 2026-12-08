@@ -1,7 +1,8 @@
 """Recommendation event meaning, editorial rotation and reports."""
 import json
 
-from yt_playlist.core import mix_choice_policy, served_facts
+from yt_playlist.core import mix_choice_policy
+from yt_playlist.repos import served_facts
 from yt_playlist.core.evidence_ledger import library_byte_budget
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.rec.scorecard_attribution import Attribution
@@ -134,8 +135,7 @@ class RecommendationLedger:
             provenance = item.get('provenance') or {}
             rows.append((request_id, surface, item.get('lane') or '', item.get('mode_id'), key,
                          int(item['rank']), item.get('score'), json.dumps(provenance, sort_keys=True), now))
-        with self.guard():
-            self.impressions.record(rows)
+        self.impressions.record(rows)
         if prune_before is not None:
             self._prune_impression_batch(prune_before)
             self._prune_response_batch(prune_before)

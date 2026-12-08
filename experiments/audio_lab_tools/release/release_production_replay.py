@@ -10,7 +10,7 @@ from pytest import MonkeyPatch
 from threadpoolctl import threadpool_limits
 
 from yt_playlist.core import features
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import research_audio
 from yt_playlist.rec import audio_vibe_cruise as cruise, audio_vibe_release as release
 from experiments.audio_lab_tools.legacy import audio_vibe_model as shared, audio_vibe_prediction as predictor

@@ -8,8 +8,8 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.group_evidence import GroupEvidence
 from yt_playlist.core.evidence_ledger import EvidenceLedger
-from yt_playlist.core.group_evidence_files import GroupEvidenceFiles
-from yt_playlist.core.recommendation_outputs import CollectionProgress
+from yt_playlist.repos.group_evidence_files import GroupEvidenceFiles
+from yt_playlist.repos.recommendation_outputs import CollectionProgress
 from yt_playlist.repos.group_evidence import GroupEvidenceRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')

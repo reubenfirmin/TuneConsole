@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from yt_playlist.web.jobs import start_library_sync
 from yt_playlist.web.job_events import stream_job
-from yt_playlist.library.sync_composition import commands
+from yt_playlist.composition.sync_composition import commands
 
 
 def build(ctx) -> APIRouter:

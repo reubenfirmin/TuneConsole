@@ -15,15 +15,15 @@ import uuid
 import time
 from collections.abc import Mapping
 
-from yt_playlist.repos.metadata_observations import SubjectChanged
+from yt_playlist.core.metadata_observations import SubjectChanged
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
-from yt_playlist.core.worker_coordinator import checkpoint, finalizer
+from yt_playlist.core.worker_coordinator import checkpoint, finalize, finalizer
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.providers import musicbrainz, lastfm, discogs, deezer, acousticbrainz, enrichment, itunes
 from yt_playlist.providers import base, coverart, genres
 from yt_playlist.providers import wikidata
 from yt_playlist.core import provider_queries
-from yt_playlist.controllers import enrichment_genres
+from yt_playlist.providers import enrichment_genres
 from yt_playlist.util.thumbnails import needs_art
 from yt_playlist.util import net
 from yt_playlist.util.matching import identity_key
@@ -104,6 +104,12 @@ class TrackSink:
         return self.store.tracks.get_track_enrichment(self.track["id"])
 
 
+@finalizer
+def _publish_for_subject(store, track, action):
+    with store.enrichment_state.subject_guard(track['id'], track['recording_id']):
+        return action()
+
+
 def _apply(sink, track, res) -> None:
     """Fill-only-apply a provider's findings through `sink`, and mirror an mb_recording_id onto the
     in-memory track dict so later providers in this run can key off it (the sink handles persistence)."""
@@ -136,7 +142,7 @@ def _resolve_art(sink, track, results, now_fn=time.time):
 
     Cover Art Archive is the fallback only: it costs an HTTP call per candidate release, so it runs
     only when the primary found nothing AND the track actually needs art."""
-    from yt_playlist.controllers.artwork import resolve
+    from yt_playlist.providers.artwork import resolve
 
     def lookup(release_ids):
         with coverart.access(getattr(sink, 'store', None)):
@@ -172,8 +178,8 @@ def _finish(sink, results, successful, complete, *, matcher=None, now=None):
 
     choice = None
     if isinstance(sink, TrackSink):
-        choice = enrichment_genres.agreed_choice(
-            [result for result in results if result.provider in successful], matcher, sink.providers)
+        successful_results = [result for result in results if result.provider in successful]
+        choice = enrichment_genres.agreed_choice(successful_results, matcher, sink.providers)
         if choice:
             label, provider = choice
             source = next(result for result in results if result.provider == provider)
@@ -182,6 +188,21 @@ def _finish(sink, results, successful, complete, *, matcher=None, now=None):
             sink.store.enrichment.refresh_genre(sink.track['recording_id'], {provider: label},
                                                 (provider,), now=now, source_tag=tag,
                                                 source_run_id=source.source_run_id)
+        elif not (sink.effective_enrichment()[0] or '').strip():
+            try:
+                stored_obs = sink.store.enrichment_state.metadata_observations(
+                    sink.track['identity_key'], limit=100)
+            except WorkBudgetExceeded:
+                stored_obs = ()
+            fallback = enrichment_genres.fallback_choice(
+                successful_results, stored_obs, matcher, sink.providers,
+                title=sink.track.get('title') or '', artist=sink.track.get('artist') or '',
+            )
+            if fallback:
+                label, provider, tag, run_id = fallback
+                sink.store.enrichment.refresh_genre(sink.track['recording_id'], {provider: label},
+                                                    (provider,), now=now, source_tag=tag,
+                                                    source_run_id=run_id)
     conflicts, refreshed, agreeing = base.conflict_plan(results, successful, complete)
     if (choice and 'genre' in conflicts and all(
             enrichment_genres.supports(result, choice[0], matcher) for result in results
@@ -279,9 +300,9 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                 saved = {**{name: attempt for name, attempt in store.enrichment_state.enrichment_attempts(key).items()
                             if name not in coverage}, **saved}
                 try:
-                    with store.enrichment_state.subject_guard(t['id'], t['recording_id']):
-                        missing = store.enrichment_state.queue_missing_ranked_genres(
-                            t['recording_id'], saved, [m.name for m in chosen], coverage)
+                    missing = _publish_for_subject(store, t, lambda:
+                        store.enrichment_state.queue_missing_ranked_genres(
+                            t['recording_id'], saved, [m.name for m in chosen], coverage))
                 except SubjectChanged:
                     _changed_subject(store, t, on_progress, i, total)
                     continue
@@ -299,8 +320,7 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                     on_progress({"type": "info", "provider": m.name, "deferred": "metadata",
                                  "text": f"{labels[m.name]}: Waiting for a MusicBrainz recording ID."})
                     try:
-                        with store.enrichment_state.subject_guard(t['id'], t['recording_id']):
-                            store.enrichment_state.finish_provider_job(t['id'], t['recording_id'], m.name)
+                        store.enrichment_state.finish_provider_job(t['id'], t['recording_id'], m.name)
                     except SubjectChanged:
                         stale = True
                         break
@@ -323,8 +343,8 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                     if prior.get("status") in ("found", "no_match"):
                         if isinstance(sink, TrackSink):
                             try:
-                                with store.enrichment_state.subject_guard(t['id'], t['recording_id']):
-                                    sink.reuse_fields(m.name, prior['fields'], now_fn(), select=False)
+                                _publish_for_subject(store, t, lambda:
+                                    sink.reuse_fields(m.name, prior['fields'], now_fn(), select=False))
                             except SubjectChanged:
                                 stale = True
                                 break
@@ -343,13 +363,14 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                                                 genre_tags=prior.get('genre_tags', ()),
                                                 source_run_id=prior.get('run_id'))
                     try:
-                        with store.enrichment_state.subject_guard(t['id'], t['recording_id']):
+                        def _reuse_completed():
                             if isinstance(sink, TrackSink):
                                 sink.reuse_fields(m.name, res.fields, now_fn())
                                 if res.fields.get('mb_recording_id'):
                                     t['mb_recording_id'] = store.tracks.track_for_waterfall(t['id'])['mb_recording_id']
                             else:
                                 _apply(sink, t, res)
+                        _publish_for_subject(store, t, _reuse_completed)
                     except SubjectChanged:
                         stale = True
                         break
@@ -386,8 +407,8 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                                 res, results, matcher, [mod.name for mod in chosen])
                             if choice:
                                 res.fields['genre'] = choice
-                        with store.enrichment_state.subject_guard(t['id'], t['recording_id']):
-                            fields = dict(res.fields)
+                        fields = dict(res.fields)
+                        def _publish_probe_result():
                             if isinstance(sink, TrackSink):
                                 sink.capture_result(run_id, m.name, fields, now_fn(), genre_tags=res.genre_tags)
                             if res.observations:
@@ -399,6 +420,7 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                                     sink.log(run_id, m.name, fld, val)
                             _apply(sink, t, res)
                             results.append(res)
+                        _publish_for_subject(store, t, _publish_probe_result)
                     except SubjectChanged:
                         stale = True
                         break
@@ -420,7 +442,7 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                 if m.tripped() and not error:
                     error = "Provider looks unreachable"
                 try:
-                    with store.enrichment_state.subject_guard(t['id'], t['recording_id']):
+                    _publish_for_subject(store, t, lambda:
                         store.enrichment_state.record_enrichment_attempt(
                             key, m.name, fields, retry=retry, video_id=t.get("video_id"), now=now,
                             error=error,
@@ -428,7 +450,7 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                             providers=[mod.name for mod in chosen],
                             genre_tags=res.genre_tags if res is not None and not retry else (),
                             **({'run_id': run_id, 'delivery_id': sink.result_delivery(m.name)}
-                               if isinstance(sink, TrackSink) else {}))
+                               if isinstance(sink, TrackSink) else {})))
                 except SubjectChanged:
                     stale = True
                     break
@@ -468,10 +490,10 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                 on_progress({"type": "info", "warning": True,
                              "text": f"Cover art lookup failed for {t['title']}: {exc}"})
             try:
-                with store.enrichment_state.subject_guard(t['id'], t['recording_id']):
-                    count, (eff_genre, eff_year) = _finish(sink, results, successful,
-                        attempted == len(chosen), matcher=matcher, now=now_fn())
-                    conflicts_found += count
+                count, (eff_genre, eff_year) = _publish_for_subject(store, t, lambda:
+                    _finish(sink, results, successful,
+                        attempted == len(chosen), matcher=matcher, now=now_fn()))
+                conflicts_found += count
             except SubjectChanged:
                 _changed_subject(store, t, on_progress, i, total)
                 continue

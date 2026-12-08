@@ -15,7 +15,7 @@ from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.repos import artist_keys, catalog_keys, genre_classifications
 from . import discovery_candidates as candidates, discovery_checkpoints, discovery_provenance as provenance
-from yt_playlist.repos.sql import chunked, fetch_in_chunks, in_placeholders
+from yt_playlist.core.sql import chunked, fetch_in_chunks, in_placeholders
 
 # Audio/content columns persisted per discovered track (mirrors the library `tracks` audio set).
 _DTRACK_AUDIO = ("bpm", "danceability", "mood_happy", "mood_sad", "mood_relaxed",
@@ -279,7 +279,7 @@ class DiscoveryRepo(Repo):
     @synchronized
     def delete_discovered_albums(self, browse_ids) -> int:
         """Delete the given pooled albums (rotation / bounds enforcement). Returns the count removed."""
-        ids = list({album_queries.primary_id(self.conn, bid) for bid in browse_ids})
+        ids = list(dict.fromkeys(album_queries.primary_ids(self.conn, browse_ids).values()))
         if not ids:
             return 0
         self.conn.executemany("DELETE FROM discovered_albums WHERE browse_id=?", [(b,) for b in ids])
@@ -470,17 +470,19 @@ class DiscoveryRepo(Repo):
         """Check a bounded prepared selection without reading/scoring either full pool."""
         albums, artists_found = {}, {}
         if album_ids:
-            aliases = {bid: album_queries.primary_id(self.conn, bid) for bid in album_ids}
-            qs = in_placeholders(album_ids)
+            aliases = album_queries.primary_ids(self.conn, album_ids)
+            values = list(dict.fromkeys(aliases.values()))
+            qs = in_placeholders(values)
             albums = {r["browse_id"]: dict(r) for r in self.conn.execute(
                 'SELECT browse_id,artist,artist_id,title,genre,year,thumbnail FROM discovered_albums '
-                f'WHERE browse_id IN ({qs})', list(aliases.values()))}
+                f'WHERE browse_id IN ({qs})', values)}
             genres = self._discovered_album_genres(tuple(albums))
             albums = {browse: {**row, 'genre': genres.get(browse)} for browse, row in albums.items()}
             albums = {bid: albums[preferred]
                       for bid, preferred in aliases.items() if preferred in albums}
         if artist_ids:
-            qs = in_placeholders(artist_ids)
+            unique_artists = list(dict.fromkeys(artist_ids))
+            qs = in_placeholders(unique_artists)
             ownership = ''
             if recheck_artist_ownership:
                 credited = library_recordings_sql(
@@ -492,7 +494,7 @@ class DiscoveryRepo(Repo):
                     f'AND s.origin_id IN {_STARTER_ORIGINS}) OR NOT EXISTS (SELECT 1 FROM ({credited})))')
             artists_found = {r["artist_id"]: dict(r) for r in self.conn.execute(
                 f'SELECT d.artist_id,a.name artist,{self._artist_genre} AS genre,d.thumbnail FROM discovered_artists d '
-                f"JOIN artists a ON a.id=d.artist_id WHERE d.artist_id IN ({qs})" + ownership, list(artist_ids))}
+                f"JOIN artists a ON a.id=d.artist_id WHERE d.artist_id IN ({qs})" + ownership, unique_artists)}
         return albums, artists_found
 
     @snapshot_read
@@ -503,7 +505,8 @@ class DiscoveryRepo(Repo):
 
     @property
     def _artist_genre(self):
-        return genre_classifications.read_expression(self.conn, 'd', 'discovered_artists')
+        from yt_playlist.repos import genre_contract
+        return genre_contract.expression('d')
 
     @finalizer
     @synchronized
@@ -788,8 +791,9 @@ class DiscoveryRepo(Repo):
     @snapshot_read
     def prunable_album_rows(self):
         return [dict(row) for row in self.conn.execute(
-            "SELECT d.browse_id,p.album_id FROM discovered_albums d LEFT JOIN album_provider_ids p "
-            "ON p.provider='youtube' AND p.provider_id=d.browse_id")]
+            "SELECT p.provider_id AS browse_id,a.id AS album_id FROM albums a "
+            "JOIN album_provider_ids p ON p.album_id=a.id AND p.provider='youtube' AND p.is_primary=1 "
+            'WHERE a.discovery_found_at IS NOT NULL')]
 
     @snapshot_read
     def prunable_artist_ids(self):

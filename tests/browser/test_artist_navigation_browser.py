@@ -10,7 +10,7 @@ pytestmark = pytest.mark.browser
 
 def test_homonymous_album_and_playlist_links_open_their_own_artist(live_app, store, page, monkeypatch):
     _, playlist, (matador, other) = seed_artists(store)
-    monkeypatch.setattr('yt_playlist.library.analytics_composition.fetch_artist_info',
+    monkeypatch.setattr('yt_playlist.composition.analytics_composition.fetch_artist_info',
         lambda ctx, name, browse: {'name': name, 'browse_id': browse, 'albums': [],
                                   'bio': 'Biography for ' + browse})
     errors = []
@@ -41,7 +41,7 @@ def test_homonymous_album_and_playlist_links_open_their_own_artist(live_app, sto
 
 def test_library_table_sorting_and_links_survive_navigation(live_app, store, page, monkeypatch):
     _, _, (matador, other) = seed_artists(store)
-    monkeypatch.setattr('yt_playlist.library.analytics_composition.fetch_artist_info',
+    monkeypatch.setattr('yt_playlist.composition.analytics_composition.fetch_artist_info',
         lambda ctx, name, browse: {'name': name, 'browse_id': browse, 'albums': [],
                                   'bio': 'Biography for ' + browse})
     errors = []

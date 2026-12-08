@@ -4,7 +4,7 @@ from contextlib import closing
 
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.migrations import regular, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_installed_pins_are_removed_without_changing_occurrences(tmp_path, monkeypatch):
@@ -41,7 +41,7 @@ def test_installed_pins_are_removed_without_changing_occurrences(tmp_path, monke
                     {row[1] for row in conn.execute('PRAGMA table_info(playlist_items)')})
         saved = database.playlists.device_playlist(pid)
         assert saved['title'] == 'Saved playlist'
-        assert database.playlists.repository.edit_device_playlist(pid, saved['content_hash'], 'undo')
+        assert database.playlists.repository.edit_device_playlist(pid, saved['content_hash'], 'undo', now=2)
         restored = database.playlists.device_playlist(pid)
         assert restored['title'] == 'Previous name'
         assert [row['id'] for row in restored['entries']] == [before[1][0], before[0][0]]

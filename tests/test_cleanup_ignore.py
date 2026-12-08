@@ -29,6 +29,7 @@ def cleanup_client(store, monkeypatch):
 def _count_after_reload(c, store):
     """The home count after the browser's HX-Refresh reload of /cleanup (which re-materializes it)."""
     c.get("/cleanup")                                             # the reload every cleanup edit triggers
+    c.app.state.ctx.work.start_worker(lambda: None).result(5)
     return (store.rec_proposals.get_proposals("cleanup") or {}).get("count", 0)
 
 
@@ -65,7 +66,8 @@ def test_ignore_merge_round_trip(store, cleanup_client):
 
 @pytest.mark.parametrize("near", [False, True])
 def test_dismissed_duplicate_members_still_show_unrelated_overlaps(store, cleanup_client, near):
-    from yt_playlist.library.analysis import analyze_cleanup, prepare_cleanup
+    from yt_playlist.controllers.cleanup import prepare_cleanup
+    from yt_playlist.library.cleanup_analysis import analyze_cleanup
     iid, c = cleanup_client
     tracks = [store.tracks.upsert_track(f"v{i}", f"S{i}", "X", None, 1) for i in range(10)]
     members = [tracks[:6], tracks[:5] + [tracks[6]], tracks[:2] + tracks[7:9]] if near else [

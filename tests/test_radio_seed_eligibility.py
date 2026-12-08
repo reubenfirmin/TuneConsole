@@ -14,7 +14,7 @@ import pytest
 from tests.conftest import seed_catalog_track
 from tests.test_onboarding_routes import _client
 from yt_playlist.repos import catalog_writes as catalog
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import account_growth, rec_params
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_startup import eligible_seeds, starter_tracks
@@ -195,8 +195,8 @@ def test_requested_seed_rechecks_current_eligibility_even_when_already_loaded(st
                 lambda: radio.recordings.start(video_id=tracks[0]['video_id']), worker='radio_launch')
             if condition in ('eligible', 'replayed'):
                 session = launched.result(timeout=10)
-                assert session.selected[0]['video_id'] == tracks[0]['video_id']
-                assert radio.recordings.entries(session)[0]['recordingId'] == session.selected[0]['recording_id']
+                assert session.tracks[0]['video_id'] == tracks[0]['video_id']
+                assert radio.recordings.entries(session)[0]['recordingId'] == session.tracks[0]['recording_id']
                 assert store.playlists.device_playlist(session.local_id)['entries']
                 session.candidates.close()
             else:

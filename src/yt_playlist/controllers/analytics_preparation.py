@@ -17,13 +17,17 @@ def calculate(analytics, playlists, settings, player_events, now, *, worker_runs
 
 
 class ListeningPreparation:
-    def __init__(self, *, snapshot, prepare, publish, discard=None, worker_runs=lambda: ()):
+    def __init__(self, *, snapshot, prepare, publish, discard=None, worker_runs=lambda: (),
+                 capture_destination=None, destination_valid=None):
         self.snapshot, self.prepare, self.publish = snapshot, prepare, publish
         self.discard = discard
         self.worker_runs = worker_runs
+        self.capture_destination = capture_destination
+        self.destination_valid = destination_valid
 
     def build(self, now):
         with self.snapshot() as source:
+            destination = self.capture_destination(source) if self.capture_destination is not None else None
             payload = calculate(source.analytics, source.playlists, source.settings, source.player_events, now,
                                 worker_runs=self.worker_runs())
             edition = select(payload, now,
@@ -37,8 +41,16 @@ class ListeningPreparation:
                 json.dumps(edition, separators=(',', ':'), allow_nan=False), now,
                 input_revision=source.revision)
             published = False
+            applied = False
+            def commit():
+                nonlocal applied
+                if self.destination_valid is not None and not self.destination_valid(destination):
+                    return False
+                self.publish(plan, payload['timezone'])
+                applied = True
+                return True
             try:
-                published = bool(source.publish(lambda: self.publish(plan, payload['timezone'])))
+                published = bool(source.publish(commit)) and applied
             finally:
                 if not published and self.discard is not None:
                     self.discard(plan)

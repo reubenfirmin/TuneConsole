@@ -10,9 +10,11 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, native_sql_calls, reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import migrations, schema_inspection
-from yt_playlist.core.store import Store
-from yt_playlist.library import executor, playlist_positions, sync
+from yt_playlist.core import migrations
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
+from yt_playlist.library import executor, playlist_positions
+from tests import sync_support as sync
 
 
 @pytest.fixture(scope='session')

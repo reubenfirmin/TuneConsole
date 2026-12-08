@@ -10,9 +10,10 @@ import pytest
 
 from tests.test_audio_vibes import sample
 from tests.store_fixture_support import file_consumer_store, without_query_timing
-from yt_playlist.core import fao, sample_files
-from yt_playlist.repos.sqlite_lifecycle import coordinate_updates
-from yt_playlist.core.store import Store
+from yt_playlist.core import fao
+from yt_playlist.repos import sample_files
+from yt_playlist.core.sqlite_lifecycle import coordinate_updates
+from yt_playlist.composition.store import Store
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')

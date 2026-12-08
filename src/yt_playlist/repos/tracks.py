@@ -17,7 +17,7 @@ from yt_playlist.repos.recording_selection import MIX_CONTEXT_ORDER
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.util.thumbnails import is_placeholder_art
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 YOUTUBE_RECORDING_ACTIONS = ('confirm_musicbrainz_recording', 'unlink_musicbrainz_recording', 'undo_musicbrainz_recording')
@@ -92,13 +92,20 @@ class TrackRepo(Repo):
 
     def next_catalog_work_subject(self, now):
         with self._store.read_snapshot() as snapshot:
+            previous = worker_settings.read(snapshot.store.conn, catalog_grooming.WORK_STATE, '{}')
             subject, checkpoint = catalog_grooming.prepare_work_subject(snapshot.store.conn, now)
             if checkpoint is not None:
-                def save_checkpoint():
-                    with self._lock:
-                        worker_settings.save(self.conn, catalog_grooming.WORK_STATE, json.dumps(checkpoint))
+                saved = False
 
-                if not snapshot.publish(save_checkpoint):
+                def save_checkpoint():
+                    nonlocal saved
+                    with self._lock:
+                        if worker_settings.read(self.conn, catalog_grooming.WORK_STATE, '{}') != previous:
+                            return
+                        worker_settings.save(self.conn, catalog_grooming.WORK_STATE, json.dumps(checkpoint))
+                        saved = True
+
+                if not (snapshot.publish(save_checkpoint, validate_inputs=True) and saved):
                     return None
             return subject
 
@@ -181,10 +188,10 @@ class TrackRepo(Repo):
             return version_group_rollout.apply(self.conn, links, now=now)
 
     @snapshot_read
-    def recording_relationships(self, video, *, include_musicbrainz=False, include_works=True, local=False):
+    def recording_relationships(self, video, *, include_musicbrainz=False, include_works=True, local=False, now=None):
         return recording_relationships.detail(self.conn, video, local_id=video if local else None,
                                               include_musicbrainz=include_musicbrainz,
-                                              include_works=include_works)
+                                              include_works=include_works, now=now)
 
     @lookup_read
     def work_identifiers(self, recording_id):
@@ -345,11 +352,12 @@ class TrackRepo(Repo):
         credits = catalog_artist_evidence.source_credits(self.conn, [row['source_id'] for row in rows]) if rows else {}
         names = {}
         if rows:
-            placeholders = in_placeholders(rows)
-            for credit in self.conn.execute(
-                    f'SELECT entry_id,credit FROM entry_artists WHERE entry_id IN ({placeholders}) '
-                    'ORDER BY entry_id,position', [row['source_id'] for row in rows]):
-                names.setdefault(credit['entry_id'], []).append({'name': credit['credit']})
+            for batch in chunked([row['source_id'] for row in rows]):
+                placeholders = in_placeholders(batch)
+                for credit in self.conn.execute(
+                        f'SELECT entry_id,credit FROM entry_artists WHERE entry_id IN ({placeholders}) '
+                        'ORDER BY entry_id,position', batch):
+                    names.setdefault(credit['entry_id'], []).append({'name': credit['credit']})
         for row in rows:
             corrections = json.loads(row.pop('metadata_corrections') or '[]')
             corrected_fields = json.loads(row.pop('metadata_corrected_fields') or '{}')
@@ -627,21 +635,39 @@ class TrackRepo(Repo):
             ORDER BY year DESC,a.title COLLATE NOCASE,a.id
         ''', (*ids, *ids))]
 
-    def _local_display_metadata_cached(self):
-        source = getattr(self._store, '_evidence_source', self._store)
-        stamp = source.db_epoch(self.conn)
-        previous = getattr(source, '_local_display_metadata', None)
-        if stamp is not None and previous is not None and previous[0] == stamp:
-            return previous[1], previous[2]
-        rows = self.conn.execute('''
-            SELECT l.id local_entry_id,l.local_id,l.recording_id,r.identity_key,
-                   c.title,c.artist,c.album,c.mb_year,c.thumbnail
-            FROM track_sources l JOIN catalog_tracks c ON c.recording_id=l.recording_id
-            JOIN recordings r ON r.id=l.recording_id
-            JOIN track_sources s ON s.id=c.id
-            WHERE l.source_type='local'
-            ORDER BY l.id,(s.id=l.id) DESC,s.playback_preferred DESC,s.id
-        ''').fetchall()
+    def _local_display_metadata_rows(self, recording_ids=None):
+        if recording_ids is None:
+            return self.conn.execute('''
+                SELECT l.id local_entry_id,l.local_id,l.recording_id,r.identity_key,
+                       r.effective_title AS title,r.effective_artist AS artist,
+                       s.effective_album AS album,s.effective_mb_year AS mb_year,
+                       s.effective_thumbnail AS thumbnail
+                FROM track_sources l
+                JOIN recordings r ON r.id=l.recording_id
+                JOIN track_sources s ON s.recording_id=l.recording_id
+                WHERE l.source_type='local'
+                ORDER BY l.id,(s.id=l.id) DESC,s.playback_preferred DESC,s.id
+            ''').fetchall()
+        ids = [rid for rid in dict.fromkeys(recording_ids) if rid is not None]
+        if not ids:
+            return []
+        rows = []
+        for batch in chunked(ids):
+            marks = in_placeholders(batch)
+            rows.extend(self.conn.execute(f'''
+                SELECT l.id local_entry_id,l.local_id,l.recording_id,r.identity_key,
+                       r.effective_title AS title,r.effective_artist AS artist,
+                       s.effective_album AS album,s.effective_mb_year AS mb_year,
+                       s.effective_thumbnail AS thumbnail
+                FROM track_sources l
+                JOIN recordings r ON r.id=l.recording_id
+                JOIN track_sources s ON s.recording_id=l.recording_id
+                WHERE l.source_type='local' AND l.recording_id IN ({marks})
+                ORDER BY l.id,(s.id=l.id) DESC,s.playback_preferred DESC,s.id
+            ''', batch).fetchall())
+        return rows
+
+    def _build_local_display_metadata(self, rows):
         local_recordings, local_entries = set(), set()
         for row in rows:
             if row['identity_key'].startswith('@local-recording:'):
@@ -664,6 +690,15 @@ class TrackRepo(Repo):
                 if field not in display and row[column] not in (None, ''):
                     display[field] = row[column]
         by_recording = {row['recording_id']: row for row in result.values()}
+        return result, by_recording
+
+    def _local_display_metadata_cached(self):
+        source = getattr(self._store, '_evidence_source', self._store)
+        stamp = source.db_epoch(self.conn)
+        previous = getattr(source, '_local_display_metadata', None)
+        if stamp is not None and previous is not None and previous[0] == stamp:
+            return previous[1], previous[2]
+        result, by_recording = self._build_local_display_metadata(self._local_display_metadata_rows())
         if stamp is not None:
             source._local_display_metadata = stamp, result, by_recording
         return result, by_recording
@@ -678,8 +713,15 @@ class TrackRepo(Repo):
         return self._local_display_metadata_cached()[0]
 
     @lookup_read
-    def local_display_metadata_by_recording(self):
-        return self._local_display_metadata_cached()[1]
+    def local_display_metadata_by_recording(self, recording_ids=None):
+        if recording_ids is None:
+            return self._local_display_metadata_cached()[1]
+        source = getattr(self._store, '_evidence_source', self._store)
+        stamp = source.db_epoch(self.conn)
+        previous = getattr(source, '_local_display_metadata', None)
+        if stamp is not None and previous is not None and previous[0] == stamp:
+            return previous[2]
+        return self._build_local_display_metadata(self._local_display_metadata_rows(recording_ids))[1]
 
     @snapshot_read
     def track_play_ledger(self, recording_id, *, page=0, limit=None):

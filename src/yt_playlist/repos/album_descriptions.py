@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from yt_playlist.repos import paid_description_access
 from yt_playlist.repos import album_catalog as albums
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 REQUEST_COLUMNS = (

@@ -3,7 +3,7 @@ import json
 
 from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.repos import catalog_writes as catalog
-from yt_playlist.core import metadata_runtime_files
+from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.repos import metadata_runtime
 
 

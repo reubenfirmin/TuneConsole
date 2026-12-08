@@ -17,7 +17,7 @@ def runtime_head(conn, key):
 
 
 def source_values(conn, source_key, max_bytes=256 * 1024, *, store=None):
-    from yt_playlist.core import metadata_runtime_files as files
+    from yt_playlist.repos import metadata_runtime_files as files
     row = conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', (source_key,)).fetchone()
     if row is None:
         return {}
@@ -55,7 +55,7 @@ def _record(conn, entry_id, provider, observations, *, run_id, now, recording_id
 
 
 def _record_runtime(conn, entry_id, provider, grouped, *, run_id, now, recording_id):
-    from yt_playlist.core import metadata_runtime_files as files
+    from yt_playlist.repos import metadata_runtime_files as files
     from yt_playlist.repos import metadata_runtime as runtime
     runtime.reserve(conn)
     for (scope, entity), values in grouped.items():

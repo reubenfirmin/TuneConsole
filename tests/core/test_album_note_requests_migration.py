@@ -7,7 +7,7 @@ import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.core.migrations import current
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 ALBUM = {'browse_id': 'release-one', 'artist': 'Artist', 'title': 'Release',
          'year': '2020', 'thumbnail': None}

@@ -103,13 +103,13 @@ def test_partial_addition_publishes_only_confirmed_effects_without_retry():
 
 
 def test_generated_command_owns_effects():
-    access, modes = Mock(), Mock()
+    access = Mock()
     client = Mock()
     access.resolve.return_value = 4, client
     create, measure, respond, enrich, navigate = [Mock() for _ in range(5)]
     create.return_value = dict(pid=9, new_ytm='exact', added=2)
     recipes = Mock()
-    command = GeneratedPlaylists(access, modes, create=create, now=lambda: 50,
+    command = GeneratedPlaylists(access, create=create, now=lambda: 50,
         measure=measure, respond=respond, enrich=enrich, navigate=navigate,
         recipes=recipes)
     recipe = dict(model='fresh', mode_id=3, opportunity_id='offer', option_id='option')

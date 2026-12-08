@@ -112,9 +112,11 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
     main = store.accounts.upsert_account('Main', None, True)
     brand = store.accounts.upsert_account('Brand', 'brand-A', False)
     store.tracks.upsert_track('known-video', 'Song', 'Artist', '', None)
-    from yt_playlist.library import player_events
+    from tests import player_event_support as player_events
+    from yt_playlist.composition import playback_feedback
     accepted = before in ('main', 'brand')
     assert player_events.handle_player_event(SimpleNamespace(store=store), event, 100) is accepted
+    playback_feedback.drain(store)
     rows = store.player_events.player_events_since(0)
     assert [row['kind'] for row in rows] == (['rate', 'confirmed_rating'] if accepted else [])
     expected = main if before == 'main' else brand if before == 'brand' else None

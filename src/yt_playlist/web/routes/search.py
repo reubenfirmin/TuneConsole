@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 from typing import Literal
 from uuid import UUID, uuid4
 from yt_playlist.core.music_api_contract import PlayMusic
-from yt_playlist.library.search_composition import library_search
+from yt_playlist.composition.search_composition import library_search
 from yt_playlist.rec import search_choices
 from yt_playlist.web.routes.music_api import play_music
 

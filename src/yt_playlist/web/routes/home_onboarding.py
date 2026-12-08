@@ -69,10 +69,6 @@ def build(ctx):
         onboarding.dismiss_update_nudge(store, v)
         return Response(status_code=200)
 
-    @router.get("/home/onboard/radio")
-    def home_onboard_radio(request: Request):
-        return sample_fragment(ctx, request, "onboard_radio")
-
     @router.get("/home/onboard/status")
     def home_onboard_status():
         return onboarding.status(store, now_fn(), ctx.jobs, ctx.rec_worker)
@@ -92,10 +88,5 @@ def build(ctx):
         if starter['kind'] == 'radio':
             return templates.TemplateResponse(request, '_partials/onboarding_radio.html', starter)
         return templates.TemplateResponse(request, '_partials/onboarding_start.html', starter)
-
-    @router.post("/onboard/done")
-    def onboard_done():
-        onboarding.complete(store)
-        return Response(status_code=200, headers={"HX-Refresh": "true"})
 
     return router

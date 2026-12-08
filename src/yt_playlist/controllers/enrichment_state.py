@@ -9,7 +9,7 @@ from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.metadata_contract import Capture, clock
 from yt_playlist.repos.metadata_observations import SubjectChanged
-from yt_playlist.core.metadata_runtime_files import MAX_BYTES
+from yt_playlist.repos.metadata_runtime_files import MAX_BYTES
 from yt_playlist.core.metadata_file_contract import describe
 from yt_playlist.util.music_catalog import release_year
 
@@ -83,6 +83,9 @@ class EnrichmentState:
         """Read one retained provider fact without scanning the recording's history."""
         fact = self._source_fact(entry_id, provider, scope, entity, field)
         return fact['value'] if fact is not None else None
+
+    def genre_work(self, recording_id, reference):
+        return self.repository.genre_work(recording_id, reference)
 
     def _source_fact(self, entry_id, provider, scope, entity, field):
         subject = self.repository.capture_inputs(entry_id)

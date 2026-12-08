@@ -29,14 +29,14 @@ def test_discovery_read_does_not_block_ui_and_stops_on_shutdown(tmp_path, monkey
     work = Activity()
     worker = RecWorker(SimpleNamespace(store=store, work=work,
         logger=logging.getLogger(__name__), now_fn=lambda: 100))
+    from yt_playlist.core.read_role import is_background_read
     entered = threading.Event()
-    original = store.read_snapshot
+    original = store._acquire_reader
 
-    @contextmanager
-    def paused_reader():
-        with original() as snapshot:
-            assert snapshot.store.conn is not store.conn
-
+    def paused_reader(**kwargs):
+        reader = original(**kwargs)
+        assert reader._connection is not store._connection
+        if is_background_read():
             def progress():
                 entered.set()
                 # Simulate a long statement on the real private SQLite connection.
@@ -44,10 +44,10 @@ def test_discovery_read_does_not_block_ui_and_stops_on_shutdown(tmp_path, monkey
                 worker._stop.wait(5)
                 return interrupt_query()
 
-            snapshot.store.conn.set_progress_handler(progress, 1)
-            yield snapshot
+            reader._connection.set_progress_handler(progress, 1)
+        return reader
 
-    monkeypatch.setattr(store, "read_snapshot", paused_reader)
+    monkeypatch.setattr(store, "_acquire_reader", paused_reader)
     monkeypatch.setattr(worker, "_rebuild", lambda: worker._stage("discovery", query, store))
 
     async def interaction():

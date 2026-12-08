@@ -14,7 +14,7 @@ from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.library.spotify_library import import_spotify_library
 from yt_playlist.library.executor import add_tracks_to_playlist
-from yt_playlist.library.playlist_generated import create_generated_playlist
+from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.rec import discover, graduation, scorecard, scoring, surfaces
 
 DAY = 86400

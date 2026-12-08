@@ -1,6 +1,6 @@
 import pytest
 
-from yt_playlist.controllers import access_configuration
+from yt_playlist.providers import access_configuration
 from yt_playlist.core import paths
 from yt_playlist.providers import deepseek, discogs, lastfm
 

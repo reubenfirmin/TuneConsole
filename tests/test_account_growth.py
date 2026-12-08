@@ -88,7 +88,7 @@ def test_integrations_stop_recommending_after_connection_or_import(store, monkey
 
 
 def test_guidance_follows_artist_picks_then_owned_music_without_demanding_more_listens(store):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
     from yt_playlist.rec import artist_start
 
     def guidance():

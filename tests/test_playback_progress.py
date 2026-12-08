@@ -16,7 +16,7 @@ const root = 'src/yt_playlist/web/static/';
 const window = new EventTarget(), document = new EventTarget();
 window.playbackController = {state: () => null, observeYouTube() {}};
 let now = 0, next = 0, calls = 0;
-const frames = new Map(), timers = new Map(), deadlines = new Map();
+const frames = new Map(), timers = new Map(), progressTimers = new Map(), deadlines = new Map();
 window.performance = {now: () => now};
 document.readyState = 'loading';
 document.getElementById = () => null;
@@ -26,8 +26,13 @@ const context = vm.createContext({window, document, CustomEvent, AbortController
   location: new URL('http://localhost/artists'), URL,
   requestAnimationFrame: fn => { frames.set(++next, fn); return next; },
   cancelAnimationFrame: id => frames.delete(id),
-  setInterval: fn => { timers.set(++next, fn); return next; },
-  clearInterval: id => timers.delete(id),
+  setInterval: (fn, ms) => {
+    const id = ++next;
+    if (ms === 100) progressTimers.set(id, {fn, ms, nextAt: now + ms});
+    else timers.set(id, fn);
+    return id;
+  },
+  clearInterval: id => { timers.delete(id); progressTimers.delete(id); },
   setTimeout: (fn,ms) => { deadlines.set(++next, {fn,at:now+ms}); return next; },
   clearTimeout: id => deadlines.delete(id),
   fetch: async () => { calls++; return {ok: true, json: async () => status}; },
@@ -42,6 +47,12 @@ window.addEventListener('playback-progress',e => dock.applyProgress(e.detail));
 const tick = ms => {
   now += ms;
   const pending = [...frames.values()]; frames.clear(); pending.forEach(fn => fn(now));
+  for (const [id, interval] of [...progressTimers]) {
+    if (progressTimers.has(id) && interval.nextAt <= now) {
+      interval.nextAt = now + interval.ms;
+      interval.fn();
+    }
+  }
   for (const [id,deadline] of [...deadlines]) {
     if (deadline.at <= now) { deadlines.delete(id); deadline.fn(); }
   }
@@ -64,7 +75,7 @@ async function snapshot(changes={}, connected=true) {
   assert.equal(dock.timing.position,90,'forward seek replaces the anchor');
   await snapshot({position:4,paused:true});
   tick(500); assert.equal(dock.timing.position,4,'pause freezes progress');
-  assert.equal(frames.size,0);
+  assert.equal(progressTimers.size,0);
   tick(7600); assert.equal(dock.timing.position,null,'paused timing also expires during a hanging request');
   assert.equal(dock.timing.duration,null); assert.equal(deadlines.size,0);
   await snapshot({position:4}); tick(1000); assert.equal(dock.timing.position,5);
@@ -72,7 +83,7 @@ async function snapshot(changes={}, connected=true) {
   assert.equal(dock.timing.position,0,'new video does not borrow the previous position');
   tick(500); assert.equal(dock.timing.position,.5);
   await snapshot({video_id:'two',position:59.95,duration:60});
-  tick(60); assert.equal(dock.timing.position,60); assert.equal(frames.size,0);
+  tick(100); assert.equal(dock.timing.position,60); assert.equal(progressTimers.size,0);
   for (const duration of [null,0,-1,'200',NaN,Infinity]) {
     await snapshot({duration});
     assert.equal(dock.timing.duration,null);
@@ -80,30 +91,30 @@ async function snapshot(changes={}, connected=true) {
   }
   for (const position of [null,-1,'12',NaN,Infinity]) {
     await snapshot({position});
-    assert.equal(dock.timing.position,null); assert.equal(frames.size,0);
+    assert.equal(dock.timing.position,null); assert.equal(progressTimers.size,0);
   }
   await snapshot(); tick(8100);
   assert.equal(dock.timing.position,null,'a hanging request cannot animate expired playback');
-  assert.equal(frames.size,0);
+  assert.equal(progressTimers.size,0);
   await snapshot({position:30});
   assert.equal(dock.timing.position,30,'fresh reconnect restores authoritative position');
   for (const changes of [{output_ready:false}, {ended:true}, {muted:true}, {tab_muted:true}]) {
     await snapshot(changes); tick(500);
     assert.equal(dock.timing.position,10,'unready, ended or muted output cannot animate');
-    assert.equal(frames.size,0);
+    assert.equal(progressTimers.size,0);
   }
   await snapshot({resume_unverified:true}); tick(500);
   assert.equal(dock.timing.position,null,'a failed resume clock is not playback progress');
   assert.equal(dock.controlPaused(),true,'an unconfirmed resume keeps the Play control');
   await snapshot({},false); tick(1000);
-  assert.equal(dock.timing.position,null); assert.equal(frames.size,0);
+  assert.equal(dock.timing.position,null); assert.equal(progressTimers.size,0);
   status = {connected:true,now_playing:null};
   await owner.refresh(); tick(1000);
   assert.equal(dock.timing.position,null,'a removed track leaves a usable unknown timing object');
-  assert.equal(dock.timing.duration,null); assert.equal(frames.size,0);
+  assert.equal(dock.timing.duration,null); assert.equal(progressTimers.size,0);
   await snapshot(); owner.stop(); tick(1000);
   assert.equal(dock.timing.position,null,'suspended pages cannot keep animating');
-  assert.equal(frames.size,0); assert.equal(timers.size,0); assert.equal(deadlines.size,0);
+  assert.equal(progressTimers.size,0); assert.equal(timers.size,0); assert.equal(deadlines.size,0);
   assert.equal(dock.timeLabel(null),'--:--'); assert.equal(dock.timeLabel(0),'0:00');
   assert.equal(dock.timeLabel(125.9),'2:05'); assert.equal(dock.timeLabel(3725),'1:02:05');
 })().catch(error => { console.error(error); process.exitCode=1; });

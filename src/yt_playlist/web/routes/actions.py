@@ -6,6 +6,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from yt_playlist.core import action_policy
 from yt_playlist.util.action_kinds import (
     ADD_TRACKS, APPLY_MERGE, COPY_INTO, COPY_PLAYLIST, DELETE_EMPTY, DELETE_PLAYLIST,
     MOVE_IDENTITY, PLAN, REMOVE_TRACK, REMOVE_LOCAL_PLAYLIST, RENAME_PLAYLIST, SAVE_CATALOG_ENTITY, SAVE_SONG, UNDO, is_undoable)
@@ -127,6 +128,7 @@ def build(ctx) -> APIRouter:
         rows = []
         captured, playlists = ctx.action_queries().listing()
         originals = {action.id: action for action in captured}
+        now = now_fn()
         for a in captured:
             try:
                 undo = json.loads(a.undo_json or "{}")
@@ -157,9 +159,11 @@ def build(ctx) -> APIRouter:
                     'Undo incomplete. Progress is saved; resume this Undo to continue.')
             deletions = undo.get("deletions", [])
             rows.append({"a": a, "desc": _action_desc(a, playlists, originals, params=params),
-                         "undoable": is_undoable(a.kind) and not retry_action and (a.kind != DELETE_PLAYLIST or
-                             bool(undo.get('backup')) or
-                             bool(deletions) and all(entry.get('backup') for entry in deletions)),
+                         "undoable": (is_undoable(a.kind) and not retry_action
+                                      and not action_policy.undo_expired(a, now)
+                                      and (a.kind != DELETE_PLAYLIST or
+                                           bool(undo.get('backup')) or
+                                           bool(deletions) and all(entry.get('backup') for entry in deletions))),
                          "when": _when(a.created_at), "recovery_notice": recovery_notice,
                          "notice": notice if not recovery_notice else None,
                          "deletions": deletions,

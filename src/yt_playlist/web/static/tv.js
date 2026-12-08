@@ -132,7 +132,7 @@ function tvHome(maximum = 15) {
       syncView = () => {
         const slot = document.querySelector('.tv-slot');
         const dashboard = slot?.closest('.home-dashboard');
-        this.setVisible(!!dashboard && Alpine.$data(dashboard).panel === 'tv');
+        this.setVisible(!!dashboard && dashboard.dataset.panel === 'tv');
         viewObserver.disconnect();
         viewObserver.observe(this.$el);
         viewObserver.observe(document.body);

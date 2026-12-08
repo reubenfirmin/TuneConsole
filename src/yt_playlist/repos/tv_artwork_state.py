@@ -3,7 +3,7 @@ import json
 from uuid import uuid4
 
 from yt_playlist.repos import artist_keys, worker_settings
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 KEY = 'tv_artwork'

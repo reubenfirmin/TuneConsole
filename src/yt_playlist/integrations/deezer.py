@@ -17,7 +17,9 @@ from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_can
 from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.integrations.retry_bookkeeping import bounded_put, retry_deadline
 from yt_playlist.util import net
-from yt_playlist.util.matching import normalize, recording_duration_matches, recording_title
+from yt_playlist.util.matching import (
+    artist_matches, lookup_title, normalize, primary_artist, recording_duration_matches, recording_title,
+)
 
 API = 'https://api.deezer.com'
 USER_AGENT = 'yt-playlist/0.1 +https://4rc.io'
@@ -42,13 +44,27 @@ def _title(track):
     return title
 
 
-def _matches(track, title, artist):
+def _title_matches(candidate_title, title, *, allow_stripped_feat=False):
+    wanted = recording_title(title)
+    if not wanted:
+        return False
+    if candidate_title == wanted:
+        return True
+    if allow_stripped_feat:
+        stripped = recording_title(lookup_title(title, strip_feat=True))
+        if stripped and candidate_title == stripped:
+            return True
+    return False
+
+
+def _matches(track, title, artist, *, allow_stripped_feat=False):
     wanted = normalize(artist)
-    if not wanted or not recording_title(title) or _title(track) != recording_title(title):
+    if not wanted or not _title_matches(_title(track), title, allow_stripped_feat=allow_stripped_feat):
         return False
     names = [(track.get('artist') or {}).get('name') or '']
     names.extend(credit.get('name') or '' for credit in track.get('contributors') or [])
-    return wanted in {normalize(name) for name in (*names, ' & '.join(names[1:]))}
+    candidates = (*names, ' & '.join(names[1:]))
+    return artist_matches(artist, candidates)
 
 
 def _isrcs(value):
@@ -56,18 +72,19 @@ def _isrcs(value):
     return {re.sub(r'[^A-Z0-9]', '', str(item).upper()) for item in values if item}
 
 
-def _select_track(data, title, artist, duration, isrc, *, details):
+def _select_track(data, title, artist, duration, isrc, *, details, allow_stripped_feat=False):
     matches, seen = [], set()
     wanted_isrc = _isrcs(isrc)
     for candidate in data[:10]:
         track_id = candidate.get('id')
-        if track_id is None or track_id in seen or _title(candidate) != recording_title(title):
+        if (track_id is None or track_id in seen
+                or not _title_matches(_title(candidate), title, allow_stripped_feat=allow_stripped_feat)):
             continue
         seen.add(track_id)
         track = details.get(track_id)
         if not isinstance(track, dict) or track.get('error'):
             return None
-        if track.get('id') != track_id or not _matches(track, title, artist):
+        if track.get('id') != track_id or not _matches(track, title, artist, allow_stripped_feat=allow_stripped_feat):
             continue
         if wanted_isrc and not wanted_isrc.intersection(_isrcs(track.get('isrc'))):
             continue
@@ -286,26 +303,41 @@ class DeezerIAO(BaseIAO):
         return self.get(API + '/search/track?' + urllib.parse.urlencode(
             {'q': f'{artist} {title}', 'limit': '10'}))
 
+    def _lookup_once(self, search_title, search_artist, match_title, match_artist, *,
+                     duration=None, isrc=None, allow_stripped_feat=False):
+        response = self.search_tracks(search_title, search_artist)
+        if not isinstance(response, dict) or response.get('error'):
+            return None, {}
+        candidates = response.get('data') or []
+        details = {}
+        for candidate in candidates[:10]:
+            identity = candidate.get('id')
+            if (identity is None or identity in details
+                    or not _title_matches(_title(candidate), match_title, allow_stripped_feat=allow_stripped_feat)):
+                continue
+            detail = self.get(API + f'/track/{identity}')
+            if not isinstance(detail, dict) or detail.get('error'):
+                return None, {}
+            details[identity] = detail
+        return _select_track(candidates, match_title, match_artist, duration, isrc,
+                             details=details, allow_stripped_feat=allow_stripped_feat), details
+
     def lookup(self, title, artist, *, duration=None, isrc=None):
         """Return facts only after identifying the exact Deezer recording."""
         empty = _empty()
-        if not recording_title(title) or not normalize(artist):
+        query_title = lookup_title(title)
+        if not recording_title(query_title) or not normalize(artist):
             return empty
         try:
-            response = self.search_tracks(title, artist)
-            if not isinstance(response, dict) or response.get('error'):
-                return empty
-            candidates = response.get('data') or []
-            details = {}
-            for candidate in candidates[:10]:
-                identity = candidate.get('id')
-                if identity is None or identity in details or _title(candidate) != recording_title(title):
-                    continue
-                detail = self.get(API + f'/track/{identity}')
-                if not isinstance(detail, dict) or detail.get('error'):
-                    return empty
-                details[identity] = detail
-            track = _select_track(candidates, title, artist, duration, isrc, details=details)
+            track, details = self._lookup_once(
+                query_title, artist, query_title, artist, duration=duration, isrc=isrc)
+            if track is None:
+                fallback_title = lookup_title(title, strip_feat=True)
+                fallback_artist = primary_artist(artist)
+                if fallback_title != query_title or fallback_artist != artist.strip():
+                    track, details = self._lookup_once(
+                        fallback_title, fallback_artist, query_title, artist,
+                        duration=duration, isrc=isrc, allow_stripped_feat=True)
         except (WorkClosing, WorkBudgetExceeded):
             raise
         except Exception as error:
@@ -373,7 +405,7 @@ class DeezerIAO(BaseIAO):
 
     @staticmethod
     def _project(track, album):
-        from yt_playlist.providers.artist_credits import deezer as credits_for_track
+        from yt_playlist.util.artist_credits import deezer as credits_for_track
         facts = _empty()
         if credits := credits_for_track(track):
             facts['artist_credits'] = credits
@@ -403,6 +435,7 @@ class DeezerIAO(BaseIAO):
             if genres:
                 facts['release_id'] = album.get('id') or track_album.get('id')
                 facts['release_genres'] = genres
+                facts['release_record_type'] = album.get('record_type') or None
                 facts['matched_track_id'] = track.get('id')
             facts['year'] = facts['year'] or _year(album.get('release_date'))
         return facts

@@ -11,7 +11,7 @@ from tests.store_fixture_support import (
 from yt_playlist.core.evidence_ledger import (
     EvidenceBudgetExceeded, EvidenceConflict, EvidenceLedger, canonical, library_byte_budget,
 )
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core import fao
 
 

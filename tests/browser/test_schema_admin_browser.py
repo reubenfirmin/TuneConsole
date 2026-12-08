@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect
 
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 
 
 @pytest.fixture(autouse=True)

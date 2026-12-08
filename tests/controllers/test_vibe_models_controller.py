@@ -9,7 +9,7 @@ from tests.repository_mock_support import no_database
 from yt_playlist.controllers.vibe_models import VibeModels
 from yt_playlist.core import fao, vibe_model_files
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core.vibe_provenance import ProvenanceFiles
+from yt_playlist.composition.vibe_provenance import ProvenanceFiles
 from yt_playlist.repos.vibe_models import VibeModelsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')

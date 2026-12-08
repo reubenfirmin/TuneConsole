@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 from yt_playlist.core.activity import activity_for
 from yt_playlist.core.road_trip_contract import MIN_TARGET_MINUTES, MAX_TARGET_MINUTES
 from yt_playlist.web.context import Ctx, request_form
-from yt_playlist.library.road_trip_composition import drafts as compose_drafts
+from yt_playlist.composition.road_trip_composition import drafts as compose_drafts
 
 
 def _clean_list(raw):
@@ -119,7 +119,6 @@ def build(ctx) -> APIRouter:
         return _body(request, recipe_id)
 
     @router.post("/road_trip/draft/{recipe_id}/tilt")
-    @router.post("/road_trip/draft/{recipe_id}/tilt/v2")
     def tilt_draft(request: Request, recipe_id: int, form=Depends(request_form)):
         """Set the requested percentage and proportionally rebalance the rest of its slider group.
         The controls retain these targets while the worker finds matching tracks."""

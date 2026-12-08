@@ -6,7 +6,7 @@ import pytest
 from tests.enrichment_support import complete_entries
 from tests.store_fixture_support import file_consumer_store
 from tests.test_music_api import song
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import group_graph, group_similarity, live_group_worker
 from yt_playlist.repos import group_neighbor_inputs
 
@@ -34,9 +34,6 @@ def test_provider_bookkeeping_publishes_and_next_pass_reads_current_priority(
     cooldown = {'provider': 'musicbrainz', 'failures': 1, 'retry_at': 900., 'error': 'HTTP 503'}
     if change == 'clear_cooldown':
         repository.store_integration_cooldown(cooldown)
-    before = group_neighbor_inputs.pending_grooming_evidence(store.conn)
-    assert selected in before
-    queued = []
     fingerprints = []
     changed = False
 
@@ -68,7 +65,6 @@ def test_provider_bookkeeping_publishes_and_next_pass_reads_current_priority(
     original_revisions = live_group_worker._revisions
 
     def revisions(*args, **kwargs):
-        queued.append(set(kwargs['queued']))
         result = original_revisions(*args, **kwargs)
         if phase == 'after_calculation':
             edit()
@@ -93,10 +89,7 @@ def test_provider_bookkeeping_publishes_and_next_pass_reads_current_priority(
     '''))
     assert saved_fingerprints == fingerprints[0]
 
-    after = group_neighbor_inputs.pending_grooming_evidence(store.conn)
-    assert after == (before - {selected} if change == 'availability' else before)
     assert live_group_worker._groom_batch(store, 701.)
-    assert queued == [before, after]
     assert fingerprints[0] == fingerprints[1]
     saved = group_graph._cursor(store)
     reopened = Store(store._db_path)

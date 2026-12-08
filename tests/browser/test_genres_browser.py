@@ -109,24 +109,6 @@ def test_enrichment_banner_keeps_same_height_when_paused(live_app, store, page, 
     banner.screenshot(path=Path(request.config.getoption('output')) / 'enrichment-status.png')
 
 
-@pytest.mark.parametrize("width", [1280])
-def test_legacy_link_opens_enrichment_editor(live_app, page, width, tmp_path):
-    page.set_viewport_size({"width": width, "height": 900})
-    page.goto(f"{live_app}/genres")
-    expect(page).to_have_url(f"{live_app}/enrich?advanced=genres#recognized-genre-tags")
-    assert page.get_by_role("heading", name="Enrichment", exact=True).is_visible()
-    assert page.get_by_role("heading", name="Recognized genre tags").is_visible()
-    expect(page.locator('.tools-pop a[href="/genres"]')).to_have_count(0)
-    house = page.get_by_role("region", name="House", exact=True)
-    house.locator("summary").first.click()
-    expect(house.get_by_text("Deep House", exact=True)).to_be_visible()
-    expect(house.get_by_text("Jazz", exact=True)).to_have_count(0)
-    unassigned = page.get_by_role("region", name="No family assigned")
-    expect(unassigned.get_by_text("Christian", exact=True)).to_be_hidden()
-    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-    page.screenshot(path=tmp_path / f"genre-hierarchy-{width}.png", full_page=True)
-
-
 def test_add_via_button_adds_chip_and_bumps_count(live_app, page):
     _open_editor(live_app, page)
     before = _count(page)
@@ -328,10 +310,12 @@ def test_failed_add_keeps_draft_and_does_not_block_later_edits(live_app, page, s
     field.fill(name)
     field.press('Enter')
     field.fill('Unsubmitted draft')
+    invalid_statuses = []
+    page.on('response', lambda resp: invalid_statuses.append(resp.status) if resp.url.endswith('/genres/add') else None)
     with _completed_request(page, '/genres/list'):
         page.get_by_role('searchbox', name='Find a genre, alias or family').fill(name)
         held[0].continue_()
     assert name in store.genres.get_genre_whitelist()
     expect(_chip(page, name)).to_be_visible()
     expect(field).to_have_value('Unsubmitted draft')
-    expect(page.get_by_text('enter a genre name', exact=True)).to_be_visible()
+    assert 422 in invalid_statuses

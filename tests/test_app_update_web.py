@@ -12,7 +12,7 @@ from starlette.testclient import TestClient
 from yt_playlist.web.jobs import SyncJobs
 from yt_playlist.web.routes import app_update
 from yt_playlist.core.activity import Activity, WorkClosing
-from yt_playlist.library.update_composition import desktop
+from yt_playlist.composition.update_composition import desktop
 
 
 class FakeUpdater:
@@ -243,6 +243,8 @@ def test_real_application_allows_cancellation_while_other_mutations_are_blocked(
     app = create_app(store, lambda: {}, updater=updater, background_work=False)
     ctx = app.state.ctx
     with TestClient(app, base_url="http://127.0.0.1:9123") as client:
+        ctx.work.start_worker(lambda: None).result(3)
+        assert ctx.work.wait(3)
         ctx.work.command(lambda: None)
         finish = ctx.work.admit("playlist save")
         try:

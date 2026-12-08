@@ -12,7 +12,7 @@ from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.core.activity import Activity
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.repos import sync_state
-from yt_playlist.library import sync
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.library.sync_outcomes import sync_due
 from yt_playlist.rec.actions import sync_status

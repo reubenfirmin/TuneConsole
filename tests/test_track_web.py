@@ -156,7 +156,7 @@ def test_track_albums_cover_displayed_versions_with_distinct_release_metadata(so
 
 @pytest.mark.parametrize('composition_first', [False, True])
 def test_cover_and_remix_exclusion_is_independent_of_link_order(songs, composition_first):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
     from yt_playlist.util.version_policy import VersionSelection
 
     store, http = songs['store'], songs['http']
@@ -187,7 +187,7 @@ def test_cover_and_remix_exclusion_is_independent_of_link_order(songs, compositi
 
 @pytest.mark.parametrize('composition_first', [False, True])
 def test_correcting_a_composition_updates_its_remixes_and_edits(songs, composition_first):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
     from yt_playlist.util.version_policy import VersionSelection
 
     store, http = songs['store'], songs['http']

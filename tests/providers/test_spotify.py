@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.integrations import spotify as transport
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.library.spotify_library import load_spotify_library

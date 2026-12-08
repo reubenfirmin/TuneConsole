@@ -7,7 +7,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.group_evidence import GroupEvidence
 from yt_playlist.controllers.home_outputs import HomeOutputs
-from yt_playlist.core import home_outputs
+from yt_playlist.repos import home_outputs
 from yt_playlist.core.recommendation_files import RecommendationFiles
 from yt_playlist.repos.home_cache import HomeCacheRepo
 

@@ -295,3 +295,64 @@ def test_plain_toggle_requires_a_desired_state_and_seek_rejects_nonfinite_positi
     assert asyncio.run(commands.toggle('toggle', videoId='old'))['ok'] is False
     assert asyncio.run(commands.seek('new', float('nan')))['ok'] is False
     player.send_control.assert_not_called()
+
+
+def test_matching_occurrence_resolves_repeats_past_local_only_entries(store):
+    from yt_playlist.library.playback_context import normalize_playlist_id
+
+    assert normalize_playlist_id('RDAMPLPL123') == 'PL123'
+    assert normalize_playlist_id('VLPL123') == 'PL123'
+    assert normalize_playlist_id('@playlist:abc') == '@playlist:abc'
+    assert normalize_playlist_id('') == ''
+
+    entries = [
+        {'id': 10, 'recording_id': 1, 'title': 'Local Intro', 'artist': 'Artist', 'youtube_ids': []},
+        {'id': 11, 'recording_id': 2, 'title': 'Repeated', 'artist': 'Artist', 'youtube_ids': ['vid-rep']},
+        {'id': 12, 'recording_id': 3, 'title': 'Middle Local', 'artist': 'Artist', 'youtube_ids': []},
+        {'id': 13, 'recording_id': 2, 'title': 'Repeated', 'artist': 'Artist', 'youtube_ids': ['vid-rep']},
+    ]
+    playing = {'video_id': 'vid-rep', 'title': 'Repeated', 'artist': 'Artist', 'playlist_ytm_id': 'PL_MIX'}
+    # Ambiguous without native index.
+    assert matching_occurrence(entries, playing, store.tracks) is None
+    # Native mirror index 0 -> first YouTube entry (occurrence 11); index 1 -> second (occurrence 13).
+    assert matching_occurrence(entries, {**playing, 'queue_item': {'index': 0}}, store.tracks)['id'] == 11
+    assert matching_occurrence(entries, {**playing, 'queue_item': {'index': 1}}, store.tracks)['id'] == 13
+    # Out-of-range index fails closed rather than associating another occurrence.
+    assert matching_occurrence(entries, {**playing, 'queue_item': {'index': 3}}, store.tracks) is None
+
+
+def test_radio_observed_entry_matches_alternate_youtube_source_and_vl_prefix(store):
+    from yt_playlist.web.radio_recording_playback import RecordingRadioPlayback
+    from yt_playlist.web.radio_state import Session
+
+    account, playlist, occurrence, recording_id = saved_queue(store)
+    store.tracks.observe_track_entry('alt-upload', 'Different Upload Title', 'Other Label', now=12)
+    with store.conn:
+        store.conn.execute('UPDATE track_sources SET recording_id=? WHERE video_id=?',
+                           (recording_id, 'alt-upload'))
+        store.conn.execute('UPDATE playlist_scopes SET provider_playlist_id=? WHERE id=?',
+                           ('PL_ON_AIR', playlist.playlist_scope_id))
+    playback = RecordingRadioPlayback(
+        store,
+        lambda: NS(
+            queue=lambda req: [{'source': 'youtube', 'videoId': 'saved', 'recordingId': recording_id,
+                                'occurrenceId': occurrence, 'playlistId': playlist.id}],
+            playlist_source=lambda pid, occ: {'source': 'youtube', 'videoId': 'saved',
+                                              'recordingId': recording_id, 'occurrenceId': occ,
+                                              'playlistId': pid},
+        ),
+        None,
+        lambda: 100.0,
+        lambda s: None,
+    )
+    session = Session(NS(tuning={}), 'Radio', local_id=playlist.id)
+    observed = playback.observed_entry(
+        session,
+        {'video_id': 'alt-upload', 'title': 'Different Upload Title', 'artist': 'Other Label',
+         'playlist_ytm_id': 'VLPL_ON_AIR', 'output_ready': True, 'brand_known': True},
+        account,
+    )
+    assert observed is not None
+    assert observed['occurrenceId'] == occurrence
+    assert observed['recordingId'] == recording_id
+    assert observed['videoId'] == 'alt-upload'

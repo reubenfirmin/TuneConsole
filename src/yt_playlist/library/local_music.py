@@ -15,7 +15,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from yt_playlist.core.activity import WorkClosing, cancellable_work, check_stopping
 from yt_playlist.core.domain_lock import DomainLock
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.worker_coordinator import checkpoint as worker_checkpoint, finalizer
 from yt_playlist.core.local_source_policy import (
     SCAN_CHECKPOINT, artwork_url, confirmed_source, display_metadata, local_recordings,
     original_metadata, source_available, verified_identification,
@@ -266,6 +266,7 @@ class LocalMusic:
         for root, folder in snapshot.get('folders', {}).items():
             if not _folder_available(Path(root), folder) and folder.get('available', True):
                 snapshot = self._with_offline_folder(snapshot, root)
+        self._catalog_reviews = {}
         self._published = stored, _catalog(stored, shared=store.tracks.local_display_metadata())
         if stored.get('files'):
             store.tracks.restore_local_albums(stored, self.now())
@@ -273,13 +274,22 @@ class LocalMusic:
             self._publish(snapshot)
         self.progress = None
         self.identification_progress = None
+        self._identification_active = False
+        self._identification_batch = None
+        self._pending_for_retry = None
         self.last_failure = None
         self.last_scan_folder = None
         self._identity_epoch = 0
         self._scan_cancel = Event()
         self._auto_scan_queue = []
-        self._catalog_reviews = {}
         self._metadata_associations_started = False
+
+    def _run_mutation(self, target, *args, **kwargs):
+        if getattr(self.store, '_read_only', False) and hasattr(self.work, 'command'):
+            coordinator = getattr(self.work, 'coordinator', None)
+            if coordinator is None or not coordinator.current:
+                return self.work.command(target, *args, **kwargs)
+        return target(*args, **kwargs)
 
     def registered_source(self, identity):
         row = self.store.tracks.local_media_source(identity, self.now())
@@ -294,7 +304,7 @@ class LocalMusic:
                 snapshot = self._published[0]
                 next_snapshot = {**snapshot, 'folders': {**snapshot['folders'], row['root']: {
                     **snapshot['folders'][row['root']], 'available': True}}}
-            self._publish(next_snapshot)
+            self._run_mutation(self._publish, next_snapshot)
             available = True
         return row if available else None
 
@@ -386,7 +396,7 @@ class LocalMusic:
             if self.progress is not None:
                 return
         try:
-            self._mark_offline(root, require_idle=True)
+            self._run_mutation(self._mark_offline, root, require_idle=True)
         except Exception:
             logger.exception('Could not record unavailable music folder: %s', root)
 
@@ -565,8 +575,7 @@ class LocalMusic:
                 return False
             next_snapshot = {**snapshot, 'files': {**files, identity: updated}}
         self._publish(next_snapshot)
-        with self.lock:
-            self._schedule_retry()
+        self._schedule_retry()
         return True
 
     def metadata(self, identity):
@@ -599,8 +608,7 @@ class LocalMusic:
         # copy. A local edit must use the same metadata owner as Track Info.
         recording = self.store.tracks.recording_for_source(identity)
         self.store.tracks.update_recording_metadata(recording, metadata)
-        with self.lock:
-            self._schedule_retry()
+        self._schedule_retry()
         return True
 
     def has_folders(self):
@@ -610,10 +618,9 @@ class LocalMusic:
 
     def check_folders(self):
         """Find changed audio in every registered folder without probing unchanged files."""
-        from yt_playlist.core.worker_coordinator import checkpoint
         snapshot = self.snapshot
         for root, folder in snapshot.get('folders', {}).items():
-            checkpoint()
+            worker_checkpoint()
             if self.stopping():
                 return
             if not _folder_available(Path(root), folder):
@@ -625,7 +632,7 @@ class LocalMusic:
             try:
                 if folder.get('available', True):
                     for path, info in audio_files(Path(root)):
-                        checkpoint()
+                        worker_checkpoint()
                         if self.stopping():
                             return
                         if path.suffix.lower() not in AUDIO_FORMATS:
@@ -645,17 +652,18 @@ class LocalMusic:
     @finalizer
     def _queue_auto_scan(self, root):
         with self.lock:
-            if root in self.snapshot.get('folders', {}) and root not in self._auto_scan_queue:
+            if root in self._published[0].get('folders', {}) and root not in self._auto_scan_queue:
                 self._auto_scan_queue.append(root)
-            self._start_next_auto_scan()
+        self._start_next_auto_scan()
 
     def _start_next_auto_scan(self):
-        if self.progress or self.stopping() or not self.work.accepting:
-            return
-        while self._auto_scan_queue:
-            root = self._auto_scan_queue.pop(0)
-            if root not in self.snapshot.get('folders', {}):
-                continue
+        while True:
+            with self.lock:
+                if self.progress or self.stopping() or not self.work.accepting or not self._auto_scan_queue:
+                    return
+                root = self._auto_scan_queue.pop(0)
+                if root not in self._published[0].get('folders', {}):
+                    continue
             try:
                 error = self.start_scan(root)
             except WorkClosing:
@@ -693,21 +701,28 @@ class LocalMusic:
         folders = snapshot['folders']
         return {**snapshot, 'folders': {**folders, root: {**folders[root], 'available': False}}}
 
-    def _mark_offline_locked(self, root):
-        folder = self._published[0].get('folders', {}).get(root)
-        if folder and folder.get('available', True) and not _folder_available(Path(root), folder):
-            self._publish(self._with_offline_folder(self._published[0], root))
-
-    @finalizer
-    def _mark_offline(self, root, *, require_idle=False):
+    def _mark_offline_unlocked(self, root, *, require_idle=False):
         with self.lock:
             if require_idle and self.progress is not None:
                 return
-            self._mark_offline_locked(root)
+            snapshot = self._published[0]
+            folder = snapshot.get('folders', {}).get(root)
+        if folder and folder.get('available', True) and not _folder_available(Path(root), folder):
+            self._publish(self._with_offline_folder(snapshot, root))
+
+    @finalizer
+    def _mark_offline(self, root, *, require_idle=False):
+        self._mark_offline_unlocked(root, require_idle=require_idle)
+
+    @staticmethod
+    def _is_unidentified(row):
+        return not (verified_identification(row) or confirmed_source(row))
 
     def _start(self, phase, target, args, progress):
         self.last_failure = None
         self.progress = {'phase': phase, **progress}
+        self._identification_batch = None
+        self.identification_progress = None
         try:
             self.work.start_worker(target, args=args, name=f'local music {phase}',
                                    worker='local_scan' if phase == 'scan' else 'local_identification',
@@ -718,11 +733,16 @@ class LocalMusic:
             raise
 
     def schedule_identification(self, *, reset=False):
-        with self.lock:
-            if reset:
+        if reset:
+            with self.lock:
                 self._identity_epoch += 1
-                self._save_identity_retry({})
-            if (not self._metadata_associations_started and self.snapshot.get('files')
+                self._identification_batch = None
+                if not self._identification_active:
+                    self.identification_progress = None
+            self._save_identity_retry({})
+        has_files = bool(self.snapshot.get('files'))
+        with self.lock:
+            if (not self._metadata_associations_started and has_files
                     and self.work.accepting and not self.stopping()):
                 # Existing copies need the same association as new imports.
                 # Reconcile history in the background, never during Home startup.
@@ -733,7 +753,7 @@ class LocalMusic:
                 except WorkClosing:
                     self._metadata_associations_started = False
                     return
-            self._schedule_retry()
+        self._schedule_retry()
 
     def _associate_metadata(self):
         try:
@@ -749,37 +769,86 @@ class LocalMusic:
         self.work.coordinator.cancel('local recording retry')
 
     def _schedule_retry(self):
-        self._cancel_retry()
-        if (self.progress or self.identification_progress or self.stopping() or not self.work.accepting):
-            return
-        deadlines = [deadline for _, _, deadline in self._pending_identification() if deadline is not None]
-        if not deadlines:
-            return
-        self.work.schedule('local recording retry', self._resume_identification,
-                           delay=max(.01, min(deadlines) - self.now()))
+        with self.lock:
+            pending = self._pending_for_retry
+            self._pending_for_retry = None
+            self._cancel_retry()
+            if (self.progress or self._identification_active or self.stopping() or not self.work.accepting):
+                return
+        if pending is None:
+            pending = list(self._pending_identification())
+        deadlines = [deadline for _, _, deadline in pending if deadline is not None]
+        with self.lock:
+            if (self.progress or self._identification_active or self.stopping() or not self.work.accepting):
+                return
+            self._cancel_retry()
+            if not deadlines:
+                self._identification_batch = None
+                self.identification_progress = None
+                return
+            self.work.schedule('local recording retry', self._resume_identification,
+                               delay=max(.01, min(deadlines) - self.now()))
 
     def _resume_identification(self):
         with self.lock:
-            if (self.progress or self.identification_progress or self.stopping() or not self.work.accepting):
+            if (self.progress or self._identification_active or self.stopping() or not self.work.accepting):
+                return
+        pending_all = list(self._pending_identification())
+        reschedule = False
+        with self.lock:
+            if (self.progress or self._identification_active or self.stopping() or not self.work.accepting):
                 return
             now = self.now()
-            pending = [(identity, row) for identity, row, deadline in self._pending_identification()
+            pending = [(identity, row) for identity, row, deadline in pending_all
                        if deadline is not None and deadline <= now]
             if pending:
-                self.identification_progress = {'checked': 0, 'total': len(pending)}
+                # Prioritize genuinely unidentified files ahead of post-identification
+                # follow-up work (release-detail backfill, catalog review candidates,
+                # or background audio verification of recording_metadata associations).
+                pending.sort(key=lambda item: not self._is_unidentified(item[1]))
+                unidentified_count = sum(1 for _, row in pending if self._is_unidentified(row))
+                if unidentified_count:
+                    batch = self._identification_batch
+                    if batch is None or batch['epoch'] != self._identity_epoch:
+                        batch = {'epoch': self._identity_epoch, 'checked': 0, 'total': unidentified_count}
+                    else:
+                        batch = {**batch, 'total': max(batch['total'], batch['checked'] + unidentified_count)}
+                    self._identification_batch = batch
+                    self.identification_progress = {'checked': batch['checked'], 'total': batch['total']}
+                else:
+                    self._identification_batch = None
+                    self.identification_progress = None
+                self._identification_active = True
                 try:
                     self.work.start_worker(self._identify, args=(pending[:1], self._identity_epoch),
                                            name='local music identification', worker='local_identification')
                 except WorkClosing:
+                    self._identification_active = False
+                    self._identification_batch = None
                     self.identification_progress = None
+                except RuntimeError:
+                    self._identification_active = False
+                    self._identification_batch = None
+                    self.identification_progress = None
+                    if self.work.accepting:
+                        raise
             else:
-                self._schedule_retry()
+                self._identification_batch = None
+                self.identification_progress = None
+                reschedule = True
+        if reschedule:
+            with self.lock:
+                self._pending_for_retry = pending_all
+            self._schedule_retry()
 
     def _pending_identification(self):
-        snapshot = self._published[0]
+        with self.lock:
+            snapshot = self._published[0]
+            catalog_reviews = dict(self._catalog_reviews)
         folders = snapshot.get('folders', {})
         retries = snapshot.get('identity_retry', {})
         patterns = local_filename_formats.enabled(local_filename_formats.load(self.store.settings))
+        acoustid_ready = acoustid.configured(self.store.settings)
         for identity, row in _registered_files(snapshot).items():
             if not row.get('duration') or not source_available(row, folders[row['root']]):
                 continue
@@ -788,7 +857,7 @@ class LocalMusic:
                     yield identity, row, retries.get('musicbrainz', {}).get('at', 0)
                     continue
                 inputs = self._catalog_review_input(row)
-                if self._catalog_reviews.get(identity, (None,))[0] != inputs:
+                if catalog_reviews.get(identity, (None,))[0] != inputs:
                     yield identity, row, retries.get('catalog', {}).get('at', 0)
                 continue
             association = confirmed_source(row)
@@ -796,7 +865,7 @@ class LocalMusic:
             # audio. Let its independent AcoustID/MusicBrainz work continue.
             if association and association.get('basis') != 'recording_metadata':
                 continue
-            if not acoustid.configured(self.store.settings):
+            if not acoustid_ready:
                 continue
             saved_evidence = row.get('identity_evidence')
             evidence = local_identification.reconsider_evidence(saved_evidence, row) if saved_evidence else None
@@ -829,6 +898,8 @@ class LocalMusic:
             snapshot['identity_retry'] = retry
         if snapshot != self.snapshot:
             self._publish(snapshot)
+            return True
+        return False
 
     def start_scan(self, folder_text):
         folder_text = folder_text.strip()
@@ -912,9 +983,9 @@ class LocalMusic:
                 snapshot.pop('configured_at', None)
         self._publish(snapshot, finish_scan=checkpoint.get('root') == root)
         with self.lock:
-            self._schedule_retry()
             self.last_failure = None
             self.last_scan_folder = None
+        self._schedule_retry()
         return None
 
     def _scan(self, root, root_identity):
@@ -948,7 +1019,7 @@ class LocalMusic:
             if file_revision(root_before)[:2] != root_identity:
                 raise OSError('Music folder changed before the scan')
             for path, info in audio_files(root):
-                self.work.checkpoint()
+                worker_checkpoint()
                 if self.stopping() or self._scan_cancel.is_set():
                     return
                 revision = file_revision(info)
@@ -1057,36 +1128,38 @@ class LocalMusic:
 
     @finalizer
     def _finish_scan(self, completed, root_name, root_identity, checked, *, finish_scan):
-        with self.lock:
-            try:
-                cancelled = self._scan_cancel.is_set()
-                stopping = self.stopping()
-                if completed is not None and not (cancelled or stopping):
-                    current = self.snapshot
-                    for identity, row in current.get('files', {}).items():
-                        if 'metadata' not in row:
-                            continue
-                        collection = completed['files'] if identity in completed['files'] else completed['missing_files']
-                        collection[identity] = {**collection.get(identity, row), 'metadata': row['metadata']}
-                    completed.pop('identity_retry', None)
-                    if retry := current.get('identity_retry'):
-                        completed['identity_retry'] = retry
-                    self._publish(completed, finish_scan=finish_scan)
-                else:
-                    if cancelled:
+        try:
+            cancelled = self._scan_cancel.is_set()
+            stopping = self.stopping()
+            if completed is not None and not (cancelled or stopping):
+                current = self.snapshot
+                for identity, row in current.get('files', {}).items():
+                    if 'metadata' not in row:
+                        continue
+                    collection = completed['files'] if identity in completed['files'] else completed['missing_files']
+                    collection[identity] = {**collection.get(identity, row), 'metadata': row['metadata']}
+                completed.pop('identity_retry', None)
+                if retry := current.get('identity_retry'):
+                    completed['identity_retry'] = retry
+                self._publish(completed, finish_scan=finish_scan)
+            else:
+                if cancelled:
+                    with self.lock:
                         self.last_failure = 'scan_cancelled'
-                    elif not stopping:
-                        self._mark_offline_locked(root_name)
-                    if checked:
-                        self._checkpoint_scan(root_name, root_identity, checked)
-            except Exception:
-                logger.exception('Could not save the local music scan')
+                elif not stopping:
+                    self._mark_offline_unlocked(root_name)
+                if checked:
+                    self._checkpoint_scan(root_name, root_identity, checked)
+        except Exception:
+            logger.exception('Could not save the local music scan')
+            with self.lock:
                 self.last_failure = 'scan'
-            finally:
+        finally:
+            with self.lock:
                 self._scan_cancel.clear()
                 self.progress = None
-                self._start_next_auto_scan()
-                self._schedule_retry()
+            self._start_next_auto_scan()
+            self._schedule_retry()
 
     @finalizer
     def _checkpoint_scan(self, root, identity, files):
@@ -1106,6 +1179,7 @@ class LocalMusic:
         started = time.monotonic()
         retries = self.snapshot.get('identity_retry', {}).copy()
         blocked = set()
+        checked_unidentified = 0
 
         def attempt(provider, lookup):
             try:
@@ -1124,7 +1198,7 @@ class LocalMusic:
         try:
             with cancellable_work(self.stopping):
                 for index, (identity, row) in enumerate(pending, start=1):
-                    self.work.checkpoint()
+                    worker_checkpoint()
                     check_stopping()
                     if self.progress or epoch != self._identity_epoch:
                         break
@@ -1147,7 +1221,6 @@ class LocalMusic:
                                 results[identity] = row, {'identification': refreshed}
                         else:
                             self._find_catalog_candidates(identity, row, epoch)
-                        self.identification_progress = {'checked': index, 'total': len(pending)}
                         if time.monotonic() - started >= IDENTIFICATION_CHECKPOINT_SECONDS:
                             self._publish_identification(results, epoch)
                             results.clear()
@@ -1178,7 +1251,13 @@ class LocalMusic:
                         result = {'identity_evidence': {'reason': 'file_changed'}}
                     if result.get('identification') or result['identity_evidence'] != row.get('identity_evidence'):
                         results[identity] = row, result
-                    self.identification_progress = {'checked': index, 'total': len(pending)}
+                    if self._is_unidentified(row):
+                        checked_unidentified += 1
+                        with self.lock:
+                            batch = self._identification_batch
+                            if batch is not None and batch['epoch'] == epoch:
+                                checked = min(batch['total'], batch['checked'] + checked_unidentified)
+                                self.identification_progress = {'checked': checked, 'total': batch['total']}
                     if time.monotonic() - started >= IDENTIFICATION_CHECKPOINT_SECONDS:
                         self._publish_identification(results, epoch)
                         results.clear()
@@ -1191,26 +1270,48 @@ class LocalMusic:
                 retries[provider] = {'at': max(self.now() + LOOKUP_RETRY_SECONDS,
                                              retries.get(provider, {}).get('at', 0))}
         finally:
-            self._finish_identification(results, epoch, retries)
+            self._finish_identification(results, epoch, retries, checked_unidentified=checked_unidentified)
 
     @finalizer
-    def _finish_identification(self, results, epoch, retries):
-        with self.lock:
-            try:
-                self._publish_identification(results, epoch)
-                if epoch == self._identity_epoch and not self.progress and not self.stopping():
-                    pending_providers = {'musicbrainz' if verified_identification(row)
-                                         and 'release_details' not in row['identification'] else
-                                         'catalog' if verified_identification(row) else
-                                         'musicbrainz' if row.get('identity_evidence') else 'acoustid'
-                                         for _, row, _ in self._pending_identification()}
-                    self._save_identity_retry({provider: retry for provider, retry in retries.items()
-                                               if provider in pending_providers})
-            except Exception:
-                logger.exception('Could not save local music identification')
-            finally:
-                self.identification_progress = None
-                self._schedule_retry()
+    def _finish_identification(self, results, epoch, retries, *, checked_unidentified=0):
+        pending_items = None
+        try:
+            self._apply_identification(results, epoch)
+            with self.lock:
+                still_active = epoch == self._identity_epoch and not self.progress and not self.stopping()
+            if still_active:
+                pending_items = list(self._pending_identification())
+                pending_providers = {'musicbrainz' if verified_identification(row)
+                                     and 'release_details' not in row['identification'] else
+                                     'catalog' if verified_identification(row) else
+                                     'musicbrainz' if row.get('identity_evidence') else 'acoustid'
+                                     for _, row, _ in pending_items}
+                if self._save_identity_retry({provider: retry for provider, retry in retries.items()
+                                              if provider in pending_providers}):
+                    pending_items = list(self._pending_identification())
+        except Exception:
+            logger.exception('Could not save local music identification')
+        finally:
+            if pending_items is None:
+                pending_items = list(self._pending_identification())
+            now = self.now()
+            with self.lock:
+                self._identification_active = False
+                more_unidentified = (
+                    epoch == self._identity_epoch and not self.progress and not self.stopping()
+                    and self.work.accepting
+                    and any(deadline is not None and deadline <= now and self._is_unidentified(row)
+                            for _, row, deadline in pending_items)
+                )
+                batch = self._identification_batch
+                if more_unidentified and batch is not None and batch['epoch'] == epoch:
+                    batch['checked'] = min(batch['total'], batch['checked'] + checked_unidentified)
+                    self.identification_progress = {'checked': batch['checked'], 'total': batch['total']}
+                else:
+                    self._identification_batch = None
+                    self.identification_progress = None
+                self._pending_for_retry = pending_items
+            self._schedule_retry()
 
     @staticmethod
     def _catalog_review_input(row):
@@ -1226,21 +1327,22 @@ class LocalMusic:
         candidates = self.store.tracks.local_catalog_review_candidates(
             [(inputs[2], inputs[3])], inputs[4], identified=True)
         with self.lock:
-            current = self.snapshot.get('files', {}).get(identity)
+            snapshot = self._published[0]
+            current = snapshot.get('files', {}).get(identity)
             if (not self.progress and epoch == self._identity_epoch and current
-                    and current['root'] in self.snapshot['folders'] and verified_identification(current)
+                    and current['root'] in snapshot['folders'] and verified_identification(current)
                     and self._catalog_review_input(current) == inputs):
                 self._catalog_reviews[identity] = inputs, candidates
                 self.library_revision = uuid4().hex
 
     @finalizer
     def _publish_identification(self, results, epoch):
-        with self.lock:
-            self._apply_identification(results, epoch)
+        self._apply_identification(results, epoch)
 
     def _apply_identification(self, results, epoch):
-        if not results or self.progress or epoch != self._identity_epoch:
-            return
+        with self.lock:
+            if not results or self.progress or epoch != self._identity_epoch:
+                return
         snapshot = self.snapshot
         files = snapshot['files'].copy()
         for identity, (previous, result) in results.items():

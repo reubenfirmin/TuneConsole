@@ -133,7 +133,10 @@ def reconsider_evidence(evidence, row):
             reason = 'tag_conflict'
         elif candidate.get('score', 0) >= .95:
             reason = 'metadata_pending'
-    if evidence.get('selected') and evidence.get('reason') == 'metadata_pending':
+    selected = evidence.get('selected')
+    if (selected and evidence.get('reason') == 'metadata_pending'
+            and any(candidate['confirmable'] and candidate['recording_id'] == selected
+                    for candidate in candidates)):
         reason = 'metadata_pending'
     return {**evidence, 'candidates': candidates, 'reason': reason, 'matching_version': MATCHING_VERSION}
 
@@ -199,8 +202,11 @@ def acoustic_evidence(encoded, row, *, store):
 def resolve_evidence(evidence, row, *, store, now=None):
     selected = evidence.get('selected')
     patterns = local_filename_formats.enabled(local_filename_formats.load(getattr(store, 'settings', None)))
-    candidate = next(item for item in evidence['candidates']
-                     if item['confirmable'] and (not selected or selected == item['recording_id']))
+    candidate = next((item for item in evidence['candidates']
+                      if item['confirmable'] and (not selected or selected == item['recording_id'])), None)
+    if candidate is None:
+        fallback = 'rejected' if selected and selected in row.get('rejected_recordings', ()) else 'tag_conflict'
+        return {'identity_evidence': {**evidence, 'reason': fallback, 'selected': None}}
     match, reason = _verified_recording(
         candidate['recording_id'], row, store=store,
         allow_filename_artist_conflict=bool(selected and evidence.get('artist_conflict_confirmed') == selected))

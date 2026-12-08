@@ -13,7 +13,7 @@ from tests.home_fixture_support import home_routes_only, install_home_routes
 from tests.prepared_fixture_support import capture_template, prepared_template
 from tests.recommendation_support import publish_bundles, seed_library_favorites, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.rec import choice_evidence, home_prepared, home_themes, measurement, mode_surfaces, taste_analysis
+from yt_playlist.rec import choice_evidence, home_prepared, home_themes, measurement, taste_analysis, mode_inputs as mode_surfaces
 from yt_playlist.util import genre_map
 from yt_playlist.util.matching import identity_key
 from yt_playlist.rec import home_cards as home
@@ -104,7 +104,6 @@ def test_genre_controls_input_keeps_four_real_recordings_per_family_and_prepared
     assert template.source.recommendations.head('home')
     assert template.source.rec_proposals.library_taste_summary()
     assert template.source.conn.execute('SELECT count(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 24
-    assert len(template.source.modes.list_modes(active_only=True)) == 6
     for mid in map(str, range(6)):
         assert {len(items) for items in template.bundles[mid].values()} == {4}
     assert template.source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
@@ -124,6 +123,8 @@ def template_bytecode(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def genre_routes(request, monkeypatch):
+    if 'store' in request.fixturenames:
+        request.getfixturevalue('store')
     request.getfixturevalue('home_routes_only')
     with genre_route_context(monkeypatch, request.getfixturevalue('template_bytecode')):
         yield
@@ -221,12 +222,8 @@ def seed_genres(store, *, genres=None, tracks_per_lane=20, fresh=True, publish=T
 
 
 def genre_bundles(store, *, genres=None, tracks_per_lane=20, fresh=True):
-    """Create mode identities and complete candidate rows before subject ingestion."""
+    """Create complete candidate rows before subject ingestion."""
     genres = genres or ["Jazz", "Techno", "Trance", "Indie Rock", "Ambient", "Classical"]
-    store.modes.replace_modes([
-        {"mode_id": mid, "label": genre, "families": [[genre_map.family(genre), 80]],
-         "centroid": np.eye(len(genres), dtype=np.float32)[mid], "size": 80, "rep_keys": []}
-        for mid, genre in enumerate(genres)], retired_ids=[], now=1.0)
     bundles = {"all": {}, "_meta": {"comfort_pool": 100, "year_cuts": None}}
     for mid, genre in enumerate(genres):
         bundles[str(mid)] = {}

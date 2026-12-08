@@ -29,7 +29,7 @@ def resolve_identity(store, brand_id):
 
 
 def handle_play_event(ctx, msg, now) -> bool:
-    from yt_playlist.library.playback_composition import observations
+    from yt_playlist.composition.playback_composition import observations
     store = ctx.store
     if msg.get('nativeRadioStart') is True:
         playlist = msg.get('playlist')

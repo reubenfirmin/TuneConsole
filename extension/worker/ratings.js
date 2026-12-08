@@ -108,8 +108,10 @@ function createNativeRatings({pickTab, sensors}) {
 // Asynchronous YouTube rating requirements belong to the browser. Newer clicks
 // for the same account and song supersede older queued states; nothing replies
 // to the app.
-function createSongRatings({requests, origin, warn = () => {}, report = () => false}) {
+function createSongRatings({requests, origin, warn = () => {}, report = () => false,
+    maxAttempts = 12, lifetimeMs = 3600000, baseRetryMs = 5000, maxRetryMs = 60000}) {
   const storageKey = "song-ratings";
+  const MAX_REPORTED = 256;
   const endpoints = {LIKE: "like/like", DISLIKE: "like/dislike", INDIFFERENT: "like/removelike"};
   const jobs = new Map();
   const reported = new Map();
@@ -118,9 +120,27 @@ function createSongRatings({requests, origin, warn = () => {}, report = () => fa
   function note(job, error) {
     const message = String(error?.message || error || "").slice(0, 200);
     if (reported.get(job.key) === message) return;
+    reported.delete(job.key);
+    while (reported.size >= MAX_REPORTED) reported.delete(reported.keys().next().value);
     reported.set(job.key, message);
     report({type: "queue-report", area: "song-ratings", videoId: String(job.videoId).slice(0, 64),
       rating: job.rating, error: message, pending: jobs.size});
+  }
+
+  function finishJob(job) {
+    jobs.delete(job.key);
+    reported.delete(job.key);
+  }
+
+  function expired(job, now) {
+    return (job.attempts || 0) >= maxAttempts || (Number.isFinite(job.expiresAt) && now >= job.expiresAt);
+  }
+
+  function retryDelay() {
+    let minAttempts = Infinity;
+    for (const job of jobs.values()) minAttempts = Math.min(minAttempts, Math.max(0, (job.attempts || 1) - 1));
+    const step = Number.isFinite(minAttempts) ? Math.min(minAttempts, 4) : 0;
+    return Math.min(maxRetryMs, baseRetryMs * (2 ** step));
   }
 
   function load() {
@@ -149,8 +169,7 @@ function createSongRatings({requests, origin, warn = () => {}, report = () => fa
     if (!data || data.error || data.responseContext?.mainAppWebResponseContext?.loggedOut === true)
       throw Error("Rating response unavailable");
     if (jobs.get(job.key) === job) {
-      jobs.delete(job.key);
-      reported.delete(job.key);
+      finishJob(job);
       await save();
     }
   }
@@ -160,13 +179,34 @@ function createSongRatings({requests, origin, warn = () => {}, report = () => fa
     clearTimeout(timer);
     running = (async () => {
       await load();
+      let dirty = false;
       for (const job of [...jobs.values()]) {
+        if (jobs.get(job.key) !== job) continue;
+        if (expired(job, Date.now())) {
+          note(job, "Song rating expired");
+          finishJob(job);
+          dirty = true;
+          continue;
+        }
         try { await apply(job); }
-        catch (error) { note(job, error); warn("Song rating remains pending"); }
+        catch (error) {
+          note(job, error);
+          warn("Song rating remains pending");
+          if (jobs.get(job.key) === job) {
+            job.attempts = (job.attempts || 0) + 1;
+            if (!Number.isFinite(job.expiresAt)) job.expiresAt = Date.now() + lifetimeMs;
+            if (expired(job, Date.now())) {
+              note(job, "Song rating expired");
+              finishJob(job);
+            }
+            dirty = true;
+          }
+        }
       }
+      if (dirty) await save();
     })().catch(() => warn("Song ratings unavailable")).finally(() => {
       running = null;
-      if (jobs.size) timer = setTimeout(tick, 5000);
+      if (jobs.size) timer = setTimeout(tick, retryDelay());
     });
     return running;
   }
@@ -176,7 +216,8 @@ function createSongRatings({requests, origin, warn = () => {}, report = () => fa
       throw Error("Invalid song rating requirement");
     await load();
     const key = JSON.stringify([frame.context.user?.onBehalfOfUser || "", frame.videoId]);
-    jobs.set(key, {key, videoId: frame.videoId, rating: frame.rating, context: structuredClone(frame.context)});
+    jobs.set(key, {key, videoId: frame.videoId, rating: frame.rating, context: structuredClone(frame.context),
+      attempts: 0, expiresAt: Date.now() + lifetimeMs});
     await save();
     void tick();
   }

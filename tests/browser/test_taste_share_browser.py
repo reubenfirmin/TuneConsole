@@ -6,7 +6,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.web.test_taste_share import profile
-from yt_playlist.core.taste_share import decode_profile, encode_profile
+from yt_playlist.library.taste_share import decode_profile, encode_profile
 
 
 pytestmark = pytest.mark.browser

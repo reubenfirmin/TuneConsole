@@ -39,9 +39,11 @@ def test_candidate_details_ignore_radio_membership_and_guard_liked_music(databas
 
     with store.read_snapshot() as snapshot:
         assert not details(snapshot.store)['liked']
+        track_id = store.tracks.track_ids_for_videos(['video'])['video']
+        recording_id = store.tracks.recording_for_source('video')
         with atomic_write(store):
-            store.playlists.repository.publish_radio_destination(
-                account, 'PLradio', 'On Air', GENERATED_GROUP, ['video'], 'hash', None, None, 1)
+            store.playlists.repository.create_device_playlist(
+                'On Air', [(track_id, recording_id, None)], account_id=account, generated=True, now=1)
         assert snapshot.is_current()
         likes = store.playlists.upsert_playlist(account, 'LM', 'Liked Music', 0, '', 2)
         assert not snapshot.is_current()
@@ -76,9 +78,11 @@ def test_vibe_selection_publishes_across_an_on_air_queue_replacement(database):
     unsaved_key = store.tracks.identity_key_for_video('unsaved')
     likes = store.playlists.upsert_playlist(account, 'LM', 'Liked Music', 0, '', 1)
     playlists = store.playlists.repository
+    first = store.tracks.track_ids_for_videos(['first'])['first']
+    first_recording = store.tracks.recording_for_source('first')
     with atomic_write(store):
-        radio, _ = playlists.publish_radio_destination(
-            account, 'PLradio', 'On Air', GENERATED_GROUP, ['first'], 'first', None, None, 1)
+        radio = playlists.create_device_playlist(
+            'On Air', [(first, first_recording, None)], account_id=account, generated=True, now=1)
 
     with store.read_snapshot() as snapshot:
         reader = snapshot.store
@@ -86,7 +90,7 @@ def test_vibe_selection_publishes_across_an_on_air_queue_replacement(database):
         assert reader.rec_query.recipe_facet_keys()[0]
         assert reader.rec_query.genre_play_distribution() == {'House': 1}
         assert reader.rec_query.era_play_distribution() == {'1990': 1}
-        assert reader.modes.years_for([key]) == {key: 1992}
+        assert reader.rec_query.years_for([key]) == {key: 1992}
         assert reader.rec_model.repository.genre_rows([key]) == [(key, 'House')]
         assert reader.rec_candidates.comfort_candidates(1000, keys=[key]) == []
         snapshot.release_reader()
@@ -120,7 +124,7 @@ def test_mutations_to_consumed_inputs_reject_publication(database, mutation):
             key = "input" if mutation == "input" else "not-yet-present"
             snapshot.store.settings.get_setting(key)
             store.settings.set_setting(key, "new")
-        assert not snapshot.publish(lambda: pytest.fail("published stale inputs"))
+        assert not snapshot.publish(lambda: pytest.fail("published stale inputs"), validate_inputs=True)
 
 
 def test_rolled_back_and_identical_updates_do_not_invalidate_snapshot(database):
@@ -144,12 +148,12 @@ def test_json_expansion_guards_its_input_without_rejecting_unrelated_writes(data
         with pytest.raises(sqlite3.DatabaseError, match='not authorized'):
             snapshot.store.conn.execute("UPDATE settings SET value='blocked' WHERE key='json-input'")
         database.settings.set_setting('unrelated', 'changed')
-        assert snapshot.publish(lambda: None)
+        assert snapshot.publish(lambda: None, validate_inputs=True)
     with database.read_snapshot() as snapshot:
         payload = snapshot.store.settings.get_setting('json-input')
         snapshot.store.conn.execute(f'SELECT value FROM {function}(?)', (payload,)).fetchall()
         database.settings.set_setting('json-input', '["second"]')
-        assert not snapshot.publish(lambda: pytest.fail('Published stale JSON input'))
+        assert not snapshot.publish(lambda: pytest.fail('Published stale JSON input'), validate_inputs=True)
 
 
 @pytest.mark.parametrize('name', ['json_each', 'json_tree'])
@@ -163,7 +167,7 @@ def test_real_tables_named_like_json_functions_keep_their_revision_guards(databa
         assert snapshot.store.conn.execute(f'SELECT value FROM {name}').fetchone()[0] == 'first'
         with database.conn:
             database.conn.execute(f'UPDATE {name} SET value="second"')
-        assert not snapshot.publish(lambda: pytest.fail('Ignored an actual table'))
+        assert not snapshot.publish(lambda: pytest.fail('Ignored an actual table'), validate_inputs=True)
 
 
 def test_interrupted_writer_reservation_releases_transaction_before_retry(database):
@@ -198,7 +202,7 @@ def test_cached_setting_reads_each_track_their_own_keys(database):
         snapshot.store.settings.get_setting("first")
         snapshot.store.settings.get_setting("second")
         store.settings.set_setting("second", "new")
-        assert not snapshot.publish(lambda: pytest.fail("missed second read dependency"))
+        assert not snapshot.publish(lambda: pytest.fail("missed second read dependency"), validate_inputs=True)
 
 
 def test_unannotated_setting_read_after_key_lookup_tracks_entire_table(database):
@@ -207,7 +211,7 @@ def test_unannotated_setting_read_after_key_lookup_tracks_entire_table(database)
         snapshot.store.settings.get_setting("first")
         snapshot.store.conn.execute("SELECT value FROM settings WHERE key=?", ("second",)).fetchone()
         store.settings.set_setting("third", "new")
-        assert not snapshot.publish(lambda: pytest.fail("missed raw setting read"))
+        assert not snapshot.publish(lambda: pytest.fail("missed raw setting read"), validate_inputs=True)
 
 
 def test_external_commit_and_schema_change_remain_conservative(file_backed_store):
@@ -215,11 +219,11 @@ def test_external_commit_and_schema_change_remain_conservative(file_backed_store
     with store.read_snapshot() as snapshot:
         with closing(sqlite3.connect(store._db_path)) as other, other:
             other.execute("INSERT INTO settings VALUES ('external','changed')")
-        assert not snapshot.publish(lambda: pytest.fail("missed external commit"))
+        assert not snapshot.publish(lambda: pytest.fail("missed external commit"), validate_inputs=True)
     with store.read_snapshot() as snapshot:
         with closing(sqlite3.connect(store._db_path)) as other, other:
             other.execute("CREATE TABLE extra_input(value TEXT)")
-        assert not snapshot.publish(lambda: pytest.fail("missed external commit"))
+        assert not snapshot.publish(lambda: pytest.fail("missed external commit"), validate_inputs=True)
 
 
 @pytest.mark.parametrize('change', ['new-owner', 'new-column'])
@@ -241,7 +245,7 @@ def test_new_schema_definitions_bind_counters_at_admission(database, change):
         snapshot.store.conn.execute(f'SELECT {column} FROM published_input').fetchone()
         with store.conn:
             store.conn.execute(f'UPDATE published_input SET {column}=?', ('changed',))
-        assert not snapshot.publish(lambda: pytest.fail('Missed a write to a newly published field'))
+        assert not snapshot.publish(lambda: pytest.fail('Missed a write to a newly published field'), validate_inputs=True)
 
 
 @pytest.mark.parametrize('change', ['timestamps', 'genre', 'insert', 'delete', 'rollback'])
@@ -268,7 +272,7 @@ def test_declared_catalog_read_guards_data_but_not_enrichment_schedule(database,
         else:
             with store.conn:
                 store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"first\",1,0],[\"repeat\",2,1]]'")
-        assert snapshot.publish(lambda: None) is (change in ('timestamps', 'rollback'))
+        assert snapshot.publish(lambda: None, validate_inputs=True) is (change in ('timestamps', 'rollback'))
 
 
 def test_catalog_scope_does_not_weaken_unannotated_reads(database):
@@ -280,7 +284,7 @@ def test_catalog_scope_does_not_weaken_unannotated_reads(database):
         snapshot.store.conn.execute('SELECT enrichment_run_history FROM recordings').fetchall()
         with store.conn:
             store.conn.execute("UPDATE recordings SET enrichment_run_history='[[\"fixture\",2,0]]'")
-        assert not snapshot.publish(lambda: None)
+        assert not snapshot.publish(lambda: None, validate_inputs=True)
 
 
 def test_ranking_tolerance_does_not_relax_unlisted_preferences(database):
@@ -293,7 +297,7 @@ def test_ranking_tolerance_does_not_relax_unlisted_preferences(database):
             catalog.choose_field(store.conn, tid, 'genre', 'House')
         store.settings.set_setting('home_mix_vibe', 'energetic')
         assert not snapshot.publish(lambda: pytest.fail('published superseded preferences'),
-                                    allow_stale_tables={'recordings'})
+                                    allow_stale_tables={'recordings'}, validate_inputs=True)
 
 
 def test_ranking_tolerance_keeps_external_writer_guard(file_backed_store):
@@ -305,7 +309,7 @@ def test_ranking_tolerance_keeps_external_writer_guard(file_backed_store):
             other.row_factory = sqlite3.Row
             catalog.choose_field(other, tid, 'genre', 'House')
         assert not snapshot.publish(lambda: pytest.fail('ignored an external writer'),
-                                    allow_stale_tables={'recordings'})
+                                    allow_stale_tables={'recordings'}, validate_inputs=True)
 
 
 def test_scoped_capture_keeps_complete_counters_and_bounds_work_after_key_churn(database):
@@ -356,7 +360,7 @@ def test_publication_seeks_only_consumed_revisions(database, monkeypatch):
     with database.read_snapshot() as snapshot:
         snapshot.store.settings.get_setting('input')
         database.settings.set_setting('unrelated', 'changed')
-        assert snapshot.publish(lambda: None)
+        assert snapshot.publish(lambda: None, validate_inputs=True)
     assert captures == [{('settings', 'key:input')}]
 
 
@@ -366,7 +370,7 @@ def test_declared_snapshot_guards_missing_inputs_without_capturing_other_keys(da
     with database.read_snapshot(dependencies=dependencies) as snapshot:
         assert snapshot.store.settings.get_setting('input') is None
         database.settings.set_setting('input' if changed else 'unrelated', 'new')
-        assert snapshot.publish(lambda: None) is not changed
+        assert snapshot.publish(lambda: None, validate_inputs=True) is not changed
 
 
 def test_declared_snapshot_rejects_undeclared_reads_and_does_not_reuse_memo(database):
@@ -377,7 +381,7 @@ def test_declared_snapshot_rejects_undeclared_reads_and_does_not_reuse_memo(data
     with database.read_snapshot(dependencies=set()) as snapshot:
         assert snapshot.store.memoized_read('probe', lambda: snapshot.store.settings.get_setting('input')) == 'new'
         with pytest.raises(RuntimeError, match='outside its declared revision scope'):
-            snapshot.publish(lambda: pytest.fail('published an unguarded input'))
+            snapshot.publish(lambda: pytest.fail('published an unguarded input'), validate_inputs=True)
     assert not database.conn.in_transaction
 
 
@@ -421,5 +425,5 @@ def test_released_reader_keeps_original_guard_after_context_exit(database, chang
     assert snapshot.is_current() == (not changed)
     assert database.conn.total_changes == changes and not database.conn.in_transaction
     published = []
-    assert snapshot.publish(lambda: published.append(True)) == (not changed)
+    assert snapshot.publish(lambda: published.append(True), validate_inputs=True) == (not changed)
     assert published == ([] if changed else [True])

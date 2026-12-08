@@ -30,13 +30,6 @@ def build(ctx) -> APIRouter:
     def _panel(request, **kwargs):
         return templates.TemplateResponse(request, "_partials/move_panel.html", _panel_context(**kwargs))
 
-    def _move_row(request, playlist_id, *, message=None, error=None):
-        p = Ctx.transfer_commands(ctx).row(playlist_id)
-        if p is None:
-            return HTMLResponse("")   # the playlist is gone (deleted elsewhere) -> drop the row
-        return templates.TemplateResponse(request, "_partials/move_row.html",
-                                          {"p": p, "message": message, "error": error})
-
     @router.get("/move")
     def move_page(request: Request):
         panel = _panel_context()
@@ -46,15 +39,6 @@ def build(ctx) -> APIRouter:
             **panel,
             "flash": request.query_params.get("flash"),
         })
-
-    @router.post("/move/run")
-    def move_run(request: Request, playlist: int = Form(...), target_identity: int = Form(...),
-                 copy_only: str = Form("")):
-        result = Ctx.transfer_commands(ctx).transfer(playlist, target_identity, bool(copy_only))
-        if result["state"] == "moved":
-            return HTMLResponse("")
-        key = "error" if result["state"] == "error" else "message"
-        return _move_row(request, playlist, **{key: result["message"]})
 
     @router.post("/move/bulk")
     def move_bulk(request: Request, ids: str = Form(...), source_identity: int = Form(...),

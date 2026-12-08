@@ -8,7 +8,7 @@ from uuid import UUID
 import pytest
 
 from tests.store_fixture_support import file_consumer_store
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.providers.musicbrainz import PERFORMANCE_RELATION
 from yt_playlist.rec import catalog_work_grooming

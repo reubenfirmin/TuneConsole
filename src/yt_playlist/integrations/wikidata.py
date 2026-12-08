@@ -14,10 +14,10 @@ from copy import deepcopy
 from uuid import UUID
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
+from yt_playlist.egress import WIKIDATA_QUERY_URL as API
 from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.util import net
 
-API = 'https://query.wikidata.org/sparql'
 USER_AGENT = 'TuneConsole/0.1 (https://github.com/reubenfirmin/TuneConsole; rf@4rc.io)'
 TIMEOUT_S = 10
 MAX_ROWS = 129

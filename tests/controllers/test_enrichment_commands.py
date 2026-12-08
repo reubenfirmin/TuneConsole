@@ -8,9 +8,9 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.enrichment import EnrichmentCommands
-from yt_playlist.controllers.enrichment_configuration import EnrichmentConfiguration
+from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
 from yt_playlist.controllers.enrichment_drain import EnrichmentBatch, EnrichmentDrain
-from yt_playlist.controllers.artwork import Artwork
+from yt_playlist.providers.artwork import Artwork
 from yt_playlist.controllers.settings import Settings
 from yt_playlist.providers import album_editorial, discogs, genres, lastfm, musicbrainz, wikipedia, waterfall
 from yt_playlist.core.editorial_catalog import EditorialCatalog
@@ -62,7 +62,7 @@ def test_provider_uses_supplied_vocabulary_instead_of_process_global_matcher(mon
                           SimpleNamespace(genres=vocabulary), key='explicit-key')
     assert result.fields == {'year': '1996'}
     assert result.genre_tags == ('custom sound', '1996')
-    from yt_playlist.controllers.enrichment_genres import ranked_labels
+    from yt_playlist.providers.enrichment_genres import ranked_labels
     assert ranked_labels(result.genre_tags, genres.snapshot(SimpleNamespace(genres=vocabulary))) == ['Custom sound']
     vocabulary.enabled_matcher.assert_called_once_with()
 
@@ -312,7 +312,7 @@ def test_job_command_owns_track_acquisition_progress_and_terminal_state(monkeypa
 
 
 def test_provider_acquisition_preserves_remix_scope_and_successful_audio_half():
-    from yt_playlist.controllers.provider_acquisition import acousticbrainz_read, musicbrainz_genre_year
+    from yt_playlist.providers.provider_acquisition import acousticbrainz_read, musicbrainz_genre_year
     get = Mock(return_value={'genres': [], 'tags': []})
     recordings = [{'id': 'recording', 'title': 'Song (Remix)',
                    'artist-credit': [{'artist': {'id': 'artist'}}]}]

@@ -20,8 +20,7 @@ def keys():
         {'id': 7, 'identity_key': 'song|artist', 'artist': 'Artist'},
         {'id': 8, 'identity_key': '@recording:8|artist', 'artist': 'Artist'}]
     repository.key_candidates.return_value = {'direct': None, 'aliases': {7, 8}}
-    repository.rekey_inputs.return_value = {'feedback': [{'rowid': 9, 'kind': 'hide'}],
-        'modes': [{'mode_id': 'mode', 'rep_keys': '["song|artist"]'}]}
+    repository.rekey_inputs.return_value = {'feedback': [{'rowid': 9, 'kind': 'hide'}]}
     return RecordingKeys(repository,
         create_autospec(PlaylistRecipes, instance=True, spec_set=True),
         create_autospec(RoadTrips, instance=True, spec_set=True),
@@ -36,7 +35,7 @@ def test_ambiguous_alias_has_no_privileged_owner_and_preserves_current_feedback(
     keys.add_alias('song|artist', 8, 'youtube')
     assert [call[0] for call in order.mock_calls] == ['draft', 'recipe', 'sql']
     keys.repository.apply_rekey.assert_called_once_with('song|artist', '@recording:7|artist', 7,
-        [{'rowid': 9, 'kind': 'hide'}], [('["@recording:7|artist"]', 'mode')])
+        [{'rowid': 9, 'kind': 'hide'}])
     keys.repository.resolve_mood_seeds.assert_called_once_with('song|artist', None, 'ambiguous_alias')
     keys.repository.invalidate_catalog.assert_called_once_with()
 

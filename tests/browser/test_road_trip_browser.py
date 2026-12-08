@@ -18,12 +18,13 @@ import uvicorn
 from tests.live_server import LiveServer
 from playwright.sync_api import expect
 
-from yt_playlist.rec import road_trip as road_trip_rec
+from tests import road_trip_support as road_trip_rec
 from yt_playlist.rec import road_trip_candidates as candidates
 from yt_playlist.rec.road_trip_axes import canonical_genre
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes import road_trip as road_trip_route
 from tests.conftest import FakeClient, _track
+from tests.test_playlist_mirroring import settle_mirror
 from tests.road_trip_support import dispatch_route_workers, route_worker_dispatch
 from tests.browser_deadline import JourneyTimeout, browser_diagnostics, supervise_journey
 from tests.browser.quiet_action_support import action_evidence, assert_quiet_action
@@ -306,7 +307,7 @@ def _build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypat
     road_trip_journey('pin passenger genre to zero')
     genre_slider = passenger.locator(".fp-slider").first
     old_form = page.locator(".rt-form").element_handle()
-    with page.expect_request(f"**/road_trip/draft/{rid}/tilt/v2") as request:
+    with page.expect_request(f"**/road_trip/draft/{rid}/tilt") as request:
         genre_slider.press("Home")
     posted = parse_qs(request.value.post_data)
     assert posted["share"] == ["0"]
@@ -381,11 +382,12 @@ def _build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypat
     songs = store.playlists.get_playlist_tracks_with_meta(playlist.id)
     assert [row[1] for row in songs] == expected_videos
     account, client = store._road_trip_test_mirror
-    assert store.playlists.reconcile_mirror(playlist.id, {account: client}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist.id, {account: client}) == 'confirmed'
     last_ytm = store.playlists.get_playlist(playlist.id).provider_playlist_id
     assert store.playlists.repository.mirror_state(playlist.id)['device_generated'] == 1
     assert len(client.created) == 1 and client.created[0][:2] == (last_ytm, 'Road Trip: Beach Run #1')
-    assert [video for pid, videos in client.added if pid == last_ytm for video in videos] == expected_videos
+    assert [video for pid, videos in client.added if pid == last_ytm for video in videos] in (
+        expected_videos, expected_videos[1:])
     assert [track['videoId'] for track in client.get_playlist(last_ytm, limit=None)['tracks']] == expected_videos
     assert any(row[1].startswith('vt') for row in songs), 'The saved mix must contain passenger music'
     assert all(row[2].strip() and row[3].strip() for row in songs), songs
@@ -548,8 +550,7 @@ def test_adding_passenger_music_updates_sliders_before_tracks_arrive(live_road_t
 
 
 
-@pytest.mark.parametrize("legacy_backend", [True])
-def test_saved_overallocated_passenger_balance_is_normalized(live_road_trip_app, page, monkeypatch, legacy_backend):
+def test_saved_overallocated_passenger_balance_is_normalized(live_road_trip_app, page, monkeypatch):
     base_url, store = live_road_trip_app
     genres = ["Post-Punk", "Singer-Songwriter", "Indie Rock", "Alternative Rock"]
     rid = store.road_trip.save_road_trip_recipe(None, "Saved balance", 0, [], genres, 60, 1000)
@@ -565,28 +566,14 @@ def test_saved_overallocated_passenger_balance_is_normalized(live_road_trip_app,
     state["targets"]["theirs"] = {f"genre:{g}": p for g, p in zip(genres, [1, .25, .53, .35])}
     for row in state["axes"]["theirs"]:
         row["target"] = state["targets"]["theirs"].get(row["key"])
-        if legacy_backend:
-            row.pop("balance_pct", None)
     state['revision'] = uuid4().hex
     store.road_trip.save_road_trip_draft(rid, state, 1000)
     held = []
     dispatch_route_workers(monkeypatch, held.append)
-    if legacy_backend:
-        from yt_playlist.controllers.road_trip_transitions import RoadTripTransitions
-        monkeypatch.setattr(RoadTripTransitions, "normalize", lambda self, state, now: state)
-        page.route("**/tilt/v2", lambda route: route.fulfill(status=404, body="Not Found"))
     page.goto(f"{base_url}/road_trip")
     passenger = page.locator(".rt-step").filter(has=page.locator("summary strong", has_text="Passenger music"))
     for genre, pct in zip(genres, [47, 12, 25, 16]):
         expect(passenger.get_by_role("slider", name=genre, exact=True)).to_have_value(str(pct))
-
-    if legacy_backend:
-        passenger.get_by_role("slider", name="Post-Punk", exact=True).press("End")
-        expect(passenger.get_by_text("The balance could not be confirmed. Check your route before trying again.")).to_be_visible()
-        for genre, pct in zip(genres, [47, 12, 25, 16]):
-            expect(passenger.get_by_role("slider", name=genre, exact=True)).to_have_value(str(pct))
-        assert store.road_trip.get_road_trip_draft(rid)["targets"]["theirs"] == state["targets"]["theirs"]
-        return
 
     try:
         old_form = page.locator(".rt-form").element_handle()

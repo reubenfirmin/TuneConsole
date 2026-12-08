@@ -29,11 +29,12 @@ function createRetainedIntent({key, apply, warn = () => {}, lifetimeMs = 120000,
     return save();
   }
 
-  async function tick() {
+  async function tick({resetBackoff = false} = {}) {
     await load();
     const job = desired;
     if (!job) return {ok: false};
     if (Date.now() >= job.expiresAt) { await cancel(); return {ok: false, expired: true}; }
+    if (resetBackoff) job.attempts = 0;
     if (running?.job === job) return running.promise;
     clearTimeout(timer);
     const current = () => desired === job && Date.now() < job.expiresAt;
@@ -58,7 +59,10 @@ function createRetainedIntent({key, apply, warn = () => {}, lifetimeMs = 120000,
           desired = null;
           await save();
         } else {
-          timer = setTimeout(() => void tick(), Math.min(retryMs, job.expiresAt - Date.now()));
+          const index = job.attempts || 0;
+          job.attempts = index + 1;
+          const delay = typeof retryMs === 'function' ? retryMs(index) : retryMs;
+          timer = setTimeout(() => void tick(), Math.min(Math.max(0, delay), job.expiresAt - Date.now()));
         }
       }
       return result || {ok: false};
@@ -69,13 +73,17 @@ function createRetainedIntent({key, apply, warn = () => {}, lifetimeMs = 120000,
     return operation.promise;
   }
 
-  async function set(frame) {
+  async function stage(frame) {
     await load();
-    desired = {frame, state: {}, expiresAt: Date.now() + lifetimeMs};
+    desired = {frame, state: {}, attempts: 0, expiresAt: Date.now() + lifetimeMs};
     clearTimeout(timer);
     await save();
+  }
+
+  async function set(frame) {
+    await stage(frame);
     return tick();
   }
 
-  return {set, tick, cancel};
+  return {set, stage, tick, cancel};
 }

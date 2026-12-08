@@ -5,17 +5,18 @@ from uuid import uuid4
 
 import pytest
 
-from tests.test_audio_vibes import sample
+from tests.test_audio_vibes import legacy_sample
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator,
     native_sql_calls, reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import schema_inspection, vibe_provenance
+from yt_playlist.composition import vibe_provenance
+from yt_playlist.repos import schema_inspection
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import musical_character, musical_preparation, vibe_preparation
 from yt_playlist.rec.progressive import Budget, Preparation
 
@@ -27,7 +28,7 @@ pytestmark = pytest.mark.usefixtures('without_query_timing')
 def controlled_measurements(monkeypatch):
     """Use known scores for lifecycle checks; specialist inference has its own tests."""
     from types import SimpleNamespace
-    from yt_playlist.library import vibe_composition
+    from yt_playlist.composition import vibe_composition
     from experiments.audio_lab_tools.legacy import audio_vibe_prediction
 
     def predict(samples, **options):
@@ -107,7 +108,7 @@ def capture(store, video, *, calm=True, count=3, run=None, start=0):
     now = 100 + store.conn.execute('SELECT COUNT(*) FROM sample_attributes').fetchone()[0]
     samples = []
     for point in ('thirty', 'middle', 'two_thirds')[start:start + count]:
-        row = sample(run_id=run, point=point, relaxed=.95 if calm else .05, aggressive=.05 if calm else .95)
+        row = legacy_sample(run_id=run, point=point, relaxed=.95 if calm else .05, aggressive=.05 if calm else .95)
         row['video_id'] = video
         row['traits']['arousal']['score'] = 1.4 if calm else 8.6
         store.audio_vibes.save_sample(row, now)

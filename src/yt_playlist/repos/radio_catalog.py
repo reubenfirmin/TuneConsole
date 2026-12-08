@@ -12,10 +12,10 @@ from yt_playlist.repos.catalog_query import (
     ENRICHMENT_RECORDINGS_SQL, PLAYABLE_LIBRARY_SQL,
 )
 from yt_playlist.repos.recording_library import RECORDINGS_SQL as LIBRARY_RECORDINGS_SQL
-from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN
+from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN, rating_cte
 from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.repos.base import Repo, lookup_read
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 _METADATA = ('t.id,t.recording_id,t.identity_key AS key,t.video_id,audio.local_id,'
              't.title,t.artist,t.album,t.album_browse_id,t.thumbnail,'
@@ -550,10 +550,14 @@ class RadioCatalogRepo(Repo):
         selected = ('SELECT t.* FROM requested_listening_subjects q '
                     'CROSS JOIN catalog_tracks t ON t.recording_id=q.recording_id')
         rows = [dict(row) for row in self.conn.execute(
-            'WITH ' + RATING_CTE + ',' + listening + ' SELECT ' + _DETAILS +
+            'WITH ' + listening +
+            ', requested_recordings AS (SELECT DISTINCT recording_id FROM requested_listening_subjects '
+            'WHERE recording_id IS NOT NULL),' +
+            rating_cte(selected=True) + ' SELECT ' + _DETAILS +
             f' FROM ({playable_tracks_sql(selected, prefer_playback=True)}) t ' +
             _AUDIO_JOIN + RATING_JOIN + f'LEFT JOIN {names["listening_day_counts"]} p ON p.identity_key=t.identity_key', keys)]
-        browse = track_album_browse_ids(self.conn, self.album_tracks_table, [row['id'] for row in rows])
+        missing_browse = [row['id'] for row in rows if not row['album_browse_id'] and row['album']]
+        browse = track_album_browse_ids(self.conn, self.album_tracks_table, missing_browse) if missing_browse else {}
         for row in rows:
             row['album_browse'] = row['album_browse_id'] or browse.get(row['id'])
         return {row['key']: row for row in rows}

@@ -3,7 +3,7 @@
 import pytest
 from tests.store_fixture_support import initialize_consumer, without_query_timing
 from tests.test_undo_recovery import RecoveryClient
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library import executor
 
 

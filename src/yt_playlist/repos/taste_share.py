@@ -1,6 +1,6 @@
 """Catalog rows included in a portable Taste snapshot."""
 from yt_playlist.repos import live_group_queries, recording_selection
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def playlist_tracks(conn, playlist_id):

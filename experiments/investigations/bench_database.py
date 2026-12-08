@@ -17,7 +17,7 @@ import pytest
 from tests.library_image.schema_coordinates import read_schema
 from yt_playlist.core import db_diagnostics as diagnostics
 from yt_playlist.core.activity import WorkClosing, cancellable_work
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.work_diagnostics import work_span
 from yt_playlist.rec import trend_rollups
 from yt_playlist.repos import research_benchmarks as storage

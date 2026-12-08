@@ -110,7 +110,7 @@ def test_taste_page_separates_semantic_controls_from_topic_settings(store):
 
 
 def test_maximum_track_length_setting_controls_generated_playlists(duration_store):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
 
     store = duration_store
     client = _client(store)
@@ -165,7 +165,7 @@ def test_taste_controls_round_trip(store):
     c = _client(store)
     assert c.post("/taste/weight", data={"axis": "lane:deep_cut", "weight": "0.5"}).status_code == 200
     assert store.rec_model.get_weights(now=1.0)["lane:deep_cut"] == 0.5
-    assert c.post("/taste/reset-weights").status_code == 200
+    assert c.post("/taste/reset-all").status_code == 200
     assert store.rec_model.get_weights() == {}
     store.rec_model.record_feedback("for_you", "a|b", "dismiss", now=1.0)
     assert c.post("/taste/clear-feedback").status_code == 200

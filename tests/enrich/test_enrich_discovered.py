@@ -81,10 +81,11 @@ def test_mixed_batch_follows_shared_order_without_triggering_recommendations(mon
 
 @pytest.mark.parametrize("interrupt", [None, "pause", "error", "breaker"])
 def test_mixed_waterfall_commits_each_track_and_keeps_unfinished_work(store, monkeypatch, interrupt):
-    from yt_playlist.rec import embedding_vectors as embed, fresh_pool
+    from yt_playlist.composition import pool_composition
+    from yt_playlist.rec import embedding_vectors as embed
 
     monkeypatch.setattr(embed, "build_discovered_content_vectors", lambda s: None)
-    monkeypatch.setattr(fresh_pool, "prepare", lambda s, now: None)
+    monkeypatch.setattr(pool_composition, "prepare_fresh", lambda s, now: None)
     store.enrichment_queue.save_caught_up_at(1)
     library = store.tracks.upsert_track("lib", "Library", "Artist", None, 200, created_at=200.0)
     store.discovery.upsert_discovered_track("new|artist", "new", "New", "Artist", None, None,

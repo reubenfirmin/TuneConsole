@@ -301,7 +301,7 @@ def paired(database, capture_seconds, publication_seconds):
 def consumer_constraints(database, output, genres, *, common_seed_track):
     """Exercise explicit filters with actual saved-library candidates."""
     from yt_playlist.core.activity import cancellable_work
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.rec import home_vibe, musical_character, radio_tuning, vibe_pools
     from yt_playlist.rec.radio_candidates import RadioCandidates
     from yt_playlist.rec.radio_genres import GenrePolicy, genre
@@ -435,7 +435,7 @@ def reset_derived(store):
 def startup(database, seconds):
     from tests.library_image.fixtures import benchmark_library
     from yt_playlist.core.activity import cancellable_work
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from experiments.audio_lab_tools.legacy import audio_vibe_model
     from yt_playlist.rec import musical_preparation, progressive, vibe_preparation
     before = runtime_hashes()
@@ -501,7 +501,7 @@ def startup(database, seconds):
 def fresh(seconds):
     """Start with no prepared state, then admit real captured evidence in stages."""
     from yt_playlist.core.activity import cancellable_work
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from experiments.audio_lab_tools.legacy import audio_vibe_model
     from yt_playlist.rec import musical_character, musical_preparation, progressive, vibe_preparation
     library, samples = frozen_inputs()

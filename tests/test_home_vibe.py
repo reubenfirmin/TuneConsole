@@ -16,7 +16,7 @@ from tests.recommendation_support import publish_bundles, seed_library_favorites
 from tests.store_fixture_support import (bounded_consumer_schema, initialize_consumer,
                                          mock_snapshot_coordinator)
 from yt_playlist.providers.base import MetadataObservation
-from yt_playlist.rec import home_vibe, mix_tuning, mode_surfaces, musical_character, musical_profiles, rec_params
+from yt_playlist.rec import home_vibe, mix_tuning, musical_character, musical_profiles, rec_params, mode_inputs as mode_surfaces
 
 
 VIBE_HTTP_GENRES = (('jazz', 'Jazz'), ('techno', 'Techno'), ('classical', 'Classical'),
@@ -47,7 +47,7 @@ def established_vibe_access(monkeypatch):
     # exercised without readiness overrides in test_growth_readiness and
     # test_growth_journey.
     from yt_playlist.rec import account_growth
-    from yt_playlist.library import vibes_access_composition
+    from yt_playlist.composition import vibes_access_composition
     monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *_args, **_kwargs: True)
 
     monkeypatch.setattr(account_growth, 'view', lambda *_args, **_kwargs: {
@@ -265,7 +265,7 @@ def test_linked_native_evidence_takes_precedence_over_catalog_scalars(journey_st
 
 @pytest.fixture
 def journey_store(tmp_path, journey_schema, monkeypatch, native_sql_calls):
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     store = Store(tmp_path / 'journey.db')
     with closing(store.conn):
@@ -312,7 +312,7 @@ def test_mix_journey_uses_profiles_and_keeps_visible_choice_after_preparation_ch
         'label': 'Energy arc', 'intent': 'energy_arc', 'genres': ['House'],
         'recipe': {'vibe': None, 'vibe_policy': home_vibe.VERSION,
                    'musical_version': musical_character.VERSION}}], 1000, context={})
-    from yt_playlist.core.playback_feedback import drain
+    from yt_playlist.composition.playback_feedback import drain
     assert drain(store)
     captured = store.rec_ledger.evidence().get('opportunity', oid)
     publish_intensities(store, {key: .2}, now=1002)
@@ -320,7 +320,7 @@ def test_mix_journey_uses_profiles_and_keeps_visible_choice_after_preparation_ch
     monkeypatch.setattr(home_vibe, 'VERSION', 'next-policy')
     assert choice_evidence.respond(store, oid, 'experience', 1002, option_id='chosen',
                                   details={'video_id': 'measured'})
-    from yt_playlist.core.playback_feedback import drain
+    from yt_playlist.composition.playback_feedback import drain
     assert drain(store)
     event = store.rec_ledger.evidence().records('response')[-1]
     assert event['opportunity_id'] == oid
@@ -378,7 +378,7 @@ def ordinary_menu_client(vibe_http_schema, vibe_template_bytecode,
                          home_routes_only, without_metadata_providers, monkeypatch):
     from fastapi.testclient import TestClient
     from tests.home_fixture_support import returning_listener, seed_menu_cards
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.rec import home_cards
     from yt_playlist.web.app import create_app
 
@@ -434,7 +434,7 @@ def test_vibe_renders_changed_selection_with_visible_choice_evidence(vibe_http_i
     with monkeypatch.context() as patch:
         def old_board(*args, **kwargs):
             pytest.fail('Returning the just-built Vibe cards must not reopen the Home board')
-        from yt_playlist.library import home_board_composition
+        from yt_playlist.composition import home_board_composition
         patch.setattr(home_board_composition, 'board', old_board)
         response = select_vibe(client, 'relax')
     assert response.status_code == 200
@@ -444,7 +444,7 @@ def test_vibe_renders_changed_selection_with_visible_choice_evidence(vibe_http_i
     # vibe change; #688 deliberately retires hidden recipe/profile precision.
     recipes = [json.loads(html.unescape(value)) for value in re.findall(r"data-recipe='([^']*)'", response.text)]
     assert len(recipes) == 4 and all(recipe['vibe'] == 'relax' for recipe in recipes)
-    from yt_playlist.core.playback_feedback import drain
+    from yt_playlist.composition.playback_feedback import drain
     client.app.state.ctx.work.command(drain, store)
     offered = choice_evidence.opportunity(store, recipes[0]['opportunity_id'])
     assert offered and offered['format'] == 'mixes' and offered['vibe'] == 'relax'
@@ -479,7 +479,8 @@ def test_vibe_renders_changed_selection_with_visible_choice_evidence(vibe_http_i
     response = select_vibe(client, 'relax')
     match = re.search(r"hx-vals='([^']*opportunity_id[^']*)'", response.text)
     assert match
-    client.app.state.ctx.work.command(drain, store)
+    from tests.test_rating_capture import eventually
+    eventually(lambda: (client.app.state.ctx.work.command(drain, store), not store.playback_feedback.pending())[1])
     revised = choice_evidence.opportunity(store, json.loads(html.unescape(match[1]))['opportunity_id'])
     assert revised['id'] != offered['id']
     assert revised['options'] != offered['options']
@@ -551,7 +552,6 @@ def genre_vibe_candidates(vibe_http_schema):
 def test_genre_vibe_candidates_keep_real_catalog_and_four_themes(genre_vibe_candidates):
     source = genre_vibe_candidates.source
     assert source.conn.execute('SELECT count(*) FROM recordings').fetchone()[0] == 36
-    assert len(source.modes.list_modes(active_only=True)) == 4
     assert source.recommendations.head('vibe:release')
     assert source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
 
@@ -673,7 +673,7 @@ def test_clearing_the_only_vibe_clears_tuning_indicator_and_deadline(
     from fastapi import Response
     from fastapi.testclient import TestClient
     from tests.conftest import FakeClient
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.web.app import create_app
     from yt_playlist.web import app as webapp
     from yt_playlist.web.routes import app_update, home_tuning

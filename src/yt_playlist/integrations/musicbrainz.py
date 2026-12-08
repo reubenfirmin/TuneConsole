@@ -276,7 +276,8 @@ class MusicBrainzIAO(BaseIAO):
 
     def _deferred(self, availability, *, outage=True):
         return self._unavailable_error(
-            availability, outage=outage, fallback='MusicBrainz is backing off', record=net.record_probe_failure)
+            availability, outage=outage, deferred=True, fallback='MusicBrainz is backing off',
+            record=net.record_probe_failure)
 
     @staticmethod
     def _useful(path, data):

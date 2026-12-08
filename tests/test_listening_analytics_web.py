@@ -8,7 +8,7 @@ import pytest
 
 from yt_playlist.repos import recommendation_impressions
 from yt_playlist.web.app import create_app
-from yt_playlist.core.playback_feedback import drain
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.rec.listening_calculations import feedback_chart
 
 

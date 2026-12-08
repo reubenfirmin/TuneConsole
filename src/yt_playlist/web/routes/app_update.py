@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from yt_playlist.library.update_composition import desktop
+from yt_playlist.composition.update_composition import desktop
 
 
 async def _stop_server():

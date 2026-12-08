@@ -11,11 +11,11 @@ import pytest
 from tests.providers.test_deepseek import ALBUM, TEXT, response
 from tests.rec.test_album_descriptions import own_album
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.integrations import deepseek as transport
 from yt_playlist.providers import deepseek
 from yt_playlist.rec import album_descriptions as copy
-from yt_playlist.rec import paid_description_policy
+from yt_playlist.core import paid_description_policy
 from yt_playlist.util import net
 
 KEY = 'sk-SECRET-0123456789'
@@ -371,7 +371,8 @@ def test_an_admission_send_function_cannot_be_reused_after_publication(boundary,
 
     def project(send):
         send_functions.append(send)
-        result = deepseek.describe(ALBUM, send)
+        document, usage = deepseek.description_response(send(deepseek.description_request(ALBUM)), deepseek.MODEL)
+        result = deepseek.project_description(ALBUM, document, usage)
         with pytest.raises(RuntimeError, match='exactly one request'):
             send({})
         return {**result, 'status': 'ready', 'at': 1000}

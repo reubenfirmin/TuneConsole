@@ -23,9 +23,16 @@ SOURCES = {
     'library_taste': CATALOG | {'play_events', 'play_event_calendar', 'play_event_sources', 'listening_observations',
         'genre_family', 'genre_catalog', 'genre_alias',
         'recommendation_generation_surfaces'},
+    'eclecticism': CATALOG | {'play_events', 'listening_observations', 'accounts', 'rec_feedback',
+        'albums', 'album_tracklists', 'album_item_observations', 'album_track_occurrences',
+        'album_occurrence_sources', 'account_albums', 'album_provider_ids',
+        'discovery_sources', 'discovery_origins',
+        'genre_family', 'genre_catalog', 'genre_alias',
+        'recording_vibes', 'predictions', 'measurements', 'sample_attributes', 'vibe_definitions'},
 }
 SURFACES = {'trends': 'trend_rollups', 'cleanup': 'cleanup', 'analytics': 'listening_analytics',
-            'model_health': 'model_health', 'library_taste': 'library_taste_summary'}
+            'model_health': 'model_health', 'library_taste': 'library_taste_summary',
+            'eclecticism': 'eclecticism'}
 DEPENDENCIES = {kind: {(table, '') for table in tables} for kind, tables in SOURCES.items()}
 for dependencies in DEPENDENCIES.values():
     dependencies.remove(('recordings', ''))
@@ -42,6 +49,10 @@ DEPENDENCIES['analytics'].add(('settings', 'key:' + UNRESOLVED))
 DEPENDENCIES['analytics'].add(('settings', 'key:listening_timezone'))
 DEPENDENCIES['model_health'].update(('settings', 'key:' + key) for key in (
     'rec_embed_method', 'rec_dim', 'rec_cooc_weighting', 'rec_param:max_track_minutes'))
+DEPENDENCIES['eclecticism'].add(('recordings', 'group:content_profile'))
+DEPENDENCIES['eclecticism'].update(('player_events', 'key:' + kind) for kind in (
+    'listen_start', 'tick', 'state', 'volume', 'track_exit', 'ended', 'bye'))
+DEPENDENCIES['eclecticism'].add(('settings', 'key:listening_timezone'))
 
 
 class SummaryInputs:
@@ -53,7 +64,8 @@ class SummaryInputs:
         dependencies = set().union(*(DEPENDENCIES[kind] for kind in kinds))
         surfaces = tuple(SURFACES[kind] for kind in kinds)
         revisions, external, present = self.repository.capture(dependencies, surfaces)
-        zone = self.settings.get_setting('listening_timezone') if 'analytics' in kinds else None
+        zone = (self.settings.get_setting('listening_timezone')
+                if 'analytics' in kinds or 'eclecticism' in kinds else None)
         return {kind: (tuple(sorted((table, revision) for (table, key), revision in revisions.items()
                                    if (table, key) in DEPENDENCIES[kind])), external,
                        SURFACES[kind] in present) for kind in kinds}, zone

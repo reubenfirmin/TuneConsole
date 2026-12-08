@@ -2,12 +2,7 @@
 from yt_playlist.repos.base import Repo, synchronized, lookup_read, snapshot_read
 from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos import collection_file_writes, recommendation_file_writes
-from yt_playlist.core import (
-    content_preparation_state,
-    experiment_decision_state,
-    ranking_checkpoints,
-    recommendation_setting_outputs,
-)
+from yt_playlist.repos import content_preparation_state, experiment_decision_state, ranking_checkpoints, recommendation_setting_outputs
 from yt_playlist.repos import (
     spotify_job_state,
     sync_state,
@@ -148,9 +143,31 @@ class SettingsRepo(Repo):
 
     @lookup_read
     def get_settings(self, keys):
-        names = tuple(keys)
+        names = tuple(dict.fromkeys(keys))
+        if not names:
+            return {}
         with setting_reads(self._store, names):
-            return {key: self._get_setting(key, None) for key in names}
+            result = {}
+            plain = []
+            for key in names:
+                for owner in (album_tuning_state, model_selection_heads, ranking_checkpoints, experiment_decision_state):
+                    if key in owner.KEYS:
+                        result[key] = owner.get(self.conn, key, None)
+                        break
+                else:
+                    if key in content_preparation_state.KEYS:
+                        result[key] = content_preparation_state.get(self.conn, key, None)
+                    elif key in sync_state.STAMPS:
+                        result[key] = sync_state.stamp(self.conn, key, None)
+                    else:
+                        plain.append(key)
+            if plain:
+                marks = ','.join('?' for _ in plain)
+                rows = dict(self.conn.execute(
+                    f"SELECT key, value FROM settings WHERE key IN ({marks})", plain).fetchall())
+                for key in plain:
+                    result[key] = rows.get(key)
+            return result
 
     def _get_setting(self, key, default):
         for owner in (album_tuning_state,model_selection_heads,ranking_checkpoints,experiment_decision_state):

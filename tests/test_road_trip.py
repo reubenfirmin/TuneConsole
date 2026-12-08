@@ -78,7 +78,7 @@ def test_draft_capture_uses_registered_source_type_not_id_prefix(store, tmp_path
 
 def test_road_trip_draws_distinct_local_only_recordings_from_shared_library(store, tmp_path):
     from yt_playlist.library.local_music import file_revision
-    from yt_playlist.rec import road_trip
+    from tests import road_trip_support as road_trip
 
     files = {}
     for index in range(5):

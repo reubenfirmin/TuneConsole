@@ -9,7 +9,7 @@ import logging
 
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.read_memo import preparation_memo
-from yt_playlist.core import home_revisit_progress
+from yt_playlist.repos import home_revisit_progress
 from yt_playlist.repos import artist_catalog as artist_identity
 from yt_playlist.core.work_diagnostics import maintenance_job
 from yt_playlist.rec import (artist_start, choice_evidence, discover, fresh_pool, home_cards, home_vibe,
@@ -20,15 +20,6 @@ REVISIT_SURFACE = "home_revisit"
 REVISIT_PHASE = 'rec: Home revisit'
 MAX_AGE_S = 1800
 _LOG = logging.getLogger(__name__)
-# Home rechecks catalog eligibility when serving. Model definitions, feedback
-# and explicit controls still invalidate a preparation captured before them.
-_PREPARATION_CHURN_TABLES = frozenset({
-    'recordings', 'youtube_items', 'track_sources', 'library_memberships',
-    'artists', 'artist_aliases',
-    'entry_artists', 'track_artists', 'playlists', 'playlist_items', 'playlist_provenance',
-    # Calendar confirmation now writes the timezone on the account row.
-    'accounts', 'play_events', 'player_events', 'listening_observations',
-})
 
 
 class _NoJobs:
@@ -43,11 +34,7 @@ MENU_MAX_AGE_S = 86400
 
 def record_visit(store, now, cards=ROTATING_CARDS):
     """Count an offer and advance rotation for a subsequent visit."""
-    with store._lock:
-        started = store.modes.epoch_started_at(home_cards._epoch(store, 'cards')) if 'cards' in cards else None
-        refreshes = {'cards': rec_params.get_param(store, 'erosion_view_cap')} if (
-            started is not None and now - started >= MENU_MAX_AGE_S) else {}
-        store.rec_ledger.record_home_visit(cards, now, refreshes=refreshes)
+    store.rec_ledger.record_home_visit(cards, now)
 
 
 def with_launch_playlist(store, bootstrap, launch_id):
@@ -58,7 +45,7 @@ def with_launch_playlist(store, bootstrap, launch_id):
     if source is not None:
         bootstrap["launchPlaylist"] = {"id": source.id, "title": source.title,
             "tracks": [track for track in store.charts.playlist_tracks_detail(source.id)
-                       if track.get("video_id") and track.get("available") != 0][:8]}
+                       if track.get("available") != 0][:8]}
     return bootstrap
 
 
@@ -195,6 +182,7 @@ def prepare_discovery(store, now):
     try:
         with store.read_snapshot(memo=preparation_memo(store, DISCOVERY_SURFACE)) as snapshot:
             reader = snapshot.store
+            previous_display = reader.rec_proposals.display_publication_id(DISCOVERY_SURFACE)
             previous = load_discovery(reader) or {}
 
             def calculate():
@@ -211,9 +199,16 @@ def prepare_discovery(store, now):
             payload = reader.memoized_read(('discovery', int(now // MAX_AGE_S)), calculate)
             encoded = json.dumps(payload, separators=(',', ':'))
             with store.rec_proposals.prepare_home(encoded, now, surface=DISCOVERY_SURFACE) as publication:
-                published = snapshot.publish(lambda: store.rec_proposals.publish_home(
-                        publication, input_revision=snapshot._changes),
-                        allow_stale_tables=_PREPARATION_CHURN_TABLES)
+                installed = False
+
+                def publish():
+                    nonlocal installed
+                    if store.rec_proposals.display_publication_id(DISCOVERY_SURFACE) != previous_display:
+                        return
+                    store.rec_proposals.publish_home(publication, input_revision=snapshot._changes)
+                    installed = True
+
+                published = snapshot.publish(publish) and installed
     except WorkBudgetExceeded:
         if not published:
             _LOG.debug('Discovery preparation deferred; keeping the last display pool')
@@ -245,6 +240,8 @@ def prepare_revisit(store, now):
             for field in list(remaining):
                 offset = fields.index(field)
                 with store.read_snapshot(memo=preparation_memo(store, ('home-revisit', field))) as snapshot:
+                    previous_display = snapshot.store.rec_proposals.display_publication_id(REVISIT_SURFACE)
+                    previous_remaining = snapshot.store.rec_proposals.revisit_remaining()
                     value = snapshot.store.memoized_read(('home-revisit', field, int(now // MAX_AGE_S)),
                         lambda: targets[offset](snapshot.store))
 
@@ -255,15 +252,25 @@ def prepare_revisit(store, now):
                     prepared = (store.rec_proposals.prepare_home(json.dumps({**payload, field: value}), now,
                                 surface=REVISIT_SURFACE) if changed else nullcontext(None))
                     with prepared as publication:
+                        installed = False
+
                         def publish():
+                            nonlocal installed
+                            if (store.rec_proposals.display_publication_id(REVISIT_SURFACE) != previous_display
+                                    or store.rec_proposals.revisit_remaining() != previous_remaining):
+                                return
                             # An unchanged component still advances the durable cursor.
                             if publication is not None:
                                 store.rec_proposals.publish_home(publication, input_revision=snapshot._changes)
                             store.rec_proposals.save_revisit_remaining(next_remaining)
                             remaining[:] = next_remaining
+                            installed = True
 
-                        if not snapshot.publish(publish, allow_stale_tables=_PREPARATION_CHURN_TABLES):
+                        if not (snapshot.publish(publish) and installed):
                             completed = False
+                            if not installed:
+                                store.maintenance_diagnostics.record(
+                                    'deferred', reasons=('destination-changed',), phase=REVISIT_PHASE)
                         else:
                             from yt_playlist.library.onboarding_evidence import revisit
                             revisit(store, now, {**payload, field: value})
@@ -286,10 +293,7 @@ def refresh_card_proto(store, payload, now, service, card, calculate):
     store.rec_ledger.refresh_card(card, cap, now)
     store.rec_ledger.refresh_card("cards", cap, now)
     result = calculate(payload, now)
-    proto = next((p for p in result.protos if p["lane"] == card), None)
-    if proto is not None:
-        service.record_modes([proto], result.epoch, now)
-    return proto
+    return next((p for p in result.protos if p["lane"] == card), None)
 
 
 def fingerprint(store, payload, now):

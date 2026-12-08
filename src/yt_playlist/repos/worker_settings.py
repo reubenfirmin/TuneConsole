@@ -1,6 +1,6 @@
 """Read and update named worker settings inside the caller's transaction."""
 from yt_playlist.core.db_revisions import setting_reads
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def number(conn, key):

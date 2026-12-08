@@ -11,6 +11,7 @@ from tests.home_fixture_support import without_metadata_providers
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, without_query_timing
 from tests.web_consumer_support import install_routes
 from tests.web.test_spotify_data_route import _select_library
+from yt_playlist.composition.spotify_transfer_composition import commands
 from yt_playlist.library.spotify_library import import_spotify_library, SPOTIFY_REPORT_SCHEMA
 from yt_playlist.web.app import create_app
 from yt_playlist.web.spotify_import import JOB_KEY, load_job, save_job
@@ -75,14 +76,14 @@ def test_cancelled_request_keeps_import_worker_until_publication(store, failed):
                         await request
                     except asyncio.CancelledError:
                         pass
-                    assert ctx.spotify_import_lock.locked() and ctx.work.active
+                    assert commands(ctx).reports.running and ctx.work.active
                     assert (await web.post("/import/spotify-library/delete-report")).status_code == 409
                     ctx.work.close_admission()
                     assert not ctx.work.wait(.01)
                 finally:
                     release.set()
                     assert await asyncio.to_thread(ctx.work.wait, 3)
-                assert not ctx.spotify_import_lock.locked()
+                assert not commands(ctx).reports.running and not ctx.spotify_import_lock.locked()
                 ctx.work.open()
                 job = load_job(store)
                 assert job["status"] == "done"

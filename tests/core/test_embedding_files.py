@@ -7,9 +7,10 @@ import struct
 
 import pytest
 
-from yt_playlist.core import embeddings, embedding_files as owner, fao
+from yt_playlist.core import fao
+from yt_playlist.repos import embeddings, embedding_files as owner
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.rec_model_policy import VectorChanges
 from yt_playlist.repos import embedding_file_references
 

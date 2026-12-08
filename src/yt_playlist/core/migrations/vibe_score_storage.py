@@ -1,7 +1,7 @@
 """Remove the refresh marker and select one served fit per recording and Vibe."""
 from .. import destination_schema
 from ..schema_contract import MigrationError, tokens
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 SERVED = 'served_vibe_fits'
 FIT_COLUMNS = ('recording_id,vibe,score,support,source,measurement_id,prediction_id,'
                'inputs_version,artist_key,subgenre_key,recordings,variance')
@@ -35,6 +35,8 @@ def validate(conn):
     columns = {row[1] for row in conn.execute('PRAGMA main.table_info(rec_vibe_pending)')}
     if 'rebuild_policy' in columns or 'evidence_revision' not in columns:
         raise MigrationError('Retired Vibe refresh marker remains')
+    if conn.execute("SELECT 1 FROM schema_changes WHERE name='optimize_schema_views'").fetchone():
+        return
     view = definitions(conn, (SERVED,)).get(SERVED, '')
     if 'ROW_NUMBER() OVER' not in view or 'PARTITION BY recording_id,vibe' not in view:
         raise MigrationError('Served Vibe scores lack source precedence')

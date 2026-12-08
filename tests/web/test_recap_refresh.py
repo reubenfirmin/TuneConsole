@@ -11,7 +11,7 @@ from tests.test_trends_recap_route import (
 )
 from yt_playlist.rec.recap_details import slides
 from yt_playlist.rec.rec_worker import Job
-from yt_playlist.library.analytics_composition import stories
+from yt_playlist.composition.analytics_composition import stories
 from yt_playlist.web.routes import trends
 
 

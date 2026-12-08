@@ -6,7 +6,7 @@ from unittest.mock import Mock, create_autospec
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.controllers.access_configuration import AccessConfiguration, precedence
+from yt_playlist.providers.access_configuration import AccessConfiguration, precedence
 from yt_playlist.controllers.account_configuration import AccountConfiguration, LastIdentity
 from yt_playlist.controllers.artists import Artists
 from yt_playlist.controllers.settings import Settings
@@ -159,18 +159,14 @@ def test_artist_selection_owns_catalog_projection_persistence_refresh_and_state(
                                 {'browseId': 'UCrelated1', 'title': 'Related artist'}]},
     }
 
-    def after_write():
-        assert selected == [{'browse_id': 'UCartist1', 'name': 'Artist', 'thumbnail': ''}]
-        assert tracks == [{'identity_key': 'song|artist', 'video_id': 'video'}]
-
-    refresh = Mock(side_effect=after_write)
-    result = artist_start.ArtistCatalog(lambda: {1: client}, trigger_refresh=refresh).choose(
+    result = artist_start.ArtistCatalog(lambda: {1: client}).choose(
         store, 'UCartist1', True, 100)
     client.get_artist.assert_called_once_with('UCartist1')
     discovery.select_starter_artist.assert_called_once_with('Artist', 'UCartist1', '', True, 100)
     assert discovery.upsert_discovered_track.call_args.kwargs['duration_s'] == 180
     artist_similarity.similar_edges_by_artist.assert_called_once_with({'@artist:7'})
-    refresh.assert_called_once()
+    assert selected == [{'browse_id': 'UCartist1', 'name': 'Artist', 'thumbnail': ''}]
+    assert tracks == [{'identity_key': 'song|artist', 'video_id': 'video'}]
     assert result['songs'] == 1 and result['selected'] == selected
     assert result['ready'] is False and result['complete'] is True
     assert [(row['browse_id'], row['name'], row['because']) for row in result['related']] == [

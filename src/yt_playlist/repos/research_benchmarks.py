@@ -86,7 +86,7 @@ def musical_catalog(conn):
 
 def metadata_evidence(conn):
     import json
-    from yt_playlist.core import metadata_runtime_files
+    from yt_playlist.repos import metadata_runtime_files
 
     for source_key, provider, revision in conn.execute(
             'SELECT source_key,provider,revision FROM rec_musical_sources WHERE revision IS NOT NULL'):

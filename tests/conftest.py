@@ -25,7 +25,7 @@ def _loopback_testclient_init(self, app, base_url="http://127.0.0.1", *args, **k
 _StarletteTestClient.__init__ = _loopback_testclient_init
 from tests.genre_catalog_support import use_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema, consumer_schema, initialize_consumer, native_sql_calls
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture
@@ -56,6 +56,16 @@ if importlib.util.find_spec("pytest_playwright") is not None:
     launch_browser = pytest.fixture(scope=browser_fixture_scope)(inspect.unwrap(browser_fixtures.launch_browser))
     browser = pytest.fixture(scope=browser_fixture_scope)(inspect.unwrap(browser_fixtures.browser))
     browser_context_args = pytest.fixture(scope=browser_fixture_scope)(inspect.unwrap(browser_fixtures.browser_context_args))
+
+
+@pytest.fixture(scope='session', autouse=True)
+def session_isolated_app_home(tmp_path_factory):
+    """Keep module/session-scoped fixtures out of the user's app data."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("YT_PLAYLIST_HOME", str(tmp_path_factory.mktemp("session-app-home")))
+        patch.setenv('YT_PLAYLIST_AUDIO_VIBES', '0')
+        patch.delenv('DEEPSEEK_API_KEY', raising=False)
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -580,7 +590,7 @@ def unlocked_home_controls(monkeypatch):
     Growth readiness and journey tests deliberately do not use this fixture.
     """
     from yt_playlist.rec import account_growth
-    from yt_playlist.library import vibes_access_composition
+    from yt_playlist.composition import vibes_access_composition
     monkeypatch.setattr(account_growth, 'retained_access', lambda *_args: True)
     monkeypatch.setattr(vibes_access_composition, 'allowed', lambda *_args, **_kwargs: True)
 
@@ -695,7 +705,29 @@ class FakeClient:
                 if t.get("setVideoId"):
                     results.append({"videoId": vid, "setVideoId": t["setVideoId"]})
         return {"status": "STATUS_SUCCEEDED", "playlistEditResults": results}
-    def ensure_playlist_items(self, playlistId, items):
+    def ensure_playlist_items(self, playlistId, items, *, exact=False):
+        if exact and items:
+            tracks = list(self._tracks.get(playlistId, []))
+            used = set()
+            matched = []
+            for item in items:
+                idx = next((i for i, track in enumerate(tracks)
+                            if i not in used and track['videoId'] in item['videoIds']), -1)
+                if idx >= 0:
+                    used.add(idx)
+                matched.append(idx)
+            extras = [track for i, track in enumerate(tracks) if i not in used]
+            if extras:
+                self.remove_playlist_items(playlistId, extras)
+            present = {track['videoId'] for track in self._tracks.get(playlistId, [])}
+            missing = []
+            for item, idx in zip(items, matched):
+                if idx < 0 and not present.intersection(item['videoIds']):
+                    missing.append(item['videoId'])
+                    present.add(item['videoId'])
+            for start in range(0, len(missing), 100):
+                self.add_playlist_items(playlistId, missing[start:start + 100])
+            return
         present = {track['videoId'] for track in self._tracks.get(playlistId, [])}
         missing = [item['videoId'] for item in items if not present.intersection(item['videoIds'])]
         for start in range(0, len(missing), 100):

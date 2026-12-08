@@ -8,7 +8,7 @@ import json
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.library.analysis import SYSTEM_PLAYLIST_IDS
+from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
 from yt_playlist.library.playlist_metadata import PROMOTED_DESCRIPTION
 from yt_playlist.library.playlist_writes import PlaylistAddUncertain
 from yt_playlist.library.playlist_deletion import delete_saved_playlist, queue_playlist_delete

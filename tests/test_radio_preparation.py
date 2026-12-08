@@ -85,6 +85,7 @@ def test_prepared_reader_retires_its_lease_before_database_close(file_backed_sto
     from yt_playlist.rec.stored_radio import PreparedRadio
 
     store = file_backed_store
+    baseline_callbacks = len(store.conn._before_close_callbacks)
     generation = publish_bundles(store, {'all': {}}, now=1000)
     reader = PreparedRadio(store, 1001)
     assert reader.generation == generation and reader._lifetime.alive
@@ -96,7 +97,7 @@ def test_prepared_reader_retires_its_lease_before_database_close(file_backed_sto
     ).fetchone()[0] == 1
     if reader_first:
         reader.close()
-        assert not store.conn._before_close_callbacks
+        assert len(store.conn._before_close_callbacks) == baseline_callbacks
     store.conn.close()
     assert not list(pending.glob('*.lock'))
     assert not store.conn._before_close_callbacks
@@ -219,7 +220,7 @@ def test_shared_publication_keeps_fallback_without_rebuilding_candidates(poc, mo
     session = c.session
     original = session.candidates
     directions = c.status()['directions']
-    playlist = session.playlist
+    playlist = session.local_id
 
     prepare_radio_track_groups(c, pool, monkeypatch)
     store = c.ctx.store
@@ -245,7 +246,7 @@ def test_shared_publication_keeps_fallback_without_rebuilding_candidates(poc, mo
     session.candidates_checked_at = 0
     maintain(c)
     assert builds == [True] and len(session.candidates.modes) == 4
-    assert c.session is session and session.playlist == playlist
+    assert c.session is session and session.local_id == playlist
     assert c.ctx.bridge.now_playing is None
     assert not any(frame['type'] == 'navigate' for frame in frames)
 

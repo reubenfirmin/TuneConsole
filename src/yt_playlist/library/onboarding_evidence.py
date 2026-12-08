@@ -11,12 +11,18 @@ def first_sounds(store, now):
     from yt_playlist.rec.onboarding_outputs import select_starter_album
     saved = store.collection.get_saved_albums()
     collection = bool(saved or store.readiness.playable_owned(exclude_generated=True))
-    if store.readiness.playable_owned() or select_starter_album(saved, saved=True):
+    picks = len(store.discovery.starter_artists()) >= artist_start.MIN_ARTISTS
+    starter = bool(store.discovery.starter_tracks()) if picks else bool(store.discovery.starter_song_videos())
+    artists_required = bool(artist_start.required(store))
+    if (store.readiness.playable_owned() or select_starter_album(saved, saved=True)
+            or (starter and not artists_required)):
         store.onboarding_progress.record(now, usable=('first',), facts={
-            'has_collection': collection, 'artists_required': bool(artist_start.required(store))})
+            'has_collection': collection, 'has_artist_picks': picks,
+            'artists_required': artists_required})
 
 
 def listened(store, now):
+    first_sounds(store, now)
     store.onboarding_progress.record(now, facts={'artists_required': bool(artist_start.required(store))})
 
 
@@ -144,8 +150,8 @@ def metadata(store, now):
     coverage = store.enrichment_reports.coverage_stats()
     head = group_viz.prepared(store) or {}
     modes = sum('generation' not in head or group.get('leaf', False) for group in head.get('groups', ()))
-    from yt_playlist.rec.account_growth import achievements
-    milestones = achievements(history['created_playlists'], len(store.rec_model.recent_liked_keys()), measured)
+    milestones = growth_readiness.achievements(
+        history['created_playlists'], len(store.rec_model.recent_liked_keys()), measured)
     store.onboarding_progress.record(now, facts={
         'total': total, 'processed': processed, 'measured': measured, 'predicted': predicted,
         'lastfm_config': configured, 'lastfm_done': history['lastfm_checked'], 'lastfm_ready': ready,
@@ -160,15 +166,15 @@ def metadata(store, now):
 
 
 def stories(store, now, cards):
-    from yt_playlist.rec import into_recently
-    groups = into_recently.story_groups(cards)
+    from yt_playlist.rec import story_rules
+    groups = story_rules.story_groups(cards, taxonomy=story_rules.capture_taxonomy())
     ready = len(groups) >= 3 and all(any(card.get('songs') for card in group) for group in groups)
     store.onboarding_progress.record(now, facts={'recent_ready': ready})
 
 
 def television(store, now, items):
     from collections import Counter
-    from yt_playlist.rec import tv
+    from yt_playlist.repos.recommendation_work import TV_QUEUE_LIMIT
     unique = {item['video_id']: item for item in items}
     artists = Counter(item['source_artist'] for item in unique.values())
-    store.onboarding_progress.record(now, facts={'tv_ready': sum(min(3, count) for count in artists.values()) >= tv.QUEUE_SIZE})
+    store.onboarding_progress.record(now, facts={'tv_ready': sum(min(3, count) for count in artists.values()) >= TV_QUEUE_LIMIT})

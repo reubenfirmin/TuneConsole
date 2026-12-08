@@ -6,8 +6,7 @@ from tests.recommendation_support import seed_bundle_subjects
 from tests.home_prepared_support import publication_inputs
 from tests.rec.test_home_prepared import (cached_menu_schema,
                                          menu_publication_store as store)
-from yt_playlist.rec import (discover, embedding_vectors as embed, home_prepared,
-                             mode_surfaces, surfaces, transient)
+from yt_playlist.rec import discover, embedding_vectors as embed, home_prepared, surfaces, transient, mode_inputs as mode_surfaces
 
 
 @pytest.fixture(autouse=True)

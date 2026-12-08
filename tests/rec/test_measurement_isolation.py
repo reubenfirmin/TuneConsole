@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from yt_playlist.core.activity import Activity, WorkClosing
-from yt_playlist.core.playback_feedback import drain
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.rec import measurement, rec_params, scorecard
 
 
@@ -104,9 +104,9 @@ def test_capture_releases_readers_and_keeps_backlog_beyond_the_old_memory_limit(
         measurement.record_recommendations(store, 'home', [{'key': 'song|artist', 'score': index}], index)
     assert store.playback_feedback.pending() == 65
     assert len(readers) == 65
-    for reader in readers:
-        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-            reader.execute('SELECT 1')
+    assert len(set(readers)) == 1
+    assert not any(reader.in_transaction for reader in readers)
+    assert len(store._reader_pool) == 1
     assert work.command(drain, store) == 8
     assert store.playback_feedback.pending() == 57
     while store.playback_feedback.pending():

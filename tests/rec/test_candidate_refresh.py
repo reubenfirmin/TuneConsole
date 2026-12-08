@@ -21,13 +21,14 @@ from tests.store_fixture_support import (
     native_sql_calls, reuse_reporting_reader,
     without_query_timing,
 )
-from yt_playlist.core.store import Store
-from yt_playlist.core import embeddings
+from yt_playlist.composition.store import Store
+from yt_playlist.composition import mode_composition
+from yt_playlist.repos import embeddings
 from yt_playlist.controllers.rec_model import ArtistModelUpdate
 from yt_playlist.library import mix_listening
-from yt_playlist.library import surface_composition
+from yt_playlist.composition import surface_composition
 from yt_playlist.rec import mode_inputs
-from yt_playlist.rec import candidate_refresh, embedding_training as embed, home_prepared, model_refresh, mode_surfaces, rec_params, surfaces
+from yt_playlist.rec import candidate_refresh, embedding_training as embed, home_prepared, model_refresh, rec_params, surfaces, mode_rules as mode_surfaces
 from yt_playlist.util import genre_map
 
 
@@ -88,7 +89,7 @@ def completed_retention_maintenance(monkeypatch):
 
 def refresh(store, now=2000):
     assert model_refresh.rebuild(store, now) is not None
-    assert mode_surfaces.prepare_bundles(store, now) is not None
+    assert mode_composition.prepare_bundles(store, now) is not None
 
 
 @pytest.mark.parametrize('name,value', [('fresh_artist_cap', 9), ('modes_album_cap', 7)])
@@ -173,8 +174,6 @@ def _assert_library_matches(store, original):
     assert store.rec_model.recording_state().genre_revision == original.rec_model.recording_state().genre_revision
     assert store.rec_model.recording_encoder() == original.rec_model.recording_encoder()
     assert store.rec_model.artist_encoder() == original.rec_model.artist_encoder()
-    assert list(map(tuple, store.conn.execute('SELECT * FROM legacy_mode_payloads ORDER BY mode_id'))) == list(
-        map(tuple, original.conn.execute('SELECT * FROM legacy_mode_payloads ORDER BY mode_id')))
     ranks = ('SELECT h.surface,m.mode_key,m.purpose,c.recording_id,c.rank,c.score,'
              'c.intensity_band,c.genre_key FROM recommendation_generation_surfaces h '
              'JOIN recommendation_surface_pools m ON m.generation_id=h.generation_id AND m.surface=h.surface '
@@ -229,7 +228,9 @@ def test_prepared_candidate_copies_match_an_independent_producer_and_keep_privat
         assert copied
         disk.rec_model.set_weight('genre:techno', 0.5, now=2000)
         assert disk.rec_model.weight_records()
-        assert not memory.rec_model.weight_records() and not template.source.rec_model.weight_records()
+        assert not memory.rec_model.weight_records()
+        with template.source._lock:
+            assert not template.source.rec_model.weight_records()
 
 
 
@@ -266,7 +267,7 @@ def completed_ranking_inputs(native_sql_calls, without_query_timing, store, monk
 @pytest.fixture
 def completed_ranking(store, completed_ranking_inputs):
     def publish(now=2000):
-        assert mode_surfaces.prepare_bundles(store, now) is not None
+        assert mode_composition.prepare_bundles(store, now) is not None
 
     yield publish
     # Check the final durable output once; the tests exercise every intermediate
@@ -348,8 +349,11 @@ def genre_ranking(preference_store, monkeypatch, taste_parameter_inputs):
     monkeypatch.setattr(type(store.rec_candidates), 'deep_cuts', lambda self, **kw: [])
     monkeypatch.setattr(embed, 'build_vectors_from_baskets', no_fit)
 
+    from yt_playlist.library import mix_listening
+
     def calculate(reader, now):
-        ranked = [mode_surfaces._item_dict(item) for item in surfaces.for_you(reader, now, limit=4)]
+        ranked = [mode_surfaces._item_dict(item) for item in surfaces.for_you(
+            reader, now, limit=4, mix_listening=mix_listening.MixListening())]
         return {'all': {'wheelhouse': ranked},
                 '_meta': {'full_pools': True}}, None
 
@@ -363,7 +367,7 @@ def genre_ranking(preference_store, monkeypatch, taste_parameter_inputs):
 def test_genre_edits_reset_and_restore_update_scores_and_served_provenance(
         genre_ranking):
     store, key, axis = genre_ranking
-    assert mode_surfaces.prepare_bundles(store, 2000) is not None
+    assert mode_composition.prepare_bundles(store, 2000) is not None
     original = candidate(store, key)
     assert original is not None and len(pool(store, 'wheelhouse')) == 4
     original_pool = pool(store, 'wheelhouse')
@@ -371,7 +375,7 @@ def test_genre_edits_reset_and_restore_update_scores_and_served_provenance(
 
     def rerank():
         assert candidate_refresh.due(store, 2000)
-        assert mode_surfaces.prepare_bundles(store, 2000) is not None
+        assert mode_composition.prepare_bundles(store, 2000) is not None
 
     for weight in (.5, 1.5, 0):
         # This original workflow owns persisted edits, real rank changes and
@@ -442,7 +446,7 @@ def test_completed_ranking_retains_captured_preferences_and_leaves_later_edits_d
         return result
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', superseded)
     before = store.recommendations.head('home')['id']
-    assert mode_surfaces.prepare_bundles(store, 2000) is not None
+    assert mode_composition.prepare_bundles(store, 2000) is not None
     assert store.recommendations.head('home')['id'] != before
     assert store.settings.get_setting('rec_candidate_preferences') == captured
     assert candidate_refresh.due(store, 2000)
@@ -472,10 +476,12 @@ def small_taste_ranking(preference_store, monkeypatch, taste_parameter_inputs):
     monkeypatch.setattr(type(store.rec_candidates), 'deep_cuts',
                         lambda self, **kw: [dict(row) for row in rows[2:]])
 
+    from yt_playlist.library import mix_listening
+
     def calculate(reader, now):
         # Keep the actual fair queue, SQL comfort threshold, policy capture and
         # typed publication; unrelated model/mode/Vibe preparation is complete.
-        lanes = {'wheelhouse': surfaces.for_you(reader, now, limit=4),
+        lanes = {'wheelhouse': surfaces.for_you(reader, now, limit=4, mix_listening=mix_listening.MixListening()),
                  'comfort': surfaces.comfort_listening(reader, now, limit=4)}
         return {'all': {lane: [mode_surfaces._item_dict(item) for item in items]
                         for lane, items in lanes.items()},
@@ -506,8 +512,7 @@ def taste_controls(preference_store, monkeypatch):
     from fastapi import APIRouter
 
     controls = {'/taste/checkpoint', '/taste/checkpoint/restore', '/taste/param',
-                '/taste/reset-param', '/taste/weight', '/taste/reset-weights',
-                '/taste/reset-all'}
+                '/taste/reset-param', '/taste/weight', '/taste/reset-all'}
 
     class ControlRoutes(APIRouter):
         def add_api_route(self, path, endpoint, **kwargs):
@@ -532,14 +537,12 @@ def test_taste_controls_rerank_saved_pools_after_edits_resets_and_checkpoint_res
     # no request can pass merely by calling a mocked refresh predicate.
     store = small_taste_ranking
     client, schedule = taste_controls
-    assert mode_surfaces.prepare_bundles(store, 2000) is not None
+    assert mode_composition.prepare_bundles(store, 2000) is not None
 
-    def rerank(**kwargs):
-        assert kwargs == {'full': False, 'bundles': True}
+    def rerank():
         assert candidate_refresh.due(store, 2000)
-        assert mode_surfaces.prepare_bundles(store, 2000) is not None
+        assert mode_composition.prepare_bundles(store, 2000) is not None
 
-    schedule.side_effect = rerank
     vectors = store.rec_model.get_rec_vectors()
     original = pool(store, 'wheelhouse')
     assert len(original) == 4
@@ -549,32 +552,39 @@ def test_taste_controls_rerank_saved_pools_after_edits_resets_and_checkpoint_res
     assert client.post('/taste/checkpoint').status_code == 200
     assert client.post('/taste/param', data={'name': 'comfort_min_plays', 'value': 12}).status_code == 200
     assert rec_params.get_param(store, 'comfort_min_plays') == 12
+    rerank()
     assert pool(store, 'comfort') == []
     assert client.post('/taste/reset-param', data={'name': 'comfort_min_plays'}).status_code == 200
     assert rec_params.get_param(store, 'comfort_min_plays') == 4
+    rerank()
     assert pool(store, 'comfort') == original_comfort
     assert client.post('/taste/weight', data={'axis': 'lane:deep_cut', 'weight': 3}).status_code == 200
     assert store.rec_model.get_weights(now=2000)['lane:deep_cut'] == 3
+    rerank()
     changed = pool(store, 'wheelhouse')
     assert [r['key'] for r in changed] == [f'song {i}|artist {i}' for i in (2, 3, 0, 1)]
     assert store.settings.get_setting('rec_candidate_preferences') == candidate_refresh.preferences(store, 2000)
-    assert client.post('/taste/reset-weights').status_code == 200
+    assert client.post('/taste/reset-all').status_code == 200
     assert 'lane:deep_cut' not in store.rec_model.weight_records()
+    rerank()
     assert pool(store, 'wheelhouse') == original
     assert client.post('/taste/param', data={'name': 'comfort_min_plays', 'value': 12}).status_code == 200
     assert client.post('/taste/weight', data={'axis': 'lane:deep_cut', 'weight': 3}).status_code == 200
     assert client.post('/taste/checkpoint/restore').status_code == 200
     assert rec_params.get_param(store, 'comfort_min_plays') == 4
     assert store.rec_model.weight_records() == {}
+    assert not candidate_refresh.due(store, 2000)
     assert pool(store, 'wheelhouse') == original
     assert pool(store, 'comfort') == original_comfort
     assert client.post('/taste/param', data={'name': 'comfort_min_plays', 'value': 12}).status_code == 200
+    rerank()
     assert client.post('/taste/reset-all').status_code == 200
     assert rec_params.get_param(store, 'comfort_min_plays') == 4
     assert store.rec_model.weight_records() == {}
+    rerank()
     assert pool(store, 'wheelhouse') == original
     assert pool(store, 'comfort') == original_comfort
-    assert schedule.call_args_list == [call(full=False, bundles=True)] * 9
+    assert not schedule.called
     assert store.rec_model.get_rec_vectors() == vectors
     assert not candidate_refresh.due(store, 2000)
 

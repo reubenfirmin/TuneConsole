@@ -3,7 +3,7 @@ from dataclasses import dataclass, astuple
 import hashlib
 import math
 
-from . import recommendation_outputs as outputs, recommendation_pools as pools
+from . import recommendation_content as outputs, recommendation_pools as pools
 from .evidence_ledger import canonical
 
 MAX_PLAN_BYTES = 128 * 1024 * 1024
@@ -63,7 +63,6 @@ class Plan:
 @dataclass(frozen=True)
 class Build:
     generation_id: int
-    owner: str
     plan_digest: str
 
 
@@ -132,7 +131,7 @@ def validate(plan, *, allow_unobserved=False, _prepared_sizes=None):
             raise ValueError('Duplicate recommendation output chunk')
         files.add(key)
         surfaces.add(output.surface)
-        document = outputs._decode(output.encoded, *key)
+        document = outputs.decode(output.encoded, *key)
         if output.pool_digest is None:
             if output.first_rank is not None or output.last_rank is not None:
                 raise ValueError('Display ranks require a selected pool')

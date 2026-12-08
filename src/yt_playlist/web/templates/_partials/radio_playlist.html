@@ -18,10 +18,8 @@
         <td><div class="track-cell">{% call track_thumbnail(t.thumbnail, t.title) %}
           {% set position = t.radio_position|default(loop.index0) %}
           <button type="button" class="pl-play"
-                  {% if session.app_owned %}
-                    {% if position is none %}disabled{% else %}data-radio-position="{{ position }}"{% endif %}
-                  {% else %}data-playback-queue="{{ {'kind':'track','id':t.recording_id}|tojson|forceescape }}"{% endif %}
-                  aria-label="Play {{ t.title }}" title="{{ 'No longer in this session' if session.app_owned and position is none else 'Play song' }}">{{ play_icon() }}</button>
+                  {% if position is none %}disabled{% else %}data-radio-position="{{ position }}"{% endif %}
+                  aria-label="Play {{ t.title }}" title="{{ 'No longer in this session' if position is none else 'Play song' }}">{{ play_icon() }}</button>
         {% endcall %}</div></td>
         {% with video_id=t.video_id, recording_id=t.recording_id, liked=t.liked, rating_status=t.rating_status %}{% include "_partials/liked_cell.html" %}{% endwith %}
         <td class="t-wrap" title="{{ t.title }}"><div class="track-cell track-cell--text"><a class="ptitle" href="{{ track_url(t) }}">{{ t.title }}</a></div></td>

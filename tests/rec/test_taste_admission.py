@@ -4,10 +4,10 @@ import logging
 from types import SimpleNamespace
 
 from tests.rec.test_taste_priority import DAY, add_backlog, home_pass, track
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.listening_calendar import day_at
 from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE, PERMANENT_SURFACE, PERMANENT_WORK
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library import rating_projection
 from yt_playlist.rec import layers, permanent_taste
 from yt_playlist.rec.rec_worker import RecWorker
@@ -158,17 +158,17 @@ def test_taste_failure_retries_without_another_event_or_home_visit(file_backed_s
 
 
 def test_current_taste_precedes_failed_collection_cleanup(file_backed_store, monkeypatch):
-    from yt_playlist.controllers.recommendation_jobs import PendingCommands
     worker, _ = admitted_worker(file_backed_store, 200 * DAY, monkeypatch)
     calls = []
     monkeypatch.setattr(worker.tasks, 'taste', lambda: calls.append('taste'))
 
-    def unavailable(self, batch):
+    def unavailable():
         calls.append('collection cleanup')
         raise ValueError('unrelated collection work failed')
 
-    monkeypatch.setattr(PendingCommands, 'cleanup', unavailable)
-    worker._schedule(full=True, taste=True)
+    monkeypatch.setattr(worker.retention, 'run', unavailable)
+    worker._schedule(full=False, taste=True, retention=True)
     worker.work.command(lambda: list(worker._run_pending()))
     assert calls == ['taste', 'collection cleanup']
     assert not worker.jobs.has(Job.TASTE)
+    assert not file_backed_store.activity_paused

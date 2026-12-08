@@ -2,10 +2,10 @@ from contextlib import closing, contextmanager
 
 import pytest
 
-from yt_playlist.core import schema_inspection
+from yt_playlist.repos import schema_inspection
 from yt_playlist.core.activity import Activity
-from yt_playlist.core.playback_feedback import drain
-from yt_playlist.core.store import Store
+from yt_playlist.composition.playback_feedback import drain
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import measurement, scorecard
 from tests.conftest import seed_catalog_track
 from tests.store_fixture_support import (

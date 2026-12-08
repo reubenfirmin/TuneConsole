@@ -6,7 +6,8 @@ import json
 import os
 import threading
 
-from yt_playlist.core import clicked_pool_policy, home_outputs, json_cache, listening_outputs, recommendation_reports as reports
+from yt_playlist.core import clicked_pool_policy, json_cache
+from yt_playlist.repos import home_outputs, listening_outputs, recommendation_reports as reports
 from yt_playlist.repos import album_note_outputs
 from yt_playlist.core.proposal_codec import encode_proposals
 from yt_playlist.core.worker_coordinator import finalize

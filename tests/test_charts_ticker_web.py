@@ -9,14 +9,17 @@ import pytest
 from yt_playlist.web.app import create_app
 from yt_playlist.rec.ticker import periods as _ticker_periods
 from yt_playlist.controllers.analytics_queries import AnalyticsQueries
-from yt_playlist.library import player_events
+from tests import player_event_support as player_events
 from yt_playlist.web.analytics_views import ticker
 
 
 def _observe(store, at, video, playlist, brand=''):
+    from yt_playlist.composition.playback_feedback import drain
     assert player_events.handle_player_event(SimpleNamespace(store=store), {
         'kind': 'state', 'state': 'playing', 'videoId': video,
         'playlist': playlist, 'brandId': brand, 'position': 12}, at)
+    while drain(store):
+        pass
 
 
 def _seed(store):

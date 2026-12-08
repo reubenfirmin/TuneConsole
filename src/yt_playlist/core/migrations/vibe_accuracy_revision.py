@@ -34,9 +34,16 @@ def validate(conn):
     if 'accuracy_revision' not in columns:
         raise MigrationError('Vibe accuracy evidence revision is missing')
     replaced = conn.execute('SELECT 1 FROM schema_changes WHERE version=271').fetchone() is not None
+    dropped = conn.execute("SELECT 1 FROM schema_changes WHERE name='drop_dead_schema_columns'").fetchone() is not None
     for name, event in TRIGGERS.items():
         if replaced and name in ('vibe_accuracy_prediction_insert', 'vibe_accuracy_prediction_delete'):
             continue
+        expected = (
+            'CREATE TRIGGER vibe_accuracy_head AFTER UPDATE OF joint_head ON vibe_definitions '
+            'WHEN NEW.joint_head IS NOT OLD.joint_head '
+            'BEGIN UPDATE rec_vibe_pending SET accuracy_revision=accuracy_revision+1 WHERE position=0; END'
+            if dropped and name == 'vibe_accuracy_head' else statement(name, event)
+        )
         row = conn.execute('SELECT sql FROM sqlite_schema WHERE type=\'trigger\' AND name=?', (name,)).fetchone()
-        if row is None or row[0] != statement(name, event):
+        if row is None or row[0] != expected:
             raise MigrationError('Vibe accuracy evidence trigger is missing: ' + name)

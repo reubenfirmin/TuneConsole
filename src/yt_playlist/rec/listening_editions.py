@@ -2,7 +2,6 @@
 import hashlib
 
 from yt_playlist.rec.listening_dates import edition_day
-from yt_playlist.rec.listening_insights import candidates
 
 VERSION = 15
 
@@ -28,12 +27,6 @@ def present(edition):
         stories[index].update(backdrop=image, art_side='left' if int(seed[-1], 16)%2 else 'right')
         used.add(image)
     return {**edition, 'stories': stories}
-
-
-def prepare(data, repo, now):
-    """Compatibility acquisition boundary; selection itself accepts detached inputs."""
-    return select(data, now, previous=repo.prepared('listening_edition') or {},
-                  views=repo.impressions(), pool=candidates(data))
 
 
 def select(data, now, *, previous, views, pool):

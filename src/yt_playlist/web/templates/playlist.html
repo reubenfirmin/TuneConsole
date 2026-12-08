@@ -90,7 +90,7 @@
 <div x-data='rowSort({{ pl.id|tojson }}, {{ (edit_revision or '')|tojson }})'
      @app-page-leaving.window="saveRecovery($event.detail?.state)"
      @app-page-changed.window="restoreRecovery($event.detail?.state)"
-     @playlist-source-choice-needed.window="chooseSource('', $event.detail.title, $event.detail.occurrence)"
+     @playlist-source-choice-needed.window="if ($event.detail.playlistId == null || $event.detail.playlistId === pid) { $event.preventDefault(); chooseSource('', $event.detail.title, $event.detail.occurrence); }"
      {% if pl.id is not none %}x-init='$nextTick(() => { initSortable(); const choice = {{ source_prompt|tojson }}; if (choice) chooseSource("", choice.title, choice.occurrence); })'{% endif %}>
 {% if position_pending %}
 <div class="notice" role="status">

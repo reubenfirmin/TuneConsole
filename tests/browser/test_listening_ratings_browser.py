@@ -1,6 +1,7 @@
 """Real ratings and frozen start observations reach the main Charts stories."""
 import json
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from playwright.sync_api import expect
 
 from tests.conftest import seed_catalog_track
 from tests.rec.test_listening_editions import NOW
+from yt_playlist.composition import playback_feedback
 from yt_playlist.library import ratings
 from yt_playlist.rec import listening_analytics
 
@@ -30,6 +32,7 @@ def test_slow_heart_preserves_old_plays_and_marks_a_heart_without_a_same_day_pla
     ratings.record_confirmed(store, iid, 'slowheartvid', 'LIKE', NOW)
     listening_analytics.build(store, NOW)
     errors = []
+    page.route('https://**', lambda route: route.abort())
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': 1440, 'height': 1100})
     page.goto(live_app+'/charts')
@@ -85,6 +88,7 @@ def test_confirmed_choices_show_songs_and_reconcilable_totals(store, live_app, p
     story = store.listening_analytics.prepared('listening_edition')['stories'][0]
     assert story['family'] == 'rating_actions'
     errors = []
+    page.route('https://**', lambda route: route.abort())
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 1100})
     page.goto(live_app+'/charts')
@@ -177,6 +181,7 @@ def test_current_genre_preferences_and_known_start_share_are_visible(store, live
     payload = listening_analytics.build(store, NOW)
     assert payload['retained']['hearts'] == 8
     errors = []
+    page.route('https://**', lambda route: route.abort())
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.set_viewport_size({'width': width, 'height': 1100})
     page.goto(live_app + '/charts')
@@ -194,7 +199,7 @@ def test_current_genre_preferences_and_known_start_share_are_visible(store, live
     assert not errors
 
 
-def test_qualified_reading_rotates_to_a_different_analysis_without_moving_the_current_page(store, page, monkeypatch, request):
+def test_qualified_reading_rotates_to_a_different_analysis_without_moving_the_current_page(store, monkeypatch, request):
     from yt_playlist.web import app as webapp
 
     clock = [NOW]
@@ -205,9 +210,8 @@ def test_qualified_reading_rotates_to_a_different_analysis_without_moving_the_cu
 
     monkeypatch.setattr(webapp, 'create_app', create_clocked)
     live_app = request.getfixturevalue('live_app')
-    from yt_playlist.rec.choice_capture import CaptureQueue
-    captures = []
-    store.choice_capture = CaptureQueue(lambda capture: captures.append(capture) or True)
+    page = request.getfixturevalue('page')
+    page.route('https://**', lambda route: route.abort())
     store.settings.set_setting('listening_timezone', 'UTC')
     for name in ('Ada', 'Bea', 'Cleo'):
         seed_catalog_track(store, name+'old', name+' Old song', name, video_id=name+'old')
@@ -226,8 +230,13 @@ def test_qualified_reading_rotates_to_a_different_analysis_without_moving_the_cu
     lead = page.locator('.le-lead h2')
     expect(lead).to_have_text(first['stories'][0]['title'])
     page.wait_for_timeout(1800)  # Actual visible dwell, not a direct impression POST.
-    for capture in captures:
-        capture.run()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        playback_feedback.drain(store, limit=128)
+        with store.read_snapshot() as snapshot:
+            if 'family:deeper' in snapshot.store.listening_analytics.impressions():
+                break
+        time.sleep(0.02)
     with store.read_snapshot() as snapshot:
         assert 'family:deeper' in snapshot.store.listening_analytics.impressions()
     seed_catalog_track(store, 'rating', 'Other song', 'Other artist', video_id='rating')
@@ -251,20 +260,20 @@ def test_qualified_reading_rotates_to_a_different_analysis_without_moving_the_cu
 
 @pytest.mark.parametrize('width', [1440])
 def test_sparse_rating_capture_keeps_four_useful_visible_analyses(store, live_app, page, width, request):
-    from tests.rec.test_listening_editions import Repo
+    from tests.rec.test_listening_editions import Repo, prepare_edition
     from tests.rec.test_listening_ratings import mixed_evidence
-    from yt_playlist.rec import listening_editions
 
     payload = mixed_evidence()
     # Production partitions chronological rows. Keep every observation while
     # giving this assembled fixture the same ordering as the real calculator.
     payload['rows'].sort(key=lambda row: row[0])
-    edition = listening_editions.prepare(payload, Repo(), NOW)
+    edition = prepare_edition(payload, Repo(), NOW)
     chunks, manifest = listening_analytics.partition({**payload, 'schema': 2, 'built_at': NOW})
-    from yt_playlist.core import listening_outputs
+    from yt_playlist.repos import listening_outputs
     plan = listening_outputs.prepare(chunks, json.dumps(manifest), json.dumps(edition), NOW)
-    with store.conn.atomic():
+    with store._lock, store.conn.atomic():
         listening_outputs.publish(store.conn, plan)
+    page.route('https://**', lambda route: route.abort())
     page.set_viewport_size({'width': width, 'height': 1100})
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))

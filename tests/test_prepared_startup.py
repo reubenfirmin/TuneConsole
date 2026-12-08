@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core import profile_files
+from yt_playlist.repos import profile_files
 from yt_playlist.rec import model_refresh, vibe_pools, vibe_readiness
 from yt_playlist.rec.worker_queue import Job
 from yt_playlist.web import app as web_app

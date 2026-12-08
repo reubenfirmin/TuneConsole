@@ -11,7 +11,7 @@ from yt_playlist.repos.catalog_query import (
 from yt_playlist.repos.rating_queries import LIKED, RATING_CTE, RATING_JOIN
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.util.years import decade as _decade
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 class RecQueryRepo(Repo):
@@ -32,6 +32,30 @@ class RecQueryRepo(Repo):
         qs = in_placeholders(keys)
         return {r["identity_key"]: r["genre"] for r in self.conn.execute(
             f"SELECT identity_key, genre FROM catalog_tracks WHERE identity_key IN ({qs}) AND genre<>''", keys)}
+
+    @synchronized
+    def genres_for(self, keys) -> dict:
+        if not keys:
+            return {}
+        q = in_placeholders(keys)
+        rows = self.conn.execute(
+            f"SELECT identity_key, MIN(genre) genre FROM ({LIBRARY_TRACKS_SQL}) "
+            f"WHERE identity_key IN ({q}) AND genre IS NOT NULL AND genre<>'' "
+            f"GROUP BY identity_key", list(keys)).fetchall()
+        return {r["identity_key"]: r["genre"] for r in rows}
+
+    @synchronized
+    def years_for(self, keys) -> dict:
+        """{identity_key: release_year_int} for tracks with a usable 4-digit mb_year (#63 temporal card)."""
+        if not keys:
+            return {}
+        q = in_placeholders(keys)
+        library = recording_library.TRACKS_SQL
+        rows = self.conn.execute(
+            f"SELECT identity_key, MIN(mb_year) y FROM ({library}) "
+            f"WHERE identity_key IN ({q}) AND mb_year GLOB '[0-9][0-9][0-9][0-9]*' "
+            f"GROUP BY identity_key", list(keys)).fetchall()
+        return {r["identity_key"]: int(r["y"][:4]) for r in rows}
 
     @lookup_read
     def track_decades(self, keys) -> dict:
@@ -228,6 +252,25 @@ class RecQueryRepo(Repo):
             d = {c: r[c] for c in cols if r[c] is not None and r[c] != ""}
             if d:
                 out[r["k"]] = d
+        return out
+
+    @lookup_read
+    def audio_feature_keys(self, keys) -> set[str]:
+        """Subset of `keys` that carry at least one non-empty audio feature."""
+        keys = tuple(dict.fromkeys(keys))
+        if not keys:
+            return set()
+        cols = self.AUDIO_COLS
+        where = " OR ".join(f"({c} IS NOT NULL AND {c} <> '')" for c in cols)
+        out = set()
+        for page in chunked(keys, 500):
+            marks = in_placeholders(page)
+            rows = self.conn.execute(
+                f"SELECT DISTINCT identity_key FROM ({LIBRARY_TRACKS_SQL}) "
+                f"WHERE identity_key IN ({marks}) AND ({where})",
+                page,
+            ).fetchall()
+            out.update(r[0] for r in rows)
         return out
 
     @lookup_read

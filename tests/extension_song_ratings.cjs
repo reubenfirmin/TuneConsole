@@ -106,3 +106,11 @@ test('production worker accepts one-way rate-song and rate frames with zero sock
     likeStatus: 'LIKE', brandId: 'account', skip: false})});
   assert.deepEqual(replies, []);
 });
+
+test('permanently failing song rating expires after bounded attempts', async () => {
+  const f = fixture(), worker = f.create();
+  f.unavailable = true;
+  await worker.rate(f.command('v1', 'LIKE'));
+  for (let i = 0; i < 15; i++) await worker.tick();
+  assert.deepEqual(f.storage['song-ratings'], []);
+});

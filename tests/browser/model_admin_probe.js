@@ -144,6 +144,12 @@ async ({action, id, zoom, expected}) => {
           return source.tasteLayer && target.tasteLayer ? [] :
             [target.x - source.x - (source.width + target.width) / 2];
         }),
+        gapEdges: edges.flatMap(edge => {
+          if (edge.feedback) return [];
+          const source = byId.get(edge.source), target = byId.get(edge.target);
+          return source.tasteLayer && target.tasteLayer ? [] :
+            [[edge.source, edge.target, Math.round(target.x - source.x - (source.width + target.width) / 2)]];
+        }),
         feedbackGaps: edges.filter(edge => edge.feedback).map(edge => {
           const source = byId.get(edge.source), target = byId.get(edge.target);
           return source.x - target.x - (source.width + target.width) / 2;

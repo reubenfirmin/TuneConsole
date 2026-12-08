@@ -5,7 +5,7 @@ from tests.enrichment_support import complete_entries
 import pytest
 
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import provider_frontiers
 from yt_playlist.controllers import enrichment_state
 

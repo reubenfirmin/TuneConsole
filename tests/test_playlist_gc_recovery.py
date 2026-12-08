@@ -12,9 +12,9 @@ from tests.test_saved_album_snapshot import _production_client
 from tests.test_undo_recovery import RecoveryClient
 from yt_playlist.core import fao
 from yt_playlist.core.activity import Activity
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library import generated_acquisition, playlist_backups, playlist_deletion, playlist_gc_retry
-from yt_playlist.library.playlist_generated import gc_generated_playlists
+from yt_playlist.library.generated_acquisition import gc_generated_playlists
 from yt_playlist.util.action_kinds import DELETE_PLAYLIST, GC_GENERATED
 
 NOW = 20 * 86400
@@ -539,7 +539,7 @@ def test_explicit_manual_retry_keeps_existing_semantics_despite_automatic_backof
 
 def test_worker_wakes_for_due_retry_and_keeps_discovery_on_daily_cadence(case, monkeypatch):
     from yt_playlist.rec import discover, rec_worker
-    from yt_playlist.library import playlist_generated
+    from yt_playlist.library import generated_acquisition as playlist_generated
 
     clock, calls, discoveries = [0], [], []
     work = Activity()
@@ -576,7 +576,7 @@ def test_worker_wakes_for_due_retry_and_keeps_discovery_on_daily_cadence(case, m
                 clock[0] = seconds
                 work.coordinator._condition.notify_all()
                 assert work.coordinator._condition.wait_for(
-                    lambda: not work.coordinator._reading and not any(
+                    lambda: not any(work.coordinator._reading.values()) and not any(
                         turn.due <= seconds for turn in work.coordinator._turns.values()), 5)
         assert calls == [(NOW, False), (NOW + 3600, True), (NOW + 86400, False)]
         assert discoveries == [NOW, NOW + 86400]

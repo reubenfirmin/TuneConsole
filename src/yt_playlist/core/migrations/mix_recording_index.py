@@ -2,7 +2,7 @@
 from yt_playlist.repos.recording_selection import MARKED_MIX_SOURCE_INDEX, MIX_RECORDING_INDEX
 
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 NAME = 'mix_recording_index'

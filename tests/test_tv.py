@@ -14,7 +14,7 @@ from tests.recommendation_support import mark_video_unavailable, seed_publicatio
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer, native_sql_calls,
     mock_snapshot_coordinator, reuse_reporting_reader, without_query_timing)
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import account_growth, mix_tuning, tv
 from yt_playlist.web.app import create_app
 
@@ -507,7 +507,11 @@ def test_tv_search_guards_recording_eligibility_but_accepts_playback_ticks(store
     assert tv.prepare(store, client, now)
     first_pool = tv.cached(store)
     if skipped:
-        assert first_pool is None
+        assert first_pool is not None
+        assert seeds[0]['key'] not in {item['source_key'] for item in first_pool['items']}
+        assert {item['source_key'] for item in first_pool['items']} == {
+            seed['key'] for seed in seeds[1:tv.MAX_SEEDS]}
+        assert set(first_pool['attempted']) == {seed['key'] for seed in seeds[:tv.MAX_SEEDS]}
         return
     first_seeds = {seed['key'] for seed in seeds[:tv.MAX_SEEDS]}
     assert first_pool is not None
@@ -540,7 +544,8 @@ def test_search_cannot_publish_after_source_removal(store, monkeypatch):
         return search(*args, **kwargs)
     client.search = remove_source
     assert tv.prepare(store, client, 2)
-    assert tv.cached(store) == previous
+    assert tv.cached(store)['items'] == []
+    assert not tv.queue(store, 2)
 
 
 def test_search_cannot_overwrite_newer_tv_pool(store, monkeypatch):
@@ -575,7 +580,7 @@ def test_expired_pool_remains_playable_during_unsuccessful_refresh(store):
 
 @pytest.mark.parametrize('refresh', ['empty-seeds', 'empty-results', 'failed-search'])
 def test_lost_pool_recovers_saved_tv_output_offline_without_restoring_excluded_sources(store, monkeypatch, refresh):
-    from yt_playlist.core import tv_output_retention
+    from yt_playlist.repos import tv_output_retention
 
     client = Videos([row(i, title=f'Prepared {i} Visualizer') for i in range(16)])
     previous = prepare_pool(store, client, now=1000)
@@ -623,7 +628,7 @@ def test_lost_pool_recovers_saved_tv_output_offline_without_restoring_excluded_s
 
 @pytest.mark.parametrize('change', ['feedback', 'source_unavailable'])
 def test_failed_search_cannot_publish_saved_tv_after_inputs_change(store, monkeypatch, change):
-    from yt_playlist.core import tv_output_retention
+    from yt_playlist.repos import tv_output_retention
 
     client = Videos([row(i, title=f'Prepared {i} Visualizer') for i in range(4)])
     seeds = publish_personal_mix(store, now=1000)
@@ -643,8 +648,14 @@ def test_failed_search_cannot_publish_saved_tv_after_inputs_change(store, monkey
     monkeypatch.setattr(client, 'search', offline)
     with pytest.raises(ConnectionError, match='changed while offline'):
         tv.prepare(store, client, 1001)
-    assert tv.cached(store) is None
-    assert not tv.queue(store, 1001)
+    if change == 'feedback':
+        cached_pool = tv.cached(store)
+        assert cached_pool is not None
+        assert previous['items'][0]['source_key'] not in {item['source_key'] for item in cached_pool['items']}
+        assert previous['items'][0]['source_key'] not in {item['source_key'] for item in tv.queue(store, 1001)}
+    else:
+        assert tv.cached(store) is None
+        assert not tv.queue(store, 1001)
     assert store.rec_proposals.get_proposals('tv_preparation')['failed']
 
 
@@ -914,7 +925,7 @@ def tv_length_routes(monkeypatch, tv_http_routes, native_sql_calls):
 
 def test_tv_length_cap_can_admit_long_video_without_changing_music_limit(
         store, prepared_tv_predecessors, completed_video_catalog, tv_length_routes):
-    from yt_playlist.library.playlist_generated import create_generated_playlist
+    from yt_playlist.library.generated_acquisition import create_generated_playlist
     from tests.test_tv_stream import video
     iid = store.accounts.upsert_account('main', None, True)
     prepare_tv_formats(store)

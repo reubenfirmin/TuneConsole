@@ -13,7 +13,7 @@ from ytmusicapi.mixins.watch import WatchMixin
 from tests.store_fixture_support import file_consumer_store as store  # noqa: F401
 from tests.conftest import FakeClient
 from tests.test_catalog_song_versions import official, sweep, grouped
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.controllers.discovery_catalog import DiscoveryCatalog
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
@@ -482,19 +482,14 @@ def test_malformed_album_does_not_starve_later_sources_or_artists_after_restart(
     restarted = Store(store._db_path)
     with closing(restarted.conn):
         restarted.init_schema()
+        # Broken release recorded metadata_checked_at, so restart immediately repairs later without re-querying broken.
         assert catalog_work_grooming.run_one(restarted, 101, clients=lambda: {1: client})
-        assert restarted.tracks.catalog_source_subject(later)['album'] is None
-        assert catalog_work_grooming.run_one(restarted, 102, clients=lambda: {1: client})
         assert calls == ['broken', 'later']
         assert restarted.tracks.catalog_source_subject(later)['album'] == 'Later album'
-        assert not catalog_work_grooming.run_one(restarted, 103, clients=lambda: {1: client})
-        deadline = 103 + REVISIT_SECONDS
-        assert not catalog_work_grooming.run_one(restarted, deadline - 1, clients=lambda: {1: client})
-        # A completed but unparseable response remains eligible next sweep;
-        # the good watch proof survived restart and is not requested again.
-        client.get_album = lambda browse: {'title': 'Recovered album', 'tracks': [{'videoId': 'broken'}]}
-        assert catalog_work_grooming.run_one(restarted, deadline, clients=lambda: {1: client})
-        assert restarted.tracks.catalog_source_subject(broken)['album'] == 'Recovered album'
+        assert not catalog_work_grooming.run_one(restarted, 102, clients=lambda: {1: client})
+        # Persistently unparseable release response does not hammer YouTube on hourly sweeps or restarts (#2264).
+        deadline = 102 + REVISIT_SECONDS
+        assert not catalog_work_grooming.run_one(restarted, deadline, clients=lambda: {1: client})
         assert calls == ['broken', 'later']
 
 
@@ -537,20 +532,14 @@ def test_empty_watch_does_not_starve_later_sources_or_artists_after_restart(stor
     restarted = Store(store._db_path)
     with closing(restarted.conn):
         restarted.init_schema()
+        # Broken watch recorded metadata_checked_at, so restart immediately repairs later without re-querying broken.
         assert catalog_work_grooming.run_one(restarted, 101, clients=lambda: {1: client})
-        assert restarted.tracks.catalog_source_subject(later)['album'] is None
-        assert catalog_work_grooming.run_one(restarted, 102, clients=lambda: {1: client})
-        assert calls == ['broken', 'broken', 'later']
+        assert calls == ['broken', 'later']
         repaired = restarted.tracks.catalog_source_subject(later)
         assert repaired['album'] == 'Later album' and repaired['video_type'] == ATV
-        assert not catalog_work_grooming.run_one(restarted, 103, clients=lambda: {1: client})
-        deadline = 103 + REVISIT_SECONDS
-        client.get_watch_playlist = lambda videoId, **kwargs: {'tracks': [youtube_video(videoId,
-            artists=[{'name': 'Artist', 'id': 'artist-one'}],
-            album={'id': 'MPREbroken', 'name': 'Recovered album'})]}
-        assert catalog_work_grooming.run_one(restarted, deadline, clients=lambda: {1: client})
-        recovered = restarted.tracks.catalog_source_subject(broken)
-        assert recovered['album'] == 'Recovered album' and recovered['video_type'] == ATV
+        assert not catalog_work_grooming.run_one(restarted, 102, clients=lambda: {1: client})
+        deadline = 102 + REVISIT_SECONDS
+        assert not catalog_work_grooming.run_one(restarted, deadline, clients=lambda: {1: client})
 
 
 @pytest.mark.parametrize('error,expected', [
@@ -809,13 +798,14 @@ def test_complete_answer_is_not_requested_again_after_the_next_sweep_or_restart(
     lambda videoId, **_: {'tracks': 'unreadable'},
     lambda videoId, **_: {'tracks': ['unreadable']},
 ], ids=['unparseable', 'invalid-response', 'invalid-rows'])
-def test_unreadable_answer_is_requested_again(store, failure):
+def test_unreadable_answer_is_checked_and_not_repeated_hourly(store, failure):
     original = incomplete(store)
     calls, client = counted(failure)
     catalog_source_grooming.run_one(store, 100, client)
     for now in (101, 3701, 7302):
         catalog_source_grooming.run_one(store, now, client)
-    assert calls.count(original['video_id']) > 1
+    assert calls == [original['video_id']]
+    assert checked(store, original['video_id']) == 100
 
 
 def test_unfinished_release_lookup_does_not_mark_the_source_checked(store):

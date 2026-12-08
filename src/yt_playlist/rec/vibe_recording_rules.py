@@ -2,7 +2,7 @@
 import json
 import hashlib
 
-from yt_playlist.core import audio_vibe_metadata
+from yt_playlist.repos import audio_vibe_metadata
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.rec import acousticbrainz_vibes

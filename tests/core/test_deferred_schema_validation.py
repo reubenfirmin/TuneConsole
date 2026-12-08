@@ -15,7 +15,7 @@ from yt_playlist.repos import recording_selection
 from yt_playlist.core.migrations import schema_definition as current
 from yt_playlist.core.migrations import regular, runner
 from yt_playlist.core.migrations.audit import audit
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec.rec_worker import RecWorker
 
 

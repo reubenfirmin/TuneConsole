@@ -154,6 +154,9 @@ def test_individual_offers_record_final_order_and_trace(store):
     ppr_policy = {'algorithm': 'basket-ppr-v1', 'params': {'ppr_alpha': 0.15}}
     measurement.record_offers(store, 'radio', [{'items': protos[0]['tracks'], 'lane': 'explore',
         'mode_id': 7, 'ranker': 'ppr', 'provenance': {'ppr_policy': ppr_policy}}], 100)
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     rows = store.conn.execute(
         "SELECT id,lane,mode_id,identity_key,rank "
         "FROM rec_served_impressions ORDER BY rank").fetchall()
@@ -177,6 +180,9 @@ def test_coverage_conversion_and_variety_use_immutable_serving_metadata(store):
                                   None, "2000", "source", 0)
     measurement.record_recommendations(store, "home", [
         {"key": "owned|known artist", "score": .9}, {"key": "cold|new artist", "score": .8}], 100)
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     store.rec_ledger.record_recommendation_outcomes("save-generated", "save", ["cold|new artist"], 110, generated=True)
     before = scorecard.recommendation_scorecard(store, 90, 105)
     assert before["save"] == 1 and before["conversion"] == 0
@@ -215,6 +221,9 @@ def test_cold_exit_depth_and_staleness_have_samples_per_surface(store):
     store.discovery.upsert_discovered_track("cold|artist", "cold", "Cold", "Artist", "", None,
                                   "Techno", None, "source", 0)
     measurement.record_recommendations(store, "similar", [{"key": "cold|artist"}], 100)
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     store.player_events.record_player_event(iid, "track_exit", "cold", 180, 200, None, None, 120)
     score = scorecard.recommendation_scorecard(store, 90, 110)
     assert score["completion"] == 1
@@ -233,6 +242,9 @@ def test_cold_exit_attribution_survives_discovery_removal_and_report_boundaries(
                                   "Techno", None, "source", 0)
     measurement.record_recommendations(store, "home", [{"key": key}], 100)
     measurement.record_recommendations(store, "similar", [{"key": key}], 150)
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     store.player_events.record_player_event(iid, "track_exit", "cold", position, 200, None, None, 170)
     before = scorecard.recommendation_scorecard(store, 90, 160)
     assert before[outcome] == 1 and before["by_surface"]["similar"][outcome] == 1
@@ -251,6 +263,9 @@ def test_retention_prunes_responses_and_preserves_recent_served_facts(store):
     measurement.record_recommendations(store, "similar", [{"key": "a|artist"}], 10)
     store.rec_ledger.record_recommendation_outcomes("old", "open", ["a|artist"], 20)
     measurement.record_recommendations(store, "similar", [{"key": "b|artist"}], 100)
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     store.rec_ledger.record_served_impressions("prune", "home", [], 101, prune_before=50)
     assert store.conn.execute("SELECT COUNT(*) FROM rec_response_events").fetchone()[0] == 0
     row = store.conn.execute("SELECT id FROM rec_served_impressions").fetchone()

@@ -1,6 +1,6 @@
 """Install one mutable, undirected sparse graph for current recording neighbors."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 NAME = 'recording_neighbor_edges'
 OWNERS = (NAME, 'ix_recording_neighbor_b')

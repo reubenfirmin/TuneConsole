@@ -11,7 +11,7 @@ import pytest
 import uvicorn
 
 from tests.live_server import LiveServer
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.web.app import create_app
 
 

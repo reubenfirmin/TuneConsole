@@ -3,7 +3,7 @@ from hashlib import sha256
 
 import numpy as np
 
-from yt_playlist.library import listening_composition as layers
+from yt_playlist.composition import listening_composition as layers
 from yt_playlist.rec import rec_params
 from yt_playlist.repos import live_group_queries
 
@@ -33,6 +33,8 @@ def current_recording_groups(conn):
 
 def reading(now, recent, assignments, minimum, *, half=None, play_weights=None):
     weights, _, matched, total = _reading_weights(now, recent, assignments, minimum, half, play_weights)
+    if total <= 0:
+        return {}, matched, len(recent)
     return {group: weight / total for group, weight in weights.items()}, matched, len(recent)
 
 
@@ -45,8 +47,8 @@ def _reading_weights(now, recent, assignments, minimum, half, play_weights):
     if len(mapped) >= minimum:
         for key, at in mapped.items():
             group = assignments[key]
-            weight = 2 ** (-(now - at) / (half * 3600)) if half else 1
-            weights[group] = weights.get(group, 0) + weight * play_weights.get(key, 1.)
+            weight = (2 ** (-(now - at) / (half * 3600)) if half else 1) * play_weights.get(key, 1.)
+            weights[group] = weights.get(group, 0) + weight
             counts[group] = counts.get(group, 0) + 1
             total += weight
     return weights, counts, len(mapped), total

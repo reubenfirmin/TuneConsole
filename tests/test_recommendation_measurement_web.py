@@ -1,11 +1,21 @@
 """Exercise the serving/outcome ledger through real HTTP actions, including failed writes."""
+import time
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient, _track
+from yt_playlist.composition import playback_feedback
 from yt_playlist.rec import measurement, scorecard, surfaces
 from yt_playlist.web.app import create_app
+
+
+def wait_feedback(store):
+    deadline = time.monotonic() + 5
+    while store.playback_feedback.pending() and time.monotonic() < deadline:
+        if not playback_feedback.drain(store, limit=128):
+            time.sleep(0.01)
+    assert not store.playback_feedback.pending()
 
 
 @pytest.fixture
@@ -40,6 +50,7 @@ def test_final_recommendations_preserve_scores_order_context_and_policy(measured
 
     fragment = http.get(f"/playlist/{pid}/suggestions")
     assert fragment.status_code == 200 and "Near" in fragment.text
+    wait_feedback(store)
     expected = surfaces.complete_playlist(store, pid, now=100)
     rows, _ = store.rec_ledger.scorecard_inputs(90, 105)
     assert [r["identity_key"] for r in rows] == [i.key for i in expected]
@@ -51,9 +62,7 @@ def test_final_recommendations_preserve_scores_order_context_and_policy(measured
     assert response.status_code == 200 and "Near" in response.text
     ring = http.post("/clusters/expand", json={"pos_keys": ["seed|artist"], "k": 2}).json()["ring"]
     # Served offers are journaled with the response and projected by the observation worker.
-    from yt_playlist.core import playback_feedback
-    while playback_feedback.drain(store):
-        pass
+    wait_feedback(store)
     rows, _ = store.rec_ledger.scorecard_inputs(90, 105)
     cluster_rows = sorted((row for row in rows if row['surface'] == 'clusters'), key=lambda row: row['rank'])
     assert [(r["identity_key"], r["rank"], r["score"]) for r in cluster_rows] == [
@@ -86,11 +95,13 @@ def test_save_counts_only_successful_adoption_and_promotion_preserves_play_prove
     # not discard the saved song or its recommendation response.
     assert response.json()["message"] == "Song added."
     assert "cold" in [track['video_id'] for track in store.charts.playlist_tracks_detail(pid)]
+    wait_feedback(store)
     outcome_facts = store.rec_ledger.repository.scorecard_facts()
     assert len(outcome_facts.outcomes({"cold|new artist"}, 90, 120)[1]) == 1
     monkeypatch.setattr(remote, "add_playlist_items", original_add)
     assert http.post("/songs/add-to-playlist", json=body).status_code == 200
     assert http.post("/songs/add-to-playlist", json=body).status_code == 200  # already present
+    wait_feedback(store)
     _, responses = outcome_facts.outcomes({"cold|new artist"}, 90, 120)
     assert len(responses) == 1
     score = scorecard.recommendation_scorecard(store, 90, 105)
@@ -100,6 +111,7 @@ def test_save_counts_only_successful_adoption_and_promotion_preserves_play_prove
         clock[0] = 120
         assert http.post(f"/playlist/{pid}/promote").status_code == 200
         http.post(f"/playlist/{pid}/promote")
+        wait_feedback(store)
         score = scorecard.recommendation_scorecard(store, 90, 105)
         assert score["promotion"] == score["conversion"] == score["generated"] == 1
         assert score["organic"] == 0
@@ -112,10 +124,12 @@ def test_open_start_and_scorecard_range_are_observed_without_inventing_a_play(me
     assert http.get(f"/playlist/{pid}").status_code == 200
     # A disconnected extension must not count as a successful request.
     assert http.post("/play", json={"url": "https://music.youtube.com/watch?v=seed"}).json()["ok"] is False
+    wait_feedback(store)
     assert scorecard.recommendation_scorecard(store, 90, 105)["start"] == 0
     monkeypatch.setattr(ctx.bridge, "send_control", lambda frame, *, intent: True)
     response = http.post("/play", json={"url": "https://music.youtube.com/watch?list=RDAMPLPL"}).json()
     assert response["ok"] is True, response
+    wait_feedback(store)
     score = http.get("/taste/scorecard", params={"start": 90, "end": 105}).json()
     assert score["open"] == score["start"] == 1
     assert score["played"] == 0 and score["verdict"] is None
@@ -146,6 +160,7 @@ def test_cluster_save_is_a_generated_response_and_not_discovery_conversion(measu
     assert f'window.tcPlayPlaylist({created.id})' in result.text
     assert f'window.location.assign("/playlist/{created.id}")' in result.text
     assert 'genComplete("", false)' in result.text
+    wait_feedback(store)
     score = scorecard.recommendation_scorecard(store, 90, 105)
     assert score["save"] == 1 and score["conversion"] == 0
     html = http.get("/taste/recall").text

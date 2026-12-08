@@ -13,14 +13,16 @@ from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema
 from tests.rec.test_candidate_refresh import candidate, no_fit
 from yt_playlist.controllers.recommendation_jobs import MaintenanceCommands
-from yt_playlist.core.store import Store
-from yt_playlist.rec import candidate_refresh, embedding_training as embed, mode_inputs, mode_surfaces
+from yt_playlist.composition import mode_composition
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import candidate_refresh, embedding_training as embed, mode_inputs, mode_inputs as mode_surfaces
 from yt_playlist.rec.rec_worker import RecWorker
 
 
 @pytest.fixture(scope='module')
 def expiry_rankers():
-    from yt_playlist.rec import measurement, rec_params, surfaces, taste_modes, vibe_pools
+    from yt_playlist.composition import surface_composition
+    from yt_playlist.rec import measurement, rec_params, surfaces, vibe_pools
 
     # The subject is suppression expiry in Wheelhouse. Keep its real eligibility,
     # policy capture and typed publication; other lanes/presets have independent
@@ -31,21 +33,17 @@ def expiry_rankers():
     with pytest.MonkeyPatch.context() as patch, native_model_input_sql():
         rank = surfaces.for_you
         patch.setattr(surfaces, 'for_you',
-            lambda store, now, **kw: rank(store, now, limit=1))
+            lambda store, now, **kw: rank(store, now, limit=1, **{k: v for k, v in kw.items() if k != 'limit'}))
         # Fitted scores are a lower-layer input. Their derivation from playlist
         # taste, decayed weights and transient mood is owned by test_recommend,
         # test_playlist_taste and test_mood. The real ranker reads SQL candidates,
         # applies suppression and excludes removed/unavailable recordings.
-        patch.setattr(surfaces, 'playlist_taste', lambda *a, **kw: object())
-        patch.setattr(surfaces, '_score_candidates',
+        patch.setattr(surface_composition, 'playlist_taste', lambda *a, **kw: object())
+        patch.setattr(surface_composition, 'score_candidates',
             lambda store, pt, keys, vectors, index, now, **kw:
                 {key: float(i) for i, key in enumerate(keys)})
         for name in ('explore_for_you', 'comfort_listening', 'cold_candidates'):
             patch.setattr(surfaces, name, lambda *a, **kw: [])
-        # Expiry applies to the complete Wheelhouse pool independently of mode
-        # attribution. Mode buckets, Radio membership and temporal lanes have
-        # their own publication checks in test_ranking_playback_publication.
-        patch.setattr(taste_modes, 'live_modes', lambda *a, **kw: [])
         patch.setattr(vibe_pools, 'prepare', lambda *a, **kw: None)
         patch.setattr(measurement, 'maintain_storage', lambda *a, **kw: None)
         # These checks never change result-shaping knobs. Their registry and
@@ -129,7 +127,7 @@ def store(candidate_library_template):
 def refresh(store, now=2000):
     # Feedback and expiry change ranking eligibility, not fitted inputs. These
     # cases own real reranking/publication; model rebuilding has separate owners.
-    assert mode_surfaces.prepare_bundles(store, now) is not None
+    assert mode_composition.prepare_bundles(store, now) is not None
 
 
 def snooze(store, key, until=3000.1, now=2100):
@@ -259,6 +257,7 @@ def test_idle_worker_notices_expiry(store, monkeypatch, candidate_library_templa
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 3100,
         logger=logging.getLogger(__name__)))
     monkeypatch.setattr(worker, '_prepare_mix_listening', lambda: None)
+    monkeypatch.setattr(worker, '_prepare_personal_scores', lambda: None)
     # This check isolates suppression expiry from independent content preparation.
     monkeypatch.setattr(worker.preparation, 'due', lambda now: False)
     monkeypatch.setattr(worker.preparation, 'full_due', lambda now: False)

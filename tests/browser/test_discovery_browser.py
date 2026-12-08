@@ -7,6 +7,7 @@ from tests.browser_clock_support import discovery_dwell, discovery_interval
 from tests.home_fixture_support import publish_menu, returning_listener
 from tests.visual_support import capture
 from yt_playlist.rec import home_prepared
+from yt_playlist.composition import pool_composition
 
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls')
 
@@ -38,6 +39,8 @@ def test_only_visible_discovery_tiles_count_once_per_offer(live_app, store, page
     expect(tiles).to_have_count(15)
     tiles.first.scroll_into_view_if_needed()
     discovery_dwell(page, tiles.first)
+    from tests.test_rating_capture import eventually
+    eventually(lambda: any(a["offered_count"] > 0 for a in store.discovery.get_discovered_albums()))
     shown = {a["browse_id"]: a["offered_count"] for a in store.discovery.get_discovered_albums()}
     assert any(shown.values()) and max(shown.values()) == 1
     hidden_ids = tiles.evaluate_all("tiles => tiles.filter(t => !t.getClientRects().length).map(t => t.dataset.discoveryId)")
@@ -59,6 +62,8 @@ def test_only_visible_discovery_tiles_count_once_per_offer(live_app, store, page
       exposureSubject(tile).key)''',
       artist.element_handle()):
         discovery_dwell(page, artist)
+    from tests.test_rating_capture import eventually
+    eventually(lambda: store.discovery.get_discovered_artists()[0]["offered_count"] == 1)
     assert store.discovery.get_discovered_artists()[0]["offered_count"] == 1
 
     # A new browser page reports visibility again, but the unchanged prepared
@@ -81,6 +86,7 @@ def test_only_visible_discovery_tiles_count_once_per_offer(live_app, store, page
             target: '#home-discovery', swap: 'outerHTML'})""")
     target.scroll_into_view_if_needed()
     discovery_dwell(page, target)
+    eventually(lambda: store.discovery.get_discovered_artists()[0]['offered_count'] == before['offered_count'] + 1)
     offered_again = store.discovery.get_discovered_artists()[0]
     assert offered_again['offered_count'] == before['offered_count'] + 1
     assert offered_again['first_shown'] == before['first_shown']
@@ -120,17 +126,27 @@ def test_visible_discovery_tile_retries_a_failed_impression_without_scrolling(li
     page.clock.run_for(50)
     page.wait_for_function('tile => discoveryExposure?.timers.has(tile)',
                            arg=tile.element_handle(), polling=20)
-    with page.expect_response(lambda response: response.url.endswith('/discovery/impressions')
-                              and response.status == 503):
+    def target_response(status):
+        return (lambda response: response.url.endswith('/discovery/impressions')
+                and response.status == status
+                and target_id in (response.request.post_data_json or {}).get('ids', ()))
+
+    with page.expect_response(target_response(503)):
         page.clock.fast_forward(1000)
+    page.wait_for_function('tile => discoveryExposure?.timers.has(tile)',
+                           arg=tile.element_handle(), polling=20)
     assert any(target_id in attempt['ids'] for attempt in attempts)
     if failure == 'http':
         assert all(album["offered_count"] == 0 for album in store.discovery.get_discovered_albums())
 
     allow_success["value"] = True
-    page.clock.run_for(5000)
+    with page.expect_response(target_response(204)):
+        page.clock.run_for(5000)
     assert tile.evaluate('tile => discoveryExposure.visible.has(tile)')
     assert sum(target_id in attempt['ids'] for attempt in attempts) >= 2
+    from tests.test_rating_capture import eventually
+    eventually(lambda: any(album['browse_id'] == target_id and album['offered_count'] == 1
+                           for album in store.discovery.get_discovered_albums()))
     assert any(album["offered_count"] > 0 for album in store.discovery.get_discovered_albums())
     assert tile.evaluate('''tile => discoveryExposure.seen.has(
         exposureSubject(tile).key)''')
@@ -317,7 +333,7 @@ def test_prepared_songs_are_ready_when_discover_opens(live_app, store, page, wid
     for i in range(40):
         store.discovery.upsert_discovered_track(f"new {i}|artist {i}", f"v{i}", f"New song {i}",
             f"Artist {i}", None, None, "Jazz", "2020", "radio:seed", 1)
-    fresh_pool.prepare(store, 2)
+    pool_composition.prepare_fresh(store, 2)
     assert home_prepared.prepare_discovery(store, 2) is not None
     publish_menu(store, 1)
     # The initial tab fragment must display the saved songs without a follow-up refresh.
@@ -359,6 +375,9 @@ def test_prepared_songs_are_ready_when_discover_opens(live_app, store, page, wid
     play = tiles.first.get_by_role('link', name='Play ' + displayed['title'], exact=True)
     expect(play).to_have_attribute('href', 'https://music.youtube.com/watch?v=' + displayed['video_id'])
     discovery_dwell(page, tiles.first)
+    from tests.test_rating_capture import eventually
+    eventually(lambda: max(row["offered_count"] - before[row["identity_key"]]
+                           for row in store.discovery.get_discovered_tracks()) == 1)
     deltas = [row["offered_count"] - before[row["identity_key"]] for row in store.discovery.get_discovered_tracks()]
     assert max(deltas) == 1
     discovery_interval(page, tiles.first)
@@ -422,7 +441,7 @@ def test_failed_discovery_art_stays_inside_cards(live_app, store, page, width, r
     for i in range(40):
         store.discovery.upsert_discovered_track(f'new {i}|artist {i}', f'v{i}', f'New song {i}',
             f'Artist {i}', None, None, 'Jazz', '2020', 'radio:seed', 1)
-    fresh_pool.prepare(store, 2)
+    pool_composition.prepare_fresh(store, 2)
     assert home_prepared.prepare_discovery(store, 2) is not None
     publish_menu(store, 1)
     page.route('**/failed-discovery-art', lambda route: route.abort())

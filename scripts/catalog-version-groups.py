@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import recording_relationships as relationships
 from yt_playlist.repos import version_group_rollout
 

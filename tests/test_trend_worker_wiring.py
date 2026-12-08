@@ -8,7 +8,7 @@ import pytest
 from yt_playlist.rec import (
     model_refresh, model_selection, rec_worker,
 )
-from yt_playlist.library import mode_composition
+from yt_playlist.composition import mode_composition
 
 
 @pytest.mark.parametrize("module,method,warning", [

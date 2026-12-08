@@ -4,7 +4,7 @@ window.createModelMapRenderer = function(container, data, events) {
   const home = {x: 0, y: 0, zoom: START_ZOOM};
   let homeFramed = false;
   const colors = window.themePalette({
-    bg: '--bg', surface: '--surface-card', text: '--text', dim: '--dim',
+    bg: '--canvas', surface: '--surface-card', text: '--text', dim: '--dim',
     line: '--border-strong', conditional: '--amber', feedback: '--teal',
   });
   const root = container.closest('#model-map');

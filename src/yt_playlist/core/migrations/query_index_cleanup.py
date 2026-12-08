@@ -1,6 +1,6 @@
 """Add missing query indexes and drop duplicate redundant indexes (#2233)."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 NAME = 'query_index_cleanup'
 ADDED_INDEXES = (

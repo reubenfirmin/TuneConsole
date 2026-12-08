@@ -18,10 +18,11 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls, without_query_timing,
 )
 from tests.test_audio_vibes import sample
-from yt_playlist.core import sample_files, profile_files, vibe_provenance
+from yt_playlist.composition import vibe_provenance
+from yt_playlist.repos import sample_files, profile_files
 from yt_playlist.repos import prepared_inputs
 from yt_playlist.repos import content_work
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import vibe_preparation
 from yt_playlist.rec import home_vibe
 from yt_playlist.rec import vibe_recording_rules
@@ -374,8 +375,9 @@ def test_completed_scores_remain_served_without_remeasurement(versioned_store, m
             assert reader.vibe_predictions.fit_scores(keys, 'relax').keys() == {original, target}
         finally:
             reader.conn.set_trace_callback(None)
-    [query] = [sql for sql in queries if sql.lstrip().startswith(('SELECT', 'WITH'))]
-    assert 'recordings' in query and 'served_vibe_fits' in query
+    selects = [sql for sql in queries if sql.lstrip().startswith(('SELECT', 'WITH'))]
+    assert len(selects) == 2
+    assert all('recordings' in query and 'served_vibe_fits' in query for query in selects)
     profiles = store.vibe_predictions.overlay({original: {}, target: {}})
     for profile in profiles.values():
         assert profile['vibes']['fits']['relax']['score'] is not None
@@ -560,7 +562,7 @@ def test_cohort_fanout_keeps_partial_evidence_and_model_refresh_visits_every_rec
     keys = ('a-measured', 'b-partial', 'c-fallback', 'd-unrelated', 'e-unprepared')
     channels = (*home_vibe.PRESETS, *INTENSITY_CHANNELS)
     with store.conn:
-        store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist) VALUES (?,?,?,?)',
+        store.conn.executemany('INSERT INTO recordings(id,identity_key,title,artist,has_saved_source) VALUES (?,?,?,?,1)',
                                [(index, key, key, 'Shared') for index, key in enumerate(keys, 1)])
         originals = [(index, 1, channel) for index, channel in enumerate(channels, 1)]
         originals.append((len(originals) + 1, 2, 'relax'))

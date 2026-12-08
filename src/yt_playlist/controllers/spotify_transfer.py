@@ -109,6 +109,11 @@ class SpotifyTransfer:
                 self.work.start_worker(run, name=name, worker='spotify_transfer')
             except BaseException:
                 self.reports.running = False
+                try:
+                    self.reports.save({**job, 'status': 'error', 'finished_at': self.now(),
+                        'error': 'The import could not start. Open the same ZIP to try again.'})
+                except Exception:
+                    self.logger.warning('Could not record Spotify import startup failure', exc_info=True)
                 raise
 
     def start(self, token, account_id, indices, include_albums):

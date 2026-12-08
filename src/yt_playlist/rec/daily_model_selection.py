@@ -14,9 +14,9 @@ import numpy as np
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_stopping
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core import embeddings
+from yt_playlist.repos import embeddings
 from yt_playlist.repos.model_state import RecordingModelUpdate
-from yt_playlist.rec import embedding_training as training, model_refresh, model_setup, progressive
+from yt_playlist.rec import embedding_training as training, model_calculations as model_refresh, model_setup, progressive
 from yt_playlist.rec.vector_math import rank_by_context
 from yt_playlist.core.rec_model_policy import VectorChanges
 
@@ -200,7 +200,7 @@ def _publish_fit(store, snapshot, run, now):
             store.rec_model.publish_training_generation(changes)
         store.rec_model.publish_model_state(recording=RecordingModelUpdate(fit_fingerprint=fit_inputs))
         store.model_selection.schedule_daily(run['ran_at'] + DAY, now)
-    if not snapshot.publish_ordered(publish, validate_inputs=False):
+    if not snapshot.publish_ordered(publish):
         raise ValueError('Database state changed before publication; the serving model was kept')
     return result
 

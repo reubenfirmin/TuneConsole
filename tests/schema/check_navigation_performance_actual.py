@@ -17,8 +17,9 @@ from fastapi.testclient import TestClient
 import pytest
 
 from tests.library_image.fixtures import managed_database, report_file
-from yt_playlist.core import lock_diagnostics, updatecheck
-from yt_playlist.core.store import Store
+from yt_playlist.core import lock_diagnostics
+from yt_playlist.composition import updatecheck
+from yt_playlist.composition.store import Store
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.web.app import create_app
 

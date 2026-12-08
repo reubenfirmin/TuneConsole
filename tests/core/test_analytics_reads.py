@@ -10,8 +10,8 @@ from yt_playlist.core.db_context import RequestRead
 from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.file_collection import collector
-from yt_playlist.core.metadata_runtime_files import directory as metadata_runtime_directory
-from yt_playlist.core.store import Store
+from yt_playlist.repos.metadata_runtime_files import directory as metadata_runtime_directory
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.base import Repo, snapshot_read
 
 

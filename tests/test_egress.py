@@ -322,7 +322,7 @@ def test_urllib_update_request_cannot_add_data_at_open(guarded_transports, as_re
 
 
 def test_update_checker_still_fetches_latest_release_through_guard(guarded_transports, monkeypatch):
-    from yt_playlist.core import updatecheck
+    from yt_playlist.composition import updatecheck
     from yt_playlist.integrations.github import GitHubReleasesIAO
 
     g, _ = guarded_transports

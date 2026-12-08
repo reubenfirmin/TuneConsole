@@ -2,7 +2,7 @@
 
 from .. import destination_schema
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 NAME = 'device_listening_events'

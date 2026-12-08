@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from fastapi import HTTPException, Request
 
 from yt_playlist.rec import access, account_growth
-from yt_playlist.library import vibes_access_composition
+from yt_playlist.composition import vibes_access_composition
 
 
 def state(ctx, request=None):

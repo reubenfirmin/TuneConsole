@@ -5,10 +5,10 @@ from yt_playlist.repos import paid_description_access
 from yt_playlist.repos import runtime_metadata_choices
 from yt_playlist.core.db_writes import atomic_write, reserved_write
 from yt_playlist.core.worker_coordinator import finalize, finalizer
-from .base import Repo, synchronized
+from .base import Repo, lookup_read, snapshot_read, synchronized
 from . import metadata_file_writes
-from .sqlite_lifecycle import incremental_vacuum
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sqlite_lifecycle import incremental_vacuum
+from yt_playlist.core.sql import chunked, in_placeholders
 
 RELATIONS = {
     'descriptions': (('album_description_requests', 'evidence_filename'),),
@@ -53,12 +53,13 @@ class ManagedFileRetentionRepo(Repo):
             row = self.conn.execute(f'SELECT revision FROM {table} WHERE {key}=?', keys).fetchone()
         return row is not None and (1 <= revision <= row[0] if kind == 'choices' else row[0] == revision)
 
+    @finalizer
     @synchronized
     def delete_metadata_receipt(self, identity):
         with self.conn.atomic():
             return metadata_file_writes.delete_unselected(self.conn, (identity,))
 
-    @synchronized
+    @snapshot_read
     def unselected_evidence_receipts(self, *, limit=256):
         return [(row[0], row[1]) for row in self.conn.execute(
             "SELECT file_address,owner_id->>0 FROM collection_file_writes "
@@ -80,7 +81,7 @@ class ManagedFileRetentionRepo(Repo):
                     f'AND file_address IN ({marks}) AND selected=0', batch).rowcount
         return removed
 
-    @synchronized
+    @snapshot_read
     def detached_recommendation_receipts(self, after_address=0, *, limit=256):
         return [(row[0], row[1]) for row in self.conn.execute(
             'SELECT id,file_address FROM collection_file_writes '
@@ -88,9 +89,9 @@ class ManagedFileRetentionRepo(Repo):
             'AND chunk_id IS NULL AND display_key IS NULL AND file_address>? '
             'ORDER BY file_address LIMIT ?', (int(after_address), limit))]
 
-    @synchronized
+    @snapshot_read
     def protected_recommendation_files(self, names):
-        from yt_playlist.core import recommendation_outputs
+        from yt_playlist.repos import recommendation_outputs
         from yt_playlist.repos import publication_files, recommendation_chunks
 
         owned = set()
@@ -126,13 +127,13 @@ class ManagedFileRetentionRepo(Repo):
                     'AND chunk_id IS NULL AND display_key IS NULL', batch).rowcount
         return removed
 
-    @synchronized
+    @lookup_read
     def max_pending_receipt_id(self):
         row = self.conn.execute(
             "SELECT MAX(id) FROM collection_file_writes WHERE file_status='pending' AND id>0").fetchone()
         return row[0] if row else None
 
-    @synchronized
+    @snapshot_read
     def pending_receipts_up_to(self, max_id, *, limit=256):
         return [tuple(row) for row in self.conn.execute(
             'SELECT id,kind,owner_id,file_address FROM collection_file_writes '
@@ -161,14 +162,10 @@ class ManagedFileRetentionRepo(Repo):
 
     def maintain_history(self, now):
         from yt_playlist.repos import credit_retention
-        from yt_playlist.repos import mode_retention
-        progress = {}
-        for domain, owner in (('credits', credit_retention), ('modes', mode_retention)):
-            def publish():
-                with atomic_write(self._store):
-                    return owner.step(self.conn, now, activate=False)
-            progress[domain] = finalize(publish)
-        return progress
+        def publish():
+            with atomic_write(self._store):
+                return credit_retention.step(self.conn, now, activate=False)
+        return {'credits': finalize(publish)}
 
     @finalizer
     @synchronized

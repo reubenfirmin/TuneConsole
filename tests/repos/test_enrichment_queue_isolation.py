@@ -128,18 +128,21 @@ def test_enrichment_scans_allow_foreground_reads_and_writes(database, monkeypatc
     original = getattr(database, boundary)
 
     @contextmanager
-    def paused_reader():
-        with original() as view:
+    def paused_reader(*args, **kwargs):
+        with original(*args, **kwargs) as view:
             reader = view.store if boundary == 'read_snapshot' else view
             assert reader.conn is not database.conn
+            if not entered.is_set():
+                def progress():
+                    entered.set()
+                    assert release.wait(5), 'Serving request was blocked by an enrichment scan'
+                    return 0
 
-            def progress():
-                entered.set()
-                assert release.wait(5), 'Serving request was blocked by an enrichment scan'
-                return 0
-
-            reader.conn.set_progress_handler(progress, 1)
-            yield view
+                reader.conn.set_progress_handler(progress, 1)
+            try:
+                yield view
+            finally:
+                reader.conn.set_progress_handler(None, 0)
 
     monkeypatch.setattr(database.enrichment_queue if operation == 'resweep' else database, boundary, paused_reader)
     operations = {

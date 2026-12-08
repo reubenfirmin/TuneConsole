@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from yt_playlist.library.playlist_generated import create_generated_playlist
+from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.rec import rec_params
 from tests.conftest import FakeClient
 
@@ -21,9 +21,13 @@ def test_generated_playlist_retains_acknowledged_occurrence_handles(store):
             return {'status': 'STATUS_SUCCEEDED', 'playlistEditResults': [
                 {'videoId': video, 'setVideoId': 'owned-' + video} for video in video_ids]}
 
+    from tests.test_playlist_mirroring import settle_mirror
+
+    client = ReceiptClient(catalog={'original': {'videoId': 'original'}})
     result = create_generated_playlist(store, 'Gen', [
         {'video_id': 'original', 'title': 'Song', 'artist': 'Artist', 'duration': 200}],
-        ReceiptClient(catalog={'original': {'videoId': 'original'}}), 1, account_id=identity)
+        client, 1, account_id=identity)
+    assert settle_mirror(store.playlists, result['pid'], {identity: client}) == 'confirmed'
     state = store.playlists.repository.mirror_state(result['pid'])
     assert json.loads(state['mirror_baseline'])['items'][0]['handle'] == 'owned-original'
 

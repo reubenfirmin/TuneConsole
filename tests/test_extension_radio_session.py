@@ -21,6 +21,11 @@ import pytest
     "seed_spa_rewrite", "seed_other_document", "seed_later", "seed_repeat", "seed_wrong_token", "seed_other_song", "seed_paused", "seed_no_request", "advance_queue",
     "manual_saved", "manual_synced", "manual_other_account", "manual_repeat",
     "trimmed_row_index", "trimmed_row_index_repeat", "trimmed_row_index_other_playlist",
+    "native_unavailable_then_ready", "player_ahead_of_selected_row",
+    "prefix_desync_not_synced", "advance_over_unremoved_prefix",
+    "non_selected_counterpart_synced", "player_substituted_slot_matches_and_learns_alias",
+    "next_counterpart_does_not_hijack", "force_refresh_bypasses_8s_cooldown",
+    "video_id_groups_alias_sync",
 ])
 def test_radio_native_refresh_and_playlist_view(scenario):
     node = shutil.which("node")
@@ -38,6 +43,28 @@ let pageIds = ['v1', 'v2', 'old-next'], sidebarAvailable = true;
 let nativeFails = false, viewFails = false, clicks = 0, toggleClicks = 0;
 let expected = ['v1', 'v2', 'v3', 'v4'];
 let selected = null, counterpart = null, savedIndex;
+let rowCounterparts = {};
+let videoIdGroups = null;
+if (scenario === 'non_selected_counterpart_synced' || scenario === 'next_counterpart_does_not_hijack') {
+  expected = ['BpzJgFM78us', 'Izvb_hYd1io', 'lnHEm3zSGrE'];
+  nativeIds = ['BpzJgFM78us', 'Izvb_hYd1io', 'Xn37eZ3rTfs'];
+  rowCounterparts = {2: ['lnHEm3zSGrE']};
+  current = scenario === 'next_counterpart_does_not_hijack' ? 'Izvb_hYd1io' : 'BpzJgFM78us';
+  selected = savedIndex = scenario === 'next_counterpart_does_not_hijack' ? 1 : 0;
+}
+if (scenario === 'player_substituted_slot_matches_and_learns_alias') {
+  expected = ['BpzJgFM78us', 'Izvb_hYd1io', 'lnHEm3zSGrE', 'next4'];
+  nativeIds = ['BpzJgFM78us', 'Izvb_hYd1io', 'Xn37eZ3rTfs', 'next4'];
+  current = 'lnHEm3zSGrE';
+  selected = savedIndex = 2;
+}
+if (scenario === 'video_id_groups_alias_sync') {
+  expected = ['BpzJgFM78us', 'Izvb_hYd1io', 'lnHEm3zSGrE'];
+  videoIdGroups = [['BpzJgFM78us'], ['Izvb_hYd1io'], ['lnHEm3zSGrE', 'Xn37eZ3rTfs']];
+  nativeIds = ['BpzJgFM78us', 'Izvb_hYd1io', 'Xn37eZ3rTfs'];
+  current = 'BpzJgFM78us';
+  selected = savedIndex = 0;
+}
 if (scenario.startsWith('counterpart_') || scenario === 'unrelated_selected') {
   current = 'native-v2';
   counterpart = scenario === 'unrelated_selected' ? 'unrelated' : current;
@@ -81,6 +108,20 @@ if (scenario.startsWith('seed_')) {
   if (scenario === 'seed_later') expected = ['v1', ...expected];
   if (scenario === 'seed_repeat') expected = [...expected, 'v2'];
 }
+if (scenario === 'prefix_desync_not_synced') {
+  expected = ['v0', 'v1', 'v2', 'v3', 'v4', 'v5'];
+  nativeIds = ['v0', 'v1', 'v2', 'old1', 'old2', 'v3', 'v4', 'v5'];
+  current = 'v3';
+  selected = 5;
+  savedIndex = 5;
+}
+if (scenario === 'advance_over_unremoved_prefix') {
+  expected = ['v0', 'v1', 'v2', 'new3', 'new4'];
+  nativeIds = ['v0', 'v1', 'v2', 'old1', 'old2', 'new3', 'new4'];
+  current = 'v2';
+  selected = 2;
+  savedIndex = 2;
+}
 const initialVideo = current;
 const commands = [], listeners = [], navigations = [];
 const video = {paused: false, currentTime: 30, duration: 300};
@@ -119,8 +160,14 @@ const queue = {queue: {store: {store: {getState: () => ({queue: available ? {
       navigationEndpoint: {watchEndpoint: {playlistId: nativePlaylist,
         ...(i === selected ? {index: savedIndex} : {})}}}};
     if (i === selected) return {playlistPanelVideoWrapperRenderer: {
-      primaryRenderer: item, counterpart: scenario === 'malformed_counterpart' ? {contents: []} : [{counterpartRenderer: {
-        playlistPanelVideoRenderer: {videoId: counterpart}}}],
+      primaryRenderer: item, counterpart: scenario === 'malformed_counterpart' ? {contents: []} : [
+        ...(counterpart ? [{counterpartRenderer: {playlistPanelVideoRenderer: {videoId: counterpart}}}] : []),
+        ...(rowCounterparts[i] || []).map(cid => ({counterpartRenderer: {playlistPanelVideoRenderer: {videoId: cid}}})),
+      ],
+    }};
+    if (rowCounterparts[i]?.length) return {playlistPanelVideoWrapperRenderer: {
+      primaryRenderer: item,
+      counterpart: rowCounterparts[i].map(cid => ({counterpartRenderer: {playlistPanelVideoRenderer: {videoId: cid}}})),
     }};
     return i % 2 ? {playlistPanelVideoWrapperRenderer: {primaryRenderer: item}} : item;
   }), autoplay: false, selectedItemIndex: selected ?? nativeIds.indexOf(current),
@@ -168,8 +215,8 @@ const context = vm.createContext({window, URL, URLSearchParams, AbortController,
 });
 vm.runInContext(code, context);
 const observer = window.__tcRadioSession;
-const update = (refresh = true, ids = expected, removedCurrent) => observer.update({
-  playlist: 'PLSESSION', videoIds: ids, refresh, removedCurrent,
+const update = (refresh = true, ids = expected, removedCurrent, forceRefresh = false) => observer.update({
+  playlist: 'PLSESSION', videoIds: ids, videoIdGroups, refresh, forceRefresh, removedCurrent,
 });
 const assertPlayback = () => {
   assert.equal(current, initialVideo);
@@ -251,6 +298,79 @@ if (scenario.startsWith('seed_')) {
     assert.equal(update().playback_synced, true);
     assert.equal(commands.length, 1, 'confirmed attachment must not be fetched again');
   }
+} else if (scenario === 'prefix_desync_not_synced') {
+  const result = update();
+  assert.equal(result.savedIndex, 3);
+  assert.equal(result.playback_synced, false, 'stale prefix rows before current song must not pass as synced');
+  assert.equal(result.refresh, 'requested');
+  assert.equal(commands.length, 1);
+  nativeIds = expected;
+  selected = 3;
+  savedIndex = 3;
+  assert.equal(update(false).playback_synced, true);
+} else if (scenario === 'non_selected_counterpart_synced' || scenario === 'video_id_groups_alias_sync') {
+  const result = update();
+  assert.equal(result.playback_synced, true, 'counterpart/alias row in tail must sync cleanly');
+  assert.equal(result.refresh, 'confirmed');
+  assert.equal(commands.length, 0);
+} else if (scenario === 'player_substituted_slot_matches_and_learns_alias') {
+  const result = update();
+  assert.equal(result.savedIndex, 2, 'player-substituted track must match aligned slot instead of waiting for slot match');
+  assert.equal(result.playback_synced, true);
+  assert.equal(result.refresh, 'confirmed');
+  // Advancing to track 3 must retain the learned Xn37eZ3rTfs <-> lnHEm3zSGrE alias for prefix verification.
+  current = 'next4';
+  endpoint.watchEndpoint.videoId = 'next4';
+  selected = savedIndex = 3;
+  const afterAdvance = update();
+  assert.equal(afterAdvance.savedIndex, 3);
+  assert.equal(afterAdvance.playback_synced, true);
+  current = initialVideo;
+} else if (scenario === 'next_counterpart_does_not_hijack') {
+  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
+  observer.update({playlist: 'PLSESSION', videoIds: expected, refresh: true,
+    advanceFrom: {indices: [1], brandId: ''}});
+  let cancelled = false;
+  const skip = listeners.find(listener => listener.type === 'tc-next').callback;
+  skip({preventDefault() { cancelled = true; }, stopImmediatePropagation() {}});
+  assert.equal(cancelled, false, 'counterpart next track already loaded must not hijack manual Next');
+  assert.equal(navigations.length, 0);
+} else if (scenario === 'force_refresh_bypasses_8s_cooldown') {
+  const first = update(true, expected, null, false);
+  assert.equal(first.refresh, 'requested');
+  assert.equal(commands.length, 1);
+  now += 1500;
+  const throttled = update(true, expected, null, false);
+  assert.equal(throttled.refresh, 'waiting for native playlist refresh');
+  assert.equal(commands.length, 1);
+  const forced = update(true, expected, null, true);
+  assert.equal(forced.refresh, 'requested', 'onReconciled forceRefresh must bypass 8s cooldown');
+  assert.equal(commands.length, 2);
+  // One fast follow-up retry after 2000ms handles brief YouTube /next eventual consistency.
+  now += 1999;
+  assert.equal(update().refresh, 'waiting for native playlist refresh');
+  assert.equal(commands.length, 2);
+  now += 1;
+  assert.equal(update().refresh, 'requested');
+  assert.equal(commands.length, 3);
+  // Subsequent non-forced retries return to the 8000ms throttle.
+  now += 7999;
+  assert.equal(update().refresh, 'waiting for native playlist refresh');
+  assert.equal(commands.length, 3);
+  now += 1;
+  assert.equal(update().refresh, 'requested');
+  assert.equal(commands.length, 4);
+} else if (scenario === 'advance_over_unremoved_prefix') {
+  window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : ''};
+  observer.update({playlist: 'PLSESSION', videoIds: expected, refresh: true,
+    advanceFrom: {indices: [2], brandId: ''}});
+  video.ended = true;
+  let stopped = 0;
+  const ended = listeners.find(listener => listener.type === 'ended');
+  ended.callback({target: video, preventDefault() {}, stopImmediatePropagation() { stopped++; }});
+  assert.equal(stopped, 1);
+  assert.equal(navigations.length, 1);
+  assert.deepEqual(navigations[0].watchEndpoint, {videoId: 'new3', playlistId: 'PLSESSION', index: 5});
 } else if (scenario.startsWith('advance_')) {
   let brand = 'main';
   window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : key === 'DELEGATED_SESSION_ID' ? brand : undefined};
@@ -330,25 +450,29 @@ if (scenario.startsWith('seed_')) {
   const status = 'CONTENT_CHECK_REQUIRED';
   const response = {playabilityStatus: {status}, videoDetails: {videoId: current}};
   api.getPlayerResponse = () => response;
-  const canRecover = () => observer.recoveryCurrent('PLSESSION', initialVideo);
+  const playabilityBlocked = () => {
+    const state = observer.inspect().player;
+    return state.playlist_ytm_id === 'PLSESSION' && state.video_id === initialVideo &&
+      (state.ended || !!state.error);
+  };
   const watchUrl = 'https://music.youtube.com/watch?v=v2&list=PLSESSION';
   context.location.href = watchUrl;
-  assert.equal(canRecover(), false, 'an already playing track must keep playing');
+  assert.equal(playabilityBlocked(), false, 'an already playing track must keep playing');
   video.paused = true;
-  assert.equal(canRecover(), true);
+  assert.equal(playabilityBlocked(), true);
   response.videoDetails.videoId = 'v1';
-  assert.equal(canRecover(), false, 'a response naming a different video is stale');
+  assert.equal(playabilityBlocked(), false, 'a response naming a different video is stale');
   response.videoDetails.videoId = current;
   context.location.href = watchUrl.replace('v2', 'v3');
-  assert.equal(canRecover(), false, 'a newly selected track may still be loading');
+  assert.equal(playabilityBlocked(), false, 'a newly selected track may still be loading');
   context.location.href = watchUrl.replace('PLSESSION', 'OTHER');
-  assert.equal(canRecover(), false, 'the same video can play in another playlist');
+  assert.equal(playabilityBlocked(), false, 'the same video can play in another playlist');
   context.location.href = 'https://music.youtube.com/playlist?list=OTHER';
-  assert.equal(canRecover(), true, 'browsing keeps the loaded player and its endpoint');
+  assert.equal(playabilityBlocked(), true, 'browsing keeps the loaded player and its endpoint');
   context.location.href = watchUrl;
   for (const ordinaryStatus of ['OK', undefined, '', {code: status}]) {
     response.playabilityStatus.status = ordinaryStatus;
-    assert.equal(canRecover(), false, 'an ordinary pause needs no recovery');
+    assert.equal(playabilityBlocked(), false, 'an ordinary pause is not a playability block');
   }
   video.paused = false;
 } else if (scenario === 'counterpart_refresh') {
@@ -467,6 +591,35 @@ if (scenario.startsWith('seed_')) {
   assert.match(update(false).viewRefreshError, /temporary view failure/);
   update(false);
   assert.equal(clicks, 1, 'a failed view click cannot cause an infinite click loop');
+} else if (scenario === 'native_unavailable_then_ready') {
+  expected = ['v1', 'v2', 'v3', 'v2', 'v4'];
+  available = false;
+  const beforeMount = update();
+  assert.equal(beforeMount.refresh, 'native queue unavailable');
+  assert.equal(beforeMount.native.available, false);
+  assert.equal(commands.length, 0);
+  available = true;
+  selected = 1;
+  savedIndex = 1;
+  const afterMount = update();
+  assert.equal(afterMount.refresh, 'requested');
+  assert.equal(commands.length, 1);
+} else if (scenario === 'player_ahead_of_selected_row') {
+  // Music's player can advance to v3 before its Polymer queue store and endpoint update.
+  current = 'v3';
+  selected = 1; // Store still points at v2.
+  const transient = update();
+  assert.equal(transient.refresh, 'waiting for native slot match');
+  assert.equal(transient.native.selectedItem.videoId, 'v2');
+  assert.equal(commands.length, 0);
+  nativeIds = ['v1', 'v2', 'v3', 'old-next'];
+  selected = 2; // Store catches up before endpoint.
+  assert.equal(update().refresh, 'waiting for current playback endpoint');
+  endpoint.watchEndpoint.videoId = 'v3'; // Endpoint catches up too.
+  const settled = update();
+  assert.equal(settled.refresh, 'requested');
+  assert.equal(commands.length, 1);
+  current = initialVideo;
 } else if (scenario === 'reinjection') {
   vm.runInContext(code, context);
   assert.equal(window.__tcRadioSession, observer);

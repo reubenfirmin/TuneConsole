@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from tests.rec.test_home_prepared import cached_menu, cached_menu_schema, store
-from yt_playlist.core import fao, served_facts
+from yt_playlist.core import fao
+from yt_playlist.repos import served_facts
 from yt_playlist.rec import album_choices, album_tuning, home_prepared, measurement, surfaces
 from yt_playlist.rec.worker_tasks import ServingTasks
 
@@ -74,10 +75,10 @@ def test_home_publishes_discovery_after_diagnostic_disappears_during_cleanup(col
     remaining = files.root / served_facts.relative(2)
     original = fao.read
 
-    def remove_before_stat(path):
+    def remove_before_stat(path, *args, **kwargs):
         if path == vanished:
             vanished.unlink()
-        return original(path)
+        return original(path, *args, **kwargs)
 
     monkeypatch.setattr(fao, 'read', remove_before_stat)
     monkeypatch.setattr(album_choices, 'selection', lambda *args, **kwargs: (None, [], None))

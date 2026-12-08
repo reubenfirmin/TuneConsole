@@ -11,7 +11,7 @@ import numpy as np
 from threadpoolctl import threadpool_limits
 
 from yt_playlist.repos.research_audio import sample_filenames
-from yt_playlist.repos.sqlite_lifecycle import enable_query_only
+from yt_playlist.core.sqlite_lifecycle import enable_query_only
 
 from ..support.external_experiment import LAB, digest, save, stamp
 
@@ -21,7 +21,8 @@ OLD = LAB / 'local/mapped-vibes-20261029/cruise-baselines-1'
 
 def export(directory, database):
     from ..training import train_vibes
-    from yt_playlist.core import audio_embedding, sample_files
+    from yt_playlist.core import audio_embedding
+    from yt_playlist.repos import sample_files
     if directory.exists():
         raise ValueError('Preserve the previous local export; choose a new directory')
     paths = {Path(module.__file__).resolve() for name, module in list(sys.modules.items())

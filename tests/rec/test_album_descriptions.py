@@ -9,11 +9,11 @@ from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, native_sql_calls,
     reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.integrations.deepseek import DeepSeekIAO
 from yt_playlist.providers import deepseek
 from yt_playlist.rec import album_descriptions as copy
-from yt_playlist.rec.paid_description_policy import REQUEST_ORDER, prompt_key
+from yt_playlist.core.paid_description_policy import REQUEST_ORDER, prompt_key
 
 ALBUM = {'browse_id': 'first-id', 'artist': 'Patrice Bäumel',
          'title': 'Global Underground #42: Berlin (DJ Mix)', 'year': '2019'}
@@ -286,7 +286,8 @@ def test_worker_prepares_refreshed_menu_instead_of_buying_copy_for_previous_menu
     from fastapi.testclient import TestClient
     from yt_playlist.web import app as webapp
     from yt_playlist.web.routes import app_update, audio_vibes, home
-    from yt_playlist.core import album_choice_capture, playback_feedback
+    from yt_playlist.core import album_choice_capture
+    from yt_playlist.composition import playback_feedback
     from yt_playlist.rec import album_choices, album_notes, choice_evidence, home_prepared
     from yt_playlist.rec.worker_tasks import ServingTasks
     store = album_worker_store
@@ -303,13 +304,21 @@ def test_worker_prepares_refreshed_menu_instead_of_buying_copy_for_previous_menu
                    'context': choice_evidence.freeze_context(store, {}), 'built_at': 1}
     payload = {**publication, 'items': albums}
     store.rec_proposals.put_proposals('album_prepared', publication, 1)
+    import time
+
+    def drain_all():
+        deadline = time.monotonic() + 5
+        while store.playback_feedback.pending() and time.monotonic() < deadline:
+            if not app.state.ctx.work.command(playback_feedback.drain, store):
+                time.sleep(0.01)
+
     with TestClient(app, base_url='http://127.0.0.1') as client:
         assert client.get('/home/album-choices').status_code == 200
-        app.state.ctx.work.command(playback_feedback.drain, store)
+        drain_all()
         initial, = store.rec_ledger.evidence().records('opportunity')
-        response = client.post('/home/album-choices/refresh', data={'opportunity_id': initial['id']})
+        response = client.post('/home/album-choices/tune', data={'opportunity_id': initial['id'], 'novelty': '50'})
         assert response.status_code == 200
-        app.state.ctx.work.command(playback_feedback.drain, store)
+        drain_all()
         offers = store.rec_ledger.evidence().records('opportunity')
         current = next(offer for offer in offers if offer['id'] != initial['id'])
         expected = {option['browse_id'] for option in current['options']}

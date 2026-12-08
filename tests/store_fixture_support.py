@@ -11,9 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import repair
+from yt_playlist.repos import repair
 from yt_playlist.core.db_revisions import Revisions
-from yt_playlist.repos.connection import ConnectionRepo
+from yt_playlist.core.connection import ConnectionRepo
 
 
 def install_file_receipts(conn):
@@ -52,9 +52,10 @@ def native_sql_calls(monkeypatch):
 def use_native_sql_calls(monkeypatch):
     """Supply native SQL below higher-scope fixture producers as well."""
     from yt_playlist.core.db_diagnostics import DiagnosticConnection
+    from yt_playlist.core.db_handles import Connection
 
     for operation in ('execute', 'executemany'):
-        monkeypatch.setattr(DiagnosticConnection, operation, getattr(sqlite3.Connection, operation))
+        monkeypatch.setattr(DiagnosticConnection, operation, getattr(Connection, operation))
 
 
 @pytest.fixture
@@ -75,8 +76,8 @@ def uncontended_file_consumer_store(tmp_path, _pristine_current_schema, monkeypa
 
 @contextmanager
 def _file_consumer_store(tmp_path, pristine, *, snapshot_guards=True):
-    from yt_playlist.core import schema_inspection
-    from yt_playlist.core.store import Store
+    from yt_playlist.repos import schema_inspection
+    from yt_playlist.composition.store import Store
 
     directory = tmp_path / 'consumer'
     directory.mkdir()
@@ -183,10 +184,12 @@ def consumer_schema(*, entries=None, snapshot_guards=True):
 def _bootstrap_consumer_schema(conn, *, use_active_catalog):
     import pytest
     from yt_playlist.core import destination_schema
+    from yt_playlist.core.sqlite_lifecycle import enable_incremental_auto_vacuum
     from yt_playlist.repos import genre_identity
     from yt_playlist.core.migrations import schema_bootstrap
     from yt_playlist.core.migrations import registry, regular
 
+    enable_incremental_auto_vacuum(conn)
     with pytest.MonkeyPatch.context() as patch, conn:
         if use_active_catalog:
             document = destination_schema.definition()
@@ -281,8 +284,8 @@ def reuse_reporting_reader(store, monkeypatch):
     Snapshot/publication tests keep their real private snapshot connections.
     Reader-pool admission and time budgets have separate owners.
     """
-    from yt_playlist.core import schema_inspection
-    from yt_playlist.library.application_lifecycle import ApplicationLifecycle
+    from yt_playlist.repos import schema_inspection
+    from yt_playlist.composition.application_lifecycle import ApplicationLifecycle
 
     assert store._db_path is not None
     production_view = store.read_view

@@ -105,14 +105,6 @@ def test_suggestion_card_has_wired_add_button(store):
     assert json.loads(parser.value)["videoId"] == "v2"  # browser receives the complete JSON value
 
 
-def test_recs_rebuild_endpoint(store):
-    store.accounts.upsert_account("main", None, True)
-    app = create_app(store, lambda: {}, now_fn=lambda: 1.0)
-    c = TestClient(app, base_url="http://127.0.0.1")
-    r = c.post("/recs/rebuild")
-    assert r.status_code == 200 and r.json()["ok"] is True
-
-
 def test_add_suggested_track_adds_it_to_the_playlist(store):
     target, c = _seed(store)
     # what the Add button POSTs for the "Bonus" suggestion (videoId v2): a 'track' form field

@@ -34,13 +34,13 @@ def test_schedule_uses_repository_state_and_respects_retry_and_freshness():
         'history': {'status': 'failed', 'retry_at': 300},
         'playlists': {'status': 'complete', 'last_success_at': 100}}}}}
     store = SimpleNamespace(sync=repo)
-    schedule = policy.SyncSchedule(store, 200, automatic=True, max_age_s=150)
+    schedule = policy.Schedule(store.sync.state(), 200, automatic=True, max_age_s=150)
     assert not schedule.resource_due(7, 'history')
     assert not schedule.resource_due(7, 'playlists')
     assert schedule.resource_due(7, 'missing')
-    assert policy.SyncSchedule(store, 300, automatic=True).resource_due(7, 'history')
-    assert policy.SyncSchedule(store, 250, automatic=True, max_age_s=150).resource_due(7, 'playlists')
-    assert policy.SyncSchedule(store, 200, automatic=True, retry_now=True).resource_due(7, 'history')
+    assert policy.Schedule(store.sync.state(), 300, automatic=True).resource_due(7, 'history')
+    assert policy.Schedule(store.sync.state(), 250, automatic=True, max_age_s=150).resource_due(7, 'playlists')
+    assert policy.Schedule(store.sync.state(), 200, automatic=True, retry_now=True).resource_due(7, 'history')
     repo.begin_attempt.return_value = 18
     assert policy.begin_attempt(store, 200) == 18
     repo.begin_attempt.assert_called_once_with(200)

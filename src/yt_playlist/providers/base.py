@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Protocol
 from yt_playlist.util import genre_catalog
-from yt_playlist.repos.metadata_observations import MetadataObservation
+from yt_playlist.core.metadata_observations import MetadataObservation
 from yt_playlist.integrations.base import AccessState, CredentialedAccessState, RateLimiter
 
 

@@ -202,22 +202,22 @@ def test_replacement_audio_is_revisited_after_preparation_finishes():
     assert updates[0][0] == 2
 
 
-def test_queued_enrichment_keeps_sweep_capacity_during_continual_settled_changes():
+def test_rotating_sweep_keeps_capacity_during_continual_changed_inputs():
     library = {key: (place + 1, place + 1) for place, key in enumerate('abcde')}
-    states = {}
+    states = {place + 1: (7, live_group_worker.group_graph._fingerprints(
+        [_row(key, place + 1)])[key], 1) for place, key in enumerate('abcde')}
     cursor = {'after': '', 'cycle': 0}
     visited = set()
-    queued = {1, 3, 4, 5}
 
     for turn in range(5):
         evidence = [_row(key, place + 1, f'new-{turn}' if key == 'b' else 'test')
                     for place, key in enumerate('abcde')]
         _edges, updates, cursor, _moves, _fissions = live_group_worker._revisions(
             evidence, library, {key: 7 for key in 'abcde'}, states.get,
-            lambda _id: [], {7: 5}, set(), queued=queued, after=cursor['after'],
+            lambda _id: [], {7: 5}, set(), after=cursor['after'],
             cycle=cursor['cycle'], now=float(turn + 1), batch=2)
-        # Settled changed input leads, but the queued songs get real visits,
-        # rather than merely advancing the saved sweep cursor past them.
+        # Continual changed input leads, while reserved sweep capacity visits
+        # every other recording across the cycle rather than skipping them.
         assert updates[0][0] == 2
         assert len(updates) <= 2
         visited.update(row[0] for row in updates)
@@ -255,7 +255,6 @@ def test_already_queued_enrichment_allows_grooming_and_new_evidence_revisit(
         else:
             store.conn.execute('UPDATE recordings SET content_pending_position=1 WHERE id=?',
                                (recording_id,))
-    assert group_neighbor_inputs.pending_grooming_evidence(store.conn) == {recording_id}
     evidence = [_row(key, recording_id)]
     monkeypatch.setattr(live_group_worker.group_graph, 'groom_due', lambda *_args: True)
     monkeypatch.setattr(live_group_worker.group_graph, '_evidence',
@@ -275,7 +274,6 @@ def test_already_queued_enrichment_allows_grooming_and_new_evidence_revisit(
     assert refreshed[1] != state[1]
     assert refreshed[1] == live_group_worker.group_graph._fingerprints(evidence)[key]
     assert refreshed[2] == 1
-    assert group_neighbor_inputs.pending_grooming_evidence(store.conn) == {recording_id}
 
 
 def test_queued_provider_batch_does_not_suppress_committed_grooming_evidence(store, monkeypatch):
@@ -302,24 +300,6 @@ def test_queued_provider_batch_does_not_suppress_committed_grooming_evidence(sto
     assert live_group_worker.groom_batch(store, 700.)
     states = live_group_worker.live_group_queries.member_states(store.conn)
     assert all(states[recording][1] is not None for recording in (later, upcoming, peer))
-
-
-def test_pending_grooming_evidence_uses_available_provider_and_preparation_queues():
-    conn = sqlite3.connect(':memory:')
-    conn.executescript('''
-        CREATE TABLE recordings (id INTEGER, content_pending_position INTEGER);
-        CREATE TABLE enrichment_provider_state (recording_id INTEGER, provider TEXT, queued INTEGER);
-        CREATE TABLE enrichment_provider_config (provider TEXT, status TEXT);
-        CREATE TABLE rec_musical_links (recording_id INTEGER, source_key TEXT);
-        CREATE TABLE rec_musical_sources (source_key TEXT, pending_position INTEGER);
-        INSERT INTO recordings VALUES (1,1),(2,NULL),(3,NULL),(4,NULL),(5,NULL);
-        INSERT INTO enrichment_provider_config VALUES ('ready','available'),('disabled','disabled');
-        INSERT INTO enrichment_provider_state VALUES (2,'ready',1),(3,'disabled',1);
-        INSERT INTO rec_musical_links VALUES (4,'source'),(5,'done');
-        INSERT INTO rec_musical_sources VALUES ('source',2),('done',NULL);
-    ''')
-
-    assert group_neighbor_inputs.pending_grooming_evidence(conn) == {1, 2, 4}
 
 
 @pytest.mark.parametrize('invalid', ('deleted', 'merged'))
@@ -351,8 +331,6 @@ def test_captured_recording_details_publish_even_after_a_key_correction(
     key = store.conn.execute('SELECT identity_key FROM recordings WHERE id=?',
                              (selected,)).fetchone()[0]
     monkeypatch.setattr(live_group_worker.group_graph, 'groom_due', lambda *_args: True)
-    monkeypatch.setattr(live_group_worker.group_neighbor_inputs,
-                        'pending_grooming_evidence', lambda _conn: set())
 
     def evidence(_reader):
         target = selected if changed_selected else other
@@ -404,7 +382,6 @@ def test_newly_queued_provider_work_keeps_committed_evidence_usable(store, monke
                            "VALUES ('deezer','review','available')")
         store.conn.execute('UPDATE recordings SET content_pending_position=NULL WHERE id=?',
                            (selected,))
-    assert selected not in group_neighbor_inputs.pending_grooming_evidence(store.conn)
     monkeypatch.setattr(live_group_worker.group_graph, 'groom_due', lambda *_args: True)
 
     def evidence(_reader):
@@ -512,8 +489,6 @@ def test_enrichment_source_write_does_not_discard_completed_grooming(
         store.conn.execute('INSERT INTO rec_musical_links(source_key,recording_id,delivery_id) '
                            "VALUES ('other-source',?,'other-delivery')", (other,))
     monkeypatch.setattr(live_group_worker.group_graph, 'groom_due', lambda *_args: True)
-    monkeypatch.setattr(live_group_worker.group_neighbor_inputs,
-                        'pending_grooming_evidence', lambda _conn: set())
     captured = []
 
     def evidence(reader):

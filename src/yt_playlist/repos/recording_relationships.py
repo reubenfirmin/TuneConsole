@@ -3,12 +3,13 @@ import json
 from collections import defaultdict
 from uuid import uuid4
 
+from yt_playlist.core.action_policy import UNDO_RETENTION_SECONDS
 from yt_playlist.util.version_policy import VersionSelection
 
 from yt_playlist.repos import worker_settings
 from yt_playlist.repos import recommendation_invalidation
 from yt_playlist.repos.catalog_keys import resolve_recording
-from yt_playlist.repos.sql import chunked, fetch_in_chunks, in_placeholders
+from yt_playlist.core.sql import chunked, fetch_in_chunks, in_placeholders
 
 
 REVISION = 'recording_relationship_revision'
@@ -189,7 +190,7 @@ def musicbrainz_sources(conn, recording_reference, work_reference):
     return versions
 
 
-def detail(conn, video, *, include_musicbrainz=False, include_works=True, local_id=None):
+def detail(conn, video, *, include_musicbrainz=False, include_works=True, local_id=None, now=None):
     recording = recording_for_video(conn, video, local_id=local_id)
     rows = [dict(row) for row in conn.execute(f'''
         WITH {_target_recordings_cte()},
@@ -233,6 +234,8 @@ def detail(conn, video, *, include_musicbrainz=False, include_works=True, local_
         members[group] = _member_tracks(conn, keys)
     rows = [{**row, 'evidence': evidence} for row in rows
             if (evidence := _reviewable_work_evidence(conn, recording, row)) is not None]
+    batch_cutoff = (now - UNDO_RETENTION_SECONDS,) if now is not None else ()
+    having_recent = ' HAVING MAX(l.observed_at) >= ?' if now is not None else ''
     batches = [row[0] for row in conn.execute(f'''
         WITH {_target_recordings_cte()}
         SELECT l.change_id FROM target_recordings tr
@@ -240,8 +243,8 @@ def detail(conn, video, *, include_musicbrainz=False, include_works=True, local_
         WHERE l.source='user' AND {CURRENT}
           AND NOT EXISTS (SELECT 1 FROM recording_relationships b JOIN recording_relationships n
                           ON n.previous_id=b.id WHERE b.change_id=l.change_id)
-        GROUP BY l.change_id ORDER BY MAX(l.id) DESC
-    ''', (recording, recording))]
+        GROUP BY l.change_id{having_recent} ORDER BY MAX(l.id) DESC
+    ''', (recording, recording, *batch_cutoff))]
     compositions = ([dict(row) for row in conn.execute(
         'SELECT id,title FROM musical_works ORDER BY title COLLATE NOCASE,id')]
         if include_works else [])
@@ -617,6 +620,80 @@ def prune_superseded_youtube_version_groups(conn):
     return len(prune_ids)
 
 
+def prune_expired_revisions(conn, now, *, retention_seconds=UNDO_RETENTION_SECONDS, limit=512):
+    """Trim superseded relationship revisions older than the 7-day undo window.
+
+    Preserves every current leaf row and the immediate predecessor of any
+    still-undoable current user batch. Relinks surviving children to their
+    nearest surviving ancestor (or NULL) while enforcing foreign-key and
+    root-uniqueness invariants.
+    """
+    cutoff = now - retention_seconds
+    rows = conn.execute('''
+        SELECT r.id, r.previous_id, c.id AS child_id, c.source AS child_source,
+               c.change_id AS child_change_id
+        FROM recording_relationships r
+        JOIN recording_relationships c ON c.previous_id = r.id
+        WHERE c.observed_at < ?
+        ORDER BY r.id
+        LIMIT ?
+    ''', (cutoff, limit + 1)).fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    if not rows:
+        return 0, False
+    # If a multi-row current user batch straddles cutoff, keep all immediate
+    # predecessors of that batch until the entire batch has aged past cutoff.
+    user_batches = {row['child_change_id'] for row in rows if row['child_source'] == 'user'}
+    protected_batches = set()
+    if user_batches:
+        for batch in chunked(sorted(user_batches)):
+            marks = in_placeholders(batch)
+            for item in conn.execute(f'''
+                SELECT l.change_id
+                FROM recording_relationships l
+                WHERE l.change_id IN ({marks}) AND l.source='user'
+                GROUP BY l.change_id
+                HAVING MAX(l.observed_at) >= ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM recording_relationships b
+                       JOIN recording_relationships n ON n.previous_id = b.id
+                       WHERE b.change_id = l.change_id
+                   )
+            ''', (*batch, cutoff)):
+                protected_batches.add(item[0])
+    eligible = [row for row in rows
+                if not (row['child_source'] == 'user' and row['child_change_id'] in protected_batches)]
+    if not eligible:
+        return 0, False
+    prune_ids = {row['id'] for row in eligible}
+    prev_of = {row['id']: row['previous_id'] for row in eligible}
+    relink = []
+    seen_children = set()
+    for row in eligible:
+        child_id = row['child_id']
+        if child_id in prune_ids or child_id in seen_children:
+            continue
+        seen_children.add(child_id)
+        ancestor = row['id']
+        while ancestor in prune_ids:
+            ancestor = prev_of[ancestor]
+        relink.append((ancestor, child_id))
+    deferred = conn.execute('PRAGMA defer_foreign_keys').fetchone()[0]
+    conn.execute('PRAGMA defer_foreign_keys=ON')
+    try:
+        for batch in chunked(sorted(prune_ids)):
+            marks = in_placeholders(batch)
+            conn.execute(f'DELETE FROM recording_relationships WHERE id IN ({marks})', batch)
+        if relink:
+            conn.executemany('UPDATE recording_relationships SET previous_id=? WHERE id=?', relink)
+        if conn.execute('PRAGMA foreign_key_check(recording_relationships)').fetchone():
+            raise RuntimeError('Foreign-key check failed after pruning expired relationship revisions')
+    finally:
+        conn.execute('PRAGMA defer_foreign_keys=' + str(int(deferred)))
+    return len(prune_ids), has_more
+
+
 def _groups(conn, recording):
     return [row[0] for row in conn.execute(f'''
         WITH {_target_recordings_cte()}
@@ -952,7 +1029,7 @@ def offer_musicbrainz_composition(conn, recording, candidate, now):
 
 def accept_confirmed_musicbrainz_work(conn, recording, now):
     """Promote only an unambiguous whole-work suggestion for a verified exact recording."""
-    from yt_playlist.providers.musicbrainz import PERFORMANCE_RELATION, WORK_MATCHER_VERSION
+    from yt_playlist.util.musicbrainz_ids import PERFORMANCE_RELATION, WORK_MATCHER_VERSION
 
     candidates = conn.execute(f'''
         SELECT l.* FROM recording_relationships l
@@ -998,7 +1075,7 @@ def accept_supported_work(conn, recording, candidate, now):
     The candidate MusicBrainz recording IDs remain candidates. This operation
     never authorizes exact-source substitution or recording reassociation.
     """
-    from yt_playlist.providers.musicbrainz import SUPPORTED_WORK_MATCHERS
+    from yt_playlist.util.musicbrainz_ids import SUPPORTED_WORK_MATCHERS
 
     matcher = candidate.get('matcher_version')
     if matcher not in SUPPORTED_WORK_MATCHERS or not candidate.get('support'):
@@ -1047,7 +1124,7 @@ def accept_supported_work(conn, recording, candidate, now):
 
 def sync_supported_work(conn, recording, candidate, now):
     """Replace only our own stale work conclusion; keep listener decisions."""
-    from yt_playlist.providers.musicbrainz import SUPPORTED_WORK_MATCHERS
+    from yt_playlist.util.musicbrainz_ids import SUPPORTED_WORK_MATCHERS
 
     current = conn.execute(f'''
         SELECT l.* FROM recording_relationships l
@@ -1186,8 +1263,10 @@ def undo(conn, recording, batch, *, now):
         FROM recording_relationships l LEFT JOIN recording_relationships p ON p.id=l.previous_id
         WHERE l.change_id=? AND l.source='user' ORDER BY l.id
     ''', (batch,)).fetchall()
-    if (not any(recording in (resolve_recording(conn, row['recording_id']),
-                              resolve_recording(conn, row['related_recording_id'])) for row in rows)
+    if (not rows
+            or max(row['observed_at'] for row in rows) < now - UNDO_RETENTION_SECONDS
+            or not any(recording in (resolve_recording(conn, row['recording_id']),
+                                     resolve_recording(conn, row['related_recording_id'])) for row in rows)
             or not all(row['current'] for row in rows)):
         raise ValueError('This change can no longer be undone.')
     change, changed = uuid4().hex, False

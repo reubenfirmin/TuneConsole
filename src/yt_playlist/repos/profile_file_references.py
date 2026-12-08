@@ -1,10 +1,9 @@
 """Profile heads and supported installed file references; SQL only."""
 from yt_playlist.core.schema_contract import tokens
-from yt_playlist.core.schema_inspection import definitions as schema_objects
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.repos.schema_inspection import definitions as schema_objects
+from yt_playlist.core.sql import in_placeholders
 
-KINDS = {'recording': ('rec_musical_profiles', 'identity_key', 'recording_profile_files', 'recording_id'),
-         'source': ('rec_musical_source_profiles', 'source_key', 'source_profile_files', 'source_key')}
+KINDS = ('recording', 'source')
 
 
 def identity(conn, kind, key):
@@ -14,22 +13,6 @@ def identity(conn, kind, key):
     if row is None:
         raise ValueError('Unknown recording profile owner')
     return row[0]
-
-
-def install_references(conn, kind, references):
-    table, key_column, marker, subject = KINDS[kind]
-    for reference in references:
-        key, owner, publication, size, version, digest = reference[:6]
-        file_id = reference[6] if len(reference) == 8 else None
-        head = conn.execute(f'SELECT version,digest FROM {table} WHERE {key_column}=?', (key,)).fetchone()
-        if head is None or tuple(head) != (version, digest):
-            raise ValueError('Stale musical-profile publication')
-        if identity(conn, kind, key) != owner:
-            raise ValueError('Musical-profile owner changed')
-        conn.execute(f'INSERT INTO {marker}({subject},publication,byte_size,file_id) VALUES (?,?,?,?) '
-                     f'ON CONFLICT({subject}) DO UPDATE SET publication=excluded.publication,'
-                     'byte_size=excluded.byte_size,file_id=excluded.file_id', (owner, publication, size, file_id))
-        conn.execute(f"UPDATE {table} SET payload='' WHERE {key_column}=?", (key,))
 
 
 def reference_rows(conn, kind, keys):

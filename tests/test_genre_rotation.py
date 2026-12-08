@@ -11,7 +11,7 @@ from tests.test_home_other_genres import (
     _client, _publish_menu, genre_bundles, genre_http_inputs, genre_route_context,
     genre_routes, install_genre_http_inputs, offered, template_bytecode,
 )
-from yt_playlist.rec import home_cards as home, home_prepared, mode_surfaces, taste_analysis
+from yt_playlist.rec import home_cards as home, home_prepared, taste_analysis, mode_inputs as mode_surfaces
 
 pytestmark = pytest.mark.usefixtures('unlocked_home_controls', 'genre_http_inputs')
 
@@ -61,7 +61,6 @@ def rotation_candidates(rotation_schema):
 def test_rotation_inputs_keep_six_real_modes_and_every_lane(rotation_candidates):
     source = rotation_candidates.source
     assert source.conn.execute('SELECT COUNT(*) FROM track_sources WHERE library_origin IS NOT NULL').fetchone()[0] == 72
-    assert len(source.modes.list_modes()) == 6
     assert source.recommendations.head('home') is not None
     selections = [(str(mode), lane, -1) for mode in range(6) for lane in mode_surfaces.CARD_SURFACES]
     # Capture one actual read view and use the serving owner's bounded batch,

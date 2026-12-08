@@ -1,6 +1,6 @@
 """Allow local listens to use the existing canonical playlist reference."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 from .browser_listening_duration import OWNER as PREVIOUS_OWNER
 
 NAME = 'local_listening_playlist'

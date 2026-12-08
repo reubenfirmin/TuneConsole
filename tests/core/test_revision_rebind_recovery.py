@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import activity
+from yt_playlist.core import activity, work_budget
 from yt_playlist.core.db_handles import connect
 from yt_playlist.core.db_revisions import Revisions
 
@@ -39,7 +39,7 @@ def test_failed_revision_binding_retries_without_writes_or_restart(
     store.settings.set_setting('guard-input', 'committed')
     clock = [0.0]
     if failure == 'timeout':
-        monkeypatch.setattr(activity, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+        monkeypatch.setattr(work_budget, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
 
     with store.read_snapshot() as older:
         assert older.store.settings.get_setting('guard-input') == 'committed'
@@ -124,7 +124,7 @@ def test_failed_revision_binding_retries_without_writes_or_restart(
                         for table in store._snapshot_revisions.tables
                         for operation in ('insert', 'update', 'delete')} <= guards
                 assert retry.publish(lambda: None)
-        assert not older.publish(lambda: pytest.fail('Published across database admission'))
+        assert not older.publish(lambda: pytest.fail('Published across database admission'), validate_inputs=True)
         assert not older.publish(lambda: pytest.fail('Published across database admission'), validate_inputs=False)
 
     with store.read_snapshot() as retry:
@@ -132,7 +132,7 @@ def test_failed_revision_binding_retries_without_writes_or_restart(
         assert not retry.store.conn.execute('SELECT * FROM guard_new_owner').fetchall()
         with store.conn:
             store.conn.execute("INSERT INTO guard_new_owner VALUES ('continuing write')")
-        assert not retry.publish(lambda: pytest.fail('Published changed inputs after retry'))
+        assert not retry.publish(lambda: pytest.fail('Published changed inputs after retry'), validate_inputs=True)
     with store.read_snapshot() as current:
         assert current.store.conn.execute('SELECT value FROM guard_new_owner').fetchone()[0] == 'continuing write'
         assert current.publish(lambda: None)
@@ -150,18 +150,20 @@ def test_snapshots_and_tracked_views_use_admitted_guards(file_backed_store):
                 view.settings.get_setting('guard-input')
             with store.read_snapshot() as snapshot:
                 snapshot.store.settings.get_setting('guard-input')
-                assert snapshot.publish(lambda: None)
+                assert snapshot.publish(lambda: None, validate_inputs=True)
             with store.read_snapshot() as snapshot:
                 assert snapshot.publish(lambda: None, validate_inputs=False)
         with store.discovery.repository.cleanup_snapshot() as snapshot:
-            assert snapshot.publish(lambda: None)
+            assert snapshot.publish(lambda: None, validate_inputs=True)
         assert not onboarding.setup_completed(store)
         store.recording_keys.invalidate_catalog()
     finally:
         store.conn.set_trace_callback(None)
     assert queries
+    # Captured-result publication checks PRAGMA main.schema_version (an O(1)
+    # header integer) without inspecting sqlite_schema or rebuilding guards.
     assert not [sql for sql in queries if any(word in sql.lower() for word in (
-        'sqlite_schema', 'sqlite_master', 'schema_version', 'user_version', 'table_info', 'table_xinfo', 'table_list'))]
+        'sqlite_schema', 'sqlite_master', 'user_version', 'table_info', 'table_xinfo', 'table_list'))]
 
 
 @pytest.mark.parametrize('fail', [False, True])

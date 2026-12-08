@@ -7,7 +7,8 @@ import time
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.core import fao, profile_files
+from yt_playlist.core import fao
+from yt_playlist.repos import profile_files
 from yt_playlist.core.profile_paths import record_path
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -86,7 +87,9 @@ def test_profile_collection_obeys_reader_fences_age_and_candidate_budget(tmp_pat
         assert list(candidates) == []
     content = fao.read(path)
     fao.write(path, fao.Content(content.bytes,
-        metadata=replace(content.info, ctime_ns=content.info.ctime_ns - 31*86400*10**9)))
+        metadata=replace(content.info,
+                         mtime_ns=content.info.mtime_ns - 31*86400*10**9,
+                         ctime_ns=content.info.ctime_ns - 31*86400*10**9)))
     with files.retained(), files.garbage(time.time() - 30*86400, limit=256) as candidates:
         assert list(candidates) == []
     found = []

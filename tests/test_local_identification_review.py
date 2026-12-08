@@ -398,6 +398,8 @@ def test_saved_ambiguous_evidence_is_rechecked_once_for_filename_matcher(monkeyp
     }]}
     row = {'root': '/music', 'duration': 200, 'identity_evidence': evidence}
     worker = object.__new__(local_music.LocalMusic)
+    worker.lock = local_music.DomainLock('local music state', reentrant=True)
+    worker._catalog_reviews = {}
     worker.store = SimpleNamespace(settings={})
     worker._published = ({'files': {'file': row}, 'folders': {'/music': {}}, 'identity_retry': {}}, {})
     # This is the pending-evidence policy check; catalog synchronization is

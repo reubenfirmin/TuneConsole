@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.web.app import create_app
 
 
@@ -65,7 +65,6 @@ def test_unknown_video_without_an_account_cannot_claim_a_saved_rating(file_backe
     store = file_backed_store
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
-        assert client.post('/track/like', data={'video_id': 'unknown', 'on': '1'}).json() == {'ok': False}
         assert client.post('/now-playing/rate', json={
             'videoId': 'unknown', 'action': 'like', 'likeStatus': 'LIKE'}).json() == {'ok': False}
         assert store.playback_feedback.pending() == 0
@@ -102,7 +101,7 @@ def test_http_capture_and_sql_finish_during_worker_read(file_backed_store):
         calculation.result(5)
 
 
-@pytest.mark.parametrize('entry', ['recording', 'now-playing', 'track-heart'])
+@pytest.mark.parametrize('entry', ['recording', 'now-playing'])
 def test_rating_save_and_followup_pass_an_unavailable_observation(file_backed_store, monkeypatch, entry):
     from yt_playlist.library import observation_projection, rating_actions
 
@@ -142,8 +141,6 @@ def test_rating_save_and_followup_pass_an_unavailable_observation(file_backed_st
         assert attempted.wait(5)
         if entry == 'recording':
             response = client.post(f'/track/recording/{recording}/rating', data={'status': 'LIKE'})
-        elif entry == 'track-heart':
-            response = client.post('/track/like', data={'video_id': 'song', 'on': '1'})
         else:
             response = client.post('/now-playing/rate', json={
                 'action': 'like', 'videoId': 'song', 'likeStatus': 'LIKE'})

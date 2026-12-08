@@ -66,12 +66,13 @@ def test_recap_uses_observed_intensity_when_a_prediction_scores_higher(monkeypat
 
 @pytest.mark.parametrize('current', [False, True])
 def test_pipeline_checks_generation_and_closes_reader_before_ordered_writes(monkeypatch, current):
-    snapshot = Mock(spec_set=['is_current', 'release_reader', 'publish_ordered'])
-    snapshot.is_current.return_value = current
+    snapshot = Mock(spec_set=['release_reader', 'publish_ordered'])
     writer = Mock(spec_set=['publish_rollup'])
     calculate = Mock(return_value={'story': None})
     monkeypatch.setattr(trend_preparation, 'calculate', calculate)
-    def publish(action):
+    def publish(action, *, validate_inputs=False):
+        if not current:
+            return False
         snapshot.release_reader()
         action()
         return True
@@ -84,9 +85,9 @@ def test_pipeline_checks_generation_and_closes_reader_before_ordered_writes(monk
     assert preparation.build(100) == ({'story': None} if current else None)
     calculate.assert_called_once_with(snapshot, 100)
     if current:
-        assert [call[0] for call in order.mock_calls][-4:] == [
-            'snapshot.is_current', 'snapshot.publish_ordered', 'snapshot.release_reader', 'writer.publish_rollup']
+        assert [call[0] for call in order.mock_calls][-3:] == [
+            'snapshot.publish_ordered', 'snapshot.release_reader', 'writer.publish_rollup']
     else:
         snapshot.release_reader.assert_not_called()
-        snapshot.publish_ordered.assert_not_called()
+        snapshot.publish_ordered.assert_called_once()
         writer.publish_rollup.assert_not_called()

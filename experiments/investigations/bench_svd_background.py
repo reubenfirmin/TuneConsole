@@ -30,10 +30,12 @@ from yt_playlist.core.numerics import limit_native_threads
 from yt_playlist.core import db_diagnostics, db_snapshot
 from yt_playlist.core.db_snapshot import ReadSnapshot
 from yt_playlist.core.db_revisions import Revisions
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
-from yt_playlist.rec import embedding_training as training, mode_surfaces, model_refresh, trend_rollups
-from yt_playlist.repos import research_benchmarks as storage, sqlite_lifecycle
+from yt_playlist.composition import mode_composition
+from yt_playlist.rec import embedding_training as training, model_refresh, trend_rollups
+from yt_playlist.repos import research_benchmarks as storage
+from yt_playlist.core import sqlite_lifecycle
 from yt_playlist.repos.rec_model import RecModelRepo
 from yt_playlist.util.matching import identity_key
 from yt_playlist.web.app import create_app
@@ -135,7 +137,7 @@ def measure(path, *, full_generation=False, refresh=None, projection=None, inlin
         limit_native_threads()
         started, cpu = time.monotonic(), time.thread_time()
         if projection:
-            build = {'trends': trend_rollups.build, 'bundles': mode_surfaces.prepare_bundles}[projection]
+            build = {'trends': trend_rollups.build, 'bundles': mode_composition.prepare_bundles}[projection]
             prepared = timed('projection', build)(store, float(os.environ.get('TUNECONSOLE_BENCH_NOW', time.time())))
             metadata.update(published=prepared is not None, tracks=store.rec_model.rec_vectors_count(),
                             background_wall_s=time.monotonic() - started,

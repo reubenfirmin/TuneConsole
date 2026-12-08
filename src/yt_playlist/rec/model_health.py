@@ -21,8 +21,15 @@ def input_key(store, now):
 
 
 def prepare(store, now):
+    def capture_destination(reader):
+        return reader.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0]
+
+    def destination_valid(captured_plays):
+        return store.conn.execute('SELECT COUNT(*) FROM play_events').fetchone()[0] >= captured_plays
+
     return ModelHealth(snapshot=store.read_snapshot, input_key=lambda at: input_key(store, at),
-        calculate=calculate, reports=store.rec_proposals, surface=SURFACE).prepare(now)
+        calculate=calculate, reports=store.rec_proposals, surface=SURFACE,
+        capture_destination=capture_destination, destination_valid=destination_valid).prepare(now)
 
 
 def calculate(reader, now, stamp):

@@ -108,7 +108,7 @@ def test_in_flight_answer_cannot_follow_a_recording_correction(store):
     assert store.enrichment_state.metadata_observations('correct song|artist') == []
     # The compact source document retains its captured owner after reassociation.
     from yt_playlist.repos import metadata_native
-    from yt_playlist.core import metadata_runtime_files
+    from yt_playlist.repos import metadata_runtime_files
     source = store.conn.execute("SELECT source_key FROM rec_musical_sources WHERE provider='provider'").fetchone()[0]
     values = metadata_native.source_values(store.conn, source)
     revision = store.conn.execute('SELECT revision FROM rec_musical_sources WHERE source_key=?', (source,)).fetchone()[0]

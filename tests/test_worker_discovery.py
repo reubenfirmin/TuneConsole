@@ -54,17 +54,17 @@ def _ctx(store, client):
                     templates=None, jobs=None)
 
 
-def test_discovery_waits_for_priority_recommendation_retirement(store, monkeypatch):
+def test_discovery_waits_for_explicit_activity_pause(store, monkeypatch):
     from yt_playlist.rec import discover
     _, ctx = _ctx(store, FakeClient())
     worker = RecWorker(ctx)
     calls = []
     monkeypatch.setattr(discover, 'run_discovery', lambda *args: calls.append('discovery') or {})
     monkeypatch.setattr(worker, '_start_loop', lambda: None)
-    store._recommendation_retirement_pending = True
+    store.activity_paused = True
     assert worker._discover(10) is None
     assert not calls and not worker.jobs
-    store._recommendation_retirement_pending = False
+    store.activity_paused = False
     worker._discover(11)
     assert calls == ['discovery']
     worker.shutdown()
@@ -114,7 +114,7 @@ def test_home_discover_serves_cached(store, monkeypatch, predecessors):
 
 
 def test_discovery_pass_publishes_new_songs_before_the_next_rebuild(store, monkeypatch):
-    from yt_playlist.library import discovery_composition
+    from yt_playlist.composition import discovery_composition
     from yt_playlist.rec import fresh_pool
 
     _, ctx = _ctx(store, FakeClient())
@@ -144,11 +144,11 @@ def test_discovery_pass_publishes_new_songs_before_the_next_rebuild(store, monke
         artist_query.assert_called_once_with(15, 30)
         catalog.populate.assert_called_once_with(10, 4)
         catalog.radio.assert_called_once_with(10, 6, 12)
-        # Discovery persists new inputs, then joins the admitted ranking round.
-        # Only that producer can make the candidates available to serving.
+        # Discovery persists new inputs; the next scheduled grooming pass
+        # incorporates them into candidate bundles without queueing Job.BUNDLES directly.
         assert len(store.discovery.discovered_track_keys()) == 12
         assert fresh_pool.pick(store, 11) == []
-        assert worker.jobs.has(Job.BUNDLES) and not worker.jobs.has(Job.HOME)
+        assert not worker.jobs.has(Job.BUNDLES) and not worker.jobs.has(Job.HOME)
         assert worker._refresh_bundles() is not None
         assert len(fresh_pool.pick(store, 11)) == 12
         assert worker.jobs.has(Job.HOME)
@@ -176,9 +176,9 @@ def test_discovery_finishes_and_queues_candidate_refresh_only_on_success(store, 
     else:
         worker._discover(10)
     assert not worker._discovering
-    assert worker.jobs.has(Job.BUNDLES) is (not fails)
+    assert not worker.jobs.has(Job.BUNDLES)
     assert not worker.jobs.has(Job.HOME)
-    assert worker.discovery_busy is (not fails)
+    assert not worker.discovery_busy
     worker.shutdown()
 
 
@@ -214,13 +214,14 @@ def test_discovery_retries_an_actual_sql_deadline_without_an_exception_trace(
         assert not worker.jobs.has(Job.HOME), 'Discovery must not publish a Home menu directly'
         return {}
 
-    monkeypatch.setattr(worker._stop, 'wait', wait)
+    from yt_playlist.core.worker_coordinator import Again
     monkeypatch.setattr(discover, 'run_discovery', scan)
     with caplog.at_level(logging.INFO):
-        worker._tick_loop()
+        retry = worker._discovery_turn()
+        assert isinstance(retry, Again) and retry.after == 60
+        assert worker._discovery_turn() is None
     assert attempts == 2
-    assert waits == [1800, 60, 1800]
-    assert worker.jobs.has(Job.BUNDLES) and not worker._discovering
+    assert not worker._discovering
     assert not worker.jobs.has(Job.HOME)
     assert 'Discovery deferred by read deadline' in caplog.text
     assert not any(record.exc_info for record in caplog.records)
@@ -240,25 +241,26 @@ def test_discovery_ticker_distinguishes_shutdown_from_unexpected_failures(store,
 
     _, ctx = _ctx(store, FakeClient())
     worker = RecWorker(ctx)
-    waits = []
-
-    def wait(delay):
-        waits.append(delay)
-        return len(waits) == 2
 
     def fail(now):
-        raise (WorkClosing('Stopping') if failure == 'closing' else RuntimeError('Unexpected discovery failure'))
+        if failure == 'closing':
+            worker._stop.set()
+            raise WorkClosing('Stopping')
+        raise RuntimeError('Unexpected discovery failure')
 
-    monkeypatch.setattr(worker._stop, 'wait', wait)
     monkeypatch.setattr(worker, '_discover', fail)
+    scheduled = {}
+    monkeypatch.setattr(worker.work, 'schedule', lambda name, target, **kw: scheduled.setdefault(name, target))
+    worker.start_ticker()
+    turn = scheduled['rec: discovery']
     import logging
     with caplog.at_level(logging.INFO):
-        worker._tick_loop()
-    failures = [record for record in caplog.records if record.message == 'discovery tick failed']
-    assert waits == ([1800] if failure == 'closing' else [1800, 1800])
-    assert len(failures) == int(failure == 'unexpected')
-    if failures:
-        assert failures[0].exc_info[0] is RuntimeError
+        if failure == 'closing':
+            assert turn() is None
+            assert not any(record.exc_info for record in caplog.records)
+        else:
+            with pytest.raises(RuntimeError, match='Unexpected discovery failure'):
+                turn()
     worker.shutdown()
 
 

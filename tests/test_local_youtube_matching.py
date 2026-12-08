@@ -237,7 +237,7 @@ def test_verified_sources_share_display_art_and_refresh_after_correction(store, 
 
 
 def test_identified_file_requests_a_release_cover_through_the_existing_worker(store, registered):
-    from yt_playlist.controllers.artwork import Artwork
+    from yt_playlist.providers.artwork import Artwork
     from yt_playlist.providers.coverart import CoverResult
 
     reference = '11111111-1111-4111-8111-111111111111'

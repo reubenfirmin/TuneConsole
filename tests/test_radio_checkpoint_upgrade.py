@@ -97,8 +97,8 @@ def test_checkpoint_upgrade_keeps_episode_order_history_and_saved_playlist(store
     reopened = RadioPersistence(store.radio_checkpoints)
     assert reopened.upgrade_native(store, now=501) == reopened.load() == upgraded
     candidates = SimpleNamespace(retain=lambda tracks: None)
-    session = restore(upgraded, None, None, candidates)
-    assert session.app_owned and session.heard == original['heard'] and session.local_id == upgraded['local_id']
+    session = restore(upgraded, candidates)
+    assert session.heard == original['heard'] and session.local_id == upgraded['local_id']
 
 
 def test_checkpoint_upgrade_is_deferred_while_activity_is_paused(store):

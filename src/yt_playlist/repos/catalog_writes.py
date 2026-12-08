@@ -22,7 +22,6 @@ from yt_playlist.repos import (
 )
 from yt_playlist.repos import mood
 from yt_playlist.repos import track_sources
-from yt_playlist.repos import legacy_mode_payloads
 from yt_playlist.repos import recommendation_impressions
 from yt_playlist.repos import provider_query_state as provider_queries
 from yt_playlist.core.track_policy import artwork_update
@@ -137,13 +136,6 @@ def rekey_state(conn, old_key, new_key, recording_id, *, previous_recording_id=N
             continue
         if revised != value:
             playlist_recipe_state.save_canvas(conn,scope,json.dumps(revised),created_at)
-    for row in conn.execute(f'SELECT mode_id,rep_keys FROM {legacy_mode_payloads.VIEW}').fetchall():
-        try:
-            value = rekey_serialized_state(json.loads(row['rep_keys']),{old_key:new_key})
-        except (ValueError,TypeError):
-            continue
-        conn.execute('UPDATE taste_groups SET mode_rep_keys=? WHERE legacy_mode_id=?',
-                     (json.dumps(value), row['mode_id']))
 
 
 def add_alias(conn, alias, recording_id, source):

@@ -5,11 +5,12 @@ from starlette.concurrency import run_in_threadpool
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from yt_playlist.core.music_api_contract import AppendMusicPlaylist, CreateMusicPlaylist, PlayMusic, SearchMusic, StartRadio
+from yt_playlist.core.music_api_contract import (
+    AppendMusicPlaylist, CreateMusicPlaylist, METRICS, PlayMusic, SearchMusic, StartRadio,
+)
 from yt_playlist.core.metadata_values import DEFAULT_UNIT
 from yt_playlist.core.activity import activity_for
-from yt_playlist.repos.music_api import METRICS
-from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.web.music_player import MusicPlayer
 from yt_playlist.rec import access
 from yt_playlist.rec import search_choices

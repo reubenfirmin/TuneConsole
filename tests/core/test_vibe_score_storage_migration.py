@@ -26,8 +26,10 @@ def test_retired_vibe_marker_migrates_existing_queue(tmp_path, monkeypatch):
         assert 'rebuild_policy' not in {row[1] for row in conn.execute('PRAGMA table_info(rec_vibe_pending)')}
         assert conn.execute('SELECT evidence_revision FROM rec_vibe_pending WHERE position=0').fetchone()[0] == 19
         assert conn.execute("SELECT revision,cursor FROM rec_vibe_pending WHERE group_key='[\"artist\",\"saved\",null]'").fetchone() == (3, 'recording-7')
+        assert 'ROW_NUMBER() OVER' in conn.execute(
+            "SELECT sql FROM sqlite_schema WHERE name='served_vibe_fits'").fetchone()[0]
         migrate(conn)
         assert conn.execute("SELECT 1 FROM rec_vibe_pending WHERE group_key='[\"artist\",\"saved\",null]'").fetchone() is None
         assert conn.execute('PRAGMA foreign_key_check').fetchone() is None
-        assert 'ROW_NUMBER() OVER' in conn.execute(
-            "SELECT sql FROM sqlite_schema WHERE name='served_vibe_fits'").fetchone()[0]
+        assert conn.execute("SELECT 1 FROM sqlite_schema WHERE type='view' AND name='served_vibe_fits'").fetchone() is not None
+        regular.validate(conn)

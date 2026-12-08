@@ -16,7 +16,7 @@ def source(store):
 def admission(store, *, blocking=True):
     """Serialize this domain across processes without holding the serving lock."""
     store = source(store)
-    with store._lock:
+    with getattr(store, '_evidence_state_lock', store._lock):
         if not hasattr(store, '_group_root_admission'):
             store._group_root_admission = threading.RLock()
             store._group_root_depth = threading.local()

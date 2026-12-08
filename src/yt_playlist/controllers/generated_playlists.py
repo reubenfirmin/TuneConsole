@@ -3,7 +3,6 @@ from contextlib import nullcontext
 import logging
 
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.library.playlist_writes import PlaylistAddUncertain
 from yt_playlist.util.navigation import playlist_url
 
@@ -12,10 +11,10 @@ logger = logging.getLogger(__name__)
 
 
 class GeneratedPlaylists:
-    def __init__(self, access, modes, *, create, now, measure, respond, enrich,
+    def __init__(self, access, *, create, now, measure, respond, enrich,
                  navigate, recipes=None, begin_intent=lambda: None, mix_playback=None,
                  playlist_launch=None, save_playlist=None):
-        self.access, self.modes = access, modes
+        self.access = access
         self.create_destination, self.now, self.measure = create, now, measure
         self.respond, self.enrich, self.navigate = respond, enrich, navigate
         self.recipes = recipes
@@ -83,17 +82,6 @@ class GeneratedPlaylists:
         if isinstance(recipe, dict):
             if recipe.get('model') == 'fresh' or recipe.get('lane') == 'fresh':
                 self.enrich(pid)
-            if recipe.get('mode_id') is not None:
-                try:
-                    self._log_pick(pid, int(recipe['mode_id']), recipe.get('ranker'))
-                except Exception:
-                    # A mode-pick logging failure must preserve the creation receipt.
-                    logger.warning('Mode-pick logging failed for playlist=%s mode_id=%s',
-                                   pid, recipe.get('mode_id'), exc_info=True)
-
-    @finalizer
-    def _log_pick(self, pid, mode_id, ranker):
-        self.modes.log_pick(pid, mode_id, self.now(), ranker=ranker)
 
     def saved_selection(self, pid, tracks, recipe):
         """Record the same save evidence for every ordinary recording playlist."""
@@ -122,8 +110,6 @@ class GeneratedPlaylists:
             tracks = selected
             if not tracks:
                 raise ActionInputError('mix_tracks_unavailable')
-        preview = recipe.get('version_policy') if isinstance(recipe, dict) else None
-        preview = preview if isinstance(preview, dict) else {}
         try:
             account_id, _ = self.access.resolve()
         except ActionInputError as exc:
@@ -132,8 +118,7 @@ class GeneratedPlaylists:
             account_id = (next((account.id for account in self.access.accounts.get_accounts()
                                 if account.is_master), None)
                           if exc.code == 'account_disconnected' else None)
-        pid = self.save_playlist(name, tracks, membership_revision=preview.get('membership_revision'),
-                                 recipe=recipe, account_id=account_id, now=self.now())
+        pid = self.save_playlist(name, tracks, recipe=recipe, account_id=account_id, now=self.now())
         result = self.saved_selection(pid, tracks, recipe)
         # The saved complete order is usable immediately. Playback admission
         # schedules its native mirror independently; no provider read belongs

@@ -4,14 +4,13 @@ import json
 from pathlib import Path
 
 from yt_playlist.util import genre_catalog
-from yt_playlist.core import fao
 
 _DATA = Path(__file__).parent.parent / 'data' / 'genre_families.json'
 
 
 @functools.lru_cache(maxsize=1)
 def load():
-    raw = json.loads(fao.read(_DATA).bytes)
+    raw = json.loads(_DATA.read_bytes())
     families = raw['families']
     adjacency = raw['adjacency']
     energy = raw.get('energy', {})

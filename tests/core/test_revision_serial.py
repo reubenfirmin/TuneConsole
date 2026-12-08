@@ -42,11 +42,11 @@ def test_snapshot_pins_and_memo_reuse_only_seek_consumed_dependencies(database, 
         assert not captures
         result = read(snapshot.store)
         result['value'] = 'caller mutation'
-        assert snapshot.publish(lambda: None)
+        assert snapshot.publish(lambda: None, validate_inputs=True)
     with database.read_snapshot() as snapshot:
         assert read(snapshot.store) == {'value': 'old'}
         database.settings.set_setting('unrelated-0', 'new')
-        assert snapshot.publish(lambda: None)
+        assert snapshot.publish(lambda: None, validate_inputs=True)
     assert len(calculations) == 1
     # An equal-serial memo hit needs no revision seek: it describes the same
     # pinned inputs. A later serial must still check the exact consumed key.
@@ -55,10 +55,10 @@ def test_snapshot_pins_and_memo_reuse_only_seek_consumed_dependencies(database, 
         assert len(calculations) == 1
         database.settings.set_setting('input', 'new')
         assert snapshot.store.settings.get_setting('input') == 'old'
-        assert not snapshot.publish(lambda: pytest.fail('published changed input'))
+        assert not snapshot.publish(lambda: pytest.fail('published changed input'), validate_inputs=True)
     with database.read_snapshot() as snapshot:
         assert read(snapshot.store) == {'value': 'new'}
-        assert snapshot.publish(lambda: None)
+        assert snapshot.publish(lambda: None, validate_inputs=True)
     assert len(calculations) == 2
     assert captures
 
@@ -78,7 +78,7 @@ def test_newer_memo_result_cannot_escape_into_older_pinned_reader(database):
         with database.read_snapshot() as newer:
             assert read(newer.store) == 'new'
         assert read(older.store) == 'old'
-        assert not older.publish(lambda: pytest.fail('published an old view'))
+        assert not older.publish(lambda: pytest.fail('published an old view'), validate_inputs=True)
     with database.read_snapshot() as current:
         assert read(current.store) == 'new'
     assert len(calls) == 3
@@ -143,7 +143,7 @@ def test_external_write_still_invalidates_memo_and_publication(file_backed_store
         assert snapshot.store.memoized_read('external', lambda: snapshot.store.settings.get_setting('input')) == 'old'
         with closing(sqlite3.connect(path)) as other, other:
             other.execute("UPDATE settings SET value='new' WHERE key='input'")
-        assert not snapshot.publish(lambda: pytest.fail('ignored external commit'))
+        assert not snapshot.publish(lambda: pytest.fail('ignored external commit'), validate_inputs=True)
     with store.read_snapshot() as snapshot:
         assert snapshot.store.memoized_read('external', lambda: snapshot.store.settings.get_setting('input')) == 'new'
 

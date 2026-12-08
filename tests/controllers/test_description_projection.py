@@ -7,7 +7,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from tests.providers.test_deepseek import ALBUM, TEXT, response
 from yt_playlist.controllers.album_descriptions import AlbumDescriptions
-from yt_playlist.controllers.description_access import DescriptionAccess
+from yt_playlist.providers.description_access import DescriptionAccess
 from yt_playlist.integrations.deepseek import description_response
 from yt_playlist.providers import deepseek
 from yt_playlist.rec.album_descriptions import admit

@@ -1,6 +1,7 @@
 """Start chosen audio first; save complete Home mixes on a worker."""
 import asyncio
 import json
+import threading
 import time
 from concurrent.futures import Future
 
@@ -10,10 +11,11 @@ from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.activity import activity_for
-from yt_playlist.library import playlist_generated
+from yt_playlist.core.worker_coordinator import INTERACTIVE
+from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.web.context import is_htmx, request_form
 from yt_playlist.core.music_api_contract import PlayMusic
-from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.web.first_song_playlist import create_provisional_playlist
 
 
@@ -27,6 +29,7 @@ def build(ctx):
     # The seed and the save are issued together. The save adopts the seed's
     # provisional playlist, so it waits (bounded) for that one create to settle.
     seeding = {}
+    provisional_lock = threading.Lock()
 
     @router.post('/home/generate/seed')
     async def generated_seed(request: Request):
@@ -43,16 +46,19 @@ def build(ctx):
 
         pending = None
         if launch_id:
-            while len(seeding) >= 16:
-                seeding.pop(next(iter(seeding)))
-            pending = seeding[launch_id] = Future()
+            with provisional_lock:
+                while len(seeding) >= 16:
+                    seeding.pop(next(iter(seeding)))
+                pending = seeding[launch_id] = Future()
 
         def resolve():
             try:
                 return resolve_entry()
             finally:
                 if pending is not None and not pending.done():
-                    pending.set_result(provisional.get(launch_id))
+                    with provisional_lock:
+                        created = provisional.get(launch_id)
+                    pending.set_result(created)
 
         def resolve_entry():
             with RequestRead(ctx.store).entered():
@@ -65,9 +71,10 @@ def build(ctx):
                     activity_for(ctx), ctx.store.playlists,
                     lambda: ctx.client_provider() or {}, title, entry['videoId'])
                 if created:
-                    while len(provisional) >= 16:
-                        provisional.pop(next(iter(provisional)))
-                    provisional[launch_id] = created
+                    with provisional_lock:
+                        while len(provisional) >= 16:
+                            provisional.pop(next(iter(provisional)))
+                        provisional[launch_id] = created
                     entry = {**entry, 'nativePlaylist': created['provider_id'], 'nativeIndex': 0}
             return entry
         try:
@@ -115,7 +122,7 @@ def build(ctx):
                 if receipt is not None:
                     receipt.done = True
 
-        future = activity_for(ctx).start_worker(run, worker='create generated playlist')
+        future = activity_for(ctx).start_worker(run, worker='create generated playlist', priority=INTERACTIVE)
         if receipt is not None:
             receipt.future = future
         return await asyncio.shield(asyncio.wrap_future(future))
@@ -153,12 +160,16 @@ def build(ctx):
                 ctx.logger.info('Mix save timing: local save=%.2fs', time.perf_counter() - began)
                 result.update(ytm=res.get("new_ytm"), pid=res["pid"], added=res["added"])
                 adopted = None
-                if res.get('pid') and (waiting := seeding.pop(form.get('launch_id') or '', None)):
+                launch_key = form.get('launch_id') or ''
+                with provisional_lock:
+                    waiting = seeding.pop(launch_key, None) if res.get('pid') else None
+                if waiting is not None:
                     try:
                         adopted = waiting.result(timeout=4)
                     except Exception:
                         adopted = None
-                    provisional.pop(form.get('launch_id') or '', None)
+                    with provisional_lock:
+                        provisional.pop(launch_key, None)
                 if res.get('pid') and adopted:
                     # The first song already plays from this provider playlist.
                     # Adopt it as this save's mirror; the ordinary pass appends
@@ -173,8 +184,15 @@ def build(ctx):
                     result['playback_queue'] = music_api(ctx).queue(PlayMusic(kind='playlist', id=res['pid']))
                 if result.get('playback_queue'):
                     first = result['playback_queue'][0]
-                    if first.get('source') == 'youtube' and form.get('seed_playback_id'):
-                        ctx.background_jobs.playback(res['pid'], first['videoId'], form['seed_playback_id'], intent)
+                    seed_playback_id = form.get('seed_playback_id')
+                    if first.get('source') == 'youtube' and seed_playback_id:
+                        # Provisional creation can exceed the browser's 1.5s race
+                        # window, so /play may have arrived after /home/generate.
+                        # Resolve the exact retained intent for this seed playback.
+                        requested = ctx.background_jobs.requested_playback(
+                            seed_playback_id, ctx.bridge.current_playback_intent())
+                        playback_intent = requested.intent if requested is not None else intent
+                        ctx.background_jobs.playback(res['pid'], first['videoId'], seed_playback_id, playback_intent)
                 if form.get('first_sounds') == '1' and res.get('added'):
                     try:
                         ctx.first_sounds.begin(res)
@@ -185,6 +203,7 @@ def build(ctx):
             except playlist_generated.TrackLengthLimitError as exc:
                 result.update(error=str(exc), track_length_limited=True)
             except ActionInputError as exc:
+                ctx.logger.warning('Mix Tape save rejected (%s): %s', exc.code, exc)
                 result['error'] = str(exc)
             except Exception:  # noqa: BLE001 - surface a friendly card, log the detail
                 ctx.logger.exception("generate playlist %r failed", name)

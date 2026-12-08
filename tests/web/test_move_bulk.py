@@ -225,8 +225,9 @@ def test_incomplete_delivery_keeps_source_and_explains_why(transfers, monkeypatc
         assert "Copy created. Source deletion needs review in Actions." in response.text
         assert "Copied 1 track." not in response.text
         assert waits == [0.5, 1.0]
-        # Three evidence retries, followed by the independent deletion guard.
-        assert reads == ['PL_NEW_0'] * 4
+        # Three evidence retries, followed by the independent deletion guard
+        # (which itself retries malformed readbacks up to three times).
+        assert reads == ['PL_NEW_0'] * (6 if failure == 'unreadable_destination' else 4)
     assert t.store.playlists.get_playlist(t.playlists[0]) is not None
     assert not t.src_client.deleted
     assert not t.refreshes

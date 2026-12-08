@@ -8,7 +8,7 @@ from tests.enrichment_support import seed_enrichment
 
 import numpy as np
 
-from yt_playlist.core import embeddings
+from yt_playlist.repos import embeddings
 from yt_playlist.rec import cluster_ranking
 from yt_playlist.util.matching import identity_key
 from tests.conftest import FakeClient

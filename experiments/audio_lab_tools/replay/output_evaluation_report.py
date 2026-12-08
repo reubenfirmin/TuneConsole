@@ -39,7 +39,8 @@ def verify_route(prediction, shared, specialists, *, compatible):
 def inference_audit(directory, run, profiles):
     """Verify specialist routing, retaining interpretation of older frozen runs."""
     from pytest import MonkeyPatch
-    from yt_playlist.core import audio_embedding, sample_files
+    from yt_playlist.core import audio_embedding
+    from yt_playlist.repos import sample_files
     from yt_playlist.rec import audio_vibe_prediction
     plan = json.loads((directory / 'plan.json').read_text())
     samples = {r['id']: r for r in json.loads((directory / 'samples.json').read_text())['rows']}

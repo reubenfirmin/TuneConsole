@@ -39,6 +39,6 @@ def test_epoch_tracks_raw_external_writes_and_rollback(file_backed_store):
 def test_restart_rejects_missing_ownership_trigger(file_backed_store):
     store = file_backed_store
     with store.conn:
-        store.conn.execute('DROP TRIGGER collection_recovery_changed_playlist_recipe_update')
-    with pytest.raises(MigrationError, match='collection_recovery_changed_playlist_recipe_update'):
+        store.conn.execute('DROP TRIGGER collection_recovery_changed_playlist_scopes_update')
+    with pytest.raises(MigrationError, match='collection_recovery_changed_playlist_scopes_update'):
         migrate(store.conn)

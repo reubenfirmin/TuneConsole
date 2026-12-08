@@ -52,11 +52,16 @@ confirmation/error handling. `playback-controller.js` owns playback commands, qu
 and handoff between browser audio and YouTube. `playback-status.js` reads extension
 telemetry. The dock, playback links, keyboard shortcuts and media keys use the controller.
 `song-actions.js` owns the shared song dialogs, metadata editing and genre lookup progress.
-Only library/table pages load `table-controls.js`; playlist and Move pages load
-`library-playlists.js`. Detail pages load `enrichment-panel.js`, and track surfaces
-load `track-tables.js` for suggestion staging, current-row highlighting and metadata
-refresh. `playlist-generation.js` loads only on Home and Road Trip. Each owner contains
-the implementation, with no shell forwarding wrappers or secondary playback poller.
+Only library/table pages load `table-controls.js`; playlist detail pages load
+`playlist-modals.js`, and playlist/Move pages load `library-playlists.js`.
+Detail pages load `enrichment-panel.js`, and track surfaces load `track-tables.js`
+for suggestion staging, current-row highlighting and metadata refresh.
+`playlist-generation.js` loads only on Home and Road Trip. Non-Home routes load
+the shared core shell bundle (`app-shell.js`) instead of individual shell tags;
+Home loads `home-shell.js` (which extends `app-shell.js`). Taste, Setup, and
+Story Reel own `taste-page.js`, `setup.js`, and `story-reel.js` instead of
+inline template scripts. Each owner contains the implementation, with no shell
+forwarding wrappers or secondary playback poller.
 Load feature factories before deferred Alpine. In-app navigation preserves the player;
 HTMX swaps fragments within their owning page. Use `htmx.swap`/`htmx.process` for injected
 controls so HTMX and Alpine initialize replacements. Alpine components close SSE connections,

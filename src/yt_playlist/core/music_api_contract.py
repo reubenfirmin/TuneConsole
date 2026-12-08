@@ -6,7 +6,7 @@ Local and cloud audio use the same recording, selection and presentation. Source
 fields describe playback storage; they must not create a
 separate recommendation path or confer a ranking or default-source preference.
 """
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -14,6 +14,13 @@ Scope = Literal['library', 'library_discovery']
 Source = Literal['all', 'local', 'youtube']
 Vibe = Literal['cruise', 'release', 'relax', 'uplift', 'energize', 'concentrate',
                'specialist_force', 'specialist_activation']
+
+AUDIO = {'bpm': 'bpm', 'danceability': 'danceability', 'loudness': 'loudness',
+         'dynamic_complexity': 'dynamic_complexity', 'instrumental': 'instrumental',
+         'mood_happy': 'mood_happy', 'mood_sad': 'mood_sad',
+         'mood_relaxed': 'mood_relaxed', 'mood_acoustic': 'mood_acoustic'}
+METRICS = {*AUDIO, *('vibe.' + v for v in get_args(Vibe)),
+           *('prediction.' + v for v in get_args(Vibe))}
 
 
 class Contract(BaseModel):

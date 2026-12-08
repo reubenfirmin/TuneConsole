@@ -22,8 +22,10 @@ GENERATED_COPY = (
 
 
 @pytest.fixture(autouse=True)
-def album_clients(monkeypatch):
+def album_clients(monkeypatch, request):
     """Own application shutdown before the route's database fixture closes."""
+    if 'store' in request.fixturenames:
+        request.getfixturevalue('store')
     from tests import test_album_web
     make_client = test_album_web._client
     with ExitStack() as clients:
@@ -461,7 +463,7 @@ def test_home_worker_serves_explicit_album_page_demand_outside_its_menu(route_st
     install_routes(monkeypatch, 'album')
     client, _, _ = _client(store)
     assert client.get('/album?browse=MPREb_x').status_code == 200
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
     client.app.state.ctx.work.command(playback_feedback.drain, store)
     assert store.rec_proposals.get_proposals('album_note_requests')['MPREb_x']['requested_until'] > 1
     old = {**ALBUM, 'browse_id': 'obsolete'}
@@ -500,7 +502,7 @@ def test_held_menu_poll_preserves_demand_after_preparation_changes(store):
                                           context={}, window=0)
     assert client.get('/home/album-notes', params={
         'browse': ALBUM['browse_id'], 'opportunity': opportunity}).status_code == 200
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
     client.app.state.ctx.work.command(playback_feedback.drain, store)
     store.album_notes.request([], 2, current_only=True)
     assert ALBUM['browse_id'] in store.rec_proposals.get_proposals('album_note_requests')

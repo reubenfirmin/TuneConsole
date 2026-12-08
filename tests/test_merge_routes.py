@@ -71,8 +71,6 @@ def test_merge_editor_renders_nway(store):
     c = _client(store, lambda: {iid: FakeClient()})
     body = c.get(f"/merge?ids={a},{b}").text
     assert "Where should the result go" in body and "One" in body and "Two" in body
-    # /dupe redirects into the same editor
-    assert c.get(f"/dupe/{a}/{b}").status_code == 200
 
 
 def test_merge_update_toggle_and_setall_persist(store):

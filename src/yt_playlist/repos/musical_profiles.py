@@ -14,7 +14,7 @@ from yt_playlist.core.metadata_file_contract import owner_key
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos import profile_file_references, profile_file_writes
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 MAX_MASKED_SOURCE_LINKS = 4096
 _PREPARED_LIBRARY = f'''WITH library AS ({RECORDINGS_SQL}), subjects AS MATERIALIZED (

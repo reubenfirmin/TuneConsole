@@ -162,7 +162,7 @@ def test_fresh_metadata_rejects_database_outside_experiment_workspace(tmp_path, 
 
 
 def private_payload_fixture(tmp_path, monkeypatch):
-    from yt_playlist.core import recommendation_outputs
+    from yt_playlist.repos import recommendation_outputs
     from yt_playlist.core.recommendation_files import RecommendationFiles
     work = tmp_path / 'campaigns'
     monkeypatch.setattr(replay_storage, 'WORK', work)
@@ -197,7 +197,7 @@ def private_payload_fixture(tmp_path, monkeypatch):
 
 
 def test_consumer_payload_copy_survives_original_collection_and_enforces_read_boundary(tmp_path, monkeypatch):
-    from yt_playlist.core import recommendation_outputs
+    from yt_playlist.repos import recommendation_outputs
     database, campaign = private_payload_fixture(tmp_path, monkeypatch)
     with sqlite3.connect(database) as conn:
         before = replay_storage.owned_rows(conn)

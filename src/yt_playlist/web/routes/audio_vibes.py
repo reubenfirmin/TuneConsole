@@ -8,6 +8,7 @@ from anyio import CapacityLimiter, fail_after, to_thread
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from starlette.requests import ClientDisconnect
 
 from yt_playlist.core.features import audio_vibes_enabled
 from yt_playlist.core.activity import WorkBudgetExceeded, activity_for, work_budget
@@ -27,17 +28,6 @@ Vibe = Literal['relax', 'concentrate', 'cruise', 'energize', 'uplift', 'release'
 
 class Metadata(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-
-
-class Trait(Metadata):
-    score: Number
-    per_patch: Annotated[list[Number], Field(min_length=1, max_length=8)]
-
-    @model_validator(mode='after')
-    def mean_matches(self):
-        if not math.isclose(self.score, sum(self.per_patch) / len(self.per_patch), abs_tol=.0001):
-            raise ValueError('Trait mean must match its patches')
-        return self
 
 
 Scalar = Annotated[float, Field(allow_inf_nan=False, ge=-1e12, le=1e12)]
@@ -115,27 +105,15 @@ class Sample(Metadata):
     audio_transferred_to_app: Literal[False]
     analysed_seconds: Annotated[float, Field(ge=8, le=10, allow_inf_nan=False)]
     audio_attributes: AudioAttributes | None = None
-    embedding: Embedding | None = None
+    embedding: Embedding
     tags: Annotated[dict[Tag, Score], Field(min_length=50, max_length=50)]
-    traits: Annotated[dict[Tag, Trait], Field(min_length=6, max_length=6)] | None = None
     model: Annotated[str, Field(min_length=1, max_length=128)]
     model_version: Annotated[str, Field(min_length=1, max_length=64)]
-    mood_versions: Annotated[dict[Tag, Annotated[str, Field(max_length=64)]], Field(max_length=5)] | None = None
     artifact_hashes: Annotated[dict[Annotated[str, Field(max_length=160)],
                                    Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]], Field(max_length=50)]
 
     @model_validator(mode='after')
     def check_capture(self):
-        if self.traits is not None and self.mood_versions is not None:
-            if set(self.traits) != {'relaxed', 'aggressive', 'happy', 'sad', 'arousal', 'valence'}:
-                raise ValueError('Expected the six native mood outputs')
-            for name in ('relaxed', 'aggressive', 'happy', 'sad'):
-                if any(not 0 <= number <= 1 for number in self.traits[name].per_patch):
-                    raise ValueError('Invalid binary mood output')
-            if set(self.mood_versions) != {'relaxed', 'aggressive', 'happy', 'sad', 'deam'}:
-                raise ValueError('Expected provenance for all five mood models')
-        elif self.model_fields_set & {'traits', 'mood_versions'} or self.embedding is None:
-            raise ValueError('Expected a frozen embedding or the complete legacy mood outputs')
         if self.capture_reason == 'scheduled' and abs(self.position_seconds - self.target_seconds) > 5:
             raise ValueError('Excerpt missed its scheduled position')
         if self.capture_reason == 'catch_up' and self.position_seconds < self.target_seconds:
@@ -147,12 +125,10 @@ class Sample(Metadata):
             raise ValueError('Invalid scheduled sampling point')
         if self.duration_seconds is not None and self.position_seconds + 10 > self.duration_seconds + .5:
             raise ValueError('Excerpt does not fit within this song')
-        if self.embedding is not None:
-            audio_embedding.signature(self.model_dump())
-            seconds = ((self.embedding.patches * 187 - 1) * 256 + 512) / 16000
-            if (not math.isclose(self.analysed_seconds, seconds, abs_tol=.0001)
-                    or any(len(trait.per_patch) != self.embedding.patches for trait in (self.traits or {}).values())):
-                raise ValueError('Embedding coverage must match the captured prediction patches')
+        audio_embedding.signature(self.model_dump())
+        seconds = ((self.embedding.patches * 187 - 1) * 256 + 512) / 16000
+        if not math.isclose(self.analysed_seconds, seconds, abs_tol=.0001):
+            raise ValueError('Embedding coverage must match the captured prediction patches')
         return self
 
 
@@ -218,20 +194,16 @@ def require_enabled():
 
 async def parse(request, schema):
     body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > 65536:
-            raise HTTPException(413, 'Vibe metadata exceeded its limit')
+    try:
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 65536:
+                raise HTTPException(413, 'Vibe metadata exceeded its limit')
+    except ClientDisconnect:
+        raise HTTPException(499, 'Client disconnected') from None
     try:
         # JSON mode accepts UUID strings while strict mode rejects coerced numbers.
-        value = schema.model_validate_json(bytes(body)).model_dump(mode='json')
-        # Preserve sample content addresses across retries by omitting fields
-        # outside the capture's format, including embeddings in older payloads.
-        if schema is Sample:
-            for field in ('embedding', 'traits', 'mood_versions'):
-                if value[field] is None:
-                    value.pop(field)
-        return value
+        return schema.model_validate_json(bytes(body)).model_dump(mode='json')
     except (ValidationError, ValueError):
         raise HTTPException(422, 'Invalid vibe metadata') from None
 
@@ -255,11 +227,12 @@ def build(ctx):
         with ctx.store.read_view(pinned=True) as reader:
             return Ctx.audio_capture(ctx, choices=choices, reader=reader).state(run_id, video_id)
 
-    def persist_audio(command, *args):
-        # Admission survives HTTP cancellation through Activity.to_thread. Keep
-        # publication, response reads/prediction and encoding in the same worker.
+    def persist_audio(action, *args):
+        # Admission survives HTTP cancellation through Activity.to_thread. Build
+        # the capture controller on the worker thread after RequestRead is
+        # released so publication never binds a pooled reader's connection lock.
         try:
-            result = command(*args)
+            result = getattr(Ctx.audio_capture(ctx, choices=choices), action)(*args)
         except ValueError as error:
             raise HTTPException(409, str(error)) from None
         return JSONResponse(result)
@@ -267,7 +240,7 @@ def build(ctx):
     @router.post('/audio-vibes/runs')
     async def started(request: Request):
         value = await parse(request, Playback)
-        return await activity_for(ctx).to_thread(persist_audio, Ctx.audio_capture(ctx, choices=choices).started, value)
+        return await activity_for(ctx).to_thread(persist_audio, 'started', value)
 
     @router.get('/audio-vibes/runs/{run_id}')
     async def run(run_id: str, video_id: Annotated[str | None, Query(min_length=1, max_length=128)] = None):
@@ -287,13 +260,13 @@ def build(ctx):
     @router.post('/audio-vibes/samples')
     async def sample(request: Request):
         value = await parse(request, Sample)
-        return await activity_for(ctx).to_thread(persist_audio, Ctx.audio_capture(ctx, choices=choices).sample, value)
+        return await activity_for(ctx).to_thread(persist_audio, 'sample', value)
 
     @router.post('/audio-vibes/feedback')
     async def feedback(request: Request):
         require_enabled()
         value = await parse(request, Feedback)
-        return await activity_for(ctx).to_thread(persist_audio, Ctx.audio_capture(ctx, choices=choices).feedback,
+        return await activity_for(ctx).to_thread(persist_audio, 'feedback',
             value['run_id'], value['sample_ids'], value['vibes'], value['taxonomy_version'])
 
     @router.post('/audio-vibes/failures')

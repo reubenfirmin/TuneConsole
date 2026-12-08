@@ -3,28 +3,22 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
 
 from .evidence_ledger import canonical
 from .description_paths import record_id, record_path
-from yt_playlist.core import fao
-from yt_playlist.repos.connection import database_filename
+from yt_playlist.core import fao, file_paths
 
 FORMAT = 'album-description-1'
 MAX_BYTES = 256 * 1024
 
 
 def directory(conn, memory_key=None):
-    path = database_filename(conn)
-    memory_key = memory_key or getattr(conn, '_policy_memory_key', f'{os.getpid()}-{id(conn)}')
-    return root_for_database(path, memory_key)
+    key = memory_key or getattr(conn, '_policy_memory_key', f'{os.getpid()}-{id(conn)}')
+    return file_paths.directory(conn, 'descriptions', memory_key=key)
 
 
 def root_for_database(path, memory_key):
-    if path:
-        database = Path(path).resolve()
-        return database.with_name(database.name + '.descriptions')
-    return Path(tempfile.gettempdir()) / 'tuneconsole-descriptions' / memory_key
+    return file_paths.root_for_database(path, memory_key, 'descriptions')
 
 
 def document(raw):
@@ -37,14 +31,6 @@ def document(raw):
     if len(encoded) > MAX_BYTES:
         raise ValueError('Album description result exceeds its file byte budget')
     return encoded
-
-
-def publish(root, raw, *, age=None):
-    encoded = document(raw)
-    digest = hashlib.sha256(encoded).hexdigest()
-    path = Path(root) / digest[:2] / (digest + '.json')
-    fao.write(path, fao.Content(encoded, metadata=age, max_bytes=MAX_BYTES))
-    return str(path), digest, len(encoded)
 
 
 def _existing(path, *, with_age=False, digest=None):

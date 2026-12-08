@@ -7,7 +7,7 @@ from .. import destination_schema
 from . import takeout_artist_origins
 from . import retire_policy_archive_indexes
 from ..schema_contract import MigrationError
-from ..schema_inspection import reuse_objects, reuse_tables
+from yt_playlist.repos.schema_inspection import reuse_objects, reuse_tables
 from . import album_description_attempts, enrichment_run_history, home_menu_retirement
 from . import device_listening_storage, device_rating_storage, mix_recording_index, mixed_playlist_storage
 from . import rebuild_history, recording_neighbor_edges, recording_relationship_storage
@@ -42,6 +42,9 @@ from . import source_metadata_checked
 from . import compact_metadata_and_relationship_history
 from . import query_index_cleanup
 from . import metadata_delivery_view_cleanup
+from . import action_history_retention
+from . import consolidate_schema_triggers, optimize_schema_views, drop_dead_schema_columns
+from . import repair_compaction_file_paths, retire_legacy_modes_and_mood_events, simplify_recommendation_publication, slow_sql_indexes
 from . import retire_archive_evidence_view, retire_archive_publications, retire_generic_proposals, retire_group_evidence_views, source_pin_retirement
 from .runner import Context, RELEASE_VERSION, _release_changes, release_version, validate_version
 
@@ -163,6 +166,30 @@ POST_RELEASE_CHANGES = (
     Change(291, metadata_delivery_view_cleanup.NAME,
            metadata_delivery_view_cleanup.install,
            metadata_delivery_view_cleanup.validate),
+    Change(292, action_history_retention.NAME,
+           action_history_retention.install,
+           action_history_retention.validate),
+    Change(293, consolidate_schema_triggers.NAME,
+           consolidate_schema_triggers.install,
+           consolidate_schema_triggers.validate),
+    Change(294, optimize_schema_views.NAME,
+           optimize_schema_views.install,
+           optimize_schema_views.validate),
+    Change(295, drop_dead_schema_columns.NAME,
+           drop_dead_schema_columns.install,
+           drop_dead_schema_columns.validate),
+    Change(296, repair_compaction_file_paths.NAME,
+           repair_compaction_file_paths.install,
+           repair_compaction_file_paths.validate),
+    Change(297, slow_sql_indexes.NAME,
+           slow_sql_indexes.install,
+           slow_sql_indexes.validate),
+    Change(298, simplify_recommendation_publication.NAME,
+           simplify_recommendation_publication.install,
+           simplify_recommendation_publication.validate),
+    Change(299, retire_legacy_modes_and_mood_events.NAME,
+           retire_legacy_modes_and_mood_events.install,
+           retire_legacy_modes_and_mood_events.validate),
 )
 
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES
@@ -196,6 +223,8 @@ def migrate(conn, *, clock=time.time, prepare_change=None):
                 if applied < destination_schema.RELEASE_CHANGE:
                     raise MigrationError('This database predates the v0.1.21 schema baseline')
                 conn.rollback()
+                from ..db_revisions import Revisions
+                Revisions.unbind(conn)
 
                 change = CHANGES[applied]
                 now = clock()
@@ -204,7 +233,12 @@ def migrate(conn, *, clock=time.time, prepare_change=None):
                 # formerly held foreign keys. SQLite requires FK enforcement
                 # to be disabled before this transaction, then checked before
                 # commit by the migration itself.
-                retire_evidence = change.name in (retire_metadata_evidence.NAME, vibe_version_removal.NAME)
+                retire_evidence = change.name in (
+                    retire_metadata_evidence.NAME,
+                    vibe_version_removal.NAME,
+                    simplify_recommendation_publication.NAME,
+                    retire_legacy_modes_and_mood_events.NAME,
+                )
                 if retire_evidence:
                     conn.execute('PRAGMA foreign_keys=OFF')
                 conn.execute('BEGIN IMMEDIATE')

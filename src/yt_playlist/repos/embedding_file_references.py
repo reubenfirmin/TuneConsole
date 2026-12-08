@@ -2,20 +2,14 @@
 import sqlite3
 
 from yt_playlist.repos import artist_catalog as artists
+from yt_playlist.core.embedding_policy import SPACES, descriptor, relation
 from yt_playlist.core.schema_contract import tokens
-from yt_playlist.core.schema_inspection import definitions
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.repos.schema_inspection import definitions
+from yt_playlist.core.sql import in_placeholders
 
 
 def available(conn):
     return conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='recording_embedding_files'").fetchone() is not None
-
-
-def relation(kind):
-    """Return the fixed SQL table name for an embedding subject kind."""
-    if kind not in ('recording', 'artist'):
-        raise ValueError('Invalid embedding kind')
-    return f'{kind}_embedding_files'
 
 
 def selected_documents(conn):
@@ -36,25 +30,6 @@ def publish_prepared(conn, kind, space, version, rows):
     conn.executemany(f'INSERT INTO {kind}_embedding_files({columns}) VALUES (?,?,?,?,?,?,?,?,?) '
         f'ON CONFLICT({kind}_id,space,model_version) DO UPDATE SET publication=excluded.publication,'
         'position=excluded.position,built_at=excluded.built_at,file_id=excluded.file_id', values)
-
-
-# These names are the fitter's existing message fields, not SQL identifiers.
-SPACES = {
-    'rec_vectors': ('recording', 'collaborative'),
-    'rec_content_vectors': ('recording', 'content_library'),
-    'rec_discovered_content_vectors': ('recording', 'content_discovery'),
-    'rec_artist_vectors': ('artist', 'collaborative'),
-    'rec_artist_content_vectors': ('artist', 'content'),
-}
-
-
-def descriptor(name):
-    try:
-        kind, space = SPACES[name]
-    except KeyError:
-        raise ValueError('Invalid training model table') from None
-    table = relation(kind)
-    return kind, space, table, f'{kind}_id'
 
 
 def head(conn, name):

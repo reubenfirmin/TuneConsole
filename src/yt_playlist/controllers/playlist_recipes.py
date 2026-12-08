@@ -12,6 +12,7 @@ class PlaylistRecipes:
     def __init__(self, repository, files, guard):
         self.repository, self.files, self.guard = repository, files, guard
 
+    @finalizer
     def set_recipe(self, scope, recipe, now=None):
         with self.guard(), self.files.retained():
             facets = policy.facets(recipe)
@@ -36,6 +37,7 @@ class PlaylistRecipes:
             policy.project(value, header, facts['facets'])
             return append_work.project(value, facts['appends'])
 
+    @finalizer
     def set_cluster_canvas(self, scope, state, now=None):
         with self.guard(), self.files.retained():
             if state is not None and not isinstance(state, str):
@@ -70,6 +72,7 @@ class PlaylistRecipes:
     def get_recipe_created_ats(self):
         return self.repository.get_recipe_created_ats()
 
+    @finalizer
     def rekey_recordings(self, keymap):
         with self.guard():
             self._rekey_recordings(keymap)

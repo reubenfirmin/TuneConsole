@@ -8,7 +8,7 @@ import random
 import statistics
 import time
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import group_fission, group_graph, group_grooming, group_neighbors, group_similarity
 from yt_playlist.repos import group_neighbor_inputs
 

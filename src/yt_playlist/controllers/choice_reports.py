@@ -34,16 +34,14 @@ class ChoiceReports:
             timezone=self.timezone(), calendars=self.calendars(), playback_episodes=self.playback_episodes,
             listener_support=listener_support, mix_descriptor=self.mix_descriptor, heart_recordings=recordings)
         with self.learners() as (commands, head):
-            bandit = commands.legacy(admitted, eligible, now)
             group_bandit = commands.groups(admitted, eligible, now, head) if head else None
-        report['bandit'] = bandit
         if refresh is not None:
             deadlines = [now + 900]
             deadlines.extend(row[field] for row in offers + responses
                 for field in ('at', 'observed_at') if row[field] > now)
-            deadlines.extend(state['expires_at'] for state in (bandit, group_bandit)
-                if state and state.get('expires_at') is not None and state['expires_at'] > now)
+            if group_bandit and group_bandit.get('expires_at') is not None and group_bandit['expires_at'] > now:
+                deadlines.append(group_bandit['expires_at'])
             report['refresh'] = {**refresh, 'next_at': min(deadlines)}
-        self.publish(report, projection, now, bandit=bandit, group_bandit=group_bandit,
+        self.publish(report, projection, now, group_bandit=group_bandit,
                      listener_support=listener_support)
         return report

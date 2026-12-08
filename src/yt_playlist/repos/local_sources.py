@@ -10,11 +10,11 @@ from yt_playlist.core.local_source_policy import (
 )
 from yt_playlist.repos import album_memberships, album_tracklists, rating_observations, track_sources, worker_settings
 from yt_playlist.repos import recommendation_invalidation
-from yt_playlist.providers.musicbrainz import WORK_MATCHER_VERSION
+from yt_playlist.util.musicbrainz_ids import WORK_MATCHER_VERSION
 from yt_playlist.repos.recording_relationships import (
     musicbrainz_targets_for_sources, offer_musicbrainz_composition, youtube_link_unlinked,
 )
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 CONFIG_KEY = 'local_music'
 ORIGIN = 'local_music'
 
@@ -77,29 +77,45 @@ def registered_sources(conn, identities=None):
     ''', params)}
 
 
-def publish_albums(conn, snapshot, now):
+def _album_key(row):
+    display = display_metadata(row)
+    title, artist = display['album'], display['artist']
+    if not title:
+        return None
+    return 'local-' + uuid5(NAMESPACE_URL,
+        f'tuneconsole:local-album:{(artist.casefold(), title.casefold())}').hex
+
+
+def publish_albums(conn, snapshot, now, *, only_keys=None):
     """Publish tagged file groups as ordinary albums of recording occurrences.
 
     A tag group that is fully covered by an existing YouTube release shares that
     release. Otherwise it has an album row in the same catalog, with a local
     provider key only for stable lookup. Playback always uses its recording IDs.
     """
-    sources = registered_sources(conn)
+    scoped = set(only_keys) if only_keys is not None else None
     groups = {}
+    needed_identities = set() if scoped is not None else None
+    candidate_rows = []
     for collection in ('missing_files', 'files'):
         for identity, row in snapshot.get(collection, {}).items():
             if row['root'] not in snapshot.get('folders', {}):
                 continue
-            display = display_metadata(row)
-            title, artist = display['album'], display['artist']
-            source = sources.get(identity)
-            if not title or source is None:
+            key = _album_key(row)
+            if key is None or (scoped is not None and key not in scoped):
                 continue
-            key = 'local-' + uuid5(NAMESPACE_URL,
-                f'tuneconsole:local-album:{(artist.casefold(), title.casefold())}').hex
-            group = groups.setdefault(key, {'title': title, 'artist': artist,
-                                            'year': display['year'] or source['mb_year'], 'entries': []})
-            group['entries'].append(source)
+            candidate_rows.append((identity, row, key))
+            if needed_identities is not None:
+                needed_identities.add(identity)
+    sources = registered_sources(conn, needed_identities) if (scoped is None or needed_identities) else {}
+    for identity, row, key in candidate_rows:
+        source = sources.get(identity)
+        if source is None:
+            continue
+        display = display_metadata(row)
+        group = groups.setdefault(key, {'title': display['album'], 'artist': display['artist'],
+                                        'year': display['year'] or source['mb_year'], 'entries': []})
+        group['entries'].append(source)
 
     active = set(groups)
     youtube_albums = {row[0] for row in conn.execute(
@@ -201,17 +217,32 @@ def publish_albums(conn, snapshot, now):
         album_tracklists.collect(conn, provider='local', provider_id=key)
 
     stale_albums = [(aid,) for provider_id, aid in local_by_key.items()
-                    if provider_id not in active and aid not in youtube_albums]
+                    if (scoped is None or provider_id in scoped)
+                    and provider_id not in active and aid not in youtube_albums]
     if stale_albums:
         conn.executemany('UPDATE albums SET current_tracklist_id=NULL WHERE id=?', stale_albums)
-    desired = {(local_by_key[key], source['id']) for key, group in groups.items()
-               if key in local_by_key and local_by_key[key] in youtube_albums
-               for source in group['entries']}
-    stale_observations = [
-        (row['album_id'], row['entry_id'])
-        for row in conn.execute("SELECT album_id,entry_id FROM album_item_observations WHERE provider='local'")
-        if (row['album_id'], row['entry_id']) not in desired
-    ]
+    if scoped is None:
+        desired = {(local_by_key[key], source['id']) for key, group in groups.items()
+                   if key in local_by_key and local_by_key[key] in youtube_albums
+                   for source in group['entries']}
+        stale_observations = [
+            (row['album_id'], row['entry_id'])
+            for row in conn.execute("SELECT album_id,entry_id FROM album_item_observations WHERE provider='local'")
+            if (row['album_id'], row['entry_id']) not in desired
+        ]
+    else:
+        touched_yt_albums = {local_by_key[key] for key in scoped
+                             if key in local_by_key and local_by_key[key] in youtube_albums}
+        touched_entries = {source['id'] for source in sources.values()}
+        stale_observations = []
+        if touched_yt_albums or touched_entries:
+            desired = {(local_by_key[key], source['id']) for key, group in groups.items()
+                       if key in local_by_key and local_by_key[key] in youtube_albums
+                       for source in group['entries']}
+            for row in conn.execute("SELECT album_id,entry_id FROM album_item_observations WHERE provider='local'"):
+                pair = (row['album_id'], row['entry_id'])
+                if (pair[0] in touched_yt_albums or pair[1] in touched_entries) and pair not in desired:
+                    stale_observations.append(pair)
     if stale_observations:
         conn.executemany(
             "DELETE FROM album_item_observations WHERE album_id=? AND entry_id=? AND provider='local'",
@@ -247,6 +278,8 @@ def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
     origins_changed = set()
     source_targets = {}
     changed = False
+    albums_changed = False
+    affected_album_keys = set() if previous is not None else None
     availability_updates = []
     artwork_retries = []
     entries_to_save = []
@@ -324,6 +357,22 @@ def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
             credits.append((entry, artist, (match or {}).get('artist_credit') or [{'name': artist}],
                             'musicbrainz' if match else 'local-file'))
         changed |= bool(updated.rowcount or source is None or source['library_origin'] is None)
+        album_field_changed = (
+            source is None or source['library_origin'] is None
+            or source['recording_id'] != recording
+            or source['title'] != display['title']
+            or source['artist'] != display['artist']
+            or source['album'] != (display['album'] or None)
+            or source['mb_year'] != (display['year'] or None)
+        )
+        if album_field_changed:
+            albums_changed = True
+            if affected_album_keys is not None:
+                if (after_key := _album_key(row)) is not None:
+                    affected_album_keys.add(after_key)
+                prev_entry = before.get(identity)
+                if prev_entry is not None and (before_key := _album_key(prev_entry[0])) is not None:
+                    affected_album_keys.add(before_key)
 
     if availability_updates:
         cur = conn.executemany(
@@ -371,9 +420,12 @@ def publish(conn, snapshot, now, *, finish_scan=False, previous=None):
                 local = _stored_file(identity, row, present=False)
                 conn.execute('UPDATE track_sources SET ' + ','.join(column + '=?' for column in local) +
                              ' WHERE id=?', (*local.values(), source['id']))
-    if changed or inactive or not conn.execute(
-            "SELECT 1 FROM album_provider_ids WHERE provider='local' LIMIT 1").fetchone():
+    has_local_albums = conn.execute(
+        "SELECT 1 FROM album_provider_ids WHERE provider='local' LIMIT 1").fetchone() is not None
+    if inactive or not has_local_albums:
         publish_albums(conn, snapshot, now)
+    elif albums_changed:
+        publish_albums(conn, snapshot, now, only_keys=affected_album_keys)
     worker_settings.save(conn, CONFIG_KEY, json.dumps({key: value for key, value in snapshot.items()
                                                      if key not in ('files', 'missing_files')}))
     if finish_scan:

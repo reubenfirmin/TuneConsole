@@ -2,7 +2,7 @@
 from contextlib import ExitStack
 import json
 
-from yt_playlist.core import recommendation_setting_outputs as outputs
+from yt_playlist.repos import recommendation_setting_outputs as outputs
 from yt_playlist.core import entity_names
 from yt_playlist.repos import spotify_job_state
 from yt_playlist.repos import taste_control_state
@@ -142,12 +142,12 @@ class Settings:
     def spotify_import_status(self):
         return self.repository.import_job_status()
 
-    @finalizer
     def save_spotify_import_job(self, job):
         job = entity_names.account_document(job)
         prepared = self._prepare_job(job)
         with self.recovery.retained():
-            return self.repository.save_spotify_import_job(prepared, self._publish_job(prepared))
+            reference = self._publish_job(prepared)
+            return finalize(self.repository.save_spotify_import_job, prepared, reference)
 
     def _prepare_job(self, job):
         account = job.get('account_id') if isinstance(job, dict) else None

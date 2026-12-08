@@ -9,7 +9,7 @@ from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos import metadata_file_writes
 from yt_playlist.core.enrichment_contract import FIELD_COLUMN
 from yt_playlist.repos.catalog_query import enrichment_recordings_sql
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 _ALLOWED_RESOLUTION_COLUMNS = frozenset(spec[0] for spec in FIELD_COLUMN.values())
 

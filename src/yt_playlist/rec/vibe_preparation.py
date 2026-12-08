@@ -32,7 +32,7 @@ def step(store, batch=32):
 
 def measured(inputs, sources, overrides, *, prediction=None):
     if prediction is None and inputs['samples']:
-        from yt_playlist.library.vibe_composition import prediction as compose
+        from yt_playlist.composition.vibe_composition import prediction as compose
         prediction = compose().capture()
     return measured_values(inputs, sources, overrides, prediction=prediction)
 
@@ -47,5 +47,5 @@ def recordings(reader, rows, musical, *, source_inputs=None):
 
 
 def recording_steps(reader, rows, musical, *, source_inputs=None):
-    from yt_playlist.library.vibe_composition import recording_preparation
+    from yt_playlist.composition.vibe_composition import recording_preparation
     return (yield from recording_preparation(reader).steps(rows, musical, source_inputs=source_inputs))

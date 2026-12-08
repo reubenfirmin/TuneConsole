@@ -8,7 +8,7 @@ from tests.recommendation_support import publish_bundles, seed_library_favorites
 from tests.store_fixture_support import initialize_consumer
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.bundle_plan import ITEM_FIELDS
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import home_cards, home_prepared, taste_analysis
 
 

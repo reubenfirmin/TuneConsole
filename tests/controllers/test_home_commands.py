@@ -190,10 +190,10 @@ def test_complete_home_query_captures_page_then_presenter_renders_supplied_model
 def test_clicked_pool_plan_releases_capture_before_publishing():
     from yt_playlist.controllers.pool_preparation import LibraryPoolPreparation
     events = []
-    recommendations = Mock(spec_set=['prepare_clicked_pool', 'claim',
+    recommendations = Mock(spec_set=['prepare_clicked_pool', 'build',
                                      'remember_clicked_pool_parameters', 'stage', 'publish'])
     recommendations.prepare_clicked_pool.return_value = 'plan'
-    recommendations.claim.return_value = SimpleNamespace(generation_id='generation')
+    recommendations.build.return_value = nullcontext(SimpleNamespace(generation_id='generation'))
     capture = SimpleNamespace(calculate=lambda now, parameters: [{'key': 'exact'}],
         recommendations=recommendations, serial=lambda: 42,
         release=lambda: events.append('release'), publish=lambda work, **kw: work())

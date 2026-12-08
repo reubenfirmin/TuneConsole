@@ -153,13 +153,10 @@ def _check_profile_expansion(value, profiles, limit, original_profiles=None, pre
     visit(value)
 
 
-def encode(value, *, group_pools=False, shared_profiles=True):
+def encode(value, *, group_pools=False):
     encoded = json.dumps(value, separators=(',', ':'))
     if len(encoded) < MIN_BYTES:
         return encoded
-    if not shared_profiles:
-        compact = json.dumps({MARKER: LEGACY_FORMAT, 'json': _pack(encoded)}, separators=(',', ':'))
-        return compact if len(compact.encode()) < len(encoded.encode()) else encoded
     profiles, positions = [], {}
     body = _share_profiles(value, profiles, positions)
     envelope = {MARKER: FORMAT}

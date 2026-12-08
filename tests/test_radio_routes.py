@@ -6,7 +6,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from yt_playlist.library.worker_composition import collection_commands
+from yt_playlist.composition.worker_composition import collection_commands
 from yt_playlist.rec import choice_evidence, recurring_choice_fit, recurring_choices
 from yt_playlist.web.radio_session import PlaylistRadio
 from yt_playlist.web.routes import radio_session as radio_routes
@@ -99,7 +99,7 @@ def test_routes_use_independent_playlist_session(route_poc):
 
 @pytest.mark.parametrize('previous_release', [False, True])
 def test_radio_starter_choices_keep_separate_offers_across_restart(route_poc, monkeypatch, previous_release):
-    from yt_playlist.core.playback_feedback import drain
+    from yt_playlist.composition.playback_feedback import drain
 
     controller, _, frames, _, pool = route_poc
     ctx, store = controller.ctx, controller.ctx.store

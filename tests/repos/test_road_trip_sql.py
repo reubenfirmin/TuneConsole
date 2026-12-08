@@ -3,7 +3,7 @@ import sqlite3
 import pytest
 
 from yt_playlist.core import collection_recovery
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def recipe(store):

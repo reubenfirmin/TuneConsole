@@ -3,7 +3,6 @@ from contextlib import ExitStack, contextmanager
 import json
 import logging
 
-from yt_playlist.core import vibe_provenance
 from yt_playlist.repos import recording_library
 from yt_playlist.repos import audio_vibe_inputs
 from yt_playlist.repos import acousticbrainz_projection, vibe_model_queries
@@ -16,7 +15,7 @@ from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronize
 from yt_playlist.repos.recommendation_invalidation import queue_refresh
 from yt_playlist.repos import acousticbrainz_vibes, provenance_file_writes
 from yt_playlist.repos import vibe_score_labels
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 log = logging.getLogger(__name__)
 ORIGINALS = '*originals'
@@ -26,6 +25,7 @@ ACOUSTICBRAINZ = '*acousticbrainz'
 JOINT_ARTIST = '@joint-artist:'
 RECORDING_ARTIST = '@recording-artist:'
 CAPTURE_RUN_PAGE = 16
+_UNSET = object()
 
 
 class VibePredictionsRepo(Repo):
@@ -33,38 +33,48 @@ class VibePredictionsRepo(Repo):
     def publication_facts(self, keys, requests, originals, artists):
         if not getattr(self._store, '_read_only', False):
             raise RuntimeError('Vibe preparation requires a guarded private snapshot')
+        ids = {}
         with keyed_reads(self._store, 'recordings', keys):
-            qs = in_placeholders(keys)
-            ids = dict(self.conn.execute(f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({qs})', keys))
+            for batch in chunked(keys):
+                qs = in_placeholders(batch)
+                ids.update(self.conn.execute(
+                    f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({qs})', batch))
         previous, estimates = {}, {}
-        marks = in_placeholders(ids)
+        id_values = list(ids.values())
         labeled = vibe_score_labels.available(self.conn)
         label = (', (v.inputs_version_id IS NOT NULL OR m.model_version_id IS NOT NULL '
                  'OR p.policy_version_id IS NOT NULL) AS retired_label' if labeled else '')
         joins = (' LEFT JOIN measurements m ON m.id=v.measurement_id '
                  'LEFT JOIN predictions p ON p.id=v.prediction_id ' if labeled else '')
-        for row in self.conn.execute(
-                f'SELECT v.*{label} FROM recording_vibes v {joins}'
-                f'WHERE v.recording_id IN ({marks})', list(ids.values())):
-            previous.setdefault(row['recording_id'], {})[row['vibe']] = dict(row)
-        with keyed_reads(self._store, 'rec_musical_links', ids.values()), \
+        for batch in chunked(id_values):
+            marks = in_placeholders(batch)
+            for row in self.conn.execute(
+                    f'SELECT v.*{label} FROM recording_vibes v {joins}'
+                    f'WHERE v.recording_id IN ({marks})', batch):
+                previous.setdefault(row['recording_id'], {})[row['vibe']] = dict(row)
+        classifier_inputs = {}
+        with keyed_reads(self._store, 'rec_musical_links', id_values), \
                 keyed_reads(self._store, 'recordings', ids):
-            classifier_inputs = {rid: (source, mbid, values) for rid, source, mbid, values in self.conn.execute(
-                f'SELECT * FROM ({LINKED_CLASSIFIERS}) WHERE recording_id IN ({marks})', list(ids.values()))}
-            for rid, value in self.conn.execute(
-                    f'SELECT id,acousticbrainz_estimates FROM recordings WHERE id IN ({marks}) '
-                    f'AND {acousticbrainz_projection.PRESENT}', list(ids.values())):
-                estimates[rid] = json.loads(value)
+            for batch in chunked(id_values):
+                marks = in_placeholders(batch)
+                for rid, source, mbid, values in self.conn.execute(
+                        f'SELECT * FROM ({LINKED_CLASSIFIERS}) WHERE recording_id IN ({marks})', batch):
+                    classifier_inputs[rid] = (source, mbid, values)
+                for rid, value in self.conn.execute(
+                        f'SELECT id,acousticbrainz_estimates FROM recordings WHERE id IN ({marks}) '
+                        f'AND {acousticbrainz_projection.PRESENT}', batch):
+                    estimates[rid] = json.loads(value)
         requests = [(ids[key], digest) for key, digest in requests if key in ids]
         measurements = {}
-        if requests:
-            wanted = ','.join('(?,?)' for _ in requests)
-            measurements = {(row[0], row[1], *row[3:]): tuple(row[2:]) for row in self.conn.execute(
-                'WITH wanted(recording_id,digest) AS (VALUES ' + wanted + ') '
-                'SELECT m.recording_id,m.vibe,m.id,m.score,m.support,m.source FROM wanted w '
-                'JOIN measurements m ON m.recording_id=w.recording_id AND m.input_digest=w.digest '
-                "AND m.source='audio_measurement' ORDER BY m.id",
-                [value for request in requests for value in request])}
+        for batch in chunked(requests, 200):
+            wanted = ','.join('(?,?)' for _ in batch)
+            for row in self.conn.execute(
+                    'WITH wanted(recording_id,digest) AS (VALUES ' + wanted + ') '
+                    'SELECT m.recording_id,m.vibe,m.id,m.score,m.support,m.source FROM wanted w '
+                    'JOIN measurements m ON m.recording_id=w.recording_id AND m.input_digest=w.digest '
+                    "AND m.source='audio_measurement' ORDER BY m.id",
+                    [value for request in batch for value in request]):
+                measurements[(row[0], row[1], *row[3:])] = tuple(row[2:])
         prediction_ids = {row['prediction_id'] for fits in previous.values() for row in fits.values()
                           if row['prediction_id'] is not None}
         provenance = vibe_model_queries.receipt_markers(self.conn, prediction_ids) if prediction_ids else {}
@@ -75,7 +85,7 @@ class VibePredictionsRepo(Repo):
                 'SELECT id FROM artists WHERE id IN (' + in_placeholders(batch) + ')', batch))
         return {'ids': ids, 'next_measurement': self.conn.execute(
                     'SELECT coalesce(max(id),0)+1 FROM measurements').fetchone()[0],
-                'next_prediction': vibe_provenance.next_id(self.conn), 'previous': previous,
+                'next_prediction': provenance_file_writes.next_id(self.conn), 'previous': previous,
                 'measurements': measurements, 'originals': self.measurement_subjects(originals),
                 'artists': present_artists, 'provenance': provenance, 'classifier_inputs': classifier_inputs,
                 'estimates': estimates}
@@ -105,7 +115,7 @@ class VibePredictionsRepo(Repo):
     @synchronized
     def expire_provenance(self, now):
         with self.conn.atomic():
-            return vibe_provenance.maintain(self.conn, now)
+            return provenance_file_writes.maintain(self.conn, now)
 
     @synchronized
     def provenance_owners(self, identity, group):
@@ -222,16 +232,59 @@ class VibePredictionsRepo(Repo):
 
     @finalizer
     @synchronized
-    def publish_acousticbrainz_page(self, updates, cursor):
+    def publish_acousticbrainz_page(self, updates, cursor, *, expected_model=_UNSET,
+                                    expected_revision=None, expected_cursor=_UNSET,
+                                    expected_sources=None):
         with self.conn.atomic(join=True):
+            if expected_model is not _UNSET:
+                current_model = self.conn.execute(
+                    'SELECT acousticbrainz_fit FROM rec_vibe_pending WHERE position=0').fetchone()[0]
+                if current_model != expected_model:
+                    return False
+            if expected_revision is not None or expected_cursor is not _UNSET:
+                pending = self.conn.execute(
+                    'SELECT revision,cursor FROM rec_vibe_pending WHERE group_key=?',
+                    (ACOUSTICBRAINZ,)).fetchone()
+                if pending is None:
+                    return False
+                if expected_revision is not None and pending['revision'] != expected_revision:
+                    return False
+                if expected_cursor is not _UNSET and pending['cursor'] != expected_cursor:
+                    return False
+            wrote = False
             if updates:
+                valid = None
+                if expected_sources is not None:
+                    ids = sorted({recording for _score, recording, _vibe in updates})
+                    marks = in_placeholders(ids)
+                    live_sources = {
+                        row['recording_id']: (row['source_key'], row['mbid'], row['classifiers'])
+                        for row in self.conn.execute(
+                            f'SELECT i.recording_id,i.source_key,i.mbid,i.classifiers FROM ({LINKED_CLASSIFIERS}) i '
+                            f'JOIN recordings r ON r.id=i.recording_id '
+                            f'WHERE r.redirect_recording_id IS NULL AND i.recording_id IN ({marks})', ids)
+                    }
+                    valid = {rid for rid in ids if live_sources.get(rid) == expected_sources.get(rid)}
                 for score, recording, vibe in updates:
-                    acousticbrainz_projection.put(self.conn, recording, vibe, score, existing=True)
-                queue_refresh(self.conn)
+                    if valid is not None and recording not in valid:
+                        continue
+                    wrote = acousticbrainz_projection.put(
+                        self.conn, recording, vibe, score, existing=True) or wrote
+                if wrote:
+                    queue_refresh(self.conn)
+            where = 'WHERE group_key=?'
+            params = [ACOUSTICBRAINZ]
+            if expected_revision is not None:
+                where += ' AND revision=?'
+                params.append(expected_revision)
+            if expected_cursor is not _UNSET:
+                where += ' AND cursor=?'
+                params.append(expected_cursor)
             if cursor is None:
-                self.conn.execute('DELETE FROM rec_vibe_pending WHERE group_key=?', (ACOUSTICBRAINZ,))
+                self.conn.execute('DELETE FROM rec_vibe_pending ' + where, params)
             else:
-                self.conn.execute('UPDATE rec_vibe_pending SET cursor=? WHERE group_key=?', (cursor, ACOUSTICBRAINZ))
+                self.conn.execute('UPDATE rec_vibe_pending SET cursor=? ' + where, [str(cursor), *params])
+            return True
 
     @synchronized
     def pending(self, *, include_acousticbrainz=True):
@@ -262,16 +315,20 @@ class VibePredictionsRepo(Repo):
                 if joint:
                     rows = self._joint_artist_page(key, cursor, remaining)
                 elif key.startswith(RECORDING_ARTIST):
-                    rows = self.conn.execute('SELECT identity_key FROM recordings '
-                        'WHERE artist=(SELECT artist FROM recordings WHERE id=?) AND identity_key>? '
-                        'ORDER BY identity_key LIMIT ?',
+                    rows = self.conn.execute('SELECT r.identity_key FROM recordings r JOIN ('
+                        + recording_library.ENRICHMENT_SQL + ') scope ON scope.recording_id=r.id '
+                        'WHERE COALESCE(r.effective_artist,r.artist)=(SELECT COALESCE(effective_artist,artist) '
+                        'FROM recordings WHERE id=?) AND r.identity_key>? '
+                        'ORDER BY r.identity_key LIMIT ?',
                         (int(key[len(RECORDING_ARTIST):]), cursor, remaining)).fetchall()
                 elif key == REFRESH:
                     rows = self.conn.execute('SELECT r.identity_key FROM recordings r JOIN ('
                         + recording_library.ENRICHMENT_SQL + ') scope ON scope.recording_id=r.id '
                         'WHERE r.identity_key>? ORDER BY r.identity_key LIMIT ?', (cursor, remaining)).fetchall()
                 elif key == ORIGINALS:
-                    rows = self.conn.execute('SELECT r.identity_key FROM recordings r WHERE r.identity_key>? AND ('
+                    rows = self.conn.execute('SELECT r.identity_key FROM recordings r JOIN ('
+                        + recording_library.ENRICHMENT_SQL + ') scope ON scope.recording_id=r.id '
+                        'WHERE r.identity_key>? AND ('
                         'EXISTS (SELECT 1 FROM recording_vibes v WHERE v.recording_id=r.id AND v.measurement_id IS NOT NULL) '
                         'OR EXISTS (SELECT 1 FROM sample_attributes s WHERE s.recording_id=r.id AND s.file_status=\'ready\')) '
                         'ORDER BY r.identity_key LIMIT ?', (cursor, remaining)).fetchall()
@@ -281,6 +338,7 @@ class VibePredictionsRepo(Repo):
                     # partial recording still appears through any fallback
                     # channel; cyclic refreshes above visit Library and Discovery.
                     rows = self.conn.execute('SELECT DISTINCT r.identity_key FROM recording_vibes v '
+                        'JOIN (' + recording_library.ENRICHMENT_SQL + ') scope ON scope.recording_id=v.recording_id '
                         f'JOIN recordings r ON r.id=v.recording_id WHERE {where} AND v.measurement_id IS NULL '
                         'AND r.identity_key>? '
                         'ORDER BY r.identity_key LIMIT ?', (*args, cursor, remaining)).fetchall()
@@ -451,6 +509,7 @@ class VibePredictionsRepo(Repo):
         with keyed_reads(self._store, 'measurements', []), column_group_reads(self._store, 'recordings', 'identity'):
             return [tuple(row) for row in self.conn.execute(
                 'SELECT v.recording_id,r.identity_key,m.id,m.vibe,m.score,m.support FROM recording_vibes v '
+                'JOIN (' + recording_library.ENRICHMENT_SQL + ') scope ON scope.recording_id=v.recording_id '
                 'JOIN recordings r ON r.id=v.recording_id JOIN measurements m ON m.id=v.measurement_id '
                 f"WHERE {where} AND m.source='audio_measurement' AND v.source='audio_measurement' "
                 'AND m.support>0 '
@@ -467,9 +526,12 @@ class VibePredictionsRepo(Repo):
 
     @synchronized
     def joint_album_facts(self, keys):
+        ids = {}
         with keyed_reads(self._store, 'recordings', keys):
-            ids = {key: row[0] for key in keys for row in self.conn.execute(
-                'SELECT id FROM recordings WHERE identity_key=?', (key,))}
+            for batch in chunked(keys):
+                marks = in_placeholders(batch)
+                ids.update(self.conn.execute(
+                    f'SELECT identity_key,id FROM recordings WHERE identity_key IN ({marks})', batch))
         with keyed_reads(self._store, 'track_sources', ids.values()):
             albums = vibe_model_queries.album_facts(self.conn, ids.values())
         return ids, albums
@@ -526,35 +588,45 @@ class VibePredictionsRepo(Repo):
 
     @synchronized
     def overlay_rows(self, keys):
+        ids = {}
         with column_group_reads(self._store, 'recordings', 'identity'):
-            ids = {r[0]: r[1] for r in self.conn.execute('SELECT id,identity_key FROM recordings '
-                'WHERE identity_key IN (' + in_placeholders(keys) + ')', keys)}
+            for batch in chunked(keys):
+                ids.update(self.conn.execute(
+                    'SELECT id,identity_key FROM recordings WHERE identity_key IN ('
+                    + in_placeholders(batch) + ')', batch))
         # The served fits view checks the selected MusicBrainz ID for provider
         # estimates. Other recording metadata cannot change these results.
+        rows = []
         with column_group_reads(self._store, 'recordings', 'vibe_evidence'), \
                 keyed_reads(self._store, 'recording_vibes', ids):
-            return [(ids[row['recording_id']], dict(row)) for row in self.conn.execute(
-                'SELECT recording_id,vibe,score,support,source,recordings,variance,prediction_id '
-                'FROM served_vibe_fits WHERE recording_id IN (' + in_placeholders(ids) + ') AND support>0',
-                tuple(ids))]
+            for batch in chunked(ids):
+                rows.extend((ids[row['recording_id']], dict(row)) for row in self.conn.execute(
+                    'SELECT recording_id,vibe,score,support,source,recordings,variance,prediction_id '
+                    'FROM served_vibe_fits WHERE recording_id IN (' + in_placeholders(batch) + ') AND support>0',
+                    batch))
+        return rows
 
     @snapshot_read
     def fit_scores(self, keys, preset):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        marks = in_placeholders(keys)
+        result = {}
         with keyed_reads(self._store, 'recordings', keys):
-            return dict(self.conn.execute(f'''
-                WITH requested AS MATERIALIZED (
-                    SELECT id,identity_key FROM recordings
-                    WHERE identity_key IN ({marks})
-                )
-                SELECT r.identity_key, max(fit.score)
-                FROM served_vibe_fits fit JOIN requested r ON r.id=fit.recording_id
-                WHERE fit.vibe=? AND fit.support>0
-                GROUP BY r.identity_key
-            ''', (*keys, preset)))
+            for batch in chunked(keys):
+                marks = in_placeholders(batch)
+                result.update(self.conn.execute(f'''
+                    WITH requested AS MATERIALIZED (
+                        SELECT id,identity_key FROM recordings
+                        WHERE identity_key IN ({marks})
+                    )
+                    SELECT r.identity_key, max(fit.score)
+                    FROM served_vibe_fits fit JOIN requested r ON r.id=fit.recording_id
+                    WHERE fit.recording_id IN (SELECT id FROM requested)
+                      AND fit.vibe=? AND fit.support>0
+                    GROUP BY r.identity_key
+                ''', (*batch, preset)))
+        return result
 
     @snapshot_read
     def ranking_fits(self, keys, preset):
@@ -562,13 +634,22 @@ class VibePredictionsRepo(Repo):
         keys = tuple(dict.fromkeys(keys))
         if not keys:
             return {}
-        marks = in_placeholders(keys)
+        result = {}
         with keyed_reads(self._store, 'recordings', keys):
-            return {row['identity_key']: dict(row) for row in self.conn.execute(f'''
-                SELECT r.identity_key,fit.score,fit.support,fit.source,fit.variance
-                FROM recordings r JOIN served_vibe_fits fit ON fit.recording_id=r.id
-                WHERE r.identity_key IN ({marks}) AND fit.vibe=? AND fit.support>0
-            ''', (*keys, preset))}
+            for batch in chunked(keys):
+                marks = in_placeholders(batch)
+                for row in self.conn.execute(f'''
+                    WITH requested AS MATERIALIZED (
+                        SELECT id,identity_key FROM recordings
+                        WHERE identity_key IN ({marks})
+                    )
+                    SELECT r.identity_key,fit.score,fit.support,fit.source,fit.variance
+                    FROM served_vibe_fits fit JOIN requested r ON r.id=fit.recording_id
+                    WHERE fit.recording_id IN (SELECT id FROM requested)
+                      AND fit.vibe=? AND fit.support>0
+                ''', (*batch, preset)):
+                    result[row['identity_key']] = dict(row)
+        return result
 
     @snapshot_read
     def confidence_rows(self):
@@ -604,6 +685,32 @@ class VibePredictionsRepo(Repo):
         ''', params).fetchall()
 
     def memoized_report(self, key, calculate):
+        source = getattr(self._store, '_evidence_source', self._store)
+        cache = getattr(source, '_vibe_report_cache', None)
+        if key == 'vibe-category-boundaries':
+            if not getattr(self._store, '_read_only', False) and not getattr(self._lock, 'held_by_current_thread', False):
+                with self._store.read_view(pinned=False) as view:
+                    stamp = source.db_epoch(view.conn)
+                    if stamp is not None and cache is not None and (entry := cache.get(key)) is not None and entry[0] == stamp:
+                        return entry[1]
+                    value = calculate(type(self)(view))
+                    if stamp is not None:
+                        if cache is None:
+                            cache = {}
+                            source._vibe_report_cache = cache
+                        cache[key] = (stamp, value)
+                    return value
+            with self._lock:
+                stamp = source.db_epoch(self.conn)
+                if stamp is not None and cache is not None and (entry := cache.get(key)) is not None and entry[0] == stamp:
+                    return entry[1]
+                value = self._store.memoized_read(key, lambda: calculate(self))
+                if stamp is not None:
+                    if cache is None:
+                        cache = {}
+                        source._vibe_report_cache = cache
+                    cache[key] = (stamp, value)
+                return value
         with self.report_reader() as reader:
             return reader._store.memoized_read(key, lambda: calculate(reader))
 
@@ -623,10 +730,11 @@ class VibePredictionsRepo(Repo):
                 WHERE fit.support>0
                 GROUP BY fit.vibe, fit.recording_id
             ), play_counts AS MATERIALIZED (
-                SELECT coalesce(p.recording_id, r.id) AS recording_id, count(*) AS plays
+                SELECT e.recording_id, count(*) AS plays
                 FROM play_event_subjects p
                 LEFT JOIN recordings r ON p.recording_id IS NULL AND r.identity_key=p.identity_key
-                GROUP BY coalesce(p.recording_id, r.id)
+                JOIN eligible e ON e.recording_id=coalesce(p.recording_id, r.id)
+                GROUP BY e.recording_id
             ), play_total AS (
                 SELECT coalesce(sum(plays), 0) AS total FROM play_counts
             ), eligible_total AS (
@@ -684,5 +792,7 @@ class VibePredictionsRepo(Repo):
     @synchronized
     def ranked(self, vibe, limit):
         return [dict(row) for row in self.conn.execute(
-            'SELECT recording_id,score,support,source FROM served_vibe_fits '
-            'WHERE vibe=? ORDER BY score DESC,recording_id LIMIT ?', (vibe, limit))]
+            'SELECT fit.recording_id,fit.score,fit.support,fit.source '
+            'FROM served_vibe_fits fit '
+            f'JOIN ({recording_library.ENRICHMENT_SQL}) e ON e.recording_id=fit.recording_id '
+            'WHERE fit.vibe=? ORDER BY fit.score DESC,fit.recording_id LIMIT ?', (vibe, limit))]

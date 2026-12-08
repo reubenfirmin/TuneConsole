@@ -11,8 +11,9 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, native_sql_calls, reuse_reporting_reader,
     uncontended_file_consumer_store as file_backed_store, without_query_timing,
 )
-from yt_playlist.core import migrations, schema_inspection
-from yt_playlist.core.store import Store
+from yt_playlist.core import migrations
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import home_cards, home_vibe, onboarding
 from yt_playlist.web.app import create_app
 from yt_playlist.web.playlist_heading import build_vibe_label
@@ -78,9 +79,11 @@ def test_created_mix_provenance_survives_restart_adoption_and_rename(
             _, data, title, expected_vibe = mix_input(store, preset)
             response = client.post('/home/generate', headers={'HX-Request': 'true'}, data=data)
             assert response.status_code == 200
-            url = response.headers['HX-Redirect']
-            assert provider.created[-1][1] == title
+            url = response.context['destination_url']
             playlist = store.playlists.get_playlist(int(url.rsplit('/', 1)[1]))
+            assert store.playlists.reconcile_mirror(playlist.id, {account: provider}) in (
+                'confirmed', 'pending_update')
+            assert provider.created[-1][1] == title
             recipe = json.loads(data['recipe']) if 'recipe' in data else None
             assert playlist.title == title
             assert store.playlist_recipes.get_recipe(playlist.playlist_scope_id) == recipe

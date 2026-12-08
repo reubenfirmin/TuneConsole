@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import radio_storage
 from yt_playlist.web.radio_persistence import RadioPersistence
 

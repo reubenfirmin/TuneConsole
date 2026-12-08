@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import os
 import threading
 
-from yt_playlist.core import home_outputs
+from yt_playlist.repos import home_outputs
 
 _READ_CACHE_LOCK = threading.Lock()
 _READ_CACHE = OrderedDict()

@@ -11,6 +11,7 @@ def test_completion_between_selection_and_view_keeps_polling(kind, lane):
     class CompletingJob:
         parameters = {'lane': lane, 'epoch': 0, 'include_genres': [], 'avoid_genres': []}
         error = None
+        result = None
         events = [{'text': 'Preparing your mix…'}]
         reads = 0
 
@@ -30,7 +31,7 @@ def test_completion_between_selection_and_view_keeps_polling(kind, lane):
 
 @pytest.mark.parametrize('kind,lane', [('fresh_pool', 'fresh'), ('library_pool', 'explore')])
 def test_finished_empty_job_has_terminal_empty_state(kind, lane, monkeypatch):
-    job = SimpleNamespace(kind=kind, done=True, error=None, events=[], exclude_keys=[],
+    job = SimpleNamespace(kind=kind, done=True, error=None, result=None, events=[], exclude_keys=[],
         parameters={'lane': lane, 'epoch': 0, 'include_genres': [], 'avoid_genres': []})
     cards = HomeCards(None, None, None, genre_options=[])
     checked = []
@@ -44,7 +45,7 @@ def test_finished_empty_job_has_terminal_empty_state(kind, lane, monkeypatch):
 
 @pytest.mark.parametrize('kind,lane', [('fresh_pool', 'fresh'), ('library_pool', 'explore')])
 def test_prepared_menu_keeps_completed_job_poll_until_current_output_is_checked(kind, lane):
-    job = SimpleNamespace(kind=kind, done=True, error=None, events=[{'text': 'Preparing your mix…'}],
+    job = SimpleNamespace(kind=kind, done=True, error=None, result=None, events=[{'text': 'Preparing your mix…'}],
         parameters={'lane': lane, 'epoch': 0, 'include_genres': [], 'avoid_genres': []})
     cards = HomeCards(None, None, None, genre_options=[])
     view = cards.pool_view(job.parameters, job)

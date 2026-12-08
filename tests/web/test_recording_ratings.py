@@ -63,12 +63,10 @@ def test_metadata_copies_project_the_same_heart_through_all_rating_routes(store,
     remote = FakeClient()
     app = create_app(store, lambda: {main: remote}, now_fn=lambda: 100, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
-        music = app.state.local_music
-        reference = music.catalog['tracks']['local-song']['recordingReference']
         actions = [
-            ('/track/local-song/local-rating', {'recording': reference, 'status': 'INDIFFERENT'}),
+            (f'/track/recording/{recording}/rating', {'status': 'INDIFFERENT', 'advance': 'false'}),
             ('/now-playing/rate', {'videoId': 'youtube-copy', 'action': 'like', 'likeStatus': 'LIKE'}),
-            ('/track/like', {'video_id': 'youtube-copy', 'on': ''}),
+            (f'/track/recording/{recording}/rating', {'status': 'INDIFFERENT', 'advance': 'false'}),
             (f'/track/recording/{recording}/rating', {'status': 'LIKE', 'advance': 'false'}),
         ]
         for url, data in actions:
@@ -76,7 +74,6 @@ def test_metadata_copies_project_the_same_heart_through_all_rating_routes(store,
             assert response.status_code == 200
             expected = 'LIKE' if data.get('status') == 'LIKE' or data.get('likeStatus') == 'LIKE' else 'INDIFFERENT'
             assert client.get(f'/track/recording/{recording}/rating').json()['status'] == expected
-            assert client.get('/track/local-song/local-rating').json()['status'] == expected
             assert ratings.main_rating(store, 'youtube-copy')['status'] == expected
             eventually(lambda: store.tracks.repository.device_rating('local-song') == expected)
             rows = store.charts.registered_album_tracks(['local-song'])
@@ -88,7 +85,6 @@ def test_metadata_copies_project_the_same_heart_through_all_rating_routes(store,
         eventually(lambda: remote.rated == [('youtube-copy', 'INDIFFERENT')])
         ratings.record_observations(store, main, {'youtube-copy': 'INDIFFERENT'}, source='sync', now=101)
         assert client.get(f'/track/recording/{recording}/rating').json()['status'] == 'LIKE'
-        assert client.get('/track/local-song/local-rating').json()['status'] == 'LIKE'
 
 
 def test_liked_music_fallback_is_shared_and_explicit_unheart_wins(store, tmp_path):

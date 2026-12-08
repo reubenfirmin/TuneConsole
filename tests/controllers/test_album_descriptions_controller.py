@@ -6,7 +6,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.album_descriptions import AlbumDescriptions
-from yt_playlist.rec.paid_description_policy import prompt_key, request_key
+from yt_playlist.core.paid_description_policy import prompt_key, request_key
 from yt_playlist.repos.album_descriptions import AlbumDescriptionsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')

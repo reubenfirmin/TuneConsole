@@ -41,7 +41,7 @@ def source_replay_errors(expected, actual):
 
 def captures(signature):
     """Use frozen original excerpt files; no labels or stored predictions scored."""
-    from yt_playlist.core import sample_files
+    from yt_playlist.repos import sample_files
     path = RUN / 'inputs/library.json'
     manifest_path = RUN / 'inputs/manifest.json'
     manifest = load(manifest_path)

@@ -9,7 +9,8 @@ from experiments.audio_lab_tools.training import emotify_input_comparison as com
 from tests.audio_model_support import save_measured_vibe
 from tests.rec.test_vibe_prediction import capture, controlled_measurements, drain, fits, track
 from tests.repos.test_recording_vibes import normalized_vibe_schema, versioned_store
-from yt_playlist.core import profile_files, vibe_models, vibe_provenance
+from yt_playlist.composition import vibe_models, vibe_provenance
+from yt_playlist.repos import profile_files
 from experiments.audio_lab_tools.legacy import audio_vibe_model
 from yt_playlist.core.audio_vibe_contract import INTENSITY_CHANNELS
 

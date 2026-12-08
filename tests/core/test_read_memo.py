@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture(scope='session')
@@ -105,7 +105,7 @@ def test_pinned_read_reuse_never_borrows_newer_snapshot_inputs(store):
             assert read(newer.store) == {'value': 'new'}
             assert read(older.store) == {'value': 'old'}
             assert read(newer.store) == {'value': 'new'}
-            assert not older.publish(lambda: pytest.fail('Stale inputs were published'))
+            assert not older.publish(lambda: pytest.fail('Stale inputs were published'), validate_inputs=True)
     with store.read_snapshot() as newest:
         assert read(newest.store) == {'value': 'new'}
 
@@ -151,7 +151,7 @@ def test_cache_hit_keeps_publication_dependencies_and_scopes_settings(store):
         assert calculate(snapshot.store) == "old"
         assert len(calls) == 1
         store.settings.set_setting("input", "new")
-        assert not snapshot.publish(lambda: None)
+        assert not snapshot.publish(lambda: None, validate_inputs=True)
     with store.read_snapshot() as snapshot:
         assert calculate(snapshot.store) == "new"
     assert len(calls) == 2

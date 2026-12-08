@@ -2,7 +2,7 @@
 from fastapi import Response
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_stopping
-from yt_playlist.library.home_board_composition import board
+from yt_playlist.composition.home_board_composition import board
 from yt_playlist.rec.home_prepared import card_record_gate
 from yt_playlist.web.jobs import start_fresh_pool, start_library_pool
 from yt_playlist.web.routes.home_access import state as growth_state

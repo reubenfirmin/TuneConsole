@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import metadata_runtime_files as files
+from yt_playlist.repos import metadata_runtime_files as files
 from yt_playlist.enrich.enrich_worker import EnrichWorker
 from yt_playlist.providers import enrichment
 from yt_playlist.providers.base import EnrichmentResult

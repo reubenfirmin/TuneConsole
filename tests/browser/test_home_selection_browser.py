@@ -139,3 +139,83 @@ def test_pending_import_respects_home_choice_and_onboarding(
         assert store.settings.get_setting('home_format') == 'albums'
     assert load_job(store) == previous
     assert errors == []
+
+
+def test_mix_scaffold_replaces_in_place_without_blank_refresh(store, home_pages_only, page, request):
+    import base64
+    from tests.onboarding_support import publish_live_mix_inputs
+
+    publish_live_mix_inputs(store, now=1)
+    returning_listener(store, 'mixes', now=1)
+    store.settings.set_setting('home_format', 'mixes')
+    base = request.getfixturevalue('live_app')
+    pending_fragment, pending_images, errors = [], [], []
+    pixel_png = base64.b64decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    )
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.route('https://i.ytimg.com/**', lambda route: pending_images.append(route))
+    page.route('**/*fragment=1', lambda route: pending_fragment.append(route))
+    page.set_viewport_size({'width': 1440, 'height': 1000})
+    with page.expect_request(lambda req: 'panel=directions&fragment=1' in req.url):
+        response = page.goto(base + '/')
+    assert response.ok
+    panel = page.locator('[data-dash="directions"]')
+    expect(panel.locator('[data-home-skeleton]')).to_be_visible()
+    assert len(pending_fragment) == 1
+
+    # Wait for the initial panel entrance (dash-in) to settle, then capture scaffold card
+    # geometry and the 16 per-tile scaffold hues before swap.
+    page.wait_for_function('''() => document.getAnimations().every(animation =>
+        animation.effect.getComputedTiming().iterations === Infinity ||
+        animation.playState === 'finished' || animation.playState === 'idle')''')
+    before = page.evaluate('''() => {
+        const cards = [...document.querySelectorAll('[data-dash="directions"] [data-home-skeleton] .gen-card')];
+        return {
+            rects: cards.map(c => {
+                const r = c.getBoundingClientRect();
+                return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)];
+            }),
+            hues: [...document.querySelectorAll('[data-dash="directions"] .home-skeleton-swatch')]
+                .map(el => el.style.getPropertyValue('--scaffold-h').trim()),
+        };
+    }''')
+    assert len(before['rects']) == 4 and len(before['hues']) == 16
+
+    # Release the directions fragment while holding artwork requests so we can verify
+    # in-place replacement (zero blank opacity-0 flash, preserved scaffold swatches, exact geometry).
+    pending_fragment[0].continue_()
+    expect(panel.locator('#home-mode-cards[data-scaffold-replaced="1"]')).to_be_visible()
+    expect(panel.locator('[data-home-skeleton]')).to_have_count(0)
+
+    mid = page.evaluate('''() => {
+        const board = document.querySelector('#home-mode-cards');
+        const cards = [...board.querySelectorAll(':scope > .gen-card')];
+        const mark = board.querySelector('.mix-opening-mark');
+        const cells = [...board.querySelectorAll('.gen-poster-cell.has-scaffold-backdrop')];
+        return {
+            rects: cards.map(c => {
+                const r = c.getBoundingClientRect();
+                return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)];
+            }),
+            opacities: cards.map(c => getComputedStyle(c).opacity),
+            animations: cards.map(c => getComputedStyle(c).animationName),
+            markDisplay: mark ? getComputedStyle(mark).display : 'none',
+            backdropCount: cells.length,
+            firstHue: cells[0]?.style.getPropertyValue('--scaffold-h').trim() || '',
+        };
+    }''')
+    assert mid['rects'] == before['rects'], f'Card geometry shifted on swap: {before["rects"]} -> {mid["rects"]}'
+    assert mid['opacities'] == ['1', '1', '1', '1']
+    assert mid['animations'] == ['none', 'none', 'none', 'none']
+    assert mid['markDisplay'] == 'none'
+    assert mid['backdropCount'] > 0
+    assert mid['firstHue'] == before['hues'][0]
+
+    # Once artwork arrives, covers reveal in place and clear scaffold backdrops cleanly.
+    for route in pending_images:
+        route.fulfill(status=200, content_type='image/png', body=pixel_png)
+    expect(panel.locator('.gen-poster-cell.has-scaffold-backdrop')).to_have_count(0, timeout=3000)
+    assert panel.locator('#home-mode-cards .gen-poster-cell img').first.evaluate(
+        'img => getComputedStyle(img).opacity') == '1'
+    assert errors == []

@@ -189,7 +189,7 @@ def snapshot_metadata(database, keys):
 def fresh_consumers(database, *, seconds, independent_execution):
     """Observe actual consumers after real membership, metadata and captures arrive."""
     from yt_playlist.core.activity import cancellable_work, WorkClosing, WorkBudgetExceeded
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from experiments.audio_lab_tools.legacy import audio_vibe_model
     from yt_playlist.rec import (home_vibe, mode_surfaces, musical_character,
                                  musical_preparation, progressive, radio_tuning, vibe_preparation, vibe_pools)

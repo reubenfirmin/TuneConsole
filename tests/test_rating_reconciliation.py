@@ -7,9 +7,11 @@ import pytest
 from tests.conftest import FakeClient
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.core.config import AccountConfig
-from yt_playlist.core.playback_feedback import drain
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE
-from yt_playlist.library import live_plays, player_events, ratings, sync
+from yt_playlist.library import live_plays, ratings
+from tests import player_event_support as player_events
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.rec import permanent_taste
 

@@ -1,7 +1,8 @@
 """Explicit song ratings, confirmed by YouTube before updating local state."""
 import logging
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.action_errors import ActionInputError
+from yt_playlist.core.worker_coordinator import finalizer
 
 from yt_playlist.library import rating_projection
 from yt_playlist.library.rating_projection import record_confirmed, reconcile_recordings
@@ -56,6 +57,17 @@ def _resolve_track(store, client, video_id, now):
         return None
 
 
+@finalizer
+def _apply_pending_rating(store, account_id, video_id, status, now, key):
+    with store._lock:
+        current = store.tracks.item_rating(account_id, video_id)
+        if current is None or current["observed_at"] != now or current["status"] != status:
+            return False
+        store.playlists.set_song_liked(account_id, video_id, status == "LIKE")
+        reconcile_recordings(store, {key})
+        return True
+
+
 def reconcile_pending(store, account_id, client):
     """Resolve live ratings outside the bridge receive loop; failed reads remain retryable.
 
@@ -68,12 +80,8 @@ def reconcile_pending(store, account_id, client):
         key = _resolve_track(store, client, video_id, now)
         if key:
             # A newer rating may have arrived while metadata was fetched.
-            with store._lock:
-                current = store.tracks.item_rating(account_id, video_id)
-                if current is None or current["observed_at"] != now or current["status"] != status:
-                    continue
-                store.playlists.set_song_liked(account_id, video_id, status == "LIKE")
-                reconcile_recordings(store, {key})
+            if not _apply_pending_rating(store, account_id, video_id, status, now, key):
+                continue
             keys.add(key)
     return keys
 

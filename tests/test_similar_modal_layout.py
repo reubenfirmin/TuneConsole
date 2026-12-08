@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from tests.conftest import FakeClient
 from tests.web_support import account_client
 

@@ -1,6 +1,6 @@
 """Pending and ready shared-model file IDs, independent of model digests."""
 from yt_playlist.core.vibe_model_files import FILE_KIND
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 _IDENTITY = 'CAST(owner_id AS INTEGER)'
 _KIND = f"kind='{FILE_KIND}'"

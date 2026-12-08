@@ -4,9 +4,9 @@ from tests.conftest import FakeClient
 from yt_playlist.repos import artist_credit_storage as artist_credits
 from yt_playlist.core.migrations import Migration, MigrationError, migrate
 from yt_playlist.core.migrations.registry import MIGRATIONS
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.library.album_catalog import remember_album
-from yt_playlist.library.sync import refresh_playlist
+from tests.sync_support import refresh_playlist
 from yt_playlist.rec import artist_model
 
 

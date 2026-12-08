@@ -41,9 +41,6 @@ def test_feedback_alone_does_not_graduate_without_usable_offers(store):
 
 def test_taste_alone_does_not_graduate_without_a_pool_and_usable_menu(store):
     _synced_thin(store)
-    store.modes.replace_modes([{"mode_id": 1, "label": "m", "families": [["house", 1]],
-                                "centroid": np.array([1.0], dtype=np.float32), "size": 5,
-                                "rep_keys": []}], retired_ids=[], now=1.0)
     assert onboarding.onboarding_active(store, now=10.0) is True
 
 

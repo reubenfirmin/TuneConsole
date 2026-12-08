@@ -1,7 +1,7 @@
 """Release obsolete complete Home menus; keep ranks and issued choice evidence."""
 import json
 
-from .. import ranking_checkpoints
+from yt_playlist.repos import ranking_checkpoints
 from ..schema_contract import MigrationError
 from yt_playlist.repos import publication_files, recommendation_custody
 

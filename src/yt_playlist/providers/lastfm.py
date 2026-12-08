@@ -11,7 +11,7 @@ import re
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.core import provider_queries
 from yt_playlist.integrations.base import IntegrationUnavailable
-from yt_playlist.controllers.access_configuration import AccessConfiguration, resolve
+from yt_playlist.providers.access_configuration import AccessConfiguration, resolve
 from yt_playlist.integrations.lastfm import LastFmIAO, TIMEOUT_S
 from yt_playlist.providers import descriptive_tags, genres
 from yt_playlist.util.matching import normalize, recording_title
@@ -112,7 +112,7 @@ def _year_from_tags(names):
 def artist_genre(artist, key, *, matcher=None):
     """Best whitelisted genre from an artist's Last.fm top tags, or None. For #18: tagging a new
     (unowned) discovered artist so the facet overlay can steer it. Best-effort: None on any failure."""
-    from yt_playlist.controllers.provider_acquisition import lastfm_artist_genre
+    from yt_playlist.providers.provider_acquisition import lastfm_artist_genre
     from types import SimpleNamespace
     policy = SimpleNamespace(_record_failure=_record_failure, logger=logger, genres=genres,
                              _tag_names=_tag_names)
@@ -124,11 +124,11 @@ def enrich(title, artist, key, *, observations=None, credits=None):
     and the canonical page URL. When getInfo has no track tags, getTopTags checks
     that same track; the release year is read from the album page or a year tag."""
     from types import SimpleNamespace
-    from yt_playlist.controllers.provider_acquisition import lastfm_enrich
+    from yt_playlist.providers.provider_acquisition import lastfm_enrich
     def project_with_credit(*args, **kwargs):
         result = project(*args, **kwargs)
         if credits is not None and result['match']['title_artist_match']:
-            from yt_playlist.providers.artist_credits import entities
+            from yt_playlist.util.artist_credits import entities
             credits.extend(entities([result['credit']], 'musicbrainz', identity='mbid'))
         return result
     policy = SimpleNamespace(_record_failure=_record_failure, logger=logger, project=project_with_credit,
@@ -183,7 +183,10 @@ def tag_top_artists(tag, key, limit=25):
         raise
     except Exception as e:  # noqa: BLE001 - retry state accompanies an unavailable result
         _record_failure(e)
-        logger.warning("Last.fm tag.getTopArtists failed for %r: %s", tag, e)
+        if isinstance(e, IntegrationUnavailable) and e.deferred:
+            logger.debug("Last.fm tag.getTopArtists deferred for %r: %s", tag, e)
+        else:
+            logger.warning("Last.fm tag.getTopArtists failed for %r: %s", tag, e)
         return []
     out = []
     for a in _artists(data.get("topartists")):

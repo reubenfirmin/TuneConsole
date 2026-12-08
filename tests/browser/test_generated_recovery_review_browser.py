@@ -171,19 +171,22 @@ def test_mix_card_after_closed_music_tab_keeps_the_complete_native_order(
             return primary
         identity = provider.created[-1][0]
         tracks = provider._tracks[identity]
-        titles = {row['videoId']: row['title'] for row in tracks}
-        script = NATIVE_QUEUE.replace('__INITIAL_QUEUE__', json.dumps(list(titles))).replace(
+        titles = {vid: row['title'] for vid, row in provider._catalog.items()}
+        script = NATIVE_QUEUE.replace('__INITIAL_QUEUE__', json.dumps([row['videoId'] for row in tracks])).replace(
             '__HOLD_REFRESH__', 'false').replace(
+                "'Song ' + Number(fixture.videoId.slice(-4))", 'fixture.nativeTitles[fixture.videoId]').replace(
                 "'Song ' + Number(next.slice(-4))", 'fixture.nativeTitles[next]').replace(
                 "'Song ' + Number(watch.videoId.slice(-4))", 'fixture.nativeTitles[watch.videoId]')
         return primary + '<script>fixture.nativeTitles = ' + json.dumps(titles) + ''';
-          fixture.title = fixture.nativeTitles[fixture.videoId];
+          fixture.title = fixture.nativeTitles[fixture.videoId] || fixture.title;
           fixture.setBar(); fixture.setMedia();
         </script>''' + script
 
     # The local TLS origin serves even the first extension-created navigation,
     # before Playwright can attach interception to that new browser tab.
     h.music_content['render'] = native_page
+    h.context.route('https://music.youtube.com/fixture-playlist', lambda route: route.fulfill(json=(
+        [row['videoId'] for row in provider._tracks[provider.created[-1][0]]] if provider.created else [])))
     artifacts = Path(pytestconfig.getoption('--output'))
     artifacts.mkdir(parents=True, exist_ok=True)
     page = h.context.new_page()
@@ -221,6 +224,8 @@ def test_mix_card_after_closed_music_tab_keeps_the_complete_native_order(
     query = parse_qs(urlsplit(music.url).query)
     identity = query['list'][0]
     expected = [row['video_id'] for row in chosen]
+    h.eventually(lambda: [row['videoId'] for row in provider._tracks[identity]] == expected, timeout=15)
+    h.eventually(lambda: music.evaluate('fixture.nativeIds') == expected, timeout=15)
     assert [row['videoId'] for row in provider._tracks[identity]] == expected
     assert music.evaluate('fixture.nativeIds') == expected
     expect(page.locator('#playlist-track-body > tr')).to_have_count(len(expected))

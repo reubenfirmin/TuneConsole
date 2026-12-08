@@ -51,27 +51,40 @@ class Projections:
                     self.active.difference_update(pending)
 
     def run(self, kind):
+        from yt_playlist.library import eclecticism
         from yt_playlist.rec import actions, listening_analytics, model_health, taste_analysis, trend_rollups
         result = None
+        failed = False
+        closing = False
         try:
             with self.worker_run(kind):
                 fingerprint = inputs(self.store, kind, self.now_fn())
                 target = {'trends': trend_rollups.build, 'cleanup': actions.refresh_cleanup,
                           'analytics': listening_analytics.build, 'model_health': model_health.prepare,
-                          'library_taste': taste_analysis.prepare_library_summary}[kind]
+                          'library_taste': taste_analysis.prepare_library_summary,
+                          'eclecticism': eclecticism.prepare}[kind]
                 result = self.execute(kind + ' summary', target, self.store, self.now_fn())
             return result
         except WorkClosing:
+            closing = True
             raise
         except Exception:
+            failed = True
             self.logger.warning('%s summary failed; retaining last-good result', kind, exc_info=True)
         finally:
             with self.lock:
                 self.active.discard(kind)
-                if result is None:
+                if closing:
+                    pass
+                elif failed:
                     failures = self.failures.get(kind, 0) + 1
                     self.failures[kind] = failures
                     self.retry_at[kind] = time.monotonic() + min(300, 2 ** min(failures, 9))
+                elif result is None:
+                    # Ordinary publication deferral (for example due to a concrete
+                    # destination or reset guard) is pending work, not an operational
+                    # failure. Keep it discoverable without incrementing failure backoff.
+                    self.retry_at[kind] = time.monotonic() + 2
                 else:
                     # Publication creates the previously missing proposal. Source
                     # revisions remain those captured before calculation, so a

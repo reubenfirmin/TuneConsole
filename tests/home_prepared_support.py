@@ -10,7 +10,7 @@ from tests.recommendation_support import publish_bundles, seed_library_favorites
 from yt_playlist.util.matching import identity_key
 
 
-def publication_inputs(store, monkeypatch, *, tracks_per_card=1, stable_options=False, legacy=False):
+def publication_inputs(store, monkeypatch, *, tracks_per_card=1, stable_options=False):
     """Controlled menu calculation beneath real preparation and publication.
 
     Selection/ranking and typed pool heads remain owned by test_home_cards,
@@ -43,18 +43,11 @@ def publication_inputs(store, monkeypatch, *, tracks_per_card=1, stable_options=
     seed_library_favorites(store, bundles['all']['comfort'])
     styles = {}
     context = None
-    if legacy:
-        store.modes.replace_modes([
-            {'mode_id': mid, 'label': genre, 'families': [], 'size': tracks_per_card,
-             'centroid': np.eye(len(genres))[mid], 'rep_keys': []}
-            for mid, genre in enumerate(genres)], [], 1)
-        styles = {mid: {'mode_id': mid} for mid in range(len(genres))}
-    else:
-        group_keys = [[track['key'] for track in bundles[str(mid)]['wheelhouse']] for mid in range(len(genres))]
-        membership = publish_keyed(store, [(genre, keys, mid / len(genres))
-                                            for mid, (genre, keys) in enumerate(zip(genres, group_keys, strict=True))])
-        for mid, keys in enumerate(group_keys):
-            styles[mid] = {'mode_id': None, 'group_id': membership[keys[0]]}
+    group_keys = [[track['key'] for track in bundles[str(mid)]['wheelhouse']] for mid in range(len(genres))]
+    membership = publish_keyed(store, [(genre, keys, mid / len(genres))
+                                        for mid, (genre, keys) in enumerate(zip(genres, group_keys, strict=True))])
+    for mid, keys in enumerate(group_keys):
+        styles[mid] = {'mode_id': None, 'group_id': membership[keys[0]]}
     publications = type(store.recommendations)
     head = publications.head
     monkeypatch.setattr(publications, 'head',
@@ -103,7 +96,6 @@ def seed(store, *, tracks_per_lane=8, publish=True):
     seed_publication_subjects(store, [item for items in bundles['all'].values() for item in items],
                               discoveries=[item['key'] for item in bundles['all']['fresh']])
     seed_library_favorites(store, bundles['all']['comfort'])
-    store.modes.replace_modes(modes, [], 1)
     prepare_profiles(store)
     if publish:
         publish_bundles(store, bundles, vibes=True)

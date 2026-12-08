@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from yt_playlist.core import profile_files
+from yt_playlist.repos import profile_files
 from yt_playlist.repos import prepared_inputs
 
 

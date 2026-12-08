@@ -10,12 +10,14 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
+from yt_playlist.egress import ITUNES_SEARCH_URL as SEARCH_URL
 from yt_playlist.integrations.base import Availability, BaseIAO, IntegrationUnavailable
 from yt_playlist.integrations.retry_bookkeeping import bounded_put, retry_deadline
 from yt_playlist.util import net
-from yt_playlist.util.matching import normalize, recording_duration_matches, recording_title
+from yt_playlist.util.matching import (
+    artist_matches, lookup_title, normalize, primary_artist, recording_duration_matches, recording_title,
+)
 
-SEARCH_URL = 'https://itunes.apple.com/search'
 STOREFRONT = 'US'
 RESULT_LIMIT = 20
 TIMEOUT_S = 8
@@ -73,18 +75,21 @@ class ITunesIAO(BaseIAO):
         with self._lock:
             return not self._availability.ready(self.now())
 
-    def lookup(self, title, artist, *, album=None, duration=None, state=None):
-        """Match this recording, using its release to separate catalog editions."""
-        wanted_title, wanted_artist = recording_title(title), normalize(artist)
-        if not wanted_title or not wanted_artist:
-            return None
+    def _match_songs(self, songs, title, artist, *, album=None, duration=None, allow_stripped_feat=False):
+        wanted_titles = {recording_title(title)}
+        if allow_stripped_feat:
+            stripped = recording_title(lookup_title(title, strip_feat=True))
+            if stripped:
+                wanted_titles.add(stripped)
         matches = {}
-        for song in self.search(title, artist, state=state):
-            if (recording_title(song.title) != wanted_title or normalize(song.artist) != wanted_artist
+        for song in songs:
+            song_title = recording_title(song.title)
+            if (song_title not in wanted_titles
+                    or not artist_matches(artist, (song.artist,))
                     or not recording_duration_matches(duration, song.duration)):
                 continue
             version = _COLLECTION_VERSION.search(song.collection)
-            if not version or f' {recording_title(version[0])} ' in f' {wanted_title} ':
+            if not version or f' {recording_title(version[0])} ' in f' {song_title} ':
                 matches[song.id] = song
         matches = list(matches.values())
         if len(matches) > 1 and album:
@@ -92,6 +97,27 @@ class ITunesIAO(BaseIAO):
             matches = [song for song in matches if recording_title(song.collection) == album_key]
         if len(matches) == 1:
             return matches[0]
+        return matches
+
+    def lookup(self, title, artist, *, album=None, duration=None, state=None):
+        """Match this recording, using its release to separate catalog editions."""
+        query_title = lookup_title(title)
+        wanted_title, wanted_artist = recording_title(query_title), normalize(artist)
+        if not wanted_title or not wanted_artist:
+            return None
+        matches = self._match_songs(self.search(query_title, artist, state=state),
+                                    query_title, artist, album=album, duration=duration)
+        if isinstance(matches, Song):
+            return matches
+        if not matches:
+            fallback_title = lookup_title(title, strip_feat=True)
+            fallback_artist = primary_artist(artist)
+            if fallback_title != query_title or fallback_artist != artist.strip():
+                matches = self._match_songs(
+                    self.search(fallback_title, fallback_artist, state=state),
+                    query_title, artist, album=album, duration=duration, allow_stripped_feat=True)
+                if isinstance(matches, Song):
+                    return matches
         # Storefront duplicates can identify the same recording on the same
         # release. Their unanimous genre is still one unambiguous answer.
         if (duration and matches and all(song.collection for song in matches)

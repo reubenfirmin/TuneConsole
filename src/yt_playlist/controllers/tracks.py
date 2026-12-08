@@ -47,12 +47,11 @@ class Tracks:
             yield
             return
         deferred = {'years': [], 'first_sounds': None, 'associate_videos': []}
-        with self.repository.catalog_transaction():
-            self._write_batch = deferred
-            try:
-                yield
-            finally:
-                self._write_batch = None
+        self._write_batch = deferred
+        try:
+            yield
+        finally:
+            self._write_batch = None
         for entry, video_id, year, album_browse_id, year_source, now in deferred['years']:
             self.retain_youtube_year(entry, video_id, year, album_browse_id=album_browse_id,
                                      source_path=year_source, now=now)
@@ -190,11 +189,16 @@ class Tracks:
         from yt_playlist.util.thumbnails import is_placeholder_art
 
         result = [dict(row) for row in rows]
-        if not any(not row.get('album') or not row.get('year')
-                   or not row.get('thumbnail') or is_placeholder_art(row['thumbnail'])
-                   for row in result):
+        missing_ids = [
+            row['recording_id'] for row in result
+            if row.get('recording_id') is not None and (
+                not row.get('album') or not row.get('year')
+                or not row.get('thumbnail') or is_placeholder_art(row['thumbnail'])
+            )
+        ]
+        if not missing_ids:
             return result
-        shared = self.repository.local_display_metadata_by_recording()
+        shared = self.repository.local_display_metadata_by_recording(missing_ids)
         if not shared:
             return result
         for row in result:
@@ -500,26 +504,26 @@ class Tracks:
                 entry = self.repository.create_entry(recording, key, video_id, source_ref, title, artist)
             else:
                 entry, recording = current['id'], current['recording_id']
-            source = 'youtube' if video_id else 'source_entry'
-            if preferred != alias and (current is None or self.repository.alias_binding_exists(preferred, recording)):
-                self.keys.add_alias(preferred, recording, source)
-            self.keys.add_alias(alias, recording, source)
-            self.repository.reconcile_admission(recording, video_id, now)
-            values = dict(album=album, duration_s=duration_s, available=None if available is None else int(available),
-                video_type=video_type, artist_browse_id=artist_browse_id, album_browse_id=album_browse_id)
-            originals = dict(title=title, artist=artist, orig_title=title, orig_artist=artist)
-            inputs = self.repository.catalog_metadata_inputs(entry, [*values, *originals])
-            selected = {field: value for field, value in values.items()
-                        if value is not None and inputs['sources'][field] in (None, 'youtube', 'legacy_unknown')}
-            selected.update((field, value) for field, value in originals.items() if inputs['sources'][field] is None)
-            self.metadata_choices.select_fields(entry, selected, 'youtube', now=now)
-            self.artists.observe(entry, artist, credits, browse_id=artist_browse_id, now=now)
-            self.set_track_art(entry, thumbnail, source='youtube', now=now)
-            if library:
-                self.repository.add_library_membership(entry, now)
-            if album_browse_id or album:
-                self.albums.link(entry, album_browse_id, title=album, artist=artist)
-            self.keys.resolve_listening(recording)
+        source = 'youtube' if video_id else 'source_entry'
+        if preferred != alias and (current is None or self.repository.alias_binding_exists(preferred, recording)):
+            self.keys.add_alias(preferred, recording, source)
+        self.keys.add_alias(alias, recording, source)
+        self.repository.reconcile_admission(recording, video_id, now)
+        values = dict(album=album, duration_s=duration_s, available=None if available is None else int(available),
+            video_type=video_type, artist_browse_id=artist_browse_id, album_browse_id=album_browse_id)
+        originals = dict(title=title, artist=artist, orig_title=title, orig_artist=artist)
+        inputs = self.repository.catalog_metadata_inputs(entry, [*values, *originals])
+        selected = {field: value for field, value in values.items()
+                    if value is not None and inputs['sources'][field] in (None, 'youtube', 'legacy_unknown')}
+        selected.update((field, value) for field, value in originals.items() if inputs['sources'][field] is None)
+        self.metadata_choices.select_fields(entry, selected, 'youtube', now=now)
+        self.artists.observe(entry, artist, credits, browse_id=artist_browse_id, now=now)
+        self.set_track_art(entry, thumbnail, source='youtube', now=now)
+        if library:
+            self.repository.add_library_membership(entry, now)
+        if album_browse_id or album:
+            self.albums.link(entry, album_browse_id, title=album, artist=artist)
+        self.keys.resolve_listening(recording)
         if video_id and release_year(year) is not None:
             if self._write_batch is not None:
                 self._write_batch['years'].append((entry, video_id, year, album_browse_id, year_source, now))

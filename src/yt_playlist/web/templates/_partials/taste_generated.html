@@ -5,14 +5,14 @@
   </header>
   <section class="taste-generated-section" aria-label="Recorded listening choices">
     <h3>Offers, choices and listening</h3>
-    {% if listening_choices and listening_choices.intent %}
+    {% if listening_choices and listening_choices.intent and listening_choices.intent.get('version') == 3 %}
     {% set intent = listening_choices.intent %}
     {% if intent.dates %}<p class="section-note">{{ intent.dates }}</p>{% endif %}
     <table class="selection-comparison listening-intent-table">
-      <thead><tr><th>Music</th><th>Play/save requests</th><th>Played</th><th>Songs liked</th></tr></thead>
+      <thead><tr><th>Music</th><th>Days</th><th>Sessions</th><th>Songs played</th><th>Finished</th><th>Skipped</th><th>Liked</th></tr></thead>
       <tbody>{% for format, row in intent.rows.items() %}<tr>
         <th scope="row">{{ {'albums':'Albums','mixes':'Mix tapes','radio':'On Air','search':'Search'}[format] }}</th>
-        <td>{{ row.chosen }}</td><td>{{ row.played }}</td><td>{{ row.liked }}</td>
+        <td>{{ row.days }}</td><td>{{ row.sessions }}</td><td>{{ row.songs_played }}</td><td>{{ row.finished }}</td><td>{{ row.skipped }}</td><td>{{ row.liked }}</td>
       </tr>{% endfor %}</tbody>
     </table>
     {% else %}<p class="section-note">No listening choices yet.</p>{% endif %}

@@ -35,7 +35,7 @@ def test_directions_open_and_refresh_follow_new_membership_without_prepared_menu
         return set(selected)
 
     with prepared_client(store, now=1100, background_work=False) as client:
-        opened = group_cards(client.get('/?panel=mixes'))
+        opened = group_cards(client.get('/?panel=directions&fragment=1'))
         assert all(store.rec_proposals.get_proposals(name) is None for name in retired)
 
         # Swap the two live partitions while the published candidate ranks stay fixed.

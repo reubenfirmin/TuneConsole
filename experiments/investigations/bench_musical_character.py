@@ -24,7 +24,7 @@ from tests.library_image.fixtures import benchmark_library
 from tests.musical_evaluation_support import coverage, holdouts, listening_packet
 from yt_playlist.core.activity import cancellable_work, check_cancellable_work
 from yt_playlist.core.numerics import limit_native_threads
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import (home_vibe, mix_tuning, mode_surfaces,
                              musical_preparation, musical_profiles, radio_tuning, vibe_pools)
 from yt_playlist.rec.progressive import Preparation

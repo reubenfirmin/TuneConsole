@@ -1,6 +1,6 @@
 """Canonical releases and their track occurrences. Callers own transactions and locks."""
 from yt_playlist.repos import artist_catalog as artists, album_tracklists
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def local_provider_present(conn):

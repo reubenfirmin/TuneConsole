@@ -10,8 +10,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from yt_playlist.core.activity import Activity, WorkClosing, check_stopping
-from yt_playlist.library.update_composition import acquire_shutdown as acquire_restart_locks
-from yt_playlist.library import playlist_generated
+from yt_playlist.composition.update_composition import acquire_shutdown as acquire_restart_locks
+from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.web.app import create_app
 from yt_playlist.web.jobs import SyncJobs

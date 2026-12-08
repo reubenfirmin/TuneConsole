@@ -5,7 +5,7 @@ import pytest
 from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.migrations import Migration, MigrationError, migrate
 from yt_playlist.core.migrations.registry import MIGRATIONS
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL, playable_tracks_sql
 from yt_playlist.rec.onboarding import library_sample
 

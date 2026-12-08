@@ -85,7 +85,8 @@ def test_artists_read_deadline_defers_without_background_error(store, monkeypatc
         if content_type == 'text/html':
             assert 'Loading your library' in response.text
             assert 'id="app-page"' in response.text
-            assert 'read-recovery.js' in response.text
+            assert '/static/app-shell.js' in response.text
+            assert 'read-recovery' in response.text
         elif content_type == 'application/json':
             assert response.json() == {'pending': True}
         else:

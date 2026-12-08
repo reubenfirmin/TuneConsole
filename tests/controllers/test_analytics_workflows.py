@@ -13,7 +13,6 @@ from yt_playlist.controllers.analytics_queries import AnalyticsQueries, StoryQue
 from yt_playlist.controllers.analytics_preparation import ListeningPreparation
 from yt_playlist.controllers import trend_preparation
 from yt_playlist.controllers.story_preparation import StoryPreparation
-from yt_playlist.controllers.taste_mode_acquisition import TasteModes
 from yt_playlist.controllers.taste_readings import TasteReadings
 from yt_playlist.core import fao
 from yt_playlist.providers.base import LookupUnavailable
@@ -209,10 +208,10 @@ def test_listening_publication_is_guarded_and_uses_complete_prepared_outputs(cur
         published.assert_called_once_with(prepared.return_value, 'UTC')
 
 
-@pytest.mark.parametrize('current,accepted', [(False, False), (True, False), (True, True)])
-def test_trend_publication_uses_final_ordered_guard(monkeypatch, current, accepted):
+@pytest.mark.parametrize('accepted', [False, True])
+def test_trend_publication_uses_final_ordered_guard(monkeypatch, accepted):
     order = []
-    source = NS(is_current=lambda: current)
+    source = NS()
     def ordered(action):
         order.append('guard')
         if accepted:
@@ -224,8 +223,8 @@ def test_trend_publication_uses_final_ordered_guard(monkeypatch, current, accept
         assert order == ['guard'] and json.loads(encoded)['built_at'] == now == NOW
         order.append('publish')
     owner = trend_preparation.TrendPreparation(snapshot=lambda: nullcontext(source), publish=publish)
-    assert (owner.build(NOW) is not None) is (current and accepted)
-    assert order == (['guard', 'publish'] if accepted else ['guard'] if current else [])
+    assert (owner.build(NOW) is not None) is accepted
+    assert order == (['guard', 'publish'] if accepted else ['guard'])
 
 
 def test_story_provider_work_follows_cached_publication_and_snapshot_release():
@@ -269,16 +268,6 @@ def test_story_acquisition_limits_calls_and_retains_cached_summaries_on_unavaila
     assert owner.prewarm(NOW, subjects=subjects, fetch_limit=3) == 3
     assert len(fetched) == 3 and wiki.defer.call_count == 3
     wiki.put.assert_not_called()
-
-
-def test_mode_acquisition_keeps_existing_modes_when_inputs_are_too_small():
-    model, modes = Mock(), Mock()
-    model.content_generation.return_value = {'id': 'new'}
-    owner = TasteModes(model=model, modes=modes, axes=Mock(), parameter=lambda _: 80,
-                       space=lambda _: 'new-space', vectors=lambda _: ([], None, {}))
-    assert owner.prepare(NOW) is None
-    modes.list_modes.assert_not_called()
-    modes.next_mode_id.assert_not_called()
 
 
 def test_engine_query_needs_only_three_scalar_inputs():

@@ -2,7 +2,7 @@
 import json
 import math
 import re
-from yt_playlist.core import recommendation_outputs
+from yt_playlist.repos import recommendation_outputs
 from yt_playlist.repos import worker_settings
 from . import tv_artwork_state, tv_continuations
 from yt_playlist.core.db_revisions import setting_reads

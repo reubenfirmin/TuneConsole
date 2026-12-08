@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 from tests.repository_mock_support import no_database
-from yt_playlist.core import fao, recommendation_content as content, recommendation_outputs
+from yt_playlist.core import fao, recommendation_content as content
+from yt_playlist.repos import recommendation_outputs
 from yt_playlist.core.recommendation_files import RecommendationFiles
 
 pytestmark = pytest.mark.usefixtures('no_database')

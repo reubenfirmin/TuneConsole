@@ -8,7 +8,7 @@ import pytest
 
 from tests.store_fixture_support import file_consumer_store, native_sql_calls, without_query_timing
 from yt_playlist.core import collection_recovery, fao
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 
@@ -39,8 +39,12 @@ def test_collection_interruption_retains_the_prior_checkpoint_and_pending_record
         file_consumer_store, monkeypatch, workflow, failure):
     store = file_consumer_store
     account = store.accounts.upsert_account('Owner', None, True)
+    radio_playlist = (store.playlists.create_video_playlist(
+        'Radio', [{'video_id': 'radio-song', 'title': 'Song', 'artist': 'Artist'}],
+        account_id=account, generated=True, now=1) if workflow == 'radio' else None)
     values = {
-        'radio': dict(version=2, phase='playing', episode_id='episode', identity=account, tracks=[]),
+        'radio': dict(version=2, phase='playing', episode_id='episode', identity=None,
+                      app_owned=True, local_id=radio_playlist, tracks=[]),
         'playlist': dict(media='video'),
         'sync': dict(status='complete', accounts={}, resources={}),
     }
@@ -91,7 +95,11 @@ def test_collection_interruption_retains_the_prior_checkpoint_and_pending_record
 def test_installed_collection_document_remains_writable_after_restart(file_consumer_store):
     store = file_consumer_store
     account = store.accounts.upsert_account('Owner', None, True)
-    save(store, 'radio', dict(version=2, phase='playing', episode_id='episode', identity=account, tracks=[]), 10)
+    radio_playlist = store.playlists.create_video_playlist(
+        'Radio', [{'video_id': 'radio-song', 'title': 'Song', 'artist': 'Artist'}],
+        account_id=account, generated=True, now=1)
+    save(store, 'radio', dict(version=2, phase='playing', episode_id='episode', identity=None,
+                              app_owned=True, local_id=radio_playlist, tracks=[]), 10)
     save(store, 'playlist', dict(media='video', marker='installed'), 10)
     save(store, 'sync', dict(status='complete', accounts={}, resources={}), 10)
     trip = store.road_trip.save_road_trip_recipe(None, 'Road Trip', 50, [], [], 60, 10)

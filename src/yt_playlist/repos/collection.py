@@ -15,7 +15,7 @@ from yt_playlist.repos import (
 )
 
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 _PUBLISHED_OCCURRENCE_TRACKLISTS = (
@@ -50,8 +50,8 @@ class CollectionRepo(Repo):
         return self._store.memoized_read(('album-taste-inputs', 1), self._taste_album_inputs)
 
     def _taste_album_inputs(self):
-        from yt_playlist.repos import genre_classifications
-        genre = genre_classifications.read_expression(self.conn, 'a', 'albums')
+        from yt_playlist.repos import genre_contract
+        genre = genre_contract.expression('a')
         rows = self.conn.execute(
             f"SELECT a.id,a.title,a.artist,p.provider_id browse,a.year,{genre} AS genre,a.thumbnail,"
             "at.id occurrence,at.is_full,f.complete,f.expected_track_count,"
@@ -172,17 +172,48 @@ class CollectionRepo(Repo):
     @lookup_read
     def playback_source_inputs(self, playlist_ytm_id, video_id, album_browse_id):
         playlist = self.conn.execute(
-            "SELECT p.id,p.title FROM active_playlists p JOIN accounts i ON i.id=p.account_id "
-            "WHERE p.provider_playlist_id=? OR p.playlist_scope_id=? ORDER BY i.is_master DESC,p.id LIMIT 1",
+            "SELECT id,title FROM ("
+            "  SELECT p.id,p.title,i.is_master FROM playlists p "
+            "  JOIN accounts i ON i.id=p.account_id "
+            "  WHERE p.is_current=1 AND p.playlist_scope_id=? "
+            "  UNION ALL "
+            "  SELECT p.id,p.title,i.is_master FROM playlist_scopes s "
+            "  JOIN playlists p ON p.playlist_scope_id=s.id AND p.is_current=1 "
+            "  JOIN accounts i ON i.id=p.account_id "
+            "  WHERE s.provider_playlist_id=?"
+            ") ORDER BY is_master DESC,id LIMIT 1",
             (playlist_ytm_id, playlist_ytm_id)).fetchone() if playlist_ytm_id else None
-        albums = [dict(row) for row in self.conn.execute(
-            "SELECT p.provider_id browse,a.title FROM albums a JOIN album_provider_ids p ON p.album_id=a.id "
-            "WHERE p.provider='youtube' AND p.provider_id=?", (album_browse_id,))] if album_browse_id else [
-                dict(row) for row in self.conn.execute(
-                    f"SELECT DISTINCT p.provider_id browse,al.title FROM {self.album_tracks_table} a "
-                    "JOIN track_sources e ON e.id=a.entry_id JOIN albums al ON al.id=a.album_id "
-                    f"JOIN {PRIMARY_IDS} p ON p.album_id=a.album_id AND p.provider='youtube' "
-                    "WHERE e.video_id=? LIMIT 2", (video_id,))]
+        if album_browse_id:
+            albums = [dict(row) for row in self.conn.execute(
+                "SELECT p.provider_id browse,a.title FROM albums a JOIN album_provider_ids p ON p.album_id=a.id "
+                "WHERE p.provider='youtube' AND p.provider_id=?", (album_browse_id,))]
+        elif self.album_tracks_table == 'album_tracks':
+            albums = [dict(row) for row in self.conn.execute(
+                "WITH target AS (SELECT id FROM track_sources WHERE video_id=? LIMIT 1), "
+                "matched_albums AS ("
+                "  SELECT al.id AS album_id, al.title FROM target t "
+                "  JOIN album_occurrence_sources os ON os.entry_id=t.id "
+                "  JOIN album_track_occurrences o ON o.id=os.occurrence_id "
+                "  JOIN albums al ON al.current_tracklist_id=o.tracklist_id "
+                "  WHERE NOT EXISTS ("
+                "    SELECT 1 FROM album_occurrence_sources s2 "
+                "    WHERE s2.occurrence_id=o.id "
+                "      AND (s2.entry_id<os.entry_id OR (s2.entry_id=os.entry_id AND s2.provider<os.provider))"
+                "  ) "
+                "  UNION "
+                "  SELECT al.id AS album_id, al.title FROM target t "
+                "  JOIN album_item_observations i ON i.entry_id=t.id "
+                "  JOIN albums al ON al.id=i.album_id"
+                ") "
+                "SELECT DISTINCT p.provider_id browse, m.title FROM matched_albums m "
+                "JOIN album_provider_ids p ON p.album_id=m.album_id AND p.provider='youtube' AND p.is_primary=1 "
+                "LIMIT 2", (video_id,))]
+        else:
+            albums = [dict(row) for row in self.conn.execute(
+                f"SELECT DISTINCT p.provider_id browse,al.title FROM {self.album_tracks_table} a "
+                "JOIN track_sources e ON e.id=a.entry_id JOIN albums al ON al.id=a.album_id "
+                f"JOIN {PRIMARY_IDS} p ON p.album_id=a.album_id AND p.provider='youtube' "
+                "WHERE e.video_id=? LIMIT 2", (video_id,))]
         return {'playlist': dict(playlist) if playlist else None, 'albums': albums}
 
     @snapshot_read

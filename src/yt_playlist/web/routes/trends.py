@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from yt_playlist.rec.recap_story import listening_summary
 from yt_playlist.rec.recap_details import slides
-from yt_playlist.library.analytics_composition import stories
+from yt_playlist.composition.analytics_composition import stories
 from yt_playlist.web import theme
 
 

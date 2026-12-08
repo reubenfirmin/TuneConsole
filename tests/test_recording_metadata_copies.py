@@ -147,7 +147,7 @@ def test_metadata_copy_does_not_require_or_invent_a_youtube_musicbrainz_identity
 
 
 @pytest.mark.parametrize('title,artist,duration', [
-    ('Song (Live)', 'Artist', 180), ('Song (Radio Edit)', 'Artist', 180),
+    ('Song (Live)', 'Artist', 180), ('Song (Extended Mix)', 'Artist', 180),
     ('Song (Remix)', 'Artist', 180), ('Song', 'Other Artist', 180),
     ('Song', 'Artist', None), ('Song', 'Artist', 185),
 ])

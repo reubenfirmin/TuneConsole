@@ -19,12 +19,13 @@ def alias_pairs(artist, discography, candidates):
 
 class DiscoveryCatalog:
     def __init__(self, *, catalog, radio_client, collection, discovery, query, tracks, charts,
-                 settings, rebuild, remember_album, now, logger):
+                 settings, rebuild, remember_album, now, logger, observe_album=None):
         self.catalog, self.radio_client, self.collection = catalog, radio_client, collection
         self.discovery, self.query, self.tracks = discovery, query, tracks
         self.charts, self.settings, self.rebuild = charts, settings, rebuild
         self.now, self.logger = now, logger
         self.remember_album = remember_album
+        self.observe_album = observe_album or collection.observe_album_representation
         self._album_cursor = ''
 
     def aliases(self, client, artist, albums):
@@ -41,8 +42,8 @@ class DiscoveryCatalog:
                 right = client.get_album(bid)
                 stamp = fingerprint(left)
                 if stamp is not None and stamp == fingerprint(right):
-                    self.collection.observe_album_representation(other, left)
-                    self.collection.observe_album_representation(bid, right)
+                    self.observe_album(other, left)
+                    self.observe_album(bid, right)
             except WorkClosing:
                 raise
             except Exception:

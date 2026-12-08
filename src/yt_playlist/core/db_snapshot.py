@@ -13,9 +13,7 @@ from yt_playlist.core.db_revisions import DERIVED_TABLES, Reads
 from yt_playlist.core.db_writes import reserved_write
 from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.core.read_memo import ReadMemo, preparation_memo
-from yt_playlist.repos.sqlite_lifecycle import (
-    data_version, establish_committed_view, prepare_snapshot_read_functions, schema_version,
-)
+from yt_playlist.core.sqlite_lifecycle import data_version, establish_committed_view, prepare_snapshot_read_functions, schema_version
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +36,15 @@ class ReadSnapshot:
         return (getattr(self.source, '_database_generation', 0) == self._database_generation
                 and self.source._snapshot_revisions is self._revisions)
 
+    def _admission_current(self):
+        if not self._same_admission():
+            return False
+        # DDL can change the destination without rebinding the Store.
+        if schema_version(self.source.conn) != self._schema:
+            self.source.maintenance_diagnostics.record('deferred', reasons={'schema'})
+            return False
+        return True
+
     def release_reader(self):
         """Retain the publication guard without retaining a connection or pinned WAL view."""
         if not self._reader_released:
@@ -47,16 +54,15 @@ class ReadSnapshot:
             self._reader_released = True
 
     def publish(self, target, *, defer_checkpoint=True, allow_stale_tables=frozenset(),
-                validate_inputs=True):
+                validate_inputs=False):
         """Publish atomically, then checkpoint outside the serving lock for every projection.
 
         ``defer_checkpoint=False`` retains SQLite's inline policy for diagnostic comparisons.
-        Cyclic workers use ``validate_inputs=False`` to apply completed work;
-        new listens and other evidence updates belong to the next pass. Their
-        writers still check concrete destination validity, such as recording
-        identity and the group membership being changed. Database readmission
-        invalidates a capture from the previous admission. Callers that require
-        unchanged inputs can retain the strict default.
+        Iterative workers publish captured results by default (``validate_inputs=False``):
+        new listens and other evidence updates belong to the next pass, while database
+        readmission and schema changes still reject publication and writers enforce
+        concrete destination checks. Synchronous or destructive operations that require
+        unchanged inputs opt into ``validate_inputs=True``.
         """
         timings = PublicationTimings()
         checkpoint = False
@@ -99,13 +105,14 @@ class ReadSnapshot:
         with self.source._lock:
             return self._inputs_current(PublicationTimings(), allow_stale_tables)
 
-    def publish_ordered(self, target, *, allow_stale_tables=frozenset(), validate_inputs=True):
-        """Check captured inputs once, then let each repository commit its own write.
+    def publish_ordered(self, target, *, allow_stale_tables=frozenset(), validate_inputs=False):
+        """Check admission once, then let each repository commit its own write.
 
         The serving lock preserves application ordering. A failed later step
         leaves earlier commits intact; the coordinator acknowledges queued work
-        last so the next attempt can finish it. Captures that skip input checks
-        still verify that the schema they publish into matches their admission.
+        last so the next attempt can finish it. Default captured-result
+        publication verifies database admission and schema version; callers
+        requiring unchanged inputs pass ``validate_inputs=True``.
         """
         timings = PublicationTimings()
         outcome = 'failed'
@@ -118,12 +125,7 @@ class ReadSnapshot:
                     raise RuntimeError('Ordered publication cannot join another transaction')
                 check_cancellable_work()
                 current = (self._inputs_current(timings, allow_stale_tables) if validate_inputs else
-                           self._same_admission())
-                if current and not validate_inputs:
-                    # DDL can change the destination without rebinding the Store.
-                    current = schema_version(self.source.conn) == self._schema
-                    if not current:
-                        self.source.maintenance_diagnostics.record('deferred', reasons={'schema'})
+                           self._admission_current())
                 if not current:
                     outcome = 'deferred'
                     return False
@@ -194,11 +196,11 @@ class ReadSnapshot:
             return False
         return True
 
-    def _publish_locked(self, target, timings, allow_stale_tables, validate_inputs=True):
+    def _publish_locked(self, target, timings, allow_stale_tables, validate_inputs=False):
         conn = self.source.conn
         try:
             current = (self._inputs_current(timings, allow_stale_tables) if validate_inputs else
-                       self._same_admission())
+                       self._admission_current())
             if not current:
                 conn.rollback()
                 return False

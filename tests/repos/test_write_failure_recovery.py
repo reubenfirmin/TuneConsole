@@ -74,6 +74,7 @@ def test_actual_full_during_execute_releases_failed_unit(writes, kind):
 @pytest.mark.parametrize('kind', ['event', 'setting', 'delete'])
 def test_actual_busy_during_commit_does_not_leave_failed_action_pending(writes, kind):
     store, _account, write = writes
+    store._close_reader_pool(permanent=False)
     assert store.conn.execute('PRAGMA journal_mode=DELETE').fetchone()[0] == 'delete'
     store.conn.execute('PRAGMA busy_timeout=0')
     with closing(sqlite3.connect(store._db_path)) as blocker:

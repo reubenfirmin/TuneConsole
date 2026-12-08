@@ -32,6 +32,25 @@ def expire_file(path):
         age, mtime_ns=age.mtime_ns - delta, ctime_ns=age.ctime_ns - delta)))
 
 
+def collect_collections(conn):
+    """Test helper draining collection-recovery orphan files to completion."""
+    from yt_playlist.controllers.collection_retention import CollectionCollector
+    from yt_playlist.core.collection_recovery import directory
+    from yt_playlist.core.connection_lock import ConnectionLock
+    from yt_playlist.core.maintenance_context import MaintenanceDatabase
+    from yt_playlist.repos.collection_retention import CollectionRetentionRepo
+    collector = CollectionCollector(directory(conn))
+    repository = CollectionRetentionRepo(MaintenanceDatabase(conn, ConnectionLock(), None, lambda: False))
+    try:
+        while not collector.files.complete or collector.files.batch is not None:
+            collector.step(repository)
+            if collector.files.batch is not None:
+                break
+        return collector.files.removed
+    finally:
+        collector.close()
+
+
 class FileInventory:
     """Explicit fixture inventory; no backup protocol in the production FAO."""
 

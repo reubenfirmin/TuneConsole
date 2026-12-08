@@ -29,16 +29,9 @@ class TasteReadings:
         if preview := self.a.group_prepared():
             return {**self.a.group_choices(time.time() if now is None else now, preview),
                     'selections': selections, 'patterns': patterns}
-        evidence = self.a.choice_evidence(now)
-        profiles = self.a.mode_profiles()
-        rows = {r['mode_id']: {**r, 'profile': profiles[r['mode_id']]} for r in evidence['rows']}
-        contrast = evidence['contrast']
-        return {**evidence, 'selections': selections, 'patterns': patterns, 'rows': list(rows.values()),
-            'strongest': [rows[r['mode_id']] for r in evidence['strongest']],
-            'contrast': ({**contrast,
-                'favored': [rows[r['mode_id']] for r in contrast['favored']],
-                'less_supported': [rows[r['mode_id']] for r in contrast['less_supported']]}
-                if contrast is not None else None)}
+        return {'adaptive': False, 'rows': [], 'strongest': [], 'contrast': None,
+                'offered': 0, 'picked': 0, 'window_days': self.parameter('bandit_window_d'),
+                'selections': selections, 'patterns': patterns}
 
     def _stored_examples(self, now):
         head = self.q.recommendations.head('home')
@@ -149,7 +142,7 @@ class TasteReadings:
         has_group_evidence = (any(row['facet'].startswith('group:') for row in entries)
                               or any(row['axis'].startswith('group:') for row in changes))
         progress = display.learning_progress(threshold=self.parameter('theme_threshold'), entries=entries,
-            choices=self.q.modes.choice_learning_rows(), weight_sources=self.source_weights(now),
+            choices=[], weight_sources=self.source_weights(now),
             changes=changes, dated=published is not None,
             group_names=_group_names(self.a.group_prepared()) if has_group_evidence else None)
         scoped = (published or {}).get('playlist_feedback', {})

@@ -15,7 +15,7 @@ import pytest
 
 
 from yt_playlist.util.matching import identity_key
-from yt_playlist.library import playlist_generated
+from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.rec import rec_params
 from tests.conftest import FakeClient
 from tests.playlist_fixture_support import remote_catalog
@@ -682,7 +682,7 @@ def test_create_generated_playlist_stores_recipe_and_versions(store):
 
 
 def test_generated_selection_without_account_remains_complete_and_mirrors_on_return(store):
-    from yt_playlist.library.generated_composition import commands
+    from yt_playlist.composition.generated_composition import commands
     from tests.conftest import _track
 
     selected = [{'video_id': 'offline', 'title': 'Offline', 'artist': 'Artist', 'duration': 200}]
@@ -698,6 +698,7 @@ def test_generated_selection_without_account_remains_complete_and_mirrors_on_ret
 
 
 def test_create_and_record_logs_the_save_action_only_when_something_was_added(store, monkeypatch):
+    from yt_playlist.composition import generated_composition
     from yt_playlist.rec import measurement
 
     iid = store.accounts.upsert_account("main", None, True)
@@ -706,8 +707,8 @@ def test_create_and_record_logs_the_save_action_only_when_something_was_added(st
     fc._catalog.update(remote_catalog(tracks))
     calls = []
     monkeypatch.setattr(measurement, "record_action", lambda *a, **k: calls.append((a, k)))
-    result = playlist_generated.create_and_record(store, "Shared command", tracks, fc, 1.0, iid,
-        recipe={"model": "road_trip"})
+    result = generated_composition.commands(store, 1.0).create("Shared command", tracks, client=fc,
+        account_id=iid, recipe={"model": "road_trip"})
     assert result["added"] == 1
     assert len(calls) == 1
     args, kwargs = calls[0]

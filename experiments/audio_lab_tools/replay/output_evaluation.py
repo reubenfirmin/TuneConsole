@@ -44,7 +44,7 @@ def modules():
 
 
 def freeze(directory, database):
-    from yt_playlist.core import sample_files
+    from yt_playlist.repos import sample_files
     directory = inside(directory)
     directory.mkdir(parents=True, exist_ok=False)
     if not replay_runtime.runtime_identity()['runtime_snapshot']:
@@ -270,7 +270,7 @@ def profiles(data, arm, *, first_excerpts=False):
 
 
 def run(directory, arm, *, resume=None):
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.core.activity import cancellable_work
     from yt_playlist.rec import home_vibe, musical_character, mix_tuning, mode_surfaces, radio_tuning, vibe_pools
     from yt_playlist.rec.radio_candidates import RadioCandidates

@@ -182,6 +182,15 @@
     window.syncTopbarH?.();
   }
 
+  function hasPersistentMedia() {
+    const state = window.playbackController?.state?.();
+    const localAudio = state?.entry?.source === 'local' && state.paused === false;
+    const audio = document.querySelector('audio');
+    const elementPlaying = !!audio && !audio.paused && !audio.ended;
+    const tvActive = !!window.tvPlaybackControls?.active?.();
+    return localAudio || elementPlaying || tvActive;
+  }
+
   async function showPage(event) {
     if (event.info?.recovery && writes.size) { recoverPage(event.destination.url); return; }
     const request = {};
@@ -205,7 +214,26 @@
       if (!response.headers.get('Content-Type')?.includes('text/html'))
         throw Object.assign(new Error('Unexpected page response'), {httpStatus: response.status});
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const currentAssets = document.querySelector('meta[name="app-asset-version"]')?.content;
       const nextAssets = page.querySelector('meta[name="app-asset-version"]')?.content;
+      const currentShell = document.querySelector('meta[name="app-shell-version"]')?.content;
+      const nextShell = page.querySelector('meta[name="app-shell-version"]')?.content;
+      const destination = new URL(response.redirected ? response.url : event.destination.url, location.href);
+      const shellChanged = !!currentShell && !!nextShell && currentShell !== nextShell;
+      const assetsChanged = !!currentAssets && !!nextAssets && currentAssets !== nextAssets;
+      const brandReload = !!(event.info?.brand || event.sourceElement?.closest?.('a.brand'));
+      if (!event.formData && !hasPersistentMedia() && (shellChanged || (brandReload && assetsChanged))) {
+        // Reload the document when persistent shell scripts changed (or on an
+        // explicit logo click after any asset update) so normal navigation
+        // picks up the new JS runtime without requiring a hard refresh.
+        const target = destination.href;
+        setTimeout(() => {
+          if (target === location.href) location.reload();
+          else if (event.info?.refresh) location.replace(target);
+          else location.assign(target);
+        }, 0);
+        return;
+      }
       await loadAssets(page, event.signal);
       let next = page.querySelector('#app-page');
       if (!next) {
@@ -218,7 +246,6 @@
       // A quiet refresh can have started before a new save. Let that action
       // settle on its original controls before reconciling the page again.
       if (event.info?.recovery && writes.size) { recoverPage(event.destination.url); return; }
-      const destination = new URL(response.redirected ? response.url : event.destination.url, location.href);
       const current = new URL(previous);
       const state = event.info?.refresh && !event.formData
         && destination.pathname === current.pathname && destination.search === current.search ? {} : null;
@@ -326,6 +353,22 @@
     if (!event.detail.reconcile || activePage || recovery) return;
     recoverPage(renderedUrl);
   });
+  document.addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey
+        || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const brand = event.target.closest?.('.topbar a.brand[href="/"]');
+    if (!brand || location.pathname !== '/') return;
+    // Home tabs keep #panel hashes in the URL; without intercepting here,
+    // clicking the logo on /#radio is treated as a same-document hash removal
+    // and never fetches / to detect updated assets.
+    event.preventDefault();
+    if (window.navigation) {
+      navigation.navigate('/', {history: 'replace', info: {refresh: true, brand: true}});
+    } else {
+      location.assign('/');
+    }
+  });
+
   if (!window.navigation) return;
   navigation.addEventListener('navigate', event => {
     if (!document.getElementById('app-page') || !event.canIntercept || event.hashChange

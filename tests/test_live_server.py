@@ -15,8 +15,9 @@ import uvicorn
 
 from tests.live_server import LiveServer
 from tests.store_fixture_support import initialize_consumer, without_query_timing
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core import evidence_ledger
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence
 from yt_playlist.web.app import create_app
 from yt_playlist.web import app as webapp
@@ -50,6 +51,8 @@ def test_teardown_drains_real_response_before_removing_its_store(
                 store.conn.execute('PRAGMA wal_autocheckpoint=0')
                 opportunity = choice_evidence.issue(store, 'albums', [{'id': 'album'}], 100,
                     context={}, opportunity_id='held-menu')
+                while playback_feedback.drain(store, limit=128):
+                    pass
                 ledger = store.rec_ledger.evidence()
                 app = create_app(store, lambda: {}, now_fn=lambda: 101, background_work=False)
 
@@ -64,8 +67,9 @@ def test_teardown_drains_real_response_before_removing_its_store(
                 monkeypatch.setattr(evidence_ledger, '_sync_directory', hold_native_sync)
 
                 def publish():
-                    observations['published'] = choice_evidence.safe_respond(
-                        store, opportunity, 'choice', 101, option_id='album', action_id='one-choice')
+                    observations['published'] = app.state.ctx.work.command(
+                        choice_evidence.safe_respond, store, opportunity, 'choice', 101,
+                        option_id='album', action_id='one-choice', synchronous=True)
                     return observations['published']
 
                 @app.post('/held-response')
@@ -148,7 +152,7 @@ def test_teardown_drains_real_response_before_removing_its_store(
 
                 assert ledger.get('response', 'one-choice')['option_id'] == 'album'
                 assert not choice_evidence.respond(store, opportunity, 'choice', 102,
-                                                   option_id='album', action_id='one-choice')
+                                                   option_id='album', action_id='one-choice', synchronous=True)
                 assert len(ledger.records('response')) == 1
             finally:
                 release.set()

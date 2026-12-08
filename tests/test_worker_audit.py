@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from yt_playlist.controllers.worker_audit import FREQUENCY_GROUPS, OTHER_JOBS, ON_DEMAND_JOBS, PURPOSE_SUMMARIES, RECOMMENDATION_JOBS, inventory, page
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 from yt_playlist.rec.worker_queue import Job
 from yt_playlist.web.app import create_app
 

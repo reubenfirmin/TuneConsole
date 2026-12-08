@@ -70,6 +70,16 @@ class StoryTaxonomy:
 EMPTY_TAXONOMY = StoryTaxonomy()
 
 
+def capture_taxonomy():
+    from yt_playlist.util import genre_catalog, genre_family_data
+    records, labels = genre_catalog.catalog()
+    families, _, _, names = genre_family_data.load()
+    return StoryTaxonomy(
+        canonical={label: records[key]['name'] for label, (key, _, _) in labels.items()},
+        families=families,
+        family_names=frozenset(names) | {label.lower() for label in genre_catalog.family_labels().values()})
+
+
 
 def _norm(s):
     return (s or "").strip().lower()

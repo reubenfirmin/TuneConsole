@@ -814,16 +814,21 @@ class RadioCandidates:
         if not history:
             return next(iter(self.pools))
         recent = history[-8:]
-        self._read_vectors([t["key"] for t in recent])
-        center = None
+        if self.centroids:
+            self._read_vectors([t["key"] for t in recent])
+            center = None
+            for age, track in enumerate(reversed(recent)):
+                vector = self.vectors.get(track["key"])
+                if vector is not None:
+                    weighted = .8 ** age * vector
+                    center = weighted if center is None else center + weighted
+            if center is not None:
+                return max(self.centroids, key=lambda mid: _cosine(center, self.centroids[mid]))
+        votes = {}
         for age, track in enumerate(reversed(recent)):
-            vector = self.vectors.get(track["key"])
-            if vector is not None:
-                weighted = .8 ** age * vector
-                center = weighted if center is None else center + weighted
-        if center is None or not self.centroids:
-            return self.cluster_for(recent[-1])
-        return max(self.centroids, key=lambda mid: _cosine(center, self.centroids[mid]))
+            mid = self.cluster_for(track)
+            votes[mid] = votes.get(mid, 0.0) + .8 ** age
+        return max(votes, key=votes.__getitem__)
 
     def _score(self, track, history, target, feedback, genres):
         mid = self.cluster_for(track)

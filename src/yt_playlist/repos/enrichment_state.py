@@ -14,7 +14,7 @@ from yt_playlist.core.metadata_contract import EXPIRY
 from yt_playlist.repos import metadata_file_writes
 from yt_playlist.repos.enrichment_sql import LASTFM_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED
 from yt_playlist.repos.recording_library import ENRICHMENT_SQL
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 # The shared maintained scope avoids rebuilding Collection album membership
@@ -69,6 +69,11 @@ class EnrichmentStateRepo(Repo):
         row = self.conn.execute('SELECT video_id,album_browse_id FROM track_sources WHERE id=?',
                                 (entry_id,)).fetchone()
         return dict(row) if row else None
+
+    @lookup_read
+    def genre_work(self, recording_id, reference):
+        from yt_playlist.repos.recording_relationships import genre_work
+        return genre_work(self.conn, recording_id, reference)
 
     def _check_subject(self, inputs):
         current = self.conn.execute('SELECT recording_id,video_id FROM track_sources WHERE id=?',
@@ -412,6 +417,7 @@ class EnrichmentStateRepo(Repo):
             "FROM enrichment_provider_state s JOIN recordings r ON r.id=s.recording_id "
             "LEFT JOIN enrichment_provider_config cfg ON cfg.provider=s.provider "
             "WHERE s.status='retry' AND s.cycle=COALESCE(r.enrichment_run_history->>'$[#-1][1]',-1) "
+            f"AND EXISTS ({_ENRICHMENT_SUBJECT}) "
             "AND (cfg.status IS NULL OR cfg.status='available') "
             f"AND (s.provider<>'lastfm' OR EXISTS (SELECT 1 FROM ({tracks}) t WHERE {LASTFM_READY})) "
             "ORDER BY retry_at,s.at LIMIT 1").fetchone()
@@ -482,7 +488,8 @@ class EnrichmentStateRepo(Repo):
         rows = []
         if refresh is not None:
             rows = [dict(row) for row in self.conn.execute("SELECT r.id,r.enrichment_run_history->>'$[0][1]' first_enriched_at,s.at,s.status" +
-                " FROM recordings r LEFT JOIN enrichment_provider_state s ON s.recording_id=r.id AND s.provider=:provider AND s.status<>'queued' "
+                f" FROM ({ENRICHMENT_SQL}) scope JOIN recordings r ON r.id=scope.recording_id "
+                "LEFT JOIN enrichment_provider_state s ON s.recording_id=r.id AND s.provider=:provider AND s.status<>'queued' "
                 'WHERE r.id>:cursor ORDER BY r.id LIMIT :limit', dict(provider=provider, cursor=refresh['cursor'], limit=limit))]
         return {'frontier': refresh, 'configuration': dict(configuration) if configuration else None, 'runtime': True, 'rows': rows}
 

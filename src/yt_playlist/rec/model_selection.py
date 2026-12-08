@@ -15,7 +15,7 @@ METHODS = {"svd": "Playlist patterns (SVD)", "item2vec": "Track co-occurrence (I
 
 
 def _tracked_run(store, latest):
-    from yt_playlist.library.model_composition import followup
+    from yt_playlist.composition.model_composition import followup
     return followup(store).tracked(latest)
 
 
@@ -26,12 +26,12 @@ def readiness(store, now):
 
 def _forecast(store, previous, selected, now):
     """Save both top-20 predictions on the same candidate universe, before observing outcomes."""
-    from yt_playlist.library.model_composition import forecast as capture_forecast
+    from yt_playlist.composition.model_composition import forecast as capture_forecast
     return capture_forecast(store, previous, selected, now)
 
 
 def update_followup(store, now, *, now_fn=None):
-    from yt_playlist.library.model_composition import followup
+    from yt_playlist.composition.model_composition import followup
     return followup(store).update(now, now_fn=now_fn)
 
 
@@ -39,15 +39,6 @@ def maintain(store, now, *, now_fn=None):
     update_followup(store, now, now_fn=now_fn)
     from yt_playlist.rec import daily_model_selection
     return daily_model_selection.maintain(store, now)
-
-
-def recover_interrupted(store):
-    for run in store.model_selection.selection_runs(limit=1):
-        if run["status"] == "running":
-            if run.get('kind') == 'daily':
-                continue  # Detached comparisons resume from their saved predictions.
-            run.update(status="failed", reason="The app stopped during the comparison. Your current model was kept.")
-            store.model_selection.save_selection(run["id"], run)
 
 
 def view(store, now, *, limit=6):

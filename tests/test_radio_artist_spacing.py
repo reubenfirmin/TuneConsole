@@ -11,8 +11,8 @@ from tests.prepared_fixture_support import prepared_template
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing,
 )
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
 from yt_playlist.util.matching import identity_key
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
@@ -83,7 +83,6 @@ def prepare(store, groups):
     # artist populations without running provider ingestion for each recording.
     seed_publication_subjects(store, [{**track, 'album': '', 'year': '2002', 'duration_s': 200}
                                      for tracks in pools for track in tracks])
-    store.modes.replace_modes(modes, [], 1)
     publish_bundles(store, bundles)
     return pools
 
@@ -103,7 +102,6 @@ def test_artist_spacing_input_keeps_all_repeated_artists_and_published_candidate
     assert len({track['artist'] for track in tracks}) == 9
     source = spacing_template.source
     assert source.conn.execute('SELECT count(*) FROM recordings').fetchone()[0] == 54
-    assert len(source.modes.list_modes()) == 1
     assert source.recommendations.head('home')
     assert source.conn.execute('PRAGMA query_only').fetchone()[0] == 1
 

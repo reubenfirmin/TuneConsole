@@ -19,8 +19,11 @@ def transfer(store, monkeypatch, tmp_path):
     monkeypatch.setattr(executor, "with_retry", lambda fn: fn())
     capture_delays = []
     capture = partial(undo_capture.capture_post, sleep=capture_delays.append)
+    capture_snapshot = partial(undo_capture.capture_post_snapshot, sleep=capture_delays.append)
     monkeypatch.setattr(undo_capture, 'capture_post', capture)
+    monkeypatch.setattr(undo_capture, 'capture_post_snapshot', capture_snapshot)
     monkeypatch.setattr(executor, '_capture_post', capture)
+    monkeypatch.setattr(executor, '_capture_post_snapshot', capture_snapshot)
     source_identity = store.accounts.upsert_account("Source", None, True)
     target_identity = store.accounts.upsert_account("Target", None, False)
     tracks = [_track("v1", "One", "Artist"), _track("v2", "Two", "Artist")]

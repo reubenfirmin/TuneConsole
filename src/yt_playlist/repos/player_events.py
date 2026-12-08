@@ -5,7 +5,7 @@ import json
 from yt_playlist.repos import mood, taste_axes
 from yt_playlist.core.db_revisions import keyed_reads
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
-from yt_playlist.repos.sql import fetch_in_chunks, in_placeholders
+from yt_playlist.core.sql import fetch_in_chunks, in_placeholders
 
 
 _PLAYBACK_ACTIVITY = "(kind='bye' OR (video_id IS NOT NULL AND kind IN ('tick','state')))"

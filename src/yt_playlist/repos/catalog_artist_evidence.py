@@ -1,55 +1,50 @@
 """Read complete performing credits for catalog version matching."""
 from collections import defaultdict
-from functools import lru_cache
 import json
-from yt_playlist.util.matching import artist_key
-from yt_playlist.repos.sql import in_placeholders
-
-
-@lru_cache(maxsize=16384)
-def candidate_name(value):
-    """Nominate spelling variants for investigation; this is not identity proof."""
-    return artist_key(value or '').replace(' ', '')
+from yt_playlist.util.matching import artist_key, candidate_name
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def source_credits(conn, source_ids):
-    placeholders = in_placeholders(source_ids)
     current, retained, bound = defaultdict(list), defaultdict(list), defaultdict(list)
     current_providers = defaultdict(set)
-    for row in conn.execute(f'''
-        SELECT entry_id,artist_id,credit,source FROM entry_artists
-        WHERE entry_id IN ({placeholders}) ORDER BY entry_id,position
-    ''', source_ids):
-        current[row['entry_id']].append((row['artist_id'], row['credit']))
-        current_providers[row['entry_id']].add(row['source'])
-    for row in conn.execute(f'''
-        SELECT o.entry_id,o.source,c.members_json FROM artist_credit_observations o
-        JOIN artist_credits c ON c.id=o.credit_id
-        WHERE o.entry_id IN ({placeholders}) AND o.retired=0
-          AND (o.source='youtube' OR o.source LIKE 'confirmed_recording_credit:%')
-        ORDER BY o.id
-    ''', source_ids):
-        target = retained if row['source'] == 'youtube' else bound
-        target[row['entry_id']].append([(member[0], member[1]) for member in json.loads(row['members_json'])])
+    for batch in chunked(source_ids):
+        placeholders = in_placeholders(batch)
+        for row in conn.execute(f'''
+            SELECT entry_id,artist_id,credit,source FROM entry_artists
+            WHERE entry_id IN ({placeholders}) ORDER BY entry_id,position
+        ''', batch):
+            current[row['entry_id']].append((row['artist_id'], row['credit']))
+            current_providers[row['entry_id']].add(row['source'])
+        for row in conn.execute(f'''
+            SELECT o.entry_id,o.source,c.members_json FROM artist_credit_observations o
+            JOIN artist_credits c ON c.id=o.credit_id
+            WHERE o.entry_id IN ({placeholders}) AND o.retired=0
+              AND (o.source='youtube' OR o.source LIKE 'confirmed_recording_credit:%')
+            ORDER BY o.id
+        ''', batch):
+            target = retained if row['source'] == 'youtube' else bound
+            target[row['entry_id']].append([(member[0], member[1]) for member in json.loads(row['members_json'])])
     captures = [*current.values(), *(credit for values in (*retained.values(), *bound.values()) for credit in values)]
     identities = {identity for credit in captures for identity, _ in credit if identity is not None}
     if not identities:
         return {}
     profiles = {}
-    placeholders = in_placeholders(identities)
-    for row in conn.execute(f'''
-        SELECT original.id AS original_id,a.id,a.contextual_credit,
-               p.provider,p.provider_id
-        FROM artists original
-        JOIN artists a ON a.id=COALESCE(original.redirect_artist_id,original.id)
-        LEFT JOIN artist_provider_ids p ON p.artist_id=a.id
-        WHERE original.id IN ({placeholders}) ORDER BY original.id,p.provider,p.provider_id
-    ''', tuple(identities)):
-        member = profiles.setdefault(row['original_id'], {
-            'artist_id': row['id'],
-            'ambiguous': bool(row['contextual_credit']), 'providers': []})
-        if row['provider']:
-            member['providers'].append((row['provider'], row['provider_id']))
+    for batch in chunked(identities):
+        placeholders = in_placeholders(batch)
+        for row in conn.execute(f'''
+            SELECT original.id AS original_id,a.id,a.contextual_credit,
+                   p.provider,p.provider_id
+            FROM artists original
+            JOIN artists a ON a.id=COALESCE(original.redirect_artist_id,original.id)
+            LEFT JOIN artist_provider_ids p ON p.artist_id=a.id
+            WHERE original.id IN ({placeholders}) ORDER BY original.id,p.provider,p.provider_id
+        ''', batch):
+            member = profiles.setdefault(row['original_id'], {
+                'artist_id': row['id'],
+                'ambiguous': bool(row['contextual_credit']), 'providers': []})
+            if row['provider']:
+                member['providers'].append((row['provider'], row['provider_id']))
     def resolve(credit):
         return [{**profiles.get(identity, {'artist_id': identity, 'ambiguous': True, 'providers': []}),
                  'credit': label} for identity, label in credit]

@@ -76,8 +76,7 @@ class EnrichmentConflicts:
             if prior.get('retry_at', 0) > self.now():
                 self.next_pass_at = min(self.next_pass_at, prior['retry_at'])
         try:
-            with self.state.subject_guard(entry, recording):
-                self.state.queue_provider_jobs(entry, recording, jobs)
+            self.state.queue_provider_jobs(entry, recording, jobs)
             completed = self.run_batch([{**track, 'job_id': recording, 'provider_jobs': jobs}],
                                        'conflicts', should_stop, activity)
         except SubjectChanged:

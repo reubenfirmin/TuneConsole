@@ -5,7 +5,7 @@ from yt_playlist.core import model_restore_artifact
 from yt_playlist.repos import recommendation_work
 from yt_playlist.core.db_revisions import setting_reads
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 class ModelSelectionRepo(Repo):

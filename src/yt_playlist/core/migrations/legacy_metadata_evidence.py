@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import sqlite3
 
 from yt_playlist.core import metadata_values as values
-from yt_playlist.repos import metadata_selections
+from yt_playlist.repos import genre_identity, metadata_selections
 from . import legacy_metadata_choice_selections as metadata_choice_selections
 from yt_playlist.core.metadata_contract import clock as _clock
 
@@ -47,7 +47,8 @@ def record_provider(conn, delivery_id, fields, *, units=None, source_run_id=None
     units = units or {}
     if not isinstance(units, Mapping) or units.keys() - fields.keys():
         raise ValueError('Metadata units must belong to the supplied fields')
-    prepared = {field: values.prepare(conn, field, value, unit=units.get(field)) for field, value in fields.items()}
+    prepared = {field: genre_identity.prepare_metadata_value(conn, field, value, unit=units.get(field))
+                for field, value in fields.items()}
     return record_prepared(conn, delivery_id, prepared, source_run_id=source_run_id)
 
 
@@ -118,8 +119,8 @@ def choose(conn, entry_id, field, value=None, *, withdraw=False, source='user', 
     now, scope = _clock(now), values.scope(field)
     if type(withdraw) is not bool or not isinstance(source, str) or not source:
         raise ValueError('Invalid metadata choice operation or source')
-    prepared = values.Value('withdrawn') if withdraw else values.prepare(conn, field, value,
-        unit=values.DEFAULT_UNIT.get(field) if value not in (None, '') else None)
+    prepared = values.Value('withdrawn') if withdraw else genre_identity.prepare_metadata_value(
+        conn, field, value, unit=values.DEFAULT_UNIT.get(field) if value not in (None, '') else None)
     with _atomic(conn):
         subject = conn.execute('SELECT recording_id,video_id FROM track_sources WHERE id=?', (entry_id,)).fetchone()
         if subject is None or expected_recording_id is not None and subject['recording_id'] != expected_recording_id:
@@ -151,8 +152,8 @@ def effective(conn, entry_id, field):
             return selected_label(conn, value_from_row(row))
         return value_from_row(row).selected()
     if field in values.RECORDING_FIELDS:
-        from yt_playlist.repos import genre_classifications
-        expression = genre_classifications.read_expression(conn, 'r', 'recordings') if field == 'genre' else f'r.{field}'
+        from yt_playlist.repos import genre_contract
+        expression = genre_contract.expression('r') if field == 'genre' else f'r.{field}'
         row = conn.execute(f'SELECT {expression} FROM track_sources e JOIN recordings r ON r.id=e.recording_id '
                            'WHERE e.id=?', (entry_id,)).fetchone()
     else:

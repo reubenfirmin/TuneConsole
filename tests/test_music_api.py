@@ -125,7 +125,6 @@ def test_metadata_reports_reused_selected_pool_once_without_ppr_or_old_surfaces(
                 conn.execute('''INSERT INTO recommendation_surface_pools
                     (generation_id,surface,mode_key,purpose,pool_id) VALUES (?,'home',?,'card',?)''',
                     (generation, str(mode), pool))
-            conn.execute("UPDATE recommendation_generations SET status='ready' WHERE id=?", (generation,))
             conn.execute("UPDATE recommendation_generations SET status='published',published_at=2 WHERE id=?", (generation,))
         conn.execute('UPDATE recommendation_generation_surfaces SET selected=1 WHERE generation_id=?',
                      (generations[0],))

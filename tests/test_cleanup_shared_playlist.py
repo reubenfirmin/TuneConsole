@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import FakeClient, _track
-from yt_playlist.library import analysis
+from yt_playlist.controllers.cleanup import prepare_cleanup
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.library.executor import (
     MergePlan, _verify_and_delete, execute_planned, serialize_plan)
 from yt_playlist.library.ops import PlaylistOps
@@ -31,7 +32,7 @@ def shared_playlist(store):
 
 def test_cleanup_compares_remote_lists_once_and_preserves_memberships(store, shared_playlist):
     memberships, clients, ops, track = shared_playlist
-    state = analysis.prepare_cleanup(store)
+    state = prepare_cleanup(store)
     assert len(state.memberships.playlists) == 2
     assert len(state.playlists) == 1
     assert not analysis.find_identical_groups(state)
@@ -40,7 +41,7 @@ def test_cleanup_compares_remote_lists_once_and_preserves_memberships(store, sha
     account = next(iter(clients))
     duplicate = store.playlists.upsert_playlist(account, 'COPY', 'Copy', 1, '', 1)
     store.playlists.set_playlist_tracks(duplicate, [track])
-    state = analysis.prepare_cleanup(store)
+    state = prepare_cleanup(store)
     assert len(state.memberships.playlists) == 3
     groups = analysis.find_identical_groups(state)
     assert len(groups) == 1
@@ -49,7 +50,7 @@ def test_cleanup_compares_remote_lists_once_and_preserves_memberships(store, sha
 
     other = store.tracks.upsert_track('two', 'Second song', 'Artist', None, 200)
     store.playlists.set_playlist_tracks(duplicate, [track, other])
-    state = analysis.prepare_cleanup(store)
+    state = prepare_cleanup(store)
     assert len(state.relationships(1)[1]) == 1
     assert len(store.playlists.get_playlists()) == 3
 
@@ -172,7 +173,7 @@ def test_keep_one_retains_owner_alternative_but_never_retries_uncertain_deletion
         assert (deleted, errors) == (1, [])
         assert clients[accounts[2]].deleted == ['COPY']
         assert all(store.playlists.get_playlist(pid) is None for pid in playlists[1:])
-        assert not analysis.find_identical_groups(analysis.prepare_cleanup(store))
+        assert not analysis.find_identical_groups(prepare_cleanup(store))
         assert {a.status for a in actions} == {'delete_failed', 'executed'}
         owner_action = next(a for a in actions if a.status == 'executed')
         undo_action(store, owner_action.id, clients, 3)

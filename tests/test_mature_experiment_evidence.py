@@ -7,7 +7,7 @@ import pytest
 from tests.prepared_fixture_support import capture_template, cleanup_memory_files, roots
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from tests.test_experiment_ledger import _seed_mature_live_arms
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import experiments, scorecard
 
 

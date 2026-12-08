@@ -171,7 +171,7 @@ defines bounded lateness, partial coverage and interruption handling.
 `road_trip_mix.construct` accepts a fixed request and random source, returning
 allocation, ordering and shortfalls. `road_trip` owns drafts, incremental work,
 edits, quotas and persistence shape. Routes persist through `repos.road_trip`
-and create playlists through `library.playlist_generated`.
+and create playlists through `library.generated_acquisition`.
 
 Setup offers usable songs and prepared mixes/albums as they become available;
 fitted taste modes are not a universal prerequisite. Feedback alone does not

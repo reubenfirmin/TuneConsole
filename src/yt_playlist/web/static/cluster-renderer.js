@@ -6,7 +6,7 @@ function createClusterRenderer() {
   const thumbnails = new Map();
   let palette = null, wellSprite = null, wellRadius = null;
   const C = new Proxy({}, {get: (_, k) => (palette || (palette = window.themePalette({
-    bg: '--bg', surface: '--graph-node', border: '--border-2', text: '--text', dim: '--dim',
+    bg: '--canvas', surface: '--graph-node', border: '--border-strong', text: '--text', dim: '--dim',
     accent: '--accent', trunk: '--trunk', danger: '--danger', boost: '--boost',
     chip: '--graph-chip', nodeHi: '--graph-node-hi', node2: '--graph-node-2',
     link: '--graph-link', grid: '--graph-grid', glow: '--graph-glow',

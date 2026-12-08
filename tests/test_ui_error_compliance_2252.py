@@ -150,6 +150,7 @@ def test_bridge_skip_playback_and_artist_start_sanitize_errors(store, monkeypatc
     # PlaybackCommands.play logs and returns {'ok': False} without raw error text
     bad_playlists = Mock()
     bad_playlists.get_playlists.side_effect = RuntimeError(SECRET)
+    bad_playlists.get_playlist_by_provider_id.side_effect = RuntimeError(SECRET)
     cmds = PlaybackCommands(
         Mock(), Mock(), None, bad_playlists, Mock(), Mock(),
         radio=None, work=Mock(), now=lambda: 1.0, ops=Mock(),
@@ -207,17 +208,7 @@ def test_previously_silent_exception_handlers_log_failures(store, monkeypatch, c
     playlist_deletion._reconcile_failed_run(bad_store, 7, {}, 100.0)
     assert "reconcile-boom" in caplog.text
 
-    # 2. GeneratedPlaylists._confirmed_effects -> _log_pick failure
-    modes = Mock()
-    modes.log_pick.side_effect = RuntimeError("logpick-boom")
-    gp = GeneratedPlaylists(
-        access=Mock(), modes=modes, create=Mock(), now=lambda: 100.0,
-        measure=Mock(), respond=Mock(), enrich=Mock(), navigate=Mock(),
-    )
-    gp._confirmed_effects({"pid": 3, "added": 2}, {"mode_id": 5, "ranker": "r"})
-    assert "logpick-boom" in caplog.text
-
-    # 3. ListeningAnalytics._discard_pending
+    # 2. ListeningAnalytics._discard_pending
     repo = SimpleNamespace(discard_pending_files=Mock(side_effect=RuntimeError("discard-boom")))
     la = ListeningAnalytics(repo, SimpleNamespace(), read_file=Mock(), exists_file=Mock())
     la._discard_pending([(1, None)])

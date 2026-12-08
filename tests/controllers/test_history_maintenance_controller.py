@@ -6,7 +6,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.history_maintenance import HistoryMaintenance
-from yt_playlist.core.history_files import HistoryRepairFiles
+from yt_playlist.repos.history_files import HistoryRepairFiles
 from yt_playlist.repos.history import HistoryRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')

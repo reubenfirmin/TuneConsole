@@ -8,7 +8,7 @@ import pytest
 from tests.historical_captures import retained_capture
 from yt_playlist.core.migrations import Migration,MigrationError,migrate
 from yt_playlist.core.migrations.runner import Context
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def stamp(local,zone):

@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 
 from yt_playlist.core.activity import WorkClosing
-from yt_playlist.core.worker_coordinator import Again, finalize
+from yt_playlist.core.worker_coordinator import Again, BACKGROUND, finalize
 
 logger = logging.getLogger(__name__)
 REFILL = 'radio_preview_refill'
@@ -58,16 +58,20 @@ class RadioDirectionJobs:
                 lane = self._lanes.get(name)
                 if lane is None:
                     lane = self._lanes[name] = _Lane(s, kind)
-                    schedule.append(name)
+                    schedule.append((name, kind))
                 lane.queued[slot] = force or lane.queued.get(slot, False)
                 lane.requested.setdefault(slot, time.monotonic())
                 s.directions.pending[slot] = ('refill' if kind == REFILL and s.directions.slots[slot]
                                               else 'replacement')
             s.directions_pending = bool(s.directions.pending)
             s.directions_worker_active = s.directions_pending
-        for name in schedule:
+        for name, kind in schedule:
             try:
-                self.work.schedule(name, lambda name=name: self._turn(name), parallel=True)
+                # Background stream calculations use BACKGROUND parallel so they
+                # never wait behind serial maintenance AND never occupy the single
+                # foreground INTERACTIVE slot reserved for user DB actions.
+                self.work.schedule(name, lambda name=name: self._turn(name),
+                                   priority=BACKGROUND, parallel=True)
             except WorkClosing:
                 self.cancel(s)
 
@@ -127,7 +131,7 @@ class RadioDirectionJobs:
                 self.cancel(s)
                 return
             published = self.listening.publish_direction(s, result) if result is not None else ()
-            changed = bool(published)
+            changed = bool(published) and published[0] is not None
             lane.running = None
             delay = 0
             if result is None:
@@ -163,11 +167,22 @@ class RadioDirectionJobs:
                 s.directions.pending = pending
             s.directions_pending = bool(pending)
             s.directions_worker_active = s.directions_pending
+            was_filling = bool(s.directions and s.directions.filling)
             if s.directions and not pending:
                 s.directions.filling = False
                 s.feedback_dirty = False
-        if changed:
+            finished_filling = was_filling and bool(
+                s.directions and not s.directions.filling and any(s.directions.slots))
+        if changed or finished_filling:
             # The controller checkpoints and schedules queue work here; provider
             # acquisition and ranking must stay out of this writer callback.
-            self.published(s, slot)
+            # Never strand remaining queued slots in this lane if checkpoint
+            # persistence fails transiently.
+            try:
+                self.published(s, slot)
+            except WorkClosing:
+                raise
+            except Exception:
+                logger.warning('On Air stream publication callback deferred: slot=%s kind=%s',
+                               slot, lane.kind, exc_info=True)
         return Again(delay) if more else None

@@ -8,7 +8,7 @@ from yt_playlist.repos.artist_keys import canonical_id
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.repos import collection_file_writes
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 _RECIPE_COLUMNS = ('id,name,own_pct,target_minutes,familiarity_pct,last_playlist_id,created_at,updated_at,'
                    'selections')
@@ -18,7 +18,7 @@ class RoadTripRepo(Repo):
     @finalizer
     @synchronized
     def reserve_draft_file(self, owner, integrity):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             return collection_file_writes.reserve(self.conn, 'road-trip-draft', owner, integrity)
 
     @contextmanager
@@ -147,7 +147,7 @@ class RoadTripRepo(Repo):
     @finalizer
     @synchronized
     def rekey_draft_reference(self, identity, expected_revision, revision, reference, *, file_id):
-        with self.conn.atomic():
+        with self.conn.atomic(join=True):
             changed = bool(self.conn.execute('UPDATE road_trip_recipes SET draft_revision=?,recovery_filename=?,'
                 'recovery_digest=?,recovery_bytes=? WHERE draft_id=? AND draft_revision=?',
                 (revision, *reference, identity, expected_revision)).rowcount)

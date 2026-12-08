@@ -28,17 +28,18 @@ def test_track_like_toggles_liked_music(store, live_client):
     client = FakeClient()
     c = live_client(create_app(store, lambda: {iid: client}, now_fn=lambda: 1, background_work=False))
 
+    recording = store.tracks.recording_for_source("v1")
     # like -> filled heart, rate_song LIKE, song added to the local LM playlist
-    r = c.post("/track/like", data={"video_id": "v1", "on": "1"})
-    assert r.status_code == 200 and r.json() == {'ok': True, 'recording_id': 1, 'status': 'LIKE'}
+    r = c.post(f"/track/recording/{recording}/rating", data={"status": "LIKE"})
+    assert r.status_code == 200 and r.json() == {'ok': True, 'recording_id': recording, 'status': 'LIKE'}
     assert store.charts.playlist_tracks_detail(pl)[0]['liked'] is True
     eventually(lambda: client.rated == [("v1", "LIKE")])
     lm_id = next(p.id for p in store.playlists.get_playlists() if p.provider_playlist_id == "LM")
     assert len(store.playlists.get_playlist_tracks_with_meta(lm_id)) == 1   # song added to local LM
 
     # unlike -> outline heart, rate_song INDIFFERENT, removed from local LM
-    r = c.post("/track/like", data={"video_id": "v1", "on": ""})
-    assert r.status_code == 200 and r.json() == {'ok': True, 'recording_id': 1, 'status': 'INDIFFERENT'}
+    r = c.post(f"/track/recording/{recording}/rating", data={"status": "INDIFFERENT"})
+    assert r.status_code == 200 and r.json() == {'ok': True, 'recording_id': recording, 'status': 'INDIFFERENT'}
     assert store.charts.playlist_tracks_detail(pl)[0]['liked'] is False
     eventually(lambda: client.rated[-1] == ("v1", "INDIFFERENT"))
     assert len(store.playlists.get_playlist_tracks_with_meta(lm_id)) == 0   # removed from local LM
@@ -109,7 +110,7 @@ def test_unknown_track_like_without_main_account_does_not_use_another_account(st
     iid = store.accounts.upsert_account("alt", None, False)       # no main configured
     other_account = FakeClient()
     c = _client(store, lambda: {iid: other_account})
-    r = c.post("/track/like", data={"video_id": "v1", "on": "1"})
+    r = c.post("/now-playing/rate", json={"action": "like", "videoId": "v1", "likeStatus": "LIKE"})
     assert r.status_code == 200 and r.json() == {'ok': False}
     assert other_account.rated == []
     assert store.playback_feedback.pending() == 0
@@ -118,7 +119,8 @@ def test_unknown_track_like_without_main_account_does_not_use_another_account(st
 @pytest.mark.parametrize("status", ["LIKE", "DISLIKE", "INDIFFERENT"])
 @pytest.mark.parametrize("synced_likes", [False, True])
 def test_saved_rating_drives_both_hearts_and_survives_stale_player(store, status, synced_likes, live_client):
-    from yt_playlist.library import live_plays, player_events
+    from yt_playlist.library import live_plays
+    from tests import player_event_support as player_events
 
     iid = store.accounts.upsert_account("main", None, True)
     if synced_likes:
@@ -185,7 +187,8 @@ def test_failed_provider_delivery_preserves_the_saved_clear_and_retries(store, m
     store.tracks.upsert_track("v1", "Song", "Artist", None, 200, 1)
     client = FakeClient()
     c = live_client(create_app(store, lambda: {iid: client}, now_fn=lambda: 1, background_work=False))
-    assert c.post("/track/like", data={"video_id": "v1", "on": "1"}).status_code == 200
+    recording = store.tracks.recording_for_source("v1")
+    assert c.post(f"/track/recording/{recording}/rating", data={"status": "LIKE"}).status_code == 200
     eventually(lambda: client.rated == [('v1', 'LIKE')])
     attempts = []
     original = client.rate_song

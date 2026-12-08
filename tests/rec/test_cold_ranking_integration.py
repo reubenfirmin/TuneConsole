@@ -6,8 +6,8 @@ import pytest
 
 from tests.enrichment_support import seed_discovered_enrichment
 from tests.retained_rating_support import apply_model_ratings
-from yt_playlist.rec import (artist_model, candidate_refresh, discover, embedding_vectors as embed, mode_surfaces,
-                             rec_params, scoring, surfaces, transient)
+from yt_playlist.composition import mode_composition
+from yt_playlist.rec import artist_model, candidate_refresh, discover, embedding_vectors as embed, rec_params, scoring, surfaces, transient, mode_inputs as mode_surfaces
 from yt_playlist.util.matching import identity_key
 
 
@@ -89,7 +89,7 @@ def test_owned_dislike_excludes_one_recording_without_changing_scores(store, col
         _, before = scoring.score_with_traces(store, taste, track_keys, matrix, index, now)
     else:
         assert discover.ContentProjection.fit(store) is None
-    baseline = mode_surfaces.prepare_bundles(store, now)
+    baseline = mode_composition.prepare_bundles(store, now)
     assert baseline
     assert not candidate_refresh.due(store, now)
     base_catalog = {row['key']: row['score'] for row in baseline['all']['explore']}
@@ -100,7 +100,7 @@ def test_owned_dislike_excludes_one_recording_without_changing_scores(store, col
     disliked = library_keys[0]
     apply_model_ratings(store, {disliked: 'DISLIKE'}, now)
     assert candidate_refresh.due(store, now)
-    adjusted = mode_surfaces.prepare_bundles(store, now)
+    adjusted = mode_composition.prepare_bundles(store, now)
     catalog = {row['key']: row['score'] for row in adjusted['all']['explore']}
     fresh = {row['key']: row['score'] for row in adjusted['all']['fresh']}
     assert disliked not in catalog
@@ -112,7 +112,7 @@ def test_owned_dislike_excludes_one_recording_without_changing_scores(store, col
 
     apply_model_ratings(store, {disliked: 'INDIFFERENT'}, now)
     assert candidate_refresh.due(store, now)
-    cleared = mode_surfaces.prepare_bundles(store, now)
+    cleared = mode_composition.prepare_bundles(store, now)
     assert {row['key']: row['score'] for row in cleared['all']['explore']} == base_catalog
     assert {row['key']: row['score'] for row in cleared['all']['fresh']} == base_fresh
 
@@ -179,7 +179,7 @@ def test_cold_projection_uses_shared_ranked_artist_neighbors(store, cold_library
 
 @pytest.mark.parametrize('compatible', [True, False])
 def test_discovered_dislike_only_changes_recording_eligibility(store, cold_library, compatible, monkeypatch):
-    from yt_playlist.library.road_trip_composition import transitions
+    from yt_playlist.composition.road_trip_composition import transitions
 
     _, _, library_keys, cold = cold_library
     near, other = library_keys[1], library_keys[11]
@@ -199,7 +199,7 @@ def test_discovered_dislike_only_changes_recording_eligibility(store, cold_libra
     monkeypatch.setattr(projection, '_fit_library', classmethod(count_fit))
 
     def scores():
-        prepared = mode_surfaces.prepare_bundles(store, now)
+        prepared = mode_composition.prepare_bundles(store, now)
         catalog = {row['key']: row['score'] for row in prepared['all']['explore']}
         tracks = trip.capture(state, now).ranking
         with store.read_view(pinned=True) as reader:

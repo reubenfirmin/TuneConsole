@@ -3,7 +3,7 @@ import pytest
 
 from tests.conftest import seed_catalog_track
 from tests.group_support import publish_keyed
-from yt_playlist.library.taste_composition import liked_landscape
+from yt_playlist.composition.taste_composition import liked_landscape
 from yt_playlist.repos import live_group_queries, recording_neighbor_edges
 
 

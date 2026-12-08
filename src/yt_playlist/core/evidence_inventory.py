@@ -62,9 +62,6 @@ class Inventory:
             return entry
         return None
 
-    def _entry(self, key, kind, info):
-        return self._entry_for_identity(key, kind, info.identity)
-
     def cached(self, path, kind):
         key = str(path.relative_to(self.ledger.directory))
         if key not in self.entries:

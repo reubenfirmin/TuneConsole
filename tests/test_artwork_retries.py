@@ -8,7 +8,7 @@ import urllib.error
 
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.enrich.enrich_worker import EnrichWorker
 from yt_playlist.integrations.coverartarchive import CoverArtArchiveIAO, COVER_TTL
 from yt_playlist.providers import coverart

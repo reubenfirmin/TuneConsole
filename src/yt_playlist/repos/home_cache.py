@@ -1,5 +1,5 @@
 """SQL metadata and atomic heads for the Home mix cache."""
-from yt_playlist.core import home_outputs
+from yt_playlist.repos import home_outputs
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos import publication_files
 from yt_playlist.repos.base import Repo, lookup_read, synchronized

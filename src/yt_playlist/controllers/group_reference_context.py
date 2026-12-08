@@ -1,5 +1,6 @@
 """Resolve explicit recommendation publication references in captured context."""
-from yt_playlist.core import choice_checkpoints, recommendation_references
+from yt_playlist.core import choice_checkpoints
+from yt_playlist.repos import recommendation_references
 
 
 def resolve(captured, ledger):

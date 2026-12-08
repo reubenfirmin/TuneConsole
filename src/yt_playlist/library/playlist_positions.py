@@ -3,6 +3,7 @@ import json
 import logging
 from contextlib import ExitStack
 
+from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.library.playlist_snapshot import validate_playlist
 from yt_playlist.library.playlist_policy import placement_moves
 from yt_playlist.util.action_kinds import ADD_TRACKS
@@ -76,22 +77,27 @@ def retry_insertions(store, playlist_id, client, now, *, attempts=3):
                     stack.callback(store.actions.release_deletion,claim)
                 with_retry(move_if_pending, attempts=attempts,
                            base_delay=0.1, operation=f"place alternate versions in {pl.title!r}")
+                def _finish_executed():
+                    with store._lock:
+                        current = store.actions.get_action(action.id)
+                        if current is None or current.status!='pending' or current.revision!=action.revision:
+                            return
+                        store.actions.update_action(action.id,'executed',now,expected_revision=action.revision,target_claims=claims)
+                        _retain_local_order(store,playlist_id,plan,now)
+                finalize(_finish_executed)
+        except Exception:  # noqa: BLE001 - the add succeeded; retain the unfinished placement
+            def _finish_pending():
                 with store._lock:
                     current = store.actions.get_action(action.id)
-                    if current is None or current.status!='pending' or current.revision!=action.revision:
-                        continue
-                    store.actions.update_action(action.id,'executed',now,expected_revision=action.revision,target_claims=claims)
-                    _retain_local_order(store,playlist_id,plan,now)
-        except Exception:  # noqa: BLE001 - the add succeeded; retain the unfinished placement
-            with store._lock:
-                current = store.actions.get_action(action.id)
-                if (current is None or current.status != "pending"
-                        or current.revision != action.revision):
-                    continue
+                    if (current is None or current.status != "pending"
+                            or current.revision != action.revision):
+                        return False
+                    logger.warning("alternate placement remains pending for playlist %s (action %s)",
+                                   playlist_id, action.id, exc_info=True)
+                    _retain_local_order(store, playlist_id, plan, now)
+                    return True
+            if finalize(_finish_pending):
                 remaining += 1
-                logger.warning("alternate placement remains pending for playlist %s (action %s)",
-                               playlist_id, action.id, exc_info=True)
-                _retain_local_order(store, playlist_id, plan, now)
     return remaining
 
 

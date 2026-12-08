@@ -2,7 +2,7 @@
 from yt_playlist.repos.album_queries import FETCH_STATE
 from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
 from yt_playlist.repos.base import Repo, synchronized
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 _TASTE_FILTER = """COALESCE(is_generated,0)=0 AND NOT EXISTS (

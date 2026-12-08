@@ -7,25 +7,25 @@ and listening history, and the saved occurrence for queue position.
 from yt_playlist.util.matching import artist_key, normalize
 
 
+def normalize_playlist_id(value):
+    """Strip YouTube Music watch/browse prefixes while keeping app scopes intact."""
+    if not value:
+        return ''
+    return value.removeprefix('RDAMPL').removeprefix('VL')
+
+
 def observation(body):
     """Use one shape for sensor frames and captured player snapshots."""
     item = body.get('queue_item') or body.get('queueItem') or {}
     return {
         'video': body.get('video_id') or body.get('videoId'),
         'playlist': body.get('playlist_ytm_id') or body.get('playlist') or '',
+        'context_playlist': body.get('playlist_context') or body.get('playlistContext') or '',
         'counterpart': item.get('video_id') or item.get('videoId'),
         'counterpart_playlist': item.get('playlist') or '', 'index': item.get('index'),
         'title': body.get('title'), 'artist': body.get('artist'),
         'metadata_verified': body.get('metadata_verified', body.get('metadataVerified')) is not False,
     }
-
-
-def member_rows(members):
-    """Keep the shared Music API's recording population and occurrence order."""
-    return [{'id': member['occurrence_id'], 'recording_id': member['recording_id'],
-             **member['metadata'],
-             'youtube_ids': [source['video_id'] for source in member['sources'] if source.get('video_id')]}
-            for member in members]
 
 
 def matching_rows(entries, playing, tracks):
@@ -40,8 +40,8 @@ def matching_rows(entries, playing, tracks):
         return []
     videos = {actual['video']}
     if (actual['counterpart'] and actual['playlist']
-            and actual['counterpart_playlist'].removeprefix('RDAMPL')
-            == actual['playlist'].removeprefix('RDAMPL')):
+            and normalize_playlist_id(actual['counterpart_playlist'])
+            == normalize_playlist_id(actual['playlist'])):
         videos.add(actual['counterpart'])
     exact = [item for item in entries if videos.intersection({
         item.get('video_id'), item.get('primary_video_id'), *item.get('youtube_ids', ())})]
@@ -63,12 +63,31 @@ def matching_rows(entries, playing, tracks):
             and artist_key(item.get('artist')) == artist]
 
 
+def _is_local_only_entry(entry):
+    if entry.get('video_id') or entry.get('primary_video_id') or entry.get('youtube_ids'):
+        return False
+    return (entry.get('source') == 'local'
+            or ('youtube_ids' in entry and not entry['youtube_ids'])
+            or ('primary_video_id' in entry and entry['primary_video_id'] is None))
+
+
 def matching_occurrence(entries, playing, tracks):
     matches = matching_rows(entries, playing, tracks)
     if len(matches) > 1:
         index = observation(playing)['index']
-        matches = [item for position, item in enumerate(entries)
-                   if item in matches and position == index]
+        if index is None:
+            return None
+        # YouTube Music's queue_item.index counts YouTube-projected entries
+        # (omitting local-only files). For all-YouTube lists this equals enumerate().
+        projected = 0
+        resolved = []
+        for item in entries:
+            if _is_local_only_entry(item):
+                continue
+            if item in matches and projected == index:
+                resolved.append(item)
+            projected += 1
+        matches = resolved
     return matches[0] if len(matches) == 1 else None
 
 
@@ -106,7 +125,7 @@ def validated_body(store, body, account):
     actual, hint = body.get('playlist') or '', body.get('playlistContext') or ''
     selected, rejected = None, False
     for reference in dict.fromkeys(value for value in (hint, actual) if value):
-        provider = reference.removeprefix('RDAMPL').removeprefix('VL')
+        provider = normalize_playlist_id(reference)
         playlist = store.playlists.playback_context_playlist(account, provider)
         if playlist is None:
             if reference == actual and not reference.startswith('@'):

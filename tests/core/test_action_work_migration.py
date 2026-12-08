@@ -8,7 +8,7 @@ import pytest
 from yt_playlist.core import action_backup_files, collection_recovery, fao
 from yt_playlist.repos import playlist_scopes
 from yt_playlist.repos import workflow_settings
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def backup(tmp_path, account, remote):

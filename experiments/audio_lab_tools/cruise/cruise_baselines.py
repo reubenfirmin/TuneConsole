@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 
 from yt_playlist.repos.research_audio import sample_filenames
-from yt_playlist.repos.sqlite_lifecycle import enable_query_only
+from yt_playlist.core.sqlite_lifecycle import enable_query_only
 
 import numpy as np
 from threadpoolctl import threadpool_limits
@@ -73,7 +73,7 @@ def code_paths():
 
 
 def freeze(directory, database):
-    from yt_playlist.core import sample_files
+    from yt_playlist.repos import sample_files
     from ..studies.mapped_vibe_round import PRIOR
     if directory.exists():
         raise ValueError('Preserve previous evidence; choose a new --directory')
@@ -363,7 +363,7 @@ def evaluate(directory):
         arrays[target + '__retained'] = keep
         print(json.dumps({'external_target': target, 'state': 'complete', 'rows': int(keep.sum())}), flush=True)
     # Every artifact and external comparison is fixed before opening outcomes.
-    from yt_playlist.core import sample_files
+    from yt_playlist.repos import sample_files
     held = load(directory / 'inputs/reserved.json')
     inventory = load(directory / 'inputs/inventory.json')
     rows = held['rows']

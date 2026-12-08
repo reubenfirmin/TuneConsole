@@ -14,7 +14,7 @@ from ytmusicapi.exceptions import YTMusicGatedError, YTMusicServerError
 from yt_playlist.core.activity import WorkClosing, cancellable_work
 from yt_playlist.core.bridge import BridgeError, BridgeReply
 from yt_playlist.integrations.youtube_music_session import BridgeSession
-from yt_playlist.core.identities import build_client
+from yt_playlist.integrations.identities import build_client
 from yt_playlist.integrations import youtube_music as yt
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.integrations.youtube_music_errors import YouTubeMusicError, YouTubeMusicResponseError

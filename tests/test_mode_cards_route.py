@@ -5,11 +5,11 @@ from html import unescape
 
 import numpy as np
 import pytest
-from yt_playlist.rec import home_cards, journeys, mode_surfaces, taste_analysis
+from yt_playlist.rec import home_cards, journeys, taste_analysis, mode_inputs as mode_surfaces
+from yt_playlist.composition import mode_composition
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
 from tests.home_fixture_support import home_control_routes, home_routes_only, prepared_client, publish_cards, publish_menu, without_metadata_providers
-from tests.mode_fixtures import seed_modes
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.web_support import account_client
 
@@ -33,18 +33,12 @@ def prepare_home(store, now=1000.0):
     """Seed eligible subjects, then prepare candidate pools before Home as the worker does."""
     if (not store.recommendations.head('home') and not store.recommendations.head('fresh')
             and store.rec_query.library_keys()):
-        assert mode_surfaces.prepare_bundles(store, now) is not None
+        assert mode_composition.prepare_bundles(store, now) is not None
     taste_analysis.prepare_library_summary(store, now)
 
 
 def _seed_bundles(store):
-    store.modes.replace_modes([
-        {"mode_id": 1, "label": "a", "families": [["house", 1]],
-         "centroid": np.array([1.0, 0.0], dtype=np.float32), "size": 80, "rep_keys": []},
-        {"mode_id": 2, "label": "b", "families": [["techno", 1]],
-         "centroid": np.array([0.0, 1.0], dtype=np.float32), "size": 60, "rep_keys": []},
-    ], retired_ids=[], now=1.0)
-    from yt_playlist.rec import mode_surfaces as ms
+    from yt_playlist.rec import mode_inputs as ms
     def items(p, g):
         return [{"key": f"{p}{i}", "video_id": "v", "title": f"Song {p}{i}", "artist": f"Art {p}{i}",
                  "album": "", "thumbnail": None, "plays": 0, "reason": "", "lane": "", "genre": g}
@@ -76,7 +70,6 @@ def serve_ranked_result(monkeypatch, protos):
 
 
 def test_cards_route_renders_mode_cards(store, home_routes_only, monkeypatch):
-    seed_modes(store, 1, 2)
     payload = publish_menu(store, prefix='song', count=2, mode_ids=(1, 2))
     serve_ranked_result(monkeypatch, payload['menus'][0]['protos'])
     # A discovery inside a mix must not acquire individual track exposure when
@@ -90,16 +83,19 @@ def test_cards_route_renders_mode_cards(store, home_routes_only, monkeypatch):
         assert "Song" in r.text
         recipes = [json.loads(unescape(value)) for value in re.findall(r"data-recipe='([^']*)'", r.text)]
         assert recipes
+        from tests.test_rating_capture import eventually
+        from yt_playlist.composition.playback_feedback import drain
+        eventually(lambda: (client.app.state.ctx.work.command(drain, store), not store.playback_feedback.pending())[1])
         offers = store.rec_ledger.evidence().records('opportunity')
         assert len(offers) == 1 and offers[0]['format'] == 'mixes'
         assert {recipe['opportunity_id'] for recipe in recipes} == {offers[0]['id']}
         assert not store.rec_ledger.evidence().records('response')
-        assert store.modes.impression_counts()
         # A real visibility response records the menu descriptor, without
         # attributing exposure to the tracks hidden inside that mix.
         assert client.post('/home/listening-response', json={
             'opportunity_id': recipes[0]['opportunity_id'],
             'option_id': recipes[0]['option_id'], 'kind': 'visible'}).status_code == 204
+        eventually(lambda: (client.app.state.ctx.work.command(drain, store), not store.playback_feedback.pending())[1])
     responses = store.rec_ledger.evidence().records('response')
     assert len(responses) == 1 and responses[0]['kind'] == 'visible'
     assert responses[0]['option_id'] == recipes[0]['option_id']
@@ -112,7 +108,6 @@ def test_mix_choice_capture_failure_keeps_playable_cards_and_logs(
         store, monkeypatch, caplog):
     from yt_playlist.rec import choice_evidence
 
-    seed_modes(store, 1, 2)
     payload = publish_menu(store, prefix='song', count=2, mode_ids=(1, 2))
     serve_ranked_result(monkeypatch, payload['menus'][0]['protos'])
     calls = []
@@ -141,7 +136,6 @@ def test_mix_choice_capture_failure_keeps_playable_cards_and_logs(
 def test_mix_regeneration_submits_and_closes_the_requesting_views_offer(store, monkeypatch):
     from html import unescape
     from yt_playlist.rec import choice_evidence
-    seed_modes(store, 1, 2)
     payload = publish_menu(store, prefix='song', count=2, mode_ids=(1, 2))
     serve_ranked_result(monkeypatch, payload['menus'][0]['protos'])
     with prepared_client(store, background_work=False) as client:
@@ -154,6 +148,9 @@ def test_mix_regeneration_submits_and_closes_the_requesting_views_offer(store, m
         assert client.post('/home/refresh-cards', data={'opportunity_id': held}).status_code == 200
         assert client.post('/home/refresh-cards', data={'opportunity_id': held}).status_code == 200
         assert client.post('/home/refresh-cards').status_code == 200
+        from tests.test_rating_capture import eventually
+        from yt_playlist.composition.playback_feedback import drain
+        eventually(lambda: (client.app.state.ctx.work.command(drain, store), not store.playback_feedback.pending())[1])
     closes = [row for row in store.rec_ledger.evidence().records('response') if row['kind'] == 'close']
     assert [row['opportunity_id'] for row in closes] == [held]
     assert all(row['opportunity_id'] != other for row in closes)
@@ -163,7 +160,6 @@ def test_mode_card_recipe_carries_a_journey(store, monkeypatch):
     # A saved mode card must record a DJ journey in its recipe so the playlist page can show + tune
     # the Flow lever (parity with the per-lane _carded cards). Regression: the mode-card recipe was
     # just {"model": "mode", "mode_id": N} with no journey, so the saved playlist showed no Flow.
-    seed_modes(store, 1, 2)
     # Keep real card completion and its recipe constructor, then exercise HTTP
     # serialization. Whole-menu ranking and preparation have their own owners.
     tracks = [{'key': f'song {i}|artist {i}', 'video_id': f'v{i}',
@@ -250,7 +246,7 @@ def test_live_tuning_renders_object_tracks_and_captures_the_offer(store, monkeyp
         assert recipe['option_id'] == recipe['experiment_id']
         assert [option['id'] for option in offered['options']] == [recipe['experiment_id']]
         assert offered['options'][0]['assignment'] is None
-        assert offered['recurring']['options'][recipe['option_id']]['artwork'] == ['artwork', 'v1', 'v2', 'v3']
+        assert offered['recurring']['options'][recipe['option_id']]['cues'] is not None
         r = client.get("/home/cards")
         assert r.status_code == 200
         assert "Song" in r.text and "Mix" in r.text
@@ -262,7 +258,7 @@ def test_prepared_mode_card_copies_keep_sql_and_files_private(
     from contextlib import closing
     from pathlib import Path
     from tests.store_fixture_support import initialize_consumer
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     template = mode_cards_home_template
     bundles = mode_cards_inputs_template.result
@@ -279,7 +275,6 @@ def test_prepared_mode_card_copies_keep_sql_and_files_private(
         expected = taste_analysis.library_summary(template.source)
         assert taste_analysis.library_summary(store) == expected
         assert taste_analysis.library_summary(other) == expected
-        assert {mode['mode_id'] for mode in store.modes.list_modes()} == {1, 2}
 
         heads = template.source.recommendations.heads()
         assert heads == store.recommendations.heads() == other.recommendations.heads()

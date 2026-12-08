@@ -10,6 +10,7 @@ from tests.web.test_spotify_data_route import (
     _managed_clients, _select_library, _wait_for_library_job,
     spotify_clients,
 )
+from yt_playlist.composition.spotify_transfer_composition import commands
 from yt_playlist.web.app import create_app
 from yt_playlist.web.spotify_import import save_job
 
@@ -107,9 +108,9 @@ def test_job_wait_is_bounded_and_reads_only_after_slow_worker_finishes(store, sp
             assert len(remote.created) == 1
     finally:
         release.set()
-        if remote.worker is not None:
-            remote.worker.join(3)
-    assert not remote.worker.is_alive()
+    assert web.app.state.ctx.work.wait(3)
+    assert not web.app.state.ctx.work.active
+    assert not commands(web.app.state.ctx).reports.running
 
 
 @pytest.mark.parametrize('phase', ['matching', 'writing'])
@@ -166,6 +167,8 @@ def test_idle_work_tracker_does_not_hide_an_unfinished_or_missing_job(store, spo
 
 def test_settled_job_read_obeys_remaining_lock_deadline(store, spotify_clients):
     web = spotify_clients(create_app(store, lambda: {}, background_work=False))
+    web.app.state.ctx.work.start_worker(lambda: None).result(3)
+    assert web.app.state.ctx.work.wait(3)
     entered, release = threading.Event(), threading.Event()
 
     def hold_store():

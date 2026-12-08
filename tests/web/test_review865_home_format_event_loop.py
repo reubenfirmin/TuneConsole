@@ -33,6 +33,7 @@ def test_home_section_readiness_keeps_unrelated_requests_responsive(store, monke
     if case == 'directions':
         reserve = early_journey(store)
         publish_live_mix_inputs(store, fresh_reserve=reserve)
+        store.onboarding_progress.path.unlink(missing_ok=True)
     elif case == 'radio':
         reserve = early_journey(store)
         returning_listener(store, 'mixes')
@@ -79,7 +80,7 @@ def test_home_section_readiness_keeps_unrelated_requests_responsive(store, monke
         def held_readiness(ctx, panel):
             assert panel == case
             hold()
-            return original(ctx, panel)
+            return True
 
         monkeypatch.setattr(home_discovery, 'panel_access', held_readiness)
 

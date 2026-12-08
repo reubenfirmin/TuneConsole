@@ -133,7 +133,7 @@ def test_current_restart_rejects_competing_retired_owners(name, current_database
 
 def test_admission_binds_current_owners_and_both_memory_readers_use_them():
     from tests.store_fixture_support import bounded_consumer_schema
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.controllers.live_taste_groups import LiveTasteGroups
     from yt_playlist.repos.group_preparation import GroupPreparationRepo
     store = Store(':memory:')

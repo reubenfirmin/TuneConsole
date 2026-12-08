@@ -1,7 +1,7 @@
 """Incremental account synchronization over explicit repository and command ports."""
 import logging
 import json
-from yt_playlist.core.authentication import is_auth_error as _is_auth_error
+from yt_playlist.integrations.authentication import is_auth_error as _is_auth_error
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.core.activity import WorkClosing, check_stopping
 from yt_playlist.core.playback_inbox import PlaybackFeedbackPending
@@ -10,6 +10,7 @@ from yt_playlist.util.action_kinds import SAVE_SONG
 from yt_playlist.util.music_catalog import release_year, song, source_fields
 from yt_playlist.util.retry import error_summary, with_retry
 from yt_playlist.util.thumbnails import best_thumb
+from yt_playlist.integrations.youtube_music_errors import PlaylistBrowseShell, PlaylistSnapshot
 from yt_playlist.library.playlist_metadata import is_generated_description
 from yt_playlist.library.playlist_snapshot import is_complete_playlist, validate_playlist
 from yt_playlist.library.sync_outcomes import (combined_status,
@@ -331,6 +332,27 @@ def _sync_playlists_steps(store, account_id, client, now, on_progress, label, on
              for pl in fetch_order if pl['playlistId'] in previous_items}
     resources['playlists'] = resource('partial', 'Import in progress', items=items)
     resources['ratings'] = resource('skipped', 'Waiting for complete playlist evidence')
+    dropped_deleted = set()
+    verified_listing = [None]
+
+    def _known_deleted(pid):
+        actions = getattr(store, 'actions', None)
+        has_deletion = getattr(actions, 'has_completed_deletion', None)
+        return existing_by_remote.get(pid) is None and callable(has_deletion) and has_deletion(account_id, pid)
+
+    def _absent_from_certified_listing(pid):
+        if verified_listing[0] is None:
+            try:
+                fresh = client.get_library_playlists(limit=None)
+                if isinstance(fresh, PlaylistSnapshot) and all(
+                        isinstance(row, dict) and isinstance(row.get('playlistId'), str) for row in fresh):
+                    verified_listing[0] = {row['playlistId'].removeprefix('VL') for row in fresh}
+                else:
+                    verified_listing[0] = False
+            except Exception:
+                verified_listing[0] = False
+        return isinstance(verified_listing[0], set) and pid.removeprefix('VL') not in verified_listing[0]
+
     if checkpoint:
         checkpoint(resources)
     for i, pl in enumerate(fetch_order, 1):
@@ -348,9 +370,10 @@ def _sync_playlists_steps(store, account_id, client, now, on_progress, label, on
         _emit(on_progress, "info", f"Reading playlist {i} of {total}: {pl.get('title', '')}", i=i, total=total, stage="playlists")
         ref = store.playlists.playlist_reference(pid, account_id)
         expected_revision = expected_revisions.get(ref, 0)
+        known_deleted = _known_deleted(pid)
         try:
             detail = with_retry(lambda: client.get_playlist(pid, limit=None), operation=f"fetch {context}",
-                                attempts=1 if first_load else 3, check_cancelled=check_stopping)
+                                attempts=1 if (first_load or known_deleted) else 3, check_cancelled=check_stopping)
             if (not isinstance(detail, dict) or not isinstance(detail.get("tracks"), list)
                     or any(not isinstance(t, dict) for t in detail["tracks"])
                     or detail.get("error")
@@ -358,6 +381,33 @@ def _sync_playlists_steps(store, account_id, client, now, on_progress, label, on
                 raise ValueError("playlist tracks unavailable")
         except WorkClosing:
             raise
+        except PlaylistBrowseShell as e:
+            if known_deleted or _absent_from_certified_listing(pid):
+                dropped_deleted.add(pid)
+                seen_ytm.discard(pid)
+                items.pop(pid, None)
+                listing_entries = resources.get("playlist_listing", {}).get("entries")
+                if isinstance(listing_entries, list):
+                    resources["playlist_listing"]["entries"] = [
+                        entry for entry in listing_entries if entry.get("playlistId") != pid
+                    ]
+                logger.info("dropping deleted %s after PlaylistBrowseShell", context)
+                if checkpoint:
+                    checkpoint(resources)
+                yield
+                continue
+            skipped += 1
+            ratings_complete = False
+            logger.warning("skipping %s: %s; keeping any cached playlist/tracks. "
+                           "Check https://music.youtube.com/playlist?list=%s with this account; "
+                           "full exception at DEBUG", context, error_summary(e), pid)
+            _emit(on_progress, "info", f"{label} › skipped {pl.get('title', '')} (couldn't read)",
+                  i=i, total=total, stage='playlists', completed=i)
+            items[pid] = resource("failed", "Could not read playlist.")
+            if checkpoint:
+                checkpoint(resources)
+            yield
+            continue
         except Exception as e:  # noqa: BLE001 - one bad/just-deleted playlist must not abort the sync
             skipped += 1
             ratings_complete = False
@@ -391,7 +441,8 @@ def _sync_playlists_steps(store, account_id, client, now, on_progress, label, on
         track_ids = []
         detail_tracks = detail.get("tracks", [])
         for start in range(0, len(detail_tracks), 50):
-            check_stopping()
+            if start > 0:
+                check_stopping()
             chunk = detail_tracks[start:start + 50]
             if complete:
                 batch_items = [
@@ -537,7 +588,7 @@ def _sync_playlists_steps(store, account_id, client, now, on_progress, label, on
         "failed" if auth_bad else item_status,
         "No playlist snapshot" if auth_bad else playlist_summary,
         refreshed=refreshed, skipped=skipped, incomplete=incomplete, reused=reused, items=items)
-    if reused == len(playlists) and resources["playlist_listing"].get("_retained"):
+    if not dropped_deleted and reused == len(playlists) and resources["playlist_listing"].get("_retained"):
         resources["playlists"]["_retained"] = True
     rating_status = ("complete" if ratings_complete and not auth_bad else
                      "partial" if any(s != "INDIFFERENT" for s in rated.values()) else "skipped")

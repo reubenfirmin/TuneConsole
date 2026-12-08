@@ -11,7 +11,8 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core import bundle_plan, recommendation_plan
 from yt_playlist.repos import recommendation_chunks
-from yt_playlist.core import recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import recommendation_pools as pools
+from yt_playlist.repos import recommendation_outputs as outputs
 from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.core.recommendation_content import FILE_KIND
 from yt_playlist.rec import home_vibe, musical_character, vibe_pools
@@ -205,14 +206,14 @@ def test_staged_bundle_preserves_current_head_until_publication_and_reuses_compl
     prepared = prepare(store, bundle(store))
     original = publish(store, replace(prepared, external_key='original-serving'))
 
-    build = store.recommendations.claim(prepared)
-    assert build.generation_id != original.generation_id
-    assert store.recommendations.stage(prepared, build)
-    assert store.recommendations.head('home')['id'] == original.generation_id
-    assert store.conn.execute('SELECT count(*) FROM collection_file_writes WHERE kind=? AND owner_id->>1=? '
-                              "AND file_status='ready' AND chunk_generation_id=?",
-                              (FILE_KIND, recommendation_chunks.OWNER, build.generation_id)).fetchone()[0] == len(prepared.outputs)
-    store.recommendations.publish(build, 11)
+    with store.recommendations.build(prepared) as build:
+        assert build.generation_id != original.generation_id
+        assert store.recommendations.stage(prepared, build)
+        assert store.recommendations.head('home')['id'] == original.generation_id
+        assert store.conn.execute('SELECT count(*) FROM collection_file_writes WHERE kind=? AND owner_id->>1=? '
+                                  "AND file_status='ready' AND chunk_generation_id=?",
+                                  (FILE_KIND, recommendation_chunks.OWNER, build.generation_id)).fetchone()[0] == len(prepared.outputs)
+        store.recommendations.publish(prepared, build, 11)
     before = [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')]
     second = publish(store, replace(prepared, external_key='next-bundle'))
     assert second.generation_id != build.generation_id
@@ -220,7 +221,7 @@ def test_staged_bundle_preserves_current_head_until_publication_and_reuses_compl
     assert before == [tuple(row) for row in store.conn.execute('SELECT * FROM recommendation_candidates ORDER BY pool_id,rank')]
     assert store.recommendations.display('home', 'all', 'wheelhouse', [1]) == {
         1: {'owner': ['recording', 2], 'reason': 'explanation two'}}
-    assert not store.conn.execute('SELECT 1 FROM recommendation_generations WHERE build_owner IS NOT NULL').fetchone()
+    assert not store.conn.execute("SELECT 1 FROM recommendation_generations WHERE status='building'").fetchone()
     assert not store.conn.execute('PRAGMA foreign_key_check').fetchall()
 
 

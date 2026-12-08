@@ -10,10 +10,8 @@ import unicodedata
 from collections import defaultdict, deque
 from pathlib import Path
 
-from yt_playlist.core import fao
-
 _DATA = Path(__file__).parent.parent / "data"
-REVISION = "2026-11-28.1"
+REVISION = "2026-12-07.1"
 
 _FAMILY_LABELS = {
     "dnb": "Drum & Bass", "electro-synth": "Electronic & Synth",
@@ -30,7 +28,7 @@ _GENRES = [
     ("Soft Rock", []),
     ("Indie Rock", []),
     ("Indie", []),
-    ("Alternative Rock", ["alternative", "alt rock"]),
+    ("Alternative Rock", ["alternative", "alt rock", "alternativo"]),
     ("Punk", ["punk rock"]),
     ("Pop Punk", []),
     ("Post-Punk", []),
@@ -156,7 +154,7 @@ _GENRES = [
     ("Folk", []),
     ("Indie Folk", []),
     ("Folk Pop", []),
-    ("Singer-Songwriter", ["singer songwriter"]),
+    ("Singer-Songwriter", ["singer songwriter", "contemporary singer/songwriter"]),
     ("Americana", []),
     ("Country", []),
     ("Alt-Country", ["alt country"]),
@@ -225,7 +223,7 @@ def family_label(value):
 
 
 def family_labels():
-    families = json.loads(fao.read(_DATA / "genre_families.json").bytes)["families"]
+    families = json.loads((_DATA / "genre_families.json").read_bytes())["families"]
     return {key: family_label(key.title()) for key in families}
 
 
@@ -253,8 +251,8 @@ def _display(name):
 @functools.lru_cache(maxsize=1)
 def catalog():
     """Immutable bundled identities and unambiguous labels, independent of the enabled list."""
-    snapshot = json.loads(fao.read(_DATA / "musicbrainz_genres.json").bytes)
-    family_data = json.loads(fao.read(_DATA / "genre_families.json").bytes)
+    snapshot = json.loads((_DATA / "musicbrainz_genres.json").read_bytes())
+    family_data = json.loads((_DATA / "genre_families.json").read_bytes())
     records = {normalize(name): {"key": normalize(name), "name": name, "mbid": None,
                                "source": "curated", "family": None, "family_source": None}
                for name, _ in _GENRES}
@@ -300,7 +298,7 @@ def catalog():
                 record.update(family=family, family_source="curated")
 
     parents = defaultdict(set)
-    parent_data = json.loads(fao.read(_DATA / "musicbrainz_genre_parents.json").bytes)
+    parent_data = json.loads((_DATA / "musicbrainz_genre_parents.json").read_bytes())
     for child, parent in parent_data["parents"]:
         child_label, parent_label = labels.get(normalize(child)), labels.get(normalize(parent))
         if child_label and parent_label and child_label[0] != parent_label[0]:
@@ -334,7 +332,7 @@ def _parents():
     """Documented genre ancestry, separate from the looser recommendation families."""
     _, labels = catalog()
     parents = defaultdict(set)
-    data = json.loads(fao.read(_DATA / "musicbrainz_genre_parents.json").bytes)
+    data = json.loads((_DATA / "musicbrainz_genre_parents.json").read_bytes())
     for child, parent in data['parents']:
         child_label, parent_label = labels.get(normalize(child)), labels.get(normalize(parent))
         if child_label and parent_label and child_label[0] != parent_label[0]:

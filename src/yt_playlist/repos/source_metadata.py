@@ -4,13 +4,13 @@ from yt_playlist.repos import track_sources
 
 
 def _refresh(entry):
-    values = catalog_metadata._refresh_values(source=True).replace('NEW.id', entry).replace('NEW.video_id',
+    values = catalog_metadata._refresh_values().replace('NEW.id', entry).replace('NEW.video_id',
         f'(SELECT video_id FROM track_sources WHERE id={entry})')
     return f"UPDATE track_sources SET ({','.join(track_sources.SOURCE_COLUMNS)})=({values}) WHERE id={entry};"
 
 
 def refresh_range(conn, lower=None, upper=None, *, table='track_sources', where=None, args=()):
-    values = catalog_metadata._refresh_values(source=True).replace('NEW.', 'target.')
+    values = catalog_metadata._refresh_values().replace('NEW.', 'target.')
     values = values.replace('FROM chosen c JOIN track_sources s', f'FROM chosen c JOIN "{table}" s')
     sql = f"UPDATE \"{table}\" AS target SET ({','.join(track_sources.SOURCE_COLUMNS)})=({values})"
     if where is not None:

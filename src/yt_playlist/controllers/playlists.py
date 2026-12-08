@@ -1,6 +1,7 @@
 """Playlist policy, ordered local edits, and provider mirror reconciliation."""
 import json
 import logging
+import threading
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
@@ -38,7 +39,7 @@ def media_kind(video_types, *, populated):
 class Playlists:
     def __init__(self, repository, tracks, radio, guard, *, snapshot=lambda identity: None,
                  changed=lambda before, identity: None, watching=lambda: False,
-                 wake=lambda: None, require_known_remote=lambda account, remote: None,
+                 wake=lambda *_args: None, require_known_remote=lambda account, remote: None,
                  library_published=None):
         self.repository, self.tracks, self.radio, self.guard = repository, tracks, radio, guard
         self.snapshot, self.changed = snapshot, changed
@@ -48,6 +49,7 @@ class Playlists:
         self.library_published = library_published
         self._mirror_locks = defaultdict(lambda: DomainLock('playlist mirror'))
         self._mirroring = set()
+        self._creating = {}
 
     @contextmanager
     def hold_mirror(self, playlist_id):
@@ -77,8 +79,14 @@ class Playlists:
         return projected
 
     @staticmethod
-    def _mirror_requirements(state, projected):
+    def _mirror_requirements(state, projected, *, exact=False):
         entries = {item['id']: item for item in state['entries']}
+        if exact:
+            return [{
+                'recordingId': entries[item['local_id']]['recording_id'],
+                'videoId': item['video_id'],
+                'videoIds': list(dict.fromkeys([item['video_id'], *entries[item['local_id']]['youtube_ids']])),
+            } for item in projected]
         requirements = {}
         for item in projected:
             entry = entries[item['local_id']]
@@ -112,26 +120,36 @@ class Playlists:
                 else {'kind': 'local'})
         return plan
 
-    def occurrence_playback_context(self, playlist_id, occurrence_id, video_id, *, allow_pending_append=False):
+    def occurrence_playback_context(self, playlist_id, occurrence_id, video_id, *, allow_pending_append=False,
+                                    state=None):
         """Locate one selected source in the confirmed YouTube queue.
 
         A partial mirror is useful context for an app-owned player, even though
         it cannot replace the complete local queue (see playback_plan).
         """
-        state = self.repository.mirror_state(playlist_id)
+        state = self.repository.mirror_state(playlist_id) if state is None else state
         if not state or not state['provider_playlist_id']:
             return None
         baseline = json.loads(state['mirror_baseline']) if state['mirror_baseline'] else None
         projected = self._mirror_projection(state)
         attempt = json.loads(state['mirror_attempt']) if state['mirror_attempt'] else None
         if not baseline:
-            # A just-created seed playlist (or one whose observed prefix already
-            # matched before later songs finished appending) is addressable by
-            # the ID its create call returned, with no readback wait.
-            confirmed_prefix = (attempt.get('videos') if attempt and attempt.get('kind') == 'create'
-                                else attempt.get('observed') if attempt and attempt.get('kind') == 'update'
-                                else None)
-            if confirmed_prefix and [item['video_id'] for item in projected[:len(confirmed_prefix)]] == confirmed_prefix:
+            # A just-created seed playlist, a one-way published queue, or an
+            # observed prefix is addressable by the provider ID without waiting
+            # on YouTube readback.
+            prefixes = []
+            if attempt and attempt.get('kind') != 'conflict':
+                if attempt.get('kind') == 'create' and attempt.get('videos'):
+                    prefixes.append(attempt['videos'])
+                elif attempt.get('kind') == 'update' and attempt.get('observed'):
+                    prefixes.append(attempt['observed'])
+                if attempt.get('published_videos'):
+                    prefixes.append(attempt['published_videos'])
+            confirmed_prefix = max(
+                (prefix for prefix in prefixes
+                 if [item['video_id'] for item in projected[:len(prefix)]] == prefix),
+                key=len, default=None)
+            if confirmed_prefix:
                 for index, item in enumerate(projected[:len(confirmed_prefix)]):
                     if item['local_id'] == occurrence_id and item['video_id'] == video_id:
                         return {'provider_id': state['provider_playlist_id'], 'index': index}
@@ -143,12 +161,20 @@ class Playlists:
         # An appended tail cannot move an already confirmed occurrence. Keep
         # its playlist context while YouTube indexes the new tail; a removal,
         # reorder, source replacement or remote conflict cannot use this rule.
+        published = (attempt.get('published_videos')
+                     if attempt and attempt.get('kind') != 'conflict' else None)
+        published_append = (
+            bool(allow_pending_append and published and confirmed == desired[:len(confirmed)]
+                 and len(published) >= len(confirmed)
+                 and [item['video_id'] for item in projected[:len(published)]] == published))
         append_only = (allow_pending_append and confirmed == desired[:len(confirmed)]
                        and (not attempt or attempt.get('kind') == 'update'
-                            and attempt.get('videos', [])[:len(confirmed)] == [video for _, video in confirmed]))
+                            and attempt.get('videos', [])[:len(confirmed)] == [video for _, video in confirmed]
+                            or published_append))
         if not matching and not append_only:
             return None
-        for index, item in enumerate(baseline['items']):
+        addressable = projected[:len(published)] if published_append else baseline['items']
+        for index, item in enumerate(addressable):
             if item['local_id'] == occurrence_id and item['video_id'] == video_id:
                 return {'provider_id': state['provider_playlist_id'], 'index': index}
         return None
@@ -177,7 +203,7 @@ class Playlists:
         if len(candidates) == 1:
             occurrence_id = candidates[0]['local_id']
             if self.occurrence_playback_context(playlist_id, occurrence_id, video_id,
-                                                allow_pending_append=True) is not None:
+                                                allow_pending_append=True, state=state) is not None:
                 return occurrence_id
         # Provider confirmation cannot veto a song independently observed in
         # this account/playlist. A unique exact saved source identifies its
@@ -314,21 +340,59 @@ class Playlists:
         if not state['provider_playlist_id']:
             # No provider copy exists yet (the first-song create was slow or
             # failed). Creating it is one write; nothing waits on its readback.
-            self.reconcile_mirror(playlist_id, clients)
-            state = self.repository.mirror_state(playlist_id)
-            if state is None or not state['provider_playlist_id']:
-                return False
+            if state['device_generated'] and not state['mirror_attempt']:
+                self.create_first_mirror(playlist_id, clients)
+                state = self.repository.mirror_state(playlist_id)
+                if state is None:
+                    return False
+            if not state['provider_playlist_id']:
+                self.reconcile_mirror(playlist_id, clients)
+                state = self.repository.mirror_state(playlist_id)
+                if state is None or not state['provider_playlist_id']:
+                    return False
         if state['account_id'] is None:
             return False
         projected = self._mirror_projection(state)
         client = clients.get(state['account_id'])
         if not projected or client is None:
             return False
+        exact = bool(state['device_generated'])
         client.ensure_playlist_items(state['provider_playlist_id'],
-                                     self._mirror_requirements(state, projected))
-        return True
+                                     self._mirror_requirements(state, projected, exact=exact),
+                                     exact=exact)
+        videos = [item['video_id'] for item in projected]
+        with self._mirror_locks[playlist_id]:
+            if playlist_id in self._mirroring:
+                owned = False
+            else:
+                self._mirroring.add(playlist_id)
+                owned = True
+        if owned:
+            try:
+                latest = self.repository.mirror_state(playlist_id)
+                if latest is not None and latest['local_revision'] == state['local_revision']:
+                    baseline = json.loads(latest['mirror_baseline']) if latest['mirror_baseline'] else None
+                    attempt = json.loads(latest['mirror_attempt']) if latest['mirror_attempt'] else None
+                    baseline_matches = (
+                        baseline is not None and attempt is None
+                        and baseline.get('local_revision') == latest['local_revision']
+                        and [(item['local_id'], item['video_id']) for item in baseline.get('items', ())]
+                        == [(item['local_id'], item['video_id']) for item in projected])
+                    if not baseline_matches and (
+                            attempt is None
+                            or attempt.get('kind') == 'published'
+                            or (attempt.get('kind') == 'create' and latest['provider_playlist_id'])):
+                        updated = ({**attempt, 'published_videos': videos}
+                                   if attempt is not None else
+                                   {'kind': 'published', 'local_revision': latest['local_revision'],
+                                    'published_videos': videos})
+                        self.repository.set_mirror_attempt(playlist_id, latest['local_revision'], updated)
+            finally:
+                with self._mirror_locks[playlist_id]:
+                    self._mirroring.remove(playlist_id)
+        return (state['provider_playlist_id'], state['local_revision'])
 
-    def create_first_mirror(self, playlist_id, clients, *, first=None):
+    def create_first_mirror(self, playlist_id, clients, *, first=None, write=None):
         """Create the provider playlist holding exactly the first saved song.
 
         This is the one bounded wait of a playlist-first launch (On Air seed,
@@ -341,48 +405,84 @@ class Playlists:
         playlist's first projected song. Returns None when no safe create can
         start, including any playlist that already has a provider copy.
         """
+        def persist(target, *args, **kwargs):
+            return write(target, *args, **kwargs) if write is not None else target(*args, **kwargs)
+
         with self._mirror_locks[playlist_id]:
             if playlist_id in self._mirroring:
-                return None
-            self._mirroring.add(playlist_id)
+                owned = False
+                in_flight = self._creating.get(playlist_id)
+            else:
+                owned = True
+                in_flight = None
+                self._mirroring.add(playlist_id)
+                created_event = threading.Event()
+                self._creating[playlist_id] = created_event
+        if not owned:
+            if in_flight is not None:
+                in_flight.wait(timeout=2.0)
+                state = self.repository.mirror_state(playlist_id)
+                if state is not None and state['provider_playlist_id']:
+                    projected = self._mirror_projection(state)
+                    if projected and (first is None or (
+                            projected[0]['local_id'], projected[0]['video_id']) == tuple(first)):
+                        return {'provider_id': state['provider_playlist_id'], 'index': 0}
+            return None
         try:
             state = self.repository.mirror_state(playlist_id)
-            if (state is None or state['provider_playlist_id'] or state['mirror_attempt']
-                    or not state['device_generated']):
-                return None
-            projected = self._mirror_projection(state)
-            if not projected or first is not None and (
-                    projected[0]['local_id'], projected[0]['video_id']) != tuple(first):
-                return None
-            account = state['account_id'] or self.repository.preferred_mirror_account(clients)
-            if account is None:
-                return None
-            if state['account_id'] is None:
-                if not self.repository.choose_mirror_account(playlist_id, account):
+            for _ in range(3):
+                if state is None or not state['device_generated']:
                     return None
+                if state['provider_playlist_id']:
+                    projected = self._mirror_projection(state)
+                    if projected and (first is None or (
+                            projected[0]['local_id'], projected[0]['video_id']) == tuple(first)):
+                        return {'provider_id': state['provider_playlist_id'], 'index': 0}
+                    return None
+                if state['mirror_attempt']:
+                    return None
+                projected = self._mirror_projection(state)
+                if not projected or first is not None and (
+                        projected[0]['local_id'], projected[0]['video_id']) != tuple(first):
+                    return None
+                account = state['account_id'] or self.repository.preferred_mirror_account(clients)
+                if account is None:
+                    return None
+                if state['account_id'] is None:
+                    if not persist(self.repository.choose_mirror_account, playlist_id, account):
+                        return None
+                    state = self.repository.mirror_state(playlist_id)
+                    if state is None:
+                        return None
+                client = clients.get(account)
+                if client is None:
+                    return None
+                marker = 'TuneConsole mirror ' + uuid4().hex
+                videos = [projected[0]['video_id']]
+                attempt = {'kind': 'create', 'marker': marker, 'title': state['title'], 'videos': videos,
+                           'local_revision': state['local_revision'], 'started_at': time.time()}
+                if persist(self.repository.set_mirror_attempt, playlist_id, state['local_revision'], attempt,
+                           require_unlinked=True):
+                    break
                 state = self.repository.mirror_state(playlist_id)
-            client = clients.get(account)
-            if client is None:
-                return None
-            marker = 'TuneConsole mirror ' + uuid4().hex
-            videos = [projected[0]['video_id']]
-            attempt = {'kind': 'create', 'marker': marker, 'title': state['title'], 'videos': videos,
-                       'local_revision': state['local_revision'], 'started_at': time.time()}
-            if not self.repository.set_mirror_attempt(playlist_id, state['local_revision'], attempt):
+            else:
                 return None
             description = GENERATED_DESCRIPTION + '\n' + marker
             try:
                 remote_id = client.create_playlist(state['title'], description, video_ids=videos)
             except Exception as exc:
                 if http_status(exc) in (400, 401, 403):
-                    self.repository.clear_rejected_mirror_create(playlist_id, marker)
+                    persist(self.repository.clear_rejected_mirror_create, playlist_id, marker)
                 raise
-            if not remote_id or not self.repository.link_mirror(playlist_id, account, remote_id, marker):
+            if not remote_id or not persist(self.repository.link_mirror, playlist_id, account, remote_id, marker):
                 return None
             return {'provider_id': remote_id, 'index': 0}
         finally:
             with self._mirror_locks[playlist_id]:
                 self._mirroring.remove(playlist_id)
+                done = self._creating.pop(playlist_id, None)
+            if done is not None:
+                done.set()
 
     def create_provisional_mirror(self, clients, title, video_id):
         """Create a provider playlist holding one song before its local save exists.
@@ -500,7 +600,8 @@ class Playlists:
                                  if state['on_air'] and len(projected) == 1 else [])
                 if create_videos:
                     attempt['videos'] = create_videos
-                if not self.repository.set_mirror_attempt(playlist_id, state['local_revision'], attempt):
+                if not self.repository.set_mirror_attempt(playlist_id, state['local_revision'], attempt,
+                                                          require_unlinked=True):
                     return 'changed'
                 # A lost acknowledgement leaves the marker saved; the next pass
                 # searches for it and never blindly creates a second playlist.
@@ -593,6 +694,12 @@ class Playlists:
         remote_videos = [item['video_id'] for item in remote]
         partial_append = False
         retry_order = False
+        if attempt and attempt.get('kind') == 'published':
+            if observed != before:
+                partial_append = (attempt.get('local_revision') == state['local_revision']
+                    and desired[:len(before)] == [item[0] for item in before]
+                    and observed[:len(before)] == before
+                    and not (Counter(remote_videos) - Counter(desired)))
         if attempt and attempt.get('kind') == 'update':
             if attempt['local_revision'] != state['local_revision']:
                 # A newer local edit replaces the browser's remaining positive
@@ -673,6 +780,8 @@ class Playlists:
             # readback, so retaining the older baseline would invent a conflict.
             if not observe_only and baseline['local_revision'] != state['local_revision']:
                 client.ensure_playlist_items(remote_id, self._mirror_requirements(state, projected))
+            if self._baseline_unchanged(state, projected, remote, remote_title):
+                return 'confirmed'
             return ('confirmed' if self.repository.confirm_mirror(playlist_id,
                 self._confirmed_baseline(state, projected, remote, detail=detail)) else 'changed')
         if remote_changed and not partial_append and not retry_order:
@@ -685,8 +794,6 @@ class Playlists:
                 self.repository.set_mirror_attempt(playlist_id, state['local_revision'],
                     {'kind': 'conflict', 'reason': 'concurrent_edits', 'observed_at': time.time()})
                 return 'conflict'
-            if any(not item['handle'] for item in remote):
-                return 'pending_handles'
             by_handle = {item['handle']: item for item in baseline['items'] if item['handle']}
             remaining = list(baseline['items'])
             matched = []
@@ -720,6 +827,20 @@ class Playlists:
         return self._repair_mirror(playlist_id, client, state, projected, detail,
             observe_only=observe_only, movable_video_ids=movable_video_ids)
 
+    @staticmethod
+    def _baseline_unchanged(state, projected, remote, remote_title):
+        if state['mirror_attempt'] is not None or not state['mirror_baseline']:
+            return False
+        baseline = json.loads(state['mirror_baseline'])
+        if (baseline.get('local_revision') != state['local_revision']
+                or baseline.get('title') != remote_title):
+            return False
+        saved_items = [(item.get('local_id'), item.get('video_id'), item.get('handle'))
+                       for item in baseline.get('items', ())]
+        observed_items = [(item['local_id'], remote_item['video_id'], remote_item.get('handle'))
+                          for item, remote_item in zip(projected, remote)]
+        return saved_items == observed_items
+
     def _repair_mirror(self, playlist_id, client, state, projected, detail, *, observe_only=False,
                        movable_video_ids=None):
         """Reconcile current provider occurrences to the saved local projection."""
@@ -728,8 +849,14 @@ class Playlists:
         desired = [item['video_id'] for item in projected]
         remote_videos = [item['video_id'] for item in remote]
         if desired and remote_videos == desired and detail.get('title') == state['title']:
-            if not observe_only:
-                client.ensure_playlist_items(remote_id, self._mirror_requirements(state, projected))
+            baseline = json.loads(state['mirror_baseline']) if state['mirror_baseline'] else None
+            if (not observe_only and (baseline is None or state['mirror_attempt'] is not None
+                                      or baseline.get('local_revision') != state['local_revision'])):
+                exact = bool(state['device_generated'])
+                client.ensure_playlist_items(remote_id, self._mirror_requirements(state, projected, exact=exact),
+                                             exact=exact)
+            if self._baseline_unchanged(state, projected, remote, detail.get('title')):
+                return 'confirmed'
             return ('confirmed' if self.repository.confirm_mirror(playlist_id,
                 self._confirmed_baseline(state, projected, remote, detail=detail)) else 'changed')
         attempt = json.loads(state['mirror_attempt']) if state['mirror_attempt'] else None
@@ -764,7 +891,8 @@ class Playlists:
             return 'pending_handles'
         if observe_only:
             return 'pending_update'
-        requirements = self._mirror_requirements(state, projected)
+        exact = bool(state['device_generated'])
+        requirements = self._mirror_requirements(state, projected, exact=exact)
         observed = set(remote_videos)
         # Historical ordered snapshots may contain intentional occurrences.
         # Preserve that separate restoration contract; normal additions below
@@ -781,7 +909,7 @@ class Playlists:
         # The browser owns positive membership, duplicate prevention and
         # recovery, including playlists with historical repeated occurrences.
         # This dispatch never waits for a provider acknowledgement.
-        client.ensure_playlist_items(remote_id, requirements)
+        client.ensure_playlist_items(remote_id, requirements, exact=exact)
         if any(not observed.intersection(item['videoIds']) for item in requirements):
             return 'pending_update'
         def validate_target():
@@ -935,7 +1063,7 @@ class Playlists:
         with self.guard():
             identity = self.repository.create_device_playlist(title, entries, **options)
             self.changed(None, identity)
-            self.wake()
+            self.wake(identity)
             return identity
 
     def prepare_saved_playlist_restore(self, saved, projection, detail):
@@ -989,7 +1117,7 @@ class Playlists:
                 account_id=account_id, remote=remote, remote_positions=positions,
                 generated=bool(saved['device_generated']), now=now)
             self.changed(None, playlist_id)
-            self.wake()
+            self.wake(playlist_id)
             return playlist_id
 
     @finalizer
@@ -999,7 +1127,7 @@ class Playlists:
             changed = self.repository.add_import_matches(playlist_id, entries)
             if changed:
                 self.changed(before, playlist_id)
-                self.wake()
+                self.wake(playlist_id)
             return changed
 
     @finalizer
@@ -1009,9 +1137,10 @@ class Playlists:
                 source_id, account_id, title, now, projection)
             if created:
                 self.changed(None, identity)
-                self.wake()
+                self.wake(identity)
             return identity, attempt, create_remote
 
+    @finalizer
     def reject_transfer_create(self, playlist_id, marker):
         with self.guard():
             return self.repository.reject_transfer_create(playlist_id, marker)
@@ -1030,7 +1159,7 @@ class Playlists:
                 playlist_id, account_id, remote_id, marker, title, now, remote_post,
                 pending=pending)
             self.changed(None, identity)
-            self.wake()
+            self.wake(identity)
             return identity
 
     @finalizer
@@ -1040,7 +1169,7 @@ class Playlists:
             result = self.repository.edit_device_playlist(playlist_id, revision, action, **options)
             if result:
                 self.changed(before, playlist_id)
-                self.wake()
+                self.wake(playlist_id)
             return result
 
     def cleanup_attempts(self):
@@ -1189,6 +1318,8 @@ class Playlists:
             before = self.snapshot(playlist_id)
             result = self.repository.set_playlist_tracks(playlist_id, track_ids)
             self.changed(before, playlist_id)
+            if result and playlist_id not in self._mirroring:
+                self._mirror_locks.pop(playlist_id, None)
             return result
 
     def playlist_revision(self, account_id, provider_playlist_id):
@@ -1209,6 +1340,8 @@ class Playlists:
             before = self.snapshot(playlist_id)
             result = self.repository.set_playlist_title(playlist_id, title, now)
             self.changed(before, playlist_id)
+            if result and playlist_id not in self._mirroring:
+                self._mirror_locks.pop(playlist_id, None)
             return result
 
     @finalizer
@@ -1223,6 +1356,8 @@ class Playlists:
             result = self.repository.remove_playlist(playlist_id, require_empty=require_empty,
                 expected_revision=expected_revision, expected_local_revision=expected_local_revision)
             self.changed(before, playlist_id)
+            if result and playlist_id not in self._mirroring:
+                self._mirror_locks.pop(playlist_id, None)
             return result
 
     def get_playlists(self):
@@ -1243,6 +1378,9 @@ class Playlists:
 
     def get_playlist_for_account(self, account_id, provider_playlist_id):
         return self.repository.get_playlist_for_account(account_id, provider_playlist_id)
+
+    def get_playlist_by_provider_id(self, provider_playlist_id):
+        return self.repository.get_playlist_by_provider_id(provider_playlist_id)
 
     def get_playlist_track_keys(self, playlist_id):
         return self.repository.get_playlist_track_keys(playlist_id)

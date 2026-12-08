@@ -88,6 +88,7 @@ class SessionLimit:
         if any(signal.getitimer(signal.ITIMER_REAL)):
             raise pytest.UsageError("Test runtime monitoring cannot replace an existing interval timer")
         self.previous_handler = signal.signal(signal.SIGALRM, self.expired)
+        signal.siginterrupt(signal.SIGALRM, False)
         self.protect_browser_transport()
         signal.setitimer(signal.ITIMER_REAL, delay, interval)
 

@@ -20,14 +20,14 @@ def query():
                              'list_dislikes', 'feedback_summary']),
         tracks=Mock(spec_set=['tracks_total', 'genre_distribution', 'tracks_by_keys']),
         discovery=Mock(spec_set=['discovered_tracks_by_keys']), proposals=Mock(spec_set=['get_proposals']),
-        modes=Mock(spec_set=['list_modes']), evidence=Mock(spec_set=['basket_summary']),
+        evidence=Mock(spec_set=['basket_summary']),
         coverage=Mock(spec_set=['scope_coverage']),
         history=Mock(spec_set=['spotify_history_stats']), settings=Mock(spec_set=['get_setting']),
         readings=Mock(spec_set=['mix_choices', 'overview', 'group_view', 'groups_published', 'group_progress',
-            'engine', 'maintenance', 'selection', 'autotune', 'album_feedback', 'transparency',
+            'engine', 'maintenance', 'selection', 'album_feedback', 'transparency',
             'vibe_training', 'vibe_accuracy', 'liked_landscape', 'eclecticism']),
         breadth=Mock(), ranked=Mock(), tuning=Mock())
-    controller = TasteQueries(ports.model, ports.tracks, ports.discovery, ports.proposals, ports.modes,
+    controller = TasteQueries(ports.model, ports.tracks, ports.discovery, ports.proposals,
         ports.evidence, ports.history, ports.settings, coverage=ports.coverage,
         readings=ports.readings, parameter=lambda name: 30.,
         breadth=ports.breadth, ranked=ports.ranked, tuning=ports.tuning)
@@ -42,7 +42,7 @@ def test_overview_only_acquires_visible_facts_and_reuses_choice_profiles():
     assert result['coverage'] == .4 and result['vectors'] == 8
     ports.readings.overview.assert_called_once_with(100, profiles={7: 'captured'})
     assert [entry[0] for entry in ports.readings.mock_calls] == ['mix_choices', 'overview']
-    assert not ports.modes.mock_calls and not ports.evidence.mock_calls and not ports.ranked.mock_calls
+    assert not ports.evidence.mock_calls and not ports.ranked.mock_calls
 
 
 def test_health_joins_kpis_and_selection_without_loading_listening_models():
@@ -59,7 +59,7 @@ def test_health_joins_kpis_and_selection_without_loading_listening_models():
     ports.readings.eclecticism.assert_not_called()
     ports.readings.selection.assert_called_once_with(100, limit=6)
     ports.readings.vibe_training.assert_not_called()
-    assert not ports.model.mock_calls and not ports.modes.mock_calls
+    assert not ports.model.mock_calls
     ports.readings.transparency.assert_not_called()
     ports.readings.mix_choices.assert_not_called()
 
@@ -82,7 +82,7 @@ def test_group_library_chart_uses_the_table_counts_without_loading_listening_mod
     if groups is not None:
         assert result['grouping']['groups'] == [group for group in groups if group['size'] > 0]
     assert ports.readings.mock_calls == [call.group_view(), call.group_progress()]
-    assert not ports.model.mock_calls and not ports.modes.mock_calls and not ports.tracks.mock_calls
+    assert not ports.model.mock_calls and not ports.tracks.mock_calls
 
 
 def test_group_library_chart_preserves_every_group_as_its_own_segment():
@@ -121,22 +121,13 @@ def test_vibes_reads_training_coverage_and_stored_accuracy():
     assert ports.readings.mock_calls == [call.vibe_training(), call.vibe_accuracy()]
 
 
-@pytest.mark.parametrize('adaptive', [False, True])
-def test_profile_bounds_metadata_to_representatives_and_skips_legacy_modes_when_adaptive(adaptive):
+def test_profile_returns_landscape_and_eclecticism_without_legacy_modes():
     controller, ports = query()
-    ports.readings.groups_published.return_value = adaptive
-    ports.modes.list_modes.return_value = [{'label': 'Jazz', 'size': 20, 'first_seen': 90,
-                                           'rep_keys': ['known', 'unknown']}]
-    ports.tracks.tracks_by_keys.return_value = {'known': {'title': 'Known'}}
     result = controller.panel('profile', 100)
     ports.readings.liked_landscape.assert_called_once_with(100)
     ports.readings.eclecticism.assert_called_once_with(100)
     assert result['eclecticism'] is ports.readings.eclecticism.return_value
-    if adaptive:
-        assert result['modes'] == [] and not ports.modes.mock_calls and not ports.tracks.mock_calls
-    else:
-        assert result['modes'] == [{'label': 'Jazz', 'size': 20, 'fresh': True, 'tracks': [{'title': 'Known'}]}]
-        ports.tracks.tracks_by_keys.assert_called_once_with(['known', 'unknown'])
+    assert result['modes'] == [] and not ports.tracks.mock_calls
 
 
 def test_feedback_hydrates_only_missing_library_rows_and_keeps_unknown_and_expired_bans():

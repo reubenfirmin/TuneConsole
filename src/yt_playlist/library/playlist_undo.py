@@ -9,7 +9,7 @@ from yt_playlist.core.playlist_backup_files import PlaylistBackupFiles
 from yt_playlist.core import paths
 from yt_playlist.core.worker_coordinator import finalizer
 
-from yt_playlist.library.sync import refresh_playlist
+from yt_playlist.composition.sync_composition import synchronization
 from yt_playlist.library.playlist_mutation import mutation_status, restore_playlist_sequence
 from yt_playlist.library.playlist_positions import cancel_insertions
 from yt_playlist.library.playlist_snapshot import (
@@ -43,7 +43,7 @@ def _refresh(store, client, identity, playlist_id, title, now, *, created_at=Non
     title = detail.get("title") or title or "Restored"
     if expected_videos is not None and playlist_state(detail)['videos'] != expected_videos:
         raise ValueError('The recovered playlist changed before its local copy was updated')
-    refresh_playlist(store, identity, client, playlist_id, title, now, snapshot=detail,
+    synchronization(store).refresh(identity, client, playlist_id, title, now, snapshot=detail,
                      expected_revision=expected_revision, created_at=created_at)
     if merge_local:
         playlist = store.playlists.get_playlist_for_account(identity, playlist_id)

@@ -4,12 +4,12 @@ from contextlib import contextmanager
 
 @contextmanager
 def paused_recording(store):
-    previous = getattr(store, '_recommendation_retirement_pending', False)
-    store._recommendation_retirement_pending = True
+    previous = getattr(store, 'activity_paused', False)
+    store.activity_paused = True
     try:
         yield
     finally:
-        store._recommendation_retirement_pending = previous
+        store.activity_paused = previous
 
 
 def event(position):

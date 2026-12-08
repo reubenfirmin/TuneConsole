@@ -8,7 +8,8 @@ from tests.enrichment_support import seed_discovered_enrichment
 from tests.recommendation_support import mark_video_unavailable, seed_compact_group_history
 from tests.store_fixture_support import native_sql_calls
 from tests.repos.test_typed_recommendation_publication import publish, plan
-from yt_playlist.core import recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import recommendation_pools as pools
+from yt_playlist.repos import recommendation_outputs as outputs
 from yt_playlist.rec import fresh_pool
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
 from yt_playlist.controllers.recommendation_publications import RecommendationPublications

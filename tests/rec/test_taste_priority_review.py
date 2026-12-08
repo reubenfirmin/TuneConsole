@@ -3,7 +3,7 @@ import logging
 from types import SimpleNamespace
 
 from tests.conftest import FakeClient
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from tests.rec.test_taste_priority import DAY, add_backlog, home_pass, track
 from yt_playlist.core.rec_model_policy import PERMANENT_SURFACE, PERMANENT_WORK
 from yt_playlist.library.ops import PlaylistOps

@@ -1,6 +1,6 @@
 """Exact YouTube sources and unresolved imports share one stable source ID space."""
 from yt_playlist.core import metadata_values
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 FIELDS = metadata_values.ITEM_FIELDS

@@ -14,7 +14,7 @@ from yt_playlist.util.matching import identity_key
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes import charts as chart_routes
 from yt_playlist.controllers.analytics_queries import AnalyticsQueries
-from yt_playlist.library import analytics_composition
+from yt_playlist.composition import analytics_composition
 
 
 pytestmark = pytest.mark.usefixtures('without_query_timing')
@@ -114,6 +114,7 @@ def test_slow_analytics_do_not_block_foreground_writes(library, monkeypatch, rep
         reader.conn.set_trace_callback(trace)
         return reader
 
+    store._close_reader_pool(permanent=False)
     monkeypatch.setattr(store, '_make_reader', make_reader)
     values = tuple(playlist if value == 'playlist' else value for value in args)
     kwargs = {'since': 0, 'artist': 'Artist'} if method == 'story_tracks' else {}
@@ -126,8 +127,12 @@ def test_slow_analytics_do_not_block_foreground_writes(library, monkeypatch, rep
             release.set()
         assert isinstance(pending.result(5), (dict, list, tuple, set))
     assert not timed_out
-    # Presentation may read once more after the query; no reader outlives its call.
+    # Presentation may read once more after the query; pooled readers return idle
+    # and close when the reader pool drains.
     assert 1 <= len(connections) <= 2
+    for connection in connections:
+        assert not connection.in_transaction
+    store._close_reader_pool(permanent=False)
     for connection in connections:
         with pytest.raises(sqlite3.ProgrammingError, match='closed'):
             connection.execute('SELECT 1')
@@ -159,7 +164,8 @@ def test_album_context_memo_keeps_history_dependencies(library):
     with store.read_snapshot() as second:
         assert second.store.collection.taste_album_contexts()
         store.history.record_play_event(account, key, 'video', 2 * 86400)
-        assert not second.publish(lambda: pytest.fail('Memoized album context lost its evidence dependency'))
+        assert not second.publish(lambda: pytest.fail('Memoized album context lost its evidence dependency'),
+                                  validate_inputs=True)
 
 
 @pytest.mark.usefixtures('native_sql_calls')

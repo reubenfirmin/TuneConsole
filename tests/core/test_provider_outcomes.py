@@ -4,7 +4,7 @@ import json
 
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.migrations import regular, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_installed_upgrade_preserves_provider_state_and_applied_history(tmp_path, monkeypatch):

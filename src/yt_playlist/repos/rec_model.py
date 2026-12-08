@@ -9,7 +9,7 @@ from yt_playlist.repos import model_state
 from yt_playlist.repos import recommendation_impressions
 from yt_playlist.repos import collection_file_writes
 from yt_playlist.repos.settings import SettingsRepo
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 class RecModelRepo(Repo):
@@ -219,7 +219,7 @@ class RecModelRepo(Repo):
         recording = self.conn.execute('SELECT id FROM recordings WHERE identity_key=?', (key,)).fetchone()
         cutoff = self.conn.execute('SELECT MAX(ir.observed_at) FROM item_ratings ir LEFT JOIN track_sources y '
             'ON y.video_id=ir.video_id JOIN recordings r ON r.id=COALESCE(ir.recording_id,y.recording_id) '
-            "WHERE r.identity_key=? AND ir.source='api' AND ir.status='DISLIKE'", (key,)).fetchone()[0]
+            "WHERE r.identity_key=? AND ir.source IN ('api','action') AND ir.status='DISLIKE'", (key,)).fetchone()[0]
         return key, recording[0] if recording else None, cutoff
 
     @synchronized

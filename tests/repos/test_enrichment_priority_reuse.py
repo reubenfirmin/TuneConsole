@@ -9,7 +9,7 @@ import pytest
 from tests.core.test_predecessor_writes import installed
 from tests.test_enrich_queue import _play
 from yt_playlist.core.activity import WorkClosing, cancellable_work
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture
@@ -122,7 +122,8 @@ def test_old_snapshot_keeps_its_order_and_cache_hit_keeps_publication_guards(que
         _play(store, 'second|b', 3)
         assert names(store) == ['Second', 'First']
         assert [r['title'] for r in old.store.enrichment_queue.next_enrich_batch(40)] == ['First', 'Second']
-        assert not old.publish(lambda: pytest.fail('Published a stale priority calculation'))
+        assert not old.publish(lambda: pytest.fail('Published a stale priority calculation'),
+                               validate_inputs=True)
 
 
 def test_external_writer_and_restart_cannot_reuse_obsolete_order(queue):

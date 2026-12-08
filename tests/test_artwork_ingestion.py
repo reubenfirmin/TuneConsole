@@ -3,7 +3,7 @@ import pytest
 
 from tests.conftest import FakeClient, _track
 from tests.test_cover_art import _DEEZER, _REAL, _YT_ALBUM_PH, _YT_TRACK_PH
-from yt_playlist.library.sync import refresh_playlist, sync_identity
+from tests.sync_support import refresh_playlist, sync_identity
 
 
 def _art(store, entry):

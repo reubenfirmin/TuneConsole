@@ -10,7 +10,7 @@ from yt_playlist.util.music_catalog import source_fields
 from yt_playlist.core.worker_coordinator import finalizer
 
 
-def save_generated(store, api, title, tracks, *, membership_revision=None,
+def save_generated(store, api, title, tracks, *,
                    recipe=None, canvas=None, account_id=None, now=None, duration_lookup=None):
     # Retain supplied provider evidence even when this video is already known.
     # Recording selections already read their metadata from the catalog; do not
@@ -31,8 +31,6 @@ def save_generated(store, api, title, tracks, *, membership_revision=None,
     with store.read_view() as reader:
         repository = MusicAPIRepo(reader)
         policy = reader.tracks.version_policy()
-        if membership_revision is not None and membership_revision != policy['membership_revision']:
-            raise ActionInputError('version_preview_changed')
         keys, videos = repository.recording_references(
             [track['key'] for track in tracks if track.get('key')],
             [track['video_id'] for track in tracks if track.get('video_id')])
@@ -54,7 +52,7 @@ def save_generated(store, api, title, tracks, *, membership_revision=None,
             if row.get('duration_s') and row['duration_s'] > maximum:
                 continue
             if recording in seen or not versions.take(row['identity_key']):
-                raise ActionInputError('version_preview_changed')
+                continue
             entries.append(api.playlist_entry(row, entry))
             seen.add(recording)
     if not entries:
@@ -66,7 +64,7 @@ def save_generated(store, api, title, tracks, *, membership_revision=None,
         with store._lock, store.conn.atomic():
             selected_title = versioned_title(store, title) if recipe is not None else title
             pid = store.playlists.create_device_playlist(selected_title, entries, generated=True,
-                membership_revision=policy['membership_revision'], account_id=account_id, now=now)
+                account_id=account_id, now=now)
             scope = store.playlists.get_playlist(pid).playlist_scope_id
             if recipe is not None:
                 store.playlist_recipes.set_recipe(scope, recipe, now)

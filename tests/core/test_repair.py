@@ -10,7 +10,7 @@ import json
 import pytest
 
 from tests.historical_captures import retained_capture
-from yt_playlist.core import repair
+from yt_playlist.repos import repair
 from yt_playlist.repos import listening_writes as listening
 
 DAY = 86400

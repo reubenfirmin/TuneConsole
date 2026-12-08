@@ -161,10 +161,10 @@ def test_track_info_validates_search_hearts_after_a_recording_merge(song_app, pa
     expect(heart).to_have_attribute('aria-pressed', 'true')
     assert parse_qs(captured.value.post_data)['listening_choice'] == [offer]
     eventually(lambda: store.tracks.repository.recording_rating_status(copy if matching_recording else other) == 'LIKE')
-    eventually(lambda: choice_evidence.compile_report(store, 101)['intent']['rows']['search'] ==
-               dict(chosen=2, played=0, liked=int(matching_recording)))
+    expected = dict(days=1, sessions=2, songs_played=0, finished=0, skipped=0, liked=int(matching_recording))
+    eventually(lambda: choice_evidence.compile_report(store, 101)['intent']['rows']['search'] == expected)
     row = choice_evidence.compile_report(store, 101)['intent']['rows']['search']
-    assert row == dict(chosen=2, played=0, liked=int(matching_recording))
+    assert row == expected
     assert not errors, errors
     page.screenshot(path=Path(request.config.getoption('output')) / f'search-heart-matched-{matching_recording}.png')
 
@@ -293,7 +293,8 @@ def test_metadata_copies_share_hearts_in_rows_and_details(song_app, page, tmp_pa
     expect(copies).to_have_count(2)
     for index in range(2):
         expect(copies.nth(index)).to_have_attribute('aria-pressed', 'true')
-    copies.first.click()
+    with page.expect_response(lambda r: r.url.endswith(f'/recording/{recording}/rating') and r.request.method == 'POST'):
+        copies.first.click()
     expect(heart).to_have_attribute('aria-pressed', 'false')
     for index in range(2):
         expect(copies.nth(index)).to_have_attribute('aria-pressed', 'false')
@@ -633,7 +634,9 @@ def test_local_album_without_art_can_be_saved_and_unsaved_offline(song_app, page
     })''')
     assert all(state['local'] and not state['busy'] and not state['disabled'] for state in library_states), library_states
     albums.get_by_role('button', name='Save', exact=True).click()
-    expect(albums.get_by_role('button', name='Unsave', exact=True)).to_be_visible()
+    unsave_button = albums.get_by_role('button', name='Unsave', exact=True)
+    expect(unsave_button).to_be_visible()
+    expect(unsave_button).to_be_enabled()
     song_app['store'].collection.replace_saved_albums([])
     page.reload()
     expect(albums.get_by_role('button', name='Unsave', exact=True)).to_be_visible()
@@ -642,7 +645,9 @@ def test_local_album_without_art_can_be_saved_and_unsaved_offline(song_app, page
     ).map(animation => animation.finished.catch(() => {})))''')
     page.screenshot(path=Path(request.config.getoption('output')) / 'local-album-saved-offline.png', full_page=True)
     albums.get_by_role('button', name='Unsave', exact=True).click()
-    expect(albums.get_by_role('button', name='Save', exact=True)).to_be_visible()
+    save_button = albums.get_by_role('button', name='Save', exact=True)
+    expect(save_button).to_be_visible()
+    expect(save_button).to_be_enabled()
     album, = song_app['store'].tracks.recording_albums([recording])
     assert not album['saved']
     assert audio.read_bytes() == b'controlled audio'
@@ -776,10 +781,11 @@ def test_track_details_actions_and_navigation(song_app, page, width, tmp_path):
     expect(page.locator('.track-detail-actions .track-play')).to_have_text('')
     like.click()
     expect(like).to_have_attribute('aria-pressed', 'true')
+    eventually(lambda: song_app['main'].rated[-1:] == [('owned-song', 'LIKE')])
     dislike.click()
     expect(dislike).to_have_attribute('aria-pressed', 'true')
     expect(like).to_have_attribute('aria-pressed', 'false')
-    assert song_app['main'].rated[-2:] == [('owned-song', 'LIKE'), ('owned-song', 'DISLIKE')]
+    eventually(lambda: song_app['main'].rated[-2:] == [('owned-song', 'LIKE'), ('owned-song', 'DISLIKE')])
     expect(page.get_by_role('button', name='Create playlist with song', exact=True)).to_have_count(0)
     page.locator('.track-release-hero').get_by_role('button', name='More actions for Owned Song', exact=True).click()
     page.get_by_role('menuitem', name='Create playlist from song', exact=True).click()
@@ -864,7 +870,9 @@ def test_track_library_tables_align_artwork_and_show_album_details(song_app, pag
     page.evaluate('scrollTo({top: 0, left: 0, behavior: "instant"})')
     page.screenshot(path=Path(request.config.getoption('output')) / f'track-library-tables-{width}.png', full_page=True)
     albums.get_by_role('button', name='Unsave', exact=True).click()
-    expect(albums.get_by_role('button', name='Save', exact=True)).to_be_visible()
+    save_button = albums.get_by_role('button', name='Save', exact=True)
+    expect(save_button).to_be_visible()
+    expect(save_button).to_be_enabled()
     assert album_client.rated == [('PLAUDIO', 'INDIFFERENT')]
     assert 'MPRE_track' not in song_app['store'].collection.saved_album_ids()
     second = store.tracks.track_ids_for_videos(['album-second'])['album-second']

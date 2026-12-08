@@ -17,10 +17,10 @@ pytestmark = pytest.mark.usefixtures('no_database')
 @pytest.fixture
 def scheduler():
     jobs, clock = PendingJobs(), [100.]
-    commands = Mock(spec_set=['retirement_pending', 'cleanup', 'cleanup_failed', 'evidence',
-        'retention', 'observations_pending', 'taste', 'ratings', 'prepare', 'full_due', 'rebuild', 'bundles',
-        'projection', 'home', 'poll_tv', 'choices', 'artwork', 'stories', 'tv', 'groups'])
-    for name in ('retirement_pending', 'observations_pending', 'taste', 'prepare', 'home', 'choices', 'stories'):
+    commands = Mock(spec_set=['evidence', 'retention', 'observations_pending', 'taste',
+        'ratings', 'prepare', 'full_due', 'rebuild', 'bundles', 'projection', 'home',
+        'poll_tv', 'choices', 'artwork', 'stories', 'tv', 'groups'])
+    for name in ('observations_pending', 'taste', 'prepare', 'home', 'choices', 'stories'):
         getattr(commands, name).return_value = False
     commands.ratings.return_value = set()
     commands.full_due.return_value = True
@@ -46,27 +46,25 @@ def test_coalesces_full_and_preserves_an_arrival_during_execution(scheduler):
     s.commands.rebuild.assert_called_once_with()
     s.commands.ratings.assert_called_once_with()
     names = [entry[0] for entry in s.commands.mock_calls]
-    assert names.index('cleanup') < names.index('rebuild') < names.index('ratings')
+    assert names.index('rebuild') < names.index('ratings')
     assert not s.jobs
     s.dispatch.running.assert_called_with(False)
 
 
-def test_cleanup_failure_retains_batch_and_new_arrivals_without_running_features(scheduler):
+def test_retention_failure_backs_off_independently_while_features_and_arrivals_progress(scheduler):
     s = scheduler
     s.jobs.merge(Job.ARTWORK, {1})
     s.jobs.merge(Job.RETENTION)
     s.jobs.merge(Job.HOME)
-    def fail(batch):
+    def fail():
         s.jobs.merge(Job.ARTWORK, {2})
-        raise RuntimeError('cleanup interrupted')
-    s.commands.cleanup.side_effect = fail
+        raise RuntimeError('retention interrupted')
+    s.commands.retention.side_effect = fail
     list(s.dispatch.steps())
-    assert s.jobs.pending[Job.ARTWORK] == {1, 2}
-    assert s.jobs.has(Job.HOME) and not s.jobs.has(Job.RETENTION)
+    assert not s.jobs
     assert s.jobs.retry[Job.RETENTION].retry_at == 105
-    s.commands.cleanup_failed.assert_called_once_with()
-    s.commands.home.assert_not_called()
-    s.commands.artwork.assert_not_called()
+    s.commands.home.assert_called_once_with()
+    assert s.commands.artwork.call_args_list == [call([1]), call([2])]
 
 
 def test_failed_full_fit_keeps_bundle_repair_without_replaying_full(scheduler):

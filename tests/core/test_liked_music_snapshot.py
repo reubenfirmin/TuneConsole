@@ -10,7 +10,7 @@ from tests.test_saved_album_snapshot import _production_client
 from yt_playlist.integrations import youtube_music_likes as liked
 from yt_playlist.core.bridge import BridgeError
 from yt_playlist.library.playlist_snapshot import is_complete_playlist
-from yt_playlist.library.sync import _complete_rating_context
+from tests.sync_support import _complete_rating_context
 
 
 def music(originals=('first', 'music-only', 'last'), playback=None, count=4):

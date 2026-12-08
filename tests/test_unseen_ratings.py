@@ -8,9 +8,11 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
 from tests.store_fixture_support import bounded_consumer_schema, file_consumer_store as store
-from yt_playlist.core.store import Store
-from yt_playlist.core import playback_feedback
-from yt_playlist.library import player_events, ratings, sync
+from yt_playlist.composition.store import Store
+from yt_playlist.composition import playback_feedback
+from yt_playlist.library import ratings
+from tests import player_event_support as player_events
+from tests import sync_support as sync
 from yt_playlist.rec import rec_worker, transient
 from yt_playlist.web.app import create_app
 
@@ -129,8 +131,7 @@ def test_backend_rating_retains_pending_feedback_without_waiting_for_metadata(st
     assert "artist:Artist" not in store.rec_model.baseline_weights(now=100)
 
 
-@pytest.mark.parametrize("endpoint", ["/track/like", "/now-playing/rate"])
-def test_both_heart_routes_capture_without_scheduling_recommendations(store, monkeypatch, endpoint):
+def test_now_playing_heart_route_captures_without_scheduling_recommendations(store, monkeypatch):
     iid = store.accounts.upsert_account("main", None, True)
     reads = []
     remote = SimpleNamespace(rate_song=lambda *args: None,
@@ -140,12 +141,9 @@ def test_both_heart_routes_capture_without_scheduling_recommendations(store, mon
     queued = []
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: queued.append(kwargs))
     client = TestClient(app, base_url="http://127.0.0.1")
-    response = (client.post(endpoint, data={"video_id": "unseen", "on": "1"})
-                if endpoint == "/track/like" else
-                client.post(endpoint, json={"videoId": "unseen", "action": "like", "likeStatus": "LIKE"}))
+    response = client.post("/now-playing/rate", json={"videoId": "unseen", "action": "like", "likeStatus": "LIKE"})
     assert response.status_code == 200
-    if endpoint == "/now-playing/rate":
-        assert response.json()["ok"] is True
+    assert response.json()["ok"] is True
     assert ratings.main_item_rating(store, iid, 'unseen')['status'] == 'LIKE'
     assert queued == [] and reads == []
     assert store.tracks.identity_key_for_video("unseen") is None

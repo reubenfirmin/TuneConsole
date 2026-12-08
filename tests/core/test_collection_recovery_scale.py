@@ -11,7 +11,7 @@ from yt_playlist.repos import action_backup_inventory
 from yt_playlist.controllers.collection_retention import CollectionCollector
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.collection_retention import FILE_OWNERS
 from tests.genre_catalog_support import bound_catalog
 
@@ -135,7 +135,7 @@ def test_large_unindexed_owner_history_makes_progress(owner_history, record_prop
         record_property('turn_count', len(turns))
         record_property('collector_total_seconds', sum(turns))
         record_property('maximum_turn_seconds', max(turns))
-        assert CollectionCollector.BUDGET_S == .05
+        assert CollectionCollector.BUDGET_S == .25
     finally:
         if external:
             writer.conn.close()

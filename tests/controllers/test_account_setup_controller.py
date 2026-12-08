@@ -6,7 +6,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.accounts import Accounts
-from yt_playlist.core import runtime as runtime_module
+from yt_playlist.composition import runtime as runtime_module
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

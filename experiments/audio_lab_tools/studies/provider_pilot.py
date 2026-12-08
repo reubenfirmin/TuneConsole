@@ -207,7 +207,7 @@ def fetch(output):
 
 
 def connect(path):
-    from yt_playlist.repos.sqlite_lifecycle import begin_read, enable_query_only
+    from yt_playlist.core.sqlite_lifecycle import begin_read, enable_query_only
 
     conn = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
     conn.row_factory = sqlite3.Row

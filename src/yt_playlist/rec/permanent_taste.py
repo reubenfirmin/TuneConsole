@@ -124,12 +124,13 @@ def _collect(reader, work, page_size):
 
 
 def _inputs(reader, through):
-    content, evidence = reader.prepared_content.counters()
-    total, covered, next_play = reader.history.taste_play_extent(through)
-    # Each new play adds one row and one evidence revision. Subtract the insertions
-    # so the revision still detects edits and deletions, even when a play changes date.
-    # Keep the number of plays through the cutoff to detect late historical inserts.
-    version = [POLICY, content, evidence - total, covered, reader.history.taste_rating_revision(through),
+    content, _ = reader.prepared_content.counters()
+    _, _, next_play = reader.history.taste_play_extent(through)
+    # Track exact historical play_events extent/sums through the cutoff so
+    # forward listens and unrelated playlist/evidence writes never invalidate an
+    # in-progress replay, while historical edits, date moves, and deletions do.
+    play_signature = list(reader.history.taste_play_signature(through))
+    version = [POLICY, content, play_signature, reader.history.taste_rating_revision(through),
                (reader.rec_proposals.get_proposals(CHOICE_SUPPORT_SURFACE) or {}).get('version'),
                reader.player_events.steering_revision(through),
                reader.player_events.recommendation_feedback_revision(through),
@@ -218,9 +219,14 @@ def _checkpoint(work):
 
 
 def _same_replay_inputs(previous, current):
-    # Confirmed choices are merged at the end, never paged into the history
-    # accumulator. A new current choice must not erase completed history pages.
-    return bool(previous and previous[:5] == current[:5] and previous[6:] == current[6:])
+    # Preserve multi-page replay progress across ongoing metadata enrichment,
+    # group grooming, and end-merged supplements (choices, steering, feedback).
+    # Restart only when policy or historical plays/ratings within the replay
+    # cutoff actually changed.
+    return bool(previous and len(previous) == len(current)
+                and previous[0] == current[0]
+                and previous[2] == current[2]
+                and previous[3] == current[3])
 
 
 def _facet_publication(facets):
@@ -390,7 +396,6 @@ def _prepare_history(store, now, *, page_size):
             if _checkpoint(latest) != expected:
                 return True
             if more:
-                work['inputs'] = latest_version
                 store.rec_proposals.put_proposals(PERMANENT_WORK, work, now)
                 return True
 
@@ -406,11 +411,13 @@ def _prepare_history(store, now, *, page_size):
                            for event in prior.get('evidence', {}).get(axis, [])):
                         for key in ('facets', 'weights', 'evidence'):
                             target[key][axis] = prior[key][axis]
+            published_inputs = [work['inputs'][0], work['inputs'][1], version[2], version[3],
+                                version[4], version[5], version[6], work['inputs'][7]]
             store.rec_proposals.put_proposals(PERMANENT_SURFACE, {
-                'inputs': version, 'policy': POLICY, 'through': work['until'], 'next_at': next_at,
+                'inputs': published_inputs, 'policy': POLICY, 'through': work['until'], 'next_at': next_at,
                 **publication, 'playlist_feedback': playlist_feedback, 'playback': work['playback'],
                 'completion_after': work['completion_after'], 'current': previous.get('current', {})}, now)
             _log_changes(store, previous, publication, now)
             store.rec_proposals.put_proposals(PERMANENT_WORK, {}, now)
-        return next_at is not None and next_at <= now
+        return (next_at is not None and next_at <= now) or published_inputs != latest_version
     return publish_history()

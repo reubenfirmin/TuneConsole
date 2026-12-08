@@ -6,7 +6,7 @@ import pytest
 
 from tests.store_fixture_support import file_consumer_store as store  # noqa: F401
 from yt_playlist.repos import catalog_artist_evidence, catalog_grooming, recording_relationships, worker_settings
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.util.version_policy import VersionSelection
 
 

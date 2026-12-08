@@ -97,7 +97,7 @@ def test_quit_interrupts_rollup_sql_rolls_back_and_releases_waiting_request(
 
 def test_cancelled_rebuild_does_not_continue_after_best_effort_stage(store, monkeypatch):
     from yt_playlist.rec import model_refresh
-    from yt_playlist.library import mode_composition
+    from yt_playlist.composition import mode_composition
 
     work = Activity()
     worker = RecWorker(SimpleNamespace(store=store, work=work,
@@ -203,7 +203,7 @@ import uvicorn
 from starlette.applications import Starlette
 from yt_playlist.__main__ import AppServer
 from yt_playlist.core.activity import Activity
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.update_lifecycle import PendingRestart
 from yt_playlist.core.work_diagnostics import CpuDiagnostics
 from yt_playlist.rec.rec_worker import RecWorker

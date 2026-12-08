@@ -166,7 +166,7 @@ def test_all_inventory_jobs_have_execution_wiring():
 
 
 @pytest.mark.parametrize('job', [job for job in Job if job not in {
-    Job.TRENDS, Job.CLEANUP, Job.ANALYTICS, Job.MODEL_HEALTH, Job.LIBRARY_TASTE,
+    Job.TRENDS, Job.CLEANUP, Job.ANALYTICS, Job.MODEL_HEALTH, Job.LIBRARY_TASTE, Job.ECLECTICISM,
 }])
 def test_scheduler_records_each_admitted_job(executions, job):
     import logging
@@ -175,7 +175,7 @@ def test_scheduler_records_each_admitted_job(executions, job):
 
     jobs = PendingJobs()
     jobs.merge(job, {'one'} if job == Job.ARTWORK else True)
-    commands = SimpleNamespace(retirement_pending=lambda: False, cleanup=lambda batch: None,
+    commands = SimpleNamespace(
         evidence=lambda **kwargs: {}, retention=lambda: float('inf'), playback=lambda: 0,
         ratings=lambda: set(), taste=lambda: False, prepare=lambda: False, full_due=lambda: True, rebuild=lambda: None,
         modes=lambda: None, bundles=lambda: None, content_changed=lambda: None, home=lambda: False,
@@ -189,7 +189,7 @@ def test_scheduler_records_each_admitted_job(executions, job):
     assert [row['job'] for row in executions.records()] == [job.value]
 
 
-@pytest.mark.parametrize('kind', ['trends', 'cleanup', 'analytics', 'model_health', 'library_taste'])
+@pytest.mark.parametrize('kind', ['trends', 'cleanup', 'analytics', 'model_health', 'library_taste', 'eclecticism'])
 @pytest.mark.parametrize('fail', [False, True])
 def test_projection_records_before_its_error_handler(executions, monkeypatch, kind, fail):
     import logging
@@ -212,7 +212,8 @@ def test_projection_records_before_its_error_handler(executions, monkeypatch, ki
 @pytest.mark.parametrize('outcome', ['completed', 'failed', 'deferred', 'not_due'])
 def test_rank_pool_runs_report_handled_outcomes_without_changing_retries(
         executions, store, monkeypatch, outcome):
-    from yt_playlist.rec import candidate_refresh, mode_surfaces, recommendation_retirement
+    from yt_playlist.composition import mode_composition
+    from yt_playlist.rec import candidate_refresh
     from yt_playlist.rec.rec_worker import RecWorker
     from yt_playlist.web.context import Ctx
 
@@ -220,14 +221,13 @@ def test_rank_pool_runs_report_handled_outcomes_without_changing_retries(
     ctx.work.executions = executions
     worker = RecWorker(ctx)
     monkeypatch.setattr(candidate_refresh, 'check_due', lambda *args: outcome != 'not_due')
-    monkeypatch.setattr(recommendation_retirement, 'drain', lambda *args: None)
     monkeypatch.setattr(worker, '_schedule', lambda **kwargs: None)
     result = object() if outcome == 'completed' else None
     def prepare(*args, **kwargs):
         if outcome == 'failed':
             raise ValueError('Retain the last published pools')
         return result
-    monkeypatch.setattr(mode_surfaces, 'prepare_scheduled', prepare)
+    monkeypatch.setattr(mode_composition, 'scheduled', prepare)
 
     assert ctx.work.run_worker(Job.BUNDLES, worker._refresh_bundles) is result
     rows = executions.records()

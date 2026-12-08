@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from yt_playlist.library.local_music import LocalMusic, file_revision
 from yt_playlist.core.migrations import local_source_cutover
 from yt_playlist.core.migrations.runner import Context
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import local_sources
 from yt_playlist.repos.local_sources import CONFIG_KEY
 

@@ -123,9 +123,9 @@ function playerStatus() {
       const live = this.connected && d.now_playing;
       const lastKnown = this.connected && d.last_known_player;
       const paused = this.connected && d.resumable_player?.ended !== true && d.resumable_player;
-      const player = live || lastKnown || paused || d.radio_resume;
+      const player = live || lastKnown || paused;
       this.statusPending = !live && !!lastKnown;
-      this.resumeMode = live || lastKnown ? null : paused ? 'player' : player ? 'radio' : null;
+      this.resumeMode = live || lastKnown ? null : paused ? 'player' : null;
       const next = player ? { ...player } : null;
       if (next) {
         const subject = {recordingId: next.recording_id, videoId: next.video_id};

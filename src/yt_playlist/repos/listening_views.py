@@ -83,12 +83,13 @@ def definitions(relation, *, staged=False):
     yield 'listening_activity', f'''SELECT {field('pe')}pe.account_id,pe.identity_key,pe.recording_id,c.day,pe.played_at at,
         'exact_timestamp' precision,pe.id event_id FROM {events} pe JOIN {calendar} c
         ON {same('pe', 'c')}c.event_id=pe.id WHERE coalesce(pe.is_generated,0)=0
-        UNION ALL SELECT {field('d')}d.account_id,d.identity_key,d.recording_id,d.day,d.day_ts,
-        CASE WHEN EXISTS (SELECT 1 FROM {eligible} e WHERE {same('e', 'd')}e.account_id=d.account_id
-            AND e.identity_key=d.identity_key AND e.day=d.day AND e.precision='calendar_day')
-        THEN 'calendar_day' ELSE 'legacy_unknown' END,NULL FROM {days} d
-        WHERE d.last_event_at IS NULL'''
-    yield 'listening_day_counts', f'''SELECT {group}identity_key,count(*) plays FROM (
+        UNION ALL SELECT {group}account_id,identity_key,min(recording_id),day,
+        CAST(strftime('%s',day||' 12:00:00') AS REAL),
+        CASE WHEN max(CASE WHEN precision='calendar_day' THEN 1 ELSE 0 END)=1
+        THEN 'calendar_day' ELSE 'legacy_unknown' END,NULL FROM {eligible}
+        GROUP BY {group}account_id,identity_key,day
+        HAVING max(CASE WHEN event_id IS NOT NULL THEN 1 ELSE 0 END)=0'''
+    yield 'listening_day_counts', f'''SELECT {group}CAST(identity_key AS TEXT) identity_key,count(*) plays FROM (
         SELECT DISTINCT {group}account_id,identity_key,day FROM {eligible}) GROUP BY {group}identity_key'''
 
 

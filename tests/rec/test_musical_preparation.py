@@ -5,12 +5,12 @@ import pytest
 
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing
-from yt_playlist.core import schema_inspection
+from yt_playlist.repos import schema_inspection
 from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.core.metadata_file_contract import owner_key
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.providers.base import MetadataObservation
 from yt_playlist.rec import musical_preparation, musical_profiles as profiles, vibe_preparation
 from yt_playlist.rec.progressive import Budget, Preparation
@@ -163,7 +163,7 @@ def test_native_source_receipts_support_profile_and_audio_inputs_during_unrelate
     from contextlib import closing
     import sqlite3
 
-    from yt_playlist.core import audio_vibe_metadata, metadata_runtime_files
+    from yt_playlist.repos import audio_vibe_metadata, metadata_runtime_files
     from yt_playlist.repos import metadata_native
     from yt_playlist.repos import audio_vibe_inputs
     from yt_playlist.core.metadata_file_contract import record_path

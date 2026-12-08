@@ -9,7 +9,7 @@ from yt_playlist.repos import graph_gap
 from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos.enrichment_sql import LASTFM_READY, WIKIDATA_READY, QUEUE_PROVIDER, QUEUED_VALUES, SET_QUEUED, TRACKS_CTE, pending_coverage
 from yt_playlist.repos.catalog_query import enrichment_tracks_sql
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 _QUEUE_FIELDS = ("recording_id", "source", "id", "identity_key", "video_id", "title", "artist",
@@ -97,23 +97,90 @@ class EnrichmentQueueRepo(Repo):
 
     # Track plays and the play sums of each track's playlist, album and artist containers.
     _QUEUE_CTES = """
-        WITH plays AS (SELECT CAST(identity_key AS TEXT) identity_key, COUNT(*) c FROM listening_days GROUP BY identity_key),
-        tp AS MATERIALIZED (SELECT t.id,t.recording_id, COALESCE(p.c,0) sp FROM catalog_tracks t
-               LEFT JOIN plays p ON p.identity_key=t.identity_key),
-        pl_plays AS (SELECT playlist_id,SUM(sp) c FROM (
-                     SELECT DISTINCT pt.playlist_id,tp.recording_id,tp.sp FROM playlist_tracks pt
-                     JOIN tp ON tp.id=pt.track_id) GROUP BY playlist_id),
-        al_plays AS (SELECT album_id,SUM(sp) c FROM (
-                     SELECT DISTINCT at.album_id,tp.recording_id,tp.sp FROM {album_tracks} at
-                     JOIN tp ON tp.id=at.entry_id) GROUP BY album_id),
-        ar_plays AS (SELECT ar,SUM(sp) c FROM (
-                     SELECT DISTINCT t.artist ar,tp.recording_id,tp.sp FROM catalog_tracks t
-                     JOIN tp ON tp.id=t.id WHERE t.artist IS NOT NULL AND t.artist<>'') GROUP BY ar),
+        WITH plays AS MATERIALIZED (
+            WITH gen_days AS MATERIALIZED (
+                SELECT DISTINCT pe.account_id, COALESCE(r.identity_key, pe.unresolved_subject_key) AS identity_key, pe.day
+                FROM play_events pe
+                LEFT JOIN recordings r ON r.id=pe.recording_id
+                WHERE pe.day IS NOT NULL AND pe.is_generated=1 AND pe.sources<>'[]' AND json_array_length(pe.sources)>0
+            )
+            SELECT CAST(identity_key AS TEXT) identity_key, COUNT(*) c
+            FROM (
+                SELECT pe.account_id, COALESCE(r.identity_key, pe.unresolved_subject_key) AS identity_key, pe.day
+                FROM play_events pe
+                LEFT JOIN recordings r ON r.id=pe.recording_id
+                WHERE pe.day IS NOT NULL AND COALESCE(pe.is_generated,0)=0 AND pe.sources<>'[]' AND json_array_length(pe.sources)>0
+                UNION
+                SELECT o.account_id, COALESCE(r.identity_key, o.unresolved_subject_key) AS identity_key, o.day
+                FROM listening_observations o
+                LEFT JOIN recordings r ON r.id=o.recording_id
+                WHERE o.day IS NOT NULL AND o.source<>'ytm_history'
+                UNION
+                SELECT o.account_id, COALESCE(r.identity_key, o.unresolved_subject_key) AS identity_key, o.day
+                FROM listening_observations o
+                LEFT JOIN recordings r ON r.id=o.recording_id
+                LEFT JOIN gen_days g ON g.account_id=o.account_id AND g.day=o.day
+                                    AND g.identity_key=COALESCE(r.identity_key, o.unresolved_subject_key)
+                WHERE o.day IS NOT NULL AND o.source='ytm_history' AND g.day IS NULL
+            )
+            GROUP BY identity_key
+        ),
+        rp AS MATERIALIZED (
+            SELECT r.id AS recording_id, r.identity_key, r.effective_artist AS artist, p.c AS sp
+            FROM plays p
+            JOIN recordings r ON r.identity_key=p.identity_key
+        ),
+        tp AS MATERIALIZED (
+            SELECT e.id, rp.recording_id, rp.sp
+            FROM rp
+            JOIN track_sources e ON e.recording_id=rp.recording_id
+        ),
+        album_entries AS MATERIALIZED ({album_entries}),
+        pl_plays AS MATERIALIZED (
+            SELECT playlist_id, SUM(sp) c FROM (
+                SELECT DISTINCT pt.playlist_id, tp.recording_id, tp.sp
+                FROM tp
+                JOIN playlist_items pt ON pt.track_source_id=tp.id
+            ) GROUP BY playlist_id
+        ),
+        pl_track_plays AS MATERIALIZED (
+            SELECT pt.track_source_id AS track_id, MAX(plp.c) c
+            FROM pl_plays plp
+            JOIN playlist_items pt ON pt.playlist_id=plp.playlist_id
+            GROUP BY pt.track_source_id
+        ),
+        al_plays AS MATERIALIZED (
+            SELECT album_id, SUM(sp) c FROM (
+                SELECT DISTINCT ae.album_id, tp.recording_id, tp.sp
+                FROM tp
+                JOIN album_entries ae ON ae.entry_id=tp.id
+            ) GROUP BY album_id
+        ),
+        ar_plays AS MATERIALIZED (
+            SELECT artist AS ar, SUM(sp) c
+            FROM rp
+            WHERE artist IS NOT NULL AND artist<>''
+            GROUP BY artist
+        ),
         recording_album_plays AS MATERIALIZED (
-            SELECT e.recording_id,MAX(ap.c) c FROM al_plays ap
-            JOIN {album_tracks} at ON at.album_id=ap.album_id
-            JOIN track_sources e ON e.id=at.entry_id GROUP BY e.recording_id)
+            SELECT e.recording_id, MAX(ap.c) c
+            FROM al_plays ap
+            JOIN album_entries ae ON ae.album_id=ap.album_id
+            JOIN track_sources e ON e.id=ae.entry_id
+            GROUP BY e.recording_id
+        )
     """
+
+    _DIRECT_ALBUM_ENTRIES = (
+        "SELECT t.album_id, s.entry_id FROM albums a "
+        "JOIN album_tracklists t ON t.id=a.current_tracklist_id "
+        "JOIN album_track_occurrences o ON o.tracklist_id=t.id "
+        "JOIN album_occurrence_sources s ON s.occurrence_id=o.id "
+        "WHERE NOT EXISTS (SELECT 1 FROM album_occurrence_sources s2 "
+        "WHERE s2.occurrence_id=o.id AND (s2.entry_id<s.entry_id OR (s2.entry_id=s.entry_id AND s2.provider<s.provider))) "
+        "UNION "
+        "SELECT i.album_id, i.entry_id FROM album_item_observations i WHERE i.entry_id IS NOT NULL"
+    )
 
     @synchronized
     def priority_candidates(self, keys, limit, stale_before, *, providers, now):
@@ -170,15 +237,35 @@ class EnrichmentQueueRepo(Repo):
     def priority_order(self, *, caught_up):
         # Completion and provider retry state do not affect this catalog order.
         # New arrivals, direct listening, engaged containers, then the remaining backlog.
+        from yt_playlist.repos import recording_library
+        album_entries = (self._DIRECT_ALBUM_ENTRIES if self.album_tracks_table == 'album_tracks'
+                         else f"SELECT DISTINCT album_id, entry_id FROM {self.album_tracks_table} WHERE entry_id IS NOT NULL")
         with column_group_reads(self._store, "recordings", "catalog"):
-            cursor = self.conn.execute(self._QUEUE_CTES.format(album_tracks=self.album_tracks_table) + ", " + TRACKS_CTE + """,
-          queue AS (
+            cursor = self.conn.execute(self._QUEUE_CTES.format(album_entries=album_entries) + f""",
+          enrichment_subjects AS (
+            WITH scope AS ({recording_library.ENRICHMENT_SQL})
+            SELECT s.recording_id AS queue_order, s.recording_id, d.identity_key, d.effective_artist AS artist,
+                   d.created_at,
+                   CASE WHEN s.in_library THEN 'library' ELSE 'discovery' END AS source,
+                   CASE WHEN s.in_library
+                       THEN (SELECT e.id FROM track_sources e WHERE e.recording_id=s.recording_id
+                             ORDER BY (e.library_origin IS NOT NULL) DESC, e.id LIMIT 1)
+                       ELSE d.discovery_entry_id END AS id
+            FROM scope s
+            JOIN recordings d ON d.id=s.recording_id
+            WHERE (s.in_library OR d.discovery_entry_id IS NOT NULL)
+          ),
+          queue AS MATERIALIZED (
             SELECT t.queue_order,t.created_at,t.source,COALESCE(p.c,0) sp,
-              MAX(COALESCE((SELECT MAX(plp.c) FROM playlist_tracks pt JOIN pl_plays plp
-                            ON plp.playlist_id=pt.playlist_id WHERE pt.track_id=t.id), 0),
-                  COALESCE((SELECT c FROM recording_album_plays WHERE recording_id=t.recording_id), 0),
-                  COALESCE((SELECT c FROM ar_plays WHERE ar=t.artist), 0)) AS best
-            FROM enrichment_tracks t LEFT JOIN plays p ON p.identity_key=t.identity_key
+              MAX(COALESCE(pl.c, 0),
+                  COALESCE(ap.c, 0),
+                  COALESCE(ar.c, 0)) AS best
+            FROM enrichment_subjects t
+            LEFT JOIN plays p ON p.identity_key=t.identity_key
+            LEFT JOIN pl_track_plays pl ON pl.track_id=t.id
+            LEFT JOIN recording_album_plays ap ON ap.recording_id=t.recording_id
+            LEFT JOIN ar_plays ar ON ar.ar=t.artist
+            WHERE t.id IS NOT NULL
           )
             SELECT queue_order FROM queue
             ORDER BY CASE WHEN created_at IS NOT NULL AND created_at > :caught_up THEN 0

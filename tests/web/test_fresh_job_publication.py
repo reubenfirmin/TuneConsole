@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.library import mode_composition, pool_composition
+from yt_playlist.composition import mode_composition, pool_composition
 from yt_playlist.web import jobs
 
 

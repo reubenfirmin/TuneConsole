@@ -5,7 +5,7 @@ from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.rec_model_policy import CHOICE_SUPPORT_SURFACE, PERMANENT_SURFACE, PERMANENT_WORK
 from yt_playlist.core.listening_calendar import day_at
 from yt_playlist.rec import layers, permanent_taste

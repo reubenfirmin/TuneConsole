@@ -1,7 +1,7 @@
 """Generated playlist ingestion retains evidence for existing source identities."""
 import pytest
 
-from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.library.recording_playlists import save_generated
 from yt_playlist.web.app import create_app
 

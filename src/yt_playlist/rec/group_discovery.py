@@ -11,7 +11,69 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 from yt_playlist.core.activity import check_stopping, WorkBudgetExceeded
-from yt_playlist.rec import group_similarity, taste_modes
+from yt_playlist.rec import group_similarity
+
+_MAX_ITERS = 40
+_DISTANCE_WORK_BYTES = 4 * 1024 * 1024
+
+
+def _distance_batches(X, centers):
+    row_bytes = max(1, len(centers) * X.shape[1] * X.dtype.itemsize)
+    batch_rows = max(1, _DISTANCE_WORK_BYTES // row_bytes)
+    for start in range(0, len(X), batch_rows):
+        check_stopping()
+        differences = X[start:start + batch_rows, None, :] - centers[None, :, :]
+        np.square(differences, out=differences)
+        distances = differences.sum(axis=2)
+        del differences
+        yield start, distances
+
+
+def _distance_to(X, center):
+    distances = np.empty(len(X), dtype=X.dtype)
+    for start, batch in _distance_batches(X, center[None, :]):
+        distances[start:start + len(batch)] = batch[:, 0]
+    return distances
+
+
+def _nearest_centers(X, centers):
+    labels = np.empty(len(X), dtype=int)
+    for start, batch in _distance_batches(X, centers):
+        labels[start:start + len(batch)] = batch.argmin(axis=1)
+    return labels
+
+
+def _kmeanspp(X, k, seed):
+    """k-means++ seeding + Lloyd iterations on L2-normalized rows X (n, d)."""
+    rng = np.random.Generator(np.random.PCG64(seed))
+    n = X.shape[0]
+    first = int(rng.integers(n))
+    centers = [X[first]]
+    d2 = _distance_to(X, centers[0])
+    for _ in range(1, k):
+        check_stopping()
+        total = d2.sum()
+        if total <= 0:
+            centers.append(X[int(rng.integers(n))])
+            continue
+        nxt = int(rng.choice(n, p=d2 / total))
+        centers.append(X[nxt])
+        d2 = np.minimum(d2, _distance_to(X, X[nxt]))
+    C = np.array(centers, dtype=X.dtype)
+    labels = np.zeros(n, dtype=int)
+    for _ in range(_MAX_ITERS):
+        check_stopping()
+        new_labels = _nearest_centers(X, C)
+        if np.array_equal(new_labels, labels):
+            labels = new_labels
+            break
+        labels = new_labels
+        for j in range(k):
+            members = X[labels == j]
+            if len(members):
+                C[j] = members.mean(axis=0)
+            del members
+    return labels, C
 
 
 @dataclass(frozen=True)
@@ -125,8 +187,8 @@ def discover(recordings, *, policy=Policy()):
             other = _partition(rows, local_edges, threshold + .03)
             stable = min(agreement(labels, other), agreement(labels, _partition(rows, local_edges, threshold - .03)))
         elif policy.engine == 'recursive':
-            labels, _ = taste_modes._kmeanspp(projection[rows].astype(np.float64), 2, 1234567)
-            other, _ = taste_modes._kmeanspp(projection[rows].astype(np.float64), 2, 2345678)
+            labels, _ = _kmeanspp(projection[rows].astype(np.float64), 2, 1234567)
+            other, _ = _kmeanspp(projection[rows].astype(np.float64), 2, 2345678)
             stable = agreement(labels, other)
         else:
             raise ValueError('Unknown grouping engine')

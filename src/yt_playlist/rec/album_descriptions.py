@@ -13,7 +13,7 @@ from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_can
 from yt_playlist.integrations.deepseek import (DescriptionUnavailable,
                                                 RETRY_DELAYS, credential_id)
 from yt_playlist.providers import deepseek
-from yt_playlist.rec import paid_description_policy
+from yt_playlist.core import paid_description_policy
 from yt_playlist.util import net
 from yt_playlist.util.matching import recording_title
 

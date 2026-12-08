@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 import pytest
 
 from yt_playlist.library import local_music
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.activity import Activity
 from yt_playlist.providers import musicbrainz
 from yt_playlist.repos import metadata_writes

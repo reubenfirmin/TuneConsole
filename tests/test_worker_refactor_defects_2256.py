@@ -6,7 +6,7 @@ import pytest
 
 from yt_playlist.controllers.sync_commands import SyncCommands
 from yt_playlist.core.activity import Activity, WorkClosing
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import recording_library
 from yt_playlist.web.jobs import SyncJobs
 

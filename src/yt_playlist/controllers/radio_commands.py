@@ -121,6 +121,7 @@ class RadioCommands:
         return self.radio.tune(values, serial=serial)
 
     def admit_select(self, video_id):
-        serial = self.radio.reserve_action()
-        intent = self.player.begin_playback_intent() if video_id else None
-        return serial, intent
+        # /radio/select commits the choice before the browser dispatches /play.
+        # Bumping playback_intent here would poison s.playback_intent on stale
+        # selections before /play ever runs; /play + bind_playback own the bump.
+        return self.radio.reserve_action(), None

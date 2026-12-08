@@ -16,7 +16,7 @@ def undo_app(store):
 
     provider = RecoveryClient({'SOURCE': ['a', 'b']})
     iid, aid = _deleted(store, provider)
-    app = create_app(store, lambda: {iid: provider})
+    app = create_app(store, lambda: {iid: provider}, now_fn=lambda: 10.0)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]

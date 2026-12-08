@@ -262,7 +262,7 @@ class RadioDirections:
             used.update(heads)
 
         def stale(slot, branch):
-            return (branch is None or force or slot == refresh_slot
+            return (branch is None or not branch['tracks'] or force or slot == refresh_slot
                     or genres.pinned and (not genres.allows(branch['anchor'])
                                           or any(not genres.allows(t) for t in branch['tracks']))
                     or any(track_excluded(t, played | self.retired) or not self._allowed(t) for t in branch['tracks'])
@@ -318,6 +318,11 @@ class RadioDirections:
                     exclusions = played | self.retired | heads
                     target = self.candidates.direction_anchor(history, anchors,
                         excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=position)
+                if target is None:
+                    # Widen past head/anchor/energy constraints before leaving an alternative deck blank.
+                    exclusions = played | self.retired
+                    target = self.candidates.direction_anchor(history, [],
+                        excluded=exclusions | self.blocked, feedback=self.feedback, mix_position=None)
                 if target is None:
                     tracks = []
                     target = anchor
@@ -432,7 +437,7 @@ class RadioDirections:
         for slot, branch in enumerate(self.slots):
             if slot == self.active:
                 continue
-            if (force or branch is None or slot == expired or self.filling
+            if (force or branch is None or not branch['tracks'] or slot == expired or self.filling
                     or any(track_excluded(track, played) or not self._allowed(track)
                            for track in branch['tracks'])
                     or genres.pinned and (not genres.allows(branch['anchor'])

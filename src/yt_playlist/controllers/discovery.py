@@ -332,7 +332,7 @@ class Discovery:
                     self.repository.remember_source_tokens(sources)
                 self.repository.delete_pool_entries(expired['albums'], expired['artists'], gone)
 
-            if not snapshot.publish_ordered(publish):
+            if not snapshot.publish_ordered(publish, validate_inputs=True):
                 raise WorkBudgetExceeded('Discovery pool cleanup inputs changed; retry cleanup')
             return {kind: len(expired[kind]) for kind in ('albums', 'artists')} | {'tracks': len(gone)}
 

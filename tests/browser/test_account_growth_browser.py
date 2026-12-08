@@ -74,7 +74,8 @@ def test_direct_recent_page_waits_for_ordinary_mixes(live_app, store, page, monk
 @pytest.mark.parametrize('entry', ['direct', 'tab'])
 def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_app, store, page, entry):
     from tests.test_growth_destinations import publish_destinations
-    from yt_playlist.rec import into_recently, tv
+    from yt_playlist.composition import into_recently
+    from yt_playlist.rec import tv
 
     returning_listener(store, 'vibes')
     publish_destinations(store, now=1)
@@ -132,7 +133,7 @@ def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_ap
     for seen in (subject, companion):
         assert views[seen]['views'] == before.get(seen, {}).get('views', 0) + 1
     lead.locator('.into-art img').evaluate('image => image.decode()')
-    assert arrivals == (['styles', 'stories'] if entry == 'tab' else ['styles'])
+    assert arrivals == ['styles', 'stories']
     expect(stories.locator('.into-spread').first).to_have_css('display', 'grid')
     expect(lead.locator('.into-subject')).to_have_css('font-family', re.compile(r'Georgia, serif$'))
     expect(lead.locator('.into-art img')).to_have_css('object-fit', 'cover')
@@ -144,7 +145,8 @@ def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_ap
 @pytest.mark.parametrize('failure', ('http', 'lost-response'))
 def test_visible_story_retries_a_failed_impression_without_scrolling(live_app, store, page, failure):
     from tests.test_growth_destinations import publish_destinations
-    from yt_playlist.rec import into_recently, tv
+    from yt_playlist.composition import into_recently
+    from yt_playlist.rec import tv
 
     returning_listener(store, 'vibes')
     publish_destinations(store, now=1)
@@ -215,7 +217,7 @@ def test_home_keeps_earlier_tabs_visible_while_checking_later_tabs(
 
     monkeypatch.setattr(type(store.readiness), 'has_vibe_evidence', vibe_evidence)
     destination_requests = []
-    background_url = '**/home/growth'
+    background_url = '**/home/growth*'
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.route(background_url, lambda route: stalled_routes.append(route), times=1)
     page.on('request', lambda request: destination_requests.append(request.url)
@@ -228,7 +230,7 @@ def test_home_keeps_earlier_tabs_visible_while_checking_later_tabs(
     expect(page.get_by_role('tab', name='Long play')).to_be_visible()
     expect(page.get_by_role('tab', name='Discover')).to_be_visible()
     expect(page.get_by_role('tab', name='On air')).to_be_visible()
-    assert not vibe_checks and not destination_requests
+    assert not vibe_checks and not [url for url in destination_requests if 'panel=directions&' not in url]
 
     with page.expect_response(background_url) as result:
         store.onboarding_progress.record(1, usable=('vibes',))
@@ -237,14 +239,14 @@ def test_home_keeps_earlier_tabs_visible_while_checking_later_tabs(
     assert result.value.ok
     for tab in ('Long play', 'Discover', 'On air', 'TV', 'Revisit', 'Into recently'):
         expect(page.get_by_role('tab', name=tab, exact=True)).to_be_visible()
-    assert not vibe_checks and not destination_requests
+    assert not vibe_checks and not [url for url in destination_requests if 'panel=directions&' not in url]
 
     with page.expect_response('**/?panel=album-choices&fragment=1') as result:
         page.get_by_role('tab', name='Long play').click()
     assert result.value.ok
     expect(page.get_by_role('tab', name='Long play')).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('heading', name='Your next record')).to_be_visible()
-    assert len(destination_requests) == 1
+    assert len([url for url in destination_requests if 'panel=directions&' not in url]) == 1
 
 
 @pytest.mark.parametrize('initial_panel', ['album-choices', 'notices'])

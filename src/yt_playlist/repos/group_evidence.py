@@ -1,11 +1,11 @@
 """SQL inventory and admission facts for retained group evidence."""
-from yt_playlist.core import recommendation_references
+from yt_playlist.repos import recommendation_references
 from yt_playlist.repos import mix_choices
 from yt_playlist.repos import recommendation_custody
 from yt_playlist.core.group_admission import writer
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 class GroupEvidenceRepo(Repo):
@@ -60,7 +60,7 @@ class GroupEvidenceRepo(Repo):
 
     @snapshot_read
     def protected_output_files(self, names, owners):
-        from yt_playlist.core import recommendation_outputs
+        from yt_playlist.repos import recommendation_outputs
         from yt_playlist.repos import publication_files
         from yt_playlist.repos import recommendation_chunks
 

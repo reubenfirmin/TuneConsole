@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import daily_model_selection as daily, model_calculations, model_refresh, model_setup
 from yt_playlist.repos.model_state import RecordingModelUpdate
 

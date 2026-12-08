@@ -26,6 +26,7 @@ RECOMMENDATION_JOBS = {
     Job.GROUPS: ("Song groups", "Compares how songs sound and how closely they are related, then organizes them into sets of music that fit together. Saves which songs belong together and which sets are related, updating them as the music changes. Mix Tapes and On Air use these sets to choose music.", GROOM_SCHEDULE),
     Job.MODEL_HEALTH: ("Recommendation check", "Uses your earlier listening to predict songs you would play later, then compares those predictions with what you actually played. Saves the results in Taste Model so you can see how well recommendations worked.", "When requested and the underlying songs change."),
     Job.LIBRARY_TASTE: ("Library taste", "Uses play counts, genres and release years to calculate the variety and age of the music you listen to. Saves the library taste summary and Home's genre choices.", "When the library changes."),
+    Job.ECLECTICISM: ("Eclecticism", "Combines current likes, continued listening in the past year, and musical details across the Library-plus-Discovery catalog to prepare your eclecticism score and six-axis musical fingerprint for Taste profile.", "When likes, listening, or musical details change."),
 }
 
 OTHER_JOBS = (
@@ -56,6 +57,8 @@ OTHER_JOBS = (
     ("playback_feedback", "Playback feedback", "Reads saved reports from the player and ratings confirmed by YouTube. Updates listening history, song ratings and your responses to suggested music, marking each report as handled so it is not counted twice.",
      "When a captured observation is pending; applied in bounded batches."),
     ("mix_listening", "Mix listening", "Looks at songs heard in this session and today, along with other songs related to them. Saves a summary of the music you are listening to now, which Mix Tapes and On Air use when choosing songs.",
+     GROOM_SCHEDULE),
+    ("personal_scores", "Personal track scores", "Calculates personal ranking scores across modeled songs using your saved taste, recent listening, and current preferences so Taste previews, comparisons, and Road Trip edits do not repeat model-wide scoring.",
      GROOM_SCHEDULE),
     ("mix_selection", "Mix audio choice", "Reads the known YouTube versions of each song and saves its album, length, release year and whether a playable version is available. Mix Tapes use those saved details when choosing songs; the version to play is chosen when playback starts.",
      "Once per database connection when background work starts."),
@@ -120,11 +123,11 @@ FREQUENCY_GROUPS = (
         'discovery', 'generated_cleanup', 'discovery_cleanup', 'collection_recovery',
         'local_scan',
         'ratings', 'taste', 'prepare', 'full', 'bundles', 'tv', 'home',
-        'stories', 'choices', 'groups', 'mix_listening',
+        'stories', 'choices', 'groups', 'mix_listening', 'personal_scores',
     )),
     ('After music changes', (
         'trends', 'cleanup', 'analytics', 'artwork',
-        'model_health', 'library_taste',
+        'model_health', 'library_taste', 'eclecticism',
     )),
     ('On request or occasionally', (
         'mix_selection', 'manual_sync', 'playlist_enrichment', 'fresh_pool',
@@ -155,6 +158,7 @@ PURPOSE_SUMMARIES = {
     'groups': 'Organize songs that fit',
     'model_health': 'Check recommendation accuracy',
     'library_taste': 'Summarize your music taste',
+    'eclecticism': 'Measure your musical range',
     'catalog_groom': 'Link versions of a song',
     'catalog_work_evidence': 'Find versions of a song',
     'enrichment': 'Find missing song details',
@@ -169,6 +173,7 @@ PURPOSE_SUMMARIES = {
     'album_feedback': 'Record album responses',
     'playback_feedback': 'Record plays and ratings',
     'mix_listening': 'Summarize current listening',
+    'personal_scores': 'Prepare personal track scores',
     'mix_selection': 'Save playable song details',
     'manual_sync': 'Refresh music from YouTube',
     'playlist_enrichment': 'Find playlist song details',

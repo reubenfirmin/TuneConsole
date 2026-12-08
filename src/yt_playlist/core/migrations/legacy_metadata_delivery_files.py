@@ -15,7 +15,7 @@ from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core import packed_documents, fao, file_pack
 from yt_playlist.core.file_collection import retained_reader
 from yt_playlist.core.metadata_file_contract import record_path, record_id
-from yt_playlist.repos.connection import database_filename, reserve_writer
+from yt_playlist.core.connection import database_filename, reserve_writer
 
 FORMAT = 'metadata-delivery-1'
 MAX_BYTES = file_pack.MAX_BYTES

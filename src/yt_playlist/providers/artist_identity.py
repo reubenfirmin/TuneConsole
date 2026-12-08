@@ -8,6 +8,7 @@ from yt_playlist.providers import discogs, musicbrainz
 
 
 logger = logging.getLogger(__name__)
+OWNED_ARTIST_PREFIX = 'FEmusic_library_privately_owned_artist_detail'
 
 
 def external_reference(url):
@@ -38,7 +39,7 @@ def external_reference(url):
 def lookup(provider, identity, *, store, youtube=None):
     """Keep the exact lookup and the links that can establish shared identity."""
     if provider == 'youtube':
-        if youtube is None:
+        if youtube is None or not isinstance(identity, str) or identity.startswith(OWNED_ARTIST_PREFIX):
             return None
         try:
             data = youtube.get_artist(identity)

@@ -3,8 +3,9 @@
 import json
 
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.library.analysis import SYSTEM_PLAYLIST_IDS
-from yt_playlist.library.album_fetch import fetch_album, shareable_album_tracks
+from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
+from yt_playlist.core.album_aliases import shareable_album_tracks
+from yt_playlist.library.album_fetch import fetch_album
 from yt_playlist.util.retry import with_retry
 from yt_playlist.util.thumbnails import best_thumb
 from yt_playlist.util.action_kinds import COPY_PLAYLIST

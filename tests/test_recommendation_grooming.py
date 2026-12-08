@@ -9,7 +9,7 @@ from yt_playlist.web.context import Ctx
 
 
 def test_observation_application_does_not_schedule_recommendations(monkeypatch):
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
 
     class UnexpectedWorker:
         def __getattr__(self, name):
@@ -38,7 +38,7 @@ def test_observation_application_does_not_schedule_recommendations(monkeypatch):
 
 
 def test_metadata_changes_wait_for_scheduled_grooming(file_backed_store, monkeypatch):
-    from yt_playlist.library import worker_composition
+    from yt_playlist.composition import worker_composition
     from yt_playlist.rec.worker_queue import Job
 
     store, clock, observations = file_backed_store, [0.], []

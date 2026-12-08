@@ -8,7 +8,7 @@ import resource
 import statistics
 import time
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import group_neighbors, group_similarity, musical_profiles
 from yt_playlist.repos import group_neighbor_inputs, recording_neighbor_edges
 

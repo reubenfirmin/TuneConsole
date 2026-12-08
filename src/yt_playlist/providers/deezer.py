@@ -23,6 +23,8 @@ def probe(track, store=None) -> EnrichmentResult:
     observations = []
     single = facts.get('genre_release')
     if facts.get('release_genres'):
+        record_type = (single['record_type'] if single and single['release_id'] == facts['release_id']
+                       else facts.get('release_record_type'))
         descriptive_tags.retain(observations, scope='release', entity_id=facts['release_id'],
             tags=facts['release_genres'], source_path='album:genres',
             match_evidence={'method': 'verified_track', 'track_id': facts['matched_track_id'],
@@ -30,8 +32,8 @@ def probe(track, store=None) -> EnrichmentResult:
                             'title_artist_match': True,
                             'genre_basis': single['genre_basis'] if single and
                                 single['release_id'] == facts['release_id'] else None,
-                            **({'record_type': single['record_type'],
-                                'release_title': single['release_title']} if single and
+                            **({'record_type': record_type} if record_type else {}),
+                            **({'release_title': single['release_title']} if single and
                                single['release_id'] == facts['release_id'] else {})})
     if single and single['release_id'] != facts.get('release_id'):
         descriptive_tags.retain(observations, scope='release', entity_id=single['release_id'],

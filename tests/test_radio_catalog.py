@@ -40,7 +40,7 @@ def test_radio_schema_keeps_real_sql_without_catalog_or_prepared_inputs(radio_sc
 @pytest.fixture
 def store(radio_schema, monkeypatch):
     from yt_playlist.repos import genre_identity
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     # Keep shipped spelling, aliases and families for the five genres consumed
     # here. Vocabulary curation and schema admission have separate owners.
@@ -84,9 +84,9 @@ def saved_app_session(controller, model, tracks, position):
     playlist = save_generated(controller.ctx.store, controller.recordings.music(),
                               'Radio Session', tracks, now=controller.ctx.now_fn())
     directions = RadioDirections(model, tracks[0])
-    session = Session(None, model, None, 'Radio Session', local_id=playlist, app_owned=True,
+    session = Session(model, 'Radio Session', local_id=playlist,
                       phase=Phase.PLAYING, directions=directions, tracks=tracks.copy(),
-                      selected=tracks.copy(), heard=tracks[:position + 1], position=position,
+                      heard=tracks[:position + 1], position=position,
                       furthest=position, observed_video=tracks[position]['key'])
     controller.session = session
     return session
@@ -750,7 +750,7 @@ def test_midpoint_resume_repairs_uncommitted_fallback_preview(store, monkeypatch
 
         restored = RestoredCandidates(store, lambda: 100_000, checkpoint, RadioCandidates)
         try:
-            session = restore(checkpoint, None, None, restored)
+            session = restore(checkpoint, restored)
             controller.session = session
             RadioPolicy.update_directions(session.candidate_view(), session.history_view())
             assert not restored.prepared_streams

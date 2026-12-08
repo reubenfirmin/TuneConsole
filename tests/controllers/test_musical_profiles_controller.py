@@ -9,8 +9,8 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.musical_profiles import MusicalProfiles
 from yt_playlist.controllers.recommendation_refresh import RecommendationRefresh
-from yt_playlist.core.audio_metadata_files import AudioMetadataFiles
-from yt_playlist.core.profile_files import ProfileFiles
+from yt_playlist.repos.audio_metadata_files import AudioMetadataFiles
+from yt_playlist.repos.profile_files import ProfileFiles
 from yt_playlist.repos.musical_profiles import MusicalProfilesRepo
 from yt_playlist.controllers.vibe_predictions import VibePredictions
 
@@ -195,12 +195,13 @@ def test_invalid_profile_description_does_not_reserve_sql_work(profiles):
 
 
 def test_collection_rechecks_current_owners_before_exact_file_deletion(profiles):
+    from yt_playlist.core import file_collection
     profiles.files.garbage.return_value = nullcontext(iter([
         ('recording', 1, 'owned', 'first-info'), ('source', 2, 'abandoned', 'second-info')]))
     profiles.repository.file_required.side_effect = [True, False]
     profiles.files.remove.return_value = 1
     assert profiles.collect(40*86400, limit=7) == 1
-    profiles.files.garbage.assert_called_once_with(10*86400, limit=7)
+    profiles.files.garbage.assert_called_once_with(40*86400 - file_collection.ORPHAN_GRACE_SECONDS, limit=7)
     profiles.files.remove.assert_called_once_with('abandoned', 'second-info')
 
 

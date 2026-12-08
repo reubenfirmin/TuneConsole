@@ -87,7 +87,7 @@ class HomeQuery:
                 recommendation_at=dates.get(identity),
                 dismissed_at=self.settings.get_setting(name + '_dismissed_at'), now=now)
         return {'growth': {**growth, 'open_areas': sorted(admitted)}, 'album_board': None, 'story_board': None,
-            'home_default_panel': panel, 'home_panel_deferred': deferred,
+            'home_default_panel': panel, 'home_panel_deferred': deferred, 'home_prepare_attempt': attempt,
             'home_radio_launch': launch, 'radio_bootstrap': radio,
             'tv_max_minutes': self.tv_minutes() if panel == 'tv' and not deferred else None,
             'actions': self.actions(now) if panel == 'notices' else [],

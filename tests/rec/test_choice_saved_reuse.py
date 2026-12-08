@@ -5,8 +5,8 @@ from copy import deepcopy
 import pytest
 
 from yt_playlist.core.activity import Activity
-from yt_playlist.core.playback_feedback import drain
-from yt_playlist.core.store import Store
+from yt_playlist.composition.playback_feedback import drain
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence as choices
 
 

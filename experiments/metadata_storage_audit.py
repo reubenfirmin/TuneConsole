@@ -7,7 +7,7 @@ import time
 
 from tests.library_image.schema_coordinates import read_schema
 from yt_playlist.repos import research_metadata
-from yt_playlist.repos.sqlite_lifecycle import begin_read, enable_query_only
+from yt_playlist.core.sqlite_lifecycle import begin_read, enable_query_only
 
 
 def audit(path):

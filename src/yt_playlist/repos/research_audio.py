@@ -1,5 +1,5 @@
 """SQLite reads for offline audio studies using captured library databases."""
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def profile_count(conn):

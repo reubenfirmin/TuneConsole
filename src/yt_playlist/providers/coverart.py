@@ -58,11 +58,11 @@ def front_cover(release_ids):
     A host outage defers uncached editions; cached covers remain available. A
     fresh selected cover completes demand even if a previous edition failed.
     """
-    from yt_playlist.controllers.cover_art import front_cover as acquire
+    from yt_playlist.providers.cover_art import front_cover as acquire
     return acquire(release_ids, _release_cover, maximum=_MAX_RELEASES)
 
 
 def lookup(release_ids):
     """Retain the distinction between a confirmed miss and a deferred archive request."""
-    from yt_playlist.controllers.cover_art import lookup as acquire
+    from yt_playlist.providers.cover_art import lookup as acquire
     return acquire(release_ids, front_cover, _iao.now, CoverResult, ERROR_RETRY)

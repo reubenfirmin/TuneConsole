@@ -88,7 +88,7 @@ def test_status_poll_preserves_report_completed_or_replaced_during_its_read(stor
     other = TestClient(app, base_url="http://127.0.0.1:8123")
     token, _ = _select_library(web, album_zip("One"))
     selection, _ = _select_library(other, album_zip("Two"))
-    from yt_playlist.library.spotify_transfer_composition import commands
+    from yt_playlist.composition.spotify_transfer_composition import commands
     reports = commands(app.state.ctx).reports
     original_load = spotify_import.load_job
     owner_load = reports.load

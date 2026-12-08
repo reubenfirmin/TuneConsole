@@ -9,9 +9,9 @@ import pytest
 from experiments.investigations import recurring_choice_live
 from tests.conftest import seed_catalog_track
 from yt_playlist.controllers.recommendation_jobs import MaintenanceCommands
-from yt_playlist.core.playback_feedback import drain
-from yt_playlist.core.store import Store
-from yt_playlist.library import recurring_choice_composition
+from yt_playlist.composition.playback_feedback import drain
+from yt_playlist.composition.store import Store
+from yt_playlist.composition import recurring_choice_composition
 from yt_playlist.rec import choice_evidence, group_learning, recurring_choice_display
 from yt_playlist.rec import recurring_choice_fit as learning, recurring_choices
 from yt_playlist.rec import recurring_listening_fit, recurring_vibe_selections

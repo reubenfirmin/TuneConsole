@@ -43,7 +43,7 @@ def test_database_close_releases_radio_readers_when_retirement_cannot_commit(rea
     from tests.recommendation_support import publish_bundles
     from yt_playlist.core import group_admission, group_documents
     from yt_playlist.core.activity import WorkClosing, cancellable_work
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.rec import group_roots
 
     store = reader_store

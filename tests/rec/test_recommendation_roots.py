@@ -11,12 +11,13 @@ from tests.legacy_recommendation_fixture_support import recommendations
 from tests.repos.test_typed_recommendation_publication import (
     publish, plan, collect,
 )
-from yt_playlist.core import group_documents, home_outputs
+from yt_playlist.core import group_documents
+from yt_playlist.repos import home_outputs
 from yt_playlist.repos import mix_choices
 from yt_playlist.repos import recommendation_custody
 from yt_playlist.rec import group_roots
 from yt_playlist.rec import choice_evidence, group_roots, recommendation_roots
-from yt_playlist.core.playback_feedback import drain
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.core.activity import WorkBudgetExceeded
 
 

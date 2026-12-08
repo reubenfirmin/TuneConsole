@@ -5,7 +5,7 @@ import time
 import pytest
 
 from yt_playlist.core import db_handles, fao
-from yt_playlist.rec import mode_surfaces
+from yt_playlist.rec import mode_inputs as mode_surfaces
 from yt_playlist.rec.radio_candidates import RadioCandidates
 from yt_playlist.rec.radio_directions import RadioDirections
 

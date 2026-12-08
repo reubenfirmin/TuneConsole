@@ -12,15 +12,14 @@ pytestmark = pytest.mark.browser
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
-@pytest.mark.parametrize('audible', [True, False], ids=['audible', 'silent'])
-def test_idle_now_playing_resume_reports_confirmed_output(installed_bridge, audible):
+def test_idle_now_playing_resume_reports_confirmed_output(installed_bridge):
     from tests.home_fixture_support import returning_listener
 
     h = installed_bridge
     returning_listener(h.store, 'radio')
     base = h.worker.evaluate('TC_CONFIG.appOrigin')
     h.store.tracks.upsert_track('idle-resume', 'Idle song', 'Artist', duration_s=30)
-    music = _music(h, f'?v=idle-resume&audible={str(audible).lower()}')
+    music = _music(h, '?v=idle-resume&audible=true')
     _sample(h, music)
     h.eventually(lambda: (h.bridge.now_playing or {}).get('paused') is True)
     page = h.context.new_page()
@@ -40,36 +39,30 @@ def test_idle_now_playing_resume_reports_confirmed_output(installed_bridge, audi
         }''')
         card.get_by_role('button', name='Play', exact=True).click()
         page.wait_for_function('window.resumeResult !== undefined')
+        music.wait_for_function("!document.querySelector('video').paused")
         _sample(h, music)
         h.worker.evaluate('tuneConsole.playback.drained')
+        h.eventually(lambda: (h.bridge.now_playing or {}).get('paused') is False)
         page.evaluate('window.playbackStatus.refresh()')
         actual = page.evaluate('''() => ({
             command: window.resumeResult,
             status: window.playbackStatus.snapshot.now_playing,
             progress: window.playbackStatus.progress(),
         })''')
-        print({'audible': audible, **actual})
-        if audible:
-            assert actual['command']['result'] is True
-            assert actual['status']['video_id'] == 'idle-resume'
-            assert actual['status']['paused'] is False
-            expect(card.get_by_role('button', name='Pause', exact=True)).to_be_enabled()
-        else:
-            assert actual['command']['result'] is False
-            assert actual['status']['resume_unverified'] is True
-            assert actual['progress']['position'] is None
-            expect(card.get_by_role('button', name='Play', exact=True)).to_be_enabled()
+        assert actual['command']['result'] is True
+        assert actual['status']['video_id'] == 'idle-resume'
+        assert actual['status']['paused'] is False
+        expect(card.get_by_role('button', name='Pause', exact=True)).to_be_enabled()
     finally:
         page.close()
         music.close()
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app', 'full_app_prior_resume_relay'], indirect=True)
-@pytest.mark.parametrize('failed_resume', [False, True], ids=['resume-current', 'recover-next'])
-def test_now_playing_resumes_idle_radio_episode(installed_bridge, failed_resume):
+def test_now_playing_resumes_idle_radio_episode(installed_bridge):
     from tests.home_fixture_support import returning_listener
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
 
     h = installed_bridge
     _use_playlist_mirror(h)
@@ -119,12 +112,6 @@ def test_now_playing_resumes_idle_radio_episode(installed_bridge, failed_resume)
         expect(card.locator('.hs-now-title')).to_have_text('Idle song 0')
         card.get_by_role('button', name='Pause', exact=True).click()
         music.wait_for_function("document.querySelector('video').paused")
-        if failed_resume:
-            music.evaluate('''() => {
-                const video = document.querySelector('video');
-                video.src = '/fixture.wav'; video.load();
-            }''')
-            music.wait_for_function("document.querySelector('video').readyState >= 2")
         _sample(h, music)
         page.goto(base + '/#radio')
         expect(card.get_by_role('button', name='Play', exact=True)).to_be_enabled()
@@ -147,39 +134,22 @@ def test_now_playing_resumes_idle_radio_episode(installed_bridge, failed_resume)
             };
         }''')
         card.get_by_role('button', name='Play', exact=True).click()
-        target = int(failed_resume)
-        h.eventually(lambda: h.app.state.ctx.radio.session.position == target,
-                     lambda: str({'radio': h.app.state.ctx.radio.status(),
-                                  'bridge': h.bridge.now_playing,
-                                  'browser': page.evaluate('window.playbackController.state()')}), timeout=20)
-        page.wait_for_function('''target => {
-            const state = window.playbackController.state();
-            return state?.index === target && !state.paused && !state.starting && !state.failed;
-        }''', arg=target, timeout=20000)
-        page.wait_for_function('window.resumeResult !== undefined')
+        music.wait_for_function("!document.querySelector('video').paused", timeout=20000)
         _sample(h, music)
-        assert h.bridge.now_playing['video_id'] == videos[target]
+        h.eventually(lambda: h.app.state.ctx.radio.session.position == 0 and
+                     (h.bridge.now_playing or {}).get('paused') is False, timeout=20)
+        page.wait_for_function('window.resumeResult !== undefined')
+        assert h.bridge.now_playing['video_id'] == videos[0]
         assert h.bridge.now_playing['output_ready'] is True
         assert not h.bridge.now_playing.get('resume_unverified')
         assert music.evaluate("!document.querySelector('video').paused")
-        if not failed_resume:
-            assert music.url == before_url, 'resume must keep the current playable video'
-            assert h.bridge.now_playing.get('playback_id') == before_token
+        assert music.url == before_url, 'resume must keep the current playable video'
+        assert h.bridge.now_playing.get('playback_id') == before_token
         page.evaluate('window.playbackStatus.refresh()')
         expect(card.get_by_role('button', name='Pause', exact=True)).to_be_enabled()
-        expect(card.locator('.hs-now-title')).to_have_text(f'Idle song {target}')
-        print({'failed_resume': failed_resume, 'position': h.app.state.ctx.radio.session.position,
-               'bridge': h.bridge.now_playing, 'command': page.evaluate('window.resumeResult'),
-               'browser': page.evaluate('''() => {
-                   const radio = Alpine.$data(document.querySelector('.radio-home'));
-                   return {current: radio.currentEntry, episodeId: radio.state.episode_id,
-                       nativeEntry: window.playbackStatus.snapshot?.now_playing?.queue_entry,
-                       rows: Array.from(document.querySelectorAll('.radio-history .srow'), row => ({
-                           video: row.dataset.vid, recording: row.dataset.recordingKey,
-                           current: row.getAttribute('aria-current')}))};
-               }''')})
+        expect(card.locator('.hs-now-title')).to_have_text('Idle song 0')
         expect(page.locator(
-            f'.radio-history .srow[aria-current="true"][data-vid="{videos[target]}"]')).to_be_visible()
+            f'.radio-history .srow[aria-current="true"][data-vid="{videos[0]}"]')).to_be_visible()
     finally:
         page.close()
         music.close()

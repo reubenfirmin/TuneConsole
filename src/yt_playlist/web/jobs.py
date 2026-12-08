@@ -10,14 +10,15 @@ from yt_playlist.core.activity import activity_for
 
 def start_library_sync(ctx):
     """Queue a manual sync on the same coordinator as automatic sync and workers."""
-    from yt_playlist.library.sync_composition import commands
+    from yt_playlist.composition.sync_composition import commands
     return commands(ctx).start()
 
 
 def start_playlist_enrichment(ctx, playlist_id):
     """Start or rejoin a playlist waterfall, shared by creation and the manual enrich action."""
     return waterfall.start_or_rejoin_enrichment(ctx.jobs, ctx.store, ctx.logger,
-        lambda target: activity_for(ctx).start_worker(target, worker='playlist_enrichment'), playlist_id=playlist_id)
+        lambda target: activity_for(ctx).start_worker(target, worker='playlist_enrichment', parallel=True),
+        playlist_id=playlist_id)
 
 
 def start_fresh_pool(ctx, parameters):
@@ -27,7 +28,7 @@ def start_fresh_pool(ctx, parameters):
         return job
 
     def run():
-        from yt_playlist.library.pool_composition import builds
+        from yt_playlist.composition.pool_composition import builds
         try:
             result = builds(ctx).fresh(parameters, lambda text: job.events.append({'text': text}))
             job.result, job.outcome = result.result, result.outcome
@@ -58,7 +59,7 @@ def start_library_pool(ctx, parameters, exclude_keys):
     job.exclude_keys = exclude_keys
 
     def run():
-        from yt_playlist.library.pool_composition import builds
+        from yt_playlist.composition.pool_composition import builds
         try:
             result = builds(ctx).library(parameters, lambda text: job.events.append({'text': text}))
             job.result, job.outcome = result.result, result.outcome

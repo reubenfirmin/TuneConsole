@@ -140,7 +140,7 @@ def test_missing_playlist_validation_stays_fixed_and_useful(playlist_actions, op
     path = '/playlists/copy-into' if operation == 'copy-into' else f'/playlist/{pid}/{operation}'
     response = case['http'].post(path, data=forms[operation])
     assert response.status_code == 422
-    assert 'Playlist no longer exists' in unescape(response.text)
+    assert response.json() == {'validation': 'playlist_missing'}
     assert DIAGNOSTIC not in response.text
     assert not case['main'].added and not case['other'].added
     assert not case['main'].edited and not case['main'].removed
@@ -164,17 +164,17 @@ def test_offline_playlists_remain_editable_locally(playlist_actions, operation):
     assert not case['main'].edited and not case['main'].removed
 
 
-@pytest.mark.parametrize('operation, message', [
-    ('retry-placement', "That playlist's account isn't connected."),
-    ('remove-track', 'This song is no longer in the playlist.'),
+@pytest.mark.parametrize('operation, code', [
+    ('retry-placement', 'playlist_account_disconnected'),
+    ('remove-track', 'playlist_song_missing'),
 ])
 def test_offline_playlist_validation_only_for_remote_retries_or_missing_songs(
-        playlist_actions, operation, message):
+        playlist_actions, operation, code):
     case = playlist_actions
     response = case['http'].post(f"/playlist/{case['offline']}/{operation}",
         data={'video_id': 'owned-song'} if operation == 'remove-track' else {})
     assert response.status_code == 422
-    assert message in unescape(response.text)
+    assert response.json() == {'validation': code}
     assert not case['main'].added and not case['other'].added
 
 
@@ -183,7 +183,7 @@ def test_system_copy_destination_remains_human_validation(playlist_actions):
     response = case['http'].post('/playlists/copy-into', data={
         'ids': case['source'], 'target': case['system']})
     assert response.status_code == 422
-    assert 'Choose a regular playlist.' in response.text
+    assert response.json() == {'validation': 'playlist_regular_required'}
     assert not case['main'].added and not case['other'].added
 
 

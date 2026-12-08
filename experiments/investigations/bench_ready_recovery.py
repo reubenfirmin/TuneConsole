@@ -14,7 +14,7 @@ import threading
 from fastapi.testclient import TestClient
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence, home_prepared
 from yt_playlist.repos.research_benchmarks import clear_prepared_home_proposals
 

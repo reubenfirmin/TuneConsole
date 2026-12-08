@@ -166,7 +166,8 @@ def test_external_commit_while_publication_waits_still_rejects_stale_inputs(data
         blocker.execute("INSERT INTO settings VALUES ('input','new')")
         store.conn.set_trace_callback(lambda sql: attempted.set() if sql == 'BEGIN IMMEDIATE' else None)
         with ThreadPoolExecutor(1) as workers:
-            pending = workers.submit(snapshot.publish, lambda: pytest.fail('Published stale inputs'))
+            pending = workers.submit(snapshot.publish, lambda: pytest.fail('Published stale inputs'),
+                                     validate_inputs=True)
             try:
                 assert attempted.wait(2)
             finally:

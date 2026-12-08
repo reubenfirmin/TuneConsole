@@ -128,6 +128,10 @@ class StoryPreparation:
         return fetched
 
     def publish_pool(self, now, *, summaries=None):
+        subjects, pending, published = self._publish_pool(now, summaries=summaries)
+        return (subjects, pending) if published else None
+
+    def _publish_pool(self, now, *, summaries=None):
         summaries = summaries or {}
         with self.snapshot() as source:
             reader = source.inputs
@@ -165,7 +169,7 @@ class StoryPreparation:
             if pending and not previous.get('pending'):
                 available, incomplete, _ = rules.load(previous, now, taxonomy=reader.taxonomy)
                 if available and not incomplete:
-                    return subjects, pending
+                    return subjects, pending, True
             cards, seen = [], set()
             for group in groups:
                 ready, pages = [], set()
@@ -210,29 +214,36 @@ class StoryPreparation:
                     and {k: v for k, v in previous.items() if k != 'built_at'} == {k: v for k, v in payload.items() if k != 'built_at'}):
                 payload['built_at'] = previous['built_at']
             encoded = json.dumps(payload, separators=(',', ':'))
+            applied = False
+            def commit():
+                nonlocal applied
+                current = self.rec_proposals.get_proposals(rules.SURFACE) or {}
+                if not isinstance(current, dict):
+                    current = {}
+                if current != previous:
+                    return
+                self.rec_proposals.publish_home(publication, input_revision=source.revision)
+                applied = True
             with self.rec_proposals.prepare_home(encoded, now, surface=rules.SURFACE) as publication:
-                if not source.publish(lambda: self.rec_proposals.publish_home(
-                        publication, input_revision=source.revision)):
-                    return None
+                published = bool(source.publish(commit)) and applied
+            if not published:
+                return subjects, pending, False
             if self.published is not None:
                 self.published(now, cards)
-            return subjects, pending
+            return subjects, pending, True
 
     def prepare(self, now, fetch_fn=None):
-        result = self.publish_pool(now)
-        if result is None:
-            return True
-        subjects, pending = result
+        subjects, pending, published = self._publish_pool(now)
         if pending:
             summaries = {}
             try:
                 self.acquire_summaries(now, fetch_fn, rules.MAX_CANDIDATES, subjects=subjects,
                                        fetch_limit=rules.MAX_SUMMARY_FETCHES, summaries=summaries)
-                result = self.publish_pool(now, summaries=summaries)
+                _, pending, published = self._publish_pool(now, summaries=summaries)
             finally:
                 if summaries:
                     dispatch_finalizer(self.save_summaries, summaries)
-        return result is None or result[1]
+        return (not published) or pending
 
     def _edition(self, now, epoch=0):
         try:

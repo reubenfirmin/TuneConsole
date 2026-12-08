@@ -4,7 +4,8 @@ import json
 import logging
 from pathlib import Path
 
-from yt_playlist.core import listening_outputs
+from yt_playlist.core import fao
+from yt_playlist.repos import listening_outputs
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
 from yt_playlist.core.worker_coordinator import finalize
 from yt_playlist.core.schema_contract import MigrationError
@@ -32,6 +33,9 @@ class ListeningAnalytics:
 
     def rating_actions(self, now):
         return self.repository.rating_actions(now)
+
+    def history_counts(self):
+        return self.repository.history_counts()
 
     def impressions(self):
         return self.repository.impressions()
@@ -142,12 +146,13 @@ class ListeningAnalytics:
                     removed = bool(delete_file(filename))
                 except (WorkBudgetExceeded, WorkClosing, OSError):
                     removed = False
-            if not removed:
+            else:
                 try:
-                    Path(filename).unlink(missing_ok=True)
-                    removed = True
-                except OSError:
-                    removed = not Path(filename).exists()
+                    removed = bool(fao.delete(filename, missing_ok=True))
+                except (WorkBudgetExceeded, WorkClosing, OSError):
+                    removed = False
+            if not removed:
+                removed = not Path(filename).exists()
             if removed:
                 removable.append(identity)
         if removable and hasattr(self.repository, 'discard_pending_files'):

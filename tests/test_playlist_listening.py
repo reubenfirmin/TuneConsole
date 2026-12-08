@@ -10,9 +10,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
-from yt_playlist.library import live_plays, player_events
+from yt_playlist.library import live_plays
+from tests import player_event_support as player_events
 from yt_playlist.web.app import create_app
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 
 
 def seed(store, created=1_000_000):
@@ -156,7 +157,7 @@ context.options = {origin: 'https://music.youtube.com', appOrigin: 'http://127.0
   send: frame => { frames.push(frame); return true; }, warn: error => { throw Error(error); }};
 const playback = vm.runInContext('createPlayback(options)', context);
 async function report(id, frame) {
-  playback.receive(frame, {tab: tabs.find(tab => tab.id === id)});
+  playback.receive(frame, {tab: tabs.find(tab => tab.id === id), url: 'https://music.youtube.com/'});
   await playback.drained;
 }
 (async () => {

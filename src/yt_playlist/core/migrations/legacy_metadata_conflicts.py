@@ -7,6 +7,7 @@ call. It never searches historical values to guess a supplying delivery.
 import json
 
 from yt_playlist.core import metadata_values as values
+from yt_playlist.repos import genre_identity
 from . import legacy_metadata_delivery_storage as deliveries, legacy_metadata_evidence as evidence
 
 
@@ -53,7 +54,7 @@ def _admit(conn, entry_id, field, candidate, now):
     if not isinstance(provider, str) or not provider or 'value' not in candidate:
         raise ValueError('A metadata candidate needs its provider and offered value')
     unit = values.DEFAULT_UNIT.get(field) if candidate['value'] not in (None, '') else None
-    prepared = values.prepare(conn, field, candidate['value'], unit=unit)
+    prepared = genre_identity.prepare_metadata_value(conn, field, candidate['value'], unit=unit)
     observation = candidate.get('observation_id')
     if observation is None:
         delivery = deliveries.capture_state(conn, entry_id, provider, 'conflict-offer:' + field,

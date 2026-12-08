@@ -4,8 +4,8 @@ from contextlib import closing
 import pytest
 
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
-from yt_playlist.core import schema_inspection
-from yt_playlist.core.store import Store
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture

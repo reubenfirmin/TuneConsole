@@ -33,6 +33,7 @@ def put(conn, recording, vibe, score, *, existing=False):
                           parameters)
     if not existing and result.rowcount != 1:
         raise ValueError('AcousticBrainz estimate has no recording')
+    return bool(result.rowcount)
 
 
 def remove(conn, rows):

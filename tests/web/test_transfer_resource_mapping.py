@@ -13,8 +13,11 @@ from yt_playlist.web.routes import setup
 
 @pytest.mark.parametrize('reason,status', [('busy', 409), ('expired', 410), ('invalid', 400)])
 def test_start_maps_command_rejection_without_running_workflow(no_database, monkeypatch, reason, status):
-    transfer = Mock(spec_set=['start'])
-    transfer.start.side_effect = TransferRejected(reason, 'Selection unavailable')
+    transfer = Mock(spec_set=['snapshot', 'start'])
+    if reason == 'expired':
+        transfer.snapshot.side_effect = TransferRejected(reason, 'Selection unavailable')
+    else:
+        transfer.start.side_effect = TransferRejected(reason, 'Selection unavailable')
     monkeypatch.setattr(setup, 'transfer_commands', lambda ctx: transfer)
     monkeypatch.setattr(setup, 'HistoryImports', lambda ctx: None)
     store = NS(accounts=Mock(), settings=Mock(), genres=Mock(), album_notes=Mock())
@@ -27,4 +30,8 @@ def test_start_maps_command_rejection_without_running_workflow(no_database, monk
             'selection_token': 'source', 'identity_id': '7', 'playlist_index': ['2', '0'], 'include_albums': 'on'})
     assert response.status_code == status
     assert response.json() == {'detail': 'Selection unavailable'}
-    transfer.start.assert_called_once_with('source', '7', ['2', '0'], True)
+    transfer.snapshot.assert_called_once_with('source')
+    if reason == 'expired':
+        transfer.start.assert_not_called()
+    else:
+        transfer.start.assert_called_once_with('source', '7', ['2', '0'], True)

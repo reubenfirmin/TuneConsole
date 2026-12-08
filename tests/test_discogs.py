@@ -98,21 +98,25 @@ def test_release_lookup_failure_does_not_validate_album(monkeypatch):
     assert discogs.enrich("Hyperballad", "Björk") is None
 
 
-@pytest.mark.parametrize('release_title,basis,formats,expected_genre', [
-    ('Artist - Song', 'exact_release_title', ['Single'], 'Trip Hop'),
-    ('Artist - Album', 'verified_tracklist', ['Album'], None),
-    ('Artist - Song', 'exact_release_title', ['Album'], None),
+@pytest.mark.parametrize('release_title,basis,formats,expected_genre_basis,expected_genre', [
+    ('Artist - Song', 'exact_release_title', ['Single'], True, 'Trip Hop'),
+    ('Artist - Album', 'verified_tracklist', ['Album'], False, 'Trip Hop'),
+    ('Artist - Song', 'exact_release_title', ['Album'], False, 'Trip Hop'),
+    ('Various - Compilation', 'verified_tracklist', ['Compilation'], False, None),
 ])
 def test_release_tags_keep_scope_identity_and_match_provenance(
-        store, monkeypatch, release_title, basis, formats, expected_genre):
+        store, monkeypatch, release_title, basis, formats, expected_genre_basis, expected_genre):
     monkeypatch.setattr(discogs, 'token', lambda store=None: 'test-token')
     monkeypatch.setattr(discogs, 'access', lambda store=None: nullcontext())
     monkeypatch.setattr(discogs, 'tripped', lambda: False)
     monkeypatch.setattr(discogs, '_search', lambda query, tok: [
         {'id': 321, 'title': release_title, 'format': formats,
          'genre': ['Electronic'], 'style': ['Trip Hop']}])
+    is_comp = 'Compilation' in formats
     monkeypatch.setattr(discogs, 'release_details', lambda *args, **kwargs: {
-        'artists': [{'name': 'Artist'}], 'tracklist': [{'title': 'Song'}]})
+        'artists': [{'name': 'Various' if is_comp else 'Artist'}],
+        'formats': [{'name': 'File', 'descriptions': formats}],
+        'tracklist': [{'title': 'Song', **({'artists': [{'name': 'Artist'}]} if is_comp else {})}]})
     entry = store.tracks.upsert_track('discogs-song', 'Song', 'Artist', None, 200,
                                       thumbnail='https://example.test/art')
 
@@ -133,7 +137,8 @@ def test_release_tags_keep_scope_identity_and_match_provenance(
     assert provenance['source_path'] == 'database/search:style+genre'
     assert provenance['match_evidence']['release_id'] == 321
     assert provenance['match_evidence']['basis'] == basis
-    assert bool(provenance['match_evidence']['genre_basis']) == bool(expected_genre)
+    assert bool(provenance['match_evidence']['genre_basis']) == expected_genre_basis
+    assert provenance['match_evidence']['compilation'] == is_comp
 
 
 @pytest.mark.parametrize('formats,track_titles,expected', [

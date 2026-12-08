@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from yt_playlist.core.activity import WorkClosing
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.worker_coordinator import finalizer
+from yt_playlist.core.worker_coordinator import finalize, finalizer
 from yt_playlist.library.playlist_backups import backup_playlist
 from yt_playlist.library.playlist_catalog import fetch_song_duration
 from yt_playlist.library.playlist_deletion import delete_backed_up, resume_gc_deletion
@@ -206,11 +206,13 @@ def create_generated_playlist(store, title, tracks, client, now, account_id=None
             if dur is not None and recording:
                 # Retain newly learned lengths even when every song is rejected,
                 # so the next preview does not offer the same unusable DJ mix.
-                with store._lock:
-                    if not getattr(store, 'activity_paused', False):
-                        store.tracks.observe_track_entry(
-                            t["video_id"], t.get("title") or "", t.get("artist") or "",
-                            now=now, duration_s=dur)
+                def _record_duration():
+                    with store._lock:
+                        if not getattr(store, 'activity_paused', False):
+                            store.tracks.observe_track_entry(
+                                t["video_id"], t.get("title") or "", t.get("artist") or "",
+                                now=now, duration_s=dur)
+                finalize(_record_duration)
         eligible.append({**t, "duration": dur})
     eligible = generated_memberships(eligible, destination, recipe=recipe, policy=policy, maximum=max_duration)
     excluded = len(uniq) - len(eligible)

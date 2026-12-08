@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from yt_playlist.rec import journeys
 from yt_playlist.library.playlist_mutation import PlaylistWriteUnconfirmed
 from yt_playlist.library.playlist_writes import PlaylistAddUncertain
-from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.web.playlist_heading import title_context
 
 
@@ -283,15 +283,19 @@ def build(ctx) -> APIRouter:
             row_tmpl = templates.env.get_template("_partials/track_row.html")
 
         async def _with_row(ev):
+            from yt_playlist.core.db_context import read_in_isolated_view
+
             vid = ev.get("video_id")
             progress = enrichment_progress(ev)
             if ev.get("type") == "done":
                 if job.album_browse:
                     outstanding = await run_in_threadpool(
+                        read_in_isolated_view, ctx.store,
                         lambda: ctx.enrichment_commands().conflicts(album_browse=job.album_browse)['count_left'])
                     return {**progress, 'outstanding_conflicts': outstanding}
                 if job.playlist_id is not None:
                     outstanding = await run_in_threadpool(
+                        read_in_isolated_view, ctx.store,
                         ctx.store.enrichment_reports.conflict_count_for_playlist, job.playlist_id)
                     return {**progress, 'outstanding_conflicts': outstanding}
                 return progress
@@ -300,9 +304,11 @@ def build(ctx) -> APIRouter:
             from yt_playlist.web.context import Ctx
             if job.album_browse:
                 row = await run_in_threadpool(
+                    read_in_isolated_view, ctx.store,
                     Ctx.album_commands(ctx).row, job.album_browse, entry_id=ev.get('track_id'), video=vid)
             else:
                 row = await run_in_threadpool(
+                    read_in_isolated_view, ctx.store,
                     Ctx.playlist_queries(ctx).row, vid, pid=job.playlist_id)
             if row:
                 return {**progress, 'recording_id': row['t'].get('recording_id'),

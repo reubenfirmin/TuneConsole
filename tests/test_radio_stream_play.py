@@ -118,7 +118,7 @@ def test_checkpoint_restores_selected_queue_without_replaying_song_choice(queue_
     prepared(h, 0)
     before = deepcopy(h.frames)
     saved = radio_persistence.encode(s)
-    restored = radio_persistence.restore(json.loads(saved), None, None, s.candidates)
+    restored = radio_persistence.restore(json.loads(saved), s.candidates)
     assert restored.local_id == s.local_id and restored.position == s.position
     assert [track['key'] for track in restored.tracks] == [track['key'] for track in s.tracks]
     assert restored.directions.active == 2

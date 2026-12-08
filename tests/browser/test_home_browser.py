@@ -370,7 +370,8 @@ def test_background_refresh_preserves_newer_genre_draft(prepared_genre_app, stor
     # Retain a real response with the applied selection, but release it
     # only after the user makes a newer draft. A changed epoch forces metadata
     # reconciliation even though this response still describes Jazz/Techno.
-    response = page.request.get(f'{prepared_genre_app}/home/cards' if refresh == 'cards' else f'{prepared_genre_app}/')
+    board_url = f'{prepared_genre_app}/home/cards' if refresh == 'cards' else f'{prepared_genre_app}/?panel=directions&fragment=1'
+    response = page.request.get(board_url)
     assert response.ok
     body, changes = re.subn(r'data-epoch="(\d+)"',
                            lambda match: f'data-epoch="{int(match[1]) + 1}"', response.text(), count=1)
@@ -378,6 +379,10 @@ def test_background_refresh_preserves_newer_genre_draft(prepared_genre_app, stor
     pending = []
     previous_board = page.locator('#home-mode-cards').element_handle()
     url = f'{prepared_genre_app}/home/cards?draft-refresh=1' if refresh == 'cards' else f'{prepared_genre_app}/'
+    if refresh == 'page':
+        shell_response = page.request.get(url)
+        assert shell_response.ok
+        page.route(board_url, lambda route: route.fulfill(response=response, body=body))
     page.route(url, lambda route: pending.append(route))
     with page.expect_request(url):
         page.evaluate("""refresh => {
@@ -394,8 +399,14 @@ def test_background_refresh_preserves_newer_genre_draft(prepared_genre_app, stor
     search.fill(draft[0] if draft else 'jazz')
     focused.focus()
     assert len(pending) == 1
-    pending[0].fulfill(response=response, body=body)
-    page.evaluate('window.draftRefresh')
+    if refresh == 'cards':
+        pending[0].fulfill(response=response, body=body)
+        page.evaluate('window.draftRefresh')
+    else:
+        with page.expect_response(board_url):
+            pending[0].fulfill(response=shell_response, body=shell_response.text())
+        page.evaluate('window.draftRefresh')
+        expect(page.locator('#home-mode-cards')).to_be_visible()
     assert not page.locator('#home-mode-cards').evaluate('(board, previous) => board === previous', previous_board)
     expect(focused).to_be_focused()
     expect(search).to_have_value(draft[0] if draft else 'jazz')

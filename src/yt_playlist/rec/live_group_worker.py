@@ -41,7 +41,7 @@ def seed(store, now):
             live_group_seed.publish(store.conn, prepared, library, now)
 
         checkpoint()
-        published = snapshot.publish(publish, validate_inputs=False)
+        published = snapshot.publish(publish)
         if published:
             command_hooks.groups_changed(store, before)
         return published
@@ -49,7 +49,7 @@ def seed(store, now):
 
 def _revisions(evidence, library, memberships, states, neighbors, sizes, pending,
                *, after, cycle, now, batch=group_graph.GROOM_BATCH, existing_names=(), metadata=None,
-               queued=(), diagnostics=None):
+               diagnostics=None, neighbors_many=None):
     """Score one sweep slice and propose checked moves without writing storage."""
     index = group_neighbors.NeighborIndex(evidence)
     start = next((place for place, key in enumerate(index.keys) if key > after), len(index.keys))
@@ -59,15 +59,33 @@ def _revisions(evidence, library, memberships, states, neighbors, sizes, pending
     # Replacement audio protects the saved graph, not first membership. An
     # unassigned song can follow its last supported links without rescoring
     # either endpoint or marking the replacement inputs as groomed.
+    edge_cache = {}
+
+    def prefetch_neighbors(recording_ids):
+        if neighbors_many is None:
+            return
+        missing = [rid for rid in recording_ids if rid not in edge_cache]
+        if missing:
+            edge_cache.update(neighbors_many(missing))
+
+    def cached_neighbors(recording_id):
+        if recording_id not in edge_cache:
+            edge_cache[recording_id] = neighbors(recording_id)
+        return edge_cache[recording_id]
+
+    pending_unassigned = [
+        (place, library[key][0]) for place, key in enumerate(index.keys)
+        if library[key][0] in pending and memberships.get(key) is None
+    ]
+    if pending_unassigned:
+        prefetch_neighbors([rid for _place, rid in pending_unassigned])
     saved = {}
-    for place, key in enumerate(index.keys):
-        recording_id = library[key][0]
-        if recording_id in pending and memberships.get(key) is None:
-            links = {positions[by_id[other]]: group_similarity.LikenessScore(value, support, ('saved_neighbor',))
-                     for other, value, support in neighbors(recording_id)
-                     if support > 0 and other in by_id and by_id[other] in positions}
-            if links:
-                saved[place] = links
+    for place, recording_id in pending_unassigned:
+        links = {positions[by_id[other]]: group_similarity.LikenessScore(value, support, ('saved_neighbor',))
+                 for other, value, support in cached_neighbors(recording_id)
+                 if support > 0 and other in by_id and by_id[other] in positions}
+        if links:
+            saved[place] = links
     # Balance is the dominant requirement. Reserve both size tails and process
     # their joins/splits before polishing individual membership. Perfect sound
     # coherence must not prevent a useful balance step; cyclic passes refine it.
@@ -81,16 +99,15 @@ def _revisions(evidence, library, memberships, states, neighbors, sizes, pending
                if (library[key][0] not in pending or place in saved) and (
                    (state := states(library[key][0])) is None
                    or place in saved or state[1] != fingerprints[key])]
-    # A queued provider request does not invalidate evidence already committed.
-    # Prefer settled changed inputs, then use remaining capacity for queued
-    # ones. The reserved sweep visits both; it must not just skip queued songs.
-    # A completed update changes the fingerprint and gets another prompt visit,
-    # even if a different provider still has work queued for the same song.
-    changed.sort(key=lambda place: (
-        library[index.keys[place]][0] in queued,
-        memberships.get(index.keys[place]) is not None))
+    # Prefer unassigned changed recordings before refining grouped ones.
+    # Queued provider work runs in separate coordinator turns and does not
+    # reorder or suppress grooming; completed updates change the fingerprint
+    # and receive a prompt visit on a later pass.
+    changed.sort(key=lambda place: memberships.get(index.keys[place]) is not None)
     changed = [place for place in changed if place not in priority_set]
-    changed = changed[:batch - sweep_slots - len(priority)]
+    changed_limit = max(0, batch - sweep_slots - len(priority))
+    more_changed = len(changed) > changed_limit
+    changed = changed[:changed_limit]
     chosen_set = set(priority + changed)
     periodic = []
     last = after
@@ -103,6 +120,7 @@ def _revisions(evidence, library, memberships, states, neighbors, sizes, pending
             if place - start + 1 >= periodic_budget:
                 break
     selected = priority + changed + periodic
+    prefetch_neighbors([library[index.keys[place]][0] for place in selected])
     # Replacement audio must settle before replacing its last supported links.
     # Other queued enrichment does not prevent using current prepared peers.
     # Group size pressure still counts all scoped members through the SQL query.
@@ -118,7 +136,7 @@ def _revisions(evidence, library, memberships, states, neighbors, sizes, pending
         if source not in previous:
             recording_id = library[index.keys[source]][0]
             previous[source] = [positions[by_id[other]] for other, _score, _support in
-                neighbors(recording_id) if other in by_id and by_id[other] in positions]
+                cached_neighbors(recording_id) if other in by_id and by_id[other] in positions]
         return previous[source]
 
     def nominate(source):
@@ -242,7 +260,7 @@ def _revisions(evidence, library, memberships, states, neighbors, sizes, pending
         updates.append((recording_id, old_group, destination, digest, cursor + 1))
 
     # A change outside the sweep window does not advance its watermark.
-    completed = len(changed) < batch and (start == len(index.keys) or last == index.keys[-1])
+    completed = not more_changed and (start == len(index.keys) or last == index.keys[-1])
     cursor = {'after': '' if completed else last,
               'cycle': cycle + int(completed), 'at': now}
     return edges, updates, cursor, moves, fissions
@@ -283,6 +301,33 @@ def groom_batch(store, now):
             group_graph.record_groom_runtime(store, now, monotonic() - started)
 
 
+class _LazyDescriptions(dict):
+    """Fetch catalog descriptions only for recordings touched by a grooming batch."""
+
+    def __init__(self, conn):
+        super().__init__()
+        self._conn = conn
+        self._missing = set()
+
+    def prefetch(self, keys):
+        wanted = [key for key in dict.fromkeys(keys) if key not in self and key not in self._missing]
+        if not wanted:
+            return
+        loaded = group_neighbor_inputs.recording_descriptions(self._conn, wanted)
+        self.update(loaded)
+        self._missing.update(key for key in wanted if key not in loaded)
+
+    def get(self, key, default=None):
+        if key not in self and key not in self._missing:
+            self.prefetch((key,))
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        if key not in self and key not in self._missing:
+            self.prefetch((key,))
+        return super().__getitem__(key)
+
+
 def _groom_batch(store, now):
     """Commit edge revisions, supported moves and exploration progress together."""
     # Grooming is cyclic: always apply completed work. Listens, provider updates
@@ -290,9 +335,6 @@ def _groom_batch(store, now):
     # fingerprints prioritize refinement; they must not veto this publication.
     with store.read_snapshot() as snapshot:
         reader = snapshot.store
-        # Queue positions choose priority, never the validity of evidence
-        # already committed. A queued lookup must not suppress a grooming turn.
-        pending_work = group_neighbor_inputs.pending_grooming_evidence(reader.conn)
         evidence, library = group_graph._evidence(reader)
         memberships = live_group_queries.membership_ids(reader.conn)
         sizes = live_group_queries.group_sizes(reader.conn)
@@ -300,17 +342,19 @@ def _groom_batch(store, now):
         names = {group['name'] for group in definitions}
         progress = group_graph._cursor(reader)
         pending = recording_neighbor_edges.pending_audio_remeasurement(reader.conn)
-        keys = [row.sound.key for row in evidence]
-        metadata = group_neighbor_inputs.recording_descriptions(reader.conn, keys)
+        metadata = _LazyDescriptions(reader.conn)
         states = live_group_queries.member_states(reader.conn).get
+        limit = len(evidence)
         neighbors = lambda recording_id: recording_neighbor_edges.neighbors(
-            reader.conn, recording_id, limit=len(evidence))
+            reader.conn, recording_id, limit=limit)
+        neighbors_many = lambda recording_ids: recording_neighbor_edges.neighbors_many(
+            reader.conn, recording_ids, limit=limit)
         diagnostics = defaultdict(int)
         edges, updates, cursor, moves, fissions = _revisions(
             evidence, library, memberships, states, neighbors, sizes, pending,
             after=progress.get('after', ''), cycle=progress.get('cycle', 0), now=now,
-            existing_names=names, metadata=metadata, queued=pending_work,
-            diagnostics=diagnostics)
+            existing_names=names, metadata=metadata, diagnostics=diagnostics,
+            neighbors_many=neighbors_many)
         # Keep admission accounting across successful publications and restart.
         cursor.update({key: progress[key] for key in ('window_at', 'runtime') if key in progress})
         first_visits = sum((state := states(row[0])) is None or state[1] is None
@@ -321,9 +365,28 @@ def _groom_batch(store, now):
         for _source, cohort, _description, _proposal in fissions:
             for key in cohort:
                 renamed_memberships[key] = None
+        affected_groups = set()
+        for _recording_id, old_group, destination, _digest, _next_cursor in updates:
+            if old_group is not None:
+                affected_groups.add(old_group)
+            if destination is not None:
+                affected_groups.add(destination)
+        for _key, source_group, destination, _reason in moves:
+            if source_group is not None:
+                affected_groups.add(source_group)
+            if destination is not None:
+                affected_groups.add(destination)
+        for source_group, _cohort, _description, _proposal in fissions:
+            if source_group is not None:
+                affected_groups.add(source_group)
+        affected_definitions = [group for group in definitions if group['id'] in affected_groups]
+        untouched_names = [group['name'] for group in definitions if group['id'] not in affected_groups]
+        if affected_definitions:
+            metadata.prefetch(key for key, gid in renamed_memberships.items() if gid in affected_groups)
         descriptions = group_names.refreshed_live(
-            evidence, renamed_memberships, definitions, metadata=metadata,
-            reserved=(description['name'] for _source, _cohort, description, _proposal in fissions))
+            evidence, renamed_memberships, affected_definitions, metadata=metadata,
+            reserved=(*untouched_names,
+                      *(description['name'] for _source, _cohort, description, _proposal in fissions)))
 
         before = None
 
@@ -357,15 +420,15 @@ def _groom_batch(store, now):
         # New evidence belongs to the next pass. Concrete membership conflicts
         # still fail atomically rather than publishing half a grouping update.
         checkpoint()
-        published = snapshot.publish(publish, validate_inputs=False)
+        published = snapshot.publish(publish)
         if published:
             command_hooks.groups_changed(store, before)
-            log.info('Group grooming published: %s recordings (%s first visits, %s with queued '
-                     'enrichment), %s moves, %s new groups; %s join attempts (%s joined), '
+            log.info('Group grooming published: %s recordings (%s first visits), '
+                     '%s moves, %s new groups; %s join attempts (%s joined), '
                      '%s split attempts (%s supported, %s unnamed); '
                      '%s awaiting replacement audio',
                      len(updates), first_visits,
-                     sum(row[0] in pending_work for row in updates), len(moves), len(fissions),
+                     len(moves), len(fissions),
                      diagnostics['join_attempts'], diagnostics['joined_groups'],
                      diagnostics['split_attempts'], diagnostics['supported_splits'],
                      diagnostics['unnamed_splits'],

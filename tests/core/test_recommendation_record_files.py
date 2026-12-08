@@ -6,7 +6,7 @@ import pytest
 
 from tests.store_fixture_support import file_consumer_store, native_sql_calls, without_query_timing
 from yt_playlist.core import fao, recommendation_content
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 pytestmark = pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
 RECEIPTS = ('SELECT json_extract(owner_id,\'$[0]\') id,file_status,content_digest '
@@ -45,11 +45,14 @@ def test_interrupted_display_retains_the_prior_head_and_pending_identity_across_
     with closing(sqlite3.connect(store._db_path)) as observer:
         observer.row_factory = sqlite3.Row
         rows = [dict(row) for row in observer.execute(RECEIPTS + ' ORDER BY id')]
-    assert [row['file_status'] for row in rows] == ['ready', 'pending']
-    pending = recommendation_content.record_path(owner.files.root, rows[-1]['id'])
-    assert pending.exists() is (failure == 'status')
-    if pending.exists():
-        assert fao.read(pending).bytes
+    if workflow == 'listening' and failure == 'file':
+        assert [row['file_status'] for row in rows] == ['ready']
+    else:
+        assert [row['file_status'] for row in rows] == ['ready', 'pending']
+        pending = recommendation_content.record_path(owner.files.root, rows[-1]['id'])
+        assert pending.exists() is (failure == 'status')
+        if pending.exists():
+            assert fao.read(pending).bytes
 
     restarted = Store(store._db_path)
     try:

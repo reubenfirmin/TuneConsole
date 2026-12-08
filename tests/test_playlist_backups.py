@@ -10,7 +10,8 @@ import pytest
 from tests.conftest import FakeClient, _track
 from yt_playlist.core import fao
 from yt_playlist.core.worker_coordinator import WorkerCoordinator
-from yt_playlist.library import executor, playlist_undo, playlist_backups, playlist_generated
+from yt_playlist.library import executor, playlist_undo, playlist_backups
+from yt_playlist.library import generated_acquisition as playlist_generated
 from yt_playlist.repos.base import GENERATED_GROUP
 
 

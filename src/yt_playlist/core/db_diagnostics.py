@@ -15,8 +15,7 @@ from time import monotonic, thread_time
 from yt_playlist.core.work_diagnostics import current_phase
 from yt_playlist.core.worker_coordinator import require_connection_role
 from yt_playlist.core.db_handles import Connection as HandleConnection, Cursor as HandleCursor
-from yt_playlist.repos.sqlite_lifecycle import (begin_atomic_savepoint, begin_write, record_storage_details,
-    release_atomic_savepoint, rollback_atomic_savepoint)
+from yt_playlist.core.sqlite_lifecycle import begin_atomic_savepoint, begin_write, record_storage_details, release_atomic_savepoint, rollback_atomic_savepoint
 from yt_playlist.core.lock_diagnostics import (
     LockWaitDiagnostics, SLOW_LOCK_SECONDS, _operation, _outcome,
     database_lock_wait, database_operation,

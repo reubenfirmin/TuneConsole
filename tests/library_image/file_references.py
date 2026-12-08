@@ -3,13 +3,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import time
 
-from yt_playlist.core import (
-    choice_evidence_files,
-    file_owners,
-    metadata_file_contract,
-    metadata_runtime_files,
-    served_facts,
-)
+from yt_playlist.core import metadata_file_contract
+from yt_playlist.composition import file_owners
+from yt_playlist.repos import choice_evidence_files, metadata_runtime_files, served_facts, served_impression_facts
 from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import paid_description_access
 from yt_playlist.repos import runtime_metadata_choices
@@ -55,7 +51,8 @@ def description_access_receipts(conn, *, provider_row):
 
 
 def setting_file_references(conn):
-    from yt_playlist.core import collection_owners, recommendation_outputs
+    from yt_playlist.core import collection_owners
+    from yt_playlist.repos import recommendation_outputs
     from yt_playlist.repos import spotify_records
     from yt_playlist.repos import model_state
 
@@ -82,7 +79,7 @@ def setting_file_references(conn):
 
 
 def publication_file_references(conn):
-    from yt_playlist.core import recommendation_outputs
+    from yt_playlist.repos import recommendation_outputs
     from yt_playlist.repos import publication_files
 
     for table in publication_files.PREFIXES:
@@ -134,10 +131,10 @@ def owners(conn):
         evidence_sql = "SELECT file_address FROM collection_file_writes WHERE kind='listening-evidence' AND selected=1"
     owned = frozenset(row[0] for row in conn.execute(evidence_sql)) if evidence_sql else frozenset()
     yield 'choice_evidence', choice_evidence_files, (EvidenceReferences(choice_evidence_files.directory(conn), owned),)
-    if served_facts.available(conn):
+    if served_impression_facts.available(conn):
         root = served_facts.directory(conn)
         yield 'served', served_facts, (Reference(root / served_facts.relative(row['id']))
-                                      for row in served_facts.references(conn))
+                                      for row in served_impression_facts.references(conn))
     if (('metadata_runtime_choices' in source_tables or runtime_metadata_choices.relation(conn) == runtime_metadata_choices.VIEW)
             and metadata_runtime.active(conn)):
         revisions = _runtime_revisions(conn, source_tables)
@@ -215,12 +212,8 @@ def inventory(conn):
 
 
 def reader_roots(conn):
-    from yt_playlist.core import (
-        collection_recovery,
-        recommendation_outputs,
-        sample_files,
-        file_paths,
-    )
+    from yt_playlist.core import collection_recovery, file_paths
+    from yt_playlist.repos import recommendation_outputs, sample_files
     from yt_playlist.core.migrations import legacy_metadata_delivery_files as metadata_delivery_files
     from yt_playlist.repos import recommendation_chunks, recommendation_output_records
     source_tables = tables(conn)
@@ -228,7 +221,7 @@ def reader_roots(conn):
     memory_key = getattr(conn, '_policy_memory_key', id(conn))
     yield from (file_paths.root_for_database(database, memory_key, domain) for domain in file_owners.owners())
     yield choice_evidence_files.directory(conn)
-    if served_facts.available(conn):
+    if served_impression_facts.available(conn):
         yield served_facts.directory(conn)
     if metadata_runtime.installed(conn) or runtime_metadata_choices.relation(conn) == runtime_metadata_choices.VIEW:
         yield metadata_runtime_files.directory(conn)

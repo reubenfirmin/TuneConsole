@@ -5,7 +5,7 @@ import pytest
 
 from tests.recommendation_support import seed_compact_group_history
 from tests.store_fixture_support import initialize_consumer
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture

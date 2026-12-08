@@ -25,7 +25,7 @@ from yt_playlist.library.playlist_writes import (
 from yt_playlist.util.action_kinds import (
     PLAN, APPLY_MERGE, MOVE_IDENTITY, DELETE_EMPTY, DELETE_PLAYLIST,
     ADD_TRACKS, REMOVE_TRACK, RENAME_PLAYLIST, REMOVE_LOCAL_PLAYLIST)
-from yt_playlist.library.analysis import SYSTEM_PLAYLIST_IDS
+from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
 
 logger = logging.getLogger(__name__)
 

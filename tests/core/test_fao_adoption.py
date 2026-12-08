@@ -4,7 +4,7 @@ import pytest
 
 from experiments.retained_copy.fao_audit import audit, inventory, boundary
 from yt_playlist.core import fao
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_inventory_finds_file_calls_inside_unrelated_calls_and_nested_receivers(tmp_path):
@@ -47,7 +47,7 @@ def test_production_file_body_operations_have_an_explicit_boundary(tmp_path):
 
 def test_crash_left_pending_collection_keeps_an_active_staged_lease(tmp_path):
     import time
-    from yt_playlist.core.managed_file_candidates import Pending
+    from yt_playlist.repos.managed_file_candidates import Pending
     target = tmp_path/'asset.json'
     stage = fao.prepare(target, b'{"exact":true}')
     leftover = tmp_path/'.fao-pending-abandoned'

@@ -16,6 +16,12 @@ class MusicAPI:
         self.tracks, self.playlists, self.music = tracks, playlists, music
         self.prepare_album = prepare_album
 
+    def album_identity(self, browse):
+        return self.repository.album_identity(browse)
+
+    def sources_for(self, recording_ids):
+        return self.repository.sources_for(recording_ids)
+
     def source(self, row):
         local_id = row.get('local_id') if row.get('source_type') == 'local' else None
         registered = self.music.catalog['tracks'].get(local_id) if local_id else None

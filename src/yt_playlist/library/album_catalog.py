@@ -1,7 +1,7 @@
 """Keep full fetched album track lists for measured listening coverage."""
 from yt_playlist.util.thumbnails import best_thumb
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.library.album_fetch import shareable_album_tracks
+from yt_playlist.core.album_aliases import shareable_album_tracks
 from yt_playlist.util.music_catalog import release_year, source_fields
 from yt_playlist.util.navigation import artist_url
 from yt_playlist.repos.artist_catalog import lookup as artist_id

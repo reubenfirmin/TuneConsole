@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_fresh_entry_projection_is_used_by_ordinary_ingestion(tmp_path):

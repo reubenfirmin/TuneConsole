@@ -4,9 +4,9 @@
 {% block title %}Charts · TuneConsole{% endblock %}{% block page_class %}page-charts{% endblock %}
 {% block page_assets %}
 {% if listening_charts_enabled %}
-<script src="/static/listening-analytics.js?v={{ asset_v }}"></script>
+<script defer src="/static/listening-analytics.js?v={{ asset_v }}"></script>
 {% if listening_edition.available %}
-<script src="/static/listening-editorial.js?v={{ asset_v }}"></script>
+<script defer src="/static/listening-editorial.js?v={{ asset_v }}"></script>
 {% endif %}
 {% endif %}
 {% endblock %}

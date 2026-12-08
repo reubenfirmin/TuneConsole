@@ -4,7 +4,7 @@ from functools import partial
 import json
 from typing import Callable
 
-from yt_playlist.core import home_offers
+from yt_playlist.repos import home_offers
 from yt_playlist.repos import album_note_requests
 from . import choice_learning_publications as choice_learning_state
 from yt_playlist.repos import recommendation_work

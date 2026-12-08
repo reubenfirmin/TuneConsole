@@ -125,6 +125,7 @@ window.createModelMapLayout = function(data) {
   anchor('cluster-expansion', 'clusters', -24);
   anchor('cluster-connections', 'clusters', 106);
   anchor('ranked-library-pools', 'mixtapes', 64);
+  anchor('prepared-radio-pools', 'on-air', 90);
   anchor('ppr', 'on-air', -100);
   anchor('group-choice', 'on-air', 160);
   anchor('prepared-fresh-pool', 'on-air', 85);
@@ -236,7 +237,7 @@ window.createModelMapLayout = function(data) {
   const widths = levels.map(level => Math.max(0, ...level.map(cluster => cluster.width)));
   const columns = [0];
   for (let index = 1; index < levels.length; index++) {
-    const gap = levels[index].some(cluster => cluster.taste) ? 360 : 160;
+    const gap = levels[index].some(cluster => cluster.taste) ? 360 : 185;
     columns.push(columns[index - 1] + (widths[index - 1] + widths[index]) / 2 + gap);
   }
   for (const [rank, level] of levels.entries()) {
@@ -314,7 +315,7 @@ window.createModelMapLayout = function(data) {
       const gap = (source.width + target.width) / 2 + (target.tasteLayer ? 250 : 100);
       const overlap = gap - (target.x + target.vx - source.x - source.vx);
       if (overlap <= 0) continue;
-      const push = overlap * .5;
+      const push = overlap * .65;
       if (source.fx == null) source.vx -= push;
       if (target.fx == null) target.vx += push;
     }

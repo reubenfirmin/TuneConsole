@@ -92,7 +92,7 @@ const observe = async (worker, extra={}) => {
     assert.equal(saved['playback-intent'],null);assert.equal(saved['seek-intent'],null);
   } else if(scenario.startsWith('navigation')) {
     const url='https://music.youtube.com/watch?v=first';
-    await worker.playback.navigate(url,null,null,false,false,'a'.repeat(32),'@playlist:one');
+    await worker.playback.navigate(url,null,false,false,'a'.repeat(32),'@playlist:one');
     assert(saved['navigation-intent']);
     worker=make();ready=true;await worker.playback.tick();
     assert.equal(applied.length,1,'an uncertain navigation must not reload its own started document');
@@ -143,7 +143,7 @@ const observe = async (worker, extra={}) => {
   } else if(scenario==='context_restart'||scenario==='album_context_restart') {
     ready=true;
     const playbackId='a'.repeat(32);
-    await worker.playback.navigate('https://music.youtube.com/watch?v=first',null,null,false,false,
+    await worker.playback.navigate('https://music.youtube.com/watch?v=first',null,false,false,
       playbackId,scenario==='context_restart'?'@playlist:one':null,
       scenario==='album_context_restart'?42:null);
     await observe(worker,{type:'play',playbackId});

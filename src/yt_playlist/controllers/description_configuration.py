@@ -1,5 +1,5 @@
 """Paid description preferences and the publication work their changes wake."""
-from yt_playlist.rec import paid_description_policy
+from yt_playlist.core import paid_description_policy
 
 
 class DescriptionConfiguration:

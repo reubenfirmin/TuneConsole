@@ -3,8 +3,9 @@ from itertools import batched
 
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.core.schema_contract import tokens
-from yt_playlist.core.schema_inspection import definitions
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.repos import recording_library
+from yt_playlist.repos.schema_inspection import definitions
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def album_facts(conn, recordings):
@@ -26,9 +27,12 @@ def album_facts(conn, recordings):
 
 def training_rows(conn, vibe, limit):
     """Return at most limit plus one original rows so callers detect overflow."""
-    return [dict(row) for row in conn.execute('SELECT v.recording_id,v.measurement_id,v.artist_key,v.subgenre_key,'
+    return [dict(row) for row in conn.execute(
+        'SELECT v.recording_id,v.measurement_id,v.artist_key,v.subgenre_key,'
         'm.score,m.support,m.source,m.input_digest '
-        'FROM recording_vibes v JOIN measurements m ON m.id=v.measurement_id '
+        'FROM recording_vibes v '
+        f'JOIN ({recording_library.ENRICHMENT_SQL}) scope ON scope.recording_id=v.recording_id '
+        'JOIN measurements m ON m.id=v.measurement_id '
         "WHERE v.vibe=? AND m.source='audio_measurement' AND v.source='audio_measurement' "
         'AND m.support>0 ORDER BY v.recording_id LIMIT ?', (vibe, limit + 1))]
 

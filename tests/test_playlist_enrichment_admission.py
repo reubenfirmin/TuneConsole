@@ -29,6 +29,7 @@ def test_concurrent_playlist_requests_share_a_fully_initialized_job(monkeypatch)
                         lambda store, tracks, config, on_progress=None, **kw: waterfalls.append(tracks))
     registry = jobs.SyncJobs()
     ctx = SimpleNamespace(jobs=registry, work=SimpleNamespace(
+        coordinator=SimpleNamespace(writer=None),
         start_worker=lambda target, **kwargs: workers.append(target)),
         logger=logging.getLogger(__name__),
         store=SimpleNamespace(tracks=SimpleNamespace(tracks_for_waterfall=lambda pid: [pid])))

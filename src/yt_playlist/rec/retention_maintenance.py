@@ -51,6 +51,9 @@ class Retention:
                    pending=lambda _result: getattr(repository, 'embeddings_pending', lambda: False)())
         self._step('runtime history retirement', repository.maintain_runtime_history, now,
                    pending=lambda result: bool(result and any(result.values())))
+        if hasattr(repository, 'maintain_undo_history'):
+            self._step('undo history retirement', repository.maintain_undo_history, now,
+                       pending=lambda result: bool(result and result.get('pending')))
         self._step('derived history retirement', group_roots.maintain_retention, self.store,
                    pending=lambda result: bool(result and result['pending']))
         self._step('served evidence retention', measurement.maintain_storage, self.store, now,

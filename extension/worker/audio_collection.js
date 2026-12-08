@@ -27,7 +27,7 @@ function createAudioCollection({appOrigin, capture, storage = chrome.storage?.lo
       && typeof sample.run_id === 'string' && sample.run_id.length === 36
       && sample.analysis_location === 'youtube_tab' && sample.audio_transferred_to_app === false
       && sample.raw_audio_retained === false && sample.tags
-      && (sample.embedding || (sample.traits && sample.mood_versions)) && metadataOnly(sample, 65536);
+      && sample.embedding && metadataOnly(sample, 65536);
   }
 
   function publish() {

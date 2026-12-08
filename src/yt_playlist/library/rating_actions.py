@@ -101,7 +101,7 @@ def attribute(store, row):
         _record_rating_advance(store, row, recording, context)
     if data['status'] == 'LIKE':
         if context and context['account_id'] == account and context.get('video_id') in videos:
-            from yt_playlist.library.choice_composition import playback
+            from yt_playlist.composition.choice_composition import playback
             playback(store, synchronous=True).save_rating(account, context['playlist'], context['video_id'],
                 row['capture_id'], context['at'], now)
         if data.get('listening_choice') and recording is not None:

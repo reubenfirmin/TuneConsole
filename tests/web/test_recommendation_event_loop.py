@@ -86,8 +86,8 @@ def form_routes(path, monkeypatch, without_metadata_providers):
     ('/clusters/save', {'keep_keys': '[]'}),
     ('/overlaps/suppress-many', {'pairs': '[["PLA","PLB"]]'}),
     ('/taste/weight', {'axis': 'genre:house', 'weight': '0.5'}),
-    ('/taste/param', {'name': 'modes_k', 'value': '3'}),
-    ('/taste/reset-param', {'name': 'modes_k'}),
+    ('/taste/param', {'name': 'breadth_bias', 'value': '0.3'}),
+    ('/taste/reset-param', {'name': 'breadth_bias'}),
     ('/taste/unban', {'key': 'song'}),
     ('/recs/feedback', {'item': 'song', 'kind': 'dismiss'}),
     ('/recs/mood', {'keys': '["song"]', 'dir': '1'}),
@@ -97,19 +97,16 @@ def form_routes(path, monkeypatch, without_metadata_providers):
     ('/road_trip/recipes', {'name': 'Trip', 'artists': '[]', 'genres': '[]'}),
     ('/road_trip/recipes', {'id': 'existing', 'own_pct': '20', 'familiarity_pct': '80'}),
     ('/road_trip/draft/1/tilt', {'party': 'theirs', 'axis': 'genre:house', 'share': '50'}),
-    ('/road_trip/draft/1/tilt/v2', {'party': 'theirs', 'axis': 'genre:house', 'share': '50'}),
     ('/road_trip/draft/1/unpin', {'party': 'theirs', 'axis': 'genre:house'}),
     ('/road_trip/draft/1/save', {}),
     ('/now-playing/rate', {'action': 'like', 'videoId': 'song', 'likeStatus': 'LIKE'}),
     ('/track/recording/1/rating', {'status': 'LIKE', 'advance': 'false'}),
-    ('/track/like', {'video_id': 'song', 'on': '1'}),
-    ('/track/local-song/local-rating', {'recording': 'b6e98506-5896-47ba-8a99-af2dd8cebb18', 'status': 'LIKE'}),
 ])
 def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request, tmp_path, path, data, form_routes):
     existing_draft = data.get('id') == 'existing'
     if existing_draft:
         from tests.web.test_road_trip_routes import _recipe, _recipe_form, _stub_pools
-        from yt_playlist.rec import road_trip
+        from tests import road_trip_support as road_trip
         store.accounts.upsert_account('main', None, True)
         _stub_pools(monkeypatch, store)
         rid = _recipe(store, artists=[])
@@ -122,7 +119,7 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
     elif guarded_home:
         request.getfixturevalue('earned_home_template').restore(store)
     clients = {}
-    rating_request = path in ('/now-playing/rate', '/track/recording/1/rating', '/track/like')
+    rating_request = path in ('/now-playing/rate', '/track/recording/1/rating')
     if path == '/home/generate' or rating_request:
         account = store.accounts.upsert_account('main', None, True)
         provider = (MirrorClient() if path == '/home/generate' else
@@ -139,14 +136,11 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
         assert pid == int(data['pid'])
         store.playlist_recipes.set_recipe(store.playlists.get_playlist(pid).playlist_scope_id,
                                           {'journey': 'shuffle'}, 1000)
-    if path == '/track/local-song/local-rating':
-        from tests.web.test_recording_ratings import identified_local
-        identified_local(store, tmp_path)
     app = create_app(store, lambda: clients, now_fn=lambda: 1000, background_work=False)
     monkeypatch.setattr(app.state.ctx.bridge, 'send_control', lambda frame, *, intent: True)
     if path == '/home/vibe':
         from tests.web.test_vibe_event_loop import render_preset
-        from yt_playlist.library import vibes_access_composition
+        from yt_playlist.composition import vibes_access_composition
         from yt_playlist.web.routes.home_views import HomeViews
 
         assert vibes_access_composition.allowed(store, 1000)
@@ -195,7 +189,11 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
                     response = await client.get('/_test/event-loop')
                     assert response.status_code == 200
                     assert time.monotonic() - started < 1
-                    if (path == '/home/growth/format'
+                    if path == '/play':
+                        # /play uses a lazy query-only RequestRead and never waits on the writer lock.
+                        if form.done():
+                            assert form.result().status_code == 200
+                    elif (path == '/home/growth/format'
                             or path == '/home/format' and data != {'panel': 'directions'}):
                         # The prepared state already rejects this unavailable
                         # format; rejecting it needs no writer transaction.
@@ -229,10 +227,6 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
     if rating_request:
         assert provider.rated == [('song', 'LIKE')]
         assert store.tracks.item_rating(account, 'song')['status'] == 'LIKE'
-    if path == '/track/local-song/local-rating':
-        assert result.json()['ok'] is True
-        assert result.json()['status'] == 'LIKE'
-        assert store.tracks.repository.device_rating('local-song') == 'LIKE'
     if path == '/home/generate':
         assert result.status_code == 200
         playlists = store.playlists.get_playlists()

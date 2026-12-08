@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import median
 
 from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
-from yt_playlist.core import audio_vibe_metadata as metadata_features
+from yt_playlist.repos import audio_vibe_metadata as metadata_features
 from yt_playlist.core import audio_embedding
 from yt_playlist.core.audio_model_files import AudioModelFiles, artifact_loader
 from experiments.audio_lab_tools.legacy import audio_vibe_external

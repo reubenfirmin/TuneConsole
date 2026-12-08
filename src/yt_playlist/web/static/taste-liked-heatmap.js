@@ -89,7 +89,7 @@ function tasteLikedHeatmap() {
     chart.colors = {accent: style.color, base: style.backgroundColor,
       low: style.getPropertyValue('--surface-raised').trim(),
       neutral: style.getPropertyValue('--edge').trim(),
-      same: style.getPropertyValue('--p-blue-400').trim(),
+      same: style.getPropertyValue('--taste-heatmap-same').trim(),
       warm: style.getPropertyValue('--fire-orange-hot').trim(),
       highlight: style.getPropertyValue('--p-orange-400').trim(),
       text: style.getPropertyValue('--text').trim(),

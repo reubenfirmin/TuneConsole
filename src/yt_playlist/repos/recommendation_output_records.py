@@ -3,20 +3,16 @@ import json
 
 from yt_playlist.repos import worker_settings
 from . import publication_files, recommendation_chunks
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 REPORT_OWNER = 'recommendation_report_files'
 REPORT_PARTS = 'recommendation_report_parts'
-AUTOTUNE_OWNER = 'model_autotune_output'
-AUTOTUNE_SURFACE = 'rec_autotune_result'
-AUTOTUNE_SETTING = 'rec_autotune_reference'
 RADIO_SEED_OWNER = 'radio_seed_output'
 RADIO_SEED_SURFACE = 'radio_seed_offer'
 RADIO_SEED_SETTING = 'radio_seed_reference'
 SAVED_OUTPUTS = {
     RADIO_SEED_OWNER: (RADIO_SEED_SETTING, RADIO_SEED_SURFACE),
-    AUTOTUNE_OWNER: (AUTOTUNE_SETTING, AUTOTUNE_SURFACE),
 }
 OUTPUT_OWNERS = (recommendation_chunks.OWNER, 'listening_output_files', 'home_display_files',
                  REPORT_OWNER, *SAVED_OUTPUTS)
@@ -26,10 +22,6 @@ PUBLICATION_TABLES = {**publication_files.OWNERS, REPORT_OWNER: publication_file
 def saved_reference(conn, owner):
     raw = worker_settings.read(conn, SAVED_OUTPUTS[owner][0])
     return json.loads(raw) if raw is not None else None
-
-
-def autotune_reference(conn):
-    return saved_reference(conn, AUTOTUNE_OWNER)
 
 
 def _report_relation(conn):

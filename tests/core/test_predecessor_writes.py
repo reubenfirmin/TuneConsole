@@ -7,7 +7,7 @@ import pytest
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core.config import AccountConfig
 from yt_playlist.core.migrations import regular, runner
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture
@@ -104,7 +104,7 @@ def test_admitted_publication_inputs_keep_pinned_reads_and_real_write_guards(
         assert snapshot.store.settings.get_setting('private-publication-input') == 'original'
         store.settings.set_setting('private-publication-input', 'changed')
         assert snapshot.store.settings.get_setting('private-publication-input') == 'original'
-        assert not snapshot.publish(lambda: pytest.fail('Published a changed input'))
+        assert not snapshot.publish(lambda: pytest.fail('Published a changed input'), validate_inputs=True)
     with store.read_snapshot() as snapshot:
         assert snapshot.store.settings.get_setting('private-publication-input') == 'changed'
         assert snapshot.publish(lambda: None)

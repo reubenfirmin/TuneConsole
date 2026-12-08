@@ -12,7 +12,7 @@ from tests.recommendation_support import publish_bundles, seed_publication_subje
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls,
 )
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.model_state import RecordingModelUpdate
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.rec import (
@@ -459,7 +459,7 @@ def test_readiness_follows_normal_worker_updates_between_menu_publications(store
 
 def test_missing_readiness_waits_for_worker_without_reading_profiles_or_ranked_pools(
         store, monkeypatch, completed_vibe_menus):
-    from yt_playlist.core import profile_files
+    from yt_playlist.repos import profile_files
     from yt_playlist.rec import vibe_pools
     from yt_playlist.repos.recommendation_publications import RecommendationPublicationsRepo
 
@@ -513,9 +513,9 @@ def test_summary_does_not_hide_a_changed_preset_or_incompatible_fit_policy(
     plan = store.recommendations.prepare_bundle(bundle, None,
         external_key='readiness-relax-replacement',
         input_revision=None, created_at=1001)
-    build = store.recommendations.claim(plan)
-    assert store.recommendations.stage(plan, build)
-    store.recommendations.publish(build, 1001)
+    with store.recommendations.build(plan) as build:
+        assert store.recommendations.stage(plan, build)
+        store.recommendations.publish(plan, build, 1001)
     # Only this preset has moved on. Its new framing offers three lanes, while
     # Home still owns the earlier four-lane summary.
     with store.conn:

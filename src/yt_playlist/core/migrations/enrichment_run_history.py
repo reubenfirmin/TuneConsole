@@ -1,6 +1,6 @@
 """Keep whole-recording enrichment completions across successive worker runs."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 NAME = 'enrichment_run_history'

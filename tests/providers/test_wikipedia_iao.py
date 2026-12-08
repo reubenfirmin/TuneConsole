@@ -17,7 +17,8 @@ from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.integrations import wikipedia as access
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.providers import wikipedia
-from yt_playlist.rec import into_recently, tv_artwork
+from yt_playlist.composition import into_recently
+from yt_playlist.rec import tv_artwork
 from yt_playlist.util import net
 
 NOW = 3_000_000.0

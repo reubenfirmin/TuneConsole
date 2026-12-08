@@ -11,10 +11,8 @@ from starlette.concurrency import run_in_threadpool
 from yt_playlist.core.activity import activity_for
 
 from yt_playlist.core.accounts import client_for, select_account_id
-from yt_playlist.core.taste_share import (
-    FORMAT, MAX_SHARE_FILE, GuestProfile, build_profile, decode_profile, encode_profile, validate_profile,
-)
-from yt_playlist.library.analysis import SYSTEM_PLAYLIST_IDS
+from yt_playlist.library.taste_share import FORMAT, MAX_SHARE_FILE, GuestProfile, build_profile, decode_profile, encode_profile, validate_profile
+from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
 from yt_playlist.library.playlist_creation import create_playlist_from_tracks
 from yt_playlist.library.track_detail import detail as track_detail
 from yt_playlist.rec import home_vibe

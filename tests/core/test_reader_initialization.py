@@ -4,10 +4,10 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import metadata_runtime_files
+from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
 from yt_playlist.core.db_reads import MAX_READERS
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def deny_schema_access(action, first, second, database, source):

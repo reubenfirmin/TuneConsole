@@ -40,6 +40,19 @@ def store(browser_store, album_home_template):
     return browser_store
 
 
+def publish_album_pool(store, items, now=1):
+    from yt_playlist.core import album_choice_capture
+    from yt_playlist.library import onboarding_evidence
+    from yt_playlist.rec import choice_evidence
+
+    store.rec_proposals.put_proposals('album_prepared', {
+        'built_at': now,
+        'album_pool': store.rec_ledger.evidence().artifact(album_choice_capture.pool(items)),
+        'context': choice_evidence.freeze_context(store, {}),
+    }, now)
+    onboarding_evidence.albums(store, now, {'items': items})
+
+
 def album_fragment(url):
     path = urlsplit(url)
     query = parse_qs(path.query)
@@ -61,12 +74,10 @@ def capture_home(page, request, name):
 def test_long_play_recovers_from_a_temporary_read_failure(live_app, store, page, unavailable, leave, request):
     from playwright.sync_api import expect
 
-    store.rec_proposals.put_proposals('album_prepared', {
-        'built_at': 1, 'context': {},
-        'items': [{'browse_id': f'recovery-{index}', 'title': f'Record {index}',
-                   'artist': f'Artist {index}', 'year': '2020', 'genre': 'Jazz',
-                   'classification': 'discovery', 'score': 1 - index / 10} for index in range(4)],
-    }, 1)
+    publish_album_pool(store, [
+        {'browse_id': f'recovery-{index}', 'title': f'Record {index}',
+         'artist': f'Artist {index}', 'year': '2020', 'genre': 'Jazz',
+         'classification': 'discovery', 'score': 1 - index / 10} for index in range(4)], 1)
     matches = album_fragment if unavailable is None else (
         lambda url: urlsplit(url).path == f'/static/{unavailable}')
     requests = []
@@ -109,12 +120,10 @@ def test_long_play_recovers_from_a_temporary_read_failure(live_app, store, page,
 def test_leaving_long_play_discards_a_delayed_success(live_app, store, page, request):
     from playwright.sync_api import expect
 
-    store.rec_proposals.put_proposals('album_prepared', {
-        'built_at': 1, 'context': {}, 'items': [{
-            'browse_id': 'delayed-album', 'title': 'Delayed record',
-            'artist': 'Artist', 'genre': 'Jazz', 'classification': 'discovery',
-            'score': 1}],
-    }, 1)
+    publish_album_pool(store, [{
+        'browse_id': 'delayed-album', 'title': 'Delayed record',
+        'artist': 'Artist', 'genre': 'Jazz', 'classification': 'discovery',
+        'score': 1}], 1)
     pending = []
 
     def hold_response(route):
@@ -166,6 +175,7 @@ def test_album_tab_visibility_and_remembered_default(live_app, store, page, widt
         seeds.append({'key': key, 'title': title, 'artist': artist, 'video_id': video_id})
     store.settings.set_setting('radio_seed_offer', json.dumps({
         'menu_id': 'album-preference-radio', 'tracks': seeds}))
+    store.onboarding_progress.record(1, usable=('radio',))
     albums = [{"browse_id": f"album-{index}", "title": f"Record {index}",
         "artist": f"Artist {index}", "year": "2020", "genre": "Jazz", "thumbnail": None,
         "classification": "discovery", "score": 1 - index / 10} for index in range(4)]
@@ -190,7 +200,7 @@ def test_album_tab_visibility_and_remembered_default(live_app, store, page, widt
             'credit': f'Artist {index} · Photographer · CC BY-SA 4.0'}, 'retry_at': 1000}, 1)
     page.route('https://album-images.test/*', lambda route: route.fulfill(
         content_type='image/svg+xml', body='''<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800"><defs><linearGradient id="g"><stop stop-color="#214653"/><stop offset="1" stop-color="#a67c57"/></linearGradient></defs><path fill="url(#g)" d="M0 0h1200v800H0z"/><circle cx="600" cy="260" r="130" fill="#c3ab8f"/><path d="M290 800v-120a310 310 0 0 1 620 0v120" fill="#253b42"/></svg>'''))
-    store.rec_proposals.put_proposals("album_prepared", {'items': albums, 'context': {}, 'built_at': 1}, 1)
+    publish_album_pool(store, albums, 1)
     page.set_viewport_size({"width": width, "height": 1100})
     page.goto(live_app + "/", wait_until='domcontentloaded')
     expect(page.locator("#home-album-choices")).to_be_hidden()
@@ -307,8 +317,7 @@ def test_album_tuner_keyboard_apply_reset_and_recorded_policy(live_app, store, p
 
     for album in records()[:6]:
         store.collection.add_saved_album({**album, 'browse': album['browse_id']})
-    store.rec_proposals.put_proposals('album_prepared', {
-        'built_at': 1, 'context': {}, 'items': records()}, 1)
+    publish_album_pool(store, records(), 1)
     pending = []
     page.set_viewport_size({'width': 1440, 'height': 1100})
     if delayed:
@@ -360,18 +369,23 @@ def test_album_tuner_keyboard_apply_reset_and_recorded_policy(live_app, store, p
     expect(tune).to_be_focused()
     expect(page.locator('.album-choice[data-classification="discovery"], .album-choice[data-classification="familiar_artist"]')).to_have_count(3)
     assert album_tuning.state(store, 1)['values']['novelty'] == 1
+    from tests.test_rating_capture import eventually
+    eventually(lambda: any(row['format'] == 'albums'
+                           and all(item['genre'] == 'Jazz' for item in row['options'])
+                           for row in store.rec_ledger.evidence().records('opportunity')))
     offers = store.rec_ledger.evidence().records('opportunity')
     offer = next(row for row in offers if row['format'] == 'albums'
                  and all(item['genre'] == 'Jazz' for item in row['options']))
-    policy = choice_evidence.resolve_context(store, {'artifact': offer['context']})['album_menu']
+    policy = offer['album_menu']
     assert policy['genres'] == ['jazz'] and policy['discovery_requested'] == 4
     assert policy['discovery_offered'] == 3
     old_offer = offer['id']
     tune.click()
     dialog.get_by_role('button', name='Refresh selection', exact=True).click()
     expect(dialog).not_to_be_visible()
-    assert any(row['id'] != old_offer
-               for row in store.rec_ledger.evidence().records('opportunity') if row['format'] == 'albums')
+    eventually(lambda: any(row['id'] != old_offer
+                           for row in store.rec_ledger.evidence().records('opportunity')
+                           if row['format'] == 'albums'))
     tune.click()
     dialog.get_by_role('button', name='Reset', exact=True).click()
     dialog.get_by_role('button', name='Apply', exact=True).click()
@@ -387,11 +401,10 @@ def test_album_tab_recovers_when_preparation_finishes_after_initial_load(live_ap
     page.goto(live_app + '/', wait_until='domcontentloaded')
     page.get_by_role('tab', name='Long play', exact=True).click()
     expect(page.locator('#home-album-choices')).to_have_attribute('hx-trigger', 'every 3s')
-    store.rec_proposals.put_proposals('album_prepared', {
-        'built_at': 1, 'context': {},
-        'items': [{'browse_id': f'late-{index}', 'title': f'Late record {index}',
-                   'artist': f'Artist {index}', 'year': '2020', 'genre': 'Jazz',
-                   'classification': 'discovery', 'score': 1 - index / 10}
-                  for index in range(4)]}, 1)
+    publish_album_pool(store, [
+        {'browse_id': f'late-{index}', 'title': f'Late record {index}',
+         'artist': f'Artist {index}', 'year': '2020', 'genre': 'Jazz',
+         'classification': 'discovery', 'score': 1 - index / 10}
+        for index in range(4)], 1)
     expect(page.locator('.album-choice')).to_have_count(4, timeout=8000)
     expect(page.locator('#home-album-choices')).not_to_have_attribute('hx-trigger', 'every 3s')

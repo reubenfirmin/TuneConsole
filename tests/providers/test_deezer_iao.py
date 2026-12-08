@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.integrations import deezer as access
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.providers import deezer

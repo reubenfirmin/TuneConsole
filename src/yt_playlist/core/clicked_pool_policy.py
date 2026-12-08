@@ -2,8 +2,7 @@
 import time
 import uuid
 
-from . import recommendation_outputs
-from yt_playlist.repos.recommendation_work import finite
+from yt_playlist.core.recommendation_content import decode_json, finite
 
 LANES = ('wheelhouse', 'explore', 'comfort', 'temporal')
 SURFACES = tuple('home_pool:' + lane for lane in LANES)
@@ -29,7 +28,7 @@ def validate(surface, value):
 def decode(surface, raw):
     if not isinstance(raw, str) or len(raw.encode()) > 128 * 1024 * 1024:
         raise ValueError('Clicked library pool exceeds its publication budget')
-    return validate(surface, recommendation_outputs.decode_json(raw))
+    return validate(surface, decode_json(raw))
 
 
 def publication_inputs(surface, value, at, *, input_revision=None, capture_only=False):

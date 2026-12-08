@@ -20,14 +20,14 @@ import pytest
 
 from tests.bench_svd_background import _saved_library_source
 from tests.library_image.fixtures import benchmark_library
-from yt_playlist.core import embeddings, embedding_files
+from yt_playlist.repos import embeddings, embedding_files
 from yt_playlist.repos import content_work
 from yt_playlist.core.db_diagnostics import PublicationTimings
 from yt_playlist.core.db_revisions import Revisions
 from yt_playlist.core.numerics import limit_native_threads
 from yt_playlist.repos.model_state import RecordingModelUpdate
-from yt_playlist.core.store import Store
-from yt_playlist.rec import content_model, musical_preparation, progressive, taste_modes, vibe_preparation
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import content_model, musical_preparation, progressive, vibe_preparation
 from yt_playlist.repos.musical_profiles import MusicalProfilesRepo
 from yt_playlist.repos.prepared_content import PreparedContentRepo
 from yt_playlist.controllers.rec_model import RecommendationModel
@@ -207,13 +207,6 @@ def _verify_vectors(store):
     assert json.loads(generation['model']) == model
     for pool in expected:
         assert generation[pool] == expected[pool], pool
-    modes = taste_modes.discover_modes(store, snapshot=generation,
-                                       genres={key: value[0] for key, value in content.items()})
-    actual_modes = store.modes.list_modes(active_only=True)
-    fields = ('label', 'size', 'families', 'rep_keys', 'space')
-    def mode_row(mode):
-        return json.dumps([mode[field] for field in fields]), mode['centroid'].tobytes().hex()
-    assert sorted(map(mode_row, actual_modes)) == sorted(map(mode_row, modes))
     return {pool: len(rows) for pool, rows in expected.items()}
 
 
@@ -223,7 +216,7 @@ def _measure(path, scenario):
     store.init_schema()
     report = {'scenario': scenario, 'python': sys.version, 'caps': vars(progressive.Budget()),
               'controlled_changes': [], 'modules': {}}
-    for module in (content_model, progressive, taste_modes, musical_preparation, vibe_preparation,
+    for module in (content_model, progressive, musical_preparation, vibe_preparation,
                    embeddings, embedding_files, sys.modules[RecModelRepo.__module__],
                    sys.modules[PreparedContentRepo.__module__],
                    sys.modules[MusicalProfilesRepo.__module__], sys.modules[Revisions.__module__],

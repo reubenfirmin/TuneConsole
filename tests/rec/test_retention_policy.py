@@ -76,11 +76,15 @@ def test_maintenance_dispatch_uses_repositories_and_keeps_independent_retries(no
 
 @pytest.mark.parametrize('paused_first', [False, True])
 def test_gc_dispatch_uses_recovery_repository_and_resumes_daily_cadence(no_sqlite, monkeypatch, paused_first):
-    from yt_playlist.library import playlist_gc_retry, playlist_generated
+    import threading
+    from yt_playlist.core.worker_coordinator import Again
+    from yt_playlist.library import playlist_gc_retry
+    from yt_playlist.library import generated_acquisition as playlist_generated
     from yt_playlist.rec import discover, rec_worker
 
     store = NoDatabase()
-    store._recommendation_retirement_pending = paused_first
+    store.activity_paused = paused_first
+    store.maintenance_diagnostics = Mock(flush=lambda: None)
     store.retention = Mock(spec=['maintain_collection_recovery', 'collection_recovery_pending'])
     store.retention.maintain_collection_recovery.return_value = 0
     store.retention.collection_recovery_pending.side_effect = [True, False]
@@ -91,29 +95,32 @@ def test_gc_dispatch_uses_recovery_repository_and_resumes_daily_cadence(no_sqlit
     discoveries = []
     monkeypatch.setattr(discover, 'gc_discovery',
                         lambda ctx, now: discoveries.append(now) or {})
-    clock, waits = [0], []
-    monkeypatch.setattr(rec_worker, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
-
-    class Stop:
-        def wait(self, seconds):
-            waits.append(seconds)
-            clock[0] += seconds
-            if seconds == 5:
-                store._recommendation_retirement_pending = False
-            return len(waits) == 3 + int(paused_first)
-
-        def is_set(self):
-            return False
-
+    clock = [5 if paused_first else 0]
     worker = rec_worker.RecWorker.__new__(rec_worker.RecWorker)
     worker.ctx = SimpleNamespace(store=store, client_provider=lambda: {1: object()},
                                 now_fn=lambda: clock[0], logger=logging.getLogger(__name__))
-    worker.work, worker._stop = Activity(), Stop()
+    worker.work, worker._stop = Activity(), threading.Event()
+    worker._lock, worker._ticker_started, worker.enabled, worker._scheduled = threading.Lock(), False, True, set()
+    worker.discovery_tick_s, worker.groom_interval_s = 1800, 60
     worker.gc_initial_s, worker.gc_tick_s = 0, 86400
-    worker._gc_loop()
+    worker.projections = SimpleNamespace(poll=lambda: None)
+    turns = {}
+    monkeypatch.setattr(worker.work, 'schedule', lambda name, target, **kw: turns.setdefault(name, (target, kw)))
+    worker.start_ticker()
+    recovery_turn, recovery_kw = turns['rec: collection recovery']
+    gen_turn, gen_kw = turns['rec: generated collection']
+    disc_turn, disc_kw = turns['rec: discovery collection']
+    assert recovery_kw['interval'] == 86400 and gen_kw['interval'] == 86400 and disc_kw['interval'] == 86400
+    if paused_first:
+        store.activity_paused = False
+    first = recovery_turn()
+    second = recovery_turn()
+    assert isinstance(first, Again) and first.after == 60
+    assert isinstance(second, Again) and second.after == 86400
+    gen_turn()
+    disc_turn()
     assert store.retention.maintain_collection_recovery.call_args_list == [(), ()]
     assert store.retention.collection_recovery_pending.call_args_list == [(), ()]
-    assert waits == ([0, 5, 60, 86340] if paused_first else [0, 60, 86340])
     assert discoveries == [5 if paused_first else 0]
     assert collections == discoveries
     assert not worker.work.active

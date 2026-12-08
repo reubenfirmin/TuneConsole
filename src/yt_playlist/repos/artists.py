@@ -9,7 +9,7 @@ from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL, enrichment_r
 from yt_playlist.repos import worker_settings
 from yt_playlist.repos import catalog_grooming
 from yt_playlist.repos.base import Repo, lookup_read, synchronized, snapshot_read
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def _credit_rows(rows):
@@ -44,7 +44,8 @@ class ArtistRepo(Repo):
         """Names select investigation candidates; explicit provider links judge them."""
         with self._store.read_snapshot() as snapshot:
             reader = type(self)(snapshot.store)
-            state = json.loads(worker_settings.read(reader.conn, 'catalog_artist_identity_sweep', '{}'))
+            previous = worker_settings.read(reader.conn, 'catalog_artist_identity_sweep', '{}')
+            state = json.loads(previous)
             cursor, next_at = ('independent_cursor', 'independent_next_at') if independent_only else ('cursor', 'next_at')
             if now < state.get(next_at, 0):
                 return None
@@ -75,6 +76,8 @@ class ArtistRepo(Repo):
 
                 def save_checkpoint():
                     with self._lock:
+                        if worker_settings.read(self.conn, 'catalog_artist_identity_sweep', '{}') != previous:
+                            return
                         worker_settings.save(self.conn, 'catalog_artist_identity_sweep', json.dumps(state))
 
                 snapshot.publish(save_checkpoint)

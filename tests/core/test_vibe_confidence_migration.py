@@ -12,16 +12,15 @@ def test_confidence_refresh_preserves_in_flight_cursor_and_saved_scores(store, c
         recording = conn.execute("INSERT INTO recordings(identity_key,title,artist) "
                                  "VALUES ('saved-score','Saved song','Artist')").lastrowid
         save_measured_vibe(conn, recording, 'relax', .8)
-        conn.execute("UPDATE vibe_definitions SET joint_head=?,joint_outcome=? WHERE vibe='relax'",
-                     ('a' * 64, '{"status":"fit"}'))
+        conn.execute("UPDATE vibe_definitions SET joint_head=? WHERE vibe='relax'",
+                     ('a' * 64,))
         conn.execute('DELETE FROM rec_vibe_pending')
         conn.execute("INSERT INTO rec_vibe_pending(group_key,cursor) VALUES ('*',?)", (cursor,))
     before = [tuple(row) for row in conn.execute('SELECT * FROM recording_vibes')]
     with conn:
         vibe_confidence.install(conn, None)
         vibe_confidence.validate(conn)
-    assert tuple(conn.execute("SELECT joint_head,joint_outcome FROM vibe_definitions WHERE vibe='relax'")
-                 .fetchone()) == (None, None)
+    assert conn.execute("SELECT joint_head FROM vibe_definitions WHERE vibe='relax'").fetchone()[0] is None
     assert conn.execute("SELECT cursor FROM rec_vibe_pending WHERE group_key='*'").fetchone()[0] == cursor
     assert bool(conn.execute("SELECT 1 FROM rec_vibe_pending WHERE group_key='*next'").fetchone()) == bool(cursor)
     assert [tuple(row) for row in conn.execute('SELECT * FROM recording_vibes')] == before

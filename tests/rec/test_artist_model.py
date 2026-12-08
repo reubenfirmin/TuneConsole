@@ -40,7 +40,9 @@ def test_co_curated_ranking_and_seed_exclusion_work_without_content_vectors(stor
     assert n >= 12
     assert artist_model.load_artist_content_vectors(s)[1] is None
     aset = {normalize(f"A{i}") for i in range(6)}
-    nbrs = [a for a, _ in artist_model.artist_neighbors(s, "A0", topn=4)]
+    ranked = artist_model.ranked_artist_neighbors(s, ["A0"], topn=4)
+    public = s.artists.public_keys(n.key for n in ranked)
+    nbrs = [public[n.key] for n in ranked]
     assert nbrs
     assert all(a in aset for a in nbrs)     # cluster-mates rank above the other cluster
     rel = artist_model.related_artist_scores(s, ["A0", "A1"], topn=4, exclude_owned=False)
@@ -51,7 +53,7 @@ def test_co_curated_ranking_and_seed_exclusion_work_without_content_vectors(stor
 
 def test_neighbors_empty_when_unbuilt(store):
     s = store
-    assert artist_model.artist_neighbors(s, "Anyone") == []
+    assert artist_model.ranked_artist_neighbors(s, ["Anyone"]) == []
 
 
 def test_ensemble_preserves_local_coverage_and_deduplicates_provider_evidence(store):
@@ -157,7 +159,9 @@ def test_complete_playlist_pulls_out_of_corpus(store):
     # The provider edge must work before Gamma has any track or vector.
     assert normalize("Gamma") not in artist_model.load_artist_vectors(s)[0]
     assert artist_model.load_artist_content_vectors(s)[1] is None
-    nbrs = [a for a, _ in artist_model.artist_neighbors(s, "A0", topn=10)]
+    ranked = artist_model.ranked_artist_neighbors(s, ["A0"], topn=10)
+    public = s.artists.public_keys(n.key for n in ranked)
+    nbrs = [public[n.key] for n in ranked]
     assert normalize("Gamma") in nbrs
     s.discovery.upsert_discovered_track("song x|gamma", "vg", "Song X", "Gamma", "", None, "Techno", None, "src", 1.0)
     s.tracks.set_track_genre(s.tracks.track_ids_for_videos(['vg'])['vg'], 'Techno')

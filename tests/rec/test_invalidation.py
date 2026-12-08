@@ -10,10 +10,10 @@ from tests.store_fixture_support import (
     reuse_reporting_reader, without_query_timing,
 )
 
-from yt_playlist.core import embeddings
+from yt_playlist.repos import embeddings
 from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
 from yt_playlist.core.migrations import regular
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import recommendation_invalidation as invalidation
 
 

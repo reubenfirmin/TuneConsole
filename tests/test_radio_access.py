@@ -87,7 +87,8 @@ def test_radio_access_matches_journey_and_preserves_earned_access(radio_access_s
     def later_output(*args, **kwargs):
         pytest.fail('Radio access assembled an unrelated later destination')
 
-    from yt_playlist.rec import tv, into_recently
+    from yt_playlist.rec import tv
+    from yt_playlist.composition import into_recently
     monkeypatch.setattr(tv, 'queue', later_output)
     monkeypatch.setattr(into_recently, 'load', later_output)
     writes = store.conn.total_changes

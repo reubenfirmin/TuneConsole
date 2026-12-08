@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from yt_playlist.controllers.model_admin import graph
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 from yt_playlist.web.app import create_app
 
 

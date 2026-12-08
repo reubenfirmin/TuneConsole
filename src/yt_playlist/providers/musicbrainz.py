@@ -9,7 +9,11 @@ from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.musicbrainz import MusicBrainzIAO, TIMEOUT_S, lucene_escape as _lucene_escape
 from yt_playlist.util.matching import is_remix, normalize, recording_title
 from yt_playlist.providers.base import EnrichmentResult, IAOProvider
-from yt_playlist.repos.metadata_observations import MetadataObservation
+from yt_playlist.core.metadata_observations import MetadataObservation
+from yt_playlist.util.musicbrainz_ids import (
+    ALBUM_WORK_MATCHER_VERSION, CREDIT_WORK_MATCHER_VERSION, PERFORMANCE_RELATION,
+    SUPPORTED_WORK_MATCHERS, WORK_MATCHER_VERSION, recording_id_from_reference,
+)
 from yt_playlist.providers import descriptive_tags
 
 logger = logging.getLogger(__name__)
@@ -80,13 +84,6 @@ def work_observation(payload):
             'work': {key: work[key] for key in ('id', 'title') if key in work} if isinstance(work, dict) else work})
     return MetadataObservation('work_relations', value, 'recording', reference, 'reported',
         source_path=f'recording/{reference}:work-rels')
-
-
-PERFORMANCE_RELATION = 'a3005666-a872-32c3-ad06-98af558e99b0'
-WORK_MATCHER_VERSION = 'recording-work-v1'
-ALBUM_WORK_MATCHER_VERSION = 'official-album-work-v1'
-CREDIT_WORK_MATCHER_VERSION = 'youtube-writer-work-v1'
-SUPPORTED_WORK_MATCHERS = (ALBUM_WORK_MATCHER_VERSION, CREDIT_WORK_MATCHER_VERSION)
 
 
 def work_candidate(recording_id, payload):
@@ -161,18 +158,6 @@ def album_work_candidate(recording_id, payload, sources):
                             'album_browse_id': source['album_browse_id'],
                             'musicbrainz_length_ms': payload['length']}}
     return None
-
-
-def recording_id_from_reference(reference):
-    """Accept an MBID or a MusicBrainz recording page URL."""
-    try:
-        reference = reference.strip()
-        url = urlsplit(reference)
-        if url.scheme == 'https' and url.netloc == 'musicbrainz.org' and url.path.startswith('/recording/'):
-            reference = url.path.removeprefix('/recording/').rstrip('/')
-        return str(UUID(reference))
-    except (ValueError, AttributeError):
-        return None
 
 
 def recording_reference_and_work(reference, *, store):
@@ -388,7 +373,7 @@ def recording_candidates(title, artist, *, album=None, duration_s=None, store=No
 def _recording_search(title, artist):
     """One recording search with the parens-stripped retry (a remaster / live / remix suffix often
     blocks the match). The IAO shares successful responses across callers."""
-    from yt_playlist.controllers.provider_acquisition import musicbrainz_search
+    from yt_playlist.providers.provider_acquisition import musicbrainz_search
     from types import SimpleNamespace
     policy = SimpleNamespace(_matches_recording=matches_recording, _strip_parens=_strip_parens)
     return musicbrainz_search(policy, _search_recordings, title, artist)
@@ -447,7 +432,7 @@ def enrich_full(title, artist, *, recording_id=None, observations=None, credits=
             if matches_recording(full, title, artist):
                 tags, year = project([full], full, observations=observations)
                 if credits is not None:
-                    from yt_playlist.providers.artist_credits import musicbrainz
+                    from yt_playlist.util.artist_credits import musicbrainz
                     credits.extend(musicbrainz([full]))
                 return tags, year, full['id'], _release_ids([full]), full.get('isrcs') or []
     try:
@@ -456,14 +441,14 @@ def enrich_full(title, artist, *, recording_id=None, observations=None, credits=
         return [], None, None, [], []
     tags, year = _genre_year(recs, title=title, observations=observations)
     if credits is not None:
-        from yt_playlist.providers.artist_credits import musicbrainz
+        from yt_playlist.util.artist_credits import musicbrainz
         credits.extend(musicbrainz(recs))
     return (tags, year, (recs[0].get("id") if recs else None), _release_ids(recs),
             (recs[0].get("isrcs") or []) if recs else [])
 
 
 def _genre_year(recordings, *, title="", observations=None):
-    from yt_playlist.controllers.provider_acquisition import musicbrainz_genre_year
+    from yt_playlist.providers.provider_acquisition import musicbrainz_genre_year
     from types import SimpleNamespace
     policy = SimpleNamespace(project=project, logger=logger)
     return musicbrainz_genre_year(policy, _get, recordings, includes=ENRICHMENT_INCLUDES, title=title,

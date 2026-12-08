@@ -144,14 +144,13 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(replacement.nowPlaying.video_id, 'one');
   assert(rows[0].classList.contains('now-playing'));
   if (home) assert.equal(home.radioPlaybackState, 'playing');
-  // Saved Radio remains actionable through a lost status response. The
-  // deadline aborts that request and the next poll can recover normally.
-  const saved = {video_id:'saved', title:'Saved radio', paused:true,
-    playlist_ytm_id:'PLRADIO', radio_session_id:'episode'};
-  response = () => Promise.resolve({ok:true,json:async () => ({connected:true,radio_resume:saved})});
+  // A resumable paused player remains actionable through a lost status response.
+  // The deadline aborts that request and the next poll recovers normally.
+  const saved = {video_id:'saved', title:'Saved player', paused:true};
+  response = () => Promise.resolve({ok:true,json:async () => ({connected:true,resumable_player:saved})});
   window.playbackStatus.refresh(); await flush();
   assert.equal(replacement.nowPlaying.video_id,'saved');
-  assert.equal(replacement.resumeMode,'radio');
+  assert.equal(replacement.resumeMode,'player');
   let timedOutSignal;
   response = options => new Promise((resolve,reject) => {
     timedOutSignal=options.signal;

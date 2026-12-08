@@ -59,6 +59,11 @@ def _run_work_one(store, now, *, clients=None):
         candidate, known_works, pending = _album_work(store, subject, now)
     except (IntegrationUnavailable, HTTPError, SubjectChanged) as error:
         candidate, known_works, pending = None, None, error
+    if (candidate is None and isinstance(pending, IntegrationUnavailable)
+            and pending.outage and pending.deferred):
+        # MusicBrainz is already in host outage cooldown. Let the turn back off
+        # instead of deferring every recording in a 2-second churn loop.
+        raise pending
     try:
         official_sources = [source for source in sources
                             if source['video_type'] == 'MUSIC_VIDEO_TYPE_ATV']
@@ -80,9 +85,16 @@ def _run_work_one(store, now, *, clients=None):
     except (_IncompleteYouTubeLookup, IntegrationUnavailable, HTTPError, SubjectChanged) as error:
         pending = pending or error
     if pending is not None:
-        logger.warning('Composition lookup deferred for recording %s: %s: %s',
-                       subject['recording_id'], type(pending).__name__,
-                       str(pending).partition('\n')[0][:240])
+        if candidate is None and isinstance(pending, IntegrationUnavailable) and pending.outage and pending.deferred:
+            raise pending
+        if isinstance(pending, IntegrationUnavailable) and pending.deferred:
+            logger.debug('Composition lookup deferred for recording %s: %s: %s',
+                         subject['recording_id'], type(pending).__name__,
+                         str(pending).partition('\n')[0][:240])
+        else:
+            logger.warning('Composition lookup deferred for recording %s: %s: %s',
+                           subject['recording_id'], type(pending).__name__,
+                           str(pending).partition('\n')[0][:240])
         # An incomplete investigation says nothing about the song relationship.
         # Retain its proof and retry while later independent recordings proceed.
         if candidate is not None:

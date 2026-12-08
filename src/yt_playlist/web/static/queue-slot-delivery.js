@@ -23,8 +23,10 @@
           // One-way app command. No source/video, actual output or extension
           // completion participates, and neither Play nor initial prep waits.
           // Its response is not fed back into the player or domain presentation.
+          const clientAsset = window.playbackController?.clientAsset;
           const response = await fetch(path, {method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: {'Content-Type': 'application/json',
+              ...(clientAsset ? {'X-Playback-Client': clientAsset} : {})},
             body: JSON.stringify(payload),
             signal: AbortSignal.any([intent.controller.signal, AbortSignal.timeout(3500)]),
           });

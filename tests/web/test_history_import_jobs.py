@@ -389,7 +389,7 @@ def test_library_decode_keeps_requests_and_bridge_responsive_and_is_drained(
     app.include_router(bridge.build(ctx))
     entered, release = threading.Event(), threading.Event()
     worker_threads = []
-    from yt_playlist.library.spotify_transfer_composition import commands
+    from yt_playlist.composition.spotify_transfer_composition import commands
     transfer = commands(ctx)
     decode = transfer.parse
 
@@ -436,7 +436,7 @@ def test_cancelled_library_import_keeps_decoder_owned(store, monkeypatch, receiv
     app = FastAPI()
     app.include_router(setup.build(ctx))
     entered, release = threading.Event(), threading.Event()
-    from yt_playlist.library.spotify_transfer_composition import commands
+    from yt_playlist.composition.spotify_transfer_composition import commands
     transfer = commands(ctx)
     decode = transfer.parse
 

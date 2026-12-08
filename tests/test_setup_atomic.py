@@ -1,6 +1,6 @@
 import pytest
 
-from yt_playlist.core.runtime import Runtime
+from yt_playlist.composition.runtime import Runtime
 
 
 def _configured(store, tmp_path):

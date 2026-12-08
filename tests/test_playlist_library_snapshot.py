@@ -13,7 +13,7 @@ from yt_playlist.integrations.youtube_music_library import (
     LibrarySnapshotError, complete_library_playlists, response_shape,
 )
 from yt_playlist.integrations.youtube_music import for_bridge
-from yt_playlist.library import sync
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 
 

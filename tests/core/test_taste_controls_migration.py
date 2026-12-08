@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from yt_playlist.core import experiment_decision_state
+from yt_playlist.repos import experiment_decision_state
 from yt_playlist.core.collection_owners import TASTE_CONTROLS
 from yt_playlist.repos import collection_recovery_epoch
 from yt_playlist.repos import taste_control_state

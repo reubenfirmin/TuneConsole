@@ -1,5 +1,5 @@
 """Capture existing scorer inputs for the Now / Today explanation."""
-from yt_playlist.library import listening_composition
+from yt_playlist.composition import listening_composition
 from yt_playlist.rec import embedding_vectors, group_learning, group_viz, listening_effects, rec_params, scoring
 from yt_playlist.rec.eligibility import home_exclusions
 from yt_playlist.repos import live_group_queries

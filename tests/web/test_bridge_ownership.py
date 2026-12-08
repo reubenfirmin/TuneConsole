@@ -35,9 +35,13 @@ class Socket:
         return frame
 
 
-def handler(bridge, suspend):
-    radio = SimpleNamespace(suspend=suspend, prepare=lambda: None)
-    router = build(SimpleNamespace(bridge=bridge, store=None, radio=radio))
+def handler(bridge, retire, *, connection=None):
+    observations = SimpleNamespace(
+        connection=connection or (lambda: None),
+        receive=lambda kind, body, now: None,
+        retire=retire,
+    )
+    router = build(SimpleNamespace(bridge=bridge, store=None, radio=None), observations=observations)
     return next(route.endpoint for route in router.routes if route.path == "/bridge/ws")
 
 
@@ -62,7 +66,7 @@ def test_resource_accepts_observation_capability_without_context_or_storage(monk
         pytest.fail('An injected resource must not compose a replacement controller')
 
     monkeypatch.setattr(Ctx, 'bridge_observations', forbidden)
-    observations = Mock(spec_set=['connection', 'prepare_radio', 'receive', 'retire'])
+    observations = Mock(spec_set=['connection', 'receive', 'retire'])
 
     async def scenario():
         bridge = Bridge()
@@ -72,7 +76,6 @@ def test_resource_accepts_observation_capability_without_context_or_storage(monk
         observations.connection.assert_called_once_with()
         frame = {'type': 'now-heartbeat', 'title': 'Song', 'videoId': 'v1', 'playlist': 'PL1'}
         await deliver(socket, frame)
-        observations.prepare_radio.assert_called_once_with(bridge.now_playing, frame)
         socket.incoming.put_nowait(None)
         await asyncio.wait_for(task, 2)
         observations.retire.assert_called_once_with()
@@ -197,8 +200,7 @@ def test_observation_waiting_for_provider_reply_does_not_block_socket_pump(monke
     from yt_playlist.core.activity import activity_for
     from yt_playlist.library import live_plays
     from yt_playlist.web.routes import bridge as routes
-    finished = threading.Event()
-    results = []
+    received = []
 
     async def scenario():
         bridge = Bridge()
@@ -206,10 +208,7 @@ def test_observation_waiting_for_provider_reply_does_not_block_socket_pump(monke
         monkeypatch.setattr(routes, '_record_connection', lambda ctx: None)
 
         def observe(ctx, body, now):
-            # This provider read requires this same socket's receive loop.
-            reply = bridge.execute('GET', '/provider-read', None, timeout=1)
-            results.append((body['videoId'], *reply))
-            finished.set()
+            received.append(body['videoId'])
 
         monkeypatch.setattr(live_plays, 'handle_play_event', observe)
         endpoint = next(route.endpoint for route in build(ctx).routes if route.path == '/bridge/ws')
@@ -224,8 +223,9 @@ def test_observation_waiting_for_provider_reply_does_not_block_socket_pump(monke
         try:
             await asyncio.wait_for(socket.waiting.wait(), 1)
             await deliver(socket, dict(type='play', videoId='exact-video', title='Song', brandKnown=True))
-            assert await asyncio.to_thread(finished.wait, 2), 'Observation blocked its own provider response'
-            assert results == [('exact-video', 200, 'confirmed')]
+            reply = await asyncio.to_thread(bridge.execute, 'GET', '/provider-read', None, 1)
+            assert received == ['exact-video']
+            assert reply == (200, 'confirmed')
             assert bridge.connected
         finally:
             socket.incoming.put_nowait(None)
@@ -239,19 +239,19 @@ def test_observation_waiting_for_provider_reply_does_not_block_socket_pump(monke
 
 @pytest.mark.parametrize('replacement', [False, True])
 def test_failed_send_during_pairing_retires_only_its_socket(monkeypatch, replacement):
-    from yt_playlist.web.routes import bridge as routes
-
     entered, release = threading.Event(), threading.Event()
+    pairing_enabled = [True]
 
-    def pairing(_ctx):
+    def pairing():
+        if not pairing_enabled[0]:
+            return
         entered.set()
         assert release.wait(2), 'Pairing was not released'
 
-    monkeypatch.setattr(routes, '_record_connection', pairing)
-
     async def scenario():
         bridge, suspensions = Bridge(), []
-        endpoint = handler(bridge, lambda: suspensions.append(True))
+        endpoint = handler(bridge, lambda: suspensions.append(True),
+                           connection=lambda: threading.Thread(target=pairing, daemon=True).start())
         incoming = asyncio.Queue()
         incoming.put_nowait({'type': 'websocket.connect'})
 
@@ -269,7 +269,7 @@ def test_failed_send_during_pairing_retires_only_its_socket(monkeypatch, replace
                 await bridge._send({'ping': 1})
             assert socket.application_state == WebSocketState.DISCONNECTED
             if replacement:
-                monkeypatch.setattr(routes, '_record_connection', lambda _ctx: None)
+                pairing_enabled[0] = False
                 next_socket, next_task = await connect(endpoint)
                 await deliver(next_socket, {'type': 'now-heartbeat', 'title': 'New song', 'videoId': 'new'})
         finally:

@@ -1,7 +1,7 @@
 """Bounded SQL inputs for recommendation bundle preparation."""
 from . import recommendation_pool_membership
 from threading import RLock
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 class BundleInputs:
     """SQL adapter also usable by offline importers with a private connection."""

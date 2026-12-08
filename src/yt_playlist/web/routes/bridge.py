@@ -19,7 +19,7 @@ from starlette.websockets import WebSocketState
 from starlette.concurrency import run_in_threadpool
 
 from yt_playlist.core.activity import activity_for
-from yt_playlist.core.db_context import RequestRead
+from yt_playlist.core.db_context import RequestRead, sql_only_request_read
 from yt_playlist.controllers.playback_observations import player_snapshot as _now_playing_snapshot
 from yt_playlist.web.context import Ctx
 
@@ -85,7 +85,7 @@ def build(ctx, *, observations=None) -> APIRouter:
     def bridge_status():
         if getattr(ctx, 'store', None) is None:
             return Ctx.playback_commands(ctx, monotonic=time.monotonic).status()
-        with ctx.store.read_view() as reader:
+        with sql_only_request_read(), ctx.store.read_view() as reader:
             commands = Ctx.playback_commands(ctx, monotonic=time.monotonic, reader=reader)
             return commands.status(reader=reader)
 
@@ -109,11 +109,19 @@ def build(ctx, *, observations=None) -> APIRouter:
             playback_id = playback_id or uuid4().hex
         else:
             playback_id = None
+        client_asset = request.headers.get('x-playback-client', 'unreported')[:200]
+        templates = getattr(ctx, 'templates', None)
+        shell_v = templates.env.globals.get('shell_v') if templates is not None else None
+        if shell_v and client_asset != 'unreported' and f'v={shell_v}' not in client_asset:
+            logger.info('Playback dispatch from retained shell: client=%r current_shell=%s', client_asset, shell_v)
+        else:
+            logger.debug('Playback dispatch: client=%r', client_asset)
         commands = Ctx.playback_commands(ctx)
         intent = commands.admit(url, playback_id=playback_id, playlist_id=payload.get('playlistId'))
         def dispatch():
             store = getattr(ctx, 'store', None)
-            with RequestRead(store).entered() if store is not None else nullcontext():
+            with (sql_only_request_read() if store is not None else nullcontext()), (
+                    RequestRead(store).entered() if store is not None else nullcontext()):
                 # A prepared occurrence needs only a read and a player command.
                 # Never put its audio behind recommendation preparation.
                 return commands.play(url, intent,
@@ -126,7 +134,7 @@ def build(ctx, *, observations=None) -> APIRouter:
         return await run_in_threadpool(dispatch)
 
     @router.post('/playlists/playing-slot')
-    def playlist_playing_slot(data: PlaylistPlayingSlot):
+    async def playlist_playing_slot(data: PlaylistPlayingSlot):
         # The ordinary queue adapter owns this app event, including local
         # playback. It only admits a reader task for the retained First Sounds
         # playlist; the worker validates the saved occurrence and tail again.
@@ -150,13 +158,14 @@ def build(ctx, *, observations=None) -> APIRouter:
                   "resume_unverified", "playlist_ytm_id", "playback_failure")
         sample = {field: playing.get(field) for field in fields} if playing else None
         if sample is not None:
-            commands = Ctx.playback_commands(ctx)
-            native_entry = commands.native_playlist_entry(playing)
-            if native_entry is not None:
-                sample['queue_entry'] = native_entry
-            album_entry = commands.native_album_entry(playing)
-            if album_entry is not None:
-                sample['album_entry'] = album_entry
+            with sql_only_request_read():
+                commands = Ctx.playback_commands(ctx)
+                native_entry = commands.native_playlist_entry(playing)
+                if native_entry is not None:
+                    sample['queue_entry'] = native_entry
+                album_entry = commands.native_album_entry(playing)
+                if album_entry is not None:
+                    sample['album_entry'] = album_entry
         return {"connected": bridge.connected, "last_end": bridge.last_track_end,
                 "uncertain_end": bridge.last_uncertain_end, "seen_at": seen,
                 "playing": sample}
@@ -358,7 +367,8 @@ def build(ctx, *, observations=None) -> APIRouter:
                             and msg.get('brandKnown') is True and isinstance(msg.get('brandId', ''), str)
                             and re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id) and player_playlist):
                         try:
-                            observations.receive('live', {'videoId': video_id, 'playlist': player_playlist,
+                            await run_in_threadpool(observations.receive, 'live', {
+                                'videoId': video_id, 'playlist': player_playlist,
                                 'brandId': msg.get('brandId', ''), 'brandKnown': True, 'videoVerified': True,
                                 'metadataVerified': False,
                                 'nativeRadioStart': msg.get('newQueueStart') is not True,
@@ -392,33 +402,33 @@ def build(ctx, *, observations=None) -> APIRouter:
                             for item in versions[:8] if isinstance(item, dict)]
                     continue
                 if kind == "player-closed":
-                    bridge.now_playing = bridge.resumable_player = None
-                    bridge.now_playing_seen_at = None
-                    bridge.resumable_player_seen_at = None
+                    bridge.clear_players()
                     continue
                 if kind == "now-heartbeat":
+                    snapshot = None
                     if msg.get("videoId") or msg.get("title"):
-                        bridge.observe_player(_now_playing_snapshot(msg, bridge.now_playing))
-                    if bridge.now_playing is not None:
-                        bridge.now_playing_seen_at = time.monotonic()
-                    if msg.get("videoId") or msg.get("title"):
-                        snapshot = bridge.now_playing or {}
+                        previous, *_ = bridge.player_snapshot()
+                        snapshot = bridge.observe_player(
+                            _now_playing_snapshot(msg, previous), seen_at=time.monotonic())
+                    else:
+                        bridge.touch_now_playing(seen_at=time.monotonic())
+                    if snapshot is not None:
                         if snapshot.get('duration_verified') and store is not None:
                             duration_key = (snapshot.get('video_id') or msg.get('videoId'), snapshot.get('duration'))
                             if duration_key != last_duration:
                                 last_duration = duration_key
-                                observations.receive('duration', msg, getattr(ctx, 'now_fn', time.time)())
+                                await run_in_threadpool(observations.receive, 'duration', msg,
+                                                        getattr(ctx, 'now_fn', time.time)())
                     continue
                 if kind == "play":
-                    bridge.observe_player(_now_playing_snapshot(msg))
-                    bridge.now_playing_seen_at = time.monotonic()
+                    bridge.observe_player(_now_playing_snapshot(msg), seen_at=time.monotonic())
                     if (msg.get("paused") or msg.get("muted") or msg.get("tabMuted")
                             or msg.get("volume") == 0):
                         continue
                     now = getattr(ctx, "now_fn", time.time)()
                     if store is not None:
                         try:
-                            observations.receive('live', msg, now)
+                            await run_in_threadpool(observations.receive, 'live', msg, now)
                         except Exception:
                             logger.warning("failed to persist play event", exc_info=True)
                     continue
@@ -434,28 +444,17 @@ def build(ctx, *, observations=None) -> APIRouter:
                         if isinstance(video_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
                             bridge.track_ended(video_id, msg.get('playbackId'))
                     if msg.get("kind") == "state":
-                        for player in (bridge.now_playing, bridge.resumable_player):
-                            if player is not None and player.get("playback_id") == msg.get("playbackId"):
-                                sv, nv = msg.get("videoId"), player.get("video_id")
-                                if not sv or not nv or sv == nv:
-                                    player["paused"] = msg.get("state") == "paused"
-                                    if 'ended' in msg:
-                                        player['ended'] = msg['ended'] is True
-                                        if player['ended']:
-                                            if player is bridge.now_playing:
-                                                bridge.now_playing_seen_at = time.monotonic()
-                                            if player is bridge.resumable_player:
-                                                bridge.resumable_player_seen_at = time.monotonic()
+                        bridge.update_player_state(
+                            msg.get("playbackId"), msg.get("videoId"),
+                            paused=msg.get("state") == "paused",
+                            ended=(msg["ended"] is True) if "ended" in msg else None,
+                            seen_at=time.monotonic(),
+                        )
                     elif msg.get("kind") == "bye":
-                        if (bridge.now_playing or {}).get("playback_id") == msg.get("playbackId"):
-                            bridge.now_playing = None
-                            bridge.now_playing_seen_at = None
-                        if (bridge.resumable_player or {}).get("playback_id") == msg.get("playbackId"):
-                            bridge.resumable_player = None
-                            bridge.resumable_player_seen_at = None
+                        bridge.bye_player(msg.get("playbackId"))
                     if store is not None:
                         try:
-                            observations.receive('player', msg, now)
+                            await run_in_threadpool(observations.receive, 'player', msg, now)
                         except Exception:
                             logger.warning("failed to persist player event", exc_info=True)
                     continue

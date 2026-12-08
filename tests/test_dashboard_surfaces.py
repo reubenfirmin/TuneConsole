@@ -23,13 +23,8 @@ def _client(store):
 
 
 def test_fresh_renders_as_saveable_proto(store):
-    import numpy as np
     from yt_playlist.rec import home_cards
     # Exercise the current card completion and HTTP rendering for Fresh.
-    store.modes.replace_modes([
-        {"mode_id": 1, "label": "a", "families": [["house", 1]],
-         "centroid": np.array([1.0, 0.0], dtype=np.float32), "size": 80, "rep_keys": []},
-    ], retired_ids=[], now=1.0)
     fresh = [{"key": "new|newcomer", "video_id": "v1", "title": "New One",
               "artist": "Newcomer", "album": "", "thumbnail": None,
               "plays": 0, "reason": "", "lane": "cold", "genre": "House"}]

@@ -13,6 +13,7 @@ from tests.browser_fixtures import _free_port
 from tests.browser.quiet_action_support import action_evidence  # noqa: F401
 from tests.live_server import LiveServer
 from tests.test_music_search import EntityCatalog, SongCatalog
+from tests.test_playlist_mirroring import settle_mirror
 from yt_playlist.rec import artist_start
 from yt_playlist.web.app import create_app
 
@@ -213,7 +214,7 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
         if remote['confirmed'] and remote['started']:
             return {'video_id': 'exact-song', 'playback_id': 'first-set-playback',
                     'paused': False, 'output_ready': True, 'snapshot_age': 0,
-                    'playlist_ytm_id': catalog.created[0][0]}
+                    **({'playlist_ytm_id': catalog.created[0][0]} if catalog.created else {})}
 
     def video_state(route):
         route.fulfill(json={'connected': True, 'seen_at': monotonic(),
@@ -246,21 +247,21 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
     expect(page.get_by_role('button', name='Play my first set', exact=True)).to_be_visible()
     selection = json.loads(page.locator('#artist-first-listen [data-tracks]').get_attribute('data-tracks'))
     assert [track['video_id'] for track in selection] == ['exact-song']
-    with page.expect_request(f'{base}/api/music/play') as launch:
+    with page.expect_response(f'{base}/api/music/play') as launch:
         page.get_by_role('button', name='Play my first set', exact=True).click()
     expect(page.get_by_role('heading', name='Your music is on its way.')).to_be_visible()
     playlist = int(page.locator('[data-generated-playlist]').get_attribute('data-generated-playlist'))
-    playback_request = launch.value
-    assert playback_request.post_data_json == {'kind': 'playlist', 'id': playlist, 'start_index': 0}
+    assert launch.value.request.post_data_json == {'kind': 'playlist', 'id': playlist, 'start_index': 0}
+    assert launch.value.ok and launch.value.json()['status'] == 'dispatched'
     page.wait_for_function('window.playbackController.state()?.starting === true')
     assert artist_start.required(store)
     if reload_saved_set:
         page.reload()
         expect(page.get_by_role('heading', name='Your first set is waiting.')).to_be_visible()
-        with page.expect_request(f'{base}/api/music/play') as resume:
+        with page.expect_response(f'{base}/api/music/play') as resume:
             page.get_by_role('button', name='Play my first set', exact=True).click()
-        playback_request = resume.value
-        assert playback_request.post_data_json == {'kind': 'playlist', 'id': playlist, 'start_index': 0}
+        assert resume.value.request.post_data_json == {'kind': 'playlist', 'id': playlist, 'start_index': 0}
+        assert resume.value.ok and resume.value.json()['status'] == 'dispatched'
         page.wait_for_function('window.playbackController.state()?.starting === true')
         assert artist_start.required(store)
     # The extension's verified generated-selection observation is stored in the
@@ -275,9 +276,7 @@ def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_
     ]:
         page.evaluate('(state) => window.dispatchEvent(new CustomEvent("playback-state", {detail: state}))', state)
         expect(page.locator('[data-onboarding-artists]')).to_have_count(1)
-    with page.expect_response(lambda response: response.request == playback_request) as confirmed:
-        remote['confirmed'] = True
-    assert confirmed.value.ok and confirmed.value.json()['status'] == 'playing'
+    remote['confirmed'] = True
     page.evaluate('window.playbackStatus.refresh()')
     expect(page.locator('[data-onboarding-artists]')).to_have_count(0)
     state = page.evaluate('window.playbackController.state()')
@@ -320,7 +319,7 @@ def test_playlist_control_uses_shared_dialog_and_preserves_search(
     assert catalog.added == []
     wake.assert_called()
     assert playlist in store.playlists.repository.mirror_batch()
-    assert store.playlists.reconcile_mirror(playlist, {1: catalog}) == 'confirmed'
+    assert settle_mirror(store.playlists, playlist, {1: catalog}) == 'confirmed'
     assert catalog.added == [('DEST', ['exact-song'])]
     assert [row['videoId'] for row in catalog.get_playlist('DEST')['tracks']] == ['exact-song']
     assert store.playlists.playback_plan(playlist) == {

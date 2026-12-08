@@ -9,7 +9,7 @@ import pytest
 from tests.conftest import FakeClient, _track
 from yt_playlist.core.bridge import Bridge
 from yt_playlist.web.app import create_app
-from yt_playlist.rec import road_trip
+from tests import road_trip_support as road_trip
 from yt_playlist.controllers.road_trip_transitions import RoadTripTransitions
 
 
@@ -55,7 +55,8 @@ def test_global_mutations_keep_the_configured_main_account(store,monkeypatch,ord
         url,data = '/collection/save-album',dict(browse_id='ALBUM')
     else:
         store.discovery.upsert_discovered_track('new|artist','new','New','Artist',None,None,None,None,'radio:seed',1)
-        url,data = '/track/like',dict(video_id='new',on='1')
+        recording = store.tracks.recording_for_source('new')
+        url,data = f'/track/recording/{recording}/rating',dict(status='LIKE')
     with TestClient(create_app(store,lambda:mapping,background_work=False,now_fn=lambda:1),
                     base_url='http://127.0.0.1') as http:
         response = http.post(url,data=data)
@@ -76,10 +77,13 @@ def test_global_mutations_keep_the_configured_main_account(store,monkeypatch,ord
         elif order=='main-missing':
             assert not remote_main.created and not remote_main.rated
             if operation == 'track-like':
-                assert response.status_code == 503 and response.text == ''
-                assert response.headers['HX-Reswap'] == 'none'
-                assert store.tracks.item_rating(main, 'new') is None
+                # Track ratings save locally first and retain pending remote delivery for main.
+                assert response.status_code == 200 and response.json()['status'] == 'LIKE'
+                assert store.tracks.item_rating(main, 'new')['status'] == 'LIKE'
                 assert store.tracks.item_rating(other, 'new') is None
+                pending, = store.choice_capture.file.rows(kind='recording_rating')
+                assert pending['account_id'] == main
+                assert pending['body']['data']['videos'] == ['new']
             else:
                 assert response.status_code == 422
                 result = response.json()
@@ -101,7 +105,8 @@ def test_global_mutations_keep_the_configured_main_account(store,monkeypatch,ord
             assert not store.collection.get_saved_albums(account_id=other)
             assert not store.collection.get_saved_albums(account_id=main)
         else:
-            assert remote_main.rated==[('new','LIKE')]
+            from tests.test_rating_capture import eventually
+            eventually(lambda: remote_main.rated == [('new', 'LIKE')])
             assert store.tracks.item_rating(main, 'new')['status'] == 'LIKE'
             assert store.tracks.item_rating(other, 'new') is None
 

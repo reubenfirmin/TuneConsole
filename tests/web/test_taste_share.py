@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient, seed_catalog_track
-from yt_playlist.core.taste_share import GuestProfile, build_profile, decode_profile, encode_profile
+from yt_playlist.library.taste_share import GuestProfile, build_profile, decode_profile, encode_profile
 from yt_playlist.web.app import create_app
 
 
@@ -410,6 +410,12 @@ def test_guest_open_copy_private_switch_back(store):
         liked = http.post('/share/like', data={'video_id': 'abcdefghijk'})
         assert liked.json()['status'] == 'saved'
         assert ('abcdefghijk', 'LIKE') in recipient.rated
+        from yt_playlist.composition import playback_feedback
+        import time
+        deadline = time.monotonic() + 5
+        while store.playback_feedback.pending() and time.monotonic() < deadline:
+            if not playback_feedback.drain(store):
+                time.sleep(0.01)
         assert http.post('/share/like', data={'video_id': 'abcdefghijk'}).json()['status'] == 'already_present'
         assert http.post('/share/leave').status_code == 200
         assert 'Share your collection' in http.get('/share').text
@@ -493,7 +499,10 @@ def test_guest_copy_preserves_displayed_selection_order_and_playlist_repeats(
         def create_playlist(self, title, description, **options):
             return super().create_playlist(title, description)
 
-    recipient = Recipient()
+    recipient = Recipient(catalog={
+        'abcdefghijk': {'videoId': 'abcdefghijk', 'title': 'First', 'artists': [{'name': 'A'}]},
+        'lmnopqrstuv': {'videoId': 'lmnopqrstuv', 'title': 'Second', 'artists': [{'name': 'B'}]},
+    })
     shared = profile()
     shared['taste']['cooccurrence']['centroids'] = [[0.0, 1.0]]
     shared['playlists'][0]['tracks'].append(shared['playlists'][0]['tracks'][0])
@@ -506,11 +515,13 @@ def test_guest_copy_preserves_displayed_selection_order_and_playlist_repeats(
             'source': source, 'selected': selected, 'target': 'new', 'name': 'From a friend'})
         assert copied.status_code == 200, copied.text
         assert [song['video_id'] for song in copied.json()['tracks']['added']] == expected
-        assert store.playlists.reconcile_mirror(copied.json()['playlist_id'], {account: recipient}) in (
-            'confirmed', 'pending_update')
-        assert recipient.added[-1][1] == expected
-        playlist = store.playlists.get_playlist(copied.json()['playlist_id'])
+        pid = copied.json()['playlist_id']
+        for _ in range(3):
+            if store.playlists.reconcile_mirror(pid, {account: recipient}) == 'confirmed':
+                break
+        playlist = store.playlists.get_playlist(pid)
         assert playlist is not None
+        assert [t['videoId'] for t in recipient.get_playlist(playlist.provider_playlist_id)['tracks']] == expected
         assert [row[1] for row in store.playlists.get_playlist_tracks_with_meta(playlist.id)] == expected
 
 

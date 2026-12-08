@@ -11,7 +11,7 @@ import zipfile
 import numpy as np
 
 from yt_playlist.controllers import vibe_prediction
-from yt_playlist.core import sample_files
+from yt_playlist.repos import sample_files
 from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import metadata_native
 from yt_playlist.rec import (audio_vibe_arc, audio_vibe_runtime, audio_vibe_specialists, home_vibe,

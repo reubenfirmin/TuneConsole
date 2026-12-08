@@ -7,7 +7,7 @@ unresolved historical rows enter bounded opaque output chunks.
 import hashlib
 from dataclasses import replace
 
-from yt_playlist.core import recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import recommendation_content as outputs, recommendation_pools as pools
 from yt_playlist.core import artist_policy
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.core.evidence_ledger import canonical
@@ -274,7 +274,7 @@ def reuse(plan, reused, *, allow_unobserved=False):
         selected = reused.get(output.pool_digest)
         if selected is not None:
             key = canonical(['pool-display', selected.content_digest, output.first_rank]).decode()
-            value = outputs._decode(output.encoded, output.surface, output.chunk_key)['output']
+            value = outputs.decode(output.encoded, output.surface, output.chunk_key)['output']
             output = replace(output, chunk_key=key, encoded=outputs.encode(output.surface, key, value),
                              pool_digest=selected.content_digest)
         if (output.surface, output.chunk_key) not in seen:

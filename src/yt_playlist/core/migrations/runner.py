@@ -101,7 +101,7 @@ def _empty(conn):
 def migrate(conn, *, registry=None, clock=time.time, prepare_change=None):
     from . import regular
     from .registry import MIGRATIONS
-    from ..schema_inspection import reuse_objects, reuse_tables
+    from yt_playlist.repos.schema_inspection import reuse_objects, reuse_tables
     if registry is not None and tuple(registry) != MIGRATIONS:
         raise MigrationError('Historical migration replay has been retired')
     if conn.in_transaction:
@@ -125,7 +125,7 @@ def migrate(conn, *, registry=None, clock=time.time, prepare_change=None):
                     regular.migrate(conn, clock=clock, prepare_change=prepare_change)
                 return False
             conn.rollback()
-            from yt_playlist.repos.sqlite_lifecycle import enable_incremental_auto_vacuum
+            from yt_playlist.core.sqlite_lifecycle import enable_incremental_auto_vacuum
             enable_incremental_auto_vacuum(conn)
             conn.execute('BEGIN IMMEDIATE')
             inspections.refresh()

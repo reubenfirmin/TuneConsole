@@ -7,7 +7,7 @@ old owners can be removed from the installed schema.
 import json
 from itertools import groupby
 
-from yt_playlist.core import metadata_runtime_files
+from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.metadata_file_contract import describe
 from yt_playlist.core.schema_contract import MigrationError
 from yt_playlist.repos import metadata_file_writes, metadata_runtime

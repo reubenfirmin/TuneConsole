@@ -357,7 +357,11 @@ function fpPanel() {
       this._restoreRecovery = event => this.restoreRecovery(event);
       window.addEventListener('app-page-leaving', this._saveRecovery);
       window.addEventListener('app-page-changed', this._restoreRecovery);
-      if (!this.collapsed) this.$nextTick(() => this.show());
+      if (window._pendingMixControlsRecovery) {
+        const saved = window._pendingMixControlsRecovery;
+        window._pendingMixControlsRecovery = null;
+        this.$nextTick(() => this.restoreRecovery({detail: {state: {homeMixControls: saved}}}));
+      } else if (!this.collapsed) this.$nextTick(() => this.show());
     },
     destroy() {
       this._dialogRequest?.abort();
@@ -365,21 +369,27 @@ function fpPanel() {
       window.removeEventListener('app-page-changed', this._restoreRecovery);
     },
     saveRecovery(event) {
-      if (!event.detail?.state) return;
+      if (!event.detail?.state) {
+        window._pendingMixControlsRecovery = null;
+        return;
+      }
       const options = this.$el.querySelector('#home-genre-options');
       if (!options) return;
       const focused = document.activeElement;
-      event.detail.state.homeMixControls = {
+      const saved = {
         options: options.dataset.draft ? options : null,
         search: this.$el.querySelector('#home-genre-search').value,
         open: this.$refs.dialog.open,
         focusId: this.$el.contains(focused) ? focused.id : '',
         focusGenre: options.contains(focused) ? focused.value : null,
       };
+      event.detail.state.homeMixControls = saved;
+      window._pendingMixControlsRecovery = saved;
     },
     async restoreRecovery(event) {
       const state = event.detail?.state?.homeMixControls;
       if (!state) return;
+      window._pendingMixControlsRecovery = null;
       if (!await this.loadDialog()) return;
       // A quiet page reconciliation must not turn an edited draft back into
       // applied choices. Keep its actual inputs, including unchecked choices.

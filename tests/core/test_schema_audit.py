@@ -9,7 +9,7 @@ from yt_playlist.core.migrations import MigrationError, migrate
 from yt_playlist.core.migrations import regular
 from yt_playlist.core.migrations.__main__ import main
 from yt_playlist.core.migrations.audit import audit
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture

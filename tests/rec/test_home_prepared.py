@@ -14,10 +14,11 @@ from tests.onboarding_support import publish_live_mix_inputs
 from tests.test_music_search import wait_for_projection
 from tests.store_fixture_support import (_file_consumer_store, bounded_consumer_schema,
                                          initialize_consumer, reuse_reporting_reader)
-from yt_playlist.core import schema_inspection
+from yt_playlist.repos import schema_inspection
+from yt_playlist.composition import mode_composition
 from yt_playlist.core.activity import Activity
-from yt_playlist.core.store import Store
-from yt_playlist.rec import home_cards, home_prepared, home_themes, mode_inputs, mode_surfaces, taste_analysis
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import home_cards, home_prepared, home_themes, mode_inputs, taste_analysis, mode_inputs as mode_surfaces
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.web.app import create_app
 
@@ -34,11 +35,12 @@ def cached_menu_schema():
 def menu_publication_store(tmp_path, cached_menu_schema, monkeypatch):
     """Private real publication/reopen SQL without unrelated taxonomy input."""
     from yt_playlist.core.db_diagnostics import DiagnosticConnection
+    from yt_playlist.core.db_handles import Connection
 
     # These synchronous publication consumers keep real files, SQLite and
     # transactions. Per-query handle admission/diagnostics are lower owners.
     for operation in ('execute', 'executemany'):
-        monkeypatch.setattr(DiagnosticConnection, operation, getattr(sqlite3.Connection, operation))
+        monkeypatch.setattr(DiagnosticConnection, operation, getattr(Connection, operation))
     database = Store(tmp_path / 'published-home.db')
     with closing(database.conn):
         database.conn.execute('PRAGMA synchronous=OFF')
@@ -56,8 +58,10 @@ def metadata_import(store):
     return store
 
 @pytest.fixture
-def cached_home_http(monkeypatch, home_routes_only):
+def cached_home_http(monkeypatch, home_routes_only, request):
     """Keep actual HTTP rendering without unrelated route/provider setup."""
+    if 'store' in request.fixturenames:
+        request.getfixturevalue('store')
     from fastapi import APIRouter
     from yt_playlist.providers import genres
     from yt_playlist.web.routes import home_artist_start, home_generation, home_growth, home_onboarding, home_tv
@@ -85,7 +89,7 @@ def test_album_budget_deferral_keeps_live_mixes_and_last_good_album_context(
     previous = choice_evidence.issue(store, 'mixes', [{'id': 'previous-mix'}], 990, context={})
     assert choice_evidence.respond(store, previous, 'choice', 991, option_id='previous-mix')
     assert choice_evidence.respond(store, previous, 'start', 992, option_id='previous-mix')
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
     while store.playback_feedback.pending():
         playback_feedback.drain(store)
     albums = {'items': [{'browse_id': 'last-good', 'title': 'Retained album'}],
@@ -141,7 +145,7 @@ def test_explicit_metadata_choice_during_build_allows_captured_candidate_heads_t
     store = metadata_import
     entries = sorted(store.tracks.track_ids_for_videos([f'import-{i}' for i in range(4)]).values())
     assert len(entries) == 4
-    assert mode_surfaces.prepare_bundles(store, 1000)
+    assert mode_composition.prepare_bundles(store, 1000)
     before = {surface: store.recommendations.head(surface)['id'] for surface in ('home', 'fresh')}
     calculate = mode_inputs._calculate_bundles
 
@@ -152,7 +156,7 @@ def test_explicit_metadata_choice_during_build_allows_captured_candidate_heads_t
         return result
 
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', choose_during_calculation)
-    assert mode_surfaces.prepare_bundles(store, 1001) is not None
+    assert mode_composition.prepare_bundles(store, 1001) is not None
     assert {surface: store.recommendations.head(surface)['id'] for surface in ('home', 'fresh')} != before
     assert store.tracks.track_detail('import-0')['genre'] == 'House'
 
@@ -199,9 +203,9 @@ def test_ordinary_home_assembles_from_ranks_without_loading_a_finished_board(
     iid = store.accounts.upsert_account("main", None, True)
     store.settings.set_setting("last_sync_at", "1000")
     store.settings.set_setting("onboard_dismissed", "1")
-    with closing(TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1001,
-                                        background_work=False),
-                            base_url="http://127.0.0.1")) as client:
+    with TestClient(create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1001,
+                               background_work=False),
+                    base_url="http://127.0.0.1") as client:
         response = getattr(client, method)(path)
         assert response.status_code == 200
         if path == '/':
@@ -219,7 +223,6 @@ def test_ordinary_home_assembles_from_ranks_without_loading_a_finished_board(
 
 def test_visible_live_home_without_modes_records_exposures(store, cached_home_http):
     iid = store.accounts.upsert_account("main", None, True)
-    store.modes.replace_modes([], list(range(6)), 1000)
     store.settings.set_setting("last_sync_at", "1000")
     returning_listener(store, 'mixes', now=1000)
     tracks = publish_live_mix_inputs(store)
@@ -235,7 +238,6 @@ def test_visible_live_home_without_modes_records_exposures(store, cached_home_ht
     assert 'id="home-feed"' in response.text
     assert 'data-preparing="false"' in response.text
     assert all(f'"key": "{track["key"]}"' in response.text for track in tracks)
-    assert store.modes.impression_counts() == {}
     wait_for_projection(store.playback_feedback.pending, 0)
     offers = store.rec_ledger.evidence().records('opportunity')
     assert len(offers) == 1 and offers[0]['format'] == 'mixes'

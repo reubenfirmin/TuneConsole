@@ -12,7 +12,7 @@ from tests.conftest import FakeClient
 from tests.home_fixture_support import returning_listener, seed_menu_cards
 from tests.recommendation_support import publish_bundles
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.controllers.pool_preparation import FreshAcquisition
 from yt_playlist.rec import choice_evidence, measurement, mode_inputs, road_trip_candidates, taste_analysis
 from yt_playlist.web.app import create_app
@@ -109,6 +109,7 @@ def quiet_case(store, selected, monkeypatch):
     monkeypatch.setattr(ctx.rec_worker, '_schedule', refresh)
     # Reuse one real application/portal lifetime across polling and retries.
     with http:
+        assert ctx.work.wait(5), 'Startup work did not settle before test'
         try:
             yield case
         finally:

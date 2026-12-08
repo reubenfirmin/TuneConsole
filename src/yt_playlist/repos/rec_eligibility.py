@@ -6,7 +6,7 @@ Candidate ranking and historical basket construction consume these rules explici
 from yt_playlist.repos.base import GENERATED_GROUP, Repo, synchronized, lookup_read
 from yt_playlist.repos.playlist_eligibility import QUARANTINED_PLAYLIST_IDS_SQL
 from yt_playlist.repos.catalog_query import playable_tracks_sql
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def exclude_ids(column, ids, *, connective="AND") -> str:

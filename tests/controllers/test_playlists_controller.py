@@ -136,10 +136,10 @@ def test_unknown_playlist_is_rejected_before_catalog_ingestion(playlists):
 
 
 def test_song_like_projects_only_into_existing_liked_music_membership(playlists):
-    playlists.repository.liked_membership_target.return_value = None
+    playlists.repository.liked_membership_playlist.return_value = None
     playlists.set_song_liked(3, 'video', True)
-    playlists.repository.set_liked_membership.assert_not_called()
-    playlists.repository.liked_membership_target.return_value = 4
+    playlists.repository.set_liked_memberships.assert_not_called()
+    playlists.repository.liked_membership_playlist.return_value = 4
     playlists.set_song_liked(3, 'video', True)
-    playlists.repository.liked_membership_target.assert_called_with(3, 'LM', 'video')
-    playlists.repository.set_liked_membership.assert_called_once_with(4, 'video', True)
+    playlists.repository.liked_membership_playlist.assert_called_with(3, 'LM')
+    playlists.repository.set_liked_memberships.assert_called_once_with(4, {'video': True}, require_library=True)

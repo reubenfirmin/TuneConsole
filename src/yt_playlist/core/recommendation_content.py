@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 from . import fao
+from .bounded_json import decode_json
 from .document_paths import record_id, record_path
 from .evidence_ledger import canonical
 
@@ -14,13 +15,10 @@ FILE_KIND = 'recommendation-output'
 FILE_IDENTITY = "json_extract(owner_id,'$[0]')"
 
 
-def decode_json(raw):
-    def invalid(value):
-        raise ValueError('Non-finite number in prepared output')
-    def number(value):
-        parsed = float(value)
-        return parsed if math.isfinite(parsed) else invalid(value)
-    return json.loads(raw, parse_float=number, parse_constant=invalid)
+def finite(value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError('Expected a finite numeric timestamp')
+    return value
 
 
 def encode(surface, chunk_key, value):

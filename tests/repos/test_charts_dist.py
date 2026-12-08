@@ -93,7 +93,8 @@ def test_listen_distribution_album(store):
 
 def test_listen_distribution_playlist_counts_own_sessions(store):
     from types import SimpleNamespace
-    from yt_playlist.library import player_events
+    from tests import player_event_support as player_events
+    from yt_playlist.composition.playback_feedback import drain
 
     _seed(store)
     # Membership history and playback outside a playlist do not count.
@@ -105,6 +106,8 @@ def test_listen_distribution_playlist_counts_own_sessions(store):
         assert player_events.handle_player_event(SimpleNamespace(store=store), {
             'kind': 'state', 'state': 'playing', 'videoId': video,
             'playlist': playlist, 'position': 12}, at)
+    while drain(store):
+        pass
     labels = store.charts.playlist_labels()
     assert {labels[k]: v for k, v in store.charts.listen_distribution("playlist").items()} == {
         "Mix": 1, "Chill": 1}

@@ -318,13 +318,6 @@ def projection_features(store, artist_counts):
     return features
 
 
-def artist_neighbors(store, artist, topn=12, exclude=None):
-    """Compatibility view of the shared ranking with public artist keys."""
-    ranked = ranked_artist_neighbors(store, [artist], exclude=exclude or (), topn=topn)
-    public = store.artists.public_keys(neighbor.key for neighbor in ranked)
-    return [(public[neighbor.key], neighbor.score) for neighbor in ranked]
-
-
 def related_artist_scores(store, seed_artists, topn=12, exclude_owned=True, *, youtube=()):
     """Canonical artist keys mapped to blended scores, in descending rank order.
 

@@ -5,7 +5,7 @@ import random
 
 from yt_playlist.core.activity import check_stopping
 from yt_playlist.util.version_policy import VersionSelection
-from yt_playlist.rec import artist_variety, group_fallback, group_learning, group_viz, home_vibe, mode_surfaces, rec_params
+from yt_playlist.rec import artist_variety, group_fallback, group_learning, group_viz, home_vibe, mode_rules, mode_selection, rec_params
 from yt_playlist.repos import live_group_queries
 
 
@@ -35,7 +35,7 @@ def _flat_inputs(store, now, head, vibe_rank, preparation):
                         'group_choice_policy': group_learning.POLICY,
                         'group_choice_parameters': group_learning.choice_bandit.parameters(store)},
             'by_version': {group['group_id']: group for group in head['groups']},
-            'meta': mode_surfaces.bundle_metadata(store, generation=generation),
+            'meta': mode_rules.bundle_metadata(store, generation=generation),
             'vibe_rank': vibe_rank}
 
 
@@ -134,7 +134,7 @@ def _assemble(store, epoch, data, include, avoid, selected, mix_candidates, vers
                     fallback[version] = []
             return fallback[version]
 
-        def choose(minimum=mode_surfaces.PROTO_SIZE):
+        def choose(minimum=mode_selection.PROTO_SIZE):
             return _choose_group(data, used, rng, choose_tracks, neighbors,
                 minimum=minimum,
                 affinity=(lambda track: selected.affinities[track['key']]) if selected.preset else None)
@@ -167,9 +167,9 @@ def _assemble(store, epoch, data, include, avoid, selected, mix_candidates, vers
         group = by_version[version]
         # Rotate through a bounded ranked head rather than replaying the same
         # twelve tracks each time this region returns.
-        start = (epoch * 3) % max(1, min(len(items), mode_surfaces.PROTO_SIZE * 2))
+        start = (epoch * 3) % max(1, min(len(items), mode_selection.PROTO_SIZE * 2))
         rotated = items[start:] + items[:start]
-        size = mode_surfaces.PROTO_SIZE
+        size = mode_selection.PROTO_SIZE
         items = list(islice(rotated, size))
         if not selected.preset:
             if lane_batch is not None and groups is not None:
@@ -177,8 +177,8 @@ def _assemble(store, epoch, data, include, avoid, selected, mix_candidates, vers
             selected.default_affinity(items)
             if mix_candidates is None:
                 selected.reader.recommendations.explain_candidates(selected.source(lane), items)
-        cards.append({'lane': lane, 'label': mode_surfaces._CARD_LABELS.get(lane,
-                         mode_surfaces._BAND_LABELS[epoch % 3]),
+        cards.append({'lane': lane, 'label': mode_rules._CARD_LABELS.get(lane,
+                         mode_rules._BAND_LABELS[epoch % 3]),
                       'mode_id': None, 'ranker': 'musical-group', 'tracks': items,
                       'group_id': group['group_id'],
                       'group_name': group['name'],
@@ -203,7 +203,7 @@ def _assemble(store, epoch, data, include, avoid, selected, mix_candidates, vers
 
 def _group_tracks(version, groups, data, artist_cap, album_cap, *, neighbors, version_policy=None, order=None):
     """Exhaust artist variety along musical connections before relaxing caps."""
-    size = mode_surfaces.PROTO_SIZE
+    size = mode_selection.PROTO_SIZE
     selection = artist_variety.Selection(artist_cap, album_cap, limit=size * 3,
         minimum=size, unique_edits=order is not None, version_policy=version_policy)
     group = data['by_version'][version]
@@ -220,7 +220,7 @@ def _group_tracks(version, groups, data, artist_cap, album_cap, *, neighbors, ve
 
 
 def _vibe_weight(items, affinity):
-    scores = [fit for track in items[:mode_surfaces.PROTO_SIZE] if (fit := affinity(track)) is not None]
+    scores = [fit for track in items[:mode_selection.PROTO_SIZE] if (fit := affinity(track)) is not None]
     # Keep similar groups available for rotation. Missing scores add no evidence.
     return math.exp(sum(scores) / len(scores)) if scores else 1
 

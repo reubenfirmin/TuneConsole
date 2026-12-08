@@ -4,17 +4,28 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import threading
 from threading import RLock
 import time
 
-from . import fao
+from . import fao, file_paths
 from .activity import check_cancellable_work
+from .db_context import release_request_read, sql_only_request_read
 from .evidence_ledger import _mkdir, canonical
 
 _CURSORS = OrderedDict()
 _LOCK = RLock()
+_ACTIVE_COLLECTORS = threading.local()
 ORPHAN_GRACE_SECONDS = 15 * 60
 PENDING_STAGE_GRACE_SECONDS = 3600
+
+
+def _active_collectors():
+    roots = getattr(_ACTIVE_COLLECTORS, 'roots', None)
+    if roots is None:
+        roots = set()
+        _ACTIVE_COLLECTORS.roots = roots
+    return roots
 
 
 @contextmanager
@@ -28,6 +39,10 @@ def retained_reader(root):
     # Acquire even for an empty owner: its first publication and collection
     # must not race a reader that already pinned an absent-directory snapshot.
     _mkdir(root)
+    resolved = root.resolve()
+    if resolved in _active_collectors():
+        raise RuntimeError(
+            f'Cannot acquire retained_reader for {resolved} while holding collector lock on the same thread')
     with (root / '.readers.lock').open('a+b') as lock:
         while True:
             check_cancellable_work()
@@ -68,20 +83,38 @@ def collector(root):
     """A collector cannot invalidate a file referenced by an older SQL view."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
+    # Drop any ambient RequestRead held by this thread before trying the
+    # exclusive collector lease so our own shared leases neither starve
+    # collection nor self-deadlock on subsequent SQL ownership checks.
+    release_request_read()
+    resolved = root.resolve()
+    active = _active_collectors()
     with (root / '.readers.lock').open('a+b') as stream:
         unlock = fao._try_file_lock(stream, exclusive=True)
+        if unlock is None:
+            yield False
+            return
+        already = resolved in active
+        active.add(resolved)
         try:
-            yield unlock is not None
+            with sql_only_request_read():
+                yield True
         finally:
-            if unlock is not None:
-                unlock()
+            if not already:
+                active.discard(resolved)
+            unlock()
 
 
 class Cursor:
     def __init__(self, root, name, valid_shard, prefixes):
         self.root, self.valid_shard, self.prefixes = root, valid_shard, prefixes
         self.checkpoint = root / name
-        saved = json.loads(fao.read(self.checkpoint).bytes) if self.checkpoint.exists() else {}
+        try:
+            saved = json.loads(fao.read(self.checkpoint).bytes) if self.checkpoint.exists() else {}
+        except (FileNotFoundError, fao.CorruptFile, json.JSONDecodeError):
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
         self.shard, self.after = saved.get('shard'), saved.get('after_shard', '')
         self.prefix = saved.get('prefix', 0)
         if type(self.prefix) is not int or not 0 <= self.prefix < len(prefixes):
@@ -152,28 +185,41 @@ def collection(conn, root, *, name, valid_shard, prefixes=('',)):
     cacheable = hasattr(conn, '_close_callbacks')
     evicted = None
     if cacheable:
+        key = conn, root, name, prefixes
         with _LOCK:
-            key = conn, root, name, prefixes
             entry = _CURSORS.pop(key, None)
-            if entry is None:
-                cursor = Cursor(root, name, valid_shard, prefixes)
-                cursor_lock = RLock()
-                entry = (cursor, cursor_lock)
-                if len(_CURSORS) == 8:
-                    evicted = _CURSORS.popitem(last=False)[1]
-                def release():
-                    with _LOCK:
-                        if _CURSORS.get(key) is entry:
-                            del _CURSORS[key]
-                    with cursor_lock:
-                        cursor.close()
-                conn._close_callbacks.append(release)
-            else:
-                cursor, cursor_lock = entry
-            _CURSORS[key] = entry
+            if entry is not None:
+                _CURSORS[key] = entry
+        if entry is None:
+            # Read checkpoint metadata outside the module lock so concurrent
+            # collectors never wait on filesystem I/O.
+            new_cursor = Cursor(root, name, valid_shard, prefixes)
+            new_lock = RLock()
+            with _LOCK:
+                entry = _CURSORS.pop(key, None)
+                if entry is None:
+                    def release():
+                        with _LOCK:
+                            if _CURSORS.get(key) is entry:
+                                del _CURSORS[key]
+                        with new_lock:
+                            new_cursor.close()
+                    entry = (new_cursor, new_lock, conn, release)
+                    if len(_CURSORS) == 8:
+                        evicted = _CURSORS.popitem(last=False)[1]
+                    conn._close_callbacks.append(release)
+                else:
+                    new_cursor.close()
+                _CURSORS[key] = entry
+        cursor, cursor_lock = entry[0], entry[1]
         if evicted is not None:
-            with evicted[1]:
-                evicted[0].close()
+            evicted_cursor, evicted_lock, evicted_conn, evicted_release = evicted
+            try:
+                evicted_conn._close_callbacks.remove(evicted_release)
+            except (AttributeError, ValueError):
+                pass
+            with evicted_lock:
+                evicted_cursor.close()
         with cursor_lock:
             yield cursor
     else:
@@ -182,3 +228,66 @@ def collection(conn, root, *, name, valid_shard, prefixes=('',)):
             yield cursor
         finally:
             cursor.close()
+
+
+def step_cursor(work, limit, classify, *, state=None):
+    """Advance a collection cursor up to `limit` steps, yielding non-None `classify(path)` items."""
+    work.finished = False
+    for _ in range(limit):
+        path = work.next()
+        if work.finished:
+            return
+        if path is None:
+            continue
+        item = classify(path)
+        if item is not None:
+            yield item
+    if state is not None and not work.finished:
+        state['more'] = True
+
+
+def read_aged_info(path, before, *, max_bytes=fao.MAX_BYTES):
+    """Return verified file info when `path` has not been modified since `before`, else None."""
+    try:
+        if path.stat().st_mtime > before:
+            return None
+        info = fao.read(path, max_bytes=max_bytes).info
+    except (FileNotFoundError, fao.FileChanged, fao.CorruptFile):
+        return None
+    return info if info.mtime_ns / 1e9 <= before else None
+
+
+def classify_sharded_record(root, path, *, before, max_bytes, suffix, record_id):
+    """Classify a `kind/by-id/<shard>/<id><suffix>` or `kind/<shard>/<sha256><suffix>` file."""
+    identity = record_id(path)
+    parts = path.relative_to(root).parts
+    if identity is not None:
+        reference = identity
+    elif (len(parts) == 3 and path.suffix == suffix
+            and file_paths.is_shard_dir(path.parent.name)
+            and file_paths.is_hex_id(path.stem, 64)
+            and path.stem[:2] == path.parent.name):
+        reference = bytes.fromhex(path.stem)
+    else:
+        return None
+    info = read_aged_info(path, before, max_bytes=max_bytes)
+    return (parts[0], reference, path, info) if info is not None else None
+
+
+@contextmanager
+def scan_garbage(owner, root, *, name, valid_shard, prefixes=('',), limit=256, classify,
+                 state=None, budget_error='Collection budget must be 1 to 512'):
+    """Acquire the exclusive collector lease and yield bounded classified candidates."""
+    if type(limit) is not int or not 1 <= limit <= 512:
+        raise ValueError(budget_error)
+    with collector(root) as admitted:
+        if not admitted:
+            if state is not None:
+                state['blocked'] = True
+            yield iter(())
+            return
+        with collection(owner, root, name=name, valid_shard=valid_shard, prefixes=prefixes) as work:
+            try:
+                yield step_cursor(work, limit, classify, state=state)
+            finally:
+                work.save()

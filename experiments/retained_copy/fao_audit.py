@@ -16,8 +16,14 @@ CALL_IDENTIFIER = re.compile(
 # another raw file operation elsewhere requires an explicit inventory decision.
 BOUNDARIES = {
  'native SQLite custody': {
-  'core/repair.py': ('_publish_backup',),
+  'repos/repair.py': ('_publish_backup',),
   'core/playback_inbox_upgrade.py': ('_retire',),
+  'core/migrations/repair_compaction_file_paths.py': ('_copy_if_present',),
+ },
+ 'retired storage or lock cleanup': {
+  'controllers/managed_file_retention.py': ('ManagedFileRetention._prune_retired',),
+  'controllers/undo_retention.py': ('_try_unlink_lock', 'UndoRetention.maintain'),
+  'repos/managed_file_candidates.py': ('prune_retired_tree', 'prune_retired_tree._sweep'),
  },
  'TOML configuration or credentials': {
   'core/config_files.py': ('ConfigFiles.read', 'ConfigFiles.stage',
@@ -29,11 +35,13 @@ BOUNDARIES = {
   'rec/audio_vibe_runtime.py': ('configured',),
  },
  'SQL/code definition, never runtime JSON': {
-  # Bundled schema sources never open account-owned runtime assets.
+  # Bundled schema and static package data sources never open account-owned runtime assets.
   'core/destination_schema.py': ('definition', 'release_definition'),
   'core/sqlite_workspaces.py': ('image',),
   'core/migrations/schema_definition.py': ('_read_statements',),
   'rec/acousticbrainz_vibes.py': ('bundled',),
+  'util/genre_catalog.py': ('family_labels', 'catalog', '_parents'),
+  'util/genre_family_data.py': ('load',),
  },
  'lock or fixed coordination counter': {
   'core/evidence_ledger.py': ('EvidenceLedger._budget','EvidenceLedger.generation',
@@ -45,7 +53,7 @@ BOUNDARIES = {
                                'PendingLifetimes.claim'),
  },
  'temporary SQLite workspace or human report': {
-  'library/application_lifecycle.py': ('ApplicationLifecycle.attach',),
+  'composition/application_lifecycle.py': ('ApplicationLifecycle.attach',),
   'core/sqlite_workspaces.py': ('open_workspace',),
  },
  'repository-owned SQL reader lifetime, no raw file body': {
@@ -53,17 +61,18 @@ BOUNDARIES = {
   'rec/stored_groups.py': ('selection_reader', 'Selection.tracks'),
  },
  'external network, zip, package metadata, OS or developer log': {
-  'core/command_log.py': ('CommandLog.append', 'CommandLog.page', 'CommandLog.recent_like_run'),
-  'core/worker_ledger.py': ('WorkerLedger.append', 'WorkerLedger.records'),
+  'core/command_log.py': ('CommandLog._compact', 'CommandLog.append', 'CommandLog.page', 'CommandLog.recent_like_run'),
+  'core/worker_ledger.py': ('WorkerLedger._prune_locked', 'WorkerLedger._read', 'WorkerLedger.append', 'WorkerLedger.records'),
   # These open a member of an imported ZIP, bounded downloaded audio, or a
   # registered user file. None is an application-owned persisted body.
-  'core/taste_share.py': ('decode_profile',),
-  'core/updatecheck.py': ('_is_editable_install',),
+  'composition/updatecheck.py': ('_is_editable_install',),
+  'controllers/spotify_library.py': ('load_spotify_library',),
   'core/work_diagnostics.py': ('CpuDiagnostics._native_cpu',),
   'egress.py': ('EgressGuard.recent',),
   'library/local_music.py': ('open_registered_audio',),
   'library/local_audio_files.py': ('open_registered_audio',),
   'library/spotify_data.py': ('_load',), 'library/takeout.py': ('maybe_unzip','_unzip_html_member'),
+  'library/taste_share.py': ('decode_profile',),
   'rec/tv_visual.py': ('_read_image',),
   'web/app.py': ('create_app.lifespan',),
  },

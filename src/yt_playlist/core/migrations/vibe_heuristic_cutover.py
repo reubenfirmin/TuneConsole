@@ -19,7 +19,8 @@ def install(conn, _context):
                      'UPDATE rec_vibe_pending SET accuracy_revision=accuracy_revision+1 WHERE position=0; END')
     # Fit outcomes are worker checkpoints for the retired model. Old heads
     # remain readable so historical prediction receipts keep their evidence.
-    conn.execute('UPDATE vibe_definitions SET joint_outcome=NULL WHERE joint_outcome IS NOT NULL')
+    if 'joint_outcome' in {row[1] for row in conn.execute('PRAGMA table_info(vibe_definitions)')}:
+        conn.execute('UPDATE vibe_definitions SET joint_outcome=NULL WHERE joint_outcome IS NOT NULL')
     # The old estimator scheduled exact artist/genre cohort fanout. The v2
     # artist dispatcher and full sweep supersede those queued pages.
     conn.execute("DELETE FROM rec_vibe_pending WHERE substr(group_key,1,1)='['")

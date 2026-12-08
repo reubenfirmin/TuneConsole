@@ -2,14 +2,14 @@
 import json
 from contextlib import contextmanager
 
-from yt_playlist.core.content_preparation_state import EVIDENCE_REVISION
+from yt_playlist.repos.content_preparation_state import EVIDENCE_REVISION
 from yt_playlist.repos import listening_writes as listening
 from yt_playlist.repos import rating_actions
 from yt_playlist.repos import catalog_keys, listening_repair, worker_settings
 from yt_playlist.repos import listening_views, recommendation_invalidation
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 _PLAY_QUEUE = (
@@ -501,6 +501,15 @@ class HistoryRepo(Repo):
         later, next_at = self.conn.execute(
             'SELECT COUNT(*),MIN(played_at) FROM play_events WHERE played_at>?', (through,)).fetchone()
         return total, total - later, next_at
+
+    @snapshot_read
+    def taste_play_signature(self, through):
+        """Detect historical play inserts, date edits, or deletions within the replay cutoff."""
+        row = self.conn.execute(
+            'SELECT COUNT(*),COALESCE(MAX(id),0),COALESCE(SUM(id),0),'
+            'COALESCE(SUM(CAST(played_at AS INTEGER)),0) FROM play_events WHERE played_at<=?',
+            (through,)).fetchone()
+        return tuple(row)
 
     @snapshot_read
     def next_taste_like(self, after):

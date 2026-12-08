@@ -187,7 +187,8 @@ def test_copy_into_requires_a_destination(store):
     c = _client(store, lambda: {iid: FakeClient()})
 
     r = c.post("/playlists/copy-into", data={"ids": str(a), "target": ""})
-    assert r.status_code == 422 and "destination" in r.text.lower()  # toast, not a refresh
+    assert r.status_code == 422 and r.json() == {"validation": "playlist_destination_required"}
+    assert r.headers.get("hx-reswap") == "none" and "#toasts" not in r.text
 
 
 def test_copy_into_rejects_system_target(store, monkeypatch, tmp_path):
@@ -199,7 +200,8 @@ def test_copy_into_rejects_system_target(store, monkeypatch, tmp_path):
     c = _client(store, lambda: {iid: FakeClient()})
 
     r = c.post("/playlists/copy-into", data={"ids": str(src), "target": str(lm)})
-    assert r.status_code == 422 and "regular playlist" in r.text.lower()
+    assert r.status_code == 422 and r.json() == {"validation": "playlist_regular_required"}
+    assert r.headers.get("hx-reswap") == "none" and "#toasts" not in r.text
 
 
 def test_copy_into_cross_account_target_preserves_local_copy(store, monkeypatch, tmp_path):

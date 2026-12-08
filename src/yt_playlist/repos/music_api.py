@@ -1,17 +1,9 @@
 """Scoped, structured reads for local music clients; no provider calls."""
-from yt_playlist.core.music_api_contract import Vibe
+from yt_playlist.core.music_api_contract import AUDIO, METRICS, Vibe
 from yt_playlist.repos.base import Repo, snapshot_read
 from yt_playlist.repos import recording_library
 from yt_playlist.repos.playlist_entry_rules import resolved_recording_id_sql
-from typing import get_args
-from yt_playlist.repos.sql import in_placeholders
-
-AUDIO = {'bpm': 'bpm', 'danceability': 'danceability', 'loudness': 'loudness',
-         'dynamic_complexity': 'dynamic_complexity', 'instrumental': 'instrumental',
-         'mood_happy': 'mood_happy', 'mood_sad': 'mood_sad',
-         'mood_relaxed': 'mood_relaxed', 'mood_acoustic': 'mood_acoustic'}
-METRICS = {*AUDIO, *('vibe.' + v for v in get_args(Vibe)),
-           *('prediction.' + v for v in get_args(Vibe))}
+from yt_playlist.core.sql import in_placeholders
 
 
 def _scope(scope):

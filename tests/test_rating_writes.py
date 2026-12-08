@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
 from tests.test_rating_capture import eventually
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.library import ratings
 from yt_playlist.library.ops import PlaylistOps
 from yt_playlist.web.app import create_app
@@ -167,7 +167,7 @@ def test_rating_http_boundary_keeps_diagnostics_in_logs_and_reports_confirmation
             raise ValueError(diagnostic)
         monkeypatch.setattr(remote, 'rate_song', fail)
 
-    async def control(frame, timeout=10):
+    async def control(frame):
         commands.append(frame)
         raise ValueError(diagnostic)
 
@@ -176,7 +176,6 @@ def test_rating_http_boundary_keeps_diagnostics_in_logs_and_reports_confirmation
         bridge = app.state.ctx.bridge
         bridge._send = control
         bridge.now_playing = {'video_id': 'song'}
-        bridge.request_control = control
         bridge._loop = client.portal.call(asyncio.get_running_loop)
         response = client.post('/now-playing/rate', json={
             'videoId': 'song', 'action': 'like', 'likeStatus': 'LIKE'})
@@ -199,17 +198,15 @@ def test_held_native_control_cannot_block_http_or_newer_local_intent(store):
     with TestClient(app, base_url='http://localhost') as client:
         release = client.portal.call(asyncio.Event)
 
-        async def control(payload, timeout):
+        async def control(payload):
             native.append(payload)
             if payload['likeStatus'] == 'LIKE':
                 entered.set()
                 await release.wait()
-            return 200, '{"ok":true}'
 
         bridge = app.state.ctx.bridge
         bridge._send = control
         bridge.now_playing = {'video_id': 'song'}
-        bridge.request_control = control
         bridge._loop = client.portal.call(asyncio.get_running_loop)
         payload = {'action': 'like', 'videoId': 'song', 'likeStatus': 'LIKE'}
         try:
@@ -219,7 +216,7 @@ def test_held_native_control_cannot_block_http_or_newer_local_intent(store):
             assert client.post('/now-playing/rate', json={**payload, 'likeStatus': 'INDIFFERENT'}).json() == {
                 'ok': True, 'recording_id': None, 'status': 'INDIFFERENT'}
             eventually(lambda: (store.tracks.item_rating(owner, 'song') or {}).get('status') == 'INDIFFERENT')
-            assert remote.rated == [('song', 'LIKE')]
+            eventually(lambda: remote.rated == [('song', 'LIKE'), ('song', 'INDIFFERENT')])
         finally:
             client.portal.call(release.set)
         eventually(lambda: [p['likeStatus'] for p in native] == ['LIKE', 'INDIFFERENT'])

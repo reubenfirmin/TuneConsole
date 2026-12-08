@@ -45,7 +45,7 @@ def published_generation(conn):
 
 
 def mood_event_count(conn):
-    return conn.execute('SELECT count(*) FROM mood_events').fetchone()[0]
+    return conn.execute("SELECT count(*) FROM player_events WHERE kind='recommendation_sound'").fetchone()[0]
 
 
 def comparison_settings(conn, keys):

@@ -5,12 +5,11 @@ The retired Bayesian estimator is not loaded or run by this archive reader.
 import hashlib
 import json
 import math
-import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import fao, file_collection
+from . import fao, file_collection, file_paths
 from .evidence_ledger import canonical
 from .vibe_accuracy_files import VibeAccuracyFiles
 
@@ -19,7 +18,6 @@ FILE_KIND = 'vibe-model'
 HEAD_PREFIX = 'rec_vibe_joint_head_'
 STATE_PREFIX = 'rec_vibe_joint_state_'
 REVISION = 'rec_vibe_joint_revision'
-_DIGEST = re.compile(r'[0-9a-f]{64}\Z')
 
 
 class VibeModelFiles:
@@ -53,7 +51,7 @@ class VibeModelFiles:
                 yield None
                 return
             with file_collection.collection(self.root, self.root, name='.collection.json',
-                    valid_shard=lambda name: bool(re.fullmatch('[0-9a-f]{2}', name)),
+                    valid_shard=file_paths.is_shard_dir,
                     prefixes=('', 'by-id')) as work:
                 yield ModelCollection(self.root, work)
 
@@ -77,21 +75,17 @@ class ModelCollection:
         self.root, self.cursor = root, cursor
 
     def generations(self, limit, *, state=None):
-        self.cursor.finished = False
-        for _ in range(limit):
-            path = self.cursor.next()
-            if self.cursor.finished:
-                return
-            if path is not None and path.stem.isdecimal():
+        def classify(path):
+            if path.stem.isdecimal():
                 identity = int(path.stem)
                 if identity > 0 and path.relative_to(self.root) == relative(identity):
-                    yield identity
-                continue
-            if (path is not None and path.suffix == '.json' and _DIGEST.fullmatch(path.stem)
+                    return identity
+                return None
+            if (path.suffix == '.json' and file_paths.is_hex_id(path.stem, 64)
                     and path.relative_to(self.root) == relative(path.stem)):
-                yield path.stem
-        if state is not None and not self.cursor.finished:
-            state['more'] = True
+                return path.stem
+            return None
+        yield from file_collection.step_cursor(self.cursor, limit, classify, state=state)
 
     def created_at(self, generation):
         return fao.read(self.root / relative(generation)).info.mtime_ns / 1e9
@@ -106,10 +100,9 @@ class ModelCollection:
 
 def relative(generation):
     if type(generation) is int and generation > 0:
-        return Path('by-id', f'{generation % 256:02x}', f'{generation}.json')
-    if not isinstance(generation, str) or not _DIGEST.fullmatch(generation):
-        raise ValueError('Invalid shared vibe generation identity')
-    return Path(generation[:2], generation + '.json')
+        return file_paths.sharded_id_path(generation, error='Invalid shared vibe generation identity')
+    return file_paths.sharded_id_path(
+        generation, prefix=(), hex_length=64, error='Invalid shared vibe generation identity')
 
 
 def encode(value):

@@ -1,7 +1,8 @@
 """Controlled current recommendation publications, without retired cache writes."""
 from dataclasses import replace
 
-from yt_playlist.core import recommendation_outputs as outputs, recommendation_pools as pools
+from yt_playlist.core import recommendation_pools as pools
+from yt_playlist.repos import recommendation_outputs as outputs
 from yt_playlist.repos.track_sources import save_to_library
 from yt_playlist.repos import recommendation_publication as publication
 
@@ -44,15 +45,16 @@ def plan(store, key, *, count=2, value=None):
 
 
 def stage(store, prepared):
-    build = store.recommendations.claim(prepared)
-    store.recommendations.stage(prepared, build)
-    return build
+    with store.recommendations.build(prepared) as build:
+        store.recommendations.stage(prepared, build)
+        return build
 
 
 def publish(store, prepared):
-    build = stage(store, prepared)
-    store.recommendations.publish(build, 11)
-    return build
+    with store.recommendations.build(prepared) as build:
+        store.recommendations.stage(prepared, build)
+        store.recommendations.publish(prepared, build, 11)
+        return build
 
 
 def prepared_output(index):

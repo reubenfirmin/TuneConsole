@@ -39,48 +39,50 @@ def encode_seeds(conn, keys):
 
 
 def record(conn, keys, direction, now, *, cap=None, prune_before=None):
-    event_id = conn.execute('INSERT INTO mood_events(created_at,direction,seeds) VALUES (?,?,?)',
-                            (now, int(direction), encode_seeds(conn, keys))).lastrowid
+    event_id = conn.execute(
+        'INSERT INTO player_events(kind,at,feedback_direction,payload) VALUES (?,?,?,?)',
+        (PLAYER_EVENT, now, int(direction), encode_seeds(conn, keys)),
+    ).lastrowid
     if prune_before is not None:
-        conn.execute('DELETE FROM mood_events WHERE created_at<?', (prune_before,))
+        conn.execute('DELETE FROM player_events WHERE kind=? AND at<?', (PLAYER_EVENT, prune_before))
     if cap is not None:
-        conn.execute('DELETE FROM mood_events WHERE id NOT IN '
-                     '(SELECT id FROM mood_events ORDER BY created_at DESC,id DESC LIMIT ?)', (cap,))
+        conn.execute(
+            'DELETE FROM player_events WHERE kind=? AND id NOT IN '
+            '(SELECT id FROM player_events WHERE kind=? ORDER BY at DESC,id DESC LIMIT ?)',
+            (PLAYER_EVENT, PLAYER_EVENT, cap),
+        )
     return event_id
 
 
 def recent(conn, limit):
     events = {}
-    for event, captured, created_at, direction, key in conn.execute('''WITH legacy AS (
-            SELECT id,created_at,direction,seeds FROM mood_events ORDER BY created_at DESC,id DESC LIMIT ?),
-        captured AS (
+    for event, created_at, direction, key in conn.execute('''WITH recent AS (
             SELECT id,at AS created_at,feedback_direction AS direction,payload AS seeds
-            FROM player_events WHERE kind=? ORDER BY at DESC,id DESC LIMIT ?),
-        recent AS (
-            SELECT id,0 AS captured,created_at,direction,seeds FROM legacy
-            UNION ALL SELECT id,1,created_at,direction,seeds FROM captured
-            ORDER BY created_at DESC,captured DESC,id DESC LIMIT ?)
-        SELECT e.id,e.captured,e.created_at,e.direction,
+            FROM player_events WHERE kind=? ORDER BY at DESC,id DESC LIMIT ?)
+        SELECT e.id,e.created_at,e.direction,
                coalesce(target.identity_key,r.identity_key,s.value->>'unresolved_key')
         FROM recent e LEFT JOIN json_each(e.seeds) s
         LEFT JOIN recordings r ON r.id=s.value->>'recording_id'
         LEFT JOIN recordings target ON target.id=r.redirect_recording_id
-        ORDER BY e.created_at DESC,e.captured DESC,e.id DESC,s.key''', (limit, PLAYER_EVENT, limit, limit)):
-        _, _, keys = events.setdefault((captured, event), (created_at, direction, []))
+        ORDER BY e.created_at DESC,e.id DESC,s.key''', (PLAYER_EVENT, limit)):
+        _, _, keys = events.setdefault(event, (created_at, direction, []))
         if key is not None:
             keys.append(key)
     return list(events.values())
 
 
 def _replace(conn, field, previous, recording, key, reason):
-    events = conn.execute('SELECT e.id,e.seeds FROM mood_events e WHERE EXISTS('
-        'SELECT 1 FROM json_each(e.seeds) s WHERE s.value->>?=?)', (field, previous)).fetchall()
+    events = conn.execute(
+        'SELECT e.id,e.payload FROM player_events e WHERE e.kind=? AND EXISTS('
+        'SELECT 1 FROM json_each(e.payload) s WHERE s.value->>?=?)',
+        (PLAYER_EVENT, field, previous),
+    ).fetchall()
     for event, encoded in events:
         seeds = json.loads(encoded)
         changed = [_seed(seed['position'], recording, key, reason) if seed[field] == previous else seed
                    for seed in seeds]
         if changed != seeds:
-            conn.execute('UPDATE mood_events SET seeds=? WHERE id=?', (json.dumps(_unique(changed)), event))
+            conn.execute('UPDATE player_events SET payload=? WHERE id=?', (json.dumps(_unique(changed)), event))
 
 
 def resolve_key(conn, key, recording, reason):

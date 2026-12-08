@@ -374,6 +374,9 @@ gh api 'https://uploads.github.com/user-attachments/assets?name=SCREENSHOT.png&c
 These instructions apply to the agent assigned the review role. Implementing
 agents hand their work to the reviewer for independent acceptance.
 
+- Run the review agent (and any auxiliary review workers) on Claude models to
+  balance model load with implementing agents.
+
 ## Test library maintenance
 
 - The review agent owns baseline freshness. Before using the actual library for

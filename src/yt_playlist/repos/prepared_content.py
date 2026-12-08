@@ -5,10 +5,10 @@ from yt_playlist.core.db_revisions import column_group_reads, keyed_reads, setti
 from yt_playlist.repos import embedding_file_references, prepared_inputs
 from yt_playlist.repos import content_work
 from yt_playlist.repos.catalog_query import library_recordings_sql
-from yt_playlist.core.content_preparation_state import CONTENT_REVISION, EVIDENCE_REVISION
+from yt_playlist.repos.content_preparation_state import CONTENT_REVISION, EVIDENCE_REVISION
 from yt_playlist.repos.worker_settings import numbers, save
 from yt_playlist.repos.base import Repo, synchronized
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 class PreparedContentRepo(Repo):

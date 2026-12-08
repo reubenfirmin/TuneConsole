@@ -12,55 +12,84 @@ const tuneConsole = (() => {
     revision: TC_CONFIG.sensorRevision, receiverRevision: TC_CONFIG.receiverRevision, warn,
     send: frame => transport.send(frame), suppressBeforeUnload: tabs.suppressBeforeUnload});
   const playback = createPlayback({origin: TC_CONFIG.musicOrigin, appOrigin: TC_CONFIG.appOrigin,
-    musicTabs: tabs, sensors, send: frame => { audioCollection.observe(frame); return transport.send(frame); }, warn});
+    musicTabs: tabs, sensors, send: frame => { audioCollection.observe(frame); return transport.send(frame); }, warn,
+    radioSession: {
+      cancelTab: tabId => radio.cancelTab(tabId),
+    }});
   const requests = createRequestForwarder({origin: TC_CONFIG.musicOrigin, tabs, sensors});
-  const playlists = createPlaylistRequirements({requests, origin: TC_CONFIG.musicOrigin, warn, report: frame => transport.send(frame)});
+  let playlists;
+  const radio = createRadioSession({pickTab: playback.pickTab, warn, report: frame => transport.send(frame),
+    hasPendingPlaylist: playlist => playlists?.hasPending?.(playlist) === true});
+  playlists = createPlaylistRequirements({requests, origin: TC_CONFIG.musicOrigin, warn,
+    report: frame => transport.send(frame),
+    onReconciled: playlist => { void radio.reconciled(playlist); },
+    onSettled: () => { void radio.tick({resetBackoff: true}); }});
   const songRatings = createSongRatings({requests, origin: TC_CONFIG.musicOrigin, warn, report: frame => transport.send(frame)});
-  const radio = createRadioSession({pickTab: playback.pickTab, warn, report: frame => transport.send(frame)});
   const site = createSiteIntegration({appOrigin: TC_CONFIG.appOrigin, connected: () => transport.connected});
   const setup = createSetupIntegration({musicOrigin: TC_CONFIG.musicOrigin,
     connected: () => transport.connected, openPlayer: site.openPlayer});
   const audioCapture = createAudioCapture({appOrigin: TC_CONFIG.appOrigin, pickTab: playback.pickTab});
   const audioCollection = createAudioCollection({appOrigin: TC_CONFIG.appOrigin, capture: audioCapture});
 
+  // Serialize control-frame state transitions in strict arrival order so a
+  // navigate cannot wipe a following radio-session or override pause-for-tv,
+  // while keeping slow HTTP RPC forwarding (requests.handle) concurrent.
+  let controlQueue = Promise.resolve();
+  function serializeControl(stage, execute = null) {
+    const staged = controlQueue.catch(() => {}).then(stage);
+    controlQueue = staged;
+    return execute ? staged.then(execute) : staged;
+  }
+
   async function dispatch(frame) {
     if (frame?.type === 'ensure-playlist-items' && !('id' in frame)) {
-      await playlists.ensure(frame);
+      await serializeControl(() => playlists.ensure(frame));
       return;
     }
     if (frame?.type === 'rate-song' && !('id' in frame)) {
-      await songRatings.rate(frame);
+      await serializeControl(() => songRatings.rate(frame));
       return;
     }
     if (frame && frame.type === "navigate") {
-      playback.navigate(frame.url, frame.radioLaunchId, frame.radioRecovery, frame.continuation === true,
-        frame.generatedSelection === true, frame.playbackId, frame.playlistContext, frame.albumContext);
+      await serializeControl(async () => {
+        if (frame.continuation !== true) await radio.cancel();
+        return playback.stageNavigate(frame.url, frame.radioLaunchId, frame.continuation === true,
+          frame.generatedSelection === true, frame.playbackId, frame.playlistContext, frame.albumContext);
+      }, run => run());
       return;
     }
     if (frame?.type === 'radio-session') {
       // A selected stream is intent, not a handshake. The companion applies
       // its boundary/update locally; independent player events report reality.
-      await radio.update(frame).catch(error => warn('Queue update failed', error));
+      await serializeControl(() => radio.stage(frame),
+        () => radio.tick().catch(error => warn('Queue update failed', error)));
       return;
     }
     if (frame && frame.type === "playpause") {
-      await playback.playPause(frame);
+      await serializeControl(() => playback.stagePlayPause(frame), run => run());
       return;
     }
-    if (frame && frame.type === "refresh-view") { playback.refreshView(frame.playlist); return; }
+    if (frame && frame.type === "refresh-view") {
+      await serializeControl(() => {}, () => playback.refreshView(frame.playlist));
+      return;
+    }
     if (frame?.type === 'next') {
       // Commands and observations are independent. Keep browser validation and
       // execution here; the app follows the resulting media events, not a reply.
-      await playback.next(frame.videoId, frame.brandId, frame.ratingAdvance,
-        frame.playlist, frame.queueIndex).catch(error => warn('Next failed', error));
+      await serializeControl(() => playback.stageNext(frame.videoId, frame.brandId, frame.ratingAdvance,
+        frame.playlist, frame.queueIndex),
+        run => run().catch(error => warn('Next failed', error)));
       return;
     }
     if (frame && ["rate", "pause-for-tv"].includes(frame.type)) {
       let result;
       try {
-        if (frame.type === 'pause-for-tv') await radio.cancel();
-        result = frame.type === "rate" ? await playback.rate(frame.action, frame.videoId, frame.likeStatus, frame.skip, frame.brandId)
-          : await playback.pauseForTv();
+        result = await serializeControl(async () => {
+          if (frame.type === 'pause-for-tv') await radio.cancel();
+          return frame.type === "rate"
+            ? playback.rate(frame.action, frame.videoId, frame.likeStatus, frame.skip, frame.brandId)
+            : playback.pauseForTv();
+        });
       } catch (e) { result = {ok: false, error: String(e)}; }
       if ('id' in frame) return {id: frame.id, status: 200, body: JSON.stringify(result)};
       return;

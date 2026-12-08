@@ -1,6 +1,6 @@
 """#75 live play ingestion: a {type:'play'} bridge frame becomes a play_events row, feeds the
 (track, day) history model, stamps plays-freshness, and folds likeStatus into likes/dislikes."""
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.library import live_plays
 from yt_playlist.util.matching import identity_key
 import pytest
@@ -218,7 +218,8 @@ def test_live_play_and_history_backfill_share_browser_date(store):
 def test_selected_album_playback_is_context_evidence_not_organic_track_learning(
         store, already_in_history, browse_only):
     from yt_playlist.repos import album_playback_context
-    from yt_playlist.library import listening_composition as layers, player_events
+    from tests import player_event_support as player_events
+    from yt_playlist.composition import listening_composition as layers
     from yt_playlist.rec import choice_evidence, choice_learning, transient
 
     s = _configure_accounts(store, with_brand=True)

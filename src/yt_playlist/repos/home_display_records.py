@@ -1,7 +1,7 @@
 """Publish home display manifests and retain their database references."""
 import json
 
-from yt_playlist.core.home_outputs import PREFIX
+from yt_playlist.repos.home_outputs import PREFIX
 from . import publication_files, recommendation_custody
 
 

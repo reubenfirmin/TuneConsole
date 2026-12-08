@@ -174,7 +174,7 @@ def test_reader_cannot_modify_source_and_retains_its_input_snapshot(database):
             reader.settings.set_setting("input", "unauthorized")
         store.settings.set_setting("input", "new")
         assert reader.settings.get_setting("input") == "old"
-        assert snapshot.publish(lambda: pytest.fail("stale snapshot published")) is False
+        assert snapshot.publish(lambda: pytest.fail("stale snapshot published"), validate_inputs=True) is False
     assert store.settings.get_setting("input") == "new"
 
 
@@ -185,7 +185,7 @@ def test_other_connection_commit_is_detected_even_without_primary_connection_cha
         with store.read_snapshot() as snapshot:
             with sqlite3.connect(path) as writer:
                 writer.execute("INSERT INTO settings(key,value) VALUES ('external','changed')")
-            assert snapshot.publish(lambda: pytest.fail("stale external snapshot published")) is False
+            assert snapshot.publish(lambda: pytest.fail("stale external snapshot published"), validate_inputs=True) is False
         assert store.settings.get_setting("external") == "changed"
     finally:
         store.conn.close()

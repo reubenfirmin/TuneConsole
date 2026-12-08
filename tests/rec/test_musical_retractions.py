@@ -2,7 +2,7 @@
 import pytest
 
 from yt_playlist.core.native_metadata_policy import source_key
-from yt_playlist.core import metadata_runtime_files
+from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.providers.base import MetadataObservation
 from yt_playlist.rec import musical_preparation, vibe_preparation
 from yt_playlist.rec.progressive import Preparation

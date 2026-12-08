@@ -2,7 +2,7 @@
 import json
 
 from ..schema_contract import MigrationError
-from ..schema_inspection import objects
+from yt_playlist.repos.schema_inspection import objects
 
 
 KEY = 'early_adopter_previous_history'

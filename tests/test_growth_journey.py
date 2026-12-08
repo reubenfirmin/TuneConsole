@@ -9,7 +9,7 @@ from tests.onboarding_support import publish_live_mix_inputs
 from tests.test_growth_readiness import fresh_reserve, prepared_taste
 from tests.store_fixture_support import bounded_consumer_schema
 from tests.web_consumer_support import install_routes, route_store
-from yt_playlist.rec import account_growth, home_prepared, home_vibe
+from yt_playlist.rec import account_growth, growth_access, home_prepared, home_vibe
 
 
 @pytest.fixture(scope='module')
@@ -113,7 +113,6 @@ def test_routes_and_remembered_vibe_cannot_bypass_the_serial_gate(route_store, m
     assert client.get('/home/cards').status_code == 409
     assert client.get('/home/album-choices').status_code == 409
     assert client.get('/home/discovery').status_code == 409
-    assert client.get('/home/revisit').status_code == 409
     assert client.get('/home/into-recently').status_code == 409
     assert client.post('/home/tv/play').status_code == 409
     assert client.post('/home/vibe', data={'vibe': 'energize'}).status_code == 409
@@ -180,9 +179,9 @@ def test_earned_access_survives_missing_output_and_read_only_maintenance(store, 
         assert not any(state['ready_formats'].values())
         assert not state['vibes_ready']
         for area in areas:
-            assert account_growth.has_access(state, area), area
-        assert not account_growth.has_access(state, 'recent')
-        assert not account_growth.has_access(state, 'rediscover')
+            assert growth_access.has_access(state, area), area
+        assert not growth_access.has_access(state, 'recent')
+        assert not growth_access.has_access(state, 'rediscover')
         assert home_vibe.current(store, 1000) == ('relax' if used == 'vibes' else '')
         assert account_growth.retained_access(store, 'radio') is (used != 'mixes')
         assert store.conn.total_changes == before
@@ -196,7 +195,7 @@ def test_remembered_preference_alone_does_not_restore_earned_access(store):
     store.settings.set_setting('home_last_panel', 'radio')
     store.settings.set_setting(home_vibe.SETTING, 'relax')
     state = account_growth.view(store, 1000)
-    assert not any(account_growth.has_access(state, area)
+    assert not any(growth_access.has_access(state, area)
                    for area in (*state['ready_areas'], 'vibes'))
     assert not account_growth.retained_access(store, 'radio')
     assert home_vibe.current(store, 1000) == ''
@@ -228,7 +227,8 @@ def test_previously_used_mix_remains_home_and_fragment_destination_without_ready
     choices(store, 1000)
     store.settings.set_setting('home_format', 'mixes')
     html = client.get('/').text
-    assert "panel: 'directions'" in html
+    assert 'data-home-panel="directions"' in html
+    assert "homeDashboard('directions')" in html
     response = client.get('/home/cards')
     assert response.status_code == 200
     assert client.get('/?panel=directions&fragment=1').status_code == 200
@@ -261,7 +261,7 @@ def test_radio_checkpoint_read_serializes_with_concurrent_home_reads(store, monk
 
     def owned_read(repository):
         assert repository.conn is not store.conn
-        assert repository._lock._is_owned()
+        assert repository._lock.held_by_current_thread
         owners.append(repository)
         return checkpoint_facts(repository)
 

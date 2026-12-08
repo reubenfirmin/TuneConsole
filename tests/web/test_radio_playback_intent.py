@@ -62,7 +62,7 @@ def test_explicit_later_occurrence_rebinds_append_to_its_requested_source(poc):
     # The saved app request survives recovery without borrowing card metadata.
     state = decode(json.loads(encode(session)))
     candidates = RestoredCandidates(radio.ctx.store, radio.ctx.now_fn, state, radio_session.RadioCandidates)
-    recovered = restore(state, None, None, candidates)
+    recovered = restore(state, candidates)
     try:
         assert (recovered.seed_video_id, recovered.seed_playback_id) == (chosen['videoId'], token)
     finally:

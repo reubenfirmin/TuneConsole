@@ -16,9 +16,11 @@ from tests.home_fixture_support import without_metadata_providers
 from tests.playback_feedback_support import paused_recording
 from tests.test_rating_capture import eventually
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema, initialize_consumer, without_query_timing
-from yt_playlist.core import fao, playback_feedback
-from yt_playlist.core.store import Store
-from yt_playlist.library import live_plays, player_events, ratings
+from yt_playlist.core import fao
+from yt_playlist.composition import playback_feedback
+from yt_playlist.composition.store import Store
+from yt_playlist.library import live_plays, ratings
+from tests import player_event_support as player_events
 from yt_playlist.web.app import create_app
 from yt_playlist.web.routes.bridge import _now_playing_snapshot
 
@@ -67,7 +69,7 @@ def playing(video='known'):
 
 
 def test_late_confirmed_like_uses_the_original_verified_choice(library):
-    from yt_playlist.library.choice_composition import playback
+    from yt_playlist.composition.choice_composition import playback
     from yt_playlist.rec import choice_attribution, choice_evidence
 
     store, main, _, _, _ = library
@@ -114,7 +116,7 @@ def test_late_confirmed_like_uses_the_original_verified_choice(library):
 def test_native_like_keeps_its_requested_playback_through_confirmation_and_replay(
     library, monkeypatch, defer, explicit_playlist,
 ):
-    from yt_playlist.library.choice_composition import playback
+    from yt_playlist.composition.choice_composition import playback
     from yt_playlist.rec import choice_evidence
 
     store, main, _, _, _ = library
@@ -194,12 +196,13 @@ def test_library_like_toggle_remains_available_while_a_worker_reads(library):
         worker = app.state.ctx.work.coordinator.submit(read_worker)
         try:
             assert held.wait(5)
-            for value, status in (('1', 'LIKE'), ('', 'INDIFFERENT')):
-                response = executor.submit(client.post, '/track/like',
-                    data={'video_id': 'known', 'on': value}).result(timeout=3)
+            recording = store.tracks.recording_for_source('known')
+            for status in ('LIKE', 'INDIFFERENT'):
+                response = executor.submit(client.post, f'/track/recording/{recording}/rating',
+                    data={'status': status}).result(timeout=3)
                 assert response.status_code == 200 and response.json() == {'ok': True,
-                    'recording_id': store.tracks.recording_for_source('known'), 'status': status}
-                assert client.get(f'/track/recording/{store.tracks.recording_for_source("known")}/rating').json()['status'] == status
+                    'recording_id': recording, 'status': status}
+                assert client.get(f'/track/recording/{recording}/rating').json()['status'] == status
                 eventually(lambda: (store.tracks.item_rating(main, 'known') or {}).get('status') == status)
             assert not wrong_account.rated
         finally:
@@ -706,7 +709,7 @@ def test_local_capture_failure_never_claims_success_or_sends_a_remote_rating(lib
 
 def test_sync_completes_during_unrelated_playback_backlog_and_concurrent_replay(library):
     from tests.conftest import _track
-    from yt_playlist.library.sync import sync_identity
+    from tests.sync_support import sync_identity
 
     store, main, _, _, _ = library
     queue = playback_feedback.inbox(store)
@@ -741,7 +744,7 @@ def test_sync_completes_during_unrelated_playback_backlog_and_concurrent_replay(
 def test_sync_protects_queued_native_rate_and_unprojected_ratings_without_blocking_other_tracks(library):
     from tests.conftest import _track
     from yt_playlist.library import rating_actions
-    from yt_playlist.library.sync import sync_identity
+    from tests.sync_support import sync_identity
 
     store, main, _, _, _ = library
     store.tracks.upsert_track('song-action', 'Action', 'Artist', duration_s=180)
@@ -794,7 +797,7 @@ def test_sync_protects_queued_native_rate_and_unprojected_ratings_without_blocki
 
 def test_sync_large_player_backlog_defers_only_ratings_and_preserves_playlists(library):
     from tests.conftest import _track
-    from yt_playlist.library.sync import sync_identity
+    from tests.sync_support import sync_identity
 
     store, main, _, _, _ = library
     queue = playback_feedback.inbox(store)

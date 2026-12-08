@@ -3,7 +3,8 @@ enrichment) plus the 'last synced' freshness/staleness badge."""
 import json
 from dataclasses import dataclass, field
 
-from yt_playlist.library import analysis
+from yt_playlist.controllers.cleanup import prepare_cleanup
+from yt_playlist.library import cleanup_analysis as analysis
 from yt_playlist.util.duration import ago as _ago
 from yt_playlist.rec import rec_params
 
@@ -73,7 +74,7 @@ def refresh_cleanup(store, now=None, *, summary=None) -> dict | None:
     reads the cached number. The home page never pays for the scan."""
     if summary is None:
         with store.read_snapshot() as snapshot:
-            payload = analysis.cleanup_summary(analysis.prepare_cleanup(snapshot.store)).as_payload()
+            payload = analysis.cleanup_summary(prepare_cleanup(snapshot.store)).as_payload()
             if not snapshot.publish_ordered(lambda: store.rec_proposals.put_proposals(CLEANUP_SURFACE, payload, now)):
                 return None
         return payload
@@ -84,7 +85,7 @@ def refresh_cleanup(store, now=None, *, summary=None) -> dict | None:
 
 def cleanup_page(store, now):
     """Analyze cleanup and keep the home card's cached summary honest in one call."""
-    result = analysis.analyze_cleanup(analysis.prepare_cleanup(store))
+    result = analysis.analyze_cleanup(prepare_cleanup(store))
     if not getattr(store, 'activity_paused', False):
         refresh_cleanup(store, now, summary=result.summary())
     return result

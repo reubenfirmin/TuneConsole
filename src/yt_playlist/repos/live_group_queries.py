@@ -5,7 +5,7 @@ import math
 import uuid
 
 from yt_playlist.repos.recording_library import RECORDINGS_SQL as LIBRARY_RECORDINGS_SQL
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def available(conn):
@@ -63,19 +63,21 @@ def ungrouped_count(conn):
 
 def member_keys(conn, keys=None):
     """Map current scoped recording keys to stable external group identities."""
-    selected = ''
-    parameters = ()
-    if keys is not None:
-        keys = tuple(dict.fromkeys(keys))
-        if not keys:
-            return {}
-        selected = ' AND l.identity_key IN (' + in_placeholders(keys) + ')'
-        parameters = keys
-    return dict(conn.execute(f'''SELECT l.identity_key,g.external_key
-        FROM ({LIBRARY_RECORDINGS_SQL}) l
-        JOIN group_members m ON m.recording_id=l.recording_id
-        JOIN taste_groups g ON g.id=m.group_id
-        WHERE g.current_definition IS NOT NULL{selected}''', parameters))
+    if keys is None:
+        return dict(conn.execute(f'''SELECT l.identity_key,g.external_key
+            FROM ({LIBRARY_RECORDINGS_SQL}) l
+            JOIN group_members m ON m.recording_id=l.recording_id
+            JOIN taste_groups g ON g.id=m.group_id
+            WHERE g.current_definition IS NOT NULL'''))
+    result = {}
+    for batch in chunked(tuple(dict.fromkeys(keys))):
+        result.update(conn.execute(f'''SELECT l.identity_key,g.external_key
+            FROM ({LIBRARY_RECORDINGS_SQL}) l
+            JOIN group_members m ON m.recording_id=l.recording_id
+            JOIN taste_groups g ON g.id=m.group_id
+            WHERE g.current_definition IS NOT NULL
+              AND l.identity_key IN ({in_placeholders(batch)})''', batch))
+    return result
 
 
 def recording_groups(conn):

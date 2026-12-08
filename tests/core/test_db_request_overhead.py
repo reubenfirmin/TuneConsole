@@ -5,11 +5,11 @@ import sqlite3
 
 from fastapi.testclient import TestClient
 
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 from yt_playlist.core.db_context import RequestRead
 from yt_playlist.core.db_diagnostics import DiagnosticCursor
-from yt_playlist.core.store import Store
-from yt_playlist.library import store_composition
+from yt_playlist.composition.store import Store
+from yt_playlist.composition import store_composition
 from yt_playlist.library.local_music import LocalMusic
 from yt_playlist.repos import metadata_writes
 from yt_playlist.web.app import create_app
@@ -217,8 +217,12 @@ def test_asset_version_freezes_in_packaged_install_and_shell_checks_cache_by_epo
         original_exec = DiagnosticCursor.execute
 
         def counted_shell(cursor, sql, parameters=()):
-            if 'early_adopter_notice' in sql or 'onboard_player_tour_dismissed' in sql:
-                shell_queries.append(sql)
+            params = parameters.values() if isinstance(parameters, dict) else parameters
+            if sql.lstrip().upper().startswith('SELECT') and (
+                'early_adopter_notice' in sql or 'onboard_player_tour_dismissed' in sql
+                or any(p in ('early_adopter_notice', 'onboard_player_tour_dismissed') for p in params)
+            ):
+                shell_queries.append((sql, tuple(params)))
             return original_exec(cursor, sql, parameters)
 
         monkeypatch.setattr(DiagnosticCursor, 'execute', counted_shell)
@@ -234,3 +238,57 @@ def test_asset_version_freezes_in_packaged_install_and_shell_checks_cache_by_epo
         assert third.status_code == 200
         assert 'Welcome notice' not in third.text
         assert len(shell_queries) == 1
+
+
+def test_pinned_request_read_preserves_shell_cache_and_rejects_concurrent_write_epoch(
+        file_backed_store, monkeypatch):
+    store = file_backed_store
+    store.settings.set_setting('early_adopter_notice', 'Pinned notice')
+    store.settings.set_setting('onboard_player_tour_dismissed', '0')
+    app = create_app(store, lambda: {}, now_fn=lambda: 1000., background_work=False)
+
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        first = client.get('/')
+        assert first.status_code == 200
+        assert 'Pinned notice' in first.text
+
+        shell_queries = []
+        original_exec = DiagnosticCursor.execute
+
+        def counted_shell(cursor, sql, parameters=()):
+            params = parameters.values() if isinstance(parameters, dict) else parameters
+            if sql.lstrip().upper().startswith('SELECT') and (
+                'early_adopter_notice' in sql or 'onboard_player_tour_dismissed' in sql
+                or any(p in ('early_adopter_notice', 'onboard_player_tour_dismissed') for p in params)
+            ):
+                shell_queries.append((sql, tuple(params)))
+            return original_exec(cursor, sql, parameters)
+
+        monkeypatch.setattr(DiagnosticCursor, 'execute', counted_shell)
+        second = client.get('/')
+        assert second.status_code == 200
+        assert 'Pinned notice' in second.text
+        assert shell_queries == []
+
+        store.settings.set_setting('early_adopter_notice', '')
+        third = client.get('/')
+        assert third.status_code == 200
+        assert 'Pinned notice' not in third.text
+        assert len(shell_queries) == 1
+
+    # Leaving read_view(pinned=True) inside RequestRead must close its read transaction,
+    # and a concurrent writer commit while pinned must invalidate db_epoch() for that view.
+    import threading
+    with RequestRead(store).entered() as scope:
+        with store.read_view(pinned=True) as view:
+            assert view.conn.in_transaction
+            epoch_before = store.db_epoch(view.conn)
+            assert epoch_before is not None
+            writer = threading.Thread(
+                target=store.settings.set_setting, args=('early_adopter_notice', 'Concurrent write'))
+            writer.start()
+            writer.join(timeout=5)
+            assert not writer.is_alive()
+            assert store.db_epoch(view.conn) is None
+        assert not scope.view().conn.in_transaction
+        assert store.db_epoch(scope.view().conn) is not None

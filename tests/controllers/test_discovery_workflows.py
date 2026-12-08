@@ -159,7 +159,7 @@ def test_suggestions_capture_cold_metadata_and_record_exact_ranked_offer():
         model={'rec_vectors_count': 1})
     record = Mock()
     command = Suggestions(store.playlists, store.query, store.discovery, store.model, complete=Mock(),
-        neighbors=lambda key, **kwargs: [('cold', .75)], record=record, rebuild=Mock())
+        neighbors=lambda key, **kwargs: [('cold', .75)], record=record)
     result = command.similar('seed-video', 3, 1000)
     assert result['items'][0]['video_id'] == 'cold-video'
     assert record.call_args.args[1][0]['key'] == 'cold'
@@ -192,16 +192,18 @@ def test_feedback_applies_interpretation_and_lane_change_but_own_it_does_not_tea
 
 def test_discovery_page_reads_each_pool_and_impressions_use_the_existing_owner():
     store = repository_store(discovery={'discovery_track_view': [{'title': 'Song'}],
-        'discovery_album_view': [], 'discovery_artist_view': [], 'record_discovery_impressions': None},
+        'discovery_album_view': [], 'discovery_artist_view': []},
         collection={'saved_album_owners': {}})
-    command = DiscoveryActions(store.discovery, store.collection, retention_days=lambda: 30)
+    capture = Mock(spec_set=['record'])
+    command = DiscoveryActions(store.discovery, store.collection, retention_days=lambda: 30, capture=capture)
     assert command.page(1000) == {'gc_days': 30, 'now': 1000, 'tracks': [{'title': 'Song'}],
                                  'albums': [], 'artists': [], 'saved_owners': {}}
     for name in ('discovery_track_view', 'discovery_album_view', 'discovery_artist_view'):
         getattr(store.discovery, name).assert_called_once_with(1000, 30)
-    command.impressions('track', ['song'], 'visit', 1010)
-    store.discovery.record_discovery_impressions.assert_called_once_with(
-        'track', ['song'], 'visit', 1010, recording_ids=(), surface=None, offer_id=None)
+    assert command.impressions('track', ['song'], 'visit', 1010) is capture.record.return_value
+    capture.record.assert_called_once_with(
+        'discovery', {'kind': 'track', 'ids': ['song'], 'view_id': 'visit',
+                      'recording_ids': [], 'surface': None, 'offer_id': None}, 1010)
 
 
 def test_cluster_save_owns_recipe_metadata_order_and_complete_generated_command():
@@ -219,7 +221,7 @@ def test_cluster_save_owns_recipe_metadata_order_and_complete_generated_command(
     assert result['added'] == 3 and result['pid'] == 9
     recipe.assert_called_once_with(['library', 'cold', 'central'], ['Artist'], ['jazz'], journey='shuffle')
     assert [track['video_id'] for track in save_playlist.call_args.args[1]] == ['cold', 'library', 'central']
-    assert save_playlist.call_args.kwargs == {'membership_revision': None, 'recipe': {'model': 'cluster'},
+    assert save_playlist.call_args.kwargs == {'recipe': {'model': 'cluster'},
                                               'canvas': {'nodes': []}, 'now': 1000}
     saved_selection.assert_called_once_with(9, save_playlist.call_args.args[1], {'model': 'cluster'})
 
@@ -364,7 +366,8 @@ def test_catalog_hydrates_bounded_batches_and_replenishes_after_ineligible_or_mi
 
 
 def test_version_policy_handoff_keeps_many_to_many_memberships_through_draft_and_save():
-    from yt_playlist.rec import road_trip, recipes
+    from yt_playlist.rec import recipes
+    from tests import road_trip_support as road_trip
     from yt_playlist.controllers.road_trip_commands import RoadTripCommands
     policy = {'confirmed_memberships': {'one': ['work-a'], 'medley': ['work-a', 'work-b'], 'two': ['work-b']},
         'destination_recordings': ['destination-live'],

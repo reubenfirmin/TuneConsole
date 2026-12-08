@@ -6,7 +6,7 @@ import pytest
 
 from tests.conftest import seed_catalog_track
 from tests.onboarding_support import publish_live_mix_inputs
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import account_growth, onboarding
 
 
@@ -43,7 +43,7 @@ def test_normal_catalog_and_rank_publication_accumulate_without_skipping_stops(s
 
 @pytest.mark.parametrize('storage', ['memory', 'file'])
 def test_journaled_first_set_listen_persists_and_updates_artist_completion(tmp_path, storage):
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
     from yt_playlist.library import onboarding_evidence
     from yt_playlist.rec import artist_start
 
@@ -98,13 +98,18 @@ def test_partial_restart_and_completed_reload_keep_earned_progress(tmp_path):
 
 
 def test_upgrade_preserves_completed_owner_and_removes_old_settings(tmp_path, monkeypatch):
+    from tests.genre_catalog_support import bound_catalog
+    from yt_playlist.core.migrations import regular, schema_bootstrap
     from yt_playlist.core.migrations.onboarding_progress import OLD_KEYS
 
+    bound_catalog(monkeypatch)
     path = tmp_path / 'upgrade.db'
     prior = Store(path)
-    prior.init_schema()
-    with prior.conn:
-        prior.conn.execute('DELETE FROM schema_changes WHERE version>=281')
+    with prior.conn.atomic():
+        schema_bootstrap.install_release(prior.conn, 1)
+    with monkeypatch.context() as predecessor:
+        predecessor.setattr(regular, 'CHANGES', regular.CHANGES[:280])
+        prior.init_schema()
     seed_catalog_track(prior, 'old|artist', 'Old song', 'Artist', video_id='old')
     prior.settings.set_setting('onboard_setup_complete', '1')
     prior.settings.set_setting('home_main_unlocks_complete_at', '123')

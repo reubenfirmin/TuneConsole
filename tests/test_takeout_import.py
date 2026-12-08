@@ -60,7 +60,7 @@ def test_reimport_adds_nothing(store):
 
 
 def test_disjoint_videos_record_separate_unverified_extents_and_preserve_gap(store):
-    from yt_playlist.core import repair
+    from yt_playlist.repos import repair
     s = _store(store)
     february = 1706745600.0
     s.history.record_history_plays(1, february, [('phone-only', 'Today')], source_timezone='UTC')

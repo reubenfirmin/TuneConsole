@@ -20,7 +20,7 @@ import pytest
 
 from tests.library_image.fixtures import managed_database, report_file
 from yt_playlist.controllers.enrichment_reports import EnrichmentReports
-from yt_playlist.core import metadata_runtime_files
+from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.provider_queries import recording_mbid
 from yt_playlist.repos import catalog_query
 from yt_playlist.repos.enrichment_reports import EnrichmentReportsRepo
@@ -322,7 +322,7 @@ def test_live_wikidata_100():
     if managed_database() is not None or not WIKIDATA_100_CAPTURE.exists():
         pytest.skip('Host-only live check after test_capture_wikidata_100')
     from yt_playlist import egress
-    from yt_playlist.controllers.enrichment_genres import ranked_labels
+    from yt_playlist.providers.enrichment_genres import ranked_labels
     from yt_playlist.integrations.base import IntegrationUnavailable
     from yt_playlist.integrations.wikidata import WikidataIAO, MAX_ROWS
     from yt_playlist.providers import genres, wikidata
@@ -468,7 +468,7 @@ def test_live_wikidata_works_100():
     import urllib.request
 
     from yt_playlist import egress
-    from yt_playlist.controllers.enrichment_genres import ranked_labels
+    from yt_playlist.providers.enrichment_genres import ranked_labels
     from yt_playlist.integrations.base import IntegrationUnavailable
     from yt_playlist.integrations.musicbrainz import MusicBrainzIAO
     from yt_playlist.integrations.wikidata import API, USER_AGENT
@@ -582,7 +582,7 @@ def test_live_discogs_single_genres():
         pytest.skip('Host-only vendor check using the captured Library baseline')
     from tests.library_image.manager import Manager
     from yt_playlist import egress
-    from yt_playlist.controllers.enrichment_genres import ranked_labels
+    from yt_playlist.providers.enrichment_genres import ranked_labels
     from yt_playlist.controllers.genres import Genres
     from yt_playlist.providers import discogs, genres
     from yt_playlist.repos.genres import GenreRepo
@@ -636,7 +636,7 @@ def test_replay_discogs_single_in_library(monkeypatch):
     capture_path = report_file('discogs-single-genres.json')
     if database is None or not capture_path.exists():
         pytest.skip('Requires a private Library snapshot and captured live Discogs responses')
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.providers import discogs, waterfall
 
     capture = json.loads(capture_path.read_text())
@@ -679,7 +679,7 @@ def test_replay_wikidata_work_in_library(monkeypatch):
     import re
     from urllib.parse import parse_qs, urlsplit
     from tests.providers.test_wikidata import install
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.providers import musicbrainz, waterfall, wikidata
 
     report = {'scope': 'catalog_query.LIBRARY_RECORDINGS_SQL',

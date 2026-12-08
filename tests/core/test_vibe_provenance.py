@@ -8,10 +8,11 @@ from contextlib import closing
 
 import pytest
 
-from yt_playlist.core import fao, vibe_history, vibe_provenance as owner
-from yt_playlist.core import vibe_models as vibe_model_files
+from yt_playlist.core import fao, vibe_history
+from yt_playlist.composition import vibe_provenance as owner
+from yt_playlist.composition import vibe_models as vibe_model_files
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 DAY = 86400
 
@@ -370,7 +371,7 @@ def test_periodic_preparation_stages_off_lock_and_rejects_stale_allocation(store
             with atomic_write(store):
                 store.conn.execute('INSERT INTO predictions(recording_id,vibe,score,support,kind,predicted_at) '
                     "VALUES (?,'relax',.5,1,'artist',4)",(rid,))
-            assert not snapshot.publish_ordered(lambda:store.vibe_predictions.publish_prepared(plan))
+            assert not snapshot.publish_ordered(lambda:store.vibe_predictions.publish_prepared(plan), validate_inputs=True)
     assert calls
     assert not list(owner.directory(store.conn).rglob('.fao-pending-*'))
     with store.read_snapshot() as snapshot:

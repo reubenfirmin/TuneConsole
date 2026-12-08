@@ -7,7 +7,7 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers import trend_preparation
 from yt_playlist.core import fao
-from yt_playlist.library.trend_composition import capture_family_adjacency
+from yt_playlist.composition.trend_composition import capture_family_adjacency
 from yt_playlist.rec import recap_metrics, recap_story, trend_statistics as stats
 from yt_playlist.util import genre_catalog, genre_family_data, genre_map
 

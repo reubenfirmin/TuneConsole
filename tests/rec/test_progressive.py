@@ -18,8 +18,8 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.repos.model_state import ArtistModelUpdate, RecordingModelUpdate
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.store import Store
-from yt_playlist.rec import artist_model, content_model, embedding_training, embedding_vectors, mode_discovery, model_refresh, rec_params
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import artist_model, content_model, embedding_training, embedding_vectors, model_refresh, rec_params
 from yt_playlist.rec import musical_preparation, vibe_preparation
 from yt_playlist.rec.progressive import BASIS_STATE, Budget, Preparation
 from yt_playlist.rec.rec_worker import RecWorker
@@ -107,7 +107,6 @@ def test_empty_then_single_recording_can_prepare_without_coverage_gate(store):
     store.tracks.set_track_genre(tid, 'Techno')
     assert p.capture(1060) and p.fit(1060)
     assert p.status()['library_vectors'] == 1
-    assert not store.modes.list_modes(active_only=True)
 
 
 def test_unrelated_enrichment_does_not_discard_captured_batch(store, monkeypatch):
@@ -267,7 +266,6 @@ def test_basis_publishes_accepted_inputs_while_live_metadata_keeps_changing(live
     assert p.fit(1000)
     assert len(writes) == 96 and p.status()['pending'] == 96
     assert p.status()['library_vectors'] == 96
-    assert not store.modes.list_modes(active_only=True)
     generation = store.rec_model.content_generation()
     model = json.loads(generation['model'])
     vector = np.frombuffer(dict(generation['library'])['song 0000|artist 0'], np.float32)
@@ -503,9 +501,6 @@ def test_legacy_grouping_settings_do_not_trigger_content_fits(
     assert _pristine_current_schema.execute('PRAGMA query_only').fetchone()[0] == 1
     assert _pristine_current_schema._revision_script
     assert not _pristine_current_schema.execute('PRAGMA foreign_key_check').fetchone()
-    # Joint audio-model qualification is independent of grouping scheduling.
-    clustering = Mock(side_effect=AssertionError('fixed-mode fit'))
-    monkeypatch.setattr(mode_discovery, 'discover_from_inputs', clustering)
     catalog(store, 96)
     p = Preparation(store)
     drain(p)
@@ -516,9 +511,6 @@ def test_legacy_grouping_settings_do_not_trigger_content_fits(
                                         artist=ArtistModelUpdate(fit_fingerprint='completed-artist-fit'))
     p.completed_full(p.full_checkpoint(1000))
     assert not p.due(1060) and not p.full_due(1060)
-    rec_params.set_param(store, 'modes_k', 2)
-    assert not p.due(1060) and not p.full_due(1060)
-    clustering.assert_not_called()
 
 
 @pytest.mark.usefixtures('native_sql_calls', 'without_query_timing')
@@ -536,7 +528,6 @@ def test_deferred_full_fit_reuses_exact_svd_inputs_then_retrains_on_changed_bask
     monkeypatch.setattr(artist_model, 'profiles_from_tracks', profiles)
     monkeypatch.setattr(artist_model, '_discovered_artist_profiles', discoveries)
     monkeypatch.setattr(artist_model, 'artist_baskets_from_tracks', baskets)
-    monkeypatch.setattr(mode_discovery, 'discover_from_inputs', clustering)
     cache = model_refresh.FitCache()
     train = embedding_training.build_vectors_from_baskets
     build = content_model.build_library_content

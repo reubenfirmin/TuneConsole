@@ -2,7 +2,8 @@
 import math
 
 from yt_playlist.rec import artist_start, festival_layout, growth_access, home_format_rules as home_preferences
-from yt_playlist.rec.growth_access import MAIN_PATH, has_access  # noqa: F401 (re-exported for existing callers)
+from yt_playlist.rec.growth_access import MAIN_PATH
+from yt_playlist.rec.growth_readiness import achievements
 
 MAIN_UNLOCKS_GRACE_S = 3 * 86400
 
@@ -113,19 +114,6 @@ def view(store, now):
 def retained_access(store, area):
     destination = growth_access.RETAINED_DESTINATIONS.get(area, area)
     return destination in store.onboarding_progress.read()['unlocked']
-
-
-def achievements(created, likes, measured):
-    items = [
-        {'id': 'playlist', 'label': 'Make it yours', 'count': created, 'goal': 1,
-         'detail': 'Save your first playlist from a set you enjoy.'},
-        {'id': 'likes', 'label': 'A set of favorites', 'count': likes, 'goal': 12,
-         'detail': 'Like twelve songs as you listen.'},
-        {'id': 'audio', 'label': 'Hear the detail', 'count': measured, 'goal': 12,
-         'detail': 'Play music with TuneConsole open while we learn how twelve songs sound.'}]
-    for item in items:
-        item['complete'] = item['count'] >= item['goal']
-    return items
 
 
 def journey(*, total, processed, imported, mixes, albums, radio_ready, usage, format_usage,

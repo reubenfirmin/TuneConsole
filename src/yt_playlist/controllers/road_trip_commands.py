@@ -2,7 +2,7 @@
 from collections import Counter
 from copy import deepcopy
 
-from yt_playlist.rec.road_trip import draft_tracks
+from yt_playlist.rec.road_trip_rules import draft_tracks
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.artist_policy import token
 from yt_playlist.core.road_trip_contract import youtube_artist_choice
@@ -97,7 +97,7 @@ class RoadTripCommands:
             if draft_revision and draft_revision == saved_revision:
                 state = {**state, 'revision': draft_revision}
             pid = self.drafts.save_playlist(recipe_id, state, lambda: self.save_playlist(
-                result['name'], tracks, membership_revision=versions.get('membership_revision'),
+                result['name'], tracks,
                 recipe=evidence, now=self.drafts.now()))
             if pid is None:
                 return {**result, 'error': str(ActionInputError('device_playlist_changed'))}

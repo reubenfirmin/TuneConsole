@@ -12,9 +12,9 @@ from tests.home_fixture_support import without_metadata_providers
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, native_sql_calls
 from yt_playlist.rec import cluster_ranking, rec_params
-from yt_playlist.core import embeddings
+from yt_playlist.repos import embeddings
 from yt_playlist.repos import genre_identity
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.util.matching import identity_key
 from yt_playlist.web.app import create_app
 
@@ -72,7 +72,9 @@ def _tracks(store, titles, artist, angle=0, album="", genre=""):
 
 
 @pytest.fixture
-def cluster_client():
+def cluster_client(request):
+    if 'store' in request.fixturenames:
+        request.getfixturevalue('store')
     with ExitStack() as clients:
         def open_client(store):
             iid = store.accounts.upsert_account("main", None, True)

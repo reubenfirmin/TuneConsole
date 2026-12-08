@@ -1,6 +1,6 @@
 """Measure browser listens in the same exact-event ledger as local playback."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 from .device_listening_storage import _OWNER as PREVIOUS_OWNER
 
 NAME = 'browser_listening_duration'

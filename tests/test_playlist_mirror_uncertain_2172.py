@@ -83,3 +83,34 @@ def test_scheduled_mirror_defers_uncertain_playlist_and_continues_to_next(file_b
         assert jobs._mirror_cursor == healthy_pid
         assert 'PL_HEALTHY' in seen
         assert 'PL_BLOCKED' not in seen
+
+
+def test_scheduled_mirror_defers_youtube_unavailable_without_advancing_cursor_or_traceback(file_backed_store, caplog):
+    from yt_playlist.integrations.youtube_music import YouTubeMusicUnavailable
+
+    store = file_backed_store
+    account = store.accounts.upsert_account('Main', None, True)
+    pid = _make_uncertain_playlist(store, account, 'PL_OUTAGE', 'Outage Playlist')
+
+    now = [1000.0]
+
+    class OutageClient(FakeClient):
+        def get_playlist(self, remote_id, limit=None):
+            raise YouTubeMusicUnavailable('YouTube Music HTTP 503', retry_at=now[0] + 45.0)
+
+    app = create_app(store, lambda: {account: OutageClient()}, now_fn=lambda: now[0], background_work=False)
+    jobs = app.state.ctx.background_jobs
+    jobs._mirror_cursor = 0
+
+    with caplog.at_level(logging.INFO, logger='yt_playlist.web.background_jobs'):
+        result = jobs._mirror()
+
+    assert isinstance(result, Again)
+    assert result.after == pytest.approx(45.0)
+    # Cursor stays before pid so the same playlist is retried once YouTube recovers.
+    assert jobs._mirror_cursor == 0
+    records = [r for r in caplog.records if 'Playlist mirror deferred' in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].exc_info is None
+    executions = [r for r in app.state.ctx.work.executions.records() if r['job'] == 'playlist_mirror']
+    assert executions and executions[-1]['status'] == 'deferred'

@@ -6,7 +6,7 @@ from tests.conftest import FakeClient, _track
 from yt_playlist.core import paths
 from yt_playlist.library.playlist_undo import undo_action
 from yt_playlist.library.playlist_mutation import restore_playlist_sequence
-from yt_playlist.library.sync import refresh_playlist
+from tests.sync_support import refresh_playlist
 from yt_playlist.util.action_kinds import APPLY_MERGE
 
 

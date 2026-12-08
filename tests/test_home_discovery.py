@@ -16,6 +16,7 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, native_sql_calls, uncontended_file_consumer_store as store)
 from yt_playlist.core.activity import WorkBudgetExceeded
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
+from yt_playlist.composition import mode_composition, pool_composition
 from yt_playlist.rec import discover, fresh_pool, home_cards, home_prepared, home_vibe, surfaces
 from yt_playlist.web.app import create_app
 
@@ -37,6 +38,8 @@ def _pristine_current_schema():
 
 @pytest.fixture(autouse=True)
 def discovery_clients(monkeypatch, request):
+    if 'store' in request.fixturenames:
+        request.getfixturevalue('store')
     make_client = client_for
     with ExitStack() as clients:
         monkeypatch.setattr(request.module, 'client_for',
@@ -118,7 +121,7 @@ def test_album_choices_only_loads_radio_for_readiness(store, monkeypatch, retain
     monkeypatch.setattr(client.app.state.ctx.radio, 'bootstrap', bootstrap)
     response = client.get('/home/album-choices', headers={'HX-Request': 'true'})
     assert response.status_code == (200 if retained else 409)
-    assert len(calls) == (0 if retained else 1)
+    assert len(calls) == 0
 
 
 @pytest.fixture
@@ -148,7 +151,7 @@ def discovery_costs(monkeypatch, record_property, request):
         return call
 
     for owner, attribute in ((request.module, 'seed_songs'), (request.module, 'client_for'),
-            (fresh_pool, 'prepare'), (home_prepared, 'prepare_discovery'),
+            (pool_composition, 'prepare_fresh'), (home_prepared, 'prepare_discovery'),
             (TestClient, 'request')):
         name = owner.__name__.rsplit('.', 1)[-1] + '_' + attribute
         monkeypatch.setattr(owner, attribute, timed(name, getattr(owner, attribute)))
@@ -171,7 +174,8 @@ def test_persisted_recommendations_are_ready_when_discover_opens_and_survive_ref
     monkeypatch.setattr(discover, "run_discovery", forbidden)
     monkeypatch.setattr(discover.ContentProjection, "fit", forbidden)
     monkeypatch.setattr(surfaces, "cold_candidates", forbidden)
-    monkeypatch.setattr(fresh_pool, "prepare", forbidden)
+    monkeypatch.setattr(pool_composition, "prepare_fresh", forbidden)
+    monkeypatch.setattr(mode_composition, "scheduled", forbidden)
     initial = client.get("/")
     assert initial.status_code == 200
     assert 'hx-get="/?panel=discover&amp;fragment=1"' in initial.text
@@ -285,6 +289,11 @@ def test_song_only_pool_fills_discover_and_honors_current_exclusions(store, disc
                "offer_id": re.search(r'data-discovery-offer="([^"]+)"', response.text)[1]}
     assert client.post("/discovery/impressions", json=payload).status_code == 204
     assert client.post("/discovery/impressions", json=payload).status_code == 204
+    from yt_playlist.composition import playback_feedback
+    deadline = time.monotonic() + 5
+    while store.playback_feedback.pending() and time.monotonic() < deadline:
+        if not playback_feedback.drain(store):
+            time.sleep(0.01)
     assert store.discovery.discovered_tracks_by_keys([key])[key]["offered_count"] == 1
 
 
@@ -366,7 +375,8 @@ def test_discovery_survives_model_cache_invalidation_and_rechecks_eligibility(st
     monkeypatch.setattr(discover, 'pick_discovered_albums', forbidden)
     monkeypatch.setattr(discover.ContentProjection, 'fit', forbidden)
     monkeypatch.setattr(surfaces, 'cold_candidates', forbidden)
-    monkeypatch.setattr(fresh_pool, 'prepare', forbidden)
+    monkeypatch.setattr(pool_composition, 'prepare_fresh', forbidden)
+    monkeypatch.setattr(mode_composition, 'scheduled', forbidden)
     # The journey gate may read the existing ranked Fresh reserve. Forbid
     # ranking itself, rather than its bounded, eligibility-filtered reader.
     monkeypatch.setattr(home_vibe, 'rank', forbidden)

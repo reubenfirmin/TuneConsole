@@ -93,7 +93,7 @@ def test_enrich_returns_feature_dict(monkeypatch):
             return LOWLEVEL
         raise AssertionError(url)
     monkeypatch.setattr(ab, "_get_json", fake_get_json)
-    feat = ab.enrich("mbid-1")
+    feat = ab._features(*ab._read("mbid-1"))
     assert feat["bpm"] == 128.0
     assert "energy" not in feat
     assert feat["danceability"] == 0.92
@@ -116,7 +116,7 @@ def test_enrich_none_when_no_data(monkeypatch):
     def fake_get_json(url):
         raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
     monkeypatch.setattr(ab, "_get_json", fake_get_json)
-    assert ab.enrich("mbid-unknown") == ab._empty()
+    assert ab._features(*ab._read("mbid-unknown")) == ab._empty()
     assert not ab.tripped()   # Endpoint absence does not impose a host cooldown.
 
 

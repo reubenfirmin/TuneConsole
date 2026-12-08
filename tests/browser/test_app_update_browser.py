@@ -2,7 +2,7 @@ from playwright.sync_api import expect
 
 from tests.home_fixture_support import returning_listener
 from tests.onboarding_support import publish_personal_mix
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 
 
 def update_card(monkeypatch, page, store, *, kind="flatpak"):

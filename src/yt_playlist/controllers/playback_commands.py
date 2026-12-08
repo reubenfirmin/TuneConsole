@@ -4,7 +4,7 @@ import math
 import time
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from yt_playlist.util.navigation import album_url, playlist_url
-from yt_playlist.library.playback_context import actual_entry, matching_rows, matching_album
+from yt_playlist.library.playback_context import actual_entry, matching_rows, matching_album, normalize_playlist_id
 
 
 class PlaybackCommands:
@@ -49,11 +49,11 @@ class PlaybackCommands:
         account = self.identity(playing.get('brand_id') or '')
         if account is None:
             return None
-        provider = (playing.get('playlist_ytm_id') or '').removeprefix('RDAMPL')
-        context = playing.get('playlist_context') or provider
+        provider = normalize_playlist_id(playing.get('playlist_ytm_id') or '')
+        context = normalize_playlist_id(playing.get('playlist_context') or '') or provider
         playlist = self.playlists.playback_context_playlist(account, context) if context else None
         session = getattr(self.radio, 'session', None)
-        if playlist is None or session and session.app_owned and session.local_id == playlist.id:
+        if playlist is None or session and session.local_id == playlist.id:
             # On Air's occurrence order and retired-output recovery are owned
             # by its resolver above; ordinary adoption cannot bypass them.
             return None
@@ -73,7 +73,7 @@ class PlaybackCommands:
         performances, can advance the app's queue without command confirmation.
         """
         s = getattr(self.radio, 'session', None)
-        if (not playing or not s or not s.app_owned or s.stop.is_set() or s.stopped_by_user
+        if (not playing or not s or s.stop.is_set() or s.stopped_by_user
                 or not playing.get('output_ready') or playing.get('paused')
                 or playing.get('ended') or playing.get('muted') or playing.get('tab_muted')
                 or playing.get('brand_known') is not True):
@@ -99,10 +99,20 @@ class PlaybackCommands:
     def status(self, *, reader=None):
         bridge = self.player
         session = self.radio.state(reader=reader) if self.radio is not None else {}
-        playing, seen = bridge.now_playing, getattr(bridge, 'now_playing_seen_at', None)
+        if hasattr(bridge, 'player_snapshot'):
+            playing, seen, resumable_raw, retained_at = bridge.player_snapshot()
+        else:
+            playing = dict(bridge.now_playing) if bridge.now_playing is not None else None
+            seen = getattr(bridge, 'now_playing_seen_at', None)
+            resumable_raw = dict(bridge.resumable_player) if getattr(bridge, 'resumable_player', None) is not None else None
+            retained_at = getattr(bridge, 'resumable_player_seen_at', None)
         if playing is not None and seen is not None and self.monotonic() - seen > 8:
-            bridge.now_playing = playing = None
-            bridge.now_playing_seen_at = None
+            if hasattr(bridge, 'expire_now_playing'):
+                if bridge.expire_now_playing(seen):
+                    playing = None
+            else:
+                bridge.now_playing = playing = None
+                bridge.now_playing_seen_at = None
         if playing is not None:
             playing = {**playing, 'duration': playing.get('duration') if playing.get('duration_verified') else None}
             native_entry = self.native_playlist_entry(playing)
@@ -140,26 +150,27 @@ class PlaybackCommands:
             source = self.collection.playback_source(source_provider,
                 playing.get('video_id'), album if not album_entries or album_match else None) if self.collection else None
             if source and source['kind'] == 'playlist':
-                members = self.playlists.playback_context_entries(source['id'])
-                if not matching_rows(members, playing, self.tracks):
-                    source = None
+                if native_entry is None or native_entry['playlistId'] != source['id']:
+                    members = self.playlists.playback_context_entries(source['id'])
+                    if not matching_rows(members, playing, self.tracks):
+                        source = None
+            source_playlist_id = source['id'] if source and source['kind'] == 'playlist' else None
             if source:
                 url = playlist_url(source['id']) if source['kind'] == 'playlist' else album_url(source['browse'])
                 source = dict(kind=source['kind'], title=source['title'], url=url, external=False)
-            radio_matches = (native_entry is not None
-                and getattr(getattr(self.radio, 'session', None), 'local_id', None) == native_entry['playlistId'])
-            if (session.get('active') and (radio_matches or
-                    session.get('playlist_id') == provider
-                    and matching_rows(session.get('tracks', ()), playing, self.tracks))):
+            radio_matches = (
+                (native_entry is not None
+                 and getattr(getattr(self.radio, 'session', None), 'local_id', None) == native_entry['playlistId'])
+                or (source_playlist_id is not None and source_playlist_id == session.get('local_id')))
+            if session.get('active') and radio_matches:
                 source = dict(kind='radio', title=session['title'], url='/#radio', external=False)
             playing = {**playing, 'source': source, 'snapshot_age': max(0, self.monotonic() - seen) if seen else 0}
-        resumable = (bridge.resumable_player if bridge.connected and bridge.resumable_player
-                     and bridge.resumable_player.get('paused') else None)
+        resumable = (resumable_raw if bridge.connected and resumable_raw
+                     and resumable_raw.get('paused') else None)
         if resumable is not None:
-            retained_at = getattr(bridge, 'resumable_player_seen_at', None)
             resumable = {**resumable, 'snapshot_age': max(0, self.monotonic() - retained_at)
                          if retained_at is not None else None}
-        return dict(connected=bridge.connected, now_playing=playing, radio_resume=session.get('resume_player'),
+        return dict(connected=bridge.connected, now_playing=playing,
             resumable_player=resumable,
             sensor_health=getattr(bridge, 'sensor_health', None), radio=bool(session.get('active')),
             radio_ready=bool(session.get('active') and not session.get('starting')))
@@ -206,16 +217,20 @@ class PlaybackCommands:
         video_id = None
         try:
             query = parse_qs(urlparse(url).query)
-            playlist = (query.get('list') or [''])[0].removeprefix('RDAMPL')
+            playlist = normalize_playlist_id((query.get('list') or [''])[0])
+            matched_playlist = None
             if playlist:
-                for pl in self.playlists.get_playlists():
-                    if pl.provider_playlist_id == playlist and (self.recipes.get_recipe(pl.playlist_scope_id) or {}).get('media') == 'video':
-                        return {'ok': True, 'tv_url': f'/?tv_playlist={pl.id}#tv'}
+                lookup = getattr(self.playlists, 'get_playlist_by_provider_id', None)
+                matched_playlist = (lookup(playlist) if lookup is not None else next(
+                    (pl for pl in self.playlists.get_playlists() if pl.provider_playlist_id == playlist), None))
+                if (matched_playlist is not None
+                        and (self.recipes.get_recipe(matched_playlist.playlist_scope_id) or {}).get('media') == 'video'):
+                    return {'ok': True, 'tv_url': f'/?tv_playlist={matched_playlist.id}#tv'}
             video_id = (query.get("v") or [None])[0]
             session = getattr(self.radio, 'session', None)
             inferred_occurrence = False
             if (playback_id and video_id and not playlist
-                    and session and session.app_owned and not session.stop.is_set()
+                    and session and not session.stop.is_set()
                     and (playlist_id is None or occurrence_id is None)
                     and (playlist_id is None or type(playlist_id) is int and playlist_id == session.local_id)
                     and (occurrence_id is None or type(occurrence_id) is int)
@@ -230,13 +245,14 @@ class PlaybackCommands:
                 if len(matching) == 1:
                     playlist_id, occurrence_id = session.local_id, matching[0]['local_id']
                     inferred_occurrence = True
+            created_context = None
             if (self.first_mirror is not None and playback_id and video_id and not playlist
                     and type(playlist_id) is int and type(occurrence_id) is int):
                 # A generated playlist's first song opens the playlist itself,
                 # not a one-song Mix. One bounded create (no readback); on a
                 # timeout or failure this plays the bare song as before.
                 try:
-                    self.first_mirror(playlist_id, occurrence_id, video_id)
+                    created_context = self.first_mirror(playlist_id, occurrence_id, video_id)
                 except Exception:
                     self.logger.info('First-song playlist deferred: playlist=%s', playlist_id, exc_info=True)
             if (playback_id and video_id and not playlist and type(playlist_id) is int
@@ -244,18 +260,19 @@ class PlaybackCommands:
                 # On Air appends to its ordinary local playlist one song at a
                 # time. Keep that growing mirror in YouTube's Up Next instead
                 # of opening a new song-radio queue for each occurrence.
-                on_air = bool(session and session.app_owned and session.local_id == playlist_id
+                on_air = bool(session and session.local_id == playlist_id
                               and not session.stop.is_set())
-                context = None
-                try:
-                    context = self.playlists.occurrence_playback_context(
-                        playlist_id, occurrence_id, video_id, allow_pending_append=on_air)
-                    if context:
-                        query['list'] = [context['provider_id']]
-                        query['index'] = [str(context['index'])]
-                        url = urlunparse(urlparse(url)._replace(query=urlencode(query, doseq=True)))
-                except Exception:
-                    self.logger.warning('Playback mirror deferred: playlist=%s', playlist_id, exc_info=True)
+                context = created_context
+                if context is None:
+                    try:
+                        context = self.playlists.occurrence_playback_context(
+                            playlist_id, occurrence_id, video_id, allow_pending_append=on_air)
+                    except Exception:
+                        self.logger.warning('Playback mirror deferred: playlist=%s', playlist_id, exc_info=True)
+                if context:
+                    query['list'] = [context['provider_id']]
+                    query['index'] = [str(context['index'])]
+                    url = urlunparse(urlparse(url)._replace(query=urlencode(query, doseq=True)))
             if inferred_occurrence and (self.radio.session is not session or session.stop.is_set()):
                 return {'ok': False}
             frame = {"type": "navigate", "url": url}
@@ -293,7 +310,7 @@ class PlaybackCommands:
                     except Exception:
                         self.logger.warning('On Air queue binding deferred: playlist=%s',
                                             playlist_id, exc_info=True)
-            if (session and session.app_owned and not session.stop.is_set()
+            if (session and not session.stop.is_set()
                     and playlist_id == session.local_id and not on_air_binding):
                 # Invalid member IDs cannot attach the old On Air queue through
                 # the ordinary playlist mirror callback either. Retain this
@@ -328,11 +345,14 @@ class PlaybackCommands:
             if video_id:
                 self.measure( "start", self.now(), video_id=video_id)
             elif query.get("list"):
-                playlist = query["list"][0].removeprefix("RDAMPL")
-                for pl in self.playlists.get_playlists():
-                    if pl.provider_playlist_id == playlist:
-                        self.measure( "start", self.now(), playlist_id=pl.id)
-                        break
+                list_id = query["list"][0].removeprefix("RDAMPL")
+                pl = matched_playlist if matched_playlist and matched_playlist.provider_playlist_id == list_id else None
+                if pl is None:
+                    lookup = getattr(self.playlists, 'get_playlist_by_provider_id', None)
+                    pl = (lookup(list_id) if lookup is not None else next(
+                        (item for item in self.playlists.get_playlists() if item.provider_playlist_id == list_id), None))
+                if pl is not None:
+                    self.measure("start", self.now(), playlist_id=pl.id)
             return {"ok": True, "playback_id": playback_id} if 'playbackId' in frame else {"ok": True}
         except Exception:
             self.logger.warning('Playback dispatch failed: video=%s playlist=%s',

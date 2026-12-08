@@ -1,10 +1,9 @@
 """Canonical genre identities, sourced labels, and the user's enabled vocabulary."""
 from contextlib import contextmanager
 
-from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL
-from yt_playlist.repos.base import Repo, lookup_read, synchronized
-from yt_playlist.repos import genre_identity
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.repos import genre_identity, recording_library
+from yt_playlist.repos.base import Repo, lookup_read, snapshot_read, synchronized
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 class GenreRepo(Repo):
@@ -136,9 +135,22 @@ class GenreRepo(Repo):
         self.conn.execute('UPDATE genre_catalog SET enabled=?,preference_origin=? WHERE key=?',
                           (int(enabled), origin, key))
 
-    @synchronized
+    @snapshot_read
     def all_genres(self) -> list:
         """Every distinct non-blank genre we've collected, case-insensitively alpha-sorted."""
-        rows = self.conn.execute(
-            f"SELECT DISTINCT genre FROM ({LIBRARY_TRACKS_SQL}) WHERE genre IS NOT NULL AND genre <> ''").fetchall()
+        rows = self.conn.execute(f"""
+            WITH raw_genres AS (
+                SELECT DISTINCT r.effective_genre_key, r.effective_unresolved_genre
+                FROM recordings r
+                WHERE r.redirect_recording_id IS NULL
+                  AND {recording_library.IN_LIBRARY_SQL}
+                  AND (r.effective_genre_key IS NOT NULL OR NULLIF(r.effective_unresolved_genre, '') IS NOT NULL)
+            )
+            SELECT DISTINCT COALESCE(g.name, raw.effective_unresolved_genre) AS genre
+            FROM raw_genres raw
+            LEFT JOIN genre_catalog d ON d.key=raw.effective_genre_key
+            LEFT JOIN genre_catalog g ON g.key=COALESCE(d.redirect_key, raw.effective_genre_key)
+            WHERE COALESCE(g.name, raw.effective_unresolved_genre) IS NOT NULL
+              AND COALESCE(g.name, raw.effective_unresolved_genre) <> ''
+        """).fetchall()
         return sorted((r["genre"] for r in rows), key=str.lower)

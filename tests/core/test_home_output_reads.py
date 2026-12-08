@@ -1,9 +1,11 @@
 """Immutable display reuse still detects damaged or unavailable owned files."""
+import json
 from pathlib import Path
 
 import pytest
 
-from yt_playlist.core import fao, home_outputs, json_cache, recommendation_outputs as files
+from yt_playlist.core import fao, json_cache
+from yt_playlist.repos import home_outputs, recommendation_outputs as files
 from yt_playlist.core import recommendation_content as content
 
 
@@ -65,7 +67,8 @@ def test_preview_parts_skip_digests_and_a_missing_part_makes_the_preview_unavail
 
 @pytest.mark.parametrize('value', [float('nan'), float('inf'), -float('inf')])
 def test_legacy_compressed_selection_rejects_nonfinite_nested_inputs(value):
-    raw = json_cache.encode({'tracks': [{'musical': {'feature': value, 'other': 'x' * 100000}}]},
-                            shared_profiles=False)
+    payload = json.dumps({'tracks': [{'musical': {'feature': value, 'other': 'x' * 100000}}]}, separators=(',', ':'))
+    raw = json.dumps({json_cache.MARKER: json_cache.LEGACY_FORMAT, 'json': json_cache._pack(payload)},
+                     separators=(',', ':'))
     with pytest.raises(ValueError, match='Non-finite'):
         home_outputs.prepare('album_prepared', raw, 1000)

@@ -15,7 +15,6 @@ from copy import deepcopy
 from yt_playlist.rec import (arc_energy, home_audit, home_themes, home_vibe, journeys, musical_character,
                              mix_tuning, ordering, rec_params, recipes, surfaces)
 from yt_playlist.controllers.discovery import Discovery
-from yt_playlist.repos.modes import ModesRepo
 from yt_playlist.controllers.rec_model import RecommendationModel
 from yt_playlist.controllers.recommendation_query import RecommendationQuery
 from yt_playlist.controllers.recommendation_ledger import RecommendationLedger
@@ -32,7 +31,6 @@ _ROW_LANES = ("wheelhouse", "explore", "comfort", "fresh")
 
 class HomeRepositories(Protocol):
     discovery: Discovery
-    modes: ModesRepo
     rec_model: RecommendationModel
     rec_query: RecommendationQuery
     rec_ledger: RecommendationLedger
@@ -384,7 +382,7 @@ class HomeCards:
         return self.genre_options if self.genre_options is not None else home_themes.genre_options(self.store)
 
     def audit(self, protos: list[dict], now: float, source: str, *, reader=None, defer=None) -> None:
-        if getattr(self.store, 'activity_paused', False) or getattr(self.store, '_read_only', False):
+        if getattr(self.store, 'activity_paused', False):
             return
         reader = self.store if reader is None else reader
         try:
@@ -407,7 +405,7 @@ class HomeCards:
         if versions is None and (query := getattr(getattr(store, 'tracks', None), 'version_policy', None)):
             result = query()
             versions = result if isinstance(result, dict) else None
-        from yt_playlist.rec import group_home, mode_surfaces
+        from yt_playlist.rec import group_home, mode_rules
         epoch = _epoch(store, "cards") if request.epoch is None else request.epoch
         genres = mix_tuning.genre_request(store, now)
         vibe = home_vibe.current(store, now)
@@ -449,7 +447,7 @@ class HomeCards:
         if groups:
             groups = group_home.current_context(store, groups, now, steered=bool(vibe or include or avoid))
         context = groups['context'] if groups else None
-        meta = groups['meta'] if groups else mode_surfaces.bundle_metadata(store)
+        meta = groups['meta'] if groups else mode_rules.bundle_metadata(store)
         if checkpoint is not None and groups:
             # The published inputs are stable across retries, but live allocation can expire
             # or move with listening. Reuse the weights already needed for selection.
@@ -511,8 +509,6 @@ class HomeCards:
                         {**(self.selection_data or {}), 'journey_catalog': catalog})
 
                 protos.append(store.memoized_read(key, complete) if checkpoint is not None else complete())
-            if request.record:
-                self.record_modes(protos, epoch, now)
         else:
             from yt_playlist.rec import stored_home
             protos = ([] if vibe else stored_home.unmodeled_cards(store, now, include=include, avoid=avoid,
@@ -573,16 +569,6 @@ class HomeCards:
                            genre_options, sorted(genres.get('include_genres', [])) if saved else [], epoch, vibe,
                            choice_context=context)
 
-    def record_modes(self, protos, epoch, now):
-        legacy = [(p["lane"], p["mode_id"], p.get("ranker"))
-                  for p in protos if p.get("mode_id") is not None]
-        if not legacy:
-            return
-        try:
-            self.store.modes.log_impressions(epoch, legacy, now)
-        except Exception:
-            self.logger.warning("mode-impression log failed", exc_info=True)
-
     @staticmethod
     def _empty_library_job(job):
         return (job is not None and job.kind == 'library_pool' and job.done and not job.error
@@ -627,7 +613,7 @@ class HomeCards:
                 "genre_labels": [labels.get(g, g) for g in parameters["include_genres"]]}
 
     def built_library(self, parameters, now, exclude_keys, *, card_builder=None):
-        from yt_playlist.rec import library_pool
+        from yt_playlist.rec import library_pool_inputs as library_pool
         tracks = library_pool.pick(self.store, now, parameters, exclude_keys)
         if len(tracks) < 4:
             return None

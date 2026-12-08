@@ -11,10 +11,10 @@ import pytest
 from tests.conftest import FakeClient, _track
 from tests.store_fixture_support import file_consumer_store as store  # noqa: F401 - shared fixture
 from yt_playlist.core.action_errors import ActionInputError
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.util.version_policy import VersionSelection, capture
 from yt_playlist.library.executor import add_tracks_to_playlist
-from yt_playlist.library.playlist_generated import create_generated_playlist
+from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.providers.musicbrainz import PERFORMANCE_RELATION, work_candidate
 from yt_playlist.rec.cluster_selection import ring
 from yt_playlist.rec import catalog_work_grooming

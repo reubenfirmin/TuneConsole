@@ -104,10 +104,12 @@ def test_cancelled_model_calculation_never_prepares_files_or_attempts_publicatio
 
 @pytest.mark.parametrize('failure', [None, 'conflict', 'cancel'])
 def test_health_report_publishes_only_completed_current_calculation(failure):
-    reader = object()
+    previous = {'built_at': 50}
+    reader = SimpleNamespace(rec_proposals=Mock(get_proposals=Mock(return_value=previous)))
     snapshot = SimpleNamespace(store=reader)
     snapshot.publish_ordered = Mock(side_effect=lambda publish: False if failure == 'conflict' else (publish() or True))
-    reports = Mock(spec_set=['put_proposals'])
+    reports = Mock(spec_set=['get_proposals', 'put_proposals'])
+    reports.get_proposals.return_value = previous
     calculate = Mock(return_value={'built_at': 100, 'inputs': 'stamp'})
     if failure == 'cancel':
         calculate.side_effect = WorkClosing('stopping')

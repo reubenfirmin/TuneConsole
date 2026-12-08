@@ -10,7 +10,7 @@ import pytest
 from tests.genre_catalog_support import bound_catalog
 from yt_playlist.core import destination_schema
 from yt_playlist.core.migrations import MigrationError, migrate, rebuild_history, registry, regular, runner, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 def test_release_upgrade_retains_rows_and_applied_history(tmp_path, monkeypatch):
@@ -138,9 +138,9 @@ def test_startup_checks_the_live_schema_when_reusing_a_connection(tmp_path):
         store.init_schema()
         store.init_schema()
         with store.conn.atomic():
-            store.conn.execute('DROP VIEW legacy_mode_payloads')
+            store.conn.execute('DROP VIEW active_playlists')
 
-        with pytest.raises(MigrationError, match='Missing current view: legacy_mode_payloads'):
+        with pytest.raises(MigrationError, match='Missing current view: active_playlists'):
             store.init_schema()
 
 

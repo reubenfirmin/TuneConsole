@@ -185,9 +185,9 @@ def test_move_that_deletes_source_posts_refresh_view(store,monkeypatch,tmp_path,
     c = _client(store, lambda: {i1: source, i2: target}, bridge)
 
     with caplog.at_level('DEBUG', logger='yt_playlist.web'):
-        r = c.post("/move/run", data={"playlist": pid, "target_identity": i2})
+        r = c.post("/move/bulk", data={"ids": str(pid), "source_identity": i1, "target_identity": i2})
 
-    assert r.status_code == 200 and r.text.strip() == ""
+    assert r.status_code == 200 and "Moved" in r.text
     assert store.playlists.get_playlist(pid) is None
     assert bridge.calls == ([] if disconnected else [{"type": "refresh-view", "playlist": "PL1"}])
     if disconnected:
@@ -229,7 +229,7 @@ def test_copy_only_move_does_not_fire_refresh_view(copy_move_library, copy_move_
                    base_url='http://127.0.0.1')
 
     with c:
-        r = c.post("/move/run", data={"playlist": pid, "target_identity": i2, "copy_only": "1"})
+        r = c.post("/move/bulk", data={"ids": str(pid), "source_identity": i1, "target_identity": i2, "copy_only": "1"})
 
     assert r.status_code == 200 and "Copied" in r.text
     assert bridge.calls == []

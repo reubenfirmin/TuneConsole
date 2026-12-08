@@ -1,7 +1,7 @@
 """Bounded editorial cache on exact album provider IDs."""
 import json
 
-from yt_playlist.core import recommendation_outputs
+from yt_playlist.repos import recommendation_outputs
 from yt_playlist.repos import album_note_requests
 
 MAX_NOTES = 128

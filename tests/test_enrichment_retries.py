@@ -14,7 +14,7 @@ from tests.store_fixture_support import (
     native_sql_calls, without_query_timing,
 )
 from yt_playlist.core import migrations, sqlite_database as store_module
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.enrich.enrich_worker import EnrichWorker
 from yt_playlist.integrations.musicbrainz import MusicBrainzIAO
 from yt_playlist.providers import musicbrainz
@@ -119,7 +119,8 @@ def test_more_failures_than_one_batch_do_not_starve_healthy_tracks_and_recovery_
             startup.setattr(migrations, 'migrate', admitted)
             startup.setattr(store_module, 'Revisions', lambda conn: None)
             store.init_schema()
-        admitted.assert_called_once_with(store.conn)
+        assert admitted.call_count == 1
+        assert admitted.call_args.args == (store.conn,)
         assert store._snapshot_revisions is None
         with mock_snapshot_coordinator(store, monkeypatch):
             monkeypatch.setattr(store.enrichment_queue, 'read_snapshot', store.read_snapshot)

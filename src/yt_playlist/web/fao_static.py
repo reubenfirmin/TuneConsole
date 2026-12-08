@@ -10,16 +10,31 @@ from starlette.staticfiles import NotModifiedResponse, StaticFiles
 from yt_playlist.core import fao
 from .fao_response import response
 
-HOME_SHELL_SCRIPTS = ('detail-links', 'vendor/htmx.min', 'theme', 'read-recovery',
-                      'playback-status', 'playback-controller', 'queue-slot-delivery', 'radio-queue', 'playlist-queue',
-                      'music-client-player', 'setup-status',
-                      'playback-controls', 'album-player', 'album-library', 'app',
-                      'music-search', 'app-navigation', 'listening-choices', 'rating-actions', 'player-card', 'album-listening',
-                      'onboarding-playback', 'song-actions', 'custom-commands', 'visualization-tooltips', 'table-controls',
-                      'track-detail', 'track-tables', 'playlist-generation', 'home', 'app-update')
+APP_SHELL_SCRIPTS = (
+    'detail-links', 'vendor/htmx.min', 'theme', 'read-recovery',
+    'playback-status', 'playback-controller', 'queue-slot-delivery', 'radio-queue', 'playlist-queue',
+    'music-client-player', 'setup-status',
+    'playback-controls', 'album-player', 'album-library', 'app',
+    'music-search', 'app-navigation', 'rating-actions', 'player-card', 'album-listening',
+    'onboarding-playback', 'song-actions', 'custom-commands', 'visualization-tooltips',
+    'app-update',
+)
+HOME_SHELL_SCRIPTS = (
+    *APP_SHELL_SCRIPTS[:17], 'listening-choices', *APP_SHELL_SCRIPTS[17:24],
+    'table-controls', 'track-detail', 'track-tables', 'playlist-generation', 'home',
+    APP_SHELL_SCRIPTS[24],
+)
 STATIC_BUNDLES = {
+    'app-shell.js': (APP_SHELL_SCRIPTS, '.js', b'\n;\n', 'text/javascript'),
     'home-shell.js': (HOME_SHELL_SCRIPTS, '.js', b'\n;\n', 'text/javascript'),
 }
+
+
+def _cache_control(scope):
+    query = scope.get('query_string') or b''
+    if b'v=' in query:
+        return 'public, max-age=31536000, immutable'
+    return 'no-cache'
 
 
 class ManagedStaticFiles(StaticFiles):
@@ -31,7 +46,7 @@ class ManagedStaticFiles(StaticFiles):
     def bundle_response(self, path, scope):
         content, etag = self.bundle(path)
         result = Response(content if scope['method'] == 'GET' else b'', media_type=STATIC_BUNDLES[path][3], headers={
-            'etag': etag, 'cache-control': 'no-cache', 'content-length': str(len(content))})
+            'etag': etag, 'cache-control': _cache_control(scope), 'content-length': str(len(content))})
         return NotModifiedResponse(result.headers) if self.is_not_modified(result.headers, Headers(scope=scope)) else result
 
     def bundle(self, path):
@@ -59,7 +74,7 @@ class ManagedStaticFiles(StaticFiles):
                 cached = self._stylesheet = identity, content, f'"{sha256(content).hexdigest()}"'
             _, content, etag = cached
             result = Response(content if scope['method'] != 'HEAD' else b'', media_type='text/css', headers={
-                'etag': etag, 'cache-control': 'no-cache', 'content-length': str(len(content))})
+                'etag': etag, 'cache-control': _cache_control(scope), 'content-length': str(len(content))})
         else:
             result = response(fao.read(full_path))
         result.status_code = status_code

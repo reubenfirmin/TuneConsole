@@ -34,9 +34,10 @@ def query_diagnostics(monkeypatch):
     synchronous inputs contain no concurrent writer or snapshot conflict.
     """
     from yt_playlist.core.db_diagnostics import DiagnosticConnection
+    from yt_playlist.core.db_handles import Connection
 
     for operation in ('execute', 'executemany'):
-        monkeypatch.setattr(DiagnosticConnection, operation, getattr(sqlite3.Connection, operation))
+        monkeypatch.setattr(DiagnosticConnection, operation, getattr(Connection, operation))
 
 
 @contextmanager

@@ -17,5 +17,5 @@ def save_job(store, job: dict) -> None:
 
 def current_job(ctx) -> dict | None:
     """Return current state, turning a pre-restart running marker into a retryable failure."""
-    from yt_playlist.library.spotify_transfer_composition import reports
+    from yt_playlist.composition.spotify_transfer_composition import reports
     return reports(ctx).current()

@@ -19,7 +19,7 @@
       @pointerdown="dragBase = null" @keydown="dragBase = null"
       @input="rebalance({{ loop.index0 }}, $event.target.value)"
       {{ 'disabled' if s.building else '' }}
-      hx-post="/road_trip/draft/{{ rid }}/tilt/v2" hx-target="#road-trip-body" hx-swap="innerHTML"
+      hx-post="/road_trip/draft/{{ rid }}/tilt" hx-target="#road-trip-body" hx-swap="innerHTML"
       hx-trigger="change" hx-params="party,axis,share"
       hx-vals='{{ {"party": party, "axis": a.key} | tojson }}'
       hx-on::config-request="event.detail.parameters.share = this.value"></span>

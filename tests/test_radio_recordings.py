@@ -464,30 +464,29 @@ def test_radio_continuation_reuses_append_when_checkpoint_write_fails(store, tmp
         wait_for_preparation(radio)
         monkeypatch.setattr(radio.recordings, 'schedule_directions', lambda _: None)
         original_persist = radio._persist
-        failed = False
+        allow_persist = False
 
-        def fail_once(session):
-            nonlocal failed
-            if not failed and current_thread() is main_thread() and len(session.tracks) == 4:
-                failed = True
+        def fail_until_recovery(session):
+            if not allow_persist and len(session.tracks) == 4:
                 raise OSError('checkpoint unavailable after playlist append')
             return original_persist(session)
 
-        monkeypatch.setattr(radio, '_persist', fail_once)
+        monkeypatch.setattr(radio, '_persist', fail_until_recovery)
         # Appending is now background work after the successor starts. Simulate
         # its completed write with a lost checkpoint, then retry continuation.
         radio.recordings.fill_forward(radio.session, 1)
         with pytest.raises(OSError, match='checkpoint unavailable'):
             radio._persist(radio.session)
+        assert radio.work.wait(10)
         playlist = store.playlists.device_playlist(started['local_id'])
         assert len(playlist['entries']) == 4
         saved, _ = store.radio_checkpoints.load()
         assert len(saved['tracks']) == 3
+        allow_persist = True
 
         # A new worker can load the older checkpoint. The same request must
         # return the committed successor without appending another occurrence.
         radio.session.tracks = radio.session.tracks[:3]
-        radio.session.selected = radio.session.selected[:3]
         continued = radio.recording_transition(episode, occurrence, advance=True)
         assert continued['ok'] and len(continued['entries']) == 1
         assert continued['entries'][0]['occurrenceId'] == playlist['entries'][1]['id']
@@ -858,8 +857,8 @@ def test_mirror_account_does_not_break_on_air_checkpoint_or_playback_handoff(sto
 def test_generated_collection_keeps_active_on_air_mirror_across_restart_gap(store, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from tests.conftest import FakeClient
-    from yt_playlist.library import playlist_generated
-    from yt_playlist.library.worker_composition import collection_commands
+    from yt_playlist.library import generated_acquisition as playlist_generated
+    from yt_playlist.composition.worker_composition import collection_commands
     from yt_playlist.web.app import create_app
 
     store.tracks.publish_local_music(snapshot(tmp_path), 10)
@@ -1070,7 +1069,7 @@ def test_playlist_radio_keeps_recordings_and_changes_only_unheard_future(store, 
     import pytest
     from fastapi.testclient import TestClient
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
     from yt_playlist.web.app import create_app
 
     store.tracks.publish_local_music(snapshot(tmp_path), 10)
@@ -1127,7 +1126,7 @@ def test_selecting_a_saved_radio_song_preserves_its_occurrence_order_and_source(
     import time
     from fastapi.testclient import TestClient
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
     from yt_playlist.web.app import create_app
 
     store.tracks.publish_local_music(snapshot(tmp_path), 10)

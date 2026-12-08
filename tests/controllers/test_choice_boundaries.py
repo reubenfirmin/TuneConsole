@@ -15,8 +15,9 @@ from yt_playlist.controllers.feedback_publication import FeedbackPublication
 from yt_playlist.controllers.pending_roots import PendingRoots
 from yt_playlist.controllers.choice_storage import ChoiceStorage
 from yt_playlist.controllers.playback_choices import PlaybackChoices
+from yt_playlist.core import choice_contexts
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.rec import choice_context, choice_evidence, group_learning
+from yt_playlist.rec import choice_evidence, group_learning
 
 pytestmark = pytest.mark.usefixtures('no_database')
 PARAMETERS = dict(choice=.25, open=.1, start=.2, completion=.3, promotion=.4,
@@ -36,7 +37,7 @@ def visible(at=101):
 
 
 def learner(expand):
-    return ChoiceLearning(expand=expand, parameters=lambda: PARAMETERS, modes=lambda: [], axes=lambda _: {},
+    return ChoiceLearning(expand=expand, parameters=lambda: PARAMETERS, axes=lambda _: {},
                           rating_advances=lambda _: {})
 
 
@@ -86,9 +87,9 @@ def test_context_acquires_unique_components_before_pure_restoration_and_keeps_ne
     result = ChoiceContexts(ledger).resolve({'artifact': 'root'})
     assert result == {'a': component, 'b': component}
     assert ledger.get.call_args_list == [call('artifact', 'root'), call('artifact', 'part')]
-    assert choice_context.resolve_context(manifest, {'part': component}) == result
+    assert choice_contexts.resolve_context(manifest, {'part': component}) == result
     with pytest.raises(ValueError, match='no longer retained'):
-        choice_context.resolve_context(manifest, {})
+        choice_contexts.resolve_context(manifest, {})
 
 
 def test_mix_context_projects_large_unused_fields_before_publishing_any_artifact():
@@ -217,7 +218,7 @@ def test_playback_requires_a_verified_option_and_uses_once_only_player_identity(
 
 
 def test_album_capture_defers_response_acquisition_until_a_response_is_needed(monkeypatch):
-    from yt_playlist.library import choice_composition
+    from yt_playlist.composition import choice_composition
     from yt_playlist.rec import rec_params
 
     pending = dict(at=100, account_id=1, playlist='queue', browse='album', videos=['video'])

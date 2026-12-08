@@ -95,7 +95,7 @@ def test_shared_read_keeps_publication_dependencies_on_cache_hits(store):
     with store.read_snapshot() as snapshot:
         assert snapshot.store.discovery.get_discovered_tracks()[0]['audio']['bpm'] == 123
         seed_discovered_audio(store, key, bpm=140)
-        assert not snapshot.publish(lambda: pytest.fail('Changed discovery input was published'))
+        assert not snapshot.publish(lambda: pytest.fail('Changed discovery input was published'), validate_inputs=True)
     with store.read_snapshot() as snapshot:
         assert snapshot.store.discovery.get_discovered_tracks()[0]['audio']['bpm'] == 140
 

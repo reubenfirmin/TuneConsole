@@ -6,7 +6,7 @@ from statistics import median
 import pytest
 from playwright.sync_api import expect
 
-from yt_playlist.core import updatecheck
+from yt_playlist.composition import updatecheck
 
 
 PROBE = Path(__file__).with_name('model_admin_probe.js').read_text()
@@ -64,14 +64,14 @@ def visible_ids(page):
     ('Group placement proposals', (
         ('balance-first', 'Balance takes precedence over perfect coherence'),
         ('captured', 'Every completed pass publishes its captured evidence'),
-        ('next-pass', 'Later listens, playlist edits and measurements feed subsequent passes'),
+        ('next-pass', 'Later listens, playlist edits and measurements feed subsequent scheduled passes'),
         ('guards', 'Publication checks that recording IDs remain canonical and group writes remain valid'),
         ('size-priority', 'Current membership and group sizes prioritize whole-group joins and large-group splits before individual fit improvements'),
     )),
     ('Likeness groups', (
         ('balance-first', 'Balancing is its dominant requirement'),
         ('partial-evidence', 'Complete measurements and perfect coherence are not prerequisites'),
-        ('budget', '120 seconds of cumulative grooming per ten minutes'),
+        ('budget', 'Scheduled recommendation grooming admits bounded group work through the single WorkerCoordinator at startup and every 15 minutes'),
         ('next-pass', 'Every completed pass publishes; later listens and metadata feed subsequent passes'),
     )),
     ('Confirmed song versions', (
@@ -86,12 +86,12 @@ def visible_ids(page):
         ('missing-comparisons', 'stripes distinguish missing comparisons'),
     )),
     ('Mix Tape assembly', (
-        ('foreground', 'Home expires temporary tuning before reading on its own connection, independently of background preparation'),
+        ('foreground', 'Home reads on its own query-only connection and treats expired temporary tuning as neutral'),
         ('notices', 'Needs attention reads notices and reminder dates directly'),
     )),
     ('Vibe artist evidence rule', (
-        ('iterative', 'Completed scores publish while listening and metadata continue changing'),
-        ('queued', 'newer inputs stay queued for the next pass'),
+        ('iterative', 'Completed scores publish while inputs continue changing'),
+        ('queued', 'later passes incorporate newer evidence'),
         ('owners', 'Publication checks canonical recording owners, and vectors require their original encoder'),
     )),
     ('On Air ranker', (
@@ -198,8 +198,7 @@ def test_song_version_grooming_explains_unreadable_response_recovery(live_app, p
     expect(references).to_contain_text('an hourly retry while the forward sweep processes later independent recordings')
     expect(references).to_contain_text('both survive restarts')
     expect(references).to_contain_text('so a credits 404 can finish as a miss')
-    expect(references).to_contain_text("the SDK's completed empty watch renderer")
-    expect(references).to_contain_text('Other server errors, gated access and transport failures retain the pending provider lookup')
+    expect(references).to_contain_text('while temporary failures retain pending work and allow independent source and artist investigations')
     panel.evaluate('''dialog => {
         const phrase = 'The YouTube access object preserves explicit SDK HTTP statuses';
         const walker = document.createTreeWalker(dialog, NodeFilter.SHOW_TEXT);
@@ -241,7 +240,7 @@ def test_joint_vibe_maintenance_explains_updates_in_the_rendered_map(live_app, p
     expect(panel.get_by_text('Changed direct audio scores refresh affected artists', exact=False)).to_be_visible()
     expect(panel.get_by_text('reuses a read-only evidence index', exact=False)).to_be_visible()
     expect(panel.get_by_text('compare its last two saved pre-audio predictions', exact=False)).to_be_visible()
-    expect(panel.get_by_text('Heuristic updates automatically queue recalculation at normal app startup', exact=False)).to_be_visible()
+    expect(panel.get_by_text('The content worker resumes interrupted passes and queues another pass at startup and every fifteen minutes', exact=False)).to_be_visible()
     expect(panel.get_by_role('definition').nth(1)).to_contain_text('Store their weighted mean without a catalog prior or confidence shrinkage')
     assert panel.evaluate('(element) => element.scrollWidth <= element.clientWidth')
     page.screenshot(path=str(Path(request.config.getoption('output')) / 'model-joint-vibe-maintenance.png'),
@@ -449,7 +448,7 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
 
     # The model branches outside the time layer row run left to right.
     layout = inspect(page, 'topology')
-    assert min(layout['gaps']) > 80
+    assert min(layout['gaps']) > 80, [item for item in layout['gapEdges'] if item[2] <= 80]
     feedback_count = page.locator('#mm-data').evaluate(
         'node => JSON.parse(node.textContent).edges.filter(edge => edge.feedback).length')
     assert len(layout['feedbackGaps']) == feedback_count and min(layout['feedbackGaps']) > 80
@@ -843,12 +842,14 @@ def test_co_membership_inspector_explains_account_day_baskets(live_app, page, re
     listening.scroll_into_view_if_needed()
     page.screenshot(path=Path(request.config.getoption('output')) / 'model-co-membership-evidence.png')
 
-    for identity, title in (('track-svd', 'Track co-occurrence · SVD'),
-                            ('item2vec', 'Track co-occurrence · Item2Vec')):
+    for identity, title, phrases in (
+        ('track-svd', 'Track co-occurrence · SVD', ('listening-day baskets', 'co-membership baskets')),
+        ('item2vec', 'Track co-occurrence · Item2Vec', ('eligible exact plays and date-only observations', 'local calendar day')),
+    ):
         baskets.get_by_role('region', name='Used by').locator(f'[data-inspect="{identity}"]').click()
         model = page.get_by_role('dialog', name=title, exact=True)
-        expect(model).to_contain_text('eligible exact plays and date-only observations')
-        expect(model).to_contain_text('local calendar day')
+        for phrase in phrases:
+            expect(model).to_contain_text(phrase)
         model.get_by_role('region', name='Inputs from').locator('[data-inspect="relationship-baskets"]').click()
 
 

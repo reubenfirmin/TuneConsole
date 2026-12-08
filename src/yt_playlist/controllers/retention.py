@@ -2,7 +2,8 @@
 
 
 class Retention:
-    def __init__(self, database, enrichment, models, embeddings, profiles, predictions, managed, collections):
+    def __init__(self, database, enrichment, models, embeddings, profiles, predictions, managed, collections,
+                 undo=None):
         self.database = database
         self.enrichment, self.models = enrichment, models
         self.embeddings = embeddings
@@ -10,6 +11,7 @@ class Retention:
         self.predictions = predictions
         self.managed = managed
         self.collections = collections
+        self.undo = undo
         self._lock = database._lock
 
     @property
@@ -45,6 +47,12 @@ class Retention:
 
     def maintain_runtime_history(self, now):
         return self.managed.repository.maintain_history(now)
+
+    def maintain_undo_history(self, now):
+        if self.undo is None:
+            return {'relationships': 0, 'edit_undo': 0, 'actions': 0,
+                    'playlist_backups': 0, 'undo_locks': 0, 'pending': False}
+        return self.undo.maintain(now)
 
     def reclaim_database_pages(self, pages=256):
         return self.managed.repository.reclaim_pages(pages=pages)

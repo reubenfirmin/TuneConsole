@@ -5,6 +5,7 @@ import re
 
 from yt_playlist.repos import worker_settings
 from yt_playlist.core.db_revisions import setting_reads
+from yt_playlist.core.recommendation_content import finite
 
 SURFACES = ('daily_model_schedule', 'tv_preparation')
 TV_POOL_LIMIT = 60
@@ -29,12 +30,6 @@ def video_history(raw, limit):
     if not isinstance(values, list):
         return []
     return [video for video in values[-limit:] if isinstance(video, str) and _VIDEO.fullmatch(video)]
-
-
-def finite(value):
-    if type(value) not in (int, float) or not math.isfinite(value):
-        raise ValueError('Expected a finite numeric timestamp')
-    return value
 
 
 def parse(surface, value, built_at):

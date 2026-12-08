@@ -15,7 +15,9 @@ NOW = datetime(2026, 10, 24, 12, tzinfo=timezone.utc).timestamp()
 def reader_for(samples, *, now=NOW, zone='UTC'):
     repo = Mock(spec=('artist_names', 'catalog_rows', 'mix_playlist_ids', 'video_keys',
                       'player', 'observations', 'plays', 'rating_actions', 'feedback',
-                      'prepared', 'impressions', 'prepare_generation'))
+                      'prepared', 'impressions', 'prepare_generation', 'encoded', 'history_counts'))
+    repo.encoded.return_value = None
+    repo.history_counts.return_value = (0, 0)
     repo.artist_names.return_value = {'1': 'Artist'}
     repo.catalog_rows.return_value = [[{'identity_key': 'a', 'artist_id': 1, 'artist': 'Old name',
                                        'genre': 'Jazz', 'title': 'Song', 'video_id': 'va', 'thumbnail': None}]]
@@ -82,9 +84,12 @@ def test_build_uses_the_captured_repository_plan_and_publishes_only_current_inpu
         return current
 
     snapshot = SimpleNamespace(store=reader, _changes=17, publish=guarded_publish)
-    publisher = Mock(spec=('prepare_generation', 'publish_generation'))
+    publisher = Mock(spec=('prepare_generation', 'publish_generation', 'encoded', 'history_counts'))
     publisher.prepare_generation.return_value = plan
-    store = SimpleNamespace(read_snapshot=lambda: nullcontext(snapshot), listening_analytics=publisher)
+    publisher.encoded.return_value = None
+    publisher.history_counts.return_value = (0, 0)
+    store = SimpleNamespace(read_snapshot=lambda: nullcontext(snapshot),
+                            listening_analytics=publisher, settings=reader.settings)
     result = analytics.build(store, NOW)
     arguments = publisher.prepare_generation.call_args
     chunks, manifest, edition, built_at = arguments.args

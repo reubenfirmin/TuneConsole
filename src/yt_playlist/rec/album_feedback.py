@@ -3,7 +3,7 @@ import logging
 import sqlite3
 
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing, check_cancellable_work
-from yt_playlist.library.choice_composition import feedback
+from yt_playlist.composition.choice_composition import feedback
 from yt_playlist.rec.album_feedback_state import state as state
 
 

@@ -17,10 +17,10 @@ from tests.genre_catalog_support import bound_catalog
 from tests.prepared_fixture_support import prepared_template
 from tests.recommendation_support import publish_bundles, seed_bundle_subjects, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
+from yt_playlist.composition import pool_composition
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
-from yt_playlist.rec import (choice_evidence, fresh_pool, home_cards, home_prepared,
-                             library_pool, measurement, mode_surfaces, rec_params, surfaces)
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import choice_evidence, fresh_pool, home_cards, home_prepared, library_pool_inputs as library_pool, measurement, rec_params, surfaces, mode_inputs as mode_surfaces
 from yt_playlist.util.matching import identity_key
 
 
@@ -110,7 +110,7 @@ def test_two_ready_pools_have_ranked_library_and_fresh_inputs(two_ready_pools):
 def test_two_ready_mixes_keep_all_four_slots_without_starting_work(two_ready_pools, monkeypatch, operation):
     def unexpected(*args, **kwargs):
         raise AssertionError("Only a click may rank the missing pools")
-    from yt_playlist.library import pool_composition
+    from yt_playlist.composition import pool_composition
     monkeypatch.setattr(pool_composition, 'library', lambda database: SimpleNamespace(prepare=unexpected))
     monkeypatch.setattr(surfaces, "explore_for_you", unexpected)
     with two_ready_pools.open(':memory:') as store:
@@ -253,7 +253,7 @@ def test_catalog_job_rejoins_one_worker_and_keeps_the_original_exclusions(clicke
 @pytest.fixture
 def completed_catalog_job(clicked_catalog):
     case = clicked_catalog
-    library_pool.prepare(case.store, 1000., case.parameters)
+    pool_composition.prepare_library(case.store, 1000., case.parameters)
     job, created = case.client.app.state.ctx.jobs.create_or_rejoin('library_pool', case.parameters)
     assert created
     job.exclude_keys = case.excluded
@@ -310,7 +310,7 @@ def test_empty_and_failed_library_builds_stop_polling_and_offer_retry(store, mon
         if failed:
             raise RuntimeError("provider internals")
         return {'empty': True}
-    from yt_playlist.library import pool_composition
+    from yt_playlist.composition import pool_composition
     monkeypatch.setattr(pool_composition, 'library', lambda database: SimpleNamespace(prepare=prepare))
     # An explicit empty-lane job needs neither candidate generation nor an
     # already prepared menu. Its terminal fragment is the behavior under test.
@@ -339,7 +339,7 @@ def test_library_pool_rejects_invalid_requests(store, monkeypatch):
         {'family': 'jazz', 'label': 'jazz'}]})
     def unexpected(*args, **kwargs):
         raise AssertionError('Invalid input started a library-pool job')
-    from yt_playlist.library import pool_composition
+    from yt_playlist.composition import pool_composition
     monkeypatch.setattr(pool_composition, 'library', lambda database: SimpleNamespace(prepare=unexpected))
     client = _client(store, prepare=False)
     for data in ({"lane": "unknown", "epoch": "0"}, {"lane": "explore", "epoch": "-1"},
@@ -377,7 +377,7 @@ def test_catalog_build_reaches_unmodeled_library_beyond_other_genres(store, monk
     monkeypatch.setattr(surfaces, 'explore_for_you', score)
     parameters = {'lane': 'explore', 'epoch': 0, 'include_genres': ['jazz'], 'avoid_genres': []}
 
-    library_pool.prepare(store, 1000, parameters)
+    pool_composition.prepare_library(store, 1000, parameters)
     result = library_pool.pick(store, 1000, parameters, exclude_keys=keys[310:322])
 
     assert limits == [340]

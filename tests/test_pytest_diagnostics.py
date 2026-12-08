@@ -361,7 +361,7 @@ def test_unstarted():
                "-p", "no:doctest", "-p", "no:unittest",
                "-q", "--assert=plain", "--tb=no", "--test-progress=" + str(progress), "--cov=subject", "--cov-context=test",
                "--cov-report=", "--cov-config=" + str(tmp_path / "coverage.ini"),
-               "--fixture-root=" + str(tmp_path / "fixtures")]
+               "--fixture-root=" + str(tmp_path / "fixtures"), "--ignore=fixtures"]
     if workers:
         # Each probe deliberately interrupts the run. Let both actual workers
         # drain, with no replacement process collecting an already stopped run.

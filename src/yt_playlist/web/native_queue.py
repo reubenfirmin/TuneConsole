@@ -5,7 +5,7 @@ first-song dispatch. Provider indexing and native readback are outside this
 composition: neither is permission to start or advance playback.
 """
 from yt_playlist.core.music_api_contract import PlayMusic
-from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.web.radio_playback import PlaybackRequest
 
 
@@ -30,6 +30,11 @@ def native_queue_request(ctx, playlist_id, *, mirror=None, seed_playback=None):
             boundaries.append(index)
     account = next((account for account in ctx.store.accounts.get_accounts()
                     if account.id == mirror['account_id']), None)
+    entry_by_id = {entry['id']: entry for entry in mirror.get('entries', ())}
+    video_id_groups = tuple(
+        tuple(dict.fromkeys([item['video_id'], *(entry_by_id.get(item['local_id'], {}).get('youtube_ids') or ())]))
+        for item in projected
+    )
     # Give the companion every safe native boundary. It must not need another
     # backend reply between already saved songs. A local successor is a source
     # handoff: suppress native autoplay there until the shared player has
@@ -37,4 +42,5 @@ def native_queue_request(ctx, playlist_id, *, mirror=None, seed_playback=None):
     return PlaybackRequest(mirror['provider_playlist_id'],
         tuple(item['video_id'] for item in projected), refresh=True,
         advance_from=(tuple(boundaries), account.brand_account_id or '') if account else None,
-        local_after=tuple(local_after), seed_playback=seed_playback)
+        local_after=tuple(local_after), seed_playback=seed_playback,
+        video_id_groups=video_id_groups)

@@ -8,7 +8,7 @@ from yt_playlist.repos.catalog_query import LIBRARY_TRACKS_SQL, playable_tracks_
 from yt_playlist.repos.rating_queries import liked_music_selection, LIKED, RATING_JOIN
 from yt_playlist.repos.base import Repo, snapshot_read
 from yt_playlist.repos.rec_eligibility import exclude_ids, duration_clause
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 class RecCandidatesRepo(Repo):

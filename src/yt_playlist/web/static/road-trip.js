@@ -7,28 +7,7 @@
 // control panel rather than a one-shot create dialog. Text fields wait for Apply, so the re-render a
 // submit triggers can't pull the field out from under you mid-word.
 function roadTripBalance(rows) {
-  function apportion(weights, total) {
-    const sum = weights.reduce((a, b) => a + b, 0);
-    const raw = weights.map(v => total * (sum ? v / sum : 1 / weights.length));
-    const values = raw.map(Math.floor);
-    const order = raw.map((v, i) => i).sort((a, b) => (raw[b] - values[b]) - (raw[a] - values[a]));
-    const left = total - values.reduce((a, b) => a + b, 0);
-    order.slice(0, left).forEach(i => values[i]++);
-    return values;
-  }
-  let shares = rows.map(row => row.balance_pct);
-  // Templates and JS can update before an already-running Python server is restarted. Normalize
-  // its older response too; the versioned slider endpoint prevents submitting to its old math.
-  if (shares.some(value => value == null)) {
-    const pinned = rows.map((row, i) => i).filter(i => rows[i].target != null);
-    const floating = rows.map((row, i) => i).filter(i => rows[i].target == null);
-    const requested = pinned.reduce((sum, i) => sum + rows[i].target, 0);
-    const claimed = pinned.length ? (rows.length === 1 ? Math.round(requested * 100)
-      : floating.length ? Math.min(100, Math.round(requested * 100)) : 100) : 0;
-    shares = rows.map(() => 0);
-    apportion(pinned.map(i => rows[i].target), claimed).forEach((v, i) => { shares[pinned[i]] = v; });
-    apportion(floating.map(i => rows[i].share || 0), 100 - claimed).forEach((v, i) => { shares[floating[i]] = v; });
-  }
+  const shares = rows.map(row => row.balance_pct);
   return {
     shares,
     error: '',

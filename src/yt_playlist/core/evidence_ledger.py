@@ -17,7 +17,9 @@ from collections import Counter
 from yt_playlist.core.activity import check_cancellable_work
 from .evidence_contract import artifact_components as _components, canonical
 from .evidence_paths import record_id
-from yt_playlist.repos.sqlite_lifecycle import database_path
+from yt_playlist.core import file_paths
+from yt_playlist.core.fao import _sync_directory
+from yt_playlist.core.sqlite_lifecycle import database_path
 
 
 class EvidenceConflict(ValueError):
@@ -35,13 +37,11 @@ class EvidenceBudgetExceeded(ValueError):
 
 
 def root_for_database(path, memory_key):
-    return (Path(path).with_name(Path(path).name + '.evidence') if path else
-            Path(tempfile.gettempdir()) / 'tuneconsole-evidence' / str(memory_key))
+    return file_paths.root_for_database(path, memory_key, 'evidence')
 
 
 def directory(conn):
-    return root_for_database(database_path(conn),
-                             getattr(conn, '_policy_memory_key', id(conn)))
+    return file_paths.directory(conn, 'evidence')
 
 
 def library_byte_budget(recordings):
@@ -52,15 +52,6 @@ def library_byte_budget(recordings):
     There is no fixed upper ceiling; orphan collection remains independent of capacity.
     """
     return 32 * 1024 * 1024 + max(0, recordings) * 32 * 1024
-
-
-def _sync_directory(path):
-    if hasattr(os, 'O_DIRECTORY'):
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
 
 def _mkdir(path):

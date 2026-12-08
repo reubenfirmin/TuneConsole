@@ -113,7 +113,7 @@ const video = {paused:scenario !== 'playing', duration:200, seeking:false,
 const window = {addEventListener: (name, fn) => {handlers[name]=fn;},
   postMessage: msg => {
     if (!msg.__tcSensorProbe) return;
-    queueMicrotask(() => handlers.message({source:window,data:{__tcSensorVersion:4,
+    queueMicrotask(() => handlers.message({source:window,origin:'https://music.youtube.com',data:{__tcSensorVersion:4,
       __tcSensorRevision:8,__tcSensorProbeId:msg.__tcSensorProbe.id,
       __tcNow:{videoId, paused:video.paused, playlist:'PL', brandKnown:scenario!=='unknown_account',
         brandId:scenario==='wrong_account'?'other':'brand',

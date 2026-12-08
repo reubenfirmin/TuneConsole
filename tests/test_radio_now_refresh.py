@@ -10,10 +10,10 @@ from yt_playlist.repos import live_group_queries
 from tests.radio_session_support import controlled_radio_checkpoints, poc, play, wait_for_preparation
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import embedding_vectors as embed, radio_tuning, rec_params
 from yt_playlist.rec.radio_candidates import RadioCandidates
-from yt_playlist.library import listening_composition
+from yt_playlist.composition import listening_composition
 from yt_playlist.web import radio_recording_playback, radio_session
 
 
@@ -218,7 +218,6 @@ def test_refresh_keeps_completed_sample_then_uses_new_policy_on_the_next_pass(ac
 
 
 def test_new_session_crosses_groups_without_any_fixed_modes(store, prepared):
-    assert not store.modes.list_modes()
     c = RadioCandidates(store, 100_000, {**radio_tuning.DEFAULTS, 'theme': 0})
     try:
         assert set(c.pools) == set(live_group_queries.member_keys(store.conn).values())

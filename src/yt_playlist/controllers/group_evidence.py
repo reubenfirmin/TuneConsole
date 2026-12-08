@@ -2,9 +2,10 @@
 import time
 
 from yt_playlist.controllers.group_reference_context import resolve
-from yt_playlist.core import group_evidence, recommendation_references
-from yt_playlist.core.prepared_references import FIELDS, PREPARED
-from yt_playlist.core.recommendation_outputs import CollectionProgress
+from yt_playlist.core import group_evidence
+from yt_playlist.repos import recommendation_references
+from yt_playlist.controllers.prepared_references import FIELDS, PREPARED
+from yt_playlist.repos.recommendation_outputs import CollectionProgress
 
 
 class GroupEvidence:

@@ -314,7 +314,7 @@ def playback_inbox_files(queue):
 def test_capture_ignores_live_file_locks_and_missing_files(capture_paths):
     from tests.library_image.capture import capture
     from yt_playlist.core import playback_inbox_file, wiki_cache
-    from yt_playlist.library.playback_inbox_composition import inbox_for_database
+    from yt_playlist.composition.playback_inbox_composition import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)
@@ -397,8 +397,8 @@ def test_capture_keeps_wikipedia_cards_for_offline_story_preparation(file_backed
     from tests.library_image.capture import capture
     from yt_playlist.controllers.story_preparation import StoryPreparation
     from yt_playlist.core import wiki_cache
-    from yt_playlist.core.store import Store
-    from yt_playlist.rec import into_recently
+    from yt_playlist.composition.store import Store
+    from yt_playlist.composition import into_recently
 
     source = file_backed_store
     now = 1_800_000_000
@@ -431,7 +431,7 @@ def test_capture_keeps_spotify_reports_and_receipts_without_the_donor(file_backe
     from tests.library_image.capture import capture, rebase, relocate
     from yt_playlist.core import collection_recovery
     from yt_playlist.repos import spotify_records
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     source = file_backed_store
     account = source.accounts.upsert_account('Owner', None, True)
@@ -479,7 +479,7 @@ def test_capture_keeps_spotify_reports_and_receipts_without_the_donor(file_backe
 def test_capture_keeps_only_numeric_evidence_selected_by_sql(tmp_path, monkeypatch, publish_after_sql):
     from tests.library_image import capture
     from yt_playlist.core.evidence_ledger import EvidenceLedger
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     source = tmp_path / 'source.db'
     target = tmp_path / 'candidate'
@@ -543,7 +543,8 @@ def test_capture_reads_committed_wal_without_copying_it(capture_paths, regular):
 
 def test_capture_expires_superseded_model_provenance(capture_paths):
     from tests.library_image.capture import capture
-    from yt_playlist.core import vibe_model_files, vibe_provenance
+    from yt_playlist.core import vibe_model_files
+    from yt_playlist.composition import vibe_provenance
     from yt_playlist.core.destination_schema import statements
 
     source, target = capture_paths
@@ -555,12 +556,13 @@ def test_capture_expires_superseded_model_provenance(capture_paths):
     with closing(sqlite3.connect(source)) as connection, connection:
         connection.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)')
         connection.execute('INSERT INTO settings VALUES (?,?)', (vibe_model_files.HEAD_PREFIX + 'test', head))
-        connection.execute('CREATE TABLE recording_vibes(prediction_id INTEGER)')
-        connection.execute('INSERT INTO recording_vibes VALUES (1),(NULL)')
-        connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY,model_generation BLOB, '
-                           'provenance_state TEXT,provenance_file_id INTEGER,provenance_fingerprint BLOB, '
-                           'provenance_bytes INTEGER)')
-        connection.executemany("INSERT INTO predictions(id,model_generation,provenance_state) VALUES (?,?,'ready')",
+        connection.execute('CREATE TABLE recording_vibes(recording_id INTEGER,vibe TEXT,prediction_id INTEGER)')
+        connection.execute("INSERT INTO recording_vibes VALUES (1,'v',1),(2,'v',NULL)")
+        connection.execute('CREATE TABLE predictions(id INTEGER PRIMARY KEY,recording_id INTEGER,vibe TEXT,'
+                           'model_generation BLOB,provenance_state TEXT,provenance_file_id INTEGER,'
+                           'provenance_fingerprint BLOB,provenance_bytes INTEGER)')
+        connection.executemany("INSERT INTO predictions(id,recording_id,vibe,model_generation,provenance_state) "
+                               "VALUES (?,1,'v',?,'ready')",
                                rows)
         for sql in statements():
             if sql.startswith('CREATE TRIGGER predictions_provenance_'):
@@ -600,7 +602,8 @@ def test_capture_copies_runtime_metadata_from_installed_layout(capture_paths, in
     import time
 
     from tests.library_image.capture import capture
-    from yt_playlist.core import metadata_file_contract, metadata_runtime_files
+    from yt_playlist.core import metadata_file_contract
+    from yt_playlist.repos import metadata_runtime_files
 
     source, target = capture_paths
     fetched = time.time()
@@ -673,7 +676,7 @@ def test_capture_reads_closed_wal_database_from_readonly_directory(capture_paths
 def test_playback_inbox_snapshot_reads_the_last_published_generation(capture_paths, monkeypatch):
     from tests.library_image.capture import capture
     from yt_playlist.core import fao
-    from yt_playlist.library.playback_inbox_composition import inbox_for_database
+    from yt_playlist.composition.playback_inbox_composition import inbox_for_database
     source, target = capture_paths
     queue = inbox_for_database(source, 'controlled')
     identity = queue.capture('player', 1, {'videoId': 'original'}, 1)

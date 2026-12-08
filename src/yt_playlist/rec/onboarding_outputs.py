@@ -22,7 +22,7 @@ def starter_album(store):
 
 def select_starter_album(albums, *, saved):
     """Detached release selection; an incidental track never supplies a tracklist."""
-    from yt_playlist.library.album_fetch import is_owned_youtube_album
+    from yt_playlist.util.music_catalog import is_owned_youtube_album
     usable = [album for album in albums if bool(album.get('title')) and (
         (album.get('browse') or '').startswith('MPRE') or is_owned_youtube_album(album.get('browse') or ''))]
     if not usable:

@@ -1,7 +1,7 @@
 """Publish complete, durable playlist backups before any destructive operation."""
 from types import SimpleNamespace
 
-from yt_playlist.library.analysis import SYSTEM_PLAYLIST_IDS
+from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
 from yt_playlist.library.playlist_snapshot import validate_playlist
 from yt_playlist.util.matching import track_artist
 from yt_playlist.util.retry import with_retry

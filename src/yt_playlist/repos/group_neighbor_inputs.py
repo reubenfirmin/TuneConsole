@@ -1,7 +1,7 @@
 """Catalog and current-group facts for sparse-neighbor preparation and replay."""
 from yt_playlist.repos.catalog_query import LIBRARY_RECORDINGS_SQL
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def library_identity_artists(conn):
@@ -51,49 +51,33 @@ def flat_home_lane_recordings(conn, purposes):
 
 def recording_descriptions(conn, keys):
     """Human-readable catalog facts for a bounded graph diagnostic sample."""
-    if not keys:
-        return {}
-    marks = in_placeholders(keys)
-    return {row[0]: {'title': row[1], 'artist': row[2], 'genre': row[3]}
-            for row in conn.execute(
+    descriptions = {}
+    for batch in chunked(keys):
+        marks = in_placeholders(batch)
+        for row in conn.execute(
                 'SELECT identity_key,COALESCE(effective_title,title),'
                 'COALESCE(effective_artist,artist),COALESCE(effective_genre_key,genre_key) '
-                f'FROM recordings WHERE identity_key IN ({marks})', tuple(keys))}
+                f'FROM recordings WHERE identity_key IN ({marks})', batch):
+            descriptions[row[0]] = {'title': row[1], 'artist': row[2], 'genre': row[3]}
+    return descriptions
 
 
 def measured_vibe_fits(conn, recording_ids):
-    """Load direct measurements for the admitted recordings in one query.
+    """Load direct measurements for the admitted recordings in bounded chunks.
 
     These fits carry independent evidence from captured audio. A musical profile
     can have no sound dimensions even when the recording has measured Vibes.
     The source and support establish independent measurement evidence.
     """
     fits = {}
-    ids = list(recording_ids)
-    if not ids:
-        return fits
-    marks = in_placeholders(ids)
-    for recording_id, vibe, score, support, source in conn.execute(
-            'SELECT recording_id,vibe,score,support,source '
-            f'FROM recording_vibes WHERE recording_id IN ({marks}) '
-            "AND source='audio_measurement' AND support>0", ids):
-        fits.setdefault(recording_id, {})[vibe] = {
-            'score': score, 'support': support, 'source': source}
+    for batch in chunked(recording_ids):
+        marks = in_placeholders(batch)
+        for recording_id, vibe, score, support, source in conn.execute(
+                'SELECT recording_id,vibe,score,support,source '
+                f'FROM recording_vibes WHERE recording_id IN ({marks}) '
+                "AND source='audio_measurement' AND support>0", batch):
+            fits.setdefault(recording_id, {})[vibe] = {
+                'score': score, 'support': support, 'source': source}
     return fits
-
-
-def pending_grooming_evidence(conn):
-    """Recording IDs whose current musical evidence has queued replacements."""
-    return {row[0] for row in conn.execute('''
-        SELECT r.id FROM recordings r WHERE r.content_pending_position IS NOT NULL
-        UNION
-        SELECT s.recording_id FROM enrichment_provider_state s
-        JOIN enrichment_provider_config c ON c.provider=s.provider
-        WHERE s.queued=1 AND c.status='available'
-        UNION
-        SELECT l.recording_id FROM rec_musical_links l
-        JOIN rec_musical_sources s ON s.source_key=l.source_key
-        WHERE s.pending_position IS NOT NULL
-    ''')}
 
 

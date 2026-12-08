@@ -7,7 +7,7 @@ from playwright.sync_api import expect
 import pytest
 
 from tests.conftest import FakeClient, _track
-from yt_playlist.library.sync import sync_identity
+from tests.sync_support import sync_identity
 
 
 @pytest.mark.parametrize('width', [1440])

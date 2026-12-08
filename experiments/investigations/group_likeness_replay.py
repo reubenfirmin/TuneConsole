@@ -11,7 +11,7 @@ import random
 
 import numpy as np
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import group_similarity, musical_profiles
 from yt_playlist.repos import group_neighbor_inputs
 

@@ -10,7 +10,7 @@ from yt_playlist.controllers.enrichment_state import EnrichmentState, RECONCILE_
 from yt_playlist.controllers.enrichment import Enrichment
 from yt_playlist.controllers.metadata_choices import MetadataChoices
 from yt_playlist.core.activity import WorkBudgetExceeded
-from yt_playlist.core.metadata_runtime_files import RuntimeMetadataFiles
+from yt_playlist.repos.metadata_runtime_files import RuntimeMetadataFiles
 from yt_playlist.repos.metadata_observations import MetadataObservation, SubjectChanged
 from yt_playlist.core.metadata_contract import Capture
 from yt_playlist.core.evidence_ledger import canonical

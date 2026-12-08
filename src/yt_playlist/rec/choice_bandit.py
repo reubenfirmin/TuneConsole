@@ -5,11 +5,7 @@ with a known selection supplies relative choice evidence for visible alternative
 and missing downstream observations supply no failure. Response strengths are explicit hypotheses.
 Correlated menus are capped at one unit per musical group and UTC day.
 """
-import hashlib
-import json
 import math
-
-import numpy as np
 
 from yt_playlist.core.activity import check_cancellable_work
 from yt_playlist.library.listen_derive import classify_exit
@@ -21,15 +17,7 @@ POLICY = 'theme-raw-genre-response-v2'
 
 def parameters(store):
     return {name: rec_params.get_param(store, 'bandit_reward_' + name) for name in WEIGHTS} | {
-        'window_d': rec_params.get_param(store, 'bandit_window_d'),
-        'match_threshold': rec_params.get_param(store, 'modes_match_threshold')}
-
-
-def generation(modes):
-    values = [{key: (np.asarray(mode[key]).tolist() if key == 'centroid' else mode[key])
-               for key in ('mode_id', 'space', 'centroid', 'rep_keys')}
-              for mode in sorted(modes, key=lambda mode: mode['mode_id'])]
-    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+        'window_d': rec_params.get_param(store, 'bandit_window_d')}
 
 
 def _decisions(offers, visible, selections):
@@ -124,63 +112,3 @@ def observations(decisions, excluded, *, params, expanded_options, rating_advanc
                    'selected': selected,
                    'day': int(at // 86400), 'offer_at': offer['at'],
                    'expires_at': offer['at'] + params['window_d'] * 86400}
-
-
-def compile(observed, current, now, *, params, axes, mode_axes, excluded):
-    since = now - params['window_d'] * 86400
-    modes = {mode['mode_id']: mode for mode in current}
-    mode_genres = {mid: [entry[0] if isinstance(entry, (list, tuple)) else entry
-                        for entry in mode.get('families') or []] for mid, mode in modes.items()}
-    mode_families = {mid: {mode_axes.get(genre, ('', None))[0] for genre in genres}
-                     for mid, genres in mode_genres.items()}
-    units, expirations = {}, []
-    for observation in observed:
-        families = {axes.get(genre, ('', None))[0] for genre in observation['option']['genres']}
-        matches = [mid for mid, current_families in mode_families.items() if families & current_families]
-        # Legacy modes have no current raw-genre membership. A unique broad
-        # family match is admissible; ambiguous children get no invented wins.
-        if len(matches) != 1:
-            excluded['unmapped_mode'] += 1
-            continue
-        mid = matches[0]
-        positive, negative = observation['positive'], observation['negative']
-        if positive + negative == 0:
-            continue
-        unit = units.setdefault((mid, observation['day']), {'positive': 0., 'negative': 0., 'menus': set()})
-        unit['positive'] = max(unit['positive'], positive)
-        unit['negative'] = max(unit['negative'], negative)
-        unit['menus'].add(observation['opportunity'])
-        expirations.append(observation['expires_at'])
-    rows = {}
-    for (mid, day), unit in units.items():
-        row = rows.setdefault(mid, {'mode_id': mid, 'label': modes[mid]['label'],
-                                   'positive': 0., 'negative': 0., 'days': 0, 'menus': 0})
-        scale = max(1., unit['positive'] + unit['negative'])
-        row['positive'] += unit['positive'] / scale
-        row['negative'] += unit['negative'] / scale
-        row['days'] += 1
-        row['menus'] += len(unit['menus'])
-    for row in rows.values():
-        alpha, beta = 1 + row['positive'], 1 + row['negative']
-        row['estimate'] = alpha / (alpha + beta)
-        rng = np.random.default_rng(row['mode_id'])
-        row['low'], row['high'] = map(float, np.quantile(rng.beta(alpha, beta, 8192), [.1, .9]))
-    state = {'schema': 1, 'policy': POLICY, 'parameters': params, 'generation': generation(current),
-             'rows': list(rows.values()), 'excluded': excluded}
-    effective = {'policy': POLICY, 'parameters': params, 'generation': state['generation'],
-                 'rows': [{key: row[key] for key in ('mode_id', 'positive', 'negative', 'days')}
-                          for row in state['rows']]}
-    state['state_version'] = hashlib.sha256(json.dumps(effective, sort_keys=True).encode()).hexdigest()
-    return {**state, 'at': now, 'since': since, 'expires_at': min(expirations) if expirations else None}
-
-
-def stats(store, now):
-    """Unknown/stale compiled state returns a neutral prior; never revive legacy pseudo-failures."""
-    state = store.rec_proposals.get_proposals('choice_bandit')
-    if state is None:
-        return None  # Before first shared compilation, legacy diagnostics remain compatible.
-    if (state.get('policy') != POLICY or state['at'] > now or state['parameters'] != parameters(store)
-            or state['generation'] != generation(store.modes.list_modes(active_only=True))
-            or state['expires_at'] is not None and now >= state['expires_at']):
-        return {}
-    return {row['mode_id']: (row['positive'], row['positive'] + row['negative']) for row in state['rows']}

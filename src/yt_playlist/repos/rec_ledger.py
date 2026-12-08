@@ -3,7 +3,7 @@
 Reports load a coherent set of detached inputs on a private snapshot. Recommendation
 services own statistical interpretation; this repository owns persistence and retention.
 """
-from yt_playlist.core import served_facts
+from yt_playlist.repos import served_facts
 from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.repos import album_playback_context
 from yt_playlist.repos import playback_bindings
@@ -11,7 +11,7 @@ from yt_playlist.repos import recording_library
 from yt_playlist.repos import recommendation_impressions, served_impression_facts
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
 from yt_playlist.repos.scorecard_attribution import ScorecardFacts
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 RETENTION_BATCH_SIZE = 256
 IMPRESSION_FIELDS = ('id', 'request_id', 'surface', 'lane', 'mode_id', 'identity_key', 'rank', 'score',

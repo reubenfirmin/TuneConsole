@@ -6,10 +6,10 @@ or open a transaction.
 from yt_playlist.core.document_paths import record_id
 from yt_playlist.repos.recommendation_chunks import OWNER as CHUNK_OWNER
 from yt_playlist.core.recommendation_content import FILE_IDENTITY, FILE_KIND
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 OWNERS = frozenset({CHUNK_OWNER, 'listening_output_files', 'home_display_files',
-                   'recommendation_report_files', 'radio_seed_output', 'model_autotune_output'})
+                   'recommendation_report_files', 'radio_seed_output'})
 
 
 def reserve(conn, owner, surface, chunk_key, integrity):

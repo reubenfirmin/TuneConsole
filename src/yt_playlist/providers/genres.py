@@ -10,7 +10,7 @@ _active_keys = None
 
 def snapshot(store):
     """Capture one immutable vocabulary for a whole enrichment command."""
-    from yt_playlist.controllers.enrichment_configuration import EnrichmentConfiguration
+    from yt_playlist.providers.enrichment_configuration import EnrichmentConfiguration
     return EnrichmentConfiguration(None, store.genres).matcher()
 
 

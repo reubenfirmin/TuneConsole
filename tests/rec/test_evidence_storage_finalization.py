@@ -9,7 +9,7 @@ from yt_playlist.core.evidence_inventory import Inventory
 from yt_playlist.core.evidence_ledger import EvidenceLedger
 from yt_playlist.core.evidence_paths import maintenance_path
 from yt_playlist.core.evidence_retirement import Retirements, BATCH
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence
 from yt_playlist.repos.evidence_files import EvidenceFileRepo
 

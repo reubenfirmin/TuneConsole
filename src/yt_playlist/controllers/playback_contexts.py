@@ -1,5 +1,6 @@
 """Exact playback attribution, with catalog observations committed first."""
 from yt_playlist.core.playback_context_policy import pending_album
+from yt_playlist.core.worker_coordinator import finalizer
 
 BINDING_LIMIT = 64
 
@@ -12,6 +13,7 @@ class PlaybackContexts:
     def album(self):
         return self.repository.album_context_values()
 
+    @finalizer
     def remember_album(self, value):
         with self.guard():
             value = pending_album(value)
@@ -21,10 +23,12 @@ class PlaybackContexts:
                     self.tracks.observe_track_entry(video, '', '', preferred_key='@unresolved-video:' + video)
             return self.repository.put_album_context(value, album_id)
 
+    @finalizer
     def bind_album(self, pending, account_id):
         with self.guard():
             return self.repository.bind_album_context(pending, account_id)
 
+    @finalizer
     def bind_choice(self, account_id, playlist, video, opportunity, option, now, window_s, *, response_id=None):
         with self.guard():
             if not self.repository.video_exists(video):

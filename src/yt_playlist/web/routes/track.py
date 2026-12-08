@@ -45,7 +45,7 @@ def build(ctx):
         profile, sources, truncated = track_detail.profile_evidence(ctx.store, track, known)
         browse = track.get('album_browse')
         relationships = (ctx.store.tracks.recording_relationships(
-            video, local=bool(local), include_works=False) if known else None)
+            video, local=bool(local), include_works=False, now=ctx.now()) if known else None)
         rating = recording_rating(track) if known else 'INDIFFERENT'
         from yt_playlist.web.context import Ctx
         playlists = Ctx.playlist_queries(ctx).listing(playlist_ids=[p['id'] for p in track['playlists']])
@@ -103,7 +103,7 @@ def build(ctx):
             raise HTTPException(404, 'Track not found')
         video = track.get('source_key') or track['video_id']
         relationships = ctx.store.tracks.recording_relationships(
-            video, local=bool(track.get('local_id')), include_works=False)
+            video, local=bool(track.get('local_id')), include_works=False, now=ctx.now())
         variants = track_detail.variants(ctx.store, track, relationships)
         source = next((row for row in variants if row['id'] == source_id
                        and row.get('source_link', {}).get('action') == action
@@ -122,35 +122,6 @@ def build(ctx):
             response.headers['HX-Replace-Url'] = track_url(track)
             return response
         return RedirectResponse(track_url(track), status_code=303)
-
-    def local_rating(request, media_id):
-        music = request.app.state.local_music
-        track = music.catalog['tracks'].get(media_id)
-        if not track:
-            raise HTTPException(404, 'Track not found')
-        reference = track['recordingReference']
-        return reference, ctx.store.tracks.recording_rating_status(track['recordingId'])
-
-    @router.get('/track/{video_id}/local-rating')
-    def read_local_rating(request: Request, video_id: str):
-        reference, status = local_rating(request, video_id)
-        return {'recording': reference, 'status': status}
-
-    @router.post('/track/{video_id}/local-rating')
-    async def update_local_rating(request: Request, video_id: str, recording: str = Form(max_length=36),
-                            status: Literal['LIKE', 'DISLIKE', 'INDIFFERENT'] = Form()):
-        music = request.app.state.local_music
-
-        def source():
-            return music.catalog['tracks'].get(video_id)
-
-        track = await run_in_threadpool(source)
-        if not track or track['recordingReference'] != recording:
-            raise HTTPException(409, 'The recording changed')
-        from yt_playlist.web.context import Ctx
-        result = await Ctx.playback_commands(ctx).rate_recording(track['recordingId'], status, advance=False)
-        status = await run_in_threadpool(ctx.store.tracks.recording_rating_status, track['recordingId'])
-        return {**result, 'status': status}
 
     @router.get('/track/{video_id}/history')
     def track_history(request: Request, video_id: str):

@@ -12,19 +12,19 @@ from fastapi.testclient import TestClient
 import pytest
 
 from experiments.audio_lab_tools.training import train_vibes as trainer
-from tests.test_audio_vibes import sample
+from tests.test_audio_vibes import legacy_sample, sample
 from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.core import features
 from yt_playlist.providers.base import MetadataObservation
 from experiments.audio_lab_tools.legacy import audio_vibe_model as model
 from experiments.audio_lab_tools.legacy import audio_vibe_prediction as heuristic
-from yt_playlist.core import audio_vibe_metadata, metadata_runtime_files
+from yt_playlist.repos import audio_vibe_metadata, metadata_runtime_files
 from yt_playlist.web.app import create_app
 
 
 def excerpts(video='observed_song'):
-    first = sample()
-    return [{**sample(run_id=first['run_id'], point=point), 'video_id': video}
+    first = legacy_sample()
+    return [{**legacy_sample(run_id=first['run_id'], point=point), 'video_id': video}
             for point in ('thirty', 'middle', 'two_thirds')]
 
 
@@ -132,7 +132,7 @@ def test_track_feedback_joins_samples_from_independent_playbacks(store, tmp_path
 
     if feedback_first:
         leave_feedback()
-    measurements = [sample(point=point) for point in ('thirty', 'middle', 'two_thirds')[:count]]
+    measurements = [legacy_sample(point=point) for point in ('thirty', 'middle', 'two_thirds')[:count]]
     for index, row in enumerate(measurements):
         store.audio_vibes.save_sample(row, index + 10)
     if not feedback_first:
@@ -169,9 +169,9 @@ def test_replay_replaces_old_measurements_without_requiring_another_answer(store
     frozen = store.audio_vibes.feedback(original[0]['run_id'])
     # An interrupted replay refreshes its captured point; the other observed
     # points remain useful even though they were captured on an earlier play.
-    replay = sample(point='thirty', relaxed=.9, aggressive=.1)
+    replay = legacy_sample(point='thirty', relaxed=.9, aggressive=.1)
     store.audio_vibes.save_sample(replay, 10)
-    unrelated = sample()
+    unrelated = legacy_sample()
     unrelated['video_id'] = 'another-track-with-the-same-title'
     store.audio_vibes.save_sample(unrelated, 11)
     database = tmp_path / 'replay.db'
@@ -289,7 +289,8 @@ def test_missing_invalid_or_incompatible_model_leaves_current_heuristic_intact(t
 
 
 def test_feedback_freezes_model_identity_when_artifact_is_replaced(store, tmp_path, monkeypatch):
-    samples = excerpts()
+    first = sample()
+    samples = [sample(run_id=first['run_id'], point=point) for point in ('thirty', 'middle', 'two_thirds')]
     path = tmp_path / 'model.json'
     path.write_text(json.dumps(artifact(samples)))
     monkeypatch.setenv(model.ENVIRONMENT_KEY, str(path))

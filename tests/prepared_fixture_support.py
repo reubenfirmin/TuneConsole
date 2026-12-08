@@ -12,17 +12,25 @@ from tempfile import TemporaryDirectory
 import pytest
 from tests.audio_model_support import disable_models
 
-from yt_playlist.core import file_owners, file_paths, served_facts
-from yt_playlist.repos.sqlite_lifecycle import coordinate_updates
+from yt_playlist.core import file_paths
+from yt_playlist.composition import file_owners
+from yt_playlist.repos import served_facts
+from yt_playlist.core.sqlite_lifecycle import coordinate_updates
 from yt_playlist.repos import publication_files
 from yt_playlist.core.db_revisions import Revisions
-from yt_playlist.core.store import Store
-from yt_playlist.repos.connection import ConnectionRepo
+from yt_playlist.composition.store import Store
+from yt_playlist.core.connection import ConnectionRepo
 from tests.store_fixture_support import PristineSchema, initialize_consumer, revision_definitions
 
 
-BODY_OWNERS = ('evidence_ledger', 'album_description_files', 'sample_files', 'metadata_runtime_files',
-    'collection_recovery', 'recommendation_outputs')
+BODY_OWNERS = {
+    'evidence_ledger': 'yt_playlist.core.evidence_ledger',
+    'album_description_files': 'yt_playlist.core.album_description_files',
+    'sample_files': 'yt_playlist.repos.sample_files',
+    'metadata_runtime_files': 'yt_playlist.repos.metadata_runtime_files',
+    'collection_recovery': 'yt_playlist.core.collection_recovery',
+    'recommendation_outputs': 'yt_playlist.repos.recommendation_outputs',
+}
 
 
 def assert_upgrade_phase(template, version):
@@ -43,8 +51,8 @@ def roots(conn):
     result['served_facts'] = served_facts.directory(conn)
     result['playback_inbox'] = file_paths.directory(conn, 'playback-feedback')
     result['group_documents'] = file_paths.directory(conn, 'groups')
-    for name in BODY_OWNERS:
-        module = importlib.import_module('yt_playlist.core.' + name)
+    for name, module_name in BODY_OWNERS.items():
+        module = importlib.import_module(module_name)
         if name == 'sample_files':
             result[name] = module.directory(conn, memory_key=getattr(conn, '_policy_memory_key', None))
         else:

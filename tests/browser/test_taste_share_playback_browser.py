@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.web.test_taste_share import profile
-from yt_playlist.core.taste_share import encode_profile
+from yt_playlist.library.taste_share import encode_profile
 from yt_playlist.web.app import create_app
 
 

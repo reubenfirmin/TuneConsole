@@ -52,13 +52,38 @@ class MirrorClient:
             raise OSError('add acknowledgement lost')
         return {'status': 'STATUS_SUCCEEDED'}
 
-    def ensure_playlist_items(self, identity, items):
+    def ensure_playlist_items(self, identity, items, *, exact=False):
         """Simulate an extension which handles its requirement immediately.
 
         Dedicated extension tests exercise its independent persistence/retry loop.
         Backend callers receive no acknowledgement, even with this fast browser.
         """
         self.requirements.append(deepcopy(items))
+        if exact and items:
+            tracks = list(self.playlists[identity]['tracks'])
+            used = set()
+            matched = []
+            for item in items:
+                idx = next((i for i, track in enumerate(tracks)
+                            if i not in used and track['videoId'] in item['videoIds']), -1)
+                if idx >= 0:
+                    used.add(idx)
+                matched.append(idx)
+            extras = [track for i, track in enumerate(tracks) if i not in used]
+            if extras and all(track.get('setVideoId') for track in extras):
+                self.remove_playlist_items(identity, extras)
+            present = {track['videoId'] for track in self.playlists[identity]['tracks']}
+            missing = []
+            for item, idx in zip(items, matched):
+                if idx < 0 and not present.intersection(item['videoIds']):
+                    missing.append(item['videoId'])
+                    present.add(item['videoId'])
+            for start in range(0, len(missing), 100):
+                try:
+                    self.add_playlist_items(identity, missing[start:start + 100])
+                except OSError:
+                    pass
+            return
         present = {track['videoId'] for track in self.playlists[identity]['tracks']}
         missing = [item['videoId'] for item in items if not present.intersection(item['videoIds'])]
         for start in range(0, len(missing), 100):
@@ -317,7 +342,7 @@ def test_generated_playlist_repairs_any_observed_sequence_to_its_saved_occurrenc
 def test_generated_partial_write_recovers_the_latest_saved_order_after_restart(store, tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     account = store.accounts.upsert_account('main', None, True)
     playlist = store.playlists.create_device_playlist('Chosen Mix Tape',
@@ -369,7 +394,7 @@ def test_extension_addition_needs_no_backend_receipt_after_restart(
         store, tmp_path, monkeypatch, generated, acknowledgement, remote_type):
     import sqlite3
     from contextlib import closing
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     account = store.accounts.upsert_account('main', None, True)
     playlist = store.playlists.create_device_playlist('Songs', [_video(store, 'one')],

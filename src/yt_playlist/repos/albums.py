@@ -3,7 +3,7 @@ from contextlib import contextmanager
 
 from yt_playlist.repos import album_tracklists, genre_classifications
 from yt_playlist.repos.base import Repo, synchronized, snapshot_read, lookup_read
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 class AlbumRepo(Repo):

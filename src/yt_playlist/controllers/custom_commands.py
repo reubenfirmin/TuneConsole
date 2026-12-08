@@ -20,14 +20,16 @@ OUTPUT_BYTES = 16 * 1024
 
 class CustomCommands:
     def __init__(self, settings, history, metadata, resolve, *, already_liked=None,
-                 work, now=time.time, lock=None):
+                 playlist=None, work, now=time.time, lock=None):
         self.settings, self.history, self.metadata, self.resolve = settings, history, metadata, resolve
         self.now = now
         self.already_liked = already_liked or (lambda _recording_id: False)
+        self.playlist = playlist or (lambda _playlist_id: None)
         self.work = work
-        # Domain callbacks already hold the Store lock. Use that same lock in
-        # composition so a configuration write cannot invert the lock order.
+        # Own an independent lock for in-memory command state/dispatch; never
+        # borrow the SQLite writer lock or hold self.lock across DB or subprocess I/O.
         self.lock = lock if lock is not None else threading.RLock()
+        self._config_lock = threading.RLock()
         self.pending = queue.Queue()
         self.future = None
         self.process = None
@@ -57,11 +59,12 @@ class CustomCommands:
 
     def save(self, definition, key=None):
         definition = CommandDefinition.model_validate(definition)
-        with self.lock:
-            if key is not None and key not in self.definitions:
-                raise ValueError('Command no longer exists')
-            key = key or PREFIX + uuid4().hex
-            proposed = {**self.definitions, key: definition}
+        with self._config_lock:
+            with self.lock:
+                if key is not None and key not in self.definitions:
+                    raise ValueError('Command no longer exists')
+                key = key or PREFIX + uuid4().hex
+                proposed = {**self.definitions, key: definition}
             upstreams = {command_id: next((trigger.command_id for trigger in value.triggers
                          if trigger.kind == 'command_exit'), None)
                          for command_id, value in proposed.items()}
@@ -75,15 +78,18 @@ class CustomCommands:
                     if current not in proposed:
                         raise ValueError('Choose an existing upstream command')
             self.settings.set_setting(key, definition.model_dump_json())
-            self.definitions = proposed
+            with self.lock:
+                self.definitions = proposed
         return key
 
     def delete(self, key):
-        with self.lock:
-            if any(trigger.command_id == key for value in self.definitions.values() for trigger in value.triggers):
-                raise ValueError('Change commands that depend on this command first')
+        with self._config_lock:
+            with self.lock:
+                if any(trigger.command_id == key for value in self.definitions.values() for trigger in value.triggers):
+                    raise ValueError('Change commands that depend on this command first')
             self.settings.delete_setting(key)
-            self.definitions.pop(key, None)
+            with self.lock:
+                self.definitions.pop(key, None)
 
     def interested(self, *kinds):
         with self.lock:
@@ -120,10 +126,11 @@ class CustomCommands:
                 event = self.event(kind, **context)
                 for key, definition in definitions:
                     self._enqueue(key, definition, event)
-            if liked_definitions:
-                recording = self.resolve(context)
-                if recording is not None and self.already_liked(recording):
-                    liked_event = self.event('play_complete_already_liked', **{**context, 'recording_id': recording})
+        if liked_definitions:
+            recording = self.resolve(context)
+            if recording is not None and self.already_liked(recording):
+                liked_event = self.event('play_complete_already_liked', **{**context, 'recording_id': recording})
+                with self.lock:
                     for key, definition in liked_definitions:
                         self._enqueue(key, definition, liked_event)
 
@@ -134,16 +141,20 @@ class CustomCommands:
             definition = self.definitions.get(key)
             if definition is None or not definition.enabled:
                 raise ValueError('Choose an enabled command')
-            events = []
-            for track in tracks:
-                event = self.event(kind, **track, **(context or {}))
-                event['recording_id'] = self.resolve(event)
-                if event['recording_id'] is None:
-                    raise ValueError('Track no longer exists')
-                # Existence only; metadata is assembled off the request path.
-                events.append(event)
-            if not events:
-                raise ValueError('Select at least one track')
+        events = []
+        for track in tracks:
+            event = self.event(kind, **track, **(context or {}))
+            event['recording_id'] = self.resolve(event)
+            if event['recording_id'] is None:
+                raise ValueError('Track no longer exists')
+            # Existence only; metadata is assembled off the request path.
+            events.append(event)
+        if not events:
+            raise ValueError('Select at least one track')
+        with self.lock:
+            definition = self.definitions.get(key)
+            if definition is None or not definition.enabled:
+                raise ValueError('Choose an enabled command')
             for event in events:
                 self._enqueue(key, definition, event)
         return len(events)
@@ -191,13 +202,21 @@ class CustomCommands:
             record['event'] = envelope['event']
             record['track_title'] = (envelope['metadata'] or {}).get('title')
             stdin = json.dumps(envelope, ensure_ascii=False, allow_nan=False).encode()
+            if self.stopping.is_set():
+                record['status'] = 'cancelled'
+                return record
+            process = subprocess.Popen(definition.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, shell=False, start_new_session=True)
             with self.lock:
                 if self.stopping.is_set():
-                    record['status'] = 'cancelled'
-                    return record
-                process = subprocess.Popen(definition.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, shell=False, start_new_session=True)
-                self.process = process
+                    cancelled = True
+                else:
+                    cancelled = False
+                    self.process = process
+            if cancelled:
+                self._terminate(process)
+                record['status'] = 'cancelled'
+                return record
             outputs = {}
 
             def drain(name, pipe):

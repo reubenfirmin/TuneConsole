@@ -35,11 +35,11 @@ async def radio_launches(client, ctx, store, bridge, report, *, tuning_and_vibes
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from tests.conftest import FakeClient, _track
     from tests.test_playlist_mirroring import MirrorClient
-    from yt_playlist.library.sync import sync_identity
+    from tests.sync_support import sync_identity
     from yt_playlist.rec import rec_params, recurring_choice_fit
     from uuid import uuid4
     from yt_playlist.core.music_api_contract import PlayMusic
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
 
     class Provider(MirrorClient):
         def __init__(self):
@@ -263,7 +263,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
     os.environ['YT_PLAYLIST_HOME'] = str(path.with_suffix('.home'))
     os.environ.pop('DEEPSEEK_API_KEY', None)
     from yt_playlist.core.bridge import Bridge
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
     from yt_playlist.providers import enrichment
     from yt_playlist.rec import transient
     from yt_playlist.web.app import create_app
@@ -459,7 +459,7 @@ async def check(path, report_path, *, launch_radio=False, launch_mix=None, check
              patch.object(ConnectionLock,'release',observed_release), \
              patch.object(store._lock._diagnostics,'record',observed_wait), \
              patch('yt_playlist.web.background_jobs.BackgroundJobs._sync'), \
-             patch('yt_playlist.core.updatecheck._raw_version', return_value='0.0.0.dev0'), \
+             patch('yt_playlist.composition.updatecheck._raw_version', return_value='0.0.0.dev0'), \
              patch('yt_playlist.enrich.artwork.retry_due', return_value=0):
             app = create_app(store, lambda: {}, bridge=bridge, background_work=True)
             ctx = app.state.ctx

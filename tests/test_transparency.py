@@ -44,4 +44,5 @@ def test_transparency_note_when_muted(store):
     returning_listener(store, 'mixes', now=1)
     store.settings.set_setting("last_sync_at", "1.0")        # synced -> the gated muted-artist note renders
     store.rec_model.record_feedback("for_you", "artist:Coldplay", "mute", now=1.0)
-    assert "muted artist" in c.get("/").text and "Taste Model" in c.get("/").text
+    panel = c.get("/?panel=directions&fragment=1").text
+    assert "muted artist" in panel and "Taste Model" in panel

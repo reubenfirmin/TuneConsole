@@ -6,7 +6,8 @@ import json
 
 from yt_playlist.core.onboarding_progress import MAIN_PATH
 from yt_playlist.providers import deepseek, enrichment, lastfm
-from yt_playlist.rec import account_growth, artist_start, home_prepared, home_vibe, into_recently, tv
+from yt_playlist.composition import into_recently
+from yt_playlist.rec import account_growth, artist_start, home_prepared, home_vibe, tv
 from yt_playlist.library import onboarding_upgrade_readiness as growth_readiness
 from yt_playlist.repos.recommendation_impressions import STORY_VIEW_COOLDOWN_S
 

@@ -6,7 +6,7 @@ from contextlib import closing
 import pytest
 
 from tests.home_fixture_support import browser_store
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos.worker_settings import save
 
 
@@ -103,7 +103,7 @@ def test_consumer_mutations_never_reach_another_fixture(request, fixture_name, _
         assert snapshot.store.settings.get_setting('fixture_private_value') is None
         store.settings.set_setting('fixture_private_value', value)
         store.tracks.upsert_track('fixture_private_track', 'Private song', 'Private artist', 'Private album', 200)
-        assert not snapshot.publish(lambda: published.append(True))
+        assert not snapshot.publish(lambda: published.append(True), validate_inputs=True)
     assert not published
     with store.read_snapshot() as snapshot:
         assert snapshot.store.settings.get_setting('fixture_private_value') == value

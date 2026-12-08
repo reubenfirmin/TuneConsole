@@ -50,7 +50,7 @@
       window.playbackController?.observeYouTube(data, requestedAt);
     }
     if (tv?.active()) data = {...data, connected: true, now_playing: tv.snapshot(),
-      resumable_player: null, radio_resume: null, radio: false, radio_ready: false};
+      resumable_player: null, radio: false, radio_ready: false};
     stopProgressTimer();
     if (expiry !== null) clearTimeout(expiry);
     expiry = null;
@@ -103,7 +103,7 @@
           last_known_player: bridgeSnapshot?.connected &&
             (bridgeSnapshot.now_playing || bridgeSnapshot.last_known_player),
           resumable_player: bridgeSnapshot?.resumable_player,
-          radio_resume: bridgeSnapshot?.radio_resume, ratingVersion: bridgeSnapshot?.ratingVersion});
+          ratingVersion: bridgeSnapshot?.ratingVersion});
       })
       .finally(() => {
         clearTimeout(deadline);

@@ -320,19 +320,9 @@ def test_learning_drills_into_recent_events_and_published_support(live_app, stor
 
 
 @pytest.mark.parametrize("width", [1440])
-def test_other_learning_shows_real_choices_sources_and_dated_saved_changes(live_app, store, page, width, tmp_path, request):
+def test_other_learning_shows_real_sources_and_dated_saved_changes(live_app, store, page, width, tmp_path, request):
     from yt_playlist.rec import graduation
 
-    store.modes.replace_modes([
-        {"mode_id": mid, "label": label, "families": [["house", 1]],
-         "centroid": np.array([1., 0.], dtype=np.float32), "size": 20, "rep_keys": []}
-        for mid, label in [(1, 'House & "Techno"'), (2, "Acoustic")] +
-                         [(mid, f"Group {mid}") for mid in range(3, 9)]], [], 1)
-    store.modes.log_impressions(0, [(f"lane{mid}", mid) for mid in range(3, 9)], 5)
-    store.modes.log_impressions(1, [("a", 1), ("b", 2)], 10)
-    store.modes.log_impressions(2, [("a", 1)], 20)
-    store.modes.log_pick(1, 2, 30)
-    store.modes.log_pick(2, 2, 40)  # selections can outnumber offers
     store.rec_model.set_weight("lane:deep_cut", 2, now=1)
     graduation.graduate_facet(store, "genre:techno", -2, 200, source_label="dislike")
     for i in range(52):
@@ -343,29 +333,6 @@ def test_other_learning_shows_real_choices_sources_and_dated_saved_changes(live_
     page.set_viewport_size({"width": width, "height": 1000})
     page.goto(live_app + "/taste#learning")
     expect(page.locator(".learning-card")).to_have_count(6)
-    choices = page.locator(".learning-card--choices")
-    expect(choices.locator(".learning-dial-value")).to_contain_text(re.compile(r"2\s*mix selections"))
-    expect(choices.locator(".learning-meter-copy")).to_contain_text("2 selected · 1 offered · 2 selections overall")
-    expect(choices.locator(".learning-entry-name")).to_have_text(["Acoustic", 'House & "Techno"'] + [f"Group {mid}" for mid in range(3, 7)])
-    expect(choices.locator(".learning-entry").first).to_have_attribute("aria-label", re.compile("2 selected · 1 offered"))
-    pager_bottoms = page.locator(".learning-other .learning-pagination:visible").evaluate_all(
-        "pagers => pagers.map(pager => pager.getBoundingClientRect().bottom)")
-    assert len(pager_bottoms) == 2 and max(pager_bottoms) - min(pager_bottoms) <= 1
-    expect(choices.locator(".learning-entry-updated").first).to_have_attribute("datetime", "1970-01-01T00:00:40.000Z")
-    next_choices = choices.get_by_role("button", name="Next mix choices", exact=True)
-    expect(next_choices).to_have_text("Next")
-    expect(next_choices.locator("svg")).to_have_count(0)
-    next_choices.click()
-    expect(choices.locator(".learning-pagination")).to_contain_text("7–8 of 8")
-    expect(choices.locator(".learning-entry-name").first).to_have_text("Group 7")
-    choices.get_by_role("button", name=re.compile("^Chosen")).click()
-    expect(choices.locator(".learning-entry-name")).to_have_text("Acoustic")
-    expect(choices.locator(".learning-entry-name").first).to_have_text("Acoustic")
-    choices.get_by_role("button", name=re.compile("^Unchosen")).click()
-    expect(choices.locator(".learning-entry-name").first).to_have_text('House & "Techno"')
-    expect(choices.locator(".learning-dial-value")).to_contain_text(re.compile(r"0\s*mix selections"))
-    choices.get_by_role("searchbox", name="Search mix choices", exact=True).fill("Group 8")
-    expect(choices.locator(".learning-entry-name")).to_have_text("Group 8")
     sources = page.locator(".learning-card--sources")
     expect(sources.locator(".learning-dial-value")).to_contain_text(re.compile(r"×2.00\s*current source weight"))
     expect(sources.locator(".learning-meter-copy")).to_contain_text("Neutral ×1.00 · range ×0.20 to ×3.00")

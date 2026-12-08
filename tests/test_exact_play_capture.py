@@ -68,11 +68,11 @@ const document={addEventListener(){},querySelector(selector){
 const pageContext=vm.createContext({window,document,navigator:{mediaSession:{metadata:null}},URL,Intl,
   location:{href:'https://music.youtube.com/watch?v=browsed&list=PL_browsed'},
   chrome:{runtime:{onMessage:{addListener(fn){runtime=fn;}},
-    sendMessage(msg){worker.playback.receive(msg,{tab});}}},
+    sendMessage(msg){worker.playback.receive(msg,{tab, url: tab.url});}}},
   console:{log(){},warn(){}},setInterval(fn){polls.push(fn);return polls.length;},
   clearInterval(){},setTimeout(){},clearTimeout(){}});
 const flush=()=>{while(queued.length){const data=queued.shift();
-  for(const fn of handlers)fn({source:window,data});}};
+  for(const fn of handlers)fn({source:window,origin:'https://music.youtube.com',data});}};
 vm.runInContext(fs.readFileSync('extension/content.js','utf8'),pageContext);
 vm.runInContext(fs.readFileSync('extension/nowplaying_main.js','utf8'),pageContext);
 flush();
@@ -100,10 +100,13 @@ for(const fn of polls)fn();flush();
     if scenario == 'known_title_variant':
         for video, title in [('current', 'Song'), ('next', 'Next song')]:
             store.tracks.upsert_track(video, title, 'Artist', '', 200)
+    from yt_playlist.composition import playback_feedback
+
     ctx = SimpleNamespace(store=store)
     plays = [frame for frame in frames if frame["type"] == "play"]
     for index, frame in enumerate(plays):
         handle_play_event(ctx, frame, 1000.0 + index * 300)
+    playback_feedback.drain(store)
 
     events = store.history.play_events_since(0)
     if scenario in {"organic", "generated", "known_title_variant"}:

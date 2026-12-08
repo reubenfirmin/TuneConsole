@@ -14,11 +14,11 @@ from tests.genre_catalog_support import bound_catalog
 from tests.recommendation_support import publish_bundles, seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.repos import listening_writes as listening
+from yt_playlist.composition import mode_composition
 from yt_playlist.repos import recommendation_chunks
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
-from yt_playlist.rec import (candidate_refresh, discover, home_prepared,
-                             embedding_vectors, measurement, mode_inputs, mode_surfaces, surfaces, taste_modes)
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import candidate_refresh, discover, home_prepared, embedding_vectors, measurement, mode_inputs, surfaces, mode_inputs as mode_surfaces
 
 
 @pytest.fixture
@@ -66,15 +66,6 @@ def _seed_ranker_inputs(store):
     # actual scoring, bucketing, disk publication and simultaneous listening.
     assert model_support.build_track_model(store) == 9
     assert model_support.build_content_model(store) == 9
-    snapshot = store.rec_model.content_generation()
-    keys, matrix, _index = embedding_vectors.load_content_vectors(store, snapshot=snapshot)
-    centroid = matrix.mean(axis=0)
-    centroid /= np.linalg.norm(centroid)
-    store.modes.replace_modes([{'mode_id': 1, 'label': 'Prepared region',
-        'families': [['Jazz', 3], ['Rock', 3], ['Techno', 3]], 'centroid': centroid,
-        'size': len(keys), 'rep_keys': keys,
-        'space': embedding_vectors.content_space_id(store, snapshot=snapshot)}], [], 2000)
-    assert taste_modes.live_modes(store)
 
 
 def playback_library(store):
@@ -223,7 +214,7 @@ def test_bundle_publication_keeps_one_coherent_generation_during_playback(
     # Detailed ranker/SQL profiling belongs to the independent real-ranker
     # control, rather than wrapping every cursor in these publication cases.
     started, cpu = time.monotonic(), time.thread_time()
-    result = mode_surfaces.prepare_bundles(library, 2000)
+    result = mode_composition.prepare_bundles(library, 2000)
     record_property('wall_seconds', time.monotonic() - started)
     record_property('thread_cpu_seconds', time.thread_time() - cpu)
     assert result is captured[0]
@@ -292,9 +283,15 @@ def test_discovery_preserves_current_tiles_when_a_consumed_receipt_changes(libra
         return rows
 
     monkeypatch.setattr(discover, 'pick_discovered_albums', pick_then_change_receipt)
-    assert home_prepared.prepare_discovery(library, 2100) is None
+    result = home_prepared.prepare_discovery(library, 2100)
     assert calculated == ['new-album']
-    assert home_prepared.load_discovery(library) == (newer if change == 'selected-display' else previous)
+    if change == 'selected-display':
+        assert result is None
+        assert home_prepared.load_discovery(library) == newer
+    else:
+        assert result is not None
+        assert result['discovery_albums'][0]['browse_id'] == 'new-album'
+        assert home_prepared.load_discovery(library) == result
 
 
 @pytest.mark.parametrize('change', ['feedback', 'preferences', 'model', 'schema', 'external-writer'])
@@ -323,7 +320,7 @@ def test_captured_rankings_finish_despite_input_changes_but_preserve_the_schema_
         return result
 
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', superseded)
-    result = mode_surfaces.prepare_bundles(library, 2000)
+    result = mode_composition.prepare_bundles(library, 2000)
     if change == 'schema':
         assert result is None
         assert library.recommendations.heads() == old_heads
@@ -334,11 +331,13 @@ def test_captured_rankings_finish_despite_input_changes_but_preserve_the_schema_
 
 
 @pytest.mark.parametrize('table', ['play_event_calendar', 'play_event_sources'])
-def test_default_snapshot_publication_still_rejects_listening_projection_changes(library, table):
+def test_strict_snapshot_publication_rejects_listening_projection_changes(library, table):
     with library.read_snapshot() as snapshot:
         snapshot.store.conn.execute('SELECT * FROM ' + table).fetchall()
         playback_change(library, 'calendar-update' if table.endswith('calendar') else 'source-update')
-        assert not snapshot.publish(lambda: pytest.fail('Published changed authoritative listening data'))
+        assert not snapshot.publish(lambda: pytest.fail('Published changed authoritative listening data'),
+                                    validate_inputs=True)
+        assert snapshot.publish(lambda: None)
 
 
 def test_real_rankers_finish_from_pinned_inputs_while_playback_arrives(ranker_library, monkeypatch, record_property):
@@ -438,7 +437,7 @@ def test_published_rankings_retain_rows_after_later_explicit_suppression(ranker_
     # Real scoring is owned immediately above; this case owns the real typed
     # publication and render-time verdict against its captured lower result.
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', captured_rankings)
-    result = mode_surfaces.prepare_bundles(library, 2000)
+    result = mode_composition.prepare_bundles(library, 2000)
     assert result
     assert library.recommendations.head('home')['id'] == library.recommendations.head('fresh')['id']
     assert [row['key'] for row in library.recommendations.page('home', 'all', 'temporal')] == [

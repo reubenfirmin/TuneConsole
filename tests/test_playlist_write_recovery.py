@@ -1,7 +1,8 @@
 """An uncertain write must never be replayed or reported as a rejected occurrence."""
 import pytest
 from tests.web_consumer_support import install_routes, route_schema, route_store
-from yt_playlist.library import playlist_creation, playlist_generated
+from yt_playlist.library import playlist_creation
+from yt_playlist.library import generated_acquisition as playlist_generated
 
 from yt_playlist.library.playlist_writes import add_items, add_items_resilient, PlaylistAddUncertain
 

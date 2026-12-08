@@ -9,10 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 from yt_playlist.core.activity import Activity
-from yt_playlist.core.playback_feedback import drain
+from yt_playlist.composition.playback_feedback import drain
 from yt_playlist.core import fao
 from yt_playlist.core.evidence_ledger import EvidenceLedger
-from yt_playlist.library.choice_composition import playback
+from yt_playlist.composition.choice_composition import playback
 from yt_playlist.rec import choice_evidence as choices
 from yt_playlist.rec.rec_worker import RecWorker
 from yt_playlist.rec.worker_queue import Job
@@ -234,12 +234,10 @@ def test_storage_pressure_preserves_capture_context_and_responses_until_due_retr
 
 
 def test_worker_reclaims_acknowledged_diagnostics_for_the_actual_failed_allocation(capture, monkeypatch):
-    from tests.rec.test_choice_bandit import modes
-    from yt_playlist.rec.choice_context import checkpoint
+    from yt_playlist.core.choice_checkpoints import checkpoint
     store, worker = capture
-    modes(store)
-    groups = [{**mode, 'centroid': mode['centroid'].tolist()}
-              for mode in store.modes.list_modes(active_only=True)]
+    groups = [{'mode_id': 1, 'label': 'Group 1', 'families': [['Jazz', 2]], 'centroid': [1.0, 0.0], 'size': 2, 'rep_keys': ['a', 'b']},
+              {'mode_id': 2, 'label': 'Group 2', 'families': [['House', 2]], 'centroid': [0.0, 1.0], 'size': 2, 'rep_keys': ['a', 'b']}]
     ledger = store.rec_ledger.evidence()
     monkeypatch.setattr(store.rec_ledger, 'evidence', lambda: ledger)
     worker.ctx.now_fn = lambda: 2000
@@ -279,13 +277,11 @@ def test_worker_reclaims_acknowledged_diagnostics_for_the_actual_failed_allocati
 
 @pytest.mark.parametrize('shared_components', [False, True], ids=['manifest', 'shared-components'])
 def test_preparation_reclaims_capacity_and_keeps_original_inputs(capture, monkeypatch, shared_components):
-    from tests.rec.test_choice_bandit import modes
-    from yt_playlist.rec.choice_context import checkpoint
+    from yt_playlist.core.choice_checkpoints import checkpoint
 
     store, worker = capture
-    modes(store)
-    groups = [{**mode, 'centroid': mode['centroid'].tolist()}
-              for mode in store.modes.list_modes(active_only=True)]
+    groups = [{'mode_id': 1, 'label': 'Group 1', 'families': [['Jazz', 2]], 'centroid': [1.0, 0.0], 'size': 2, 'rep_keys': ['a', 'b']},
+              {'mode_id': 2, 'label': 'Group 2', 'families': [['House', 2]], 'centroid': [0.0, 1.0], 'size': 2, 'rep_keys': ['a', 'b']}]
     ledger = store.rec_ledger.evidence()
     monkeypatch.setattr(store.rec_ledger, 'evidence', lambda: ledger)
     originals = []
@@ -400,6 +396,7 @@ def test_ledger_retention_preserves_response_admitted_after_protection_inventory
 
 
 def test_scheduled_retention_yields_to_an_arriving_choice(capture, monkeypatch):
+    from yt_playlist.core import evidence_inventory
     from yt_playlist.core.evidence_inventory import Inventory
 
     store, worker = capture
@@ -407,7 +404,7 @@ def test_scheduled_retention_yields_to_an_arriving_choice(capture, monkeypatch):
     offer = choices.issue(store, 'albums', [{'id': 'a'}], 90, context={'at': 90})
     flush(store, worker)
     store.evidence_files.update_maintenance(phase='retention')
-    entry = Inventory._entry
+    entry = Inventory._entry_for_identity
     admitted = False
 
     def admit_during_scan(inventory, *args):
@@ -418,7 +415,8 @@ def test_scheduled_retention_yields_to_an_arriving_choice(capture, monkeypatch):
             assert ledger.get('response', 'during-retention') is None
         return entry(inventory, *args)
 
-    monkeypatch.setattr(Inventory, '_entry', admit_during_scan)
+    monkeypatch.setattr(evidence_inventory, 'YIELD_CHECK_EVERY', 1)
+    monkeypatch.setattr(Inventory, '_entry_for_identity', admit_during_scan)
     worker.jobs.merge(Job.EVIDENCE_STORAGE)
     worker.work.command(lambda: list(worker._run_pending()))
     flush(store, worker)
@@ -433,7 +431,7 @@ def test_scheduled_retention_yields_to_an_arriving_choice(capture, monkeypatch):
 
 
 def test_retained_mix_start_waits_for_queued_offer(capture):
-    from yt_playlist.core import playback_feedback
+    from yt_playlist.composition import playback_feedback
 
     store, worker = capture
     account = store.accounts.upsert_account('Main', None, True)

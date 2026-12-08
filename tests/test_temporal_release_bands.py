@@ -6,8 +6,9 @@ import uuid
 import numpy as np
 import pytest
 
-from yt_playlist.core.store import Store
-from yt_playlist.rec import candidate_refresh, group_home, mode_inputs, mode_surfaces as ms, ppr, surfaces, vibe_pools
+from yt_playlist.composition import mode_composition
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import candidate_refresh, group_home, mode_inputs, ppr, surfaces, vibe_pools, mode_selection as ms
 from yt_playlist.util.matching import identity_key
 from tests.group_support import publish_keyed
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator
@@ -119,7 +120,7 @@ def temporal_templates(_pristine_current_schema):
                 def build(source):
                     with pytest.MonkeyPatch.context() as patch:
                         membership = _library(source, patch, key[0], modes=2)
-                        payload = ms.prepare_bundles(source, now=1000) if prepared else None
+                        payload = mode_composition.prepare_bundles(source, now=1000) if prepared else None
                     return membership, payload
 
                 templates[key] = resources.enter_context(
@@ -133,7 +134,7 @@ def temporal_templates(_pristine_current_schema):
 def test_computed_bands_rotate_relative_to_library(temporal_store, monkeypatch, years):
     store = temporal_store
     membership = _library(store, monkeypatch, list(years) * 40, modes=2)
-    payload = ms.prepare_bundles(store, now=1000)
+    payload = mode_composition.prepare_bundles(store, now=1000)
     cuts = payload["_meta"]["year_cuts"]
     assert years[0] <= cuts[0] < years[1] <= cuts[1] < years[2]
     with store.read_view() as reader:
@@ -161,7 +162,7 @@ def test_computed_bands_rotate_relative_to_library(temporal_store, monkeypatch, 
 def test_credible_date_bands_survive_a_bucket_full_of_older_tracks(temporal_store, monkeypatch, epoch, year):
     store = temporal_store
     membership = _library(store, monkeypatch, [1970] * 40 + [1995] * 40 + [2020] * 40, modes=2)
-    ms.prepare_bundles(store, now=1000)
+    mode_composition.prepare_bundles(store, now=1000)
     cards = _date_cards(store, epoch)
     assert len(cards) == 1, f"The full library has 40 releases per mode from {year}"
     assert {track["year"] for track in cards[0]["tracks"]} == {year}
@@ -200,7 +201,7 @@ def test_each_date_band_keeps_candidates_past_newer_and_unknown_releases(tempora
         assert reader.recommendations.head('home') is None
     from yt_playlist.rec import rec_params
     rec_params.set_param(store, 'modes_cand_per_mode', cap)
-    payload = ms.prepare_bundles(store, now=1000)
+    payload = mode_composition.prepare_bundles(store, now=1000)
 
     # One shared pool keeps the complete catalog; date and current membership
     # are applied when Home assembles the card.
@@ -223,7 +224,7 @@ def test_each_date_band_keeps_candidates_past_newer_and_unknown_releases(tempora
 def test_missing_years_do_not_make_a_sparse_library_credible(temporal_store, monkeypatch):
     store = temporal_store
     _library(store, monkeypatch, [1990] * 29 + [None] * 50)
-    payload = ms.prepare_bundles(store, now=1000)
+    payload = mode_composition.prepare_bundles(store, now=1000)
     assert len(payload["all"]["explore"]) == 79
     assert payload["_meta"]["year_cuts"] is None
     assert all(_date_cards(store, epoch) == [] for epoch in range(3))
@@ -232,7 +233,7 @@ def test_missing_years_do_not_make_a_sparse_library_credible(temporal_store, mon
 def test_single_year_catalog_omits_empty_bands_and_unknown_dates(temporal_store, monkeypatch):
     store = temporal_store
     _library(store, monkeypatch, [2024] * 40 + [None] * 20)
-    payload = ms.prepare_bundles(store, now=1000)
+    payload = mode_composition.prepare_bundles(store, now=1000)
     assert payload["_meta"]["year_cuts"] == [2024, 2024]
     cards = _date_cards(store, 0)
     assert len(cards) == 1 and len(cards[0]["tracks"]) == ms.PROTO_SIZE

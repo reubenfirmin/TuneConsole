@@ -1,5 +1,6 @@
 """Discovery expiry follows actual exposure across playback and recommendation views."""
 from types import SimpleNamespace
+import time
 from uuid import uuid4
 import json
 
@@ -8,8 +9,17 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import FakeClient
 from tests.web.test_recording_ratings import identified_local
+from yt_playlist.composition import playback_feedback
 from yt_playlist.library import live_plays
 from yt_playlist.web.app import create_app
+
+
+def wait_feedback(store):
+    deadline = time.monotonic() + 5
+    while store.playback_feedback.pending() and time.monotonic() < deadline:
+        if not playback_feedback.drain(store, limit=128):
+            time.sleep(0.01)
+    assert not store.playback_feedback.pending()
 
 
 def discovery_track(store, video='discovery-song', title='New song'):
@@ -34,6 +44,7 @@ def test_confirmed_play_is_counted_as_a_play_not_a_recommendation(store, playlis
     ctx = SimpleNamespace(store=store)
     live_plays.handle_play_event(ctx, body, 100)
     live_plays.handle_play_event(ctx, body, 120)
+    wait_feedback(store)
     assert presentation(store, recording) == {
         'discovery_first_shown': 100, 'discovery_last_shown': 100, 'discovery_offered_count': 0}
     assert store.discovery.discovery_track_view(120, 30)[0]['plays'] == 1
@@ -111,6 +122,7 @@ def test_visible_recording_endpoint_persists_and_logs_exact_subject_once(store, 
         assert client.post('/discovery/impressions', json=payload).status_code == 204
         assert client.post('/discovery/impressions', json=payload).status_code == 204
         assert client.post('/discovery/impressions', json={**payload, 'view_id': str(uuid4())}).status_code == 204
+        wait_feedback(store)
     assert presentation(store, recording)['discovery_offered_count'] == 1
     assert f'view={payload["view_id"]}' in caplog.text
     assert f'surface={surface}' in caplog.text
@@ -131,8 +143,10 @@ def test_local_listen_uses_the_same_presentation_and_retains_its_original_clock(
         assert client.post(url, json={**payload, 'audible': 1}).status_code == 409
         assert presentation(store, recording)['discovery_first_shown'] is None
         assert client.post(url, json=payload).status_code == 204
+        wait_feedback(store)
         now[0] = 200
         assert client.post(url, json=payload).status_code == 204
+        wait_feedback(store)
     assert presentation(store, recording) == {
         'discovery_first_shown': 100, 'discovery_last_shown': 100, 'discovery_offered_count': 0}
     assert store.discovery.discovery_track_view(200, 30)[0]['plays'] == 1
@@ -146,6 +160,7 @@ def test_on_air_preview_playback_and_history_count_one_recommendation(store):
         payload = {'kind': 'track', 'recording_ids': [recording], 'view_id': str(uuid4()),
                    'surface': 'on-air-stream', 'offer_id': 'on-air-stream:one'}
         assert client.post('/discovery/impressions', json=payload).status_code == 204
+        wait_feedback(store)
         store.history.record_play_event(account, key, 'discovery-song', 300,
                                         playlist_ytm_id='on-air', context_choice=True)
         assert client.post('/discovery/impressions', json={
@@ -178,13 +193,16 @@ def test_same_offer_survives_page_changes_but_a_new_offer_can_count_again(store)
                'view_id': str(uuid4()), 'offer_id': 'on-air-stream:first'}
     with TestClient(app, base_url='http://localhost') as client:
         assert client.post('/discovery/impressions', json=payload).status_code == 204
+        wait_feedback(store)
         now[0] = 200
         assert client.post('/discovery/impressions', json={**payload, 'view_id': str(uuid4())}).status_code == 204
+        wait_feedback(store)
         assert presentation(store, recording) == {
             'discovery_first_shown': 100, 'discovery_last_shown': 100, 'discovery_offered_count': 1}
         # A stream replacement offers the song anew even on the same page.
         assert client.post('/discovery/impressions', json={
             **payload, 'offer_id': 'on-air-stream:replacement'}).status_code == 204
+        wait_feedback(store)
         assert presentation(store, recording) == {
             'discovery_first_shown': 100, 'discovery_last_shown': 200, 'discovery_offered_count': 2}
         assert client.post('/discovery/impressions', json={

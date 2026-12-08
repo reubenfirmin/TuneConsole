@@ -210,8 +210,9 @@ def test_expired_controls_are_neutral_while_the_worker_holds_a_write(
             finally:
                 store.conn.rollback()
 
+    from yt_playlist.core.worker_coordinator import URGENT
     work = client.app.state.ctx.work
-    pending = work.start_worker(hold_write)
+    pending = work.start_worker(hold_write, priority=URGENT)
     try:
         assert entered.wait(5)
         with ThreadPoolExecutor(1) as requests:

@@ -8,7 +8,7 @@ from tests.conftest import seed_catalog_track
 from tests.rec.test_musical_profiles import source
 from tests.rec.test_progressive import drain
 from yt_playlist.controllers.musical_profiles import MusicalProfiles
-from yt_playlist.library.suggestion_composition import suggestions
+from yt_playlist.composition.suggestion_composition import suggestions
 from yt_playlist.rec import (
     artist_model, content_character, content_model, embed, model_refresh, musical_profiles,
 )
@@ -85,7 +85,9 @@ def test_sparse_character_preserves_support_in_published_track_and_artist_neighb
     videos = [item['video_id'] for item in items]
     assert videos.index('inferred-high') < videos.index('inferred-low')
 
-    artists = dict(artist_model.artist_neighbors(store, 'Seed artist'))
+    ranked = artist_model.ranked_artist_neighbors(store, ['Seed artist'])
+    public = store.artists.public_keys(n.key for n in ranked)
+    artists = {public[n.key]: n.score for n in ranked}
     assert 0 < artists['weak artist'] < artists['strong artist']
     assert 'inferred artist' not in artists
 
@@ -125,7 +127,8 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
 
     previous_artist = artist_vector()
     assert similar() == 'cold'
-    assert artist_model.artist_neighbors(store, 'Artist A', topn=1)[0][0] == 'artist c'
+    top = artist_model.ranked_artist_neighbors(store, ['Artist A'], topn=1)[0]
+    assert store.artists.public_keys([top.key])[top.key] == 'artist c'
     before = store.rec_query.track_audio_features()
     evidence.update({seed: .9, cold: .1})
     for subject in (rid, cold_rid):
@@ -142,7 +145,8 @@ def test_profile_only_updates_and_withdrawals_refresh_serving(store, monkeypatch
     assert preparation.full_due(aged)
     assert model_refresh.rebuild(store, aged)
     assert artist_vector() != previous_artist
-    assert artist_model.artist_neighbors(store, 'Artist A', topn=1)[0][0] == 'artist b'
+    top = artist_model.ranked_artist_neighbors(store, ['Artist A'], topn=1)[0]
+    assert store.artists.public_keys([top.key])[top.key] == 'artist b'
 
     del evidence[seed]
     store.prepared_content.requeue_recording(rid)

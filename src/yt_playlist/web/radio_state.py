@@ -50,17 +50,12 @@ class LaunchAdmission:
 
 @dataclass
 class Session:
-    client: object
     candidates: RadioCandidates
-    identity: object
     title: str
     phase: Phase = Phase.PLAYING
     stop: threading.Event = field(default_factory=threading.Event)
     wake: threading.Event = field(default_factory=threading.Event)
-    selected: list = field(default_factory=list)
-    playlist: str | None = None
     local_id: int | None = None
-    app_owned: bool = False
     tracks: list = field(default_factory=list)
     position: int = -1
     furthest: int = -1
@@ -107,7 +102,7 @@ class Session:
     now_requested_at: float | None = None
 
     def candidate_view(self):
-        return CandidateView(self.candidates, self.directions, tuple(self.selected),
+        return CandidateView(self.candidates, self.directions, tuple(self.tracks),
                              frozenset(self.rejected), frozenset(self.metadata_rejected), self.local_id,
                              self.history_view().current)
 
@@ -133,23 +128,13 @@ class Session:
         self.feedback_seen = set(update.seen)
         self.feedback_dirty = self.feedback_dirty or update.changed
 
-    def accept_tracks(self, tracks, now):
-        """Apply a confirmed queue under the caller's state lock, preserving heard positions."""
-        if [t['video_id'] for t in tracks] == [t['video_id'] for t in self.tracks]:
-            if list(tracks) != self.tracks:
-                self.tracks = list(tracks)
-                by_video = {t['video_id']: t for t in tracks}
-                self.selected = [by_video.get(t['video_id'], t) for t in self.selected]
-                self.metadata_revision += 1
+    def accept_tracks(self, tracks, now=None):
+        """Refresh display metadata on the current queue without changing saved order."""
+        if [t.get('video_id') for t in tracks] != [t.get('video_id') for t in self.tracks]:
             return
-        self.edits.recent_states = [state for state in self.edits.recent_states if now - state['at'] < 60]
-        self.edits.recent_states.append({'ids': [t['video_id'] for t in self.tracks], 'at': now})
-        current = self.tracks[self.position]['video_id'] if self.position >= 0 else None
-        past = {t['video_id'] for t in self.tracks[:self.furthest + 1]}
-        self.position = next((i for i, t in enumerate(tracks) if t['video_id'] == current), -1)
-        self.furthest = max((i for i, t in enumerate(tracks) if t['video_id'] in past), default=-1)
-        self.tracks = list(tracks)
-        self.selected = list(tracks)
+        if list(tracks) != self.tracks:
+            self.tracks = list(tracks)
+            self.metadata_revision += 1
 
     @property
     def starting(self):
@@ -180,8 +165,8 @@ class Session:
 
     def request_stop(self, *, reason='requested'):
         if not self.stopped_by_user:
-            logger.info('Radio stopped: reason=%s episode=%s local_playlist=%s playlist=%s position=%d phase=%s',
-                        reason, self.episode_id, self.local_id, self.playlist, self.position, self.phase)
+            logger.info('Radio stopped: reason=%s episode=%s local_playlist=%s position=%d phase=%s',
+                        reason, self.episode_id, self.local_id, self.position, self.phase)
             self.move(Phase.STOPPING)
         self.stop.set()
         self.wake.set()

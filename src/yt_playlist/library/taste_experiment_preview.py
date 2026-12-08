@@ -3,7 +3,7 @@ from copy import copy
 from math import isclose
 
 from yt_playlist.controllers.taste_experiments import PARAMETERS, ProfileSelectionError, TasteExperiments
-from yt_playlist.library.surface_composition import queries
+from yt_playlist.composition.surface_composition import queries
 from yt_playlist.rec import rec_params
 
 

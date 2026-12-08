@@ -30,12 +30,6 @@ class Schedule:
         return self.due(self.previous(account_id, name))
 
 
-class SyncSchedule(Schedule):
-    """Compatibility capture; the schedule policy itself takes supplied state."""
-    def __init__(self, store, now, **options):
-        super().__init__(store.sync.state(), now, **options)
-
-
 def retained(item):
     """An untouched snapshot keeps both its success and attempt timestamps."""
     result = deepcopy(item)

@@ -4,7 +4,7 @@ import json
 
 from tests.conftest import seed_catalog_track
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.rec import mode_surfaces
+from yt_playlist.rec import mode_inputs as mode_surfaces
 
 
 def mark_video_unavailable(store, video, *, now):
@@ -173,8 +173,9 @@ def publish_bundles(store, bundle, now=1000, *, fresh=(), vibes=False,
         prepared = bundle
         if '_vibes' in prepared and not genre_reserves:
             prepared = {**prepared, '_vibes': {**prepared['_vibes'], 'genres': {}}}
+        from yt_playlist.library import onboarding_evidence
         generation = mode_surfaces._publish_typed_bundles(store, snapshot, prepared,
-            list(fresh), {}, now)
+            list(fresh), {}, now, on_published=onboarding_evidence.ranked)
     assert generation is not None
     if retain_payload:
         retained = bundle

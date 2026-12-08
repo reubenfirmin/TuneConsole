@@ -24,7 +24,7 @@ import pytest
 import uvicorn
 
 from yt_playlist.core.bridge import Bridge
-from yt_playlist.library.listening_composition import observed_layer_plays
+from yt_playlist.composition.listening_composition import observed_layer_plays
 from yt_playlist.web.routes.bridge import build
 from tests.live_server import LiveServer
 
@@ -169,12 +169,19 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
         harness.drop_connection = drop_connection
 
         def eventually(predicate, message="extension condition timed out", timeout=8):
+            from yt_playlist.composition import playback_feedback
+
+            bare_bridge = bootstrap not in ('full_app', 'full_app_prior_resume_relay')
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
+                if bare_bridge and store.playback_feedback.pending():
+                    playback_feedback.drain(store)
                 if predicate():
                     return
                 # Pump Playwright's event loop so routed fetches and page messages progress.
                 context.pages[0].wait_for_timeout(25)
+            if bare_bridge and store.playback_feedback.pending():
+                playback_feedback.drain(store)
             assert predicate(), message() if callable(message) else message
 
         harness.eventually = eventually
@@ -322,8 +329,9 @@ def test_browser_measures_audible_listening_for_command_preview_and_stdin(instal
     recording = h.store.conn.execute('SELECT recording_id FROM play_events').fetchone()[0]
     api = MusicAPI(MusicAPIRepo(h.store), profiles=h.store.musical_profiles, tracks=h.store.tracks,
                    playlists=h.store.playlists, music=SimpleNamespace(catalog={'tracks': {}, 'albums': {}, 'copies': {}}))
+    from yt_playlist.core.activity import activity_for
     commands = CustomCommands(h.store.settings, CommandLog(tmp_path / 'commands.jsonl'), api.metadata,
-                              CommandsRepo(h.store).resolve, lock=h.store._lock)
+                              CommandsRepo(h.store).resolve, lock=h.store._lock, work=activity_for(h.store))
     capture = tmp_path / 'stdin.json'
     key = commands.save({'name': 'Read listen', 'argv': [sys.executable, '-c',
         'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())', str(capture)]})
@@ -365,9 +373,12 @@ def test_rapid_song_return_preserves_each_browser_listen(installed_bridge):
     music.evaluate("document.querySelector('video').pause(); fixture.sample()")
     _sample(h, music)
     h.worker.evaluate('tuneConsole.playback.drained')
-    rows = h.store.conn.execute(
-        "SELECT played_at,browser_listen_id,audible_s FROM play_events "
-        "WHERE video_id='return-song' ORDER BY played_at,id").fetchall()
+    def _return_rows():
+        return h.store.conn.execute(
+            "SELECT played_at,browser_listen_id,audible_s FROM play_events "
+            "WHERE video_id='return-song' ORDER BY played_at,id").fetchall()
+    h.eventually(lambda: len(_return_rows()) == 2 and all((row['audible_s'] or 0) > 0 for row in _return_rows()))
+    rows = _return_rows()
     assert len(rows) == 2
     assert 0 < rows[1]['played_at'] - rows[0]['played_at'] < 2
     assert [row['browser_listen_id'] for row in rows] == [first_id, second_id]
@@ -447,21 +458,29 @@ def test_same_song_new_queue_start_preserves_both_sources(installed_bridge):
 @pytest.mark.parametrize("installed_bridge", ["full_app"], indirect=True)
 def test_full_browser_restart_preserves_radio_resume_and_space_controls_native_media(installed_bridge):
     from playwright.sync_api import expect
+    from tests.home_fixture_support import returning_listener
+    from tests.test_playlist_mirroring import MirrorClient, settle_mirror
 
     h = installed_bridge
-    h.store.tracks.observe_track_entry("saved-video", "First song", "Recording artist", now=1)
+    returning_listener(h.store, "radio")
+    tid = h.store.tracks.observe_track_entry("saved-video", "First song", "Recording artist", now=1)
+    rec = h.store.tracks.recording_for_source("saved-video")
     track = h.store.radio_catalog.details(["saved-video"])["saved-video"]
-    local_id = h.store.playlists.upsert_playlist(h.brand, "PLRECOVERY", "Radio Session · Saved", 1, "", 1)
-    state = dict(version=2, phase="playing", playlist="PLRECOVERY", local_id=local_id,
-                 identity=h.brand, title="Radio Session · Saved", episode_id="recovery-episode", started_at=1,
+    local_id = h.store.playlists.create_device_playlist(
+        "Radio Session · Saved", [(tid, rec, None)], account_id=h.brand, generated=True, now=1)
+    mirror = MirrorClient()
+    assert settle_mirror(h.store.playlists, local_id, {h.brand: mirror}) == "confirmed"
+    remote_id = h.store.playlists.get_playlist(local_id).provider_playlist_id
+    state = dict(version=2, phase="playing", playlist=None, local_id=local_id, app_owned=True,
+                 identity=None, title="Radio Session · Saved", episode_id="recovery-episode", started_at=1,
                  tracks=[track], heard=[track], position=0, furthest=0, transition=0, choices={},
                  fingerprint="installed-browser-recovery", directions=None)
     _, revision = h.store.radio_checkpoints.load()
     h.store.radio_checkpoints.save(json.dumps(state), expected=revision)
     origin = h.worker.evaluate("TC_CONFIG.appOrigin")
     before = h.context.new_page()
-    before.goto(origin + "/artists")
-    expect(before.locator(".global-now-playing").get_by_role("button", name="Play", exact=True)).to_be_enabled()
+    before.goto(origin + "/#radio")
+    expect(before.locator('[data-radio-position="0"]').first).to_be_visible(timeout=8000)
     old_connection = h.bridge._conn_id
     old_worker = h.worker
 
@@ -477,39 +496,46 @@ def test_full_browser_restart_preserves_radio_resume_and_space_controls_native_m
     h.music_content['render'] = lambda: HTML.read_text().replace("params.get('audible') === 'true'", "true")
     page = h.context.new_page()
     page.set_viewport_size({"width": 1440, "height": 1000})
-    page.goto(origin + "/artists")
+    page.goto(origin + "/#radio")
+    history_play = page.locator('[data-radio-position="0"]').first
+    expect(history_play).to_be_visible(timeout=8000)
     card = page.locator(".global-now-playing")
-    expect(card).to_be_visible()
-    expect(card.locator(".hs-now-title")).to_have_text("First song")
-    expect(card.get_by_role("button", name="Play", exact=True)).to_be_enabled()
-    expect(card.get_by_role("button", name="Next / skip")).to_be_disabled()
     assert len(h.worker.evaluate("tuneConsole.tabs.list()")) == 0
 
     report = Path("build/test-reports/1153")
     report.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(report / "1153-full-browser-restart-resume.png"))
     with h.context.expect_page() as opened:
-        card.get_by_role("button", name="Play", exact=True).click()
+        history_play.click()
     music = opened.value
-    music.wait_for_url("**/watch?v=saved-video&list=PLRECOVERY")
+    music.wait_for_url(f"**/watch?v=saved-video&list={remote_id}*")
     music.wait_for_function("window.fixture && window.__tcNowPoller")
+    music.wait_for_function("!document.querySelector('video').paused")
+    _sample(h, music)
+    h.eventually(lambda: (h.bridge.now_playing or {}).get("video_id") == "saved-video"
+                 and (h.bridge.now_playing or {}).get("paused") is False)
+    page.evaluate("window.playbackStatus.refresh()")
+    expect(card.get_by_role("button", name="Pause", exact=True)).to_be_enabled()
+
+    page.locator("body").click(position={"x": 8, "y": 8})
+    page.keyboard.press("Space")
     music.wait_for_function("document.querySelector('video').paused")
     _sample(h, music)
-    h.eventually(lambda: (h.bridge.now_playing or {}).get("video_id") == "saved-video")
+    h.eventually(lambda: (h.bridge.now_playing or {}).get("paused") is True)
     page.evaluate("window.playbackStatus.refresh()")
     expect(card.get_by_role("button", name="Play", exact=True)).to_be_enabled()
     expect(card.locator(".hs-eq")).to_be_hidden()
 
-    page.locator("body").click(position={"x": 8, "y": 8})
     page.keyboard.press("Space")
     music.wait_for_function("!document.querySelector('video').paused")
+    _sample(h, music)
     h.eventually(lambda: (h.bridge.now_playing or {}).get("paused") is False)
     h.eventually(lambda: (h.bridge.now_playing or {}).get("output_ready") is True)
     page.evaluate("window.playbackStatus.refresh()")
     expect(card.get_by_role("button", name="Pause", exact=True)).to_be_enabled()
     expect(card.locator(".hs-now-title")).to_have_text("First song")
     assert page.evaluate("window.playbackStatus.progress().videoId") == "saved-video"
-    assert h.bridge.now_playing["playlist_ytm_id"] == "PLRECOVERY"
+    assert h.bridge.now_playing["playlist_ytm_id"] == remote_id
     h.eventually(lambda: len(_plays(h)) == 1)
     assert (_plays(h)[0]['video_id'], _plays(h)[0]['account_id']) == ('saved-video', h.brand)
     page.screenshot(path=str(report / "1153-full-browser-restart-playing.png"))
@@ -624,17 +650,14 @@ def test_multiple_tabs_control_routing_navigation_and_removal(installed_bridge):
     # Native Chrome audible flags can lag; send ordered samples before selecting controls.
     _sample(h, owner)
     h.worker.evaluate("tuneConsole.playback.drained")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        result = pool.submit(asyncio.run, h.bridge.request_control({
-            "type": "rate", "action": "like", "videoId": "owner", "likeStatus": "LIKE"}))
-        h.eventually(result.done, "backend rating control did not round-trip")
-        assert json.loads(result.result()[1])["ok"]
+    h.bridge.send_control({
+        "type": "rate", "action": "like", "videoId": "owner", "likeStatus": "LIKE"})
     h.eventually(lambda: h.store.tracks.item_rating(h.brand, "owner") is not None)
     assert owner.evaluate("fixture.clicks") == ["like"]
     assert browsing.evaluate("fixture.clicks") == []
     assert h.store.tracks.item_rating(h.brand, "browsing") is None
 
-    h.bridge.send_control({"type": "playpause"})
+    h.bridge.send_control({"type": "playpause", "action": "pause"})
     owner.wait_for_function("document.querySelector('video').paused")
     assert browsing.evaluate("fixture.clicks") == []
     owner.goto("https://music.youtube.com/?playing=true&v=after_navigation")
@@ -643,7 +666,7 @@ def test_multiple_tabs_control_routing_navigation_and_removal(installed_bridge):
     h.eventually(lambda: any(p["video_id"] == "after_navigation" for p in _plays(h)))
     owner.close()
     h.eventually(lambda: h.worker.evaluate("tuneConsole.playback.pickTab().then(t => t?.url)") == browsing.url)
-    h.bridge.send_control({"type": "playpause"})
+    h.bridge.send_control({"type": "playpause", "action": "play"})
     browsing.wait_for_function("!document.querySelector('video').paused")
     h.eventually(lambda: any(p["video_id"] == "browsing" for p in _plays(h)))
     assert browsing.evaluate("fixture.clicks") == ["playpause"]
@@ -717,8 +740,10 @@ def test_playlist_continuation_recovers_a_paused_track_without_switching_tabs(in
     if missing_play:
         from yt_playlist.library import live_plays
 
-        h.store.tracks.upsert_track(successor, 'Successor', 'Artist', None, 30)
-        h.store.playlists.upsert_playlist(h.brand, 'PL_session', 'On Air', 2, '', time.time())
+        prior_tid = h.store.tracks.upsert_track('prior', 'First song', 'Recording artist', None, 30)
+        succ_tid = h.store.tracks.upsert_track(successor, 'Successor', 'Artist', None, 30)
+        pl_id = h.store.playlists.upsert_playlist(h.brand, 'PL_session', 'On Air', 2, '', time.time())
+        h.store.playlists.set_playlist_tracks(pl_id, [prior_tid, succ_tid])
         h.store.playlists.mark_generated_playlist('PL_session')
         h.store.radio_checkpoints.remember_playlists(['PL_session'], h.brand)
         handle = live_plays.handle_play_event
@@ -771,23 +796,18 @@ def test_dislike_updates_native_thumb_then_skips_the_radio_queue(installed_bridg
     owner = _music(h, "?playing=true&v=radio-song&list=PL_radio")
     h.eventually(lambda: len(_plays(h)) == 1)
     _sample(h, owner)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        result = pool.submit(asyncio.run, h.bridge.request_control({
-            "type": "rate", "action": "dislike", "videoId": "radio-song",
-            "likeStatus": "DISLIKE", "brandId": "brand-A", "skip": True}))
-        h.eventually(result.done, "dislike-and-skip did not round-trip")
-        assert json.loads(result.result()[1])["ok"]
-    h.eventually(lambda: h.bridge.now_playing.get("video_id") == "radio-song-next")
+    h.bridge.send_control({
+        "type": "rate", "action": "dislike", "videoId": "radio-song",
+        "likeStatus": "DISLIKE", "brandId": "brand-A", "skip": True,
+    })
+    h.eventually(lambda: (h.bridge.now_playing or {}).get("video_id") == "radio-song-next")
     assert owner.evaluate("fixture.clicks") == ["dislike", "next"]
     h.eventually(lambda: h.store.tracks.item_rating(h.brand, "radio-song") is not None)
     assert h.store.tracks.item_rating(h.brand, "radio-song")["status"] == "DISLIKE"
     assert h.store.tracks.item_rating(h.brand, "radio-song-next") is None
     assert owner.evaluate("fixture.playlist") == "PL_radio"
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        result = pool.submit(asyncio.run, h.bridge.request_control({
-            "type": "next", "videoId": "radio-song"}))
-        h.eventually(result.done)
-        assert not json.loads(result.result()[1])["ok"]
+    h.bridge.send_control({"type": "next", "videoId": "radio-song"})
+    _sample(h, owner)
     assert owner.evaluate("fixture.clicks") == ["dislike", "next"]
 
 

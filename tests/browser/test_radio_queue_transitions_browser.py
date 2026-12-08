@@ -17,6 +17,28 @@ pytestmark = pytest.mark.browser
 CONTROLLER = Path('src/yt_playlist/web/static/playback-controller.js')
 
 
+def _wait_for_song(page, video_id, *, timeout=20000):
+    # Playlist-backed playback adds list/index parameters before the token.
+    # Recovery still requires the exact song and an app-issued playback token.
+    def matches(url):
+        parsed = urlsplit(url)
+        query = parse_qs(parsed.query)
+        return parsed.path == '/watch' and query.get('v') == [video_id] and bool(query.get('tcPlayback'))
+
+    page.wait_for_url(matches, timeout=timeout)
+
+
+def _use_playlist_mirror(h):
+    from tests.test_playlist_mirroring import MirrorClient
+
+    # FakeClient deliberately drops uploads outside its fixed catalog. These
+    # tests create songs after startup, so use the ordinary writable provider
+    # fixture and retain its remote playlist across backend restarts.
+    if not hasattr(h, 'on_air_provider'):
+        h.on_air_provider = MirrorClient()
+    h.app.state.ctx.client_provider = lambda: {h.main: h.on_air_provider}
+
+
 def _wav_bytes(duration_s=2):
     buf = io.BytesIO()
     with wave.open(buf, 'wb') as audio:
@@ -65,7 +87,7 @@ def _radio_ends_after_backend_restart_while_planning_is_blocked(
     import time
 
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
 
     h = installed_bridge
     base = h.worker.evaluate('TC_CONFIG.appOrigin')
@@ -232,7 +254,7 @@ def _radio_ends_after_backend_restart_while_planning_is_blocked(
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
 def test_native_radio_end_while_backend_is_offline_rejoins_saved_successor(installed_bridge, tmp_path):
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
 
     h = installed_bridge
     base = h.worker.evaluate('TC_CONFIG.appOrigin')

@@ -1,7 +1,7 @@
 """Bounded calendar evidence queries and prepared day updates."""
 from yt_playlist.repos import listening_calendar_storage as listening_calendar
 from yt_playlist.repos.base import Repo, snapshot_read, synchronized
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 class ListeningCalendarRepo(Repo):

@@ -33,6 +33,9 @@ def test_stdio_created_youtube_playlist_plays_through_extension(installed_bridge
         'videoId': row['video_id'], 'title': row['title'], 'artists': [{'name': row['artist']}],
         'duration_seconds': 30, 'setVideoId': f'mcp-handle-{index}',
     } for index, row in enumerate(selected)})
+    render_music = harness.music_content['render']
+    harness.music_content['render'] = lambda: render_music().replace(
+        "params.get('brand') || 'brand-A'", "params.get('brand') || ''")
     remote = _music(harness, '?v=prior&audible=true')
     remote.route('https://music.youtube.com/fixture.wav', lambda route: route.continue_(
         url='https://music.youtube.com/fixture.wav?audible=true'))
@@ -77,7 +80,7 @@ def test_stdio_created_youtube_playlist_plays_through_extension(installed_bridge
             assert appended['status'] == 'confirmed' and appended['added'] == 2, appended
             result = (await client.call_tool('play_music', {'selection': {
                 'kind': 'playlist', 'id': saved['playlist_id'], 'source': source}})).structured_content
-            assert result['status'] == 'playing', result
+            assert result['status'] == 'dispatched', result
             assert result['video_id'] == selected[0]['video_id'], result
             return saved
 
@@ -86,6 +89,10 @@ def test_stdio_created_youtube_playlist_plays_through_extension(installed_bridge
         harness.eventually(task.done, lambda: f'MCP playback did not finish: {page.evaluate("window.playbackController.state()")}',
                            timeout=40)
         saved = task.result()
+    harness.eventually(lambda: page.evaluate('''() => {
+        const state = window.playbackController.state();
+        return state && !state.paused && !state.starting && !state.failed;
+    }'''), timeout=35)
     state = page.evaluate('window.playbackController.state()')
     assert state['entry']['playlistId'] == saved['playlist_id']
     assert not state['paused'] and not state['starting'] and not state['failed'], state
@@ -94,6 +101,7 @@ def test_stdio_created_youtube_playlist_plays_through_extension(installed_bridge
     expect(back).to_have_attribute('href', f'/playlist/{saved["playlist_id"]}')
     entries = harness.store.playlists.device_playlist(saved['playlist_id'])['entries']
     assert [row['recording_id'] for row in entries] == [row['recording_id'] for row in selected]
+    remote.evaluate('id => { fixture.nextVideoIds = [id]; }', selected[1]['video_id'])
     page.evaluate("window.playbackController.command('next')")
     harness.eventually(lambda: page.evaluate('''id => {
         const state = window.playbackController.state();
@@ -111,8 +119,13 @@ def test_stdio_starts_the_normal_on_air_session(installed_bridge, seed, pytestco
     from pathlib import Path
     from mcp import Client
     from mcp.client.stdio import StdioServerParameters
+    from tests.home_fixture_support import returning_listener
 
     harness = installed_bridge
+    returning_listener(harness.store, 'radio')
+    render_music = harness.music_content['render']
+    harness.music_content['render'] = lambda: render_music().replace(
+        "params.get('brand') || 'brand-A'", "params.get('brand') || ''")
     base = harness.worker.evaluate('TC_CONFIG.appOrigin')
     harness.store.rec_proposals.put_proposals('listening_choices', {
         'home_format': {'episodes': {'radio': 1}}}, 10)
@@ -159,7 +172,7 @@ def test_stdio_starts_the_normal_on_air_session(installed_bridge, seed, pytestco
         task = executor.submit(lambda: asyncio.run(start()))
         harness.eventually(task.done, timeout=40)
         result = task.result()
-    if result['status'] != 'playing':
+    if result['status'] != 'dispatched':
         diagnostics = {
             'result': result,
             'player': page.evaluate('window.playbackController.state()'),
@@ -177,14 +190,19 @@ def test_stdio_starts_the_normal_on_air_session(installed_bridge, seed, pytestco
         report = Path(pytestconfig.getoption('--output'), f'mcp-on-air-{seed}-failure.json')
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps(diagnostics, indent=2))
-    assert result['status'] == 'playing', result
+    assert result['status'] == 'dispatched', result
+    harness.eventually(lambda: page.evaluate('''() => {
+        const state = window.playbackController.state();
+        return state && !state.paused && !state.failed && !state.starting;
+    }'''), timeout=35)
     playing = page.evaluate('window.playbackController.state()')
     assert playing['entry']['radio']['episode_id'] == result['episode_id']
     assert playing['entry']['playlistId'] == result['playlist_id']
     assert not playing['paused'] and not playing['failed'] and not playing['starting']
     if seed != 'automatic':
         assert playing['entry']['recordingId'] == tracks[0]['recording_id']
-    back = page.get_by_role('link', name='Back to radio: On Air', exact=True)
+    import re
+    back = page.get_by_role('link', name=re.compile(r'^Back to radio:'))
     expect(back).to_be_visible()
     back.click()
     expect(page.locator('.radio-session')).to_be_visible(timeout=15000)
@@ -194,6 +212,10 @@ def test_stdio_starts_the_normal_on_air_session(installed_bridge, seed, pytestco
         animation.effect.getComputedTiming().iterations === Infinity ||
         animation.playState === 'finished')''')
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / f'mcp-on-air-{seed}.png', full_page=True)
+    harness.eventually(lambda: len(harness.store.playlists.device_playlist(result['playlist_id'])['entries']) >= 2,
+                       timeout=15)
+    next_video = harness.store.playlists.device_playlist(result['playlist_id'])['entries'][1]['primary_video_id']
+    remote.evaluate('id => { fixture.nextVideoIds = [id]; }', next_video)
     page.evaluate("window.playbackController.command('next')")
     harness.eventually(lambda: page.evaluate('''previous => {
         const state = window.playbackController.state();

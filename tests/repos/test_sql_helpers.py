@@ -2,7 +2,7 @@
 import sqlite3
 import pytest
 
-from yt_playlist.repos.sql import SQL_CHUNK_SIZE, chunked, fetch_in_chunks, in_placeholders
+from yt_playlist.core.sql import SQL_CHUNK_SIZE, chunked, fetch_in_chunks, in_placeholders
 
 
 def test_in_placeholders_accepts_counts_and_collections():

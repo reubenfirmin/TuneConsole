@@ -11,10 +11,10 @@ from yt_playlist.core import fao
 from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.repos import metadata_native
 from yt_playlist.repos import catalog_writes as catalog
-from yt_playlist.core import metadata_runtime_files as files
+from yt_playlist.repos import metadata_runtime_files as files
 from yt_playlist.repos import metadata_runtime as runtime
 from yt_playlist.repos.metadata_observations import MetadataObservation
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.metadata_file_contract import record_path
 
 
@@ -477,7 +477,7 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
     with store.read_snapshot() as snapshot:
         assert runtime.active(snapshot.store.conn)
         store.enrichment_state.repository.store_expiry_cursor(1, 10)
-        assert snapshot.publish(lambda: None)
+        assert snapshot.publish(lambda: None, validate_inputs=True)
     with store.read_snapshot() as snapshot:
         pending = snapshot.store.prepared_content.pending()
         assert snapshot.store.prepared_content.capture(pending)
@@ -486,4 +486,4 @@ def test_model_input_guards_ignore_collection_progress_but_keep_manual_choices(r
         assert ('recordings', 'key:song|artist') in dependencies
         with store.conn:
             catalog.choose_field(store.conn, track, 'bpm', 140)
-        assert not snapshot.publish(lambda: pytest.fail('Published stale manual input'))
+        assert not snapshot.publish(lambda: pytest.fail('Published stale manual input'), validate_inputs=True)

@@ -242,7 +242,7 @@ def test_implicit_temporaries_and_memory_store_files_follow_the_owned_factory(
 from contextlib import closing
 from pathlib import Path
 from yt_playlist.core import fao
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 def test_storage(tmp_path, tmp_path_factory, request):
     base = tmp_path_factory.getbasetemp()

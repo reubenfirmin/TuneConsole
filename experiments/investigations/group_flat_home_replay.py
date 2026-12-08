@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import time
 
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import group_fallback, group_graph, group_neighbors
 from yt_playlist.repos import group_neighbor_inputs
 

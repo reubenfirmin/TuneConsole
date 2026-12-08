@@ -30,6 +30,8 @@ def test_verified_player_duration_persists_on_exact_source_without_replacing_use
     store.tracks.upsert_track('other-video', 'Song', 'Artist', duration_s=400, library=False)
     if chosen is not None:
         store.metadata_choices.choose(entry, 'duration_s', chosen)
+    from yt_playlist.composition import playback_feedback
+
     bridge = Bridge()
     ctx = SimpleNamespace(bridge=bridge, store=store, now_fn=lambda: 10)
     app = FastAPI()
@@ -40,6 +42,7 @@ def test_verified_player_duration_persists_on_exact_source_without_replacing_use
                           position=12, paused=False, brandKnown=True, brandId=''))
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
+            playback_feedback.drain(store)
             playing = client.get('/bridge/status').json()['now_playing']
             if playing and store.tracks.duration_for_video('current') == (chosen or 180):
                 break

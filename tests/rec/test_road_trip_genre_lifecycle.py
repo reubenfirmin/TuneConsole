@@ -5,8 +5,8 @@ import pytest
 
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, uncontended_file_consumer_store as store
-from yt_playlist.core.store import Store
-from yt_playlist.rec import road_trip
+from yt_playlist.composition.store import Store
+from tests import road_trip_support as road_trip
 
 
 GENRES = (('jazz', 'Jazz'), ('synth pop', 'Synth Pop'))

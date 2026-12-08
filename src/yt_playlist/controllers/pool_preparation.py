@@ -117,8 +117,8 @@ class LibraryPoolPreparation:
             if plan is None:
                 # This job found nothing; retain the previous stored recording list.
                 return {'empty': True}
-            build = self.recommendations.claim(plan)
-            self.recommendations.remember_clicked_pool_parameters(build.generation_id, parameters, now)
-            self.recommendations.stage(plan, build)
-            capture.publish(lambda: self.recommendations.publish(build, now), validate_inputs=False)
+            with self.recommendations.build(plan) as build:
+                self.recommendations.remember_clicked_pool_parameters(build.generation_id, parameters, now)
+                self.recommendations.stage(plan, build)
+                capture.publish(lambda: self.recommendations.publish(plan, build, now), validate_inputs=False)
             return {'empty': False}

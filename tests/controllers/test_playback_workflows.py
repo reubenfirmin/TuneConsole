@@ -185,7 +185,7 @@ def test_tv_preparation_preserves_output_when_source_changes_and_retains_refresh
     state = dict(pool={'at': 1, 'items': ['old']}, request=0, current=True)
     publication, recorded = Mock(), Mock()
     guard = NS(store=object(), is_current=lambda: state['current'])
-    def publish(write):
+    def publish(write, *, validate_inputs=False):
         if not state['current']:
             return False
         write()
@@ -240,7 +240,8 @@ def test_radio_admits_intent_before_worker_and_cancellation_prevents_start():
     radio.starter_seed.assert_called_once_with('menu', 'exact-video', automatic=True)
     radio.bootstrap.assert_not_called()
     radio.start.assert_called_once_with('exact-video', None, 'menu',
-        recording_key=None, playlist_id=None, intent=17, launch=launch, seed_playback_id=None)
+        recording_key=None, playlist_id=None, intent=17, launch=launch, seed_playback_id=None,
+        seed_playlist_id=None)
     cancelled.set()
     radio.start.reset_mock()
     player.begin_playback_intent.reset_mock()
@@ -271,6 +272,8 @@ def test_radio_admission_uses_retained_access_without_panel_preparation(
     radio = Mock(active=False)
     radio.lock = RLock()
     radio.start.return_value = {'ok': True}
+    radio.recordings.seed_entry.return_value = {'videoId': 'chosen-song'}
+    radio.seed_playlist.return_value = {'playlist_id': 1, 'occurrence_id': 2}
     radio.seed_menu_is_stale.return_value = False
     radio.starter_seed.return_value = valid_starter
     settings = Mock()

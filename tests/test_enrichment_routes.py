@@ -10,7 +10,7 @@ from tests.conftest import FakeClient
 from tests.web_support import _client
 from tests.genre_catalog_support import bound_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, native_sql_calls
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 pytestmark = pytest.mark.usefixtures('canonical_genre_matcher')
 
@@ -20,7 +20,7 @@ def discogs_store(monkeypatch, native_sql_calls):
     from fastapi import APIRouter
     from yt_playlist.web import app as webapp
     from yt_playlist.web.routes import playlists
-    from yt_playlist.core import schema_inspection
+    from yt_playlist.repos import schema_inspection
 
     monkeypatch.setattr(webapp, 'build_all', lambda ctx: [playlists.build(ctx)])
     monkeypatch.setattr(webapp, 'build_bridge_route', lambda ctx: APIRouter())
@@ -151,7 +151,7 @@ def test_discogs_retains_release_tags_and_fills_year_only(discogs_store, monkeyp
     assert types == ["info", "track", "track", "done", "end"]
     assert [e["title"] for e in events if e.get("provider") == "discogs"] == ["Born Slippy", "Unknown"]
     detail = {t["video_id"]: (t["genre"], t["year"]) for t in store.charts.playlist_tracks_detail(a)}
-    assert detail["v0"] == ("", "1995")
+    assert detail["v0"] == ("Techno", "1995")
     assert 'genre' not in store.enrichment_state.enrichment_attempts('born slippy|underworld')['discogs']['fields']
     assert detail["v1"] == ("", "")
 

@@ -175,7 +175,7 @@ def test_ordered_snapshot_rejects_changed_captured_inputs_before_any_write(store
     with store.read_snapshot() as snapshot:
         snapshot.store.settings.get_setting('ordered-source')
         store.settings.set_setting('ordered-source', 'changed')
-        assert not snapshot.publish_ordered(lambda: called.append(True))
+        assert not snapshot.publish_ordered(lambda: called.append(True), validate_inputs=True)
     assert not called
 
 

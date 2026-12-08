@@ -1,6 +1,7 @@
 from dataclasses import replace
 
-from yt_playlist.rec import surfaces, ppr, mode_surfaces as ms
+from yt_playlist.composition import mode_composition as ms
+from yt_playlist.rec import surfaces, ppr
 from tests.conftest import seed_catalog_track
 from tests.group_support import publish_current as publish, recordings
 from tests.recommendation_support import seed_library_favorites
@@ -33,7 +34,6 @@ def test_prepare_stashes_ppr_order(monkeypatch, store):
     monkeypatch.setattr(surfaces, "cold_candidates", lambda s, n, limit=None, **kw: [])
     payload = ms.prepare_bundles(store, now=10.0)
     assert 'group_generation' not in payload['_meta']
-    assert not store.modes.list_modes()
     assert [row['key'] for row in payload['all']['wheelhouse']] == keys
     assert payload['_radio']['members']['all'] == keys
     for key, group in membership.items():

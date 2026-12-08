@@ -3,19 +3,9 @@ from contextlib import nullcontext
 from collections import defaultdict
 
 from yt_playlist.core.activity import check_cancellable_work
-from yt_playlist.rec import home_themes, home_vibe, mode_surfaces, pool_selection, rec_params
+from yt_playlist.rec import home_themes, home_vibe, pool_selection, rec_params
 
 SLOTS = (('fresh', None, 'all', 'fresh'), ('home', None, None, 'fresh'))
-
-
-def populate(store, client, now, include_genres=(), avoid_genres=(), on_progress=lambda message: None):
-    from yt_playlist.library.pool_composition import fresh
-    return fresh(store).populate(client, now, include_genres, avoid_genres, on_progress)
-
-
-def prepare(store, now):
-    """Refresh both Fresh caches in the discovery/enrichment job, never during rendering."""
-    return mode_surfaces.prepare_scheduled(store, now)
 
 
 def pick(store, now, include_genres=(), avoid_genres=(), size=12, *, minimum=4, bundles=None, mix_candidates=None):

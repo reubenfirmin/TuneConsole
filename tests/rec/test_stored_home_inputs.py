@@ -10,7 +10,8 @@ from tests.recommendation_support import mark_video_unavailable
 from tests.repos.test_typed_recommendation_publication import publish, plan
 from tests.rec.test_stored_fresh import fresh
 from tests.store_fixture_support import native_sql_calls
-from yt_playlist.core import recommendation_outputs, recommendation_pools as pools
+from yt_playlist.core import recommendation_pools as pools
+from yt_playlist.repos import recommendation_outputs
 from yt_playlist.rec import album_choices, home_prepared, home_themes, rec_params
 from yt_playlist.repos import recommendation_publication as publication
 from yt_playlist.controllers.recommendation_proposals import RecommendationProposals
@@ -118,10 +119,10 @@ def test_menu_generation_changes_only_when_private_output_becomes_a_head(home, m
     forbid_bundle_and_files(monkeypatch)
     before = store.recommendations.head('home')['id']
     next_plan = replace(prepared, external_key='private-home-inputs')
-    build = store.recommendations.claim(next_plan)
-    store.recommendations.stage(next_plan, build)
-    assert store.recommendations.head('home')['id'] == before
-    store.recommendations.publish(build, 12)
+    with store.recommendations.build(next_plan) as build:
+        store.recommendations.stage(next_plan, build)
+        assert store.recommendations.head('home')['id'] == before
+        store.recommendations.publish(next_plan, build, 12)
     assert store.recommendations.head('home')['id'] != before
 
 
@@ -132,7 +133,7 @@ def test_unprepared_home_generation_and_genres_need_no_bundle(recommendations, m
 
 
 def test_taste_examples_advance_past_an_unavailable_page_without_decoding_candidates(home, monkeypatch):
-    from yt_playlist.rec import taste_viz
+    from yt_playlist.composition import taste_reading_composition
     store, generation, _ = home
     original = RecommendationProposals._proposal_json
     def read(self, surface):
@@ -141,7 +142,7 @@ def test_taste_examples_advance_past_an_unavailable_page_without_decoding_candid
     monkeypatch.setattr(RecommendationProposals, '_proposal_json', read)
     for index in range(128):
         mark_video_unavailable(store, f'fresh-video-{index}', now=10)
-    examples = taste_viz._stored_examples(store, 10)
+    examples = taste_reading_composition.read(store, '_stored_examples', 10)
     assert examples['wheelhouse']['key'] == 'fresh-128'
     assert examples['wheelhouse']['serving_context']['recommendation_generation_id'] == generation
     assert all(examples[lane] is None for lane in ('explore', 'fresh', 'comfort'))

@@ -6,7 +6,7 @@ import pytest
 
 from yt_playlist.core import destination_schema
 from yt_playlist.core.migrations import live_taste_groups
-from yt_playlist.library import recurring_choice_composition
+from yt_playlist.composition import recurring_choice_composition
 from yt_playlist.rec import group_viz, transient
 from yt_playlist.repos import live_group_queries, recommendation_pool_membership
 

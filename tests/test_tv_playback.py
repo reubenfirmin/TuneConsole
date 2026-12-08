@@ -301,7 +301,7 @@ const owner = window.playbackStatus;
 const audio = {video_id: 'audio-song', title: 'Audio song', paused: false, position: 12,
   duration: 180, snapshot_age: 0, source: {kind: 'playlist', url: '/playlist/1'}};
 const data = changes => ({connected: true, radio: true, radio_ready: true,
-  now_playing: {...audio, ...changes}, radio_resume: {video_id: 'saved-radio'}});
+  now_playing: {...audio, ...changes}, resumable_player: {video_id: 'saved-radio', paused: true}});
 async function read(changes) {
   const pending = owner.refresh(); respond({ok: true, json: async () => data(changes)}); await pending;
 }
@@ -311,7 +311,7 @@ function tvOwns() {
   assert.equal(owner.snapshot.now_playing.paused, false);
   assert.equal(owner.snapshot.now_playing.source.kind, 'tv');
   assert.equal(owner.snapshot.radio, false); assert.equal(owner.snapshot.radio_ready, false);
-  assert.equal(owner.snapshot.radio_resume, null);
+  assert.equal(owner.snapshot.resumable_player, null);
 }
 try {
   const staleRead = owner.refresh(); // This read starts before audio is paused for TV.

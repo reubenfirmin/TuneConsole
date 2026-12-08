@@ -86,7 +86,7 @@
           <td class="t-wrap" title="{{ track.album }}"><div class="track-cell track-cell--text">{{ track.album or '—' }}</div></td>
           <td class="num mono mb-year"><div class="track-cell">{{ track.year or '—' }}</div></td>
           <td class="local-track-genre"><div class="track-cell">{% if track.genre %}<span class="gtag" title="{{ track.genre }}"><span class="gtag-label">{{ track.genre }}</span></span>{% else %}—{% endif %}</div></td>
-          <td class="local-track-folder" title="{{ track.path }}"><div class="track-cell">{{ track.folder }}</div></td>
+          <td class="local-track-folder" title="{{ track.path }}"><div class="track-cell{% if track.show_file %} local-track-folder--with-file{% endif %}">{% if track.show_file %}<span>{{ track.folder }}</span><span class="local-track-filename">{{ track.file }}</span>{% else %}{{ track.folder }}{% endif %}</div></td>
           <td class="num mono col-count"><div class="track-cell">{{ track.plays or '—' }}</div></td>
           <td class="num mono col-length"><div class="track-cell">{{ '%d:%02d'|format(track.duration // 60, track.duration % 60) if track.duration else '—' }}</div></td>
           <td class="rowmenu"><div class="track-cell">{{ song_menu(track, {"local_id": track.id}) }}</div></td>

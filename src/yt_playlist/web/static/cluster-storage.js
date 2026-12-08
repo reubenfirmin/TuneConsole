@@ -17,9 +17,7 @@ const ClusterCanvases = (() => {
   }
   function decode(state, randomSeed) {
     if (!state || state.v !== 1 || !Array.isArray(state.nodes) || !state.nodes.length) return null;
-    const cleaned = {...state};
-    delete cleaned.allowMultipleVersions;
-    return {...cleaned, trunk: state.trunk || [], subHues: state.subHues || {}, subHueN: state.subHueN || 0,
+    return {...state, trunk: state.trunk || [], subHues: state.subHues || {}, subHueN: state.subHueN || 0,
       allowedFamilies: state.allowedFamilies || [], boosted: state.boosted || [],
       playlistName: state.playlistName || '', saveMode: state.saveMode || 'all',
       journey: state.journey || 'auto', journeyName: state.journeyName || 'Pick for me',
@@ -48,19 +46,7 @@ const ClusterCanvases = (() => {
       if (i >= 0) rows[i].label = title; else rows.push({id, label: title});
       saveList(rows); return id;
     }
-    function migrate() {
-      if (get('tc:canvases')) { drop('tc:cluster'); return; }
-      const old = get('tc:cluster');
-      try {
-        const state = old ? JSON.parse(old) : null;
-        if (state && (state.nodes || []).length) {
-          const id = newId(); put(key(id), old);
-          saveList([{id, label: label(state)}]); setActive(id);
-        }
-        drop('tc:cluster');
-      } catch (_) {}
-    }
-    return {list, active, setActive, read, remove, write, migrate};
+    return {list, active, setActive, read, remove, write};
   }
   return {key, newId, label, snapshot, decode, open};
 })();

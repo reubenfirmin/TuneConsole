@@ -6,7 +6,7 @@ import threading
 import pytest
 
 from yt_playlist.core import activity, db_reads
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.core.read_role import background_reads
 
 

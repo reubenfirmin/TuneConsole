@@ -40,7 +40,7 @@ def genre_labels(observations, head):
 
 def compile(observations, now, head, *, params, excluded, axes=None, estimates_only=False):
     observations = list(observations)
-    groups = {group['group_id']: group for group in head['groups'] if not group.get('legacy')}
+    groups = {group['group_id']: group for group in head['groups']}
     genre_groups = {}
     for group in groups.values():
         for label, *_ in group.get('genres', ()):
@@ -213,7 +213,7 @@ def recurring_mix_allocation(store, preview, allocation, correction):
 
 def allocation(head, stats=None, preferences=None):
     """Conserve musical-area mass while refining within each area; no independent sibling tickets."""
-    groups = {group['group_id']: group for group in head['groups'] if not group.get('legacy')}
+    groups = {group['group_id']: group for group in head['groups']}
     estimates = {row['group_id']: row['estimate'] for row in (stats or {}).get('rows', [])}
     preferences = preferences or {}
     # Every current group contributes once. Size is Library scoped and

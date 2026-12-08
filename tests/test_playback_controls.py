@@ -97,22 +97,19 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length,resumedCalls,'expired display cannot skip and pause is idempotent');
   window.playbackStatus.snapshot.connected=false;
   assert(!key().defaultPrevented); handlers.play(); assert.equal(calls.length,resumedCalls);
-  // A browser restart has no native paused player. Space/media Play reclaim
-  // the checkpoint once, then release the control after a bounded lost reply.
-  const saved = {video_id:'saved-video',title:'Saved radio',paused:true,
-    playlist_ytm_id:'PLSAVED',radio_session_id:'episode'};
-  window.playbackStatus.snapshot = {connected:true,radio_resume:saved};
+  // A stalled resume request is bounded by the 12s deadline so the user can
+  // retake control afterward without stacking duplicate requests.
+  const saved = {video_id:'saved-video',title:'Paused song',paused:true};
+  window.playbackStatus.snapshot = {connected:true,resumable_player:saved};
   window.dispatchEvent(new Event('bridge-status'));
   assert.equal(session.playbackState,'paused');
-  assert.equal(session.metadata.title,'Saved radio');
+  assert.equal(session.metadata.title,'Paused song');
   holdControl=true;
   const beforeRecovery=calls.length;
   assert(key().defaultPrevented); handlers.play(); handlers.nexttrack(); await flush();
   assert.equal(calls.length,beforeRecovery+1);
-  assert.equal(calls.at(-1).url,'/radio/resume');
-  assert.deepEqual(JSON.parse(calls.at(-1).options.body),
-    {playlist_id:'PLSAVED',video_id:'saved-video',episode_id:'episode'});
-  assert.equal(session.playbackState,'paused','navigation is not playing confirmation');
+  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=saved-video&resume=true');
+  assert.equal(session.playbackState,'paused','dispatch is not playing confirmation');
   [...deadlines.values()].find(timer => timer.ms===12000).fn(); await flush();
   assert(calls.at(-1).options.signal.aborted);
   assert.equal(deadlines.size,0);

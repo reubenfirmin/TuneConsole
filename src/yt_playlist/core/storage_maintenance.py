@@ -15,8 +15,7 @@ class StorageMaintenance:
         running = bool(getattr(store, '_evidence_maintenance', 0))
         evidence = running or bool(getattr(store, '_evidence_recovery_pending', False))
         retrying = evidence and getattr(store, '_evidence_recovery_failed', False)
-        active = bool(getattr(store, '_recommendation_retirement_pending', False)
-                      or getattr(store, 'activity_paused', False))
+        active = bool(getattr(store, 'activity_paused', False))
         pending = store.playback_feedback.pending() if include_pending else 0
         if active:
             phase = 'recommendation_retirement'
@@ -39,8 +38,8 @@ class StorageMaintenance:
         return dict(active=active, phase=phase, message=message, pending_feedback=pending,
                     recording=not active, capturing_feedback=True, warning=bool(retrying),
                     banner_message=OPTIMIZING_BANNER if active and not retrying else '',
-                    progress=dict(getattr(store, '_recommendation_retirement_progress', {})),
-                    error=getattr(store, '_recommendation_retirement_error', ''),
+                    progress=dict(getattr(store, '_retention_progress', {})),
+                    error='',
                     evidence_maintenance=dict(pending=evidence, running=running,
                         phase=getattr(store, '_evidence_phase', 'inventory'), retrying=retrying,
                         progress=dict(getattr(store, '_evidence_progress', {}))))

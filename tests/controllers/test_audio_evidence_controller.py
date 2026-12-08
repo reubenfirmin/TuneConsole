@@ -9,9 +9,9 @@ import pytest
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.audio_vibes import AudioVibes
 from yt_playlist.controllers.prepared_content import PreparedContent
-from yt_playlist.core.audio_metadata_files import AudioMetadataFiles
+from yt_playlist.repos.audio_metadata_files import AudioMetadataFiles
 from yt_playlist.core.audio_vibe_contract import TAXONOMY_VERSION
-from yt_playlist.core.sample_files import SampleFiles
+from yt_playlist.repos.sample_files import SampleFiles
 from yt_playlist.repos.audio_vibes import AudioVibesRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')
@@ -151,11 +151,11 @@ def test_feedback_saves_the_complete_judgment(audio):
         'run', ['sample'], ['cruise'], TAXONOMY_VERSION, prediction, 20)
 
 
-def test_feedback_displays_preserved_legacy_sample_ids_without_admitting_memberships(audio):
+def test_feedback_returns_normalized_sample_ids_without_legacy_fallback(audio):
     audio.repository.annotation.return_value = previous(
         archive=dict(prediction=None, legacy={'sample_ids': '["unresolved"]'}))
     assert audio.feedback('run') == dict(taxonomy_version=TAXONOMY_VERSION, vibes=['cruise'],
-        prediction=None, updated_at=10, sample_ids=['unresolved'])
+        prediction=None, updated_at=10, sample_ids=['sample'])
     audio.repository.save_annotation.assert_not_called()
 
 

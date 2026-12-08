@@ -8,9 +8,9 @@ import numpy as np
 from yt_playlist.controllers.listening_layers import ListeningLayers
 from yt_playlist.core.work_diagnostics import maintenance_job
 from yt_playlist.core.worker_coordinator import finalizer
-from yt_playlist.library.listening_composition import layer_plays
+from yt_playlist.composition.listening_composition import layer_plays
 from yt_playlist.library.listening_window import listening_window
-from yt_playlist.rec import embedding_vectors, group_viz, layers, rec_params, taste_modes, transient
+from yt_playlist.rec import embedding_vectors, group_viz, rec_params, transient
 from yt_playlist.repos import live_group_queries
 
 
@@ -61,7 +61,6 @@ def _capture(store, now, checkpoint):
     reading = ListeningLayers(parameter=parameters.__getitem__, evidence=None, plays=lambda _: plays)
     head = group_viz.prepared(store, shared=True)
     spaces = {}
-    mode_prior = ({}, 0.)
     for space, rows in (
         ('collaborative', store.rec_model.vectors_by_keys(keys)),
         ('content', store.rec_model.content_vectors_by_keys(keys)),
@@ -71,13 +70,6 @@ def _capture(store, now, checkpoint):
             tilts = reading.track_tilts(now, matrix, index)
             if any(tilt is not None for tilt in tilts):
                 spaces[space] = [tilt.tolist() if tilt is not None else None for tilt in tilts]
-            if space == 'content' and head is None:
-                modes = taste_modes.live_modes(store)
-                if modes:
-                    evidence = layers.RecentEvidence({}, modes, matrix, index, plays)
-                    current, _, _ = reading.now_mode_mix(now, evidence=evidence)
-                    today, _, _ = reading.session_mode_mix(now, evidence=evidence)
-                    mode_prior = (current, now_gain) if current and now_gain else (today or {}, today_gain)
     members = live_group_queries.member_keys(store.conn, keys) if head and keys else {}
     current, _, _ = group_viz.reading(now, plays.current, members, minimum, play_weights=plays.current_weights)
     today, _, _ = group_viz.reading(now, plays.today, members, minimum, half=half_life,
@@ -97,8 +89,7 @@ def _capture(store, now, checkpoint):
             'supported_now': bool(current) or any(directions[0] is not None for directions in spaces.values()),
             'session_started_at': window.active.started_at if window.active else None,
             'session_plays': len(plays.current), 'last_play_at': last[recent_keys[-1]] if recent_keys else None,
-            'trajectory': trajectory,
-            'mode_prior': mode_prior}
+            'trajectory': trajectory}
 
 
 def _valid(value, now):
@@ -188,10 +179,3 @@ def observed_context(store, now):
     value = _read(store, now)
     return {key: value[key] for key in ('supported_now', 'session_started_at', 'session_plays', 'last_play_at', 'trajectory')
             if key in value}
-
-
-def mode_prior(store, now):
-    value = _read(store, now)
-    if value and value['mode_prior'][0] and value['basis']['content'] == _basis(store)['content']:
-        return value['mode_prior']
-    return {}, 0.

@@ -207,7 +207,7 @@ def cleanup_snapshot(discovery):
     eligibility.generated_track_keys.return_value = {'generated'}
     snapshot = SimpleNamespace(store=SimpleNamespace(discovery=SimpleNamespace(repository=repository),
         rec_eligibility=eligibility), release_reader=Mock(),
-        publish_ordered=Mock(side_effect=lambda publish: publish() or True))
+        publish_ordered=Mock(side_effect=lambda publish, *, validate_inputs=False: publish() or True))
     discovery.repository.cleanup_snapshot.side_effect = lambda: nullcontext(snapshot)
     return snapshot, repository
 

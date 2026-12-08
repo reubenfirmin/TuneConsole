@@ -94,7 +94,7 @@ def test_launch_prepares_saved_successors_and_streams_without_any_output_report(
 
 def test_checkpoint_only_cancel_survives_late_output_and_a_separate_process(poc, tmp_path):
     from tests.prepared_fixture_support import capture_template
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     controller, remote, frames, *_ = poc
     launch_id = 'checkpoint-only-cancel'
@@ -138,7 +138,7 @@ def test_checkpoint_only_cancel_survives_late_output_and_a_separate_process(poc,
     child = subprocess.run([sys.executable, '-c', r'''
 import json, sys, time
 from types import SimpleNamespace
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.web.radio_session import PlaylistRadio
 store = Store.open_current(sys.argv[1])
 radio = None

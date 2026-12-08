@@ -6,7 +6,7 @@ from fastapi.responses import RedirectResponse, Response
 
 from yt_playlist.core.action_errors import ActionInputError
 from yt_playlist.core.music_api_contract import PlayMusic
-from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.composition.music_api_composition import music_api
 
 
 def build(ctx):

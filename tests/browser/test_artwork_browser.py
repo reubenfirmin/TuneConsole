@@ -86,7 +86,7 @@ def test_charts_have_shaped_artwork_and_fallbacks(page, artwork_library, width):
         assert chart.locator("thead th").count() == chart.locator("tbody tr").first.locator("td").count()
 
 
-def test_entity_thumbnail_play_actions_and_keyboard(page, artwork_library, pytestconfig):
+def test_entity_thumbnail_play_actions_and_keyboard(page, artwork_library, store, pytestconfig):
     base, pid = artwork_library
     page.set_viewport_size({'width': 1440, 'height': 1000})
     requests = []
@@ -105,12 +105,12 @@ def test_entity_thumbnail_play_actions_and_keyboard(page, artwork_library, pytes
 
     page.goto(base + '/albums')
     album = page.locator('tr').filter(has_text='Shape Album').locator('.entity-thumbnail.art-album').first
-    page.route('**/album/play', lambda route: route.fulfill(status=204))
     album.hover()
     expect(album.locator('.pl-play')).to_have_css('opacity', '1')
-    with page.expect_request('**/album/play') as playback:
+    album_id = store.conn.execute("SELECT album_id FROM album_provider_ids WHERE provider_id='MPRE_shape'").fetchone()[0]
+    with page.expect_request('**/api/music/play'):
         album.locator('.pl-play').click()
-    assert parse_qs(playback.value.post_data)['browse_id'] == ['MPRE_shape']
+    assert requests[-1] == {'kind': 'album', 'id': album_id}
     assert page.url == base + '/albums'
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'album-thumbnail-hover.png')
 

@@ -61,7 +61,7 @@ def finalize(target, *args, **kwargs):
     coordinator = _CURRENT.get()
     if coordinator is not None:
         return coordinator.finalize(target, *args, **kwargs)
-    from yt_playlist.controllers.worker_executions import worker_phase
+    from yt_playlist.core.worker_phases import worker_phase
     with worker_phase('finalize'):
         return _invoke_finalizer(target, *args, **kwargs)
 
@@ -128,6 +128,9 @@ class _Turn:
     publication: bool = False
     workers: tuple = ()
     parallel: bool = False
+    deadline: float | None = None
+    cancellation: object = None
+    current_work: object = None
 
 
 class WorkerCoordinator:
@@ -285,12 +288,21 @@ class WorkerCoordinator:
         if not self.current or self.writing:
             return
         require_unlocked()
-        if self.writer is not None and self.writer.conn.in_transaction:
-            raise RuntimeError('Cannot hand off the writer inside a transaction')
         require_compute_phase()
+        from yt_playlist.core.db_context import active_request_read_in_transaction
+        if self.writer is not None and active_request_read_in_transaction(self.writer):
+            raise RuntimeError('Cannot hand off the writer inside a transaction')
         lock = getattr(self.writer, '_connection_lock', None)
-        if lock is not None and lock.held_by_current_thread:
-            raise RuntimeError('Cannot hand off while holding the writer connection lock')
+        if lock is not None:
+            if lock.held_by_current_thread:
+                connection = getattr(self.writer, '_connection', None)
+                if connection is not None and connection.in_transaction:
+                    raise RuntimeError('Cannot hand off the writer inside a transaction')
+                raise RuntimeError('Cannot hand off while holding the writer connection lock')
+        elif self.writer is not None:
+            connection = getattr(self.writer, '_connection', getattr(self.writer, 'conn', None))
+            if connection is not None and connection.in_transaction:
+                raise RuntimeError('Cannot hand off the writer inside a transaction')
 
     def dispatch_finalizer(self, target, *args, **kwargs):
         """Retain an admitted publication through shutdown without waiting for it."""
@@ -298,14 +310,21 @@ class WorkerCoordinator:
             raise RuntimeError('Only an admitted worker may dispatch output')
         require_unlocked()
         from yt_playlist.core.db_context import release_request_read
-        from yt_playlist.controllers.worker_executions import worker_publication
+        from yt_playlist.core.work_budget import _CANCELLATION, _CURRENT_WORK, _CancellationState, _DEADLINE
+        from yt_playlist.core.worker_phases import worker_publication
+        deadline = _DEADLINE.get()
+        prior_cancel = _CANCELLATION.get()
+        cancellation = (_CancellationState(prior_cancel.should_stop, prior_cancel.stop_on_shutdown)
+                        if prior_cancel is not None else None)
+        current_work = _CURRENT_WORK.get()
         release_request_read()
         future = Future()
         publish = worker_publication(lambda: self.finalize(target, *args, **kwargs))
         with self._condition:
             self._turns[object()] = _Turn('worker finalize', publish, future,
                 self.clock(), _PRIORITY.get(), next(self._order), publication=True,
-                workers=_WORKERS.get())
+                workers=_WORKERS.get(), deadline=deadline, cancellation=cancellation,
+                current_work=current_work)
             self._condition.notify_all()
         return future
 
@@ -320,12 +339,12 @@ class WorkerCoordinator:
         if not self.current:
             raise RuntimeError('Only an admitted worker may finalize output')
         if not self.writing:
-            from yt_playlist.controllers.worker_executions import waiting_for_publication
+            from yt_playlist.core.worker_phases import waiting_for_publication
             with waiting_for_publication(), self._yield_workers():
                 return self.dispatch_finalizer(target, *args, **kwargs).result()
         if _FINALIZER.get() is self:
             return _invoke_finalizer(target, *args, **kwargs)
-        from yt_playlist.controllers.worker_executions import worker_phase
+        from yt_playlist.core.worker_phases import worker_phase
         if self.writer is None:
             with worker_phase('finalize'):
                 token = _FINALIZER.set(self)
@@ -380,6 +399,16 @@ class WorkerCoordinator:
         priority_token = _PRIORITY.set(turn.priority)
         workers_token = _WORKERS.set(turn.workers)
         scheduled_token = _SCHEDULED.set(isinstance(key, str))
+        budget_tokens = []
+        if turn.publication and (turn.deadline is not None or turn.cancellation is not None
+                                 or turn.current_work is not None):
+            from yt_playlist.core.work_budget import _CANCELLATION, _CURRENT_WORK, _DEADLINE
+            if turn.current_work is not None:
+                budget_tokens.append((_CURRENT_WORK, _CURRENT_WORK.set(turn.current_work)))
+            if turn.deadline is not None:
+                budget_tokens.append((_DEADLINE, _DEADLINE.set(turn.deadline)))
+            if turn.cancellation is not None:
+                budget_tokens.append((_CANCELLATION, _CANCELLATION.set(turn.cancellation)))
         try:
             with ExitStack() as phase:
                 if turn.priority != URGENT and not turn.publication and self.writer is not None:
@@ -393,7 +422,8 @@ class WorkerCoordinator:
                     phase.enter_context(RequestRead(self.writer).entered())
                 result = turn.target()
         except BaseException as exc:
-            if turn.priority != URGENT:
+            from yt_playlist.core.work_budget import WorkBudgetExceeded, WorkClosing
+            if turn.priority != URGENT and not isinstance(exc, (WorkBudgetExceeded, WorkClosing)):
                 logger.exception('Worker turn failed: %s', turn.name)
             turn.future.set_exception(exc)
             repeat = turn.interval
@@ -404,6 +434,8 @@ class WorkerCoordinator:
             # same result again while the reader starts its next calculation.
             repeat = result.after if isinstance(result, Again) and not turn.publication else turn.interval
         finally:
+            for var, var_token in reversed(budget_tokens):
+                var.reset(var_token)
             _SCHEDULED.reset(scheduled_token)
             _WORKERS.reset(workers_token)
             _PRIORITY.reset(priority_token)
@@ -435,7 +467,7 @@ class WorkerCoordinator:
             with self._condition:
                 selected = self._take()
                 if selected is None:
-                    if self._stopping and not any(self._reading.values()):
+                    if self._stopping and not any(self._reading.values()) and not self._turns:
                         self._executor.shutdown(wait=False)
                         return
                     due = min((turn.due for key, turn in self._turns.items()

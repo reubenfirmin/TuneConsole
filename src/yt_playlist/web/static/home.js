@@ -1,6 +1,7 @@
 // Page factories can be replaced after an app update. Keep pending reads
 // attached to their elements until the existing page disposes them.
 var homeAreaLoads = homeAreaLoads || new WeakMap();
+var homeScaffoldSwatches = homeScaffoldSwatches || new WeakMap();
 var homeAssetRefresh;
 
 function loadHomeArea(element) {
@@ -48,6 +49,87 @@ function cancelHomeArea(element) {
   homeAreaLoads.delete(element);
   clearTimeout(load.timer);
   if (load.fragment) cancelReadFragment(element);
+}
+
+var SCAFFOLD_PROPS = [
+  '--scaffold-l', '--scaffold-c', '--scaffold-h',
+  '--scaffold-hi-l', '--scaffold-hi-c', '--scaffold-hi-h', '--scaffold-delay',
+];
+
+function captureMixScaffold(element) {
+  const skeleton = element.querySelector('[data-home-skeleton]');
+  if (!skeleton) return;
+  const cards = [...skeleton.querySelectorAll('.gen-card')].map(card =>
+    [...card.querySelectorAll('.home-skeleton-swatch')].map(swatch => {
+      const styles = {};
+      for (const prop of SCAFFOLD_PROPS) {
+        const value = swatch.style.getPropertyValue(prop);
+        if (value) styles[prop] = value;
+      }
+      return styles;
+    }),
+  );
+  if (cards.some(swatches => swatches.length)) homeScaffoldSwatches.set(element, cards);
+}
+
+function revealMixScaffold(element) {
+  const cards = homeScaffoldSwatches.get(element);
+  if (!cards) return;
+  homeScaffoldSwatches.delete(element);
+  const board = element.querySelector('#home-mode-cards');
+  if (!board) return;
+  board.dataset.scaffoldReplaced = '1';
+  const renderedCards = [...board.querySelectorAll(':scope > .gen-card')];
+  renderedCards.forEach((card, cardIndex) => {
+    const swatches = cards[cardIndex];
+    if (!swatches?.length) return;
+    [...card.querySelectorAll('.gen-poster-cell')].forEach((cell, cellIndex) => {
+      const styles = swatches[cellIndex];
+      const img = cell.querySelector('img');
+      if (!styles || !img) return;
+      for (const [prop, value] of Object.entries(styles)) cell.style.setProperty(prop, value);
+      cell.classList.add('has-scaffold-backdrop');
+      img.classList.add('is-scaffold-revealing');
+      let done = false;
+      const clearBackdrop = () => {
+        if (done) return;
+        done = true;
+        cell.classList.remove('has-scaffold-backdrop');
+        img.classList.remove('is-scaffold-revealing', 'is-scaffold-revealed');
+        for (const prop of SCAFFOLD_PROPS) cell.style.removeProperty(prop);
+      };
+      const reveal = () => {
+        if (done) return;
+        img.classList.add('is-scaffold-revealed');
+        img.addEventListener('transitionend', clearBackdrop, {once: true});
+        setTimeout(clearBackdrop, 420);
+      };
+      if (img.complete) {
+        if (img.naturalWidth > 0) requestAnimationFrame(reveal);
+        else clearBackdrop();
+      } else {
+        img.addEventListener('load', reveal, {once: true});
+        img.addEventListener('error', () => {
+          // Wait through the inline mqdefault fallback; clear once the img gives up.
+          queueMicrotask(() => {
+            if (!img.isConnected || cell.classList.contains('no-art')) clearBackdrop();
+          });
+        });
+      }
+    });
+  });
+}
+
+function prepareHomeAreaSwap(element, event, area) {
+  refreshHomeForAssetChange(event);
+  if (event.defaultPrevented || event.detail.target !== element) return;
+  if (area === 'directions') captureMixScaffold(element);
+}
+
+function settleHomeAreaSwap(element, event, area) {
+  if (event.detail.target !== element) return;
+  if (area === 'tv') mountHomeTv(element);
+  else if (area === 'directions') revealMixScaffold(element);
 }
 
 function mountHomeTv(element) {
@@ -463,6 +545,53 @@ function homeStatus() {
         // A guarded or failed refresh stays pending for the next scan.
         this._refreshing = false;
       }
+    },
+  };
+}
+
+function homeDashboard(defaultPanel) {
+  return {
+    panel: defaultPanel,
+    openingPanel: defaultPanel,
+    albumTuningReady: false,
+    openPanel(p) {
+      this.openingPanel = p;
+      const content = this.$el.closest('.home-dashboard').querySelector('[data-dash=' + p + '] > [hx-trigger=home-area-open]');
+      if (!content || content.dataset.loaded) this.panel = p;
+    },
+    go(p) {
+      if (!this.areaAccessible(p)) p = 'unlocks';
+      this.openPanel(p);
+      history.replaceState(null, '', '#' + p);
+      window.dispatchEvent(new Event('hashchange'));
+      saveHomePanel(p);
+    },
+    fromHash() {
+      const destination = this.homePanel(location.hash.slice(1));
+      if ([...this.$el.querySelectorAll('[data-dash]')].some(el => el.dataset.dash === destination)) {
+        this.openPanel(destination);
+      }
+    },
+    homeAreaLoaded(el, event, area) {
+      if (event.detail.elt !== el) return;
+      finishHomeArea(el, event);
+      if (this.openingPanel !== area) return;
+      if (event.detail.xhr.status === 409) this.go('unlocks');
+      if (el.dataset.loaded) {
+        this.panel = area;
+        if (area === 'unlocks') this.refresh?.(true);
+      }
+    },
+    moveFocus(event, step) {
+      const tabs = [...event.currentTarget.querySelectorAll('[role=tab]')].filter(tab => tab.getClientRects().length);
+      tabs[(tabs.indexOf(event.target) + step + tabs.length) % tabs.length]?.focus({preventScroll: true});
+    },
+    revealTab(event) {
+      const nav = event.currentTarget;
+      const tab = event.target.getBoundingClientRect();
+      const view = nav.getBoundingClientRect();
+      const padding = parseFloat(getComputedStyle(nav).scrollPaddingInlineStart) || 0;
+      nav.scrollLeft += Math.min(0, tab.left - view.left - padding) + Math.max(0, tab.right - view.right + padding);
     },
   };
 }

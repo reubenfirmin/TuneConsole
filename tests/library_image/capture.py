@@ -46,7 +46,7 @@ def rebase(connection, source, logical):
     from yt_playlist.repos import paid_description_access
     from yt_playlist.repos import action_backup_inventory
     from yt_playlist.repos import publication_files
-    from yt_playlist.repos.sqlite_lifecycle import coordinate_updates
+    from yt_playlist.core.sqlite_lifecycle import coordinate_updates
 
     fields = [(table, column) for table, column in connection.execute(
         "SELECT s.name,p.name FROM sqlite_schema s JOIN pragma_table_info(s.name) p "
@@ -99,7 +99,7 @@ def rebase(connection, source, logical):
 
 def expire_superseded_vibe_models(connection):
     from tests.library_image.file_references import tables
-    from yt_playlist.core import vibe_models
+    from yt_playlist.composition import vibe_models
 
     if not vibe_models.available(connection):
         return 0

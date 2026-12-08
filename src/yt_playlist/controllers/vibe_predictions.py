@@ -2,7 +2,8 @@
 import json
 import time
 
-from yt_playlist.core import audio_vibe_metadata, file_collection, sample_files, vibe_manifest, vibe_publication
+from yt_playlist.core import file_collection, vibe_manifest, vibe_publication
+from yt_playlist.repos import audio_vibe_metadata, sample_files
 from yt_playlist.core.vibe_confidence import confidence, fit_confidence
 from yt_playlist.core.activity import WorkBudgetExceeded, check_cancellable_work, check_stopping
 from yt_playlist.core.audio_vibe_contract import ACOUSTICBRAINZ_ESTIMATE, INTENSITY_CHANNELS
@@ -226,8 +227,8 @@ class VibePredictions:
     def acousticbrainz_estimate_page(self, cursor, limit):
         return self.repository.acousticbrainz_estimate_page(cursor, limit)
 
-    def publish_acousticbrainz_page(self, updates, cursor):
-        return self.repository.publish_acousticbrainz_page(updates, cursor)
+    def publish_acousticbrainz_page(self, updates, cursor, **guards):
+        return self.repository.publish_acousticbrainz_page(updates, cursor, **guards)
 
     def _current(self, rid):
         return vibe_publication.current(*self.repository.current_facts(rid))

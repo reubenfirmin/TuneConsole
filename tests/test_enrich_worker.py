@@ -160,13 +160,13 @@ def test_stamps_caught_up_after_primary_drains(store):
     assert store.enrichment_queue.caught_up_at() == 1000.0
 
 
-@pytest.mark.parametrize('pause', ['setting', 'recommendation-retirement'])
+@pytest.mark.parametrize('pause', ['setting', 'activity-paused'])
 def test_paused_drain_does_not_mark(store, pause):
     t = _unprocessed(store)
     if pause == 'setting':
         store.settings.set_setting("enrich_worker_enabled", "0")
     else:
-        store._recommendation_retirement_pending = True
+        store.activity_paused = True
     w = make_worker(store, now=1000.0)
     assert w.drain_once() == 0                             # should_stop -> batch abandoned
     assert store.enrichment_reports.queue_remaining() == 1                    # left for next time, not marked

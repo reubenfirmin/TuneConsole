@@ -9,8 +9,8 @@ from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, native_sql_calls, without_query_timing,
 )
 from tests.test_tv_stream import install_catalog_inputs, video
-from yt_playlist.core.store import Store
-from yt_playlist.library.playlist_generated import create_generated_playlist
+from yt_playlist.composition.store import Store
+from yt_playlist.library.generated_acquisition import create_generated_playlist
 from yt_playlist.rec import tv_artwork
 from yt_playlist.controllers.playlist_recipes import PlaylistRecipes
 from yt_playlist.util.matching import search_squash

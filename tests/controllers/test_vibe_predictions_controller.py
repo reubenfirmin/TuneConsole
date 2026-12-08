@@ -11,11 +11,11 @@ from yt_playlist.controllers.recommendation_refresh import RecommendationRefresh
 from yt_playlist.controllers.vibe_predictions import VibePredictions
 from yt_playlist.controllers.vibe_models import VibeModels
 from yt_playlist.core import vibe_publication
-from yt_playlist.core.audio_metadata_files import AudioMetadataFiles
+from yt_playlist.repos.audio_metadata_files import AudioMetadataFiles
 from yt_playlist.core.audio_vibe_contract import INTENSITY_ENERGIZE
 from yt_playlist.core.evidence_ledger import canonical
-from yt_playlist.core.sample_files import SampleFiles
-from yt_playlist.core.vibe_provenance import ProvenanceFiles
+from yt_playlist.repos.sample_files import SampleFiles
+from yt_playlist.composition.vibe_provenance import ProvenanceFiles
 from yt_playlist.repos.vibe_predictions import VibePredictionsRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')

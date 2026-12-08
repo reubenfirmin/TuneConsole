@@ -1,4 +1,5 @@
 """Order Radio catalog admission, checkpoint files and SQL publication."""
+from contextlib import contextmanager
 import json
 import time
 
@@ -42,6 +43,14 @@ class RadioCheckpoints:
                 state['local_id'] = header['local_playlist_id']
             revision = (header['id'], header['revision'])
             return state, revision
+
+    @contextmanager
+    def native_upgrade_transaction(self):
+        with self.guard(), self.repository.conn.atomic():
+            yield
+
+    def resolve_track_source(self, recording_id, video_id):
+        return self.repository.resolve_track_source(recording_id, video_id)
 
     @finalizer
     def upgrade_native(self, encoded, *, expected):

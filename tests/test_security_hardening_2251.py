@@ -117,7 +117,7 @@ def test_setup_multipart_uploads_enforce_streaming_byte_caps(store, monkeypatch)
     app = create_app(store, lambda: {}, now_fn=lambda: 1000.0, background_work=False)
     client = TestClient(app, base_url="http://127.0.0.1:8765")
     oversized = b"x" * 100
-    for path in ("/import/spotify", "/import/spotify/v2", "/import/spotify-library", "/import/takeout"):
+    for path in ("/import/spotify", "/import/spotify-library", "/import/takeout"):
         resp = client.post(
             path,
             files={"file": ("export.zip", oversized, "application/zip")},

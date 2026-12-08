@@ -3,11 +3,11 @@ import pytest
 
 from tests.genre_catalog_support import bound_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer, reuse_reporting_reader, without_query_timing
-from yt_playlist.core import audio_vibe_metadata, schema_inspection
+from yt_playlist.repos import audio_vibe_metadata, schema_inspection
 from yt_playlist.core import metadata_values
 from yt_playlist.repos import metadata_writes as metadata
 from yt_playlist.repos import genre_classifications, genre_identity, metadata_runtime
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.providers import genres
 from yt_playlist.rec import album_choices, content_model, group_similarity, radio_genres, transient
 

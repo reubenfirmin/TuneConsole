@@ -1,7 +1,8 @@
 """Album acquisition, complete landing queries and playback actions."""
 from urllib.parse import quote
 
-from yt_playlist.library.album_fetch import is_owned_youtube_album, shareable_album_tracks
+from yt_playlist.core.album_aliases import shareable_album_tracks
+from yt_playlist.library.album_fetch import is_owned_youtube_album
 from yt_playlist.util.duration import parse_duration
 from yt_playlist.util.thumbnails import best_thumb, detail_thumb, is_placeholder_art
 from yt_playlist.core.music_api_contract import CreateMusicPlaylist, PlayMusic, TrackSelection

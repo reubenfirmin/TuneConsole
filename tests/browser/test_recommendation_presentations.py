@@ -1,6 +1,7 @@
 """Visible song recommendations share the Discovery presentation clock."""
 import json
 from pathlib import Path
+import time
 
 import pytest
 from playwright.sync_api import expect
@@ -10,6 +11,18 @@ from tests.browser_clock_support import discovery_dwell
 from tests.home_fixture_support import returning_listener, seed_menu_cards, serve_home_offers
 from tests.test_discovery_presentations import discovery_track, presentation
 from tests.template_support import web_templates
+from yt_playlist.composition import playback_feedback
+
+
+def wait_feedback(store, *, recording=None, count=None):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if recording is not None and count is not None:
+            if presentation(store, recording)['discovery_offered_count'] == count:
+                return
+        elif not store.playback_feedback.pending():
+            return
+        time.sleep(0.02)
 
 
 def reports_recording(response, recording):
@@ -56,8 +69,10 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
     page.locator('a[href="/discovery"]').first.click()
     expect(page).to_have_url(live_app + '/discovery')
     page.go_back()
+    page.wait_for_load_state('networkidle')
     expect(card).to_be_attached()
     page.wait_for_function('discoveryExposure?.home === document.getElementById("home")')
+    expect(tiles).to_have_count(4)
     tiles.first.scroll_into_view_if_needed()
     page.clock.run_for(1000)
     page.reload()
@@ -84,6 +99,7 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
         expect(row).to_contain_text(offers[-1]['tracks'][0]['title'])
         row.scroll_into_view_if_needed()
         page.clock.run_for(1000)
+    wait_feedback(store, recording=recording, count=1)
     assert presentation(store, recording)['discovery_offered_count'] == 1
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'opened-mix-song-impressions.png',
                     full_page=True)
@@ -92,6 +108,7 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
         page.reload()
         row.scroll_into_view_if_needed()
         page.clock.run_for(1000)
+    wait_feedback(store)
     assert presentation(store, recording) == first
 
     second = store.playlists.upsert_playlist(account, 'PLNEXTMIX', 'Another fresh mix', 12, 'h', 1)
@@ -101,6 +118,7 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
         page.goto(f'{live_app}/playlist/{second}')
         row.scroll_into_view_if_needed()
         page.clock.run_for(1000)
+    wait_feedback(store, recording=recording, count=2)
     assert presentation(store, recording)['discovery_offered_count'] == 2
 
 
@@ -120,12 +138,14 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
     }''', api.tracks)
     tile = page.locator('.radio-seed').first
     discovery_dwell(page, tile)
+    wait_feedback(store, recording=api.tracks[0]['recording_id'], count=1)
     assert presentation(store, api.tracks[0]['recording_id'])['discovery_offered_count'] == 1
     store.settings.set_setting('radio_seed_offer', json.dumps({'tracks': api.tracks, 'menu_id': 'seeds'}))
     with page.expect_response(lambda response: reports_recording(response, api.tracks[0]['recording_id'])):
         page.reload()
         expect(tile).to_be_visible()
         page.clock.run_for(1000)
+    wait_feedback(store)
     assert presentation(store, api.tracks[0]['recording_id'])['discovery_offered_count'] == 1
 
     # An offered song can be inserted while On Air is in a hidden Home tab.
@@ -144,6 +164,7 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
         tile = page.locator(f'.radio-proposed-track[data-discovery-recording-id="{recording}"]')
         tile.scroll_into_view_if_needed()
         page.clock.run_for(1000)
+    wait_feedback(store, recording=recording, count=1)
     assert presentation(store, recording)['discovery_offered_count'] == 1
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'on-air-presentations.png', full_page=True)
 
@@ -153,6 +174,7 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
         expect(tile).to_be_visible()
         tile.scroll_into_view_if_needed()
         page.clock.run_for(1000)
+    wait_feedback(store, recording=recording, count=1)
     assert presentation(store, recording)['discovery_offered_count'] == 1
 
     # Replacing this stream is a new recommendation even for the same song;
@@ -167,6 +189,7 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
     expect(tile).to_have_attribute('data-discovery-offer', 'on-air-stream:replacement-stream')
     assert tile.evaluate('(tile, previous) => tile === previous', reused_row)
     discovery_dwell(page, tile)
+    wait_feedback(store, recording=recording, count=2)
     assert presentation(store, recording)['discovery_offered_count'] == 2
     assert any(report.get('offer_id') == 'on-air-stream:replacement-stream' and
                recording in report.get('recording_ids', []) for report in reports)
@@ -181,6 +204,7 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
     expect(tile).to_be_visible()
     assert tile.evaluate('(tile, previous) => tile === previous', reused_row)
     discovery_dwell(page, tile)
+    wait_feedback(store, recording=refreshed, count=1)
     assert presentation(store, refreshed)['discovery_offered_count'] == 1
 
 
@@ -225,6 +249,7 @@ def test_preparing_on_air_session_does_not_present_its_hidden_songs(
     tile.scroll_into_view_if_needed()
     discovery_dwell(page, tile)
     recording = int(tile.get_attribute('data-discovery-recording-id'))
+    wait_feedback(store, recording=recording, count=1)
     assert presentation(store, recording)['discovery_offered_count'] == 1
     assert any(report['surface'] == 'on-air-stream' and recording in report['recording_ids']
                for report in reports)

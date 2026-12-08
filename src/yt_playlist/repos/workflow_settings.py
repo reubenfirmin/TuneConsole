@@ -29,14 +29,6 @@ def write_facts(conn, kind, account, target):
             'next_id': spotify_records.next_identity(conn, spotify_records.TRANSFER)}
 
 
-def receipt_save(conn,kind,account,fingerprint,value,*,legacy=False,expected_revision=None):
-    conn.execute('UPDATE settings SET value=value WHERE 0')
-    prepared = prepare_receipt(kind, account, fingerprint, value, write_facts(conn, kind, account, fingerprint),
-                               legacy=legacy, expected_revision=expected_revision)
-    reference = collection_recovery.publish(conn,'spotify-transfer',prepared['identity'],prepared['value'])
-    return register_receipt(conn, prepared, reference)
-
-
 def _check_revision(prior, expected_revision):
     if (expected_revision=='' and prior is not None) or (expected_revision not in (None,'') and (prior is None or prior['revision']!=expected_revision)):
         raise ValueError('Spotify transfer completion belongs to a stale revision')
@@ -132,36 +124,3 @@ def receipt_key(key):
     prefix = next(p for p in (PLAYLIST,ALBUM) if key==p or key.startswith(p+':'))
     account = None if key==prefix else int(key[len(prefix)+1:])
     return ('playlist' if prefix==PLAYLIST else 'album'),account
-
-
-def put(conn,values,*,legacy=False):
-    for key,raw in values.items():
-        value = json.loads(raw) if raw is not None and raw!='' else None
-        kind,account = receipt_key(key)
-        if value is None:
-            delete(conn, kind, account)
-        elif isinstance(value,list) and all(isinstance(item,str) for item in value):
-            for fingerprint in value:
-                receipt_save(conn,kind,account,fingerprint,None,legacy=legacy or account is None)
-        elif isinstance(value,dict) and kind=='playlist':
-            for fingerprint,item in value.items():
-                receipt_save(conn,kind,account,fingerprint,item,legacy=legacy)
-        else:
-            raise ValueError('Unsupported Spotify workflow receipt family')
-
-
-def get(conn,key,default=None):
-    kind,account = receipt_key(key)
-    value = receipts(conn,kind,account)
-    if not value:
-        return default
-    return json.dumps(sorted(value) if kind=='album' or account is None else value)
-
-
-def settings_with_prefix(conn,prefix):
-    values = {}
-    for kind,account in owners(conn):
-        key = (PLAYLIST if kind=='playlist' else ALBUM)+('' if account is None else ':'+str(account))
-        if key.startswith(prefix):
-            values[key] = get(conn,key)
-    return values

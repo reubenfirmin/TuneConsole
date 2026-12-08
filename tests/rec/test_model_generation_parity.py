@@ -11,8 +11,9 @@ from tests.genre_catalog_support import bound_catalog
 from tests.recommendation_support import seed_publication_subjects
 from tests.store_fixture_support import bounded_consumer_schema, initialize_consumer
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
-from yt_playlist.rec import model_refresh, mode_inputs, mode_surfaces, rec_params
+from yt_playlist.composition import mode_composition
+from yt_playlist.composition.store import Store
+from yt_playlist.rec import model_refresh, mode_inputs, rec_params, mode_rules
 
 
 GENRES = (('techno', 'Techno'), ('jazz', 'Jazz'), ('rock', 'Rock'))
@@ -41,8 +42,6 @@ def seed_completed_catalog(store):
             playlist = store.playlists.upsert_playlist(account, f'p{i}', f'Playlist {i}', 20, '', 1)
             store.playlists.set_playlist_tracks(playlist, (tids + tids)[i * 10:i * 10 + 20])
         store.settings.set_setting('rec_dim', '16')
-        rec_params.set_param(store, 'modes_k', 3)
-        rec_params.set_param(store, 'modes_min_members', 8)
     store.history.import_play_events(account, [(items[i]['key'], f'v{i}', 1000 + i) for i in range(8)])
     return tids
 
@@ -191,23 +190,28 @@ def capture_plan(store, rankings):
 
     captured = []
 
-    def completed_publication(deferred, target, *, checkpoint=None):
+    def completed_publication(deferred, target, *, checkpoint=None, on_published=None):
         assert target is store
         captured.append(deferred)
         return 'publication-owned-below'
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(mode_inputs, '_rank_pools', completed_rankings)
-        patch.setattr(mode_surfaces._DeferredBundles, 'publish', completed_publication)
-        result = mode_surfaces.prepare_bundles(store, 2000)
-    assert len(captured) == 1 and captured[0].payload is result
+        patch.setattr(mode_inputs._DeferredBundles, 'publish', completed_publication)
+        result = mode_composition.prepare_bundles(store, 2000)
+    assert len(captured) == 1
+    assert {k: v for k, v in captured[0].payload.items() if k != 'all'} == {
+        k: v for k, v in result.items() if k != 'all'}
+    assert captured[0].payload['all']['wheelhouse'] is result['all']['wheelhouse']
     return {'deferred': captured[0], 'heads': store.recommendations.heads()}
 
 
 def stage_pools(store, publication, group):
     deferred = publication['deferred']
     if 'build' not in publication:
-        publication['build'] = store.recommendations.claim(deferred.prepared)
+        from yt_playlist.core import recommendation_plan
+        publication['build'] = store.recommendations.repository.start_build(
+            deferred.prepared, recommendation_plan.validate(deferred.prepared))
     build = publication['build']
     selected = [slot for slot in deferred.prepared.slots if (
         'all-home' if slot.surface == 'home' and slot.mode_key == 'all' else
@@ -216,30 +220,46 @@ def stage_pools(store, publication, group):
     for slot in selected:
         identity = store.recommendations._stage_pool(build, slot.pool)
         assert identity is not None
-        store.recommendations.repository.attach_pool(build, slot, identity)
+        store.recommendations.repository.attach_pool(build, slot, identity, slot.pool.content_digest)
     assert store.recommendations.heads() == publication['heads']
 
 
 def stage_outputs(store, publication):
-    assert store.recommendations.stage(publication['deferred'].prepared, publication['build'])
+    from yt_playlist.core import recommendation_plan
+    prepared, build = publication['deferred'].prepared, publication['build']
+    for start in range(0, len(prepared.outputs), recommendation_plan.OUTPUT_BATCH_ROWS):
+        outputs = prepared.outputs[start:start + recommendation_plan.OUTPUT_BATCH_ROWS]
+        with store.recommendations.files.retained():
+            files = []
+            for output in outputs:
+                integrity = store.recommendations.files.describe(output.encoded)
+                identity = store.recommendations.repository.reserve_file(build, output.surface, output.chunk_key, integrity)
+                reference = store.recommendations.files.publish_reserved(identity, output.encoded, expected=integrity)
+                files.append((output, reference, identity))
+            store.recommendations.repository.record_outputs(prepared, build, files)
     assert store.recommendations.heads() == publication['heads']
     row = store.conn.execute('SELECT status FROM recommendation_generations WHERE id=?',
-                             (publication['build'].generation_id,)).fetchone()
-    assert row[0] == 'ready'
+                             (build.generation_id,)).fetchone()
+    assert row[0] == 'building'
 
 
 def publish_completed(store, publication):
+    from contextlib import contextmanager
     deferred, build = publication['deferred'], publication['build']
 
-    def completed_claim(plan):
+    @contextmanager
+    def completed_build(plan):
         assert plan is deferred.prepared
-        return build
+        try:
+            yield build
+        finally:
+            store.recommendations.repository.release_build(build)
 
-    # Claim and every SQL/file stage were exercised independently above. The
-    # coordinator consumes that exact leased build; staging remains real and
-    # idempotent, and the actual captured-snapshot publication owns visibility.
+    # Start and every SQL/file stage were exercised independently above. The
+    # coordinator consumes that exact staged build and performs the atomic head switch.
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(store.recommendations, 'claim', completed_claim)
+        patch.setattr(store.recommendations, 'build', completed_build)
+        patch.setattr(store.recommendations, 'stage', lambda *_a, **_kw: True)
         assert deferred.publish(store) == build.generation_id
     assert store.recommendations.heads() != publication['heads']
     return deferred.payload
@@ -341,8 +361,8 @@ def background_rankings(background_generation):
 def test_background_surface_rankers_keep_every_ordered_candidate_and_score(background_rankings):
     state = background_rankings
     for surface, expected in state['expected_rankings'].items():
-        assert [mode_surfaces._item_dict(item) for item in state['actual_rankings'][surface]] == [
-            mode_surfaces._item_dict(item) for item in expected]
+        assert [mode_rules._item_dict(item) for item in state['actual_rankings'][surface]] == [
+            mode_rules._item_dict(item) for item in expected]
 
 
 @pytest.fixture(scope='module')

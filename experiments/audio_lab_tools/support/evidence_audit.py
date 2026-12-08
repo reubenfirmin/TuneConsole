@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 from experiments.audio_lab_tools.studies.provider_pilot import connect, digest, save
 from tests.library_image.schema_coordinates import read_schema
-from yt_playlist.core import profile_files, vibe_provenance
+from yt_playlist.composition import vibe_provenance
+from yt_playlist.repos import profile_files
 from yt_playlist.repos import research_vibe_evidence as queries
 
 ROOT = Path(__file__).resolve().parents[3]

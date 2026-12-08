@@ -74,7 +74,7 @@ def _foreign_key_deferrals(tokens):
 
 
 def _table(conn, name, sql):
-    from .. import schema_inspection
+    from yt_playlist.repos import schema_inspection
     return schema_inspection.table(conn, name, sql, lambda: _inspect_table(conn, name, sql))
 
 
@@ -133,7 +133,7 @@ def _schema_contract(statements):
 
 
 def _copy_contract(observations):
-    from ..schema_inspection import _copy_table
+    from yt_playlist.repos.schema_inspection import _copy_table
 
     # Only reference DDL is cached. Every caller receives its own mappings;
     # adjusting a predecessor's accepted owners cannot change another contract.
@@ -231,7 +231,7 @@ def _metadata_predecessor_statements():
 
 def validate(conn, *, foreign_keys=True, data=True):
     from . import radio_command_retirement, source_metadata_checked, vibe_source_priority, vibe_version_removal
-    from . import query_index_cleanup
+    from . import query_index_cleanup, slow_sql_indexes
     from . import artist_provider_reconciliation
     from . import provider_outcomes
     from . import radio_recording_queues, vibe_accuracy_revision, vibe_heuristic_cutover, vibe_prediction_intervals
@@ -242,15 +242,28 @@ def validate(conn, *, foreign_keys=True, data=True):
     from . import retire_archive_evidence_view, retire_generic_proposals, source_pin_retirement
     from . import playlist_mirror_storage
     from . import enrichment_history_consolidation
-    from . import action_app_mirror_target, browser_listening_duration, takeout_artist_origins
+    from . import action_app_mirror_target, action_history_retention, browser_listening_duration, takeout_artist_origins
     from . import local_source_cutover, playlist_occurrence_uniqueness
     from . import local_listening_playlist
+    from . import consolidate_schema_triggers, drop_dead_schema_columns, optimize_schema_views
+    from . import simplify_recommendation_publication, retire_legacy_modes_and_mood_events
 
     applied = _applied_changes(conn)
     if len(applied) < destination_schema.RELEASE_CHANGE:
         raise MigrationError('This database predates the v0.1.21 schema baseline')
     statements = (tuple(destination_schema.statements()) if 'retire_metadata_evidence' in applied
                   else _metadata_predecessor_statements())
+    if 'retire_metadata_evidence' in applied:
+        if retire_legacy_modes_and_mood_events.NAME not in applied:
+            statements = retire_legacy_modes_and_mood_events.predecessor(statements)
+        if simplify_recommendation_publication.NAME not in applied:
+            statements = simplify_recommendation_publication.predecessor(statements)
+        if drop_dead_schema_columns.NAME not in applied:
+            statements = drop_dead_schema_columns.predecessor(statements)
+        if optimize_schema_views.NAME not in applied:
+            statements = optimize_schema_views.predecessor(statements)
+        if consolidate_schema_triggers.NAME not in applied:
+            statements = consolidate_schema_triggers.predecessor(statements)
     if vibe_version_removal.NAME not in applied:
         statements = vibe_version_removal.predecessor(statements)
     elif conn.execute("SELECT 1 FROM main.sqlite_schema WHERE name='vibe_versions'").fetchone():
@@ -298,6 +311,12 @@ def validate(conn, *, foreign_keys=True, data=True):
             expected[name] = ('trigger', _tokens(sql.replace(
                 action_app_mirror_target.SCOPE_RULE,
                 action_app_mirror_target.OLD_SCOPE_RULE, 1)))
+    if action_history_retention.NAME not in applied:
+        sql = next(sql for sql in statements
+                   if sql.startswith(f'CREATE TRIGGER {action_history_retention.TRIGGER} '))
+        expected[action_history_retention.TRIGGER] = ('trigger', _tokens(sql.replace(
+            action_history_retention.NEW_WHEN,
+            action_history_retention.OLD_WHEN, 1)))
     if playlist_mirror_storage.NAME not in applied:
         for table, columns in (('playlist_items', playlist_mirror_storage.ITEM_COLUMNS),
                                ('playlists', playlist_mirror_storage.PLAYLIST_COLUMNS)):
@@ -466,6 +485,9 @@ def validate(conn, *, foreign_keys=True, data=True):
         baseline = _schema_contract(destination_schema.release_definition()['statements'])
         for name in query_index_cleanup.DROPPED_INDEXES:
             expected[name] = baseline[name]
+    if slow_sql_indexes.NAME not in applied:
+        for name in slow_sql_indexes.ADDED_INDEXES:
+            expected.pop(name, None)
     if upload_recording_review_storage.NAME not in applied:
         table = 'recording_identifiers'
         sql = next(sql for sql in statements if sql.startswith(f'CREATE TABLE {table} ('))
@@ -570,7 +592,7 @@ def validate(conn, *, foreign_keys=True, data=True):
 
 def _validate(conn, expected_contract, *, foreign_keys=True, data=True):
     from yt_playlist.repos import metadata_runtime, metadata_selections
-    from ..schema_inspection import catalog_rows
+    from yt_playlist.repos.schema_inspection import catalog_rows
 
     objects = {name: (kind, sql) for name, kind, sql in catalog_rows(conn)}
     retired_track_sources = ('catalog_entries', 'catalog_metadata_state', 'youtube_items',

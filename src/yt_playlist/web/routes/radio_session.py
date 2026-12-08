@@ -1,7 +1,6 @@
 """Home Radio and saved-playlist session endpoints."""
 import asyncio
 from contextlib import ExitStack
-from functools import wraps
 import logging
 import time
 
@@ -72,27 +71,24 @@ def build(ctx):
         with ctx.store.read_view() as reader:
             return radio_navigation(state, reader.artists)
 
-    async def present_command(command, *args, **kwargs):
-        @wraps(command)
-        def run():
-            return present(command(*args, **kwargs))
-
-        return await radio.work.to_thread(run)
-
-    async def playback_command(command, *args, **kwargs):
+    async def playback_command(command, *args, sql_only=False, **kwargs):
         # Transport reads/control must not wait for the preparation worker.
         # Transitions and Stop submit only their persistence/repair work there.
         def run():
-            from yt_playlist.core.db_context import RequestRead
-            with RequestRead(ctx.store).entered():
-                result = command(*args, **kwargs)
+            from contextlib import nullcontext
+            from yt_playlist.core.db_context import RequestRead, sql_only_request_read
+            with sql_only_request_read() if sql_only else nullcontext():
+                with RequestRead(ctx.store).entered():
+                    result = command(*args, **kwargs)
                 return present(result) if isinstance(result, dict) else result
         return await run_in_threadpool(run)
 
     @router.get("/radio/status")
     def status():
-        radio.prepare()
-        return present(radio.state())
+        from yt_playlist.core.db_context import sql_only_request_read
+        with sql_only_request_read():
+            radio.prepare()
+            return present(radio.state())
 
     @router.get('/radio/launch/{launch_id}')
     def launch_status(launch_id: str):
@@ -100,7 +96,9 @@ def build(ctx):
         # playback, schedule preparation, or wait for extension observations.
         if not 1 <= len(launch_id) <= 64:
             return {'launch_id': launch_id, 'pending': False, 'ok': False, 'unknown': True}
-        return present(radio.launch_result(launch_id))
+        from yt_playlist.core.db_context import sql_only_request_read
+        with sql_only_request_read():
+            return present(radio.launch_result(launch_id))
 
     @router.get("/radio/seeds")
     def seeds():
@@ -117,15 +115,25 @@ def build(ctx):
                     data.episode_id, data.occurrence_id, data.unplayed, data.unplayed_reason,
                     request.headers.get('x-playback-client', 'unreported')[:200])
         result = await playback_command(radio.recording_transition, data.episode_id, data.occurrence_id,
-                                       advance=True, unplayed=data.unplayed, unplayed_reason=data.unplayed_reason)
+                                       advance=True, unplayed=data.unplayed, unplayed_reason=data.unplayed_reason,
+                                       sql_only=True)
         return result
 
     @router.post('/radio/rotate')
-    async def rotate(data: PlaybackOccurrence):
+    async def rotate(data: PlaybackOccurrence, request: Request):
         # This is the app queue's playing-slot event, not a YouTube command
         # acknowledgement. Initial preparation starts with the launch itself;
         # rotation only advances that existing queue and schedules its refill.
-        return await playback_command(radio.rotate_recording, data.episode_id, data.occurrence_id)
+        client_asset = request.headers.get('x-playback-client', 'unreported')[:200]
+        templates = getattr(ctx, 'templates', None)
+        shell_v = templates.env.globals.get('shell_v') if templates is not None else None
+        if shell_v and client_asset != 'unreported' and f'v={shell_v}' not in client_asset:
+            logger.info('Radio rotate from retained shell: episode=%s occurrence=%s client=%r current_shell=%s',
+                        data.episode_id, data.occurrence_id, client_asset, shell_v)
+        else:
+            logger.debug('Radio rotate: episode=%s occurrence=%s client=%r',
+                         data.episode_id, data.occurrence_id, client_asset)
+        return await playback_command(radio.rotate_recording, data.episode_id, data.occurrence_id, sql_only=True)
 
     @router.get("/radio/playlist")
     def playlist(request: Request):
@@ -140,7 +148,8 @@ def build(ctx):
         if type(data.get('playlist_id')) is int and type(data.get('position')) is int:
             if not isinstance(data.get('episode_id'), str):
                 return {'ok': False}
-            return await present_command(radio.recording_resume, data['playlist_id'], data['episode_id'], data['position'])
+            return await playback_command(radio.recording_resume, data['playlist_id'], data['episode_id'],
+                                          data['position'], sql_only=True)
         return {'ok': False}
 
     @router.post("/radio/start")
@@ -195,7 +204,7 @@ def build(ctx):
             return {'ok': False}
         if episode_id is not None and (not isinstance(episode_id, str) or not 1 <= len(episode_id) <= 64):
             return {'ok': False}
-        return await playback_command(radio.stop, launch_id=launch_id, episode_id=episode_id)
+        return await playback_command(radio.stop, launch_id=launch_id, episode_id=episode_id, sql_only=True)
 
     @router.post("/radio/select")
     async def select(request: Request):
@@ -210,8 +219,9 @@ def build(ctx):
             if 'video_id' in data and (not isinstance(video_id, str) or not video_id.strip()):
                 raise ValueError("Choose a current song from the stream.")
             serial, intent = Ctx.radio_commands(ctx).admit_select(recording_key or video_id)
-            return await present_command(radio.select, data["proposal_id"], data["menu_id"], video_id,
-                                         recording_key=recording_key, serial=serial, intent=intent)
+            return await playback_command(radio.select, data["proposal_id"], data["menu_id"], video_id,
+                                          recording_key=recording_key, serial=serial, intent=intent,
+                                          sql_only=True)
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
 
@@ -239,7 +249,7 @@ def build(ctx):
             data = await request.json()
             if not isinstance(data, dict) or not isinstance(data.get("menu_id"), str):
                 return {"ok": False}
-            return await present_command(radio.seen, data["menu_id"])
+            return await playback_command(radio.seen, data["menu_id"], sql_only=True)
         except ValueError:
             return {"ok": False}
 

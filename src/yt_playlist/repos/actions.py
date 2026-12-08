@@ -3,9 +3,9 @@ from contextlib import contextmanager
 import json
 
 from yt_playlist.repos import action_backup_inventory, action_work, playlist_scopes
-from yt_playlist.repos.base import Repo, synchronized
+from yt_playlist.repos.base import Repo, lookup_read, synchronized
 from yt_playlist.repos import collection_file_writes
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 class ActionRepo(Repo):
@@ -177,6 +177,17 @@ class ActionRepo(Repo):
             "WHERE t.account_id=? AND t.provider_playlist_id_snapshot=? AND s.operation='delete_playlist' AND a.status=?)",
             (status, account, remote, status))
         return rows[0] if rows else None
+
+    @lookup_read
+    def has_completed_deletion(self, account, remote):
+        return self.conn.execute(
+            'SELECT 1 FROM action_targets t '
+            'JOIN action_steps s ON s.target_id=t.id '
+            'JOIN actions a ON a.id=s.action_id '
+            "WHERE t.account_id=? AND t.provider_playlist_id_snapshot=? "
+            "AND s.operation='delete_playlist' AND s.phase='complete' AND a.status='executed' LIMIT 1",
+            (account, remote),
+        ).fetchone() is not None
 
     @synchronized
     def pending_actions(self, kind):

@@ -118,8 +118,8 @@
                 let left=60;
                 return `<svg viewBox="0 0 720 430" role="group" aria-label="${story.stat}% already hearted among plays with known starting ratings. ${counts.unknown} of ${total} plays have unknown starting ratings."><text class="le-orbit-number" x="360" y="150" text-anchor="middle">${story.stat}%</text><text class="le-orbit-label" x="360" y="190" text-anchor="middle">of known starting ratings</text>${bands.map(([key,label],i)=>{
                     const x=left,w=600*counts[key]/total;left+=w;
-                    return `<rect x="${x}" y="240" width="${w}" height="62" fill="${i===2 ? 'var(--border-2)' : color(i)}" ${tip(`${label}: ${counts[key]} of ${total} recorded plays`)}/>`;
-                }).join('')}</svg><div class="le-format-key">${bands.map(([key,label],i)=>`<span style="--le-ink:${i===2 ? 'var(--border-2)' : color(i)}"><i></i>${label} <b>${counts[key]}</b></span>`).join('')}</div>`;
+                    return `<rect x="${x}" y="240" width="${w}" height="62" fill="${i===2 ? 'var(--border-strong)' : color(i)}" ${tip(`${label}: ${counts[key]} of ${total} recorded plays`)}/>`;
+                }).join('')}</svg><div class="le-format-key">${bands.map(([key,label],i)=>`<span style="--le-ink:${i===2 ? 'var(--border-strong)' : color(i)}"><i></i>${label} <b>${counts[key]}</b></span>`).join('')}</div>`;
             }
             if (story.visual === 'rating_actions') {
                 const kinds=[['hearts','Hearts'],['skulls','Skulls'],['clears','Unrates'],['skips','Skips']]

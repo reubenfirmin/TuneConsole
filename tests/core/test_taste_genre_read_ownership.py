@@ -15,7 +15,8 @@ from tests.home_fixture_support import (
 from tests.core.test_predecessor_writes import consumer_installed as installed
 from tests.store_fixture_support import reuse_reporting_reader, without_query_timing
 from yt_playlist.repos import catalog_writes as catalog, genre_identity
-from yt_playlist.rec import choice_evidence, home_cards, mix_tuning, onboarding, rec_params, surfaces, taste_analysis, taste_viz
+from yt_playlist.composition import taste_reading_composition
+from yt_playlist.rec import choice_evidence, home_cards, mix_tuning, onboarding, rec_params, surfaces, taste_analysis
 from yt_playlist.web.app import create_app
 
 
@@ -65,10 +66,10 @@ def _calculations(store, playlist):
         'facets': lambda: taste_analysis.playlist_facets(store, playlist)['genres'],
         'breadth': lambda: taste_analysis.taste_breadth(store)['families'],
         'fingerprint': lambda: taste_analysis.taste_fingerprint(store, 100)['families'],
-        'overview': lambda: taste_viz.overview(store, 100)['genres'],
-        'transparency': lambda: taste_viz.model_transparency(store, 100)['genres'],
-        'influence': lambda: taste_viz.playlist_influence_panel(store)['contexts'],
-        'centroids': lambda: taste_viz.centroid_tilt_panel(store, 100)['families'],
+        'overview': lambda: taste_reading_composition.read(store, 'overview', 100)['genres'],
+        'transparency': lambda: taste_reading_composition.read(store, 'model_transparency', 100)['genres'],
+        'influence': lambda: taste_reading_composition.read(store, 'playlist_influence_panel')['contexts'],
+        'centroids': lambda: taste_reading_composition.read(store, 'centroid_tilt_panel', 100)['families'],
     }
 
 
@@ -163,6 +164,12 @@ def test_live_home_tuning_calculates_privately_then_presents(
     assert sorted(re.findall(r'data-choice-option="([^"]+)"', response.text)) == sorted(selected)
     identities = set(re.findall(r'data-choice-opportunity="([^"]+)"', response.text))
     identity, = identities
+    from yt_playlist.composition import playback_feedback
+    import time
+    deadline = time.monotonic() + 5
+    while store.playback_feedback.pending() and time.monotonic() < deadline:
+        if not playback_feedback.drain(store):
+            time.sleep(0.01)
     assert store.rec_proposals.get_proposals(surface)['opportunity_id'] == identity
     offer = choice_evidence.opportunity(store, identity)
     assert sorted(option['id'] for option in offer['options']) == sorted(selected)
@@ -214,7 +221,7 @@ def test_taste_workflows_keep_one_view_without_blocking_writes(installed, monkey
                 with concurrent_edit(conn):
                     result = axis_matches(conn, labels)
                     axes = genre_identity.axes_from_matches(result)
-                    observed.append((axes['Owned Seed'][0], conn is store.conn))
+                    observed.append((axes['Owned Seed'][0], conn is store._connection))
                 return result
             return axis_matches(conn, labels)
 
@@ -353,7 +360,7 @@ def test_http_candidates_survive_concurrent_genre_edits(installed, monkeypatch, 
         result = axis_matches(conn, labels)
         if 'Owned Seed' in result and entered.is_set() and not observed:
             axes = genre_identity.axes_from_matches(result)
-            observed.append((axes['Owned Seed'][0], conn is store.conn))
+            observed.append((axes['Owned Seed'][0], conn is store._connection))
             release.set()
             work.result(5)
         return result
@@ -365,8 +372,8 @@ def test_http_candidates_survive_concurrent_genre_edits(installed, monkeypatch, 
         with ThreadPoolExecutor(max_workers=1) as pool:
             work = pool.submit(writer)
             try:
-                path = f'/playlist/{playlist}/suggestions' if surface == 'suggestions' else '/home/onboard/radio'
-                response = client.get(path)
+                path = f'/playlist/{playlist}/suggestions' if surface == 'suggestions' else '/home/refresh-card/onboard_radio'
+                response = client.get(path) if surface == 'suggestions' else client.post(path)
             finally:
                 start.set()
                 release.set()
@@ -385,14 +392,17 @@ def test_expiry_current_steering_and_provider_fallback_remain_live(installed, mo
     _library(store)
     calculations = (
         lambda now: taste_analysis.taste_fingerprint(store, now),
-        lambda now: taste_viz.model_transparency(store, now),
+        lambda now: taste_reading_composition.read(store, 'model_transparency', now),
         lambda now: surfaces.cold_candidates(store, now),
         lambda now: onboarding.radio_sample(store, FakeClient(), now),
     )
     for calculate in calculations:
         with mix_tuning.adjusting(store, 100):
             store.rec_model.set_lean('genre:pop', 1.4, 100)
+        # Read paths treat expired tuning neutrally without mutating storage.
         calculate(100 + mix_tuning.TTL_S + 1)
+        assert store.rec_model.get_leans() == {'genre:pop': 1.4}
+        assert mix_tuning.expire(store, 100 + mix_tuning.TTL_S + 1) is True
         assert not store.rec_model.get_leans()
         assert store.settings.get_setting(mix_tuning.UPDATED_AT_SETTING) is None
     store.rec_model.set_weight('genre:pop', 1.7, now=100)

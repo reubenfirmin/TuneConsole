@@ -7,7 +7,7 @@ from yt_playlist.core import fao
 from yt_playlist.core.migrations import migrate
 from yt_playlist.core.migrations import home_menu_retirement as retirement
 from yt_playlist.core.migrations import regular, schema_bootstrap
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence
 from yt_playlist.repos import publication_files, recommendation_custody
 

@@ -22,7 +22,7 @@ import pytest
 from tests.bench_svd_background import _saved_library_source
 from tests.musical_provider_support import PilotHTTP, plausible_match, select_sample
 from yt_playlist.repos.research_benchmarks import provider_pilot_catalog
-from yt_playlist.repos.sqlite_lifecycle import begin_read
+from yt_playlist.core.sqlite_lifecycle import begin_read
 
 BASE = 'https://api.reccobeats.com/v1'
 

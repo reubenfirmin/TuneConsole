@@ -20,8 +20,8 @@ from tests.store_fixture_support import (
     reuse_reporting_reader, without_query_timing,
 )
 from yt_playlist.core.activity import Activity
-from yt_playlist.rec import embedding_vectors as embed, fresh_pool, mode_surfaces, road_trip_candidates, surfaces
-from yt_playlist.library import pool_composition, mode_composition
+from yt_playlist.rec import embedding_vectors as embed, fresh_pool, road_trip_candidates, surfaces, mode_inputs as mode_surfaces
+from yt_playlist.composition import pool_composition, mode_composition
 from yt_playlist.rec import mode_inputs
 
 
@@ -75,7 +75,7 @@ def test_fresh_card_waits_for_metadata_then_renders_discoveries(metadata_store):
     # Catalog ingestion is below the metadata gate. Preserve all twelve raw,
     # unenriched discoveries without repeating delivery and artist inference.
     seed_publication_subjects(store, tracks, discoveries=keys, now=100)
-    mode_surfaces.prepare_bundles(store, 200)
+    mode_composition.prepare_bundles(store, 200)
 
     with _client(store) as client:
         waiting = client.get("/home/cards")
@@ -85,7 +85,7 @@ def test_fresh_card_waits_for_metadata_then_renders_discoveries(metadata_store):
 
         for key in keys:
             seed_discovered_enrichment(store, key, "House", None)
-        fresh_pool.prepare(store, 250)
+        pool_composition.prepare_fresh(store, 250)
         response = client.get("/home/cards")
     assert response.status_code == 200
     assert '"title": "Unenriched ' in response.text
@@ -119,7 +119,7 @@ def test_populate_searches_each_selected_genre_and_keeps_only_new_matching_songs
         raise AssertionError('Population must read membership without hydrating discovery tracks')
     with monkeypatch.context() as patch:
         patch.setattr(type(store.discovery), 'get_discovered_tracks', unexpected_full_read)
-        assert fresh_pool.populate(store, client, 1000, genres, on_progress=messages.append) == 3
+        assert pool_composition.populate_fresh(store, client, 1000, genres, on_progress=messages.append) == 3
     assert requested == ["drum & bass", "house", "pop"]
     rows = store.discovery.get_discovered_tracks()
     assert len(rows) == 3
@@ -131,7 +131,7 @@ def test_populate_searches_each_selected_genre_and_keeps_only_new_matching_songs
     seed_discovered_enrichment(store, rows[0]["identity_key"], "House", "2020")
     with monkeypatch.context() as patch:
         patch.setattr(type(store.discovery), 'get_discovered_tracks', unexpected_full_read)
-        assert fresh_pool.populate(store, client, 1000, genres) == 0
+        assert pool_composition.populate_fresh(store, client, 1000, genres) == 0
     assert store.discovery.discovered_tracks_by_keys([rows[0]["identity_key"]])[rows[0]["identity_key"]]["year"] == "2020"
     store.discovery.prune_orphan_discovered_tracks()
     assert len(store.discovery.get_discovered_tracks()) == 3
@@ -144,7 +144,7 @@ def test_populate_respects_genres_to_avoid(store, monkeypatch):
     requested = []
     monkeypatch.setattr(road_trip_candidates, "genre_artists", lambda s, genre, limit: requested.append(genre) or [])
     monkeypatch.setattr(embed, "build_discovered_content_vectors", lambda s: None)
-    fresh_pool.populate(store, object(), 1000, avoid_genres=["jazz", "techno"])
+    pool_composition.populate_fresh(store, object(), 1000, avoid_genres=["jazz", "techno"])
     assert set(requested) == {'house', 'dnb'}
 
 
@@ -492,7 +492,7 @@ def test_completed_search_with_insufficient_tracks_is_retryable(empty_search_hom
             waiting = client.get(f'/home/fresh-pool/{job.id}')
             assert 'Not enough matching songs yet' not in waiting.text
             assert 'hx-trigger="every 2s"' in waiting.text
-            assert fresh_pool.prepare(store, 4540) is not None
+            assert pool_composition.prepare_fresh(store, 4540) is not None
         if match:
             for _ in range(100):
                 response = client.get(f"/home/fresh-pool/{match[1]}")
@@ -526,7 +526,7 @@ def test_board_refresh_checks_completed_search_before_declaring_old_slot_empty(f
         return {'all': {'fresh': tracks}}, tracks
 
     monkeypatch.setattr(mode_inputs, '_calculate_bundles', ranked)
-    assert fresh_pool.prepare(store, 1000) is not None
+    assert pool_composition.prepare_fresh(store, 1000) is not None
     job.done = True
     # Refresh the board before the job's final poll. The published result is
     # already available to the live board, so it should render the new mix.

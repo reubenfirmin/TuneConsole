@@ -23,6 +23,10 @@ def _finite_float(value):
     return parsed if math.isfinite(parsed) else _nonfinite(value)
 
 
+def decode_json(raw):
+    return json.loads(raw, parse_float=_finite_float, parse_constant=_nonfinite)
+
+
 class _Reader:
     def __init__(self, encoded, *, finite=False):
         self.text = encoded

@@ -125,15 +125,12 @@ def test_forecast_has_same_universe_and_does_not_replace_live_vectors(store):
 
 
 def test_startup_recovers_interrupted_comparison_and_unchanged_refresh_reuses_models(store, monkeypatch):
-    store.model_selection.start_selection(100, _result(100, "running"))
     store.tracks.upsert_track("warm", "Warm", "Artist", None, None)
     warm_key = identity_key("Warm", "Artist")
     warm_vector = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32).tobytes()
     store.rec_model.replace_rec_vectors([(warm_key, warm_vector)])
     store.tracks.upsert_track("new", "New", "Other Artist", None, None)
-    new_key = identity_key("New", "Other Artist")
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000, logger=logging.getLogger("test")))
-    assert store.model_selection.selection_runs()[0]["status"] == "failed"
     monkeypatch.setattr(ms, "maintain", lambda *args, **kwargs: None)
     monkeypatch.setattr(worker, "_start_loop", lambda: None)
     try:
@@ -145,7 +142,6 @@ def test_startup_recovers_interrupted_comparison_and_unchanged_refresh_reuses_mo
         worker._do_rebuild()
         assert store.rec_model.content_generation() == before
         assert not store.rec_refresh.has_pending_changes()
-        assert len(store.model_selection.selection_runs()) == 1
     finally:
         worker.shutdown()
 
@@ -191,23 +187,22 @@ def test_real_history_drives_automatic_comparison_without_manual_action(file_con
 
 
 def test_idle_worker_polls_daily_selection_without_library_changes(store, monkeypatch):
-    from yt_playlist.rec import choice_evidence, daily_model_selection
+    from yt_playlist.composition.worker_composition import maintenance_commands
+    from yt_playlist.rec import choice_evidence, daily_model_selection, recurring_choices
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
                                       logger=logging.getLogger('test')))
-    scheduled = []
-    monkeypatch.setattr(worker, '_schedule', lambda **kwargs: scheduled.append(kwargs))
     monkeypatch.setattr(choice_evidence, 'daily_due', lambda *args: False)
+    monkeypatch.setattr(recurring_choices, 'publication',
+                        lambda s: {'document': {'expires_at': 2000, 'watermark': s.rec_ledger.evidence().generation()}})
+    monkeypatch.setattr(recurring_choices, 'listening_changed', lambda *args: False)
+    commands = maintenance_commands(worker)
     try:
-        worker._poll_choices()
-        assert scheduled == [{'full': False, 'choices': True}]
-        scheduled.clear()
+        assert commands.choices_due() is True
         store.rec_proposals.put_proposals(daily_model_selection.SCHEDULE, {'next_at': 2000}, 1000)
-        worker._poll_choices()
-        assert scheduled == []
+        assert commands.choices_due() is False
         store.rec_proposals.put_proposals(daily_model_selection.SCHEDULE, {}, 1000)
         store.settings.set_setting('rec_selection_paused', '1')
-        worker._poll_choices()
-        assert scheduled == []
+        assert commands.choices_due() is False
     finally:
         worker.shutdown()
 

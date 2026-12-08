@@ -1,6 +1,6 @@
 """Keep paid request identities in the existing album description ledger."""
 from ..schema_contract import MigrationError
-from ..schema_inspection import definitions
+from yt_playlist.repos.schema_inspection import definitions
 
 
 NAME = 'album_description_attempts'

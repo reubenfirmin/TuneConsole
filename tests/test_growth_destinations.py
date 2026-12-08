@@ -13,10 +13,12 @@ from tests.store_fixture_support import (
 from tests.store_fixture_support import file_consumer_store as store
 from tests.onboarding_support import publish_live_mix_inputs, publish_personal_album, publish_personal_mix
 from tests.test_tv_stream import video
-from yt_playlist.core import playback_feedback
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.rec import account_growth, choice_evidence, home_prepared, into_recently, tv
-from yt_playlist.library import vibes_access_composition, onboarding_evidence
+from yt_playlist.rec import account_growth, growth_access, choice_evidence, home_prepared, tv
+from yt_playlist.composition import into_recently
+from yt_playlist.library import onboarding_evidence
+from yt_playlist.composition import vibes_access_composition
 
 
 def project_observations(store):
@@ -268,7 +270,7 @@ def test_retained_access_matches_the_existing_journey_without_claiming_ready_out
         returning_listener(store, format)
     state = account_growth.view(store, 1000)
     for area in ('directions', 'album-choices', 'radio', 'tv', 'discover', 'vibes', 'recent', 'rediscover'):
-        assert account_growth.retained_access(store, area) == account_growth.has_access(state, area)
+        assert account_growth.retained_access(store, area) == growth_access.has_access(state, area)
     assert not any(state['ready_areas'].values())
     assert not state['vibes_ready']
 
@@ -296,7 +298,7 @@ def vibe_journey_schema():
 
 @pytest.fixture
 def vibe_journey_store(vibe_journey_schema):
-    from yt_playlist.core.store import Store
+    from yt_playlist.composition.store import Store
 
     store = Store(':memory:')
     try:
@@ -344,7 +346,7 @@ def vibe_journey(vibe_journey_store, monkeypatch):
 
 def assert_vibe_access_agrees(store, monkeypatch, expected, now=1000, radio=None):
     state = account_growth.view(store, now)
-    assert account_growth.has_access(state, 'vibes') is expected
+    assert growth_access.has_access(state, 'vibes') is expected
     with monkeypatch.context() as patch:
         patch.setattr(into_recently, 'load', lambda *a, **k: pytest.fail('Vibe access loaded articles'))
         from yt_playlist.providers import deepseek

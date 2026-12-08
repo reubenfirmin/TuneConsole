@@ -8,8 +8,9 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.controllers.recommendation_impressions import RecommendationImpressions
-from yt_playlist.core import fao, served_facts
-from yt_playlist.core.served_files import ServedFiles
+from yt_playlist.core import fao
+from yt_playlist.repos import served_facts
+from yt_playlist.repos.served_files import ServedFiles
 from yt_playlist.repos.rec_ledger import RecLedgerRepo
 
 pytestmark = pytest.mark.usefixtures('no_database')

@@ -11,11 +11,11 @@ from pathlib import Path
 import sqlite3
 from statistics import median
 
-from yt_playlist.core import sample_files
-from yt_playlist.library import vibe_composition
+from yt_playlist.repos import sample_files
+from yt_playlist.composition import vibe_composition
 from yt_playlist.rec import audio_vibe_specialists, vibe_intensity
 from yt_playlist.repos.research_audio import complete_sample_runs, samples_in_run
-from yt_playlist.repos.sqlite_lifecycle import enable_query_only
+from yt_playlist.core.sqlite_lifecycle import enable_query_only
 
 
 def audit(database, *, limit=1024):

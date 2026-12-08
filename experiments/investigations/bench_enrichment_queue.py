@@ -19,7 +19,7 @@ import pytest
 
 from yt_playlist.core import db_diagnostics
 from yt_playlist.core.activity import cancellable_work
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import research_benchmarks as storage
 
 

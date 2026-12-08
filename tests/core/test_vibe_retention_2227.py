@@ -6,7 +6,9 @@ import pytest
 
 from tests.core.test_vibe_provenance import evidence, shared_receipt
 from tests.store_fixture_support import _file_consumer_store, bounded_consumer_schema
-from yt_playlist.core import fao, vibe_history, vibe_model_files, vibe_models, vibe_provenance
+from yt_playlist.core import fao, vibe_history, vibe_model_files
+from yt_playlist.composition import vibe_provenance
+from yt_playlist.composition import vibe_models
 from yt_playlist.core.db_writes import atomic_write
 
 

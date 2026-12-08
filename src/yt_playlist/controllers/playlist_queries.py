@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 
 from yt_playlist.controllers.charts import _PLAYLIST_SESSION_GAP_SECONDS
-from yt_playlist.library.analysis import SYSTEM_PLAYLIST_IDS
+from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.repos.base import GENERATED_GROUP
 from yt_playlist.util.navigation import artist_credit_links

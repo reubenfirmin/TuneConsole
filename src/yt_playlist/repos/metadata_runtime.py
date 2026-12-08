@@ -6,7 +6,8 @@ The SQL owners below are bounded by current subjects/fields, not lookup count.
 import json
 import time
 
-from yt_playlist.core import metadata_runtime_files as files
+from yt_playlist.repos import metadata_runtime_files as files
+from yt_playlist.repos import genre_identity
 from yt_playlist.repos import metadata_selections
 from yt_playlist.repos import content_work
 from yt_playlist.repos import runtime_metadata_choices as choices
@@ -177,7 +178,7 @@ def select(conn, entry, field, value, source, *, now=None, prepared=None, eviden
     if field not in CODES:
         raise ValueError('Unknown metadata field')
     if prepared is None:
-        prepared = metadata_values.prepare(conn, field, value,
+        prepared = genre_identity.prepare_metadata_value(conn, field, value,
             unit=metadata_values.DEFAULT_UNIT.get(field) if value not in (None, '') else None)
     recording, _ = subject(conn, entry)
     if field in RECORDING_FIELDS:
@@ -204,7 +205,7 @@ def choose(conn, entry, field, value=None, *, withdraw=False, source='user', now
     if expected_recording_id is not None and recording != expected_recording_id:
         raise ValueError('Metadata decision input changed')
     at = time.time() if now is None else now
-    prepared = (None if withdraw else _prepared if _prepared is not None else metadata_values.prepare(conn, field, value,
+    prepared = (None if withdraw else _prepared if _prepared is not None else genre_identity.prepare_metadata_value(conn, field, value,
         unit=metadata_values.DEFAULT_UNIT.get(field) if value not in (None, '') else None))
     if withdraw:
         kind, text, number, genre = 0, None, None, None
@@ -258,7 +259,7 @@ def capture(conn, entry, provider, fields, *, run_id=None, now=None):
         if name in selected and json.dumps(selected[name], allow_nan=False) != json.dumps(value, allow_nan=False):
             raise ValueError('Provider result has contradictory field aliases')
         selected[name] = value
-        metadata_values.prepare(conn, name, value,
+        genre_identity.prepare_metadata_value(conn, name, value,
             unit=metadata_values.DEFAULT_UNIT.get(name) if value not in (None, '') else None)
     recording, video = subject(conn, entry)
     from yt_playlist.core.evidence_ledger import canonical
@@ -314,7 +315,7 @@ def upsert_conflict(conn, entry, field, candidates, *, now=None, refreshed_provi
     for candidate in candidates:
         if not isinstance(candidate, dict) or not candidate.get('provider') or 'value' not in candidate:
             raise ValueError('A metadata candidate needs its provider and offered value')
-        metadata_values.prepare(conn, field, candidate['value'],
+        genre_identity.prepare_metadata_value(conn, field, candidate['value'],
             unit=metadata_values.DEFAULT_UNIT.get(field) if candidate['value'] not in (None, '') else None)
     recording, _ = subject(conn,entry)
     old = conflict(conn,entry,field)

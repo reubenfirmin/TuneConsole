@@ -8,6 +8,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
+from yt_playlist.util.net import IntegrationUnavailable
+
 
 @dataclass(frozen=True)
 class Availability:
@@ -16,16 +18,6 @@ class Availability:
 
     def ready(self, now):
         return self.retry_at <= now
-
-
-class IntegrationUnavailable(Exception):
-    """A retryable access failure, including the actual upstream dependency."""
-
-    def __init__(self, provider, message, retry_at, *, outage=True):
-        super().__init__(message)
-        self.provider = provider
-        self.retry_at = retry_at
-        self.outage = outage
 
 
 class AccessState:
@@ -246,9 +238,10 @@ class BaseIAO:
     def _open_url(self, request, *, timeout, opener=None):
         return (opener or self.open or urllib.request.urlopen)(request, timeout=timeout)
 
-    def _unavailable_error(self, wait, *, outage=True, fallback='', provider_name=None, record=None):
+    def _unavailable_error(self, wait, *, outage=True, deferred=False, fallback='', provider_name=None, record=None):
         error = IntegrationUnavailable(
-            provider_name or self.provider_name, wait.error or fallback, wait.retry_at, outage=outage)
+            provider_name or self.provider_name, wait.error or fallback, wait.retry_at,
+            outage=outage, deferred=deferred)
         if record is not None:
             record(error)
         return error

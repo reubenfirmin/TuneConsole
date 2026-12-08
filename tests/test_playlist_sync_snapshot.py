@@ -4,7 +4,8 @@ from copy import deepcopy
 import json
 
 from tests.conftest import FakeClient, _track
-from yt_playlist.library import executor, playlist_positions, ratings, sync
+from yt_playlist.library import executor, playlist_positions, ratings
+from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
 from yt_playlist.library.playlist_metadata import GENERATED_DESCRIPTION
 from yt_playlist.library.sync_outcomes import sync_due

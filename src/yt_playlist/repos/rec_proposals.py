@@ -1,7 +1,7 @@
 """Current proposal state and the inputs required to refresh it."""
 import json
 
-from yt_playlist.core import home_outputs, home_revisit_progress
+from yt_playlist.repos import home_outputs, home_revisit_progress
 from yt_playlist.repos import worker_settings
 from . import choice_learning_publications as choice_learning_state
 from yt_playlist.repos import home_display_records, library_taste_summary, recommendation_requests
@@ -31,13 +31,15 @@ class RecProposalsRepo(Repo):
 
     @synchronized
     def discard_learned_outputs(self):
-        from yt_playlist.core import recommendation_setting_outputs
+        from yt_playlist.core import personal_score_cache
+        from yt_playlist.repos import recommendation_setting_outputs
         from yt_playlist.repos.recommendation_invalidation import clear_display, clear_findings
         with self.conn.atomic():
             library_taste_summary.clear(self.conn)
             clear_display(self.conn)
             clear_findings(self.conn)
             recommendation_setting_outputs.clear(self.conn)
+        personal_score_cache.clear(self._store)
 
     @lookup_read
     def display_publication_id(self, surface):
@@ -90,9 +92,7 @@ class RecProposalsRepo(Repo):
     @snapshot_read
     def choice_refresh_inputs(self):
         """Read current choice identities and decay evidence through their installed owner."""
-        surfaces = ('choice_interests', 'choice_bandit')
-        return tuple(choice_learning_state.refresh_input(self.conn, surface, store=self._store) or {}
-                     for surface in surfaces)
+        return choice_learning_state.refresh_input(self.conn, 'choice_interests', store=self._store) or {}
 
     @lookup_read
     def recurring_choice_publication(self):

@@ -10,7 +10,7 @@ from yt_playlist.repos.album_navigation import track_album_browse_ids
 from yt_playlist.repos import artist_catalog as artists
 from yt_playlist.repos.catalog_query import is_playable_sql, playable_tracks_sql, playable_source_sql
 from yt_playlist.repos.recording_library import TRACKS_SQL as LIBRARY_TRACKS_SQL, library_tracks_sql
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 _PLAYABLE_LIBRARY_SQL = playable_tracks_sql(LIBRARY_TRACKS_SQL)
 
@@ -521,8 +521,9 @@ class ChartsRepo(Repo):
         ctes = f'''{_page_track_ctes(requested)},
         playable AS MATERIALIZED (
             SELECT source.recording_id,MAX({available}) available
-            FROM track_sources source JOIN requested_recordings requested
-              ON requested.recording_id=source.recording_id GROUP BY source.recording_id
+            FROM requested_recordings requested
+            CROSS JOIN track_sources source ON source.recording_id=requested.recording_id
+            GROUP BY source.recording_id
         )'''
         return self._with_artist_credits(self._tracks_detail(
             f"""JOIN playlist_items pt ON pt.track_source_id=t.id
@@ -553,8 +554,9 @@ class ChartsRepo(Repo):
         ctes = f'''{_page_track_ctes(requested)},
         playable AS MATERIALIZED (
             SELECT source.recording_id,MAX({available}) available
-            FROM track_sources source JOIN requested_recordings requested
-              ON requested.recording_id=source.recording_id GROUP BY source.recording_id
+            FROM requested_recordings requested
+            CROSS JOIN track_sources source ON source.recording_id=requested.recording_id
+            GROUP BY source.recording_id
         )'''
         rows = self._with_artist_credits(self._tracks_detail(
             """JOIN playlist_items pt ON pt.track_source_id=t.id
@@ -705,7 +707,7 @@ class ChartsRepo(Repo):
                 "JOIN catalog_tracks t ON t.id=at.entry_id JOIN track_sources source ON source.id=t.id "
                 f"{RATING_JOIN} "
                 "WHERE p.provider IN ('youtube','local') AND p.provider_id=? "
-                "ORDER BY at.position IS NULL,at.position,at.id", (album_browse_id, album_browse_id)).fetchall()
+                "ORDER BY at.position IS NULL,at.position,abs(at.id)", (album_browse_id, album_browse_id)).fetchall()
             # Several observed sources of one recording are one song.
             first = {}
             for r in rows:

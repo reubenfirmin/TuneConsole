@@ -1,9 +1,13 @@
+import functools
 import math
 import re
 import unicodedata
 from rapidfuzz import fuzz
 
 _FEAT_RE = re.compile(r"\((?:feat|ft|with)\.?[^)]*\)|\[(?:feat|ft|with)\.?[^\]]*\]", re.I)
+_VIDEO_NOISE_RE = re.compile(
+    r"[\(\[]\s*(?:official\s+)?(?:music\s+video|lyric\s+video|video|audio|visualizer|lyrics)\s*[\)\]]"
+    r"|[\(\[]\s*(?:hd|hq|4k)\s*[\)\]]", re.I)
 _PAREN_NOISE_RE = re.compile(
     r"[\(\[][^)\]]*\b(remaster(?:ed)?|remix|radio edit|explicit|clean|deluxe|"
     r"bonus|live|mono|stereo|version|edit|anniversary)\b[^)\]]*[\)\]]", re.I)
@@ -43,13 +47,54 @@ def artist_key(artist: str) -> str:
 def recording_title(title: str) -> str:
     """Matching evidence that retains live, remix, edit, and version qualifiers.
 
-    A remaster can describe the same performance; its mastering measurements still belong to
+    A remaster or YouTube upload-format tag (Official Video / Official Audio / Lyric Video)
+    can describe the same performance; its mastering measurements still belong to
     provider/item evidence. Search normalization is deliberately broader than this check.
     """
-    title = re.sub(r"[\(\[]\s*(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\s*[\)\]]", " ", title or "", flags=re.I)
+    title = _VIDEO_NOISE_RE.sub(" ", title or "")
+    title = re.sub(r"[\(\[]\s*(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\s*[\)\]]", " ", title, flags=re.I)
     folded = unicodedata.normalize("NFKD", title).casefold()
     folded = "".join(c for c in folded if not unicodedata.combining(c))
     return _WS_RE.sub(" ", _PUNCT_RE.sub(" ", folded)).strip()
+
+
+def lookup_title(title: str, *, strip_feat: bool = False) -> str:
+    """Clean YouTube upload-format noise (and optionally feat. credits) for provider search queries."""
+    cleaned = _VIDEO_NOISE_RE.sub(" ", title or "")
+    if strip_feat:
+        cleaned = _FEAT_RE.sub(" ", cleaned)
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+def split_artists(artist: str) -> list[str]:
+    """Split comma-joined multi-artist credits into individual non-empty artist names."""
+    parts = [part.strip() for part in (artist or "").split(",") if part.strip()]
+    return parts if len(parts) > 1 else ([artist.strip()] if (artist or "").strip() else [])
+
+
+def primary_artist(artist: str) -> str:
+    """Return the lead artist name from a comma-joined credit string."""
+    parts = split_artists(artist)
+    return parts[0] if parts else ""
+
+
+def artist_matches(wanted: str, candidates) -> bool:
+    """Match an artist string against candidate credit names, supporting comma-joined YouTube credits."""
+    norm_wanted = normalize(wanted)
+    if not norm_wanted:
+        return False
+    norm_candidates = {normalize(name) for name in candidates if normalize(name)}
+    if norm_wanted in norm_candidates:
+        return True
+    parts = [normalize(part) for part in split_artists(wanted)]
+    parts = [part for part in parts if part]
+    if len(parts) <= 1:
+        return False
+    # Primary artist must match one of the candidate credits (either directly or as a combined credit).
+    if parts[0] in norm_candidates:
+        return True
+    combined = " ".join(parts)
+    return combined in norm_candidates
 
 
 def recording_duration_matches(expected, candidate):
@@ -92,3 +137,9 @@ def track_artist(track: dict) -> str:
 def track_album(track: dict):
     alb = track.get("album")
     return alb.get("name") if isinstance(alb, dict) else None
+
+
+@functools.lru_cache(maxsize=16384)
+def candidate_name(value):
+    """Nominate spelling variants for investigation; this is not identity proof."""
+    return artist_key(value or '').replace(' ', '')

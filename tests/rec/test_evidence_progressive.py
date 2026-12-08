@@ -11,10 +11,11 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import seed_catalog_track
 from tests.store_fixture_support import _file_consumer_store, native_sql_calls, without_query_timing
-from yt_playlist.core import fao, playback_feedback
+from yt_playlist.core import fao
+from yt_playlist.composition import playback_feedback
 from yt_playlist.core.activity import WorkBudgetExceeded, work_budget
 from yt_playlist.core.evidence_ledger import EvidenceLedger
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.rec import choice_evidence, choice_retention
 from yt_playlist.rec.worker_queue import Job
 from yt_playlist.web.app import create_app
@@ -33,6 +34,8 @@ def library(_pristine_current_schema, tmp_path):
 
 
 def test_ledger_inventory_commits_prefixes_across_restarts_and_continuing_arrivals(tmp_path, monkeypatch):
+    from yt_playlist.core import evidence_inventory
+    monkeypatch.setattr(evidence_inventory, 'SAVE_EVERY', 8)
     ledger = EvidenceLedger(tmp_path, 10_000_000)
     artifacts = [ledger.artifact({'saved': str(index) * 50_000}) for index in range(23)]
     for path in tmp_path.glob('artifact/*/*.json'):

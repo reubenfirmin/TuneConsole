@@ -52,10 +52,10 @@ class RadioListening:
             if s.starts.get(track['key'], 0.) > cutoff})
 
     @staticmethod
-    def _direction_history(source, history, selected):
+    def _direction_history(source, history):
         position = max(0, history.furthest)
         source.retired = {track['key'] for track in (*history.tracks[:position + 1], *history.heard)}
-        source.version_occupied = {track['key'] for track in (*selected, *history.heard)
+        source.version_occupied = {track['key'] for track in (*history.tracks, *history.heard)
                                    if track['key'] in source.retired}
         return list(history.heard or history.tracks[:1]), list(history.tracks[position + 1:])
 
@@ -66,7 +66,7 @@ class RadioListening:
             if s.stop.is_set() or source is None:
                 return []
             history = s.history_view()
-            heard, _ = self._direction_history(source, history, s.selected)
+            heard, _ = self._direction_history(source, history)
             return source.work_slots(heard, history.transition, force=force)
 
     def prepare_direction(self, s, slot, *, force=False, cancelled):
@@ -78,7 +78,7 @@ class RadioListening:
             branch = source.slots[slot]
             planned = source.snapshot()
             history = s.history_view()
-            heard, scheduled = self._direction_history(planned, history, s.selected)
+            heard, scheduled = self._direction_history(planned, history)
             self._set_offer_context(planned, s, history)
             result = DirectionResult(source, slot, branch['id'] if branch else None,
                                      slot == source.active, planned)
@@ -119,16 +119,18 @@ class RadioListening:
             if branch is None:
                 return ()
             history = s.history_view()
-            _, scheduled = self._direction_history(source, history, s.selected)
+            _, scheduled = self._direction_history(source, history)
             excluded = source.retired | source.blocked
             if result.active:
                 excluded |= source.continuation_excluded
             # Queue growth can have committed a new successor while this reader
             # ran. Never replace that saved prefix with the reader's older one,
             # and never deduplicate deliberate repeated occurrences within it.
+            # Already-committed future occurrences keep deliberate repeats of
+            # earlier heard songs; only blocked/disallowed tracks are removed.
             prefix = list(scheduled) if result.active else []
             tracks = [track for track in prefix
-                      if not track_excluded(track, excluded) and source._allowed(track)]
+                      if not track_excluded(track, source.blocked) and source._allowed(track)]
             seen = {track['key'] for track in tracks}
             for track in branch['tracks']:
                 if track['key'] in seen:
@@ -138,6 +140,26 @@ class RadioListening:
                 tracks.append(track)
                 seen.add(track['key'])
             branch['tracks'] = tracks[:DEPTH]
+            if not result.active and not branch['tracks']:
+                planned = result.planned
+                previously_excluded = planned.retired | planned.blocked
+                lost_after_planning = any(
+                    not track_excluded(track, previously_excluded) and planned._allowed(track)
+                    and (track_excluded(track, excluded) or not source._allowed(track))
+                    for track in planned.slots[slot]['tracks']
+                )
+                old_valid = bool(old and old['tracks'] and all(
+                    not track_excluded(track, excluded) and source._allowed(track)
+                    for track in old['tracks']))
+                if lost_after_planning:
+                    # Concurrent listens/blocks emptied a previously valid plan.
+                    # Keep any still-valid prior offer and request a repair pass.
+                    if not old_valid:
+                        source.slots[slot] = None
+                    return (None, slot)
+                if old_valid:
+                    # Preserve a still-valid non-empty offer rather than blanking the deck.
+                    return ()
             before_keys = [track['key'] for track in branch['tracks']]
             source.slots[slot] = branch
             repaired = self._distinct_direction_heads(source, slot)
@@ -150,7 +172,28 @@ class RadioListening:
                 stripped = before_keys[:len(before_keys) - len(branch['tracks'])]
                 if all(key in previous_heads for key in stripped):
                     repaired.remove(slot)
-            source.candidates.retain(branch['tracks'])
+            if not result.active and not branch['tracks'] and before_keys:
+                old_valid = bool(old and old['tracks'] and all(
+                    not track_excluded(track, excluded) and source._allowed(track)
+                    for track in old['tracks']))
+                source.slots[slot] = old if old_valid else None
+                return (None, *repaired) if repaired else ()
+            # prepare_direction() already hydrated branch['tracks'] on the reader;
+            # merge cached references in memory instead of querying SQLite under self.lock.
+            by_key = getattr(source.candidates, 'by_key', None)
+            by_video = getattr(source.candidates, 'by_video', None)
+            if by_key is not None:
+                for track in branch['tracks']:
+                    by_key.setdefault(track['key'], track)
+                    if by_video is not None and (video := track.get('video_id')):
+                        by_video.setdefault(video, track)
+            donor = result.planned.candidates
+            if hasattr(source.candidates, 'axes') and hasattr(donor, 'axes'):
+                source.candidates.axes.update(donor.axes)
+            if hasattr(source.candidates, '_credit_cache') and hasattr(donor, '_credit_cache'):
+                for track in branch['tracks']:
+                    if track['key'] in donor._credit_cache:
+                        source.candidates._credit_cache.setdefault(track['key'], donor._credit_cache[track['key']])
             source._expiry(history.transition)
             if not result.active and source.decay.get(slot, history.transition + 1) <= history.transition:
                 source._renew_expired(slot, history.transition)
@@ -257,10 +300,10 @@ class RadioListening:
             context={**context, "radio": {"tuning": tuning, 'musical_policy': musical_character.VERSION}})
         return tracks, menu_id
 
-    def capture_menu(self, s):
+    def prepare_menu_capture(self, s):
         branches = s.directions.public([], transition=s.transition)
         if not branches:
-            return
+            return None
         menu_id = s.directions.exposure_id
         context = getattr(s.candidates, 'choice_context', None) or {}
         from yt_playlist.rec import recurring_choices
@@ -287,41 +330,63 @@ class RadioListening:
                 options[branch['id']] = option
             recurring = recurring_choices.snapshot('radio_switch', captured, options, applied)
             recurring['source'] = next((branch['id'] for branch in branches if branch['active']), None)
-        choice_evidence.safe_issue(self.store, "radio", [{"id": branch["id"],
-            "position": branch["slot"] + 1, "active": branch["active"], "tracks": branch["tracks"],
+        options_payload = [{"id": branch["id"],
+            "position": branch["slot"] + 1, "active": branch["active"], "tracks": deepcopy(branch["tracks"]),
             **_track_group_evidence(context, branch.get('cluster_id') or (branch['tracks'] or [{}])[0].get('_radio_mode')),
             "intent": "direction"}
-            for branch in branches], self.now_fn(), opportunity_id=menu_id, episode_id=s.episode_id, reuse=True,
-            recurring=recurring,
-            context={**context, "radio": {"tuning": s.candidates.tuning, 'musical_policy': musical_character.VERSION,
-                "now": s.candidates.now_posterior, "now_sampled_at": s.candidates.now_sampled_at,
-                "history": [t["key"] for t in s.heard]}})
+            for branch in branches]
+        capture_context = {**context, "radio": {"tuning": dict(s.candidates.tuning),
+            'musical_policy': musical_character.VERSION,
+            "now": dict(s.candidates.now_posterior), "now_sampled_at": s.candidates.now_sampled_at,
+            "history": [t["key"] for t in s.heard]}}
+        return {'menu_id': menu_id, 'episode_id': s.episode_id, 'options': options_payload,
+                'recurring': recurring, 'context': capture_context}
+
+    def write_menu_capture(self, snapshot, *, now=None):
+        if snapshot is None:
+            return
+        choice_evidence.safe_issue(self.store, "radio", snapshot['options'],
+            self.now_fn() if now is None else now,
+            opportunity_id=snapshot['menu_id'], episode_id=snapshot['episode_id'], reuse=True,
+            recurring=snapshot['recurring'], context=snapshot['context'])
+
+    def capture_menu(self, s):
+        self.write_menu_capture(self.prepare_menu_capture(s))
 
     def seen(self, s, menu_id):
         """Return response fields and bounded enrichment work for a newly visible menu."""
-        if not s or not s.directions or menu_id != s.directions.menu_id:
-            return {"ok": False, "stale": True}, ()
-        branches = s.directions.public([], transition=s.transition)
-        if not branches:
-            return {"ok": True}, ()
-        exposure_id = s.directions.exposure_id
-        if exposure_id in s.seen_menus:
-            return {"ok": True}, ()
-        self.capture_menu(s)
-        choice_evidence.safe_respond(self.store, exposure_id, "visible", self.now_fn(),
-                                    visible=[branch["id"] for branch in branches], details={'panel_only': True})
-        items = [{**track, "lane": branch["id"], "serving_context": {**track.get('serving_context', {}),
-            **musical_character.provenance(track),
-            "proposal_id": branch["id"], "slot": branch["slot"],
-            "sequence_position": index + 1, "active": branch["active"]}}
-            for branch in branches for index, track in enumerate(branch["tracks"])]
+        with self.lock:
+            if not s or not s.directions or menu_id != s.directions.menu_id:
+                return {"ok": False, "stale": True}, ()
+            branches = s.directions.public([], transition=s.transition)
+            if not branches:
+                return {"ok": True}, ()
+            exposure_id = s.directions.exposure_id
+            if exposure_id in s.seen_menus:
+                return {"ok": True}, ()
+            s.seen_menus.add(exposure_id)
+            menu_capture = self.prepare_menu_capture(s)
+            visible_ids = [branch["id"] for branch in branches]
+            items = [{**track, "lane": branch["id"], "serving_context": {**track.get('serving_context', {}),
+                **musical_character.provenance(track),
+                "proposal_id": branch["id"], "slot": branch["slot"],
+                "sequence_position": index + 1, "active": branch["active"]}}
+                for branch in branches for index, track in enumerate(branch["tracks"])]
+            provenance = {"episode_id": s.episode_id, "menu_id": menu_id,
+                "tuning": dict(s.candidates.tuning), "revision": s.directions.revision,
+                "history": [t["key"] for t in s.heard], "choice_unit": "radio_session"}
+            candidate_view = s.candidate_view()
+            history_view = s.history_view()
+            slot = selected_slot(s)
+        # Journal capture and read-only impression enrichment run outside
+        # session/operation locks and off the single SQLite writer thread.
+        now = self.now_fn()
+        self.write_menu_capture(menu_capture, now=now)
+        choice_evidence.safe_respond(self.store, exposure_id, "visible", now,
+                                    visible=visible_ids, details={'panel_only': True})
         measurement.record_recommendations(self.store, "radio_directions", items,
-            self.now_fn(), request_id=exposure_id, ranker="radio-session",
-            provenance={"episode_id": s.episode_id, "menu_id": menu_id,
-                "tuning": s.candidates.tuning, "revision": s.directions.revision,
-                "history": [t["key"] for t in s.heard], "choice_unit": "radio_session"})
-        s.seen_menus.add(exposure_id)
+            now, request_id=exposure_id, ranker="radio-session", provenance=provenance)
         keys = tuple(dict.fromkeys(t["key"] for t in self.policy.metadata_tracks(
-            s.candidate_view(), s.history_view(), selected_slot(s))
+            candidate_view, history_view, slot)
             if not t.get("genre") or not t.get("year")))
         return {"ok": True}, keys

@@ -18,6 +18,7 @@ class PlaybackRequest:
     advance_from: tuple[tuple[int, ...], str] | None = None
     seed_playback: tuple[str, str] | None = None
     local_after: tuple[int, ...] = ()
+    video_id_groups: tuple[tuple[str, ...], ...] = ()
 
 
 class RadioPlayback:
@@ -27,6 +28,8 @@ class RadioPlayback:
     @staticmethod
     def _payload(request: PlaybackRequest):
         payload = {"playlist": request.playlist, "videoIds": list(request.video_ids), "refresh": request.refresh}
+        if request.video_id_groups and any(len(group) > 1 for group in request.video_id_groups):
+            payload['videoIdGroups'] = [list(group) for group in request.video_id_groups]
         if request.seed_playback is not None:
             video, token = request.seed_playback
             payload['seedPlayback'] = {'videoId': video, 'playbackId': token}

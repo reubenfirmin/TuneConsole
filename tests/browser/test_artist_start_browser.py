@@ -65,7 +65,9 @@ def artist_flow_evidence(page, tmp_path):
         report['source_unchanged'] = report['source_before'] == report['source_after']
         (tmp_path / 'artist-first-listen-evidence.json').write_text(json.dumps(report, indent=2))
         if report.get('report_path'):
-            Path(report['report_path']).write_text(json.dumps(report, indent=2))
+            target = Path(report['report_path'])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(report, indent=2))
         assert report['source_unchanged']
         if report['status'] == 'passed':
             assert report['served_assets'].keys() == assets.keys()
@@ -125,7 +127,7 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     artist_flow_evidence['report_path'] = str(artifacts / 'artist-first-listen-evidence.json')
     if catalog_state in ('partial_history', 'incidental_live', 'unread_albums'):
         from tests.test_artist_start import EmptyLibraryCatalog
-        from yt_playlist.library.sync import sync_all
+        from tests.sync_support import sync_all
 
         fake = EmptyLibraryCatalog()
         fake.albums_readable = catalog_state != 'unread_albums'
@@ -143,8 +145,14 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.route('https://example.com/**', lambda route: route.fulfill(
         path='tests/browser/fixtures/tiny.png', content_type='image/png'))
-    page.route('**/bridge/status', lambda route: route.fulfill(json={'connected': True}))
     remote = {'started': False, 'sample': 0}
+
+    def bridge_status(route):
+        remote['sample'] += 1
+        route.fulfill(json={'connected': True, 'seen_at': remote['sample'],
+                            'now_playing': {'video_id': 'song00', 'playback_id': 'artist-first-set',
+                                            'paused': False, 'output_ready': True, 'snapshot_age': 0}
+                            if remote['started'] else None})
 
     def start_video(route):
         remote['started'] = True
@@ -157,6 +165,7 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
                                         'paused': False, 'output_ready': True}
                             if remote['started'] else None})
 
+    page.route('**/bridge/status', bridge_status)
     page.route(f'{artist_app}/play', start_video)
     page.route('**/bridge/track-end', video_state)
     page.route('**/home/tv/takeover', lambda route: route.fulfill(json={'ok': True}))
@@ -235,7 +244,8 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     }''')
     expect(page.get_by_role('heading', name='Your first set is waiting.')).to_be_visible()
     # A playback snapshot alone cannot graduate setup before durable live evidence.
-    store.history.record_play_event(1, 'song 0-0|artist 0', 'song00', 1001, context_choice=True)
+    store.history.record_play_event(1, 'song 0-0|artist 0', 'song00', 1001,
+                                    context_choice=True, publish_progress=True)
     page.evaluate('window.dispatchEvent(new CustomEvent("bridge-status", {detail:{connected:true}}))')
     expect(page.get_by_role('region', name='Festival roadmap', exact=True)).to_be_visible()
     first_set = page.locator('button.festival-first-set')

@@ -2,7 +2,8 @@
 import json
 import math
 
-from . import recommendation_outputs, recurring_choice_contract
+from . import recurring_choice_contract
+from yt_playlist.core.recommendation_content import decode_json
 
 DESCRIPTOR_SURFACES = frozenset({'choice_bandit', 'group_choice_bandit', 'choice_interests'})
 SURFACES = DESCRIPTOR_SURFACES | {recurring_choice_contract.SURFACE}
@@ -49,7 +50,7 @@ def _rows(value, maximum):
 def decode(surface, raw):
     if not isinstance(raw, str) or not 0 < len(raw.encode()) <= MAX_BYTES:
         raise ValueError('Choice learning byte budget exceeded')
-    return validate(surface, recommendation_outputs.decode_json(raw))
+    return validate(surface, decode_json(raw))
 
 
 def validate(surface, value):

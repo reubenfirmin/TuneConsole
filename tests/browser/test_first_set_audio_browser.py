@@ -87,6 +87,11 @@ def test_first_set_button_starts_real_media(installed_bridge, entry_point, pytes
     # Play is one-way: the response reports dispatch; actual audio is observed
     # independently below.
     assert response['status'] == 'dispatched', response
+    if entry_point == 'song-picker':
+        expect(page.get_by_role('heading', name='Your music is on its way.')).to_be_visible()
+        open_first_set = page.get_by_role('link', name='Open my first set', exact=True)
+        expect(open_first_set).to_be_visible()
+        destination_href = open_first_set.get_attribute('href')
     page.wait_for_function('''() => {
       const state = window.playbackController.state();
       return state && !state.starting && !state.paused && !state.failed;
@@ -115,7 +120,8 @@ def test_first_set_button_starts_real_media(installed_bridge, entry_point, pytes
         h.eventually(lambda: provider.created and [row['videoId'] for row in
             provider.get_playlist(provider.created[0][0])['tracks']] == selected_videos,
             lambda: f'complete queue was not created: {provider.created!r}')
-        expect(page.get_by_role('heading', name='Your music is on its way.')).to_be_visible()
+        assert destination_href == f"/playlist/{saved['id']}"
+        expect(page.locator('#gen-onboard_library')).to_be_visible()
     else:
         assert 'list' not in query and not provider.created
         assert not h.store.accounts.get_accounts()
@@ -126,7 +132,7 @@ def test_first_set_button_starts_real_media(installed_bridge, entry_point, pytes
     expect(page.locator('#app-page')).to_have_css('opacity', '1')
     page.screenshot(path=artifacts / f'first-set-{entry_point}-playing.png', full_page=True)
     if entry_point == 'song-picker':
-        page.get_by_role('link', name='Open my first set', exact=True).click()
+        page.goto(base + destination_href)
         expect(page.locator('#playlist-track-body > tr')).to_have_count(len(selected))
         expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute(
             'data-vid', state['entry']['videoId'])

@@ -11,7 +11,7 @@ from tests.web.test_local_playback_prototype import (
     RECORDING, acoustic_matches, wait_for_identification, wait_until,
 )
 from yt_playlist.library import local_music
-from yt_playlist.library.music_api_composition import music_api
+from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.core.music_api_contract import PlayMusic
 from yt_playlist.providers import musicbrainz
 from yt_playlist.web.app import create_app
@@ -45,7 +45,7 @@ def test_generated_save_counts_only_tracks_within_the_current_length_limit(store
 
 
 def test_failed_canvas_save_does_not_leave_a_generated_playlist_or_recipe(store, monkeypatch):
-    from yt_playlist.library.music_api_composition import music_api
+    from yt_playlist.composition.music_api_composition import music_api
     from yt_playlist.library.recording_playlists import save_generated
 
     store.tracks.upsert_track('song', 'Song', 'Artist', duration_s=180)

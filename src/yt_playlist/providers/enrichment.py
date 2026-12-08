@@ -20,7 +20,7 @@ _SETTING_KEY = enrichment_policy.SETTING_KEY
 
 def provider_configuration(store, registry, config=None):
     """Effective provider availability and settings, without retaining credentials in coverage."""
-    from yt_playlist.controllers.enrichment_configuration import provider_configuration as acquire
+    from yt_playlist.providers.enrichment_configuration import provider_configuration as acquire
     return acquire(store, registry, config, policy_version=GENRE_POLICY_VERSION)
 
 

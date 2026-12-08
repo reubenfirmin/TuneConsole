@@ -16,7 +16,7 @@ import pytest
 
 from tests.genre_catalog_support import isolate_catalog_caches
 from tests.store_fixture_support import bounded_consumer_schema, consumer_schema, initialize_consumer, reuse_reporting_reader
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.util import genre_catalog
 
 import yt_playlist.providers.genres as g
@@ -168,10 +168,8 @@ def test_page_renders_chip_list_zone(_repository_client):
         auth_expired={}, guest_active=lambda: False)
     ctx.templates.env.globals['early_adopter_notice'] = lambda: False
     c.app.include_router(enrich.build(ctx))
-    redirect = c.get("/genres", follow_redirects=False)
-    assert redirect.status_code == 303
-    assert redirect.headers["location"] == "/enrich?advanced=genres#recognized-genre-tags"
-    response = c.get(redirect.headers["location"])
+    assert c.get("/genres", follow_redirects=False).status_code == 404
+    response = c.get("/enrich?advanced=genres")
     assert response.status_code == 200
     body = response.text
     assert "<h1>Enrichment</h1>" in body

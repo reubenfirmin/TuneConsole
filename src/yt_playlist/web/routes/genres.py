@@ -1,6 +1,6 @@
 """Enrichment's shared genre vocabulary and two-level recommendation hierarchy."""
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse
 from yt_playlist.core.activity import activity_for
 
 from yt_playlist.providers import genres as genre_lib
@@ -46,10 +46,6 @@ def build(ctx) -> APIRouter:
     def _list(request, query=""):
         return templates.TemplateResponse(request, "_partials/genre_list.html",
                                           genre_list_context(store, query))
-
-    @router.get("/genres")
-    def genres_page():
-        return RedirectResponse("/enrich?advanced=genres#recognized-genre-tags", status_code=303)
 
     @router.get("/genres/list")
     def genres_list(request: Request, q: str = ""):

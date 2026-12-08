@@ -1,6 +1,6 @@
 """Real runtime publications retain committed history and collect rollback bytes."""
 from yt_playlist.core import file_collection
-from yt_playlist.core.managed_file_candidates import Orphans
+from yt_playlist.repos.managed_file_candidates import Orphans
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import sqlite3
@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from yt_playlist.core import fao, metadata_runtime_files as files
+from yt_playlist.core import fao
+from yt_playlist.repos import metadata_runtime_files as files
 from yt_playlist.repos import metadata_runtime
 from yt_playlist.repos import metadata_native
 from yt_playlist.repos import catalog_writes as catalog
@@ -19,7 +20,7 @@ from yt_playlist.core.metadata_contract import ALTERNATIVE_SECONDS
 from yt_playlist.repos.metadata_observations import MetadataObservation
 from tests.core.test_metadata_runtime import runtime_store, entry
 from tests.store_fixture_support import bounded_consumer_schema
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 
 
 @pytest.fixture(scope='module')

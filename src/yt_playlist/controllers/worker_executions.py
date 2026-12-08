@@ -5,91 +5,16 @@ import time
 import threading
 from collections import deque
 from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
 from uuid import uuid4
 
-from yt_playlist.core.activity import WorkClosing
+from yt_playlist.core.work_budget import WorkClosing
 from yt_playlist.core.work_errors import WorkBudgetExceeded
+from yt_playlist.core.worker_phases import (
+    Execution, _RUNNING, waiting_for_publication, worker_phase, worker_publication,
+)
 
 log = logging.getLogger(__name__)
-_RUNNING = ContextVar('worker_execution', default=())
 PHASE_FLUSH_INTERVAL_S = 5.0
-
-
-@contextmanager
-def worker_phase(phase):
-    """Attribute only the innermost job; nested publishers share their grant."""
-    running = _RUNNING.get()
-    if not running:
-        yield
-        return
-    controller, job, execution = running[-1]
-    previous = controller._switch(execution, job, phase)
-    try:
-        yield
-    finally:
-        controller._switch(execution, job, previous)
-
-
-@contextmanager
-def waiting_for_publication():
-    """Neither queue waiting nor diagnostic file I/O holds a worker phase."""
-    with worker_phase(None):
-        running = _RUNNING.get()
-        if running:
-            running[-1][0].observe()
-        try:
-            yield
-        finally:
-            if running:
-                running[-1][0].observe()
-
-
-def worker_publication(target):
-    """Carry job attribution to the writer without copying reader capabilities."""
-    running = _RUNNING.get()
-    if running:
-        controller, job, _ = running[-1]
-        # A dispatched publication may outlive its calculation.
-        running = ((controller, job, Execution()),)
-
-    def publish():
-        token = _RUNNING.set(running)
-        try:
-            return target()
-        finally:
-            _RUNNING.reset(token)
-
-    return publish
-
-
-@dataclass
-class Execution:
-    status: str = 'completed'
-    result: str = ''
-    record: bool = True
-
-    def completed(self, value):
-        """Retain a small outcome, never the worker's song/model payload."""
-        if isinstance(value, int) and not isinstance(value, bool):
-            self.result = f'{value:,} processed'
-        elif isinstance(value, dict):
-            self.status = value.get('outcome', value.get('status', self.status))
-            if value.get('deferred'):
-                self.status = 'deferred'
-            if isinstance(value.get('count'), int):
-                self.result = f"{value['count']:,} processed"
-            if value.get('error') or value.get('exit_code') not in (None, 0):
-                self.status = 'failed'
-            if value.get('exit_code') is not None:
-                self.result = f"Exit code {value['exit_code']}"
-        elif getattr(value, 'error', None):
-            self.status = 'failed'
-        elif getattr(value, 'outcome', None):
-            self.status = value.outcome
-        elif getattr(value, 'status', None) in {'failed', 'deferred', 'cancelled'}:
-            self.status = value.status
 
 
 class WorkerExecutions:

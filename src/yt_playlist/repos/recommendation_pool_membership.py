@@ -5,7 +5,7 @@ import math
 from yt_playlist.core.evidence_ledger import canonical
 from yt_playlist.core.recommendation_pools import FORMAT, UnresolvedCandidate, header, owner
 from yt_playlist.repos.recording_library import RECORDINGS_SQL
-from yt_playlist.repos.sql import in_placeholders
+from yt_playlist.core.sql import in_placeholders
 
 
 def matches(conn, pool_id, prepared):

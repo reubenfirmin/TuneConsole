@@ -154,6 +154,9 @@ def setup_choices(store, first, second, before, scenario, *, catalog, distinct=F
                 context={}, opportunity_id=oid, episode_id=oid)
             choice_evidence.respond(store, oid, 'choice', at + 1, option_id=browse, action_id=oid)
             events.append((day, oid))
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     if before:
         choice_evidence.refresh_report(store, NOW)
         remember_album(store, second, other)
@@ -217,6 +220,9 @@ def test_withdrawal_keeps_a_shared_date_until_its_last_choice_is_withdrawn(store
     for index, (_, oid) in enumerate(event for event in events if event[0] == 2):
         choice_evidence.respond(store, oid, 'withdraw', NOW + 2 + index,
             action_id=f'withdraw:{index}', details={'action_id': oid})
+        from yt_playlist.composition import playback_feedback
+        while playback_feedback.drain(store, limit=128):
+            pass
         assert_release(store, NOW + 2 + index, 3 if index == 0 else 2,
                        START + (2 if index == 0 else 1) * DAY + 1)
     current, current_files = raw(store)
@@ -242,10 +248,15 @@ def test_corroborated_alias_choice_graduates_and_withdrawal_keeps_the_date(store
                                     context_choice=True, source_timezone='UTC')
     choice_evidence.respond(store, 'choice:1:0', 'start', played_at, option_id=first,
                             action_id='confirmed-start', details={'account_id': account, 'video_id': track['video_id']})
+    from yt_playlist.composition import playback_feedback
+    while playback_feedback.drain(store, limit=128):
+        pass
     assert_release(store, NOW + 1, 3, latest, corroborated_track=track['key'])
 
     choice_evidence.respond(store, 'choice:1:0', 'withdraw', NOW + 2,
                             action_id='withdraw-confirmed', details={'action_id': 'choice:1:0'})
+    while playback_feedback.drain(store, limit=128):
+        pass
     assert_release(store, NOW + 3, 3, latest)
 
 

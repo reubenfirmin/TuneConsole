@@ -51,8 +51,7 @@ row ID for new files.
 
 Recommendation output owners are `prepared_outputs`,
 `listening_output_files`, `home_display_files`,
-`recommendation_report_publications`, `radio_seed_output` and
-`model_autotune_output`. Listening evidence has six kinds: opportunity, response,
+`recommendation_report_publications` and `radio_seed_output`. Listening evidence has six kinds: opportunity, response,
 forecast, artifact, report and checkpoint. Runtime metadata has four kinds:
 alternatives, native inputs, choices and conflicts.
 

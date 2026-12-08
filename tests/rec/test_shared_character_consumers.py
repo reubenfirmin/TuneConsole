@@ -15,10 +15,11 @@ from tests.prepared_fixture_support import prepared_template
 from tests.recommendation_support import publish_bundles
 from tests.store_fixture_support import (
     _file_consumer_store, bounded_consumer_schema, initialize_consumer, reuse_reporting_reader)
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
+from yt_playlist.composition import pool_composition
 from yt_playlist.repos import catalog_writes as catalog
 from yt_playlist.util import genre_catalog, genre_map
-from yt_playlist.rec import (fresh_pool, home_cards, home_prepared, home_vibe, library_pool,
+from yt_playlist.rec import (fresh_pool, home_cards, home_prepared, home_vibe, library_pool_inputs as library_pool,
                              mix_tuning, musical_character, musical_profiles,
                              musical_preparation, surfaces, vibe_pools)
 from yt_playlist.controllers.musical_profiles import MusicalProfiles
@@ -367,10 +368,10 @@ def test_taste_breaks_equal_vibe_scores_and_preserves_small_score_differences():
 def test_clicked_library_fallback_prepares_the_shared_pools(store, monkeypatch):
     store.settings.set_setting(home_vibe.SETTING, 'release')
     calls = []
-    from yt_playlist.library import mode_composition
+    from yt_playlist.composition import mode_composition
     monkeypatch.setattr(mode_composition, 'preparation', lambda owner, *, checkpoint=None:
         SimpleNamespace(prepare=lambda now: calls.append((owner, now))))
-    library_pool.prepare(store, 1000, {'lane': 'explore', 'include_genres': ['jazz'], 'avoid_genres': []})
+    pool_composition.prepare_library(store, 1000, {'lane': 'explore', 'include_genres': ['jazz'], 'avoid_genres': []})
     assert calls == [(store, 1000)]
 
 
@@ -399,15 +400,15 @@ def test_radio_midpoint_is_neutral_and_saved_session_preserves_profile_stamps(ra
     low, high = measured_track('low', energize=0), measured_track('high', energize=1)
     assert c._score({**track, 'musical': low['musical']}, [], None, {}, genres) == c._score(
         {**track, 'musical': high['musical']}, [], None, {}, genres)
-    s = Session(object(), c, 1, 'On Air', phase=Phase.PLAYING, playlist='PL', tracks=[track],
+    s = Session(c, 'On Air', phase=Phase.PLAYING, local_id=7, tracks=[track],
                 position=0, furthest=0, heard=[track])
     s.directions = RadioDirections(c, track)
     s.directions.update([track], [], 0)
     state = json.loads(radio_persistence.encode(s))
     before = deepcopy(state)
     newer = RadioCandidates(store, 1001, radio_tuning.DEFAULTS, now_source=c)
-    restored = radio_persistence.restore(state, object(), 1, newer)
+    restored = radio_persistence.restore(state, newer)
     assert restored.tracks == before['tracks']
     assert restored.directions.slots == before['directions']['slots']
     assert restored.tracks[0]['musical']['version'] == musical_character.VERSION
-    assert restored.position == 0 and restored.playlist == 'PL'
+    assert restored.position == 0 and restored.local_id == 7

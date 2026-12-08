@@ -78,6 +78,7 @@ def switched_radio(store, monkeypatch):
         # the normal reader worker after selection has released its lock; the
         # full browser journey exercises the recurring scheduling itself.
         radio.work.start_worker(radio.recordings.fill_forward, args=(radio.session, 0)).result(10)
+        assert radio.work.wait(10)
         yield SimpleNamespace(ctx=ctx, radio=radio, client=client, remote=remote,
                               started=started, initial=initial, playing=playing, account=account,
                               synchronize=synchronize)
@@ -171,11 +172,12 @@ def test_selection_dispatches_the_saved_successor_without_publication_confirmati
     }).json()
     assert selected['ok']
     wait_for(lambda: bool(requests))
-    assert requests[-1].video_ids == ('switch-0', 'switch-5')
-    assert requests[-1].advance_from == ((0,), '')
+    assert requests[-1].video_ids == ('switch-0', 'switch-5', 'switch-6')
+    assert requests[-1].advance_from == ((0, 1), '')
     replacement = h.ctx.store.playlists.device_playlist(s.local_id)
     assert replacement['entries'][0] == saved['entries'][0]
     assert replacement['entries'][1]['identity_key'] == rows['switch-5']['key']
+    assert replacement['entries'][2]['identity_key'] == rows['switch-6']['key']
     assert s.heard == heard and s.position == 0
 
 
@@ -290,9 +292,10 @@ def test_stream_successor_is_dispatched_before_provider_publication(switched_rad
         requests.append(request) or True))
     ensure = h.remote.ensure_playlist_items
     monkeypatch.setattr(h.remote, 'ensure_playlist_items',
-                        lambda identity, items: queued_requirements.append((identity, list(items))))
+                        lambda identity, items, *, exact=False: queued_requirements.append((identity, list(items), exact)))
     h.synchronize(h.radio.session)
     assert len(queued_requirements) == 1
+    assert queued_requirements[0][2] is True
     assert [item['videoId'] for item in queued_requirements[0][1]] == ['switch-0', 'switch-3', 'switch-4']
     assert len(requests) == 1
     assert requests[-1].refresh
@@ -303,9 +306,9 @@ def test_stream_successor_is_dispatched_before_provider_publication(switched_rad
     # Provider publication can finish later, even after media ends, without
     # delaying dispatch or mutating the session slot.
     h.playing.update(paused=True, ended=True, output_ready=False)
-    ensure(*queued_requirements[0])
-    assert {'switch-0', 'switch-3', 'switch-4'}.issubset(
-        {row['videoId'] for row in h.remote.playlists['PL_MIRROR_1']['tracks']})
+    ensure(queued_requirements[0][0], queued_requirements[0][1], exact=queued_requirements[0][2])
+    assert [row['videoId'] for row in h.remote.playlists['PL_MIRROR_1']['tracks']] == [
+        'switch-0', 'switch-3', 'switch-4']
     assert h.radio.session.transition == 0 and h.radio.session.position == 0
 
 
@@ -399,7 +402,7 @@ def test_retired_native_occurrence_survives_checkpoint_restore(switched_radio):
     h = switched_radio
     original = h.radio.session
     saved = json.loads(encode(original))
-    h.radio.session = restore(saved, None, None, original.candidates)
+    h.radio.session = restore(saved, original.candidates)
     h.radio.recordings.reconcile(h.radio.session)
     h.playing.update(video_id='switch-1', queue_item={'index': 1})
     entry = Ctx.playback_commands(h.ctx).native_radio_entry(h.playing)

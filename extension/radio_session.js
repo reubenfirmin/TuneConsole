@@ -2,13 +2,15 @@
 // and retries stay inside the extension; they never complete an app handshake.
 // Ask Music to fetch the saved playlist; never supply playback items ourselves.
 (() => {
-  const VERSION = 25;
+  const VERSION = 28;
   if (window.__tcRadioSession?.version === VERSION) return;
   let expected = null;
   let removedCurrent = null;
   let advanceFrom = null;
+  let observedAliases = new Map();
   let lastRefresh = "";
   let lastRefreshAt = 0;
+  let lastRefreshForced = false;
   let lastAutoplayClick = 0;
   let refreshAttempts = 0;
   let refreshError = null;
@@ -26,6 +28,20 @@
       entry?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer;
   }
 
+  function itemIds(entry) {
+    const primary = renderer(entry);
+    const ids = [];
+    if (primary?.videoId) ids.push(primary.videoId);
+    const counterparts = entry?.playlistPanelVideoWrapperRenderer?.counterpart;
+    if (Array.isArray(counterparts)) {
+      for (const item of counterparts) {
+        const id = item?.counterpartRenderer?.playlistPanelVideoRenderer?.videoId;
+        if (id && !ids.includes(id)) ids.push(id);
+      }
+    }
+    return ids;
+  }
+
   function nativePlayback() {
     // Music owns the playback order in its application store. The embedded
     // video's getPlaylist() can describe a different/stale list.
@@ -34,6 +50,7 @@
     try { state = queue?.store?.store?.getState?.()?.queue; } catch (_) {}
     if (!Array.isArray(state?.items)) return {available: false};
     const items = state.items.map(renderer);
+    const itemVideoIds = state.items.map(itemIds);
     const selectedIndex = state.selectedItemIndex;
     const selected = Number.isSafeInteger(selectedIndex) && selectedIndex >= 0 ? state.items[selectedIndex] : null;
     const primary = renderer(selected);
@@ -42,6 +59,7 @@
     return {
       available: true,
       videoIds: items.map(item => item?.videoId || ""),
+      itemVideoIds,
       playlistIds: [...new Set(items.map(item => item?.navigationEndpoint?.watchEndpoint?.playlistId).filter(Boolean))],
       selectedIndex: state.selectedItemIndex ?? null,
       selectedItem: primary ? {
@@ -173,7 +191,50 @@
     return null;
   }
 
-  function refresh() {
+  function expectedIdsAt(index, queue = expected) {
+    if (!queue || !Number.isSafeInteger(index) || index < 0 || index >= queue.videoIds.length) return [];
+    const group = queue.videoIdGroups?.[index];
+    if (Array.isArray(group) && group.length) return group;
+    const id = queue.videoIds[index];
+    return id ? [id] : [];
+  }
+
+  function expectedMatchesId(index, videoId, queue = expected) {
+    return !!videoId && expectedIdsAt(index, queue).includes(videoId);
+  }
+
+  function expectedMatchesAny(index, ids, queue = expected) {
+    const allowed = expectedIdsAt(index, queue);
+    return allowed.length > 0 && ids.some(id => id && allowed.includes(id));
+  }
+
+  function expectedIndicesFor(ids, queue = expected) {
+    const matches = [];
+    if (!queue) return matches;
+    for (let i = 0; i < queue.videoIds.length; i++) {
+      if (expectedMatchesAny(i, ids, queue)) matches.push(i);
+    }
+    return matches;
+  }
+
+  function nativeIdsAt(native, index) {
+    const group = native?.itemVideoIds?.[index];
+    const base = Array.isArray(group) && group.length ? group : (native?.videoIds?.[index] ? [native.videoIds[index]] : []);
+    if (!observedAliases.size || !base.length) return base;
+    const ids = [...base];
+    for (const id of base) {
+      const alias = observedAliases.get(id);
+      if (alias && !ids.includes(alias)) ids.push(alias);
+    }
+    return ids;
+  }
+
+  function slotMatches(native, nativeIdx, savedIdx, queue = expected) {
+    const allowed = expectedIdsAt(savedIdx, queue);
+    return allowed.length > 0 && nativeIdsAt(native, nativeIdx).some(id => allowed.includes(id));
+  }
+
+  function refresh(forceRefresh = false) {
     const current = player();
     if (!expected) return "different playlist playing";
     const seed = expected.seedPlayback;
@@ -182,15 +243,16 @@
     // after that rewrite removes tcPlayback. A token on a later SPA URL must
     // never authorize attaching an unrelated document's audio.
     const documentUrl = window.performance?.getEntriesByType?.('navigation')?.[0]?.name || location.href;
+    const seedMatches = expectedIndicesFor([current.video_id]);
     const attachingSeed = current.playlist_ytm_id !== expected.playlist &&
       seed?.playbackId && new URL(documentUrl).searchParams.get('tcPlayback') === seed.playbackId &&
-      current.video_id === seed.videoId && expected.videoIds.includes(current.video_id) &&
-      expected.videoIds.indexOf(current.video_id) === expected.videoIds.lastIndexOf(current.video_id) && !current.paused;
+      current.video_id === seed.videoId && seedMatches.length === 1 && !current.paused;
     if (current.playlist_ytm_id !== expected.playlist && !attachingSeed) return "different playlist playing";
     if (playbackMatches()) {
       // A later stale response can make this saved version diverge again.
       // A confirmed refresh ends its retry budget so that drift is repairable.
       lastRefresh = "";
+      lastRefreshForced = false;
       refreshError = null;
       return "confirmed";
     }
@@ -199,13 +261,19 @@
     // A fetch anchored to a deleted row can restart Music at the first saved
     // song. Let this song finish and use the saved successor for recovery.
     if (slot?.removed) return "waiting for current song to finish";
-    const savedIndex = expected.videoIds.indexOf(current.video_id);
+    const currentMatches = expectedIndicesFor([current.video_id]);
     // The watch endpoint below can anchor a unique saved song if Music's
     // selected row is absent. Private completion still requires native readback.
-    const missingRow = !native.selectedItem && current.video_id && savedIndex >= 0 &&
-      expected.videoIds.lastIndexOf(current.video_id) === savedIndex &&
+    const missingRow = !native.selectedItem && current.video_id && currentMatches.length === 1 &&
       (!native.playlistIds || native.playlistIds.every(id => id === expected.playlist));
-    if (!slot && !missingRow && !attachingSeed) return "current song is not in saved playlist";
+    if (!slot && !missingRow && !attachingSeed) {
+      if (!native.available) return "native queue unavailable";
+      if (!currentMatches.length &&
+          !native.selectedItem?.counterparts?.includes(current.video_id)) {
+        return "current song is not in saved playlist";
+      }
+      return "waiting for native slot match";
+    }
     const app = document.querySelector("ytmusic-app")?.polymerController;
     if (typeof app?.handleQueueUpdateCommand !== "function") return "native playlist refresh unavailable";
     let endpoint;
@@ -222,10 +290,12 @@
     if (lastRefresh !== key) {
       lastRefresh = key;
       lastRefreshAt = 0;
+      lastRefreshForced = false;
       refreshAttempts = 0;
       refreshError = null;
     }
-    if (refreshAttempts && Date.now() - lastRefreshAt < 8000) return "waiting for native playlist refresh";
+    const cooldownMs = lastRefreshForced ? 2000 : 8000;
+    if (!forceRefresh && refreshAttempts && Date.now() - lastRefreshAt < cooldownMs) return "waiting for native playlist refresh";
     // The worker's retained-intent lifetime bounds this execution. Throttle
     // local fetches here, but keep trying within that lifetime if provider
     // membership becomes readable later; the app never polls or retries it.
@@ -242,6 +312,7 @@
       ? {watchEndpoint: {videoId: current.video_id, playlistId: expected.playlist}}
       : {...endpoint, watchEndpoint: watch};
     lastRefreshAt = Date.now();
+    lastRefreshForced = forceRefresh;
     refreshAttempts++;
     try {
       app.handleQueueUpdateCommand({
@@ -258,33 +329,59 @@
   function playbackSlot(current, native, queue = expected) {
     const item = native.selectedItem;
     if (!queue || current.playlist_ytm_id !== queue.playlist || !native.available ||
-        item?.playlist !== queue.playlist || !current.video_id ||
-        (item.videoId !== current.video_id && !item.counterparts.includes(current.video_id))) return null;
+        item?.playlist !== queue.playlist || !current.video_id) return null;
+    const loadedIndex = native.selectedIndex;
+    const directRowMatch = item.videoId === current.video_id || item.counterparts.includes(current.video_id);
+    const aliasRowMatch = !directRowMatch && queue.videoIds.some((_, i) =>
+      expectedMatchesId(i, item.videoId, queue) && expectedMatchesId(i, current.video_id, queue));
+    let playerSubstitutedIndex = null;
+    if (!directRowMatch && !aliasRowMatch) {
+      // YouTube Music can substitute the playing audio/video stream inside
+      // #movie_player without listing playerVideo in wrapper.counterpart.
+      // Only accept when playerVideo uniquely identifies a saved slot on this
+      // exact playlist and aligns with the selected row's position.
+      const uniqueMatches = queue === expected && native.playlistIds.every(id => id === queue.playlist)
+        ? expectedIndicesFor([current.video_id], queue) : [];
+      if (uniqueMatches.length === 1 &&
+          (item.index === uniqueMatches[0] || (item.index === undefined && loadedIndex === uniqueMatches[0]) ||
+            loadedIndex === uniqueMatches[0])) {
+        playerSubstitutedIndex = uniqueMatches[0];
+        if (item.videoId && current.video_id && item.videoId !== current.video_id) {
+          observedAliases.set(item.videoId, current.video_id);
+        }
+      } else {
+        return null;
+      }
+    }
     // A wrapper proves only this selected occurrence, never recording identity.
     // Use its original saved index for repeats; Music can reindex a trimmed
     // queue. A unique exact video still identifies its saved occurrence when
     // that endpoint index describes the loaded window instead.
     const ids = queue.videoIds;
-    const loadedIndex = native.selectedIndex;
     if (queue === expected && removedCurrent?.videoId === current.video_id && item.videoId === current.video_id &&
-        native.videoIds[loadedIndex] === current.video_id && !ids.includes(current.video_id) &&
+        native.videoIds[loadedIndex] === current.video_id && !expectedIndicesFor([current.video_id], queue).length &&
         native.playlistIds.every(id => id === expected.playlist)) {
       const savedIndex = removedCurrent.afterIndex;
       if (Number.isSafeInteger(savedIndex) && savedIndex >= 0 && savedIndex < ids.length) {
         return {savedIndex, loadedIndex, removed: true};
       }
     }
-    const savedIds = [item.videoId, current.video_id, ...item.counterparts].filter(id => ids.includes(id));
+    if (playerSubstitutedIndex !== null) {
+      return {savedIndex: playerSubstitutedIndex, loadedIndex};
+    }
+    const rowIds = [item.videoId, current.video_id, ...item.counterparts].filter(Boolean);
     let savedIndex = item.index;
     if (savedIndex === undefined) {
-      savedIndex = ids.findIndex(id => savedIds.includes(id));
-      if (savedIndex < 0 || ids.findLastIndex(id => savedIds.includes(id)) !== savedIndex) return null;
-    } else if (!Number.isSafeInteger(savedIndex) || savedIndex < 0 || !savedIds.includes(ids[savedIndex])) {
-      const uniqueIndex = ids.indexOf(current.video_id);
-      if (queue !== expected || item.videoId !== current.video_id || uniqueIndex < 0 ||
-          ids.lastIndexOf(current.video_id) !== uniqueIndex ||
+      const matches = expectedIndicesFor(rowIds, queue);
+      if (matches.length !== 1) return null;
+      savedIndex = matches[0];
+    } else if (!Number.isSafeInteger(savedIndex) || savedIndex < 0 || !expectedMatchesAny(savedIndex, rowIds, queue)) {
+      const uniqueMatches = expectedIndicesFor([current.video_id], queue);
+      if (queue !== expected || (!directRowMatch && !aliasRowMatch) ||
+          (item.videoId !== current.video_id && !aliasRowMatch) ||
+          uniqueMatches.length !== 1 ||
           !native.playlistIds.every(id => id === queue.playlist)) return null;
-      savedIndex = uniqueIndex;
+      savedIndex = uniqueMatches[0];
     }
     return {savedIndex, loadedIndex};
   }
@@ -298,10 +395,23 @@
     if (native.playlistIds.length && !native.playlistIds.includes(expected.playlist)) return false;
     const slot = playbackSlot(current, native);
     if (!slot) return false;
-    const {savedIndex, loadedIndex} = slot;
-    const saved = expected.videoIds.slice(savedIndex + 1);
-    const loaded = native.videoIds.slice(loadedIndex + 1);
-    return saved.length === loaded.length && saved.every((id, index) => id === loaded[index]);
+    const {savedIndex, loadedIndex, removed} = slot;
+    const savedLen = expected.videoIds.length - (savedIndex + 1);
+    const loadedLen = native.videoIds.length - (loadedIndex + 1);
+    if (savedLen !== loadedLen) return false;
+    for (let i = 0; i < savedLen; i++) {
+      if (!slotMatches(native, loadedIndex + 1 + i, savedIndex + 1 + i)) return false;
+    }
+    if (removed) return true;
+    // Music may trim older played rows from the front of a long queue
+    // (loadedIndex <= savedIndex), but extra or mismatched rows before the
+    // current song mean unremoved tracks are still sitting in the native queue.
+    if (loadedIndex > savedIndex) return false;
+    const offset = savedIndex - loadedIndex;
+    for (let i = 0; i < loadedIndex; i++) {
+      if (!slotMatches(native, i, offset + i)) return false;
+    }
+    return true;
   }
 
   function advanceSaved(event, manual = false) {
@@ -325,9 +435,25 @@
     }
     if (!advanceFrom.indices.includes(slot.savedIndex)) return;
     const index = slot.savedIndex + 1, videoId = expected.videoIds[index];
-    if (!videoId || native.videoIds[slot.loadedIndex + 1] === videoId) return;
+    if (!videoId || slotMatches(native, slot.loadedIndex + 1, index)) return;
     const app = document.querySelector('ytmusic-app');
     if (!app?.polymerController) return;
+    // If unremoved tracks still sit ahead of the newly appended successor in
+    // Music's loaded queue, target its actual loaded position and native row ID
+    // rather than a stale index pointing at a discarded song.
+    let nativeIndex = -1;
+    for (let i = slot.loadedIndex + 1; i < native.videoIds.length; i++) {
+      if (slotMatches(native, i, index)) {
+        nativeIndex = i;
+        break;
+      }
+    }
+    const directNative = index > slot.loadedIndex && slotMatches(native, index, index);
+    const watchIndex = directNative ? index
+      : nativeIndex > slot.loadedIndex ? nativeIndex
+      : index;
+    const navVideoId = (directNative || nativeIndex > slot.loadedIndex)
+      ? (native.videoIds[watchIndex] || videoId) : videoId;
     // A delayed /next refresh must not let the old stream choose this song.
     // Use Music's ordinary watch endpoint at the actual media boundary, in
     // this same player/document/playlist. The current song is never sought,
@@ -336,9 +462,9 @@
     event?.stopImmediatePropagation();
     advanceFrom = {...advanceFrom, indices: advanceFrom.indices.filter(index => index !== slot.savedIndex)};
     app.dispatchEvent(new CustomEvent('yt-navigate', {bubbles: true, composed: true, detail: {endpoint: {
-      watchEndpoint: {videoId, playlistId: expected.playlist, index},
+      watchEndpoint: {videoId: navVideoId, playlistId: expected.playlist, index: watchIndex},
       commandMetadata: {webCommandMetadata: {
-        url: '/watch?' + new URLSearchParams({v: videoId, list: expected.playlist, index}),
+        url: '/watch?' + new URLSearchParams({v: navVideoId, list: expected.playlist, index: watchIndex}),
       }},
     }}}));
   }
@@ -370,7 +496,7 @@
     const rows = playlistRows();
     const ids = rows.map(rowVideoId).filter(Boolean);
     return ids.length === expected.videoIds.length &&
-      ids.every((id, index) => id === expected.videoIds[index]) &&
+      ids.every((id, index) => expectedMatchesId(index, id)) &&
       rows.every(el => rowEndpoint(el)?.watchEndpoint?.playlistId === expected.playlist);
   }
 
@@ -420,6 +546,7 @@
       // A local source has acquired playback. Old queue hints cannot own
       // a later ended event or attach themselves to another Music song.
       expected = advanceFrom = removedCurrent = null;
+      observedAliases.clear();
       return {ok: true};
     },
     inspect: () => {
@@ -428,20 +555,17 @@
       report.native = {...native, automixCount: automixVideoIds?.length || 0};
       return report;
     },
-    recoveryCurrent(playlist, videoId) {
-      const current = player();
-      return current.playlist_ytm_id === playlist && current.video_id === videoId &&
-        (current.ended || !!current.error);
-    },
     refresh,
     update(frame) {
-      expected = {playlist: frame.playlist, videoIds: frame.videoIds, seedPlayback: frame.seedPlayback};
+      if (expected?.playlist && expected.playlist !== frame.playlist) observedAliases.clear();
+      expected = {playlist: frame.playlist, videoIds: frame.videoIds,
+        videoIdGroups: frame.videoIdGroups ?? null, seedPlayback: frame.seedPlayback};
       removedCurrent = frame.removedCurrent;
       advanceFrom = frame.advanceFrom ?? null;
       const current = player();
       const matching = current.playlist_ytm_id === frame.playlist;
       const autoplay = matching ? autoplayOff() : "waiting for session playlist";
-      const refreshed = frame.refresh ? refresh() : "not requested";
+      const refreshed = frame.refresh ? refresh(frame.forceRefresh === true) : "not requested";
       // The native refresh and browse page have independent state. Wait for the
       // private native adoption before refreshing the visible playlist. This
       // execution state is never sent to the app as completion evidence.

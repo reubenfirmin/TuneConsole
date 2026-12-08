@@ -17,19 +17,8 @@ from yt_playlist.repos import live_group_queries
 
 CARD_SURFACES = ("wheelhouse", "explore", "comfort", "fresh")
 
-# Small serving projections still guard their live settings while tolerating
-# ongoing import, enrichment and playback. Full pool rounds publish captured
-# inputs and do not use this dependency filter.
-RANKING_CHURN_TABLES = frozenset({
-    "recordings", "youtube_items", "track_sources", "library_memberships",
-    "artists", "artist_aliases",
-    "entry_artists", "track_artists", "playlists", "playlist_items", "playlist_provenance",
-    "play_events", "player_events", "listening_observations",
-    "play_event_calendar", "play_event_sources",
-})
 
-
-def _publish_typed_bundles(store, snapshot, payload, fresh, settings, now, *, checkpoint=None):
+def _publish_typed_bundles(store, snapshot, payload, fresh, settings, now, *, checkpoint=None, on_published=None):
     """Stage immutable ranks, then publish the captured generation and its settings.
 
     The caller still owns the preparation snapshot. Its reader is released
@@ -43,7 +32,7 @@ def _publish_typed_bundles(store, snapshot, payload, fresh, settings, now, *, ch
     snapshot.release_reader()
     evidence = {**payload, 'all': {**payload.get('all', {}), 'fresh': fresh or payload.get('all', {}).get('fresh', ())}}
     return _DeferredBundles(prepared, snapshot, settings, now, evidence).publish(
-        store, checkpoint=checkpoint)
+        store, checkpoint=checkpoint, on_published=on_published)
 
 
 @dataclass
@@ -54,24 +43,24 @@ class _DeferredBundles:
     now: float
     payload: dict
 
-    def publish(self, store, *, checkpoint=None):
+    def publish(self, store, *, checkpoint=None, on_published=None):
         if checkpoint is not None:
             checkpoint()
-        build = store.recommendations.claim(self.prepared)
-        if not store.recommendations.stage(self.prepared, build, checkpoint=checkpoint):
-            return None
-        selected = ({slot.surface for slot in self.prepared.slots}
-                    | {output.surface for output in self.prepared.outputs})
-        absent = sorted({'home', 'fresh', 'radio', *('vibe:' + preset for preset in home_vibe.PRESETS)} - selected)
+        with store.recommendations.build(self.prepared) as build:
+            if not store.recommendations.stage(self.prepared, build, checkpoint=checkpoint):
+                return None
+            selected = ({slot.surface for slot in self.prepared.slots}
+                        | {output.surface for output in self.prepared.outputs})
+            absent = sorted({'home', 'fresh', 'radio', *('vibe:' + preset for preset in home_vibe.PRESETS)} - selected)
 
-        def publish():
-            store.recommendations.publish(build, self.now, retire_surfaces=absent)
-            store.settings.publish_values(self.settings)
+            def publish():
+                store.recommendations.publish(self.prepared, build, self.now, retire_surfaces=absent)
+                store.settings.publish_values(self.settings)
 
-        if not self.snapshot.publish_ordered(publish, validate_inputs=False):
-            return None
-        from yt_playlist.library.onboarding_evidence import ranked
-        ranked(store, self.now, self.payload)
+            if not self.snapshot.publish_ordered(publish, validate_inputs=False):
+                return None
+        if on_published is not None:
+            on_published(store, self.now, self.payload)
         return build.generation_id
 
 
@@ -107,7 +96,7 @@ def _calculate_bundles(store, now):
 
 
 def _vibe_year_candidates(store, library, payload):
-    years = store.modes.years_for(library)
+    years = store.rec_query.years_for(library)
     dated = sorted(year for year in years.values() if year)
     cuts = [int(value) for value in np.percentile(dated, [33, 66])] if len(dated) >= 30 else None
     payload['_meta']['year_cuts'] = cuts
@@ -116,7 +105,7 @@ def _vibe_year_candidates(store, library, payload):
         dated = {item['key']: item for item in lanes['explore'] if years.get(item['key'])}
         wheelhouse = {item['key']: item for item in lanes['wheelhouse'] if years.get(item['key'])}
         ordered = {**wheelhouse, **{key: dated[key] for key in sorted(dated)}}
-        genres = store.modes.genres_for(ordered)
+        genres = store.rec_query.genres_for(ordered)
         lanes['temporal'] = [{**item, 'year': years[key], 'genre': genres.get(key) or '',
                              'score': None, 'reason': '', 'lane': 'temporal'} for key, item in ordered.items()]
 

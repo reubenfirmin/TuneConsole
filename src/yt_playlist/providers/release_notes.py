@@ -56,7 +56,7 @@ def fetch(album, store):
 
 def _fetch(album, store):
     """One bounded release lookup; misses and partial provider outages stay explicit."""
-    from yt_playlist.controllers.release_notes_acquisition import fetch as acquire
+    from yt_playlist.providers.release_notes_acquisition import fetch as acquire
     from types import SimpleNamespace
     policy = SimpleNamespace(empty=empty, _mb_matches=_mb_matches, project_musicbrainz=project_musicbrainz,
                              select_discogs=select_discogs, project_discogs=project_discogs)

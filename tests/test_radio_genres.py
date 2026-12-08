@@ -16,10 +16,10 @@ from tests.recommendation_support import publish_bundles, seed_publication_subje
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, mock_snapshot_coordinator, native_sql_calls, without_query_timing,
 )
-from yt_playlist.core import schema_inspection
+from yt_playlist.repos import schema_inspection
 from yt_playlist.repos import genre_identity
 from yt_playlist.core.db_writes import atomic_write
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.controllers.genres import Genres
 from yt_playlist.rec import embedding_vectors as embed, mode_inputs
 from yt_playlist.rec import musical_character, radio_intensity, radio_tuning

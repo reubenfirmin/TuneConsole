@@ -111,7 +111,8 @@ def without_labels(statements):
 
 
 def install(conn, _context):
-    statements = grooming(destination_schema.definition()['destination_statements'])
+    from .optimize_schema_views import predecessor as before_view_optimization
+    statements = grooming(before_view_optimization(destination_schema.definition()['destination_statements']))
     destination = {_OBJECT.match(sql).group(1): sql for sql in statements}
     objects = conn.execute("SELECT type,name,sql FROM sqlite_schema "
         "WHERE type IN ('view','trigger') AND sql IS NOT NULL ORDER BY type,name").fetchall()
@@ -136,9 +137,10 @@ def install(conn, _context):
     conn.execute(destination[INDEX])
     for name in LABEL_INDEXES:
         conn.execute(destination[name])
+    owned = {'measurements_immutable', 'predictions_immutable', 'served_vibe_fits'}
     for _kind, name, sql in reversed(objects):
         if name not in RETIRED:
-            conn.execute(destination.get(name, sql))
+            conn.execute(destination[name] if name in owned else sql)
     if conn.execute('PRAGMA foreign_key_check').fetchone():
         raise MigrationError('Removing Vibe score versions changed evidence references')
 

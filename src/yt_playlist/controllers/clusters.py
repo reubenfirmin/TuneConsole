@@ -141,7 +141,7 @@ class Clusters:
         tracks = [{**metadata[key], 'key': key} for key in order]
         result = {'name': name}
         try:
-            pid = self.save_playlist(name, tracks, membership_revision=membership_revision, recipe=recipe,
+            pid = self.save_playlist(name, tracks, recipe=recipe,
                                      canvas=canvas, now=self.now())
             self.saved_selection(pid, tracks, recipe)
             return {**result, 'ytm': None, 'pid': pid, 'added': len(tracks), 'destination_url': playlist_url(pid)}

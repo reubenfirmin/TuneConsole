@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from tests.conftest import FakeClient
 from tests.web_consumer_support import install_routes, route_schema, route_store
 from yt_playlist.core.bridge import BridgeError
-from yt_playlist.core.runtime import Runtime
+from yt_playlist.composition.runtime import Runtime
 from yt_playlist.web.app import create_app
 
 
@@ -35,7 +35,7 @@ def identity_setup(store, tmp_path, monkeypatch):
     runtime = Runtime(store, tmp_path / "config.toml")
     clients = {"main": CheckedClient("Main account"),
                "Brand": CheckedClient("My brand", handle="@mybrand")}
-    monkeypatch.setattr("yt_playlist.core.runtime.build_client", lambda cfg, bridge: clients[cfg.label])
+    monkeypatch.setattr("yt_playlist.composition.runtime.build_client", lambda cfg, bridge: clients[cfg.label])
     runtime.apply_setup([{"label": "main", "credential_ref": "browser.json", "is_master": True}])
     app = create_app(store, runtime.clients, now_fn=lambda: 1.0, setup=runtime)
     return SimpleNamespace(store=store, runtime=runtime, clients=clients, app=app,

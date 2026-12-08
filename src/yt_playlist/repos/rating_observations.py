@@ -3,7 +3,7 @@ from math import inf, nextafter
 
 from yt_playlist.core.rating_feedback import PRIORITY, Rating, _association_donor, _earliest, correction_feedback
 from yt_playlist.core.track_policy import combined_ratings
-from yt_playlist.repos.sql import chunked, in_placeholders
+from yt_playlist.core.sql import chunked, in_placeholders
 
 
 def has_youtube_rating(conn, video_id):
@@ -66,7 +66,16 @@ def rate_recording(conn, recording_id, status, now):
     prior = _device_rating(conn, recording_id)
     if prior and prior['observed_at'] > now:
         return row['identity_key']
-    reference = prior['recording_reference'] if prior else f'recording:{recording_id}'
+    if prior:
+        reference = prior['recording_reference']
+    else:
+        identity = row['identity_key'] or ''
+        if identity.startswith('@musicbrainz-recording:'):
+            reference = identity.removeprefix('@musicbrainz-recording:')
+        elif identity.startswith('@local-recording:'):
+            reference = identity.removeprefix('@local-recording:')
+        else:
+            reference = f'recording:{recording_id}'
     return _write_device_rating(conn, row, reference, status, now, prior, source='action')
 
 

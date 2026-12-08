@@ -5,7 +5,7 @@ import pytest
 
 from tests.repository_mock_support import no_database
 from yt_playlist.core import fao
-from yt_playlist.library.playback_inbox_composition import inbox_for_database
+from yt_playlist.composition.playback_inbox_composition import inbox_for_database
 
 pytestmark = pytest.mark.usefixtures('no_database')
 

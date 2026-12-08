@@ -10,7 +10,7 @@ from tests.store_fixture_support import file_consumer_store as store  # noqa: F4
 from tests.test_catalog_artist_grooming import collaboration
 from tests.test_catalog_song_versions import grouped, sweep
 from tests.test_catalog_work_search import provider_recording
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.rec import catalog_work_grooming
 from yt_playlist.repos import catalog_grooming, recording_relationships, worker_settings
