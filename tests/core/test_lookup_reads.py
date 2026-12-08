@@ -96,16 +96,11 @@ def test_track_admission_reuses_available_connection_and_contended_inputs_use_pr
             reader.conn.execute('SELECT 1')
 
 
-@pytest.mark.parametrize('present', [False, True])
-def test_admission_only_opens_local_comparison_for_present_files(
-        file_backed_store, tmp_path, monkeypatch, present):
+def test_admission_only_opens_local_comparison_for_present_files(file_backed_store, tmp_path, monkeypatch):
     from tests.web.test_recording_ratings import identified_local
 
     store = file_backed_store
     identified_local(store, tmp_path)
-    if not present:
-        store.conn.execute("UPDATE track_sources SET local_present=0 WHERE source_type='local'")
-        store.conn.commit()
     readers = []
     read_view = store.read_view
 
@@ -116,12 +111,17 @@ def test_admission_only_opens_local_comparison_for_present_files(
             yield reader
 
     monkeypatch.setattr(store, 'read_view', observed_view)
-    assert store.tracks.repository.has_local_sources() is present
+    assert store.tracks.repository.has_local_sources() is True
     readers.clear()
-    store.tracks.upsert_track('unrelated-upload', 'Unrelated', 'Other Artist', duration_s=200)
-    # Without present local files, upsert_track only checks has_local_sources();
-    # with present local files, it also runs the local comparison lookups.
-    assert len(readers) == (3 if present else 1)
+    store.tracks.upsert_track('present-upload', 'Unrelated', 'Other Artist', duration_s=200)
+    present = len(readers)
+    store.conn.execute("UPDATE track_sources SET local_present=0 WHERE source_type='local'")
+    store.conn.commit()
+    assert store.tracks.repository.has_local_sources() is False
+    readers.clear()
+    store.tracks.upsert_track('absent-upload', 'Unrelated Two', 'Other Artist', duration_s=200)
+    # Present local files add exactly the two local comparison lookups.
+    assert present - len(readers) == 2
     for reader in readers:
         assert not reader.conn.in_transaction
     store._close_reader_pool(permanent=False)

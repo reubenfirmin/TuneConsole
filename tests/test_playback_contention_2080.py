@@ -24,6 +24,8 @@ class _CountingClient(FakeClient):
         self.delay_s = delay_s
         self._count = 0
         self._lock = threading.Lock()
+        self.ensured = []
+        self.ensured_event = threading.Event()
 
     def create_playlist(self, title, description, video_ids=()):
         if self.delay_s:
@@ -35,7 +37,11 @@ class _CountingClient(FakeClient):
     def ensure_playlist_items(self, playlist_id, video_ids, *, exact=False):
         if self.delay_s:
             time.sleep(self.delay_s)
-        return list(video_ids)
+        items = list(video_ids)
+        with self._lock:
+            self.ensured.append((playlist_id, items, exact))
+            self.ensured_event.set()
+        return items
 
 
 def _seed_tracks(store, count=12):
@@ -362,3 +368,66 @@ def test_playback_status_and_ws_observations_ignore_artifact_collector_lock_and_
             col_release.set()
             col_thread.join(timeout=5)
             ctx.radio.stop_workers()
+
+
+def test_mix_tape_queue_populates_immediately_while_background_lane_is_busy(file_backed_store):
+    """Mix Tape playlist membership and native queue must not starve behind BACKGROUND work."""
+    store = file_backed_store
+    account, videos = _seed_tracks(store, count=4)
+    remote = _CountingClient()
+    app = create_app(store, lambda: {account: remote}, now_fn=lambda: 1_750_000_000.0, background_work=False)
+
+    with TestClient(app, base_url='http://127.0.0.1:8000') as client:
+        ctx = app.state.ctx
+        headers = {'origin': 'http://127.0.0.1:8000'}
+        bg1_entered, bg2_entered, release = threading.Event(), threading.Event(), threading.Event()
+        # Saturate both BACKGROUND slots (serial sync + parallel work).
+        bg1 = ctx.work.schedule('hold-bg-serial', lambda: (bg1_entered.set(), release.wait(5.0)),
+                                priority=BACKGROUND, parallel=False)
+        assert bg1_entered.wait(2.0)
+        bg2 = ctx.work.schedule('hold-bg-parallel', lambda: (bg2_entered.set(), release.wait(5.0)),
+                                priority=BACKGROUND, parallel=True)
+        assert bg2_entered.wait(2.0)
+        try:
+            mix_tracks = [
+                {'video_id': videos[i], 'title': f'Song {i + 1}', 'artist': f'Artist {(i % 4) + 1}'}
+                for i in range(3)
+            ]
+            seed_playback_id = 'a' * 32
+            with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+                r_seed = client.post('/home/generate/seed', json={
+                    'launch_id': 'mix-2342-1', 'name': 'Immediate Queue Mix', 'tracks': mix_tracks,
+                }, headers=headers)
+                assert r_seed.status_code == 200 and r_seed.json()['ok'] is True
+                entry = r_seed.json()['entry']
+                assert entry['nativePlaylist'] == 'PL_2080_1'
+
+                r_play = client.post('/play', json={
+                    'url': f"https://music.youtube.com/watch?v={videos[0]}&list={entry['nativePlaylist']}&index=0",
+                    'mixed': True, 'generated': True, 'playbackId': seed_playback_id,
+                }, headers=headers)
+                assert r_play.status_code == 200 and r_play.json()['ok'] is True
+                nav = ws.receive_json()
+                assert nav['type'] == 'navigate'
+
+                r_gen = client.post('/home/generate', data={
+                    'launch_id': 'mix-2342-1', 'name': 'Immediate Queue Mix',
+                    'seed_playback_id': seed_playback_id,
+                    'tracks': json.dumps(mix_tracks), 'mix_card': '1',
+                }, headers={**headers, 'HX-Request': 'true'})
+                assert r_gen.status_code == 200 and r_gen.headers.get('X-Mix-Playback') == '1'
+
+                # Both membership publication and native queue frame must land while BACKGROUND stays held.
+                assert remote.ensured_event.wait(2.0), 'ensure_playlist_items starved behind BACKGROUND'
+                queue_frame = ws.receive_json()
+                assert queue_frame['type'] == 'radio-session'
+                assert queue_frame['playlist'] == 'PL_2080_1'
+                assert queue_frame['videoIds'] == videos[:3]
+                assert remote.ensured[-1][0] == 'PL_2080_1'
+                assert [item['videoId'] for item in remote.ensured[-1][1]] == videos[:3]
+                assert remote.ensured[-1][2] is True
+            assert not bg1.done() and not bg2.done()
+        finally:
+            release.set()
+            bg1.result(timeout=5)
+            bg2.result(timeout=5)

@@ -432,9 +432,10 @@ def _mix_replaces_on_air_and_returns_to_chooser(
         page.evaluate("window.playbackController.command('pause')")
         page.wait_for_function('window.playbackController.state()?.paused === true')
     if renamed:
-        store.conn.execute('UPDATE recordings SET identity_key=? WHERE id=?',
-                           ('corrected title|corrected artist', selected[0]['recording_id']))
-        store.conn.commit()
+        with store._lock:
+            store.conn.execute('UPDATE recordings SET identity_key=? WHERE id=?',
+                               ('corrected title|corrected artist', selected[0]['recording_id']))
+            store.conn.commit()
     if reload_session:
         page.goto(base + '/#radio')
     else:

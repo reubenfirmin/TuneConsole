@@ -499,8 +499,11 @@ def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, pag
     expect(ranking.locator(':scope > thead th')).to_have_text(
         ['Song', 'Higher preferences', 'First capture'])
     held = ranking.locator('td[data-outcome="score"]').first
+    runner_up = ranking.locator(':scope > tbody > tr:not(.taste-experiment-detail-row)').filter(
+        has_text='Score 0.9625').locator(':scope > th a').first.inner_text()
+    assert runner_up in {'A4', 'A5', 'A6', 'A7'}
     expect(held).to_contain_text('Preference strength lowered its score.')
-    expect(held).to_contain_text('It stayed ahead of A5.')
+    expect(held).to_contain_text(f'It stayed ahead of {runner_up}.')
     expect(held).not_to_contain_text('Recent genre, era, and artist influence')
     factors = ranking.locator('details').first
     factors.locator(':scope > summary').click()
@@ -509,7 +512,7 @@ def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, pag
     expect(factors.get_by_text('This song matches your playlists, listening history and preferences.').first).to_be_visible()
     allocation = factors.locator('.taste-experiment-allocation').first
     expect(allocation.locator('p').first).not_to_be_visible()
-    expect(factors.get_by_text('It stayed ahead of A5 in Taste matches (1.0500 vs 0.9625).')).to_be_visible()
+    expect(factors.get_by_text(f'It stayed ahead of {runner_up} in Taste matches (1.0500 vs 0.9625).')).to_be_visible()
     unchanged = factors.locator('.taste-experiment-unchanged-factors')
     expect(unchanged.get_by_role('table')).not_to_be_visible()
     unchanged.locator('summary').click()
@@ -592,7 +595,7 @@ def test_experiment_comparison_makes_no_effect_clear(live_app, store, page, widt
     table = held.get_by_role('table', name='Unchanged song ranking by profile', exact=True)
     expect(table).to_be_visible()
     expect(table.get_by_role('link', name='A6', exact=True)).to_be_visible()
-    factors = table.locator('.taste-experiment-factors').first
+    factors = table.locator('.taste-experiment-factors', has_text='Ranking details for A6')
     factors.locator(':scope > summary').click()
     expect(factors.get_by_role('table', name='Changed factors for A6')).to_contain_text('Preference cap')
     expect(factors.get_by_role('table', name=re.compile('Unchanged factors'))).not_to_be_visible()

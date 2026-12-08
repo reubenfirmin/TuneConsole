@@ -120,3 +120,14 @@ def test_playlist_reasons_change_only_target_suggestion_ranking(file_backed_stor
         assert learning.status_code == 200
         assert 'Target playlist' in learning.text and 'Wrong vibe' in learning.text
         assert 'Other playlist' not in learning.text
+
+
+def test_permanent_taste_ignores_null_source_mood_events(store):
+    key = _track(store, 'mood-null-source', 'Ambient track', 'Ambient Artist', 'ambient')
+    store.rec_signals.record_mood([key], 1, START)
+    assert store.player_events.recommendation_feedback(0., START + DAY) == []
+    assert store.player_events.recommendation_feedback_revision(START + DAY) is None
+    assert store.player_events.next_recommendation_feedback(0.) is None
+    assert recommendation_feedback.repeated(store, START + DAY) == []
+    assert _complete(store, START + DAY) is not None
+    assert store.rec_signals.recent_mood_events(limit=5)

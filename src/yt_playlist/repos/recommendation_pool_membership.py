@@ -85,6 +85,11 @@ def page(conn, pool_id, *, after=-1, limit=None, band=None, genres=None, group_k
     if group_key is not None:
         if not isinstance(group_key, str) or not group_key:
             raise ValueError('Invalid current group selection')
+        candidates = 'recommendation_candidates c'
+        if predicate:
+            index = 'ix_recommendation_radio_band' if band is not None else 'ix_recommendation_radio_genre'
+            candidates += f' INDEXED BY {index}'
+            predicate += ' AND c.intensity_band IS NOT NULL'
         # Membership flags are maintained at write time; group reads need no
         # reconstruction of saved sources, listening evidence or album history.
         return [dict(row) for row in conn.execute(f'''
@@ -92,7 +97,7 @@ def page(conn, pool_id, *, after=-1, limit=None, band=None, genres=None, group_k
                 SELECT c.recording_id,c.rank,c.score,c.intensity_band,c.genre_key
                 FROM taste_groups g
                 JOIN group_members m ON m.group_id=g.id
-                JOIN recommendation_candidates c ON c.recording_id=m.recording_id
+                JOIN {candidates} ON c.recording_id=m.recording_id
                 JOIN library l ON l.recording_id=c.recording_id
                 WHERE g.external_key=? AND g.current_definition IS NOT NULL
                   AND c.pool_id=? AND c.rank>?{predicate}

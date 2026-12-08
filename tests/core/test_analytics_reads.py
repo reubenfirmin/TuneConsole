@@ -6,7 +6,6 @@ import threading
 import pytest
 
 from yt_playlist.core import activity, db_reads
-from yt_playlist.core.db_context import RequestRead
 from yt_playlist.core.read_role import background_reads
 from yt_playlist.core.db_diagnostics import DiagnosticConnection
 from yt_playlist.core.file_collection import collector
@@ -123,79 +122,35 @@ def test_releasing_reader_allows_wal_checkpoint_to_finish(file_backed_store):
         store.conn.close()
 
 
-def test_setup_failure_closes_connection_and_releases_capacity(database, monkeypatch):
+def test_setup_failure_closes_connection(database, monkeypatch):
     connections = []
     def configure(reader):
         connections.append(reader.conn)
         raise ValueError('reader setup failed')
-    database._analytics_readers = threading.BoundedSemaphore(1)
     monkeypatch.setattr(Store, '_configure_connection', configure)
     with pytest.raises(ValueError, match='setup failed'), database.read_view():
         pytest.fail('Reader setup unexpectedly succeeded')
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         connections[0].execute('SELECT 1')
-    assert database._analytics_readers.acquire(blocking=False)
-    database._analytics_readers.release()
 
 
 @pytest.mark.parametrize('failure', [ValueError, activity.WorkClosing])
-def test_error_closes_reader_and_releases_capacity(database, failure):
-    database._analytics_readers = threading.BoundedSemaphore(1)
+def test_error_closes_reader_and_closes_reader(database, failure):
     with pytest.raises(failure), database.read_view() as reader:
         raise failure('stop')
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         reader.conn.execute('SELECT 1')
-    assert database._analytics_readers.acquire(blocking=False)
-    database._analytics_readers.release()
 
 
-def test_analytics_capacity_does_not_block_foreground_reader(database):
-    database._analytics_readers = threading.BoundedSemaphore(1)
-    waiting, entered = threading.Event(), threading.Event()
-    def queued():
-        waiting.set()
-        with database.read_view() as reader:
-            entered.set()
-            return reader.settings.get_setting('input')
-    def foreground():
-        with RequestRead(database).entered():
-            return database.settings.get_setting('input')
-    with ThreadPoolExecutor(2) as pool:
-        with database.read_view():
-            pending = pool.submit(queued)
-            assert waiting.wait(2)
-            assert not entered.wait(0.05)
-            assert pool.submit(foreground).result(2) == 'old'
-        assert pending.result(2) == 'old'
-    assert entered.is_set()
-
-
-def test_query_timeout_closes_connection_and_releases_capacity(database, monkeypatch):
+def test_query_timeout_closes_connection_and_closes_reader(database, monkeypatch):
     clock = [activity.time.monotonic()]
     monkeypatch.setattr(activity.time, 'monotonic', lambda: clock[0])
-    database._analytics_readers = threading.BoundedSemaphore(1)
     with pytest.raises(activity.WorkBudgetExceeded), database.read_view() as reader:
         clock[0] += db_reads.READ_SECONDS + 1
         reader.conn.execute('WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL '
             'SELECT x+1 FROM n WHERE x<100000000) SELECT SUM(x) FROM n').fetchone()
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         reader.conn.execute('SELECT 1')
-    assert database._analytics_readers.acquire(blocking=False)
-    database._analytics_readers.release()
-
-
-def test_waiting_for_capacity_is_also_bounded(database, monkeypatch):
-    monkeypatch.setattr(db_reads, 'READ_SECONDS', 0.05)
-    database._analytics_readers = threading.BoundedSemaphore(1)
-    assert database._analytics_readers.acquire(blocking=False)
-    try:
-        with pytest.raises(activity.WorkBudgetExceeded), database.read_view():
-            pytest.fail('Reader admitted without capacity')
-    finally:
-        database._analytics_readers.release()
-    monkeypatch.setattr(db_reads, 'READ_SECONDS', 10)
-    with database.read_view() as reader:
-        assert reader.settings.get_setting('input') == 'old'
 
 
 def test_waiting_for_metadata_file_lease_is_bounded_and_recovers(file_backed_store):
@@ -221,7 +176,6 @@ def test_worker_snapshot_outlives_request_deadline_but_cancellation_releases_it(
     clock = [activity.time.monotonic()]
     cancelled = [False]
     monkeypatch.setattr(activity.time, 'monotonic', lambda: clock[0])
-    database._analytics_readers = threading.BoundedSemaphore(1)
     with (pytest.raises(activity.WorkClosing), activity.cancellable_work(lambda: cancelled[0]),
           background_reads()):
         with database.read_view() as reader:
@@ -231,8 +185,6 @@ def test_worker_snapshot_outlives_request_deadline_but_cancellation_releases_it(
             reader.settings.get_setting('input')
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         reader.conn.execute('SELECT 1')
-    assert database._analytics_readers.acquire(blocking=False)
-    database._analytics_readers.release()
 
 
 def test_nested_budget_does_not_extend_callers_deadline(monkeypatch):

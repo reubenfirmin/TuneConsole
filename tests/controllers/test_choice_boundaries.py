@@ -258,8 +258,7 @@ def test_raw_sql_snapshot_constructs_no_repositories_and_closes_after_failure():
     source = SimpleNamespace(_db_path='private.db', _retained_readers=nullcontext,
         _make_reader=Mock(return_value=SimpleNamespace(conn=connection)), _lock=threading.RLock(),
         conn=SimpleNamespace(in_transaction=False), priority=SimpleNamespace(is_background=False),
-        _analytics_readers=threading.BoundedSemaphore(1), _reader_diagnostics=SimpleNamespace(
-            owner=lambda background: nullcontext()))
+        _background_readers=threading.BoundedSemaphore(1))
     with pytest.raises(ValueError, match='capture failed'):
         with read_sql_snapshot(source) as reader:
             assert reader is connection

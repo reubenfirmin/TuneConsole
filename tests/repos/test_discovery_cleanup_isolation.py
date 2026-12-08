@@ -427,3 +427,26 @@ def test_stale_discovery_retry_does_not_repeat_the_daily_generated_playlist_swee
     assert playlist_gc_retry.next_retry_at(database) is None
     deferred = [record for record in caplog.records if 'discovery pool deferred' in record.message]
     assert len(deferred) == 1 and deferred[0].exc_info is None
+
+
+def test_cleanup_snapshot_runs_under_active_request_read_on_worker_coordinator(database):
+    from yt_playlist.core.db_context import RequestRead
+
+    populate(database)
+    work = Activity()
+    work.coordinator.writer = database
+    work.coordinator.start()
+    try:
+        def run():
+            with RequestRead(database).entered():
+                # Touch the pooled reader before cleanup_snapshot() so release_request_read()
+                # has an active pooled reader to release during finalize(admit).
+                database.conn.execute('SELECT 1').fetchone()
+                return cleanup(database)
+
+        result = work.start_worker(run, name='discovery_cleanup').result(timeout=10)
+    finally:
+        work.close_admission()
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+    assert result['tracks'] == 1

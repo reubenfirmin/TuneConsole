@@ -193,6 +193,33 @@ def test_sqlite_full_keeps_error_and_reports_capacity_separately_from_page_limit
             assert 'private-capacity-probe-error' not in caplog.text
 
 
+def test_storage_failure_details_reports_sqlite_o_tmpfile_descriptors(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    if not hasattr(os, 'O_TMPFILE') or not Path('/proc/self/fd').is_dir():
+        pytest.skip('Linux O_TMPFILE and /proc/self/fd required')
+    temp_dir = tmp_path / 'sqlite-tmp'
+    temp_dir.mkdir()
+    monkeypatch.setenv('SQLITE_TMPDIR', str(temp_dir))
+    try:
+        fd = os.open(str(temp_dir), os.O_RDWR | os.O_TMPFILE, 0o600)
+    except OSError:
+        pytest.skip('Filesystem does not support O_TMPFILE')
+    try:
+        os.write(fd, b'x' * 4096)
+        with closing(sqlite3.connect(':memory:')) as conn:
+            err = sqlite3.OperationalError('database or disk is full')
+            err.sqlite_errorcode = sqlite3.SQLITE_FULL
+            detail = diagnostics._storage_detail(conn, err, 'execute')
+        reported = [row for row in detail['sqlite_temporary_files']
+                    if Path(row['path'].removesuffix(' (deleted)')).is_relative_to(temp_dir)]
+        assert len(reported) == 1
+        assert reported[0]['bytes'] == 4096
+    finally:
+        os.close(fd)
+
+
 def test_reusing_a_cursor_does_not_combine_separate_fast_queries(store, clock, caplog):
     def short():
         clock[0] += diagnostics.SLOW_SQL_SECONDS - .01

@@ -27,10 +27,6 @@ from yt_playlist.web.radio_state import Phase, Session
 logger = logging.getLogger(__name__)
 
 
-class PlaylistPending(Exception):
-    """The app's reader worker has not saved the next occurrence yet."""
-
-
 class RecordingRadioPlayback:
     def __init__(self, store, music, policy, now_fn, schedule_directions, dispatch_update=None, *,
                  operation=None, lock=None):
@@ -203,13 +199,6 @@ class RecordingRadioPlayback:
         details = self.store.radio_catalog.recording_details([row['identity_key'] for row in playlist['entries']])
         self.apply_reconciled(s, playlist, details)
 
-    def reconcile_if_needed(self, s):
-        playlist = self.store.playlists.device_playlist(s.local_id)
-        if playlist is None:
-            raise ValueError('Radio playlist no longer exists')
-        if [row['identity_key'] for row in playlist['entries']] != [track['key'] for track in s.tracks]:
-            self.reconcile(s)
-
     def _index(self, s, occurrence_id):
         playlist = self.store.playlists.device_playlist(s.local_id)
         if playlist is None:
@@ -245,26 +234,6 @@ class RecordingRadioPlayback:
             if len(s.heard) > 1:
                 s.transition += 1
         return index
-
-    def advance(self, s, occurrence_id, *, unplayed=False):
-        index = self._index(s, occurrence_id)
-        if unplayed:
-            track = s.tracks[index]
-            # Keep the saved occurrence for retry identity, but never infer a
-            # listen from crossing it. The existing checkpoint retains this.
-            if not any(heard['key'] == track['key'] for heard in s.heard):
-                track['unplayed'] = True
-        if index + 1 < len(s.tracks):
-            # Serving an entry does not rotate the playing slot. The shared
-            # queue owns that event after adopting its next occurrence.
-            return self.entries(s, position=index + 1, count=1)
-        if s.exhausted:
-            return []
-        # A continuation serves saved output; it never computes recommendations
-        # while holding the foreground operation lock. Keep this occurrence
-        # pending until the reader worker has saved its successor.
-        self.schedule_directions(s)
-        raise PlaylistPending('Radio successor is being prepared')
 
     def fill_forward(self, s, position):
         """Keep current plus two, using the ordinary picker one song at a time.
@@ -382,8 +351,9 @@ class RecordingRadioPlayback:
         target_pos = len(s.tracks) - 1
         if stream:
             from yt_playlist.core.action_errors import ActionInputError
-            blocked = getattr(s.candidates, 'blocked', ()) or ()
-            muted = getattr(s.candidates, 'muted', ()) or ()
+            ready = getattr(s.candidates, 'model_ready', True)
+            blocked = (getattr(s.candidates, 'blocked', ()) or ()) if ready else s.directions.blocked
+            muted = (getattr(s.candidates, 'muted', ()) or ()) if ready else ()
             target_len = max(0, s.position) + 3
             for extra in tracks[1:]:
                 if len(s.tracks) >= target_len:

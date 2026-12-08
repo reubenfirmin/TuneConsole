@@ -72,7 +72,7 @@ class PlayerEventsRepo(Repo):
                 'LEFT JOIN json_each(CASE WHEN e.kind=? THEN e.payload END) s '
                 "LEFT JOIN recordings r ON r.id=s.value->>'recording_id' "
                 'LEFT JOIN recordings target ON target.id=r.redirect_recording_id '
-                'WHERE e.kind IN (?,?) AND e.at BETWEEN ? AND ?' + where + ' ORDER BY e.at,e.id,s.key',
+                'WHERE e.kind IN (?,?) AND e.feedback_source IS NOT NULL AND e.at BETWEEN ? AND ?' + where + ' ORDER BY e.at,e.id,s.key',
                 (mood.PLAYER_EVENT, *_FEEDBACK_EVENTS, start, end, *args))
             events = {}
             for row in rows:
@@ -84,14 +84,16 @@ class PlayerEventsRepo(Repo):
     @lookup_read
     def recommendation_feedback_revision(self, through=float('inf')):
         with keyed_reads(self._store, 'player_events', _FEEDBACK_EVENTS):
-            return self.conn.execute('SELECT MAX(id) FROM player_events WHERE kind IN (?,?) AND at<=?',
-                                     (*_FEEDBACK_EVENTS, through)).fetchone()[0]
+            return self.conn.execute(
+                'SELECT MAX(id) FROM player_events WHERE kind IN (?,?) AND feedback_source IS NOT NULL AND at<=?',
+                (*_FEEDBACK_EVENTS, through)).fetchone()[0]
 
     @lookup_read
     def next_recommendation_feedback(self, after):
         with keyed_reads(self._store, 'player_events', _FEEDBACK_EVENTS):
-            return self.conn.execute('SELECT MIN(at) FROM player_events WHERE kind IN (?,?) AND at>?',
-                                     (*_FEEDBACK_EVENTS, after)).fetchone()[0]
+            return self.conn.execute(
+                'SELECT MIN(at) FROM player_events WHERE kind IN (?,?) AND feedback_source IS NOT NULL AND at>?',
+                (*_FEEDBACK_EVENTS, after)).fetchone()[0]
 
     @synchronized
     def record_steering(self, axis, source, direction, at, account, started_at, *, context=None):

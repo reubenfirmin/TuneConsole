@@ -554,7 +554,7 @@ class DiscoveryRepo(Repo):
             with self._lock:
                 dependencies = {(table, '') for table in self._store._snapshot_revisions.tables}
                 dependencies.add(('recommendation_generation_surfaces', 'group:selection'))
-                snapshot = stack.enter_context(self._store.read_snapshot(dependencies=dependencies))
+            snapshot = stack.enter_context(self._store.read_snapshot(dependencies=dependencies))
             yield snapshot
 
     @snapshot_read

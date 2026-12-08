@@ -1626,6 +1626,10 @@
     [
       299,
       "retire_legacy_modes_and_mood_events"
+    ],
+    [
+      300,
+      "retire_native_radio_sessions"
     ]
   ],
   "destination_statements": [

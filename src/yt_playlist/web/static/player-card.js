@@ -27,6 +27,25 @@ function mountNowPlayingDock() {
   }
 }
 
+function samePlaybackEntry(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.source !== b.source) return false;
+  if (a.occurrenceId && b.occurrenceId)
+    return a.occurrenceId === b.occurrenceId && a.playlistId === b.playlistId;
+  if (a.mixLaunchId && b.mixLaunchId)
+    return a.mixLaunchId === b.mixLaunchId &&
+      (a.recordingId && b.recordingId ? a.recordingId === b.recordingId
+        : a.videoId === b.videoId && a.mediaUrl === b.mediaUrl);
+  if (a.radioLaunchId && b.radioLaunchId)
+    return a.radioLaunchId === b.radioLaunchId && a.recordingId === b.recordingId;
+  if (a.albumId && b.albumId)
+    return a.albumId === b.albumId && a.recordingId === b.recordingId;
+  return Boolean(a.recordingId && b.recordingId
+    ? a.recordingId === b.recordingId && a.videoId === b.videoId && a.mediaUrl === b.mediaUrl
+    : a.videoId && a.videoId === b.videoId);
+}
+
 function playerStatus() {
   return {
     connected: false,
@@ -206,8 +225,10 @@ function playerStatus() {
       const previous = this.nowPlaying.likeStatus;
       const videoId = this.nowPlaying.video_id;
       const queued = window.playbackController?.state?.()?.entry;
+      const queuedRecording = queued?.actualRecordingId || queued?.recordingId;
       const entry = this.mixedEntry || (queued?.source === 'youtube' && queued.videoId === videoId &&
-        queued.recordingId && queued.recordingId === this.nowPlaying.recording_id ? queued : null);
+        queuedRecording && (queuedRecording === this.nowPlaying.recording_id ||
+          queued.recordingId === this.nowPlaying.recording_id) ? queued : null);
       const recordingId = entry?.recordingId || this.nowPlaying.recording_id;
       this.nowPlaying.likeStatus = desiredStatus || (previous === want ? 'INDIFFERENT' : want);
       const likeStatus = this.nowPlaying.likeStatus;
@@ -221,7 +242,8 @@ function playerStatus() {
                 this.nowPlaying.video_id === videoId))
               this.nowPlaying.likeStatus = window.tcRatings.current({recordingId, videoId}) || likeStatus;
             if (entry && advancing &&
-                (this.mixedEntry === entry || window.playbackController?.state?.()?.entry === entry) &&
+                (samePlaybackEntry(this.mixedEntry, entry) ||
+                  samePlaybackEntry(window.playbackController?.state?.()?.entry, entry)) &&
                 this.nowPlaying?.video_id === videoId)
               window.playbackController.command('next', entry.source === 'youtube' ? videoId : undefined);
             if (window.tvPlaybackControls?.active()) window.tvPlaybackControls.rated(videoId, likeStatus);

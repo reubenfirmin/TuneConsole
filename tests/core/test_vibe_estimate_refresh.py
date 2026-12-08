@@ -49,7 +49,8 @@ def test_normal_upgrade_queues_refresh_once_without_rewinding_work(tmp_path, mon
         assert added[0][:2] == (278, vibe_estimate_refresh.NAME)
         assert [(version, name) for version, name, _at in added] == [
             (change.version, change.name) for change in regular.CHANGES[277:]]
-        assert {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == before_tables
+        assert {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == (
+            before_tables - {'mood_events'})
 
         # Simulate worker progress before shutting down. Reopen must retain it.
         with conn.atomic():

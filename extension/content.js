@@ -216,15 +216,18 @@
           brandId: snapshot.brandId || "", brandKnown: true, ratingAdvance});
       } catch (e) {}
     }
+    // MAIN can accept this Skip while a saved queue refresh is still pending,
+    // including when Music's own 1-song queue has its Next button disabled.
+    if (!window.dispatchEvent(new CustomEvent('tc-next', {cancelable: true}))) {
+      return {ok: true};
+    }
     const control = document.querySelector("ytmusic-player-bar .next-button");
     const button = control && (control.querySelector("button") || control);
     if (!button || control.disabled || button.disabled ||
         control.getAttribute("aria-disabled") === "true" || button.getAttribute("aria-disabled") === "true") {
       return {ok: false, error: "The player has no next song available."};
     }
-    // MAIN can accept this Skip while a saved queue refresh is still pending.
-    // Otherwise the native Next button owns the transition.
-    if (window.dispatchEvent(new CustomEvent('tc-next', {cancelable: true}))) button.click();
+    button.click();
     return {ok: true};
   };
 

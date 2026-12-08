@@ -278,3 +278,79 @@ def test_album_occurrence_uses_the_explicit_local_source_kind(store, tmp_path):
         with pytest.raises(sqlite3.IntegrityError, match='source disagrees'):
             store.conn.execute("UPDATE album_occurrence_sources SET provider='youtube' WHERE occurrence_id=?",
                                (occurrence,))
+
+
+def test_publish_albums_reassociates_local_album_without_merging_shared_or_youtube_albums(store, tmp_path):
+    from yt_playlist.repos import album_tracklists
+
+    saved = snapshot(tmp_path)
+    store.tracks.publish_local_music(saved, 10)
+    local_key, prev_album = store.conn.execute(
+        "SELECT provider_id, album_id FROM album_provider_ids WHERE provider='local'").fetchone()
+    assert store.conn.execute(
+        "SELECT COUNT(*) FROM album_tracklists WHERE album_id=? AND provider='local' AND provider_id=?",
+        (prev_album, local_key)).fetchone()[0] == 1
+
+    # Case 1: prev_album also owns another local provider representation; moving local_key
+    # onto a matched YouTube album must move only local_key's tracklist without retiring prev_album.
+    extra_id = store.tracks.upsert_track('extra-vid', 'Extra', 'Artist', duration_s=180, available=True)
+    with store.conn:
+        store.conn.execute(
+            "INSERT INTO album_provider_ids(provider,provider_id,album_id,is_primary,equivalence_digest,verified_at) "
+            "VALUES ('local','other-local',?,0,'proof-1',10)",
+            (prev_album,))
+        extra_tl = album_tracklists.begin(store.conn, prev_album, 'other-local', provider='local', expected_count=1, fetched_at=10)
+        album_tracklists.occurrence(store.conn, extra_tl, entry_id=extra_id, position=0)
+        album_tracklists.finish(store.conn, extra_tl, complete=True)
+
+    local_entries = [row[0] for row in store.conn.execute(
+        "SELECT id FROM track_sources WHERE source_type='local' ORDER BY local_id")]
+    store.collection.add_saved_album({'browse': 'yt-album-1', 'title': 'Album', 'artist': 'Artist'})
+    yt_album_1 = store.collection.album_id('yt-album-1')
+    with store.conn:
+        yt_tl_1 = album_tracklists.begin(store.conn, yt_album_1, 'yt-album-1', provider='youtube',
+                                         expected_count=len(local_entries), fetched_at=10)
+        for pos, entry_id in enumerate(local_entries):
+            album_tracklists.occurrence(store.conn, yt_tl_1, entry_id=entry_id, position=pos)
+        album_tracklists.finish(store.conn, yt_tl_1, complete=True)
+
+    with store.conn:
+        local_sources.publish_albums(store.conn, saved, 11)
+    assert store.conn.execute(
+        "SELECT album_id FROM album_provider_ids WHERE provider='local' AND provider_id=?",
+        (local_key,)).fetchone()[0] == yt_album_1
+    assert store.conn.execute(
+        'SELECT canonical_album_id FROM albums WHERE id=?', (prev_album,)).fetchone()[0] is None
+    assert store.conn.execute(
+        "SELECT album_id FROM album_tracklists WHERE provider='local' AND provider_id=?",
+        (local_key,)).fetchone()[0] == yt_album_1
+    assert store.conn.execute(
+        "SELECT album_id FROM album_tracklists WHERE provider='local' AND provider_id='other-local'").fetchone()[0] == prev_album
+
+    # Case 2: local_key is already linked to yt_album_1 and now matches yt_album_2;
+    # re-associating local_key must not merge or retire yt_album_1.
+    store.collection.add_saved_album({'browse': 'yt-album-2', 'title': 'Album Alt', 'artist': 'Artist'})
+    yt_album_2 = store.collection.album_id('yt-album-2')
+    with store.conn:
+        yt_tl_2 = album_tracklists.begin(store.conn, yt_album_2, 'yt-album-2', provider='youtube',
+                                         expected_count=len(local_entries), fetched_at=12)
+        for pos, entry_id in enumerate(local_entries):
+            album_tracklists.occurrence(store.conn, yt_tl_2, entry_id=entry_id, position=pos)
+        album_tracklists.finish(store.conn, yt_tl_2, complete=True)
+    saved_alt = snapshot(tmp_path)
+    for row in saved_alt['files'].values():
+        row['album'] = 'Album Alt'
+    store.tracks.publish_local_music(saved_alt, 12)
+    assert store.conn.execute('SELECT canonical_album_id FROM albums WHERE id=?', (yt_album_1,)).fetchone()[0] is None
+    assert store.conn.execute(
+        "SELECT album_id FROM album_tracklists WHERE provider='youtube' AND provider_id='yt-album-1'").fetchone()[0] == yt_album_1
+
+    # Case 3: album_tracklists.merge self-heals a tracklist whose provider_id already points elsewhere.
+    with store.conn:
+        store.conn.execute(
+            "UPDATE album_provider_ids SET album_id=?,is_primary=0,equivalence_digest='proof-2',verified_at=13 "
+            "WHERE provider='local' AND provider_id='other-local'",
+            (yt_album_2,))
+        album_tracklists.merge(store.conn, yt_album_1, prev_album)
+    assert store.conn.execute(
+        "SELECT album_id FROM album_tracklists WHERE provider='local' AND provider_id='other-local'").fetchone()[0] == yt_album_2

@@ -231,7 +231,7 @@ class DeezerIAO(BaseIAO):
             if cached and self.monotonic() < cached[1]:
                 self._cache.move_to_end(key)
                 return deepcopy(cached[0])
-        with self._inflight.key(key):
+        with self._inflight.key(self.provider_name):
             with self._lock:
                 check_cancellable_work()
                 cached = self._cache.get(key)

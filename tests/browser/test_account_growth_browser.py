@@ -129,6 +129,8 @@ def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_ap
         expect(heading).to_be_in_viewport(ratio=0.5)
         expect(stories.locator(f'[data-story-subject="{companion}"]')).to_be_in_viewport(ratio=0.5)
     assert impression.value.status == 204
+    from tests.test_music_search import wait_for_projection
+    wait_for_projection(store.playback_feedback.pending, 0)
     views = store.rec_ledger.story_views()
     for seen in (subject, companion):
         assert views[seen]['views'] == before.get(seen, {}).get('views', 0) + 1
@@ -191,6 +193,8 @@ def test_visible_story_retries_a_failed_impression_without_scrolling(live_app, s
         page.clock.run_for(5000)
     assert heading.evaluate('tile => discoveryExposure.visible.has(tile)')
     assert sum(target_subject in attempt['subjects'] for attempt in attempts) >= 2
+    from tests.test_music_search import wait_for_projection
+    wait_for_projection(store.playback_feedback.pending, 0)
     assert store.rec_ledger.story_views()[target_subject]['views'] == 1
     sent = sum(target_subject in attempt['subjects'] for attempt in attempts)
     page.clock.run_for(35000)

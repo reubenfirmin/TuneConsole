@@ -161,7 +161,7 @@ def test_flat_home_inputs_and_completed_card_keep_stable_identity(monkeypatch):
     monkeypatch.setattr(group_learning.choice_bandit, 'parameters', lambda _store: {})
     monkeypatch.setattr(group_home.live_group_queries, 'adjacency_map',
                         lambda _conn: pytest.fail('Group inputs must not build graph relationships'))
-    monkeypatch.setattr(group_home.mode_surfaces, 'bundle_metadata',
+    monkeypatch.setattr(group_home.mode_rules, 'bundle_metadata',
                         lambda _store, **_kwargs: {'comfort_pool': 0})
     store = SimpleNamespace(conn=object(), recommendations=SimpleNamespace(
         head=lambda _surface: {'id': 7}))

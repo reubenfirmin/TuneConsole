@@ -48,14 +48,6 @@ class BridgeError(Exception):
         self.outcome = outcome
 
 
-class PreparedNavigation(dict):
-    """A navigation with a local durability step before it can be queued."""
-    def __init__(self, payload, prepare, cancelled):
-        super().__init__(payload)
-        self.prepare = prepare
-        self.cancelled = cancelled
-
-
 class BridgeReply(tuple):
     """Keep the two-value transport API; only Retry-After may cross from headers."""
     def __new__(cls, status, text, headers=None):
@@ -358,11 +350,6 @@ class Bridge:
                 if self._playlist_launch and self._playlist_launch[0] == intent:
                     self._playlist_launch = None
 
-    def hold_playlist_handoff(self, playlist, intent, timeout):
-        with self._lock:
-            if intent == self._playback_intent and self._send is not None:
-                self._playlist_handoff = (intent, playlist, time.monotonic() + timeout)
-
     def pending_playlists(self):
         with self._lock:
             launch, handoff, intent = self._playlist_launch, self._playlist_handoff, self._playback_intent
@@ -387,20 +374,7 @@ class Bridge:
                     intent = self._playback_intent
             if self._send is None:
                 raise BridgeError("no extension connected", outcome='not-dispatched')
-            if not isinstance(payload, PreparedNavigation):
-                self._queue_control(payload)
-                return True
-            connection = self._conn_id
-
-        # Storage can block. Leave the response pump and newer Play intents free.
-        if not payload.prepare():
-            return False
-        with self._lock:
-            if intent != self._playback_intent or payload.cancelled():
-                return False
-            if self._conn_id != connection:
-                raise BridgeError('extension connection changed', outcome='not-dispatched')
-            self._queue_control(dict(payload))
+            self._queue_control(payload)
             return True
 
     def _queue_control(self, payload):

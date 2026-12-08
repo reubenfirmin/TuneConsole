@@ -6,7 +6,6 @@ import pytest
 
 from yt_playlist.repos import metadata_runtime_files
 from yt_playlist.core.activity import WorkBudgetExceeded, WorkClosing
-from yt_playlist.core.db_reads import MAX_READERS
 from yt_playlist.composition.store import Store
 
 
@@ -148,13 +147,5 @@ def test_interrupted_reader_setup_closes_handle_and_releases_admission(
     assert len(opened) == 1
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         opened[0].execute('SELECT 1')
-    acquired = 0
-    try:
-        for _ in range(MAX_READERS):
-            assert store._analytics_readers.acquire(blocking=False)
-            acquired += 1
-    finally:
-        for _ in range(acquired):
-            store._analytics_readers.release()
     with store.read_view() as reader:
         assert reader.conn.execute('SELECT count(*) FROM accounts').fetchone()[0] == 0

@@ -115,7 +115,11 @@ def merge(conn, target, retired):
     old = conn.execute('SELECT current_tracklist_id FROM albums WHERE id=?',(retired,)).fetchone()[0]
     current = conn.execute('SELECT current_tracklist_id FROM albums WHERE id=?',(target,)).fetchone()[0]
     conn.execute('UPDATE albums SET current_tracklist_id=NULL WHERE id=?',(retired,))
-    conn.execute('UPDATE album_tracklists SET album_id=? WHERE album_id=?',(target,retired))
+    conn.execute(
+        'UPDATE album_tracklists SET album_id=('
+        'SELECT p.album_id FROM album_provider_ids p '
+        'WHERE p.provider=album_tracklists.provider AND p.provider_id=album_tracklists.provider_id'
+        ') WHERE album_id=?', (retired,))
     for row in conn.execute('SELECT * FROM album_item_observations WHERE album_id=?',(retired,)).fetchall():
         prior = conn.execute('SELECT id FROM album_item_observations WHERE album_id=? AND entry_id IS ? AND provider=?',
                              (target,row['entry_id'],row['provider'])).fetchone() if row['entry_id'] is not None else None
@@ -124,7 +128,8 @@ def merge(conn, target, retired):
             conn.execute('DELETE FROM album_item_observations WHERE id=?',(row['id'],))
         else:
             conn.execute('UPDATE album_item_observations SET album_id=? WHERE id=?',(target,row['id']))
-    if current is None and old is not None:
+    if current is None and old is not None and conn.execute(
+            'SELECT 1 FROM album_tracklists WHERE id=? AND album_id=?', (old, target)).fetchone():
         conn.execute('UPDATE albums SET current_tracklist_id=? WHERE id=?',(old,target))
 
 

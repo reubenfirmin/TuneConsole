@@ -7,7 +7,7 @@ import time
 
 from yt_playlist.core.activity import activity_for
 from yt_playlist.core.bridge import BridgeError
-from yt_playlist.core.worker_coordinator import Again
+from yt_playlist.core.worker_coordinator import Again, BACKGROUND, INTERACTIVE
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.youtube_music import YouTubeMusicUnavailable
 from yt_playlist.library.local_music import FOLDER_CHECK_SECONDS
@@ -42,6 +42,7 @@ class BackgroundJobs:
         self._rechecks = None
         self._playback = None
         self._playback_lock = RLock()
+        self._pending_seed_playlists = {}
         self._sent_queue = None
 
     def register(self, name, target, interval, *, delay=0):
@@ -144,9 +145,30 @@ class BackgroundJobs:
         playlist. Retaining the request lets that save bind its queue without
         examining native playback or sending another Play command.
         """
-        binding = self.remember(playlist_id, video_id, playback_id, intent)
-        if binding is not None and playlist_id is not None and not self._owns_active_on_air(playlist_id):
+        with self._playback_lock:
+            pending_playlist = self._pending_seed_playlists.pop((playback_id, video_id), None)
+            if playlist_id is None and pending_playlist is not None:
+                playlist_id = pending_playlist
+            binding = self.remember(playlist_id, video_id, playback_id, intent)
+        if binding is not None and binding.playlist_id is not None and not self._owns_active_on_air(binding.playlist_id):
             self._schedule_playback(binding)
+
+    def bind_seed_playlist(self, playback_id, playlist_id, video_id):
+        """Attach a newly saved Mix playlist to its seed playback regardless of arrival order."""
+        with self._playback_lock:
+            binding = self._playback
+            if (binding is not None and binding.playback_id == playback_id
+                    and binding.video_id == video_id
+                    and self.ctx.bridge.playback_intent_current(binding.intent)):
+                self._pending_seed_playlists.pop((playback_id, video_id), None)
+                updated = self.remember(playlist_id, video_id, playback_id, binding.intent)
+            else:
+                while len(self._pending_seed_playlists) >= 16:
+                    self._pending_seed_playlists.pop(next(iter(self._pending_seed_playlists)))
+                self._pending_seed_playlists[(playback_id, video_id)] = playlist_id
+                return
+        if updated is not None and not self._owns_active_on_air(playlist_id):
+            self._schedule_playback(updated)
 
     def remember(self, playlist_id, video_id, playback_id, intent):
         """Retain app request admission without dispatching or scheduling work."""
@@ -251,9 +273,24 @@ class BackgroundJobs:
                 ctx.logger.warning('Playback queue reconciliation deferred: playlist=%s', playlist_id, exc_info=True)
                 return Again(5) if current() else None
 
-        name = f'playback queue {playlist_id}'
-        ctx.work.coordinator.cancel(name)
-        ctx.work.schedule(name, retry)
+        fast_name = f'playback queue {playlist_id}'
+        create_name = f'playback queue create {playlist_id}'
+
+        def fast_turn():
+            if not current():
+                return
+            state = ctx.store.playlists.mirror_state(playlist_id)
+            if not state or not state['provider_playlist_id']:
+                # Creating a missing provider copy performs a YouTube HTTP write;
+                # keep that off INTERACTIVE, but use the parallel BACKGROUND
+                # slot so a long serial sync cannot starve playback.
+                ctx.work.schedule(create_name, retry, priority=BACKGROUND, parallel=True)
+                return
+            return retry()
+
+        ctx.work.coordinator.cancel(fast_name)
+        ctx.work.coordinator.cancel(create_name)
+        ctx.work.schedule(fast_name, fast_turn, priority=INTERACTIVE)
 
     def _delete(self):
         if self._deletions is None:

@@ -9,12 +9,6 @@ def queue(state):
 
 def project_queue(state, header, rows):
     state.update(identity=header['account_id'], episode_id=header['id'], phase=header['status'])
-    if not state.get('app_owned'):
-        # Old checkpoint rows are read only for the one-time preservation import.
-        # Their in-flight writes are never restored into the ordinary runtime.
-        from yt_playlist.core.migrations.radio_command_retirement import project_native_queue
-        project_native_queue(state, rows)
-        return
     tracks = []
     for row in rows:
         track = dict(state['tracks'][row['position']])

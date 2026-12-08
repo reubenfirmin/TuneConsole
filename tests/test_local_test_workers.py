@@ -203,20 +203,33 @@ def test_coordinator_records_live_progress_from_every_worker(mini_suite, with_co
 @pytest.fixture(autouse=True)
 def sqlite_temporary_storage(request):
     import sqlite3
+    import stat as stat_module
     from contextlib import closing
     directory = request.config._sqlite_test_storage
+    fd_dir = Path('/proc/self/fd')
+    before_inodes = set()
+    for descriptor in fd_dir.iterdir():
+        try:
+            info = descriptor.stat()
+        except OSError:
+            continue
+        if stat_module.S_ISREG(info.st_mode):
+            before_inodes.add((info.st_dev, info.st_ino))
     with closing(sqlite3.connect('')) as connection:
         connection.execute('PRAGMA cache_size=-16')
         connection.execute('CREATE TABLE probe(value BLOB)')
         connection.executemany('INSERT INTO probe VALUES (zeroblob(65536))', [()] * 8)
         connection.commit()
         files = []
-        for descriptor in Path('/proc/self/fd').iterdir():
+        for descriptor in fd_dir.iterdir():
             try:
                 target = str(descriptor.readlink())
-            except FileNotFoundError:
+                info = descriptor.stat()
+            except OSError:
                 continue
-            if 'etilqs_' in target:
+            if (stat_module.S_ISREG(info.st_mode)
+                    and (info.st_dev, info.st_ino) not in before_inodes
+                    and ('etilqs_' in target or target.endswith(' (deleted)'))):
                 files.append(target.removesuffix(' (deleted)'))
         assert files and all(Path(path).is_relative_to(directory) for path in files), files
         usage = os.statvfs(directory)

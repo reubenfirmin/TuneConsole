@@ -42,16 +42,11 @@ def _read(reader, calls):
 
 
 def _assert_released(store):
-    acquired = []
-    try:
-        for _ in range(db_reads.MAX_READERS):
-            assert store._analytics_readers.acquire(blocking=False)
-            acquired.append(True)
-        assert not store._analytics_readers.acquire(blocking=False)
-    finally:
-        for _ in acquired:
-            store._analytics_readers.release()
-    assert not store._reader_diagnostics.owners
+    for _ in range(db_reads.MAX_BACKGROUND_READERS):
+        assert store._background_readers.acquire(blocking=False)
+    assert not store._background_readers.acquire(blocking=False)
+    for _ in range(db_reads.MAX_BACKGROUND_READERS):
+        store._background_readers.release()
 
 
 @pytest.mark.parametrize('pinned', [False, True])

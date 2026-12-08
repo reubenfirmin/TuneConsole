@@ -97,7 +97,7 @@ def test_flat_upgrade_keeps_leaf_identity_and_ungrouped_library_gaps(monkeypatch
     assert transient.facets_for(reader, ['one', 'gap'], include_groups=True) == {
         'group:leaf': ['one']}
     recurring_reader = SimpleNamespace(conn=conn,
-        modes=SimpleNamespace(years_for=lambda _keys: {'one': 1984}),
+        rec_query=SimpleNamespace(years_for=lambda _keys: {'one': 1984}),
         genres=SimpleNamespace(feature_axes=lambda _labels: {}))
     facets = recurring_choice_composition._mix_facets(recurring_reader, {
         'contexts': {'hour=8': {'effects': {'era:1980': 1.}, 'aliases': {}}}})
@@ -155,6 +155,9 @@ def test_flat_upgrade_keeps_leaf_identity_and_ungrouped_library_gaps(monkeypatch
                         'SELECT id recording_id,identity_key FROM recordings WHERE id<>4')
     conn.execute('''CREATE TABLE recommendation_candidates(pool_id INTEGER,recording_id INTEGER,
         rank INTEGER,score REAL,intensity_band INTEGER,genre_key TEXT)''')
+    conn.execute('''CREATE INDEX ix_recommendation_radio_band
+        ON recommendation_candidates(pool_id,intensity_band,genre_key,rank)
+        WHERE intensity_band IS NOT NULL''')
     conn.executemany('INSERT INTO recommendation_candidates VALUES(?,?,?,?,?,?)',
                      [(7, 4, 0, .99, 12, 'house'), (7, 3, 1, .8, 12, 'house'),
                       (7, 1, 2, .7, 12, 'house')])

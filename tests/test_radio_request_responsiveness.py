@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from tests.test_radio_start_overlap import poc, radio_schema
 from tests.store_fixture_support import without_query_timing
 from yt_playlist.core.activity import Activity, check_stopping
-from yt_playlist.core.db_reads import MAX_READERS
+from yt_playlist.core.db_reads import MAX_BACKGROUND_READERS
 from yt_playlist.rec import account_growth, growth_access
 from yt_playlist.composition import vibes_access_composition
 from yt_playlist.web.context import Ctx
@@ -81,16 +81,11 @@ def test_radio_direction_projection_does_not_block_unrelated_requests(file_backe
         return {'ok': True}
 
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
-        with ExitStack() as held_readers:
-            for _ in range(MAX_READERS):
-                assert store._analytics_readers.acquire(blocking=False)
-                held_readers.callback(store._analytics_readers.release)
-            pending = pool.submit(client.post, f'/radio/{route}', json=body)
-            assert entered.wait(5), 'Radio did not attempt reader admission'
-            response = pool.submit(client.get, '/unrelated').result(timeout=5)
-            assert response.status_code == 200 and response.json() == {'ok': True}
-            assert not pending.done()
+        pending = pool.submit(client.post, f'/radio/{route}', json=body)
+        unrelated = pool.submit(client.get, '/unrelated').result(timeout=5)
+        assert unrelated.status_code == 200 and unrelated.json() == {'ok': True}
         response = pending.result(timeout=5)
+    assert entered.is_set()
 
     assert response.status_code == 200
     assert response.json() == {'ok': True, 'directions': [{'id': 'direction', 'tracks': [{
@@ -110,7 +105,7 @@ def test_radio_status_projects_directions_while_background_readers_are_occupied(
 
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
         with background_reads(), ExitStack() as readers:
-            for _ in range(MAX_READERS - 1):
+            for _ in range(MAX_BACKGROUND_READERS):
                 readers.enter_context(store.read_view())
             response = pool.submit(client.get, '/radio/status').result(timeout=3)
 
@@ -152,7 +147,7 @@ def test_audio_restore_and_radio_starter_ignore_occupied_background_readers(file
 
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
         with background_reads(), ExitStack() as readers:
-            for _ in range(MAX_READERS - 1):
+            for _ in range(MAX_BACKGROUND_READERS):
                 readers.enter_context(store.read_view())
             pending = pool.submit(client.get, '/audio-vibes/runs/' + run_id)
             assert restoring.wait(3)

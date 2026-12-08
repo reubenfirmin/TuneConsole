@@ -244,8 +244,6 @@ def test_native_repeat_is_identified_by_its_confirmed_occurrence_through_status(
         assert client.get('/bridge/status').json()['now_playing'].get('queue_entry') is None
         # The same document and video at index one identifies the second play.
         bridge.now_playing['queue_item'] = {'index': 1}
-        assert store.playlists.native_playback_occurrence(started['local_id'],
-            context['provider_id'], 'repeated-native', index=1, account_id=account) == repeated['id']
         observed = client.get('/bridge/status').json()['now_playing']
         assert observed.get('queue_entry', {}).get('occurrenceId') == repeated['id'], {
             'native_index': observed['queue_item']['index'], 'video': observed['video_id'],

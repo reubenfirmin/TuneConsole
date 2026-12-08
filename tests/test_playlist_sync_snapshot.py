@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 
 from tests.conftest import FakeClient, _track
+from tests.playlist_support import replace_videos
 from yt_playlist.library import executor, playlist_positions, ratings
 from tests import sync_support as sync
 from yt_playlist.controllers import library_synchronization as acquisition
@@ -230,9 +231,8 @@ def test_complete_read_cannot_replace_a_newer_confirmed_edit(store, cached, monk
         elif edit == 'rename':
             executor.rename_playlist(store, before.id, 'Renamed', client, 210)
         elif edit == 'radio':
-            store.playlists.publish_confirmed_tracks(before.id, 'Radio', [
-                {'video_id': v, 'title': v.upper(), 'artist': 'Artist'} for v in ('b', 'a', 'c', 'd')],
-                210, expected_prefix=['b', 'a', 'c'])
+            replace_videos(store, before.id, [
+                {'video_id': v, 'title': v.upper(), 'artist': 'Artist'} for v in ('b', 'a', 'c', 'd')])
         elif edit in ('delete', 'recreate'):
             store.playlists.remove_playlist(before.id)
             if edit == 'recreate':

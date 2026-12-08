@@ -185,7 +185,16 @@ def publish_albums(conn, snapshot, now, *, only_keys=None):
             local_keys_by_album.get(prev_album, set()).discard(key)
             local_by_key[key] = album_id
             local_keys_by_album.setdefault(album_id, set()).add(key)
-            if candidate is not None:
+            conn.execute(
+                "UPDATE albums SET current_tracklist_id=NULL WHERE id=? AND current_tracklist_id IN ("
+                "SELECT id FROM album_tracklists WHERE album_id=? AND provider='local' AND provider_id=?)",
+                (prev_album, prev_album, key))
+            conn.execute(
+                "UPDATE album_tracklists SET album_id=? WHERE album_id=? AND provider='local' AND provider_id=?",
+                (album_id, prev_album, key))
+            if (candidate is not None and prev_album not in youtube_albums
+                    and conn.execute('SELECT 1 FROM album_provider_ids WHERE album_id=? LIMIT 1',
+                                     (prev_album,)).fetchone() is None):
                 retired = prev_album
                 album_memberships.merge(conn, album_id, retired)
                 album_tracklists.merge(conn, album_id, retired)

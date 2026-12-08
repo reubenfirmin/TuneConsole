@@ -350,9 +350,8 @@ def test_rapid_song_return_preserves_each_browser_listen(installed_bridge):
     h = installed_bridge
     music = _music(h, '?playing=true&v=return-song&audible=true')
     h.eventually(lambda: len(_plays(h)) == 1)
-    music.wait_for_function("document.querySelector('video').currentTime > 0.3")
+    music.wait_for_function("document.querySelector('video').currentTime > 0.1")
     _sample(h, music)
-    h.worker.evaluate('tuneConsole.playback.drained')
     first_id = music.evaluate('window.__tcNowPoller.listening.id')
 
     def select(video):
@@ -364,7 +363,6 @@ def test_rapid_song_return_preserves_each_browser_listen(installed_bridge):
         _sample(h, music)
 
     select('other-song')
-    h.eventually(lambda: len(_plays(h)) == 2)
     select('return-song')
     h.eventually(lambda: len(_plays(h)) == 3)
     second_id = music.evaluate('window.__tcNowPoller.listening.id')

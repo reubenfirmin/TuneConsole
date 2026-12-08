@@ -67,6 +67,7 @@ def test_artists_read_deadline_defers_without_background_error(store, monkeypatc
             def forbidden():
                 pytest.fail('Recovery template tried another database-backed helper')
             for helper in ('storage_maintenance_status', 'initial_setup_pending',
+                           'early_adopter_notice', 'player_tour_dismissed',
                            'has_multiple_identities'):
                 patch.setitem(app.state.ctx.templates.env.globals, helper, forbidden)
             # These read environment settings or model files, not the database.

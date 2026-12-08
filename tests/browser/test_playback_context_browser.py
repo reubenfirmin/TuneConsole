@@ -28,9 +28,10 @@ def _launch_mix(page, store, provider):
     playlist = int(saved.value.json()['playlist_url'].rsplit('/', 1)[1])
     remote = _published_queue(page, store, playlist, provider)
     _await_playback(page, remote)
+    page.evaluate('window.playbackStatus.refresh()')
     page.wait_for_function('''video => {
       const state = window.playbackController.state();
-      return state?.entry.videoId === video && !state.starting && !state.paused;
+      return state?.entry.videoId === video && !state.starting && !state.paused && state.entry.nativeOccurrence === true;
     }''', arg=selected[0])
     return playlist, remote, selected
 

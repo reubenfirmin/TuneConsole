@@ -215,14 +215,6 @@ def test_occurrence_context_uses_the_mirror_index_without_replacing_local_only_s
     assert context(playlist, local['id'], 'one') is None
     assert context(playlist, first['id'], 'two') is None
     assert context(playlist + 100, first['id'], 'one') is None
-    native = store.playlists.native_playback_occurrence
-    assert native(playlist, 'PL_MIRROR_1', 'two') == second['id']
-    assert native(playlist, 'PL_MIRROR_1', 'one') is None  # Repeated source needs its native index.
-    assert native(playlist, 'PL_MIRROR_1', 'one', index=0) == first['id']
-    assert native(playlist, 'PL_MIRROR_1', 'one', index=2) == repeated['id']
-    # The unique observed video identifies its occurrence despite a lagging slot.
-    assert native(playlist, 'PL_MIRROR_1', 'two', index=0) == second['id']
-    assert native(playlist, 'another-playlist', 'two', index=1) is None
     assert store.playlists.device_playlist(playlist) == saved
 
     store.playlists.edit_device_playlist(playlist, saved['content_hash'], 'append',
@@ -232,10 +224,6 @@ def test_occurrence_context_uses_the_mirror_index_without_replacing_local_only_s
         'provider_id': 'PL_MIRROR_1', 'index': 0}
     appended = store.playlists.device_playlist(playlist)['entries'][-1]
     assert context(playlist, appended['id'], 'three', allow_pending_append=True) is None
-    assert native(playlist, 'PL_MIRROR_1', 'two', index=1) == second['id']
-    # Actual output can identify a saved append before provider readback.
-    assert native(playlist, 'PL_MIRROR_1', 'three', index=3) == appended['id']
-    assert native(playlist, 'PL_MIRROR_1', 'not-saved', index=3) is None
     assert settle_mirror(store.playlists, playlist, {account: client}) == 'confirmed'
     assert context(playlist, repeated['id'], 'one')['index'] == 2
     state = store.playlists.repository.mirror_state(playlist)
@@ -244,7 +232,6 @@ def test_occurrence_context_uses_the_mirror_index_without_replacing_local_only_s
     assert context(playlist, first['id'], 'one') is None
     assert context(playlist, first['id'], 'one', allow_pending_append=True) is None
     # A mirror conflict blocks dispatch, not independent playback evidence.
-    assert native(playlist, 'PL_MIRROR_1', 'two', index=1) == second['id']
 
 
 def test_pending_append_context_cannot_keep_a_removed_or_replaced_mirror_sequence(store):

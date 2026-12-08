@@ -16,7 +16,7 @@ def test_growth_route_preserves_completion_and_retirement_age(store, age_days):
     completed_at = now - age_days * 86400
     store.onboarding_progress.record(completed_at, usable=MAIN_PATH)
     clock = {'now': now}
-    ctx = SimpleNamespace(store=store, now_fn=lambda: clock['now'])
+    ctx = SimpleNamespace(store=store, now_fn=lambda: clock['now'], auth_expired={})
     app = FastAPI()
     app.include_router(home_growth.build(ctx))
     before = store.onboarding_progress.path.read_bytes()

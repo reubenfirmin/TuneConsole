@@ -270,9 +270,11 @@ def test_status_reuses_each_admitted_reader_for_radio_checkpoint(file_backed_sto
     ctx.radio = PlaylistRadio(ctx)
     assert ctx.radio.session is None
     state = ctx.radio.state
-    admitted = threading.Barrier(db_reads.MAX_READERS, timeout=5)
+    concurrent = 4
+    admitted = threading.Barrier(concurrent, timeout=5)
 
     def concurrent_state(*, reader=None):
+        assert reader is not None
         admitted.wait()
         return state(reader=reader)
 
@@ -280,8 +282,8 @@ def test_status_reuses_each_admitted_reader_for_radio_checkpoint(file_backed_sto
     monkeypatch.setattr(db_reads, 'READ_SECONDS', 1.5)
     app = FastAPI()
     app.include_router(build_bridge_route(ctx))
-    with TestClient(app) as client, ThreadPoolExecutor(max_workers=db_reads.MAX_READERS) as pool:
-        calls = [pool.submit(client.get, '/bridge/status') for _ in range(db_reads.MAX_READERS)]
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=concurrent) as pool:
+        calls = [pool.submit(client.get, '/bridge/status') for _ in range(concurrent)]
         responses = [call.result(timeout=5) for call in calls]
     assert all(response.status_code == 200 and response.json()['radio'] is False for response in responses)
 
@@ -1123,7 +1125,8 @@ def test_rate_uses_library_api_for_exact_target_without_blocking_socket(store, m
             assert result["ok"] and result["status"] == status
             assert remote_other.rated == []
             assert store.tracks.item_rating(main, "A")["status"] == status
-            _wait_for(lambda: bool(list(store.choice_capture.file.rows(kind="recording_rating"))))
+            _wait_for(lambda: any(row.get("projected")
+                                  for row in store.choice_capture.file.rows(kind="recording_rating")))
             pending, = store.choice_capture.file.rows(kind="recording_rating")
             assert pending["account_id"] == main
             assert pending["body"]["data"]["videos"] == ["A"]

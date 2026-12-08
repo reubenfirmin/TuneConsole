@@ -39,12 +39,12 @@ class RecommendationImpressions:
 
     def maintain(self, now, *, before):
         cutoff = now - served_facts.RETAIN_SECONDS
-        expired = self.repository.expire_diagnostics(cutoff, limit=RETENTION_BATCH_SIZE)
-        self.repository._prune_impression_batch(before)
-        self.repository._prune_response_batch(before)
         with self.files.collector() as admitted:
             if not admitted:
                 return
+            expired = self.repository.expire_diagnostics(cutoff, limit=RETENTION_BATCH_SIZE)
+            self.repository._prune_impression_batch(before)
+            self.repository._prune_response_batch(before)
             if expired:
                 self.files.delete_many(expired)
             candidates = self.files.orphan_candidates(cutoff, limit=RETENTION_BATCH_SIZE)

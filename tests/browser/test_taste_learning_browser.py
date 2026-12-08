@@ -377,7 +377,7 @@ def test_other_learning_shows_real_sources_and_dated_saved_changes(live_app, sto
     page.locator(".learning-other").screenshot(path=str(tmp_path / f"other-learning-{width}.png"), animations="disabled")
     changes.screenshot(path=str(tmp_path / f"saved-changes-{width}.png"), animations="disabled")
     page.screenshot(path=str(Path(request.config.getoption('output')) / 'other-learning-page.png'), full_page=True)
-    choices.get_by_role("link", name="See mix choices").click()
+    page.locator(".learning-card--choices").get_by_role("link", name="See mix choices").click()
     expect(page.get_by_role("tab", name="Listening choices", exact=True)).to_have_attribute("aria-selected", "true")
     assert errors == []
 

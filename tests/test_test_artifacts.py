@@ -265,19 +265,33 @@ def test_storage(tmp_path, tmp_path_factory, request):
             # A small cache forces real SQLite VFS temporary I/O. An
             # environment-only session fixture passes the assertions above
             # while SQLite still opens these deleted files on /tmp.
+            import stat as stat_module
+            fd_dir = Path('/proc/self/fd')
+            before_inodes = set()
+            if fd_dir.is_dir():
+                for descriptor in fd_dir.iterdir():
+                    try:
+                        info = descriptor.stat()
+                    except OSError:
+                        continue
+                    if stat_module.S_ISREG(info.st_mode):
+                        before_inodes.add((info.st_dev, info.st_ino))
             with closing(sqlite3.connect('')) as temporary:
                 temporary.execute('PRAGMA cache_size=-16')
                 temporary.execute('CREATE TABLE probe(value BLOB)')
                 temporary.executemany('INSERT INTO probe VALUES (zeroblob(65536))', [()] * 8)
                 temporary.commit()
-                if Path('/proc/self/fd').is_dir():
+                if fd_dir.is_dir():
                     files = []
-                    for descriptor in Path('/proc/self/fd').iterdir():
+                    for descriptor in fd_dir.iterdir():
                         try:
                             target = str(descriptor.readlink())
-                        except FileNotFoundError:
+                            info = descriptor.stat()
+                        except OSError:
                             continue
-                        if 'etilqs_' in target:
+                        if (stat_module.S_ISREG(info.st_mode)
+                                and (info.st_dev, info.st_ino) not in before_inodes
+                                and ('etilqs_' in target or target.endswith(' (deleted)'))):
                             files.append(target.removesuffix(' (deleted)'))
                     assert files, 'SQLite temporary database never reached disk'
                     assert all(Path(path).is_relative_to(sqlite_directory) for path in files), files

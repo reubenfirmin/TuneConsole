@@ -54,6 +54,19 @@ function generationRememberReturn(context, focus = false) {
   return context;
 }
 
+function generationAdoptRecord(node, key, context, uncertain = false) {
+  const existing = generationWindows.get(node.id);
+  if (existing && existing.key === key && (!context.launchId || existing.context.launchId === context.launchId)) {
+    existing.node = node;
+    if (uncertain) existing.uncertain = true;
+    return existing;
+  }
+  if (existing) clearTimeout(existing.receiptTimer);
+  const record = {node, key, context, token: crypto.randomUUID(), sent: true, ...(uncertain ? {uncertain: true} : {})};
+  generationWindows.set(node.id, record);
+  return record;
+}
+
 function genReturnToMix(id, context = null, focus = true) {
   if (context && !generationHasTracks(context)) return false;
   if (context && focus) context = generationRememberReturn(context, true);
@@ -86,8 +99,7 @@ function genReturnToMix(id, context = null, focus = true) {
       const key = generationKey(node);
       try { sessionStorage.setItem(key, 'uncertain'); } catch (_) {}
       generationRestoredCards.set(node, context);
-      const record = {node, key, context, token: crypto.randomUUID(), sent: true, uncertain: true};
-      generationWindows.set(node.id, record);
+      const record = generationAdoptRecord(node, key, context, true);
       if (!context.launchId) generationRecover(record);
       else generationFailure(record);
       if (focus) node.scrollIntoView({block: 'center', behavior: 'smooth'});
@@ -139,8 +151,7 @@ function genReturnToMix(id, context = null, focus = true) {
     node.querySelectorAll('.gen-refresh').forEach(button => { button.disabled = true; });
     // These are the attempted choices, not a newly sampled preview. Keep its
     // existing unresolved-create guard and provide direct song playback.
-    const record = {node, key: generationKey(node), context, token: crypto.randomUUID(), sent: true, uncertain: true};
-    generationWindows.set(node.id, record);
+    const record = generationAdoptRecord(node, generationKey(node), context, true);
     if (!context.launchId) generationRecover(record);
     else generationFailure(record);
     generationRestoredCards.set(node, context);
@@ -285,23 +296,20 @@ function generationRestoreUnresolved() {
     try { unresolved = generationUnresolved(node, key); } catch (_) {}
     if (!unresolved) return;
     const existing = generationWindows.get(node.id);
-    if (existing?.node === node && existing.key === key && node.dataset.generationPending && !existing.uncertain) return;
+    if (existing?.node === node && existing.key === key && (existing.uncertain || node.dataset.generationPending)) return;
     let context = generationContext(node);
     try {
       const retained = generationRetainedReturn(node);
       if (retained && generationSelectionKey(retained.id, retained.tracks) === key) context = retained;
     } catch (_) {}
-    const record = existing?.key === key ? existing : {
-      key, context, token: crypto.randomUUID(), sent: true
-    };
-    record.node = node;
-    generationWindows.set(node.id, record);
+    const record = generationAdoptRecord(node, key, context);
     // A marker with no launch has no server save to look up: it is stale.
     if (!record.context.launchId) { generationRecover(record); return; }
     generationFailure(record);
   });
 }
 document.addEventListener('DOMContentLoaded', generationRestoreUnresolved);
+document.addEventListener('htmx:afterSwap', generationRestoreUnresolved);
 document.addEventListener('htmx:afterSettle', generationRestoreUnresolved);
 
 function generationSettled(node) {
@@ -345,7 +353,7 @@ function generationFailure(record) {
       button.disabled = true;
     });
     if (record.context.launchId) {
-      if (!record.checkedReceipt) generationCheckReceipt(record);
+      if (!record.checkedReceipt && !record.receiptTimer) generationCheckReceipt(record);
       return;
     }
     generationRecover(record);
@@ -355,6 +363,8 @@ function generationFailure(record) {
 // Clear every unresolved-save marker for a card whose save never reached the
 // server, and make its controls usable again.
 function generationRecover(record) {
+  clearTimeout(record.receiptTimer);
+  record.receiptTimer = null;
   const node = record.node;
   genComplete(record.token);
   generationClearNodeStorage(node);
@@ -364,7 +374,9 @@ function generationRecover(record) {
 }
 
 async function generationCheckReceipt(record) {
-  if (record.checkingReceipt || !generationOwnsCard(record)) return;
+  clearTimeout(record.receiptTimer);
+  record.receiptTimer = null;
+  if (record.checkingReceipt || !generationOwnsCard(record) || generationWindows.get(record.node.id) !== record) return;
   record.checkedReceipt = record.checkingReceipt = true;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
@@ -415,7 +427,11 @@ async function generationCheckReceipt(record) {
       record.reconcileErrors = (record.reconcileErrors || 0) + 1;
       if (record.reconcileErrors < 3) {
         record.checkedReceipt = false;
-        setTimeout(() => generationCheckReceipt(record), 1000 * record.reconcileErrors);
+        clearTimeout(record.receiptTimer);
+        record.receiptTimer = setTimeout(() => {
+          record.receiptTimer = null;
+          generationCheckReceipt(record);
+        }, 1000 * record.reconcileErrors);
       } else {
         // Never trap the Mix Tape play button disabled indefinitely when
         // receipt reconciliation cannot reach the server.
@@ -423,9 +439,14 @@ async function generationCheckReceipt(record) {
       }
       return;
     }
-    if (record.waitingSave && generationOwnsCard(record)) {
-      if (Date.now() < record.saveDeadline) setTimeout(() => generationCheckReceipt(record), 700);
-      else {
+    if (record.waitingSave && generationOwnsCard(record) && generationWindows.get(record.node.id) === record) {
+      if (Date.now() < record.saveDeadline) {
+        clearTimeout(record.receiptTimer);
+        record.receiptTimer = setTimeout(() => {
+          record.receiptTimer = null;
+          generationCheckReceipt(record);
+        }, 700);
+      } else {
         const destination = record.context.playlist_url;
         generationRecover(record);
         if (destination) window.location.assign(destination);
@@ -637,6 +658,8 @@ function genComplete(token, uncertain = false) {
   const record = Array.from(generationWindows.values()).find(item => item.token === token);
   if (record) {
     clearTimeout(record.timer);
+    clearTimeout(record.receiptTimer);
+    record.receiptTimer = null;
     generationCloseWindow(record);
     generationSettled(record.node);
     if (uncertain) {

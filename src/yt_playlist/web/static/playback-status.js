@@ -2,7 +2,7 @@
 // read the cached snapshot when they mount after the first response or an HTMX replacement.
 (function () {
   if (window.playbackStatus) return;
-  let timer = null, inFlight = null, progressTimer = null, expiry = null, sample = null, bridgeSnapshot = null;
+  let timer = null, inFlight = null, queued = null, progressTimer = null, expiry = null, sample = null, bridgeSnapshot = null;
   const clock = () => window.performance?.now() ?? Date.now();
   const number = value => typeof value === 'number' && Number.isFinite(value);
 
@@ -81,8 +81,7 @@
     startProgressTimer();
   }
 
-  function refresh() {
-    if (inFlight) return inFlight.promise;
+  function fetchStatus() {
     const request = {controller: new AbortController(), promise: null, startedAt: clock(),
       ratingVersion: window.tcRatings?.version() ?? 0};
     const deadline = setTimeout(() => request.controller.abort(), 7000);
@@ -112,9 +111,23 @@
     return request.promise;
   }
 
+  function refresh() {
+    if (!inFlight) return fetchStatus();
+    if (!queued) {
+      const pending = inFlight.promise.then(() => {
+        if (queued !== pending) return;
+        queued = null;
+        return fetchStatus();
+      });
+      queued = pending;
+    }
+    return queued;
+  }
+
   function pollTick() {
+    if (inFlight) return;
     if (document.hidden && (!sample || sample.paused) && !window.tvPlaybackControls?.active()) return;
-    refresh();
+    fetchStatus();
   }
 
   function start() {
@@ -128,6 +141,7 @@
     timer = null;
     const request = inFlight;
     inFlight = null;
+    queued = null;
     request?.controller.abort();
     stopProgressTimer();
     if (expiry !== null) clearTimeout(expiry);

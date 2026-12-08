@@ -12,8 +12,7 @@ def _pristine_current_schema(_pristine_empty_schema):
     return _pristine_empty_schema
 
 
-def test_read_views_read_current_inputs_and_release_admission(store):
-    from yt_playlist.core.db_reads import MAX_READERS
+def test_read_views_read_current_inputs(store):
     store.settings.set_setting('tracked-input', 'old')
     calls = []
     def read(reader):
@@ -33,11 +32,6 @@ def test_read_views_read_current_inputs_and_release_admission(store):
             assert read(reader) == ['new']
             raise ValueError('stop')
     assert len(calls) == 3
-    for _ in range(MAX_READERS):
-        assert store._analytics_readers.acquire(blocking=False)
-    assert not store._analytics_readers.acquire(blocking=False)
-    for _ in range(MAX_READERS):
-        store._analytics_readers.release()
 
 
 @pytest.mark.parametrize('function', ['json_each', 'json_tree'])

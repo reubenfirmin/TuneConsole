@@ -227,11 +227,6 @@ def test_discovery_retries_an_actual_sql_deadline_without_an_exception_trace(
     assert not any(record.exc_info for record in caplog.records)
     with pytest.raises(sqlite3.ProgrammingError, match='closed'):
         connections[0].execute('SELECT 1')
-    # A failed private read must release every reader slot for the next pass.
-    for _ in range(4):
-        assert store._analytics_readers.acquire(blocking=False)
-    for _ in range(4):
-        store._analytics_readers.release()
     worker.shutdown()
 
 

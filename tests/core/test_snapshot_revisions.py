@@ -6,7 +6,7 @@ import weakref
 
 import pytest
 
-from yt_playlist.repos import catalog_writes as catalog
+from yt_playlist.repos import catalog_writes as catalog, track_sources
 from yt_playlist.core.db_revisions import Revisions, column_group_reads
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.repos.base import GENERATED_GROUP
@@ -94,7 +94,9 @@ def test_vibe_selection_publishes_across_an_on_air_queue_replacement(database):
         assert reader.rec_model.repository.genre_rows([key]) == [(key, 'House')]
         assert reader.rec_candidates.comfort_candidates(1000, keys=[key]) == []
         snapshot.release_reader()
-        playlists.publish_confirmed(radio, 'On Air', ['second'], 'second', [second], 2, empty_digest='')
+        playlists.set_playlist_tracks(radio, [second])
+        with store.conn:
+            track_sources.save_to_library(store.conn, [second], 2)
         assert snapshot.publish(lambda: None)
         playlists.set_liked_membership(likes, 'second', True)
         assert not snapshot.is_current()
@@ -104,7 +106,9 @@ def test_vibe_selection_publishes_across_an_on_air_queue_replacement(database):
         favorites = snapshot.store.rec_candidates.comfort_candidates(1000, keys=[key])
         assert [row['key'] for row in favorites] == [key]
         snapshot.release_reader()
-        playlists.publish_confirmed(radio, 'On Air', ['unsaved'], 'unsaved', [unsaved], 3, empty_digest='')
+        playlists.set_playlist_tracks(radio, [unsaved])
+        with store.conn:
+            track_sources.save_to_library(store.conn, [unsaved], 3)
         assert not snapshot.is_current()
 
 

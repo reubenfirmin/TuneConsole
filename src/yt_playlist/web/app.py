@@ -19,7 +19,7 @@ from starlette.requests import ClientDisconnect
 from yt_playlist.web.fao_static import APP_SHELL_SCRIPTS, HOME_SHELL_SCRIPTS, STATIC_BUNDLES, ManagedStaticFiles
 from yt_playlist.web.app_shutdown import drain_application
 from yt_playlist.core import fao
-from yt_playlist.core.db_reads import MAX_READERS
+from yt_playlist.core.db_reads import MAX_BACKGROUND_READERS
 from fastapi.templating import Jinja2Templates
 
 from yt_playlist.web.icons import arrow_icon
@@ -196,9 +196,9 @@ def create_app(store, client_provider, *, now_fn=time.time,
     @asynccontextmanager
     async def lifespan(app):
         logging.getLogger(__name__).info(
-            'Foreground read scheduling enabled: total_readers=%d background_max=%d '
+            'Foreground reads unbounded: background_max=%d '
             'radio_planning=detached live_radio_reader=checkpoint-only radio_rejoin=checkpoint',
-            MAX_READERS, MAX_READERS - 1)
+            MAX_BACKGROUND_READERS)
         ctx.work.open()
         stop.clear()
         ctx.work.coordinator.start()

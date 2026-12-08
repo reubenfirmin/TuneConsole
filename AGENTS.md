@@ -431,6 +431,22 @@ agents hand their work to the reviewer for independent acceptance.
 
 - Review correctness, design, regressions, resource usage, and relevant edge
   cases. Trace the complete relevant workflow across component boundaries.
+- Do not limit review to reading the diff and re-running the author's listed
+  tests. Perform an adversarial user-surface audit on every ticket, across all
+  features (not just playback): enumerate every user-facing control and
+  adjacent state transition touched or implied by the change — paused/idle vs
+  active, empty/partial/error/recovery states, cold reload vs in-place
+  navigation, and parity across every surface that shares the control or
+  behavior (e.g., Mix Tape, On Air, Playlist, Album, Home, Taste, Local) — and
+  verify the actual user-visible outcome end to end.
+- Reject thin happy-path coverage. Return tickets when obvious adjacent user
+  states are unexercised or fail under real-path checks, and file targeted
+  tickets immediately for adjacent surface defects uncovered during review.
+- Exercise broader adjacent browser and integration suites beyond the handoff
+  command, and whenever migrations, SQL queries, or live-library behavior are
+  involved, verify against the actual-library snapshot via
+  `./scripts/test-library.py` rather than trusting synthetic unit fixtures
+  alone.
 - For a requirement shared by multiple entry points or consumers, enumerate the
   production call sites before accepting the change. Check each path that can
   carry the required input or use the result, including unchanged paths outside
@@ -640,8 +656,10 @@ not establish that a later clear, retry or continuation preserves the invariant.
   what they can do, whether the next action is clear, and whether the experience
   is easy to use and beautiful. Record a verdict on copy, hierarchy, alignment
   and clutter. For a ticket without UI impact, explain how that was established.
-- [ ] **Cross-feature effects:** Name adjacent workflows that use the changed
-  code and the checks that showed they still meet their requirements.
+- [ ] **Cross-feature effects:** Name adjacent workflows and non-happy-path
+  surface states (paused/idle, empty, error/recovery, reload, and sibling
+  surfaces sharing the control or code) that use the changed code and the
+  independent checks that showed they still meet their requirements.
 - [ ] **Remaining gaps:** State `None` only when every required check is proved.
   Otherwise leave the ticket **In review** and list the outstanding checks.
 

@@ -567,6 +567,11 @@ def test_pause_during_handoff_defers_the_next_source_until_play(page):
     assert page.evaluate("async () => { await queue.command('play'); return started; }") == ['local', 'youtube']
 
 
+def _wav_duration(root, row):
+    with wave.open(str(root / row['file']), 'rb') as sound:
+        return round(sound.getnframes() / sound.getframerate())
+
+
 @pytest.fixture
 def mixed_app(store, tmp_path, monkeypatch):
     music = tmp_path / 'music'
@@ -580,7 +585,9 @@ def mixed_app(store, tmp_path, monkeypatch):
 
     def tagged_fixture(root, row, probe):
         tags = read_tags(root, row, probe)
-        if tags['duration'] == 3:
+        duration = tags.get('duration') or _wav_duration(root, row)
+        tags = {**tags, 'duration': duration}
+        if duration == 3:
             return {**tags, 'title': 'First local', 'artist': 'Artist',
                     'album': 'Local release', 'recording_tag': ids[3]}
         return tags
@@ -1118,7 +1125,7 @@ def test_local_identification_shows_candidates_and_confirms_selected_recording(m
         tags = read_tags(root, row, probe)
         # A title without an artist cannot corroborate a unique automatic match.
         # Keep the two named alternatives available for the listener to review.
-        return {**tags, 'title': 'Second local', 'artist': '', 'tagged': True} if tags['duration'] == 2 else tags
+        return {**tags, 'title': 'Second local', 'artist': '', 'tagged': True} if tags.get('duration') == 2 else tags
 
     monkeypatch.setattr(local_music, 'read_audio_tags', tagged_second)
     lookup = acoustid.lookup
@@ -1280,7 +1287,7 @@ def test_file_review_waits_for_recording_details_then_confirms_the_reviewed_cand
 
     def tagged_second(root, row, probe):
         tags = read_tags(root, row, probe)
-        return {**tags, 'title': 'Second local', 'artist': '', 'tagged': True} if tags['duration'] == 2 else tags
+        return {**tags, 'title': 'Second local', 'artist': '', 'tagged': True} if tags.get('duration') == 2 else tags
 
     # Missing artist tags leave the identity unresolved after metadata arrives;
     # complete matching names would now correctly identify it automatically.
@@ -1928,6 +1935,13 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
     }
     by_reference = {reference: title for title, reference in recordings.items()}
     durations = {reference: 5 + index for index, reference in enumerate(recordings.values())}
+    read_tags = local_music.read_audio_tags
+
+    def wav_tags(root, row, probe):
+        tags = read_tags(root, row, probe)
+        return {**tags, 'duration': tags.get('duration') or _wav_duration(root, row)}
+
+    monkeypatch.setattr(local_music, 'read_audio_tags', wav_tags)
     fixture_acoustid(monkeypatch, {duration: reference for reference, duration in durations.items()})
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda reference, **_: {
         'id': reference, 'title': by_reference[reference], 'length': durations[reference] * 1000,

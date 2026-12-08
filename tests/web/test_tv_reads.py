@@ -5,6 +5,7 @@ import pytest
 
 from tests.conftest import FakeClient
 from tests.genre_catalog_support import bound_catalog
+from tests.playlist_support import replace_videos
 from tests.store_fixture_support import (
     bounded_consumer_schema, initialize_consumer, native_sql_calls, without_query_timing,
 )
@@ -63,7 +64,7 @@ def test_playlist_response_stays_consistent_during_replacement_and_refreshes_nex
                 replaced = True
                 # Reporting allows later committed membership/artwork. Optional
                 # recipe metadata must never be attributed to another video.
-                source.playlists.publish_confirmed_tracks(playlist.id, 'Next TV', videos[7:], 2)
+                replace_videos(source, playlist.id, videos[7:], 2, 'Next TV')
                 source.playlist_recipes.set_recipe(scope, {**recipe, 'videos': videos[7:]}, 2)
                 source.rec_proposals.put_proposals(tv_artwork.SURFACE, photos('after'), 2)
             return result

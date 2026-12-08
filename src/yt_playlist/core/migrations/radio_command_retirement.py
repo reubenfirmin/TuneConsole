@@ -65,19 +65,3 @@ def validate(conn):
     if conn.execute('SELECT 1 FROM sqlite_schema WHERE name=?', (INDEX,)).fetchone():
         raise MigrationError('Native Radio recovery index remains installed')
 
-
-def project_native_queue(state, rows):
-    """Read committed old-format queue membership for its one-time import."""
-    original = [*state.get('tracks', []), *state.get('initial_tracks', [])]
-    if state.get('pending'):
-        original.append(state['pending'])
-    current, initial = [], []
-    for row in rows:
-        if row['state'] == 'pending':
-            continue
-        track = dict(original[row['position']])
-        track.update(video_id=row['video_id'], recording_id=row['recording_id'], key=row['identity_key'])
-        (initial if row['state'] == 'initial' else current).append(track)
-    state['tracks'] = current
-    if 'initial_tracks' in state:
-        state['initial_tracks'] = initial

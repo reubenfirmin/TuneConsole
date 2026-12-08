@@ -112,13 +112,14 @@ const {radio, sensors, audioCapture, audioCollection} = require('./tests/extensi
   assert.equal(radioCalls[0].world,'MAIN');
   assert.equal(radioCalls[1].target.tabId,7);
   assert.deepEqual(JSON.parse(JSON.stringify(radioCalls[1].args)),
-    [{playlist:'PL_fixture',videoIds:['first','next'],refresh:true,removedCurrent:null,
-      advanceFrom:null,seedPlayback:null}]);
+    [{playlist:'PL_fixture',videoIds:['first','next'],videoIdGroups:null,refresh:true,
+      forceRefresh:false,advanceFrom:null,seedPlayback:null}]);
   const guards = {advanceFrom:{indices:[21,22],brandId:'main'},
     seedPlayback:{videoId:'first',playbackId:'seed'}};
   await radio.update({playlist:'PL_fixture',videoIds:['first','next'],...guards});
   assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1).args)),
-    [{playlist:'PL_fixture',videoIds:['first','next'],refresh:false,removedCurrent:null,...guards}]);
+    [{playlist:'PL_fixture',videoIds:['first','next'],videoIdGroups:null,refresh:false,
+      forceRefresh:false,...guards}]);
   assert.equal((await sensors.probe()).healthy,true,
     'the packaged bootstrap must accept its own sensor revisions');
   assert.equal((await sensors.ping(7,true,{nativeRating:true})).ok,true);

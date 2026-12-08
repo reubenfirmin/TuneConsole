@@ -5,7 +5,6 @@
   const VERSION = 28;
   if (window.__tcRadioSession?.version === VERSION) return;
   let expected = null;
-  let removedCurrent = null;
   let advanceFrom = null;
   let observedAliases = new Map();
   let lastRefresh = "";
@@ -258,9 +257,6 @@
     }
     const native = nativePlayback();
     const slot = playbackSlot(current, native);
-    // A fetch anchored to a deleted row can restart Music at the first saved
-    // song. Let this song finish and use the saved successor for recovery.
-    if (slot?.removed) return "waiting for current song to finish";
     const currentMatches = expectedIndicesFor([current.video_id]);
     // The watch endpoint below can anchor a unique saved song if Music's
     // selected row is absent. Private completion still requires native readback.
@@ -358,14 +354,6 @@
     // queue. A unique exact video still identifies its saved occurrence when
     // that endpoint index describes the loaded window instead.
     const ids = queue.videoIds;
-    if (queue === expected && removedCurrent?.videoId === current.video_id && item.videoId === current.video_id &&
-        native.videoIds[loadedIndex] === current.video_id && !expectedIndicesFor([current.video_id], queue).length &&
-        native.playlistIds.every(id => id === expected.playlist)) {
-      const savedIndex = removedCurrent.afterIndex;
-      if (Number.isSafeInteger(savedIndex) && savedIndex >= 0 && savedIndex < ids.length) {
-        return {savedIndex, loadedIndex, removed: true};
-      }
-    }
     if (playerSubstitutedIndex !== null) {
       return {savedIndex: playerSubstitutedIndex, loadedIndex};
     }
@@ -395,14 +383,13 @@
     if (native.playlistIds.length && !native.playlistIds.includes(expected.playlist)) return false;
     const slot = playbackSlot(current, native);
     if (!slot) return false;
-    const {savedIndex, loadedIndex, removed} = slot;
+    const {savedIndex, loadedIndex} = slot;
     const savedLen = expected.videoIds.length - (savedIndex + 1);
     const loadedLen = native.videoIds.length - (loadedIndex + 1);
     if (savedLen !== loadedLen) return false;
     for (let i = 0; i < savedLen; i++) {
       if (!slotMatches(native, loadedIndex + 1 + i, savedIndex + 1 + i)) return false;
     }
-    if (removed) return true;
     // Music may trim older played rows from the front of a long queue
     // (loadedIndex <= savedIndex), but extra or mismatched rows before the
     // current song mean unremoved tracks are still sitting in the native queue.
@@ -421,7 +408,7 @@
         (!manual && event && event.target !== video)) return;
     const current = player(), native = nativePlayback();
     const slot = playbackSlot(current, native);
-    if (!slot || slot.removed ||
+    if (!slot ||
         !current.brand_known || current.brand_id !== advanceFrom.brandId ||
         document.querySelector('.ad-showing, .ad-interrupting')) return;
     if (advanceFrom.localAfter?.includes(slot.savedIndex)) {
@@ -529,7 +516,7 @@
     return {
       observerVersion: VERSION,
       expected, player: current, native, switches: switches().map(switchInfo),
-      savedIndex: slot && !slot.removed ? slot.savedIndex : null,
+      savedIndex: slot ? slot.savedIndex : null,
       playback_synced: playbackMatches(),
       page_synced: pageMatches(),
       refreshRequest: {attempts: refreshAttempts, error: refreshError},
@@ -545,7 +532,7 @@
     cancel() {
       // A local source has acquired playback. Old queue hints cannot own
       // a later ended event or attach themselves to another Music song.
-      expected = advanceFrom = removedCurrent = null;
+      expected = advanceFrom = null;
       observedAliases.clear();
       return {ok: true};
     },
@@ -560,7 +547,6 @@
       if (expected?.playlist && expected.playlist !== frame.playlist) observedAliases.clear();
       expected = {playlist: frame.playlist, videoIds: frame.videoIds,
         videoIdGroups: frame.videoIdGroups ?? null, seedPlayback: frame.seedPlayback};
-      removedCurrent = frame.removedCurrent;
       advanceFrom = frame.advanceFrom ?? null;
       const current = player();
       const matching = current.playlist_ytm_id === frame.playlist;

@@ -177,3 +177,133 @@ def test_music_substitution_keeps_saved_membership_and_highlights_its_occurrence
     expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute('data-vid', selected[1])
     assert len(provider.created) == len(frames) == 1
     expect(page.locator('.gen-focus, .gen-list, .gen-done')).to_have_count(0)
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize('generation_app', ['board'], indirect=True)
+def test_mix_tape_skull_advances_across_in_flight_status_adoption(
+        generation_app, page, store, monkeypatch):
+    import asyncio
+    from yt_playlist.controllers.playback_commands import PlaybackCommands
+
+    _, provider, bridge, _ = generation_app
+    create_entered, create_release = threading.Event(), threading.Event()
+    rating_entered, rating_release = threading.Event(), threading.Event()
+    create_playlist = provider.create_playlist
+    rate_recording = PlaybackCommands.rate_recording
+    next_frames, rate_frames = [], []
+
+    def held_create(*args, **kwargs):
+        create_entered.set()
+        assert create_release.wait(15)
+        return create_playlist(*args, **kwargs)
+
+    async def held_rate_recording(self, *args, **kwargs):
+        rating_entered.set()
+        assert await asyncio.to_thread(rating_release.wait, 15)
+        return await rate_recording(self, *args, **kwargs)
+
+    monkeypatch.setattr(provider, 'create_playlist', held_create)
+    monkeypatch.setattr(PlaybackCommands, 'rate_recording', held_rate_recording)
+
+    card = page.locator('#gen-wheelhouse')
+    selected = card.locator('[data-tracks]').evaluate(
+        'card => JSON.parse(card.dataset.tracks).map(track => track.video_id)')
+    card.locator('.gen-poster-cell').first.click()
+    expect(card.locator('.gen-focus')).to_be_visible()
+
+    def observe_track(index, remote):
+        video = selected[index]
+        track = provider._catalog.get(video) or {}
+        title = track.get('title') or video
+        artist = ', '.join(a['name'] for a in (track.get('artists') or ()) if a.get('name')) or 'Artist'
+        bridge.observe_player({
+            'video_id': video,
+            'title': title,
+            'artist': artist,
+            'playlist_ytm_id': remote,
+            'queue_item': {'playlist': remote, 'video_id': video, 'index': index},
+            'brand_known': True,
+            'brand_id': '',
+            'paused': False,
+            'output_ready': True,
+            'muted': False,
+            'tab_muted': False,
+        })
+
+    send_control = bridge.send_control
+    active_remote = {'id': None}
+
+    def intercept_control(frame, *args, **kwargs):
+        if frame.get('type') == 'rate':
+            rate_frames.append(frame)
+            return send_control(frame, *args, **kwargs)
+        if frame.get('type') == 'next':
+            next_frames.append(frame)
+            idx = selected.index(frame['videoId'])
+            observe_track(idx + 1, active_remote['id'])
+            return True
+        return send_control(frame, *args, **kwargs)
+
+    monkeypatch.setattr(bridge, 'send_control', intercept_control)
+
+    try:
+        with page.expect_response(lambda response: response.url.endswith('/home/generate')) as saved:
+            card.get_by_role('button', name='Save and play this mix', exact=True).click()
+        assert create_entered.wait(5)
+        page.wait_for_url('**' + saved.value.json()['playlist_url'])
+        page.wait_for_function('''video => {
+          const state = window.playbackController.state();
+          const dock = document.querySelector('.global-now-playing');
+          return state?.entry?.videoId === video && state.entry.occurrenceId &&
+            !state.entry.nativeOccurrence && dock && !dock.hidden;
+        }''', arg=selected[0], timeout=10000)
+
+        # 1) Clone state.entry via real #adoptNativeYouTube while dislike POST is in flight.
+        page.evaluate('window.__entryBeforeSkull = window.playbackController.state().entry')
+        dock = page.locator('.global-now-playing')
+        dock.get_by_role('button', name='Dislike and skip').click()
+        assert rating_entered.wait(5)
+
+        create_release.set()
+        remote = _complete_queue(page, provider, selected)
+        active_remote['id'] = remote
+        _await_playback(page, remote)
+        page.evaluate('window.playbackStatus.refresh()')
+        page.wait_for_function('''video => {
+          const entry = window.playbackController.state()?.entry;
+          return entry && entry !== window.__entryBeforeSkull &&
+            entry.videoId === video && entry.nativeOccurrence === true;
+        }''', arg=selected[0], timeout=10000)
+        rating_release.set()
+
+        page.wait_for_function('''video => {
+          const entry = window.playbackController.state()?.entry;
+          return entry && entry.videoId === video;
+        }''', arg=selected[1], timeout=10000)
+        expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute(
+            'data-vid', selected[1])
+        assert [frame['videoId'] for frame in next_frames] == [selected[0]]
+        assert any(frame['videoId'] == selected[0] and frame['likeStatus'] == 'DISLIKE'
+                   and frame['skip'] is False for frame in rate_frames)
+
+        # 2) If playback genuinely advances to another song mid-flight, do not double-skip.
+        next_frames.clear()
+        rating_entered.clear()
+        rating_release.clear()
+        dock.get_by_role('button', name='Dislike and skip').click()
+        assert rating_entered.wait(5)
+        observe_track(2, remote)
+        page.evaluate('window.playbackStatus.refresh()')
+        page.wait_for_function('''video => {
+          const entry = window.playbackController.state()?.entry;
+          return entry && entry.videoId === video;
+        }''', arg=selected[2], timeout=10000)
+        rating_release.set()
+        page.wait_for_timeout(400)
+        assert next_frames == []
+        expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute(
+            'data-vid', selected[2])
+    finally:
+        create_release.set()
+        rating_release.set()

@@ -66,13 +66,14 @@ def test_scheduled_mirror_defers_uncertain_playlist_and_continues_to_next(file_b
 
     app = create_app(store, lambda: {account: client}, background_work=False)
     jobs = app.state.ctx.background_jobs
+    jobs._dirty_mirror_cursor = 0
     jobs._mirror_cursor = 0
 
     with caplog.at_level(logging.INFO, logger='yt_playlist.controllers.playlists'):
         # First scheduled turn hits blocked_pid: defers cleanly and logs context.
         first = jobs._mirror()
         assert isinstance(first, Again)
-        assert jobs._mirror_cursor == blocked_pid
+        assert jobs._dirty_mirror_cursor == blocked_pid
         assert 'PL_BLOCKED' not in seen
         assert any('playlist=' + str(blocked_pid) in r.message and 'action=42' in r.message
                    for r in caplog.records)
@@ -80,7 +81,7 @@ def test_scheduled_mirror_defers_uncertain_playlist_and_continues_to_next(file_b
         # Next scheduled turn advances to healthy_pid and mirrors it normally.
         second = jobs._mirror()
         assert isinstance(second, Again)
-        assert jobs._mirror_cursor == healthy_pid
+        assert jobs._dirty_mirror_cursor == healthy_pid
         assert 'PL_HEALTHY' in seen
         assert 'PL_BLOCKED' not in seen
 
@@ -100,6 +101,7 @@ def test_scheduled_mirror_defers_youtube_unavailable_without_advancing_cursor_or
 
     app = create_app(store, lambda: {account: OutageClient()}, now_fn=lambda: now[0], background_work=False)
     jobs = app.state.ctx.background_jobs
+    jobs._dirty_mirror_cursor = 0
     jobs._mirror_cursor = 0
 
     with caplog.at_level(logging.INFO, logger='yt_playlist.web.background_jobs'):
@@ -108,6 +110,7 @@ def test_scheduled_mirror_defers_youtube_unavailable_without_advancing_cursor_or
     assert isinstance(result, Again)
     assert result.after == pytest.approx(45.0)
     # Cursor stays before pid so the same playlist is retried once YouTube recovers.
+    assert jobs._dirty_mirror_cursor == 0
     assert jobs._mirror_cursor == 0
     records = [r for r in caplog.records if 'Playlist mirror deferred' in r.getMessage()]
     assert len(records) == 1

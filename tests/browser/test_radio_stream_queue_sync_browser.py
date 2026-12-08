@@ -236,7 +236,7 @@ def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         h.store.tracks.upsert_track(f'switch{index:04d}', f'Song {index}', f'Artist {index}',
                                     duration_s=180, available=True)
     rows = {row['video_id']: row for row in h.store.radio_catalog.starter_library_tracks(600)}
-    following = iter(rows[f'switch{index:04d}'] for index in range(1, 10))
+    following = tuple(rows[f'switch{index:04d}'] for index in range(1, 10))
     monkeypatch.setattr(radio.policy, 'next_track', lambda view: next(
         (row for row in following if row['key'] not in {saved['key'] for saved in view.selected}), None))
     started = radio.start(recording_key=rows['switch0000']['key'])

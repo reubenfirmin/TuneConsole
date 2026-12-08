@@ -30,8 +30,9 @@ def test_skip_starts_saved_successor_while_further_planning_is_blocked(
         h.store.tracks.upsert_track(f'skip{i:04d}', f'Song {i}', f'Artist {i}',
                                     duration_s=180, available=True)
     rows = {row['video_id']: row for row in h.store.radio_catalog.starter_library_tracks(600)}
-    following = iter(rows[f'skip{i:04d}'] for i in range(1, 6))
-    monkeypatch.setattr(radio.policy, 'next_track', lambda _: next(following, None))
+    following = tuple(rows[f'skip{i:04d}'] for i in range(1, 6))
+    monkeypatch.setattr(radio.policy, 'next_track', lambda view: next(
+        (row for row in following if row['key'] not in {saved['key'] for saved in view.selected}), None))
     started = radio.start(recording_key=rows['skip0000']['key'])
     assert radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
     h.eventually(lambda: (

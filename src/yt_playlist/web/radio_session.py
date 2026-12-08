@@ -28,7 +28,7 @@ from yt_playlist.web.radio_direction_jobs import RadioDirectionJobs
 from yt_playlist.web.radio_playback import RadioPlayback
 from yt_playlist.web.native_queue import native_queue_request
 from yt_playlist.web.radio_persistence import RadioPersistence, encode, restore
-from yt_playlist.web.radio_recording_playback import RecordingRadioPlayback, PlaylistPending
+from yt_playlist.web.radio_recording_playback import RecordingRadioPlayback
 from yt_playlist.rec.radio_restored import RestoredCandidates
 from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.web.radio_preparation import RadioPreparation
@@ -269,12 +269,6 @@ class PlaylistRadio:
             state = None
             try:
                 state = self.persistence.load()
-                if state and not state.get('app_owned'):
-                    if self.work.coordinator.current:
-                        state = self.persistence.upgrade_native(self.ctx.store, now=self.ctx.now_fn())
-                    else:
-                        state = self.work.command(
-                            self.persistence.upgrade_native, self.ctx.store, now=self.ctx.now_fn())
                 if state and state.get('app_owned'):
                     candidates = RestoredCandidates(self.ctx.store, self.ctx.now_fn, state, RadioCandidates)
                     s = restore(state, candidates)
@@ -851,7 +845,7 @@ class PlaylistRadio:
                 # lock and the frontend FIFO. Stop/Play/select stay usable.
                 check_stopping()
                 prepared = self.recordings.prepare_tuning(s, values)
-                applied, retired = self._publish_recording_tuning(s, prepared, serial)
+            applied, retired = self._publish_recording_tuning(s, prepared, serial)
             if retired is not None:
                 retired.close()
             return {'ok': applied, **({} if applied else {'tune_reason': 'superseded'}), **self.status()}
@@ -1182,6 +1176,7 @@ class PlaylistRadio:
         can keep the frontend queue occupied here.
         """
         if s is self.session and not s.stop.is_set() and self.work.accepting:
+            self._schedule_fast_mirror_dispatch(s)
             self.work.schedule(f'radio-queue-{id(s)}', lambda: self._send_recording_queue(s),
                                priority=BACKGROUND, parallel=True)
             self.work.schedule(f'radio-publish-{id(s)}', lambda: self._sync_recording_queue(s),
@@ -1256,6 +1251,7 @@ class PlaylistRadio:
         # These independent jobs only persist app intent and publish the saved
         # desired queue. The normal app slot event still owns rotation/refill.
         self.work.submit(self._persist, s)
+        self._schedule_fast_mirror_dispatch(s)
         self.work.schedule(f'radio-publish-{id(s)}', lambda: self._sync_recording_queue(s), parallel=True)
         return True
 

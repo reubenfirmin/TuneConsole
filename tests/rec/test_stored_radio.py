@@ -1,7 +1,9 @@
 """Complete typed Radio membership with bounded live hydration and reader roots."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import sqlite3
+import threading
 from contextlib import ExitStack, closing, nullcontext
 
 import pytest
@@ -17,7 +19,8 @@ from tests.store_fixture_support import (
 )
 from yt_playlist.core import recommendation_pools as pools
 from yt_playlist.core.activity import work_budget
-from yt_playlist.core.db_reads import MAX_READERS
+from yt_playlist.core.db_reads import MAX_BACKGROUND_READERS
+from yt_playlist.core.read_role import background_reads
 from yt_playlist.rec import musical_character, radio_intensity, radio_tuning
 from yt_playlist.rec.radio_candidates import RadioCandidates, CLUSTER_POOL_LIMIT
 from yt_playlist.rec.radio_directions import RadioDirections
@@ -405,11 +408,26 @@ def test_planning_populates_streams_with_only_one_database_reader_available(radi
     try:
         seed, = candidates.seed_offer(1)
         directions = RadioDirections(candidates, seed)
-        with ExitStack() as background_reads:
-            for _ in range(MAX_READERS - 1):
-                background_reads.enter_context(store.read_view(seconds=None))
-            with work_budget(2):
-                assert directions.update([seed], [], 0)
+        holders_count = MAX_BACKGROUND_READERS - 1
+        entered = [threading.Event() for _ in range(holders_count)]
+        release = threading.Event()
+
+        def hold(index):
+            with background_reads(), store.read_view(seconds=None):
+                entered[index].set()
+                assert release.wait(5)
+
+        with ThreadPoolExecutor(holders_count) as pool:
+            holders = [pool.submit(hold, index) for index in range(holders_count)]
+            try:
+                for event in entered:
+                    assert event.wait(2)
+                with background_reads(), work_budget(2):
+                    assert directions.update([seed], [], 0)
+            finally:
+                release.set()
+            for holder in holders:
+                holder.result(3)
         assert len(directions.slots) == 4
         assert all(slot and slot['tracks'] for slot in directions.slots)
     finally:
@@ -584,12 +602,15 @@ def test_band_headers_page_independently_and_filtered_queries_use_region_index(r
             reader.conn.set_trace_callback(None)
         assert [row['key'] for row in rows] == ['fresh-258', 'fresh-259']
         assert [row['key'] for row in genre_rows] == ['fresh-259']
-        for field in ('intensity_band=', 'genre_key IN'):
-            query = next(query for query in queries if 'JOIN recommendation_candidates c' in query
-                         and field in query)
+        for index, terms in (
+            ('ix_recommendation_radio_band', ('pool_id=?', 'intensity_band=?', 'genre_key=?', 'rank>?')),
+            ('ix_recommendation_radio_genre', ('pool_id=?', 'genre_key=?')),
+        ):
+            query = next(query for query in queries
+                         if f'JOIN recommendation_candidates c INDEXED BY {index}' in query)
             details = [row[3] for row in reader.conn.execute('EXPLAIN QUERY PLAN ' + query)]
-            assert any('SEARCH c USING INDEX ix_recommendation_radio_' in detail
-                       and 'pool_id=?' in detail and 'rank>?' in detail for detail in details), [
+            assert any(f'SEARCH c USING INDEX {index}' in detail
+                       and all(term in detail for term in terms) for detail in details), [
                            detail for detail in details if 'SEARCH c' in detail]
 
 

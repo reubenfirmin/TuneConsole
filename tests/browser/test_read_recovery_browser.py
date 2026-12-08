@@ -31,16 +31,15 @@ def recovery_app(file_backed_store, monkeypatch):
     original = store.collection.collection_artists
     timed_read = ContextVar('timed_read', default=None)
     active_events = []
-    gate = store._analytics_readers
-    acquire, release = gate.acquire, gate.release
+    acquire, release = store._acquire_reader, store._release_reader
 
     def acquire_reader(*args, **kwargs):
-        acquired = acquire(*args, **kwargs)
+        reader = acquire(*args, **kwargs)
         events = timed_read.get()
-        if acquired and events is not None:
+        if events is not None:
             events.append('acquired')
             active_events.append(events)
-        return acquired
+        return reader
 
     def release_reader(*args, **kwargs):
         release(*args, **kwargs)
@@ -52,8 +51,8 @@ def recovery_app(file_backed_store, monkeypatch):
         if events is not None:
             events.append('released')
 
-    monkeypatch.setattr(gate, 'acquire', acquire_reader)
-    monkeypatch.setattr(gate, 'release', release_reader)
+    monkeypatch.setattr(store, '_acquire_reader', acquire_reader)
+    monkeypatch.setattr(store, '_release_reader', release_reader)
 
     def artists(*, playable_only=True):
         state.attempts.append(time.monotonic())

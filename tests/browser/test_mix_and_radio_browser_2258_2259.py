@@ -124,8 +124,10 @@ def test_mix_play_buttons_never_stay_disabled_after_saved_return_reconcile_error
     }''')
     page.reload(wait_until='domcontentloaded')
     card = page.locator('[data-dash="directions"] .gen-card').first
+    expect(card.locator('.gen-play')).to_be_disabled(timeout=4000)
     expect(card.locator('.gen-play')).to_be_enabled(timeout=8000)
-    assert len(reconcile_hits) >= 3
+    page.wait_for_timeout(1200)
+    assert len(reconcile_hits) == 3
 
 
 

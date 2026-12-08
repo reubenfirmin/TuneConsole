@@ -90,7 +90,9 @@ def test_c298_migrates_populated_generations_converts_ready_and_replaces_pool_un
     store = Store(db_path)
     try:
         store.init_schema()
-        assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == 298
+        assert store.conn.execute('SELECT max(version) FROM schema_changes').fetchone()[0] == len(regular.CHANGES)
+        assert store.conn.execute(
+            'SELECT name FROM schema_changes WHERE version=298').fetchone()[0] == simplify_recommendation_publication.NAME
         current.validate(store.conn)
 
         # Published generation survived intact; 'ready' was normalized to 'building'.

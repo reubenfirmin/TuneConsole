@@ -5,6 +5,7 @@ import zipfile
 import pytest
 
 from tests.conftest import FakeClient, _track
+from tests.playlist_support import playlist_videos
 from tests.store_fixture_support import bounded_consumer_schema
 from yt_playlist.composition.store import Store
 from yt_playlist.library.spotify_library import (SpotifyLibraryFormatError,
@@ -162,7 +163,7 @@ def test_spotify_import_preserves_repeated_song_occurrences(store):
     assert report['playlists_imported'] == 1
     playlist, = store.playlists.get_playlists()
     expected = ['yt-One', 'yt-One', 'yt-Two']
-    assert store.playlists.repository.confirmed_facts(playlist.id)['videos'] == expected
+    assert playlist_videos(store, playlist.id) == expected
     assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
     assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == expected
 
@@ -191,7 +192,7 @@ def test_import_saves_the_performer_instead_of_a_user_upload_channel(store, monk
     result = import_spotify_library(store, raw, YouTubeMusicAccess(client), account, 100)
     assert result['tracks_imported'] == 1 and result['tracks_unmatched'] == 0
     playlist, = store.playlists.get_playlists()
-    assert store.playlists.repository.confirmed_facts(playlist.id)['videos'] == ['nTPowpLULsw']
+    assert playlist_videos(store, playlist.id) == ['nTPowpLULsw']
     saved = store.tracks.track_detail('nTPowpLULsw')
     assert saved['title'] == 'Psychic Attack'
     assert saved['artist'] == 'ROD MODELL'
@@ -229,7 +230,7 @@ def test_playlist_duplicate_detection_preserves_song_counts(store, same_export):
     playlists = store.playlists.get_playlists()
     assert len(playlists) == len(client.created) == 2
     expected = [['yt-One', 'yt-One', 'yt-Two'], ['yt-One', 'yt-Two']]
-    assert sorted(store.playlists.repository.confirmed_facts(playlist.id)['videos']
+    assert sorted(playlist_videos(store, playlist.id)
                   for playlist in playlists) == expected
     from tests.test_playlist_mirroring import settle_mirror
     for playlist in playlists:
@@ -259,7 +260,7 @@ def test_playlist_duplicate_detection_ignores_order_with_equal_song_counts(store
     playlist, = store.playlists.get_playlists()
     expected = ['yt-One', 'yt-One', 'yt-Two']
     assert len(client.created) == 1
-    assert store.playlists.repository.confirmed_facts(playlist.id)['videos'] == expected
+    assert playlist_videos(store, playlist.id) == expected
     from tests.test_playlist_mirroring import settle_mirror
     assert settle_mirror(store.playlists, playlist.id, {identity: client}) == 'confirmed'
     assert [track['videoId'] for track in client._tracks[playlist.provider_playlist_id]] == expected
@@ -309,7 +310,7 @@ def test_import_skips_unplayable_catalog_source_and_saves_playable_replacement(s
     assert report['tracks_imported'] == 1
     assert client.added == [(client.created[0][0], ['yt1'])]
     playlist, = store.playlists.get_playlists()
-    assert store.playlists.repository.confirmed_facts(playlist.id)['videos'] == ['yt1']
+    assert playlist_videos(store, playlist.id) == ['yt1']
 
 
 def test_spotify_import_can_scan_existing_local_playlist_without_a_mirror(store):
@@ -536,7 +537,7 @@ def test_large_import_saves_full_local_order_before_bounded_remote_batches(store
     assert [len(batch) for _, batch in client.added] == [100, 100, 50]
     playlist, = store.playlists.get_playlists()
     assert playlist.track_count == 250
-    assert store.playlists.repository.confirmed_facts(playlist.id)['videos'] == [
+    assert playlist_videos(store, playlist.id) == [
         'yt-' + song for song in titles]
 
 

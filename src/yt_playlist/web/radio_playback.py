@@ -14,7 +14,6 @@ class PlaybackRequest:
     playlist: str
     video_ids: tuple[str, ...]
     refresh: bool = False
-    removed_current: tuple[str, int] | None = None
     advance_from: tuple[tuple[int, ...], str] | None = None
     seed_playback: tuple[str, str] | None = None
     local_after: tuple[int, ...] = ()
@@ -33,9 +32,6 @@ class RadioPlayback:
         if request.seed_playback is not None:
             video, token = request.seed_playback
             payload['seedPlayback'] = {'videoId': video, 'playbackId': token}
-        if request.removed_current is not None:
-            video, index = request.removed_current
-            payload['removedCurrent'] = {'videoId': video, 'afterIndex': index}
         if request.advance_from is not None:
             indices, brand = request.advance_from
             payload['advanceFrom'] = {'indices': list(indices), 'brandId': brand}

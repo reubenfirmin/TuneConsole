@@ -82,15 +82,18 @@ def test_fragment_loads_do_not_count_as_album_or_artist_views(fragment_library, 
 
 def test_visible_tile_endpoint_counts_once_and_validates_kind(store):
     from uuid import uuid4
+    from tests.test_music_search import wait_for_projection
 
     store.discovery.upsert_discovered_album("album", "Artist", "Album", "2026", None, 100.0)
-    _, c = _client(store)
+    _, c = _client(store, background_work=False)
     payload = {"kind": "album", "ids": ["album"], "view_id": str(uuid4()), "offer_id": "home-discover:1"}
-    assert c.post("/discovery/impressions", json=payload).status_code == 204
-    assert c.post("/discovery/impressions", json=payload).status_code == 204
-    assert store.discovery.get_discovered_albums()[0]["offered_count"] == 1
-    payload["kind"] = "anything"
-    assert c.post("/discovery/impressions", json=payload).status_code == 422
+    with c:
+        assert c.post("/discovery/impressions", json=payload).status_code == 204
+        assert c.post("/discovery/impressions", json=payload).status_code == 204
+        wait_for_projection(store.playback_feedback.pending, 0)
+        assert store.discovery.get_discovered_albums()[0]["offered_count"] == 1
+        payload["kind"] = "anything"
+        assert c.post("/discovery/impressions", json=payload).status_code == 422
 
 
 def test_saved_metadata_is_visible_without_queue_or_provider_details(store):

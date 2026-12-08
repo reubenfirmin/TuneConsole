@@ -1,5 +1,4 @@
 """Order Radio catalog admission, checkpoint files and SQL publication."""
-from contextlib import contextmanager
 import json
 import time
 
@@ -43,30 +42,6 @@ class RadioCheckpoints:
                 state['local_id'] = header['local_playlist_id']
             revision = (header['id'], header['revision'])
             return state, revision
-
-    @contextmanager
-    def native_upgrade_transaction(self):
-        with self.guard(), self.repository.conn.atomic():
-            yield
-
-    def resolve_track_source(self, recording_id, video_id):
-        return self.repository.resolve_track_source(recording_id, video_id)
-
-    @finalizer
-    def upgrade_native(self, encoded, *, expected):
-        """Cut over one selected native checkpoint; ordinary saves cannot reassign it.
-
-        The caller has imported or reused its ordinary app playlist. Repoint
-        the same episode and publish its complete replacement checkpoint in
-        one transaction. Original saved provider playlists remain untouched.
-        This is an upgrade boundary, never an alternate session runtime.
-        """
-        state = json.loads(encoded)
-        if state.get('app_owned') is not True or state.get('identity') is not None:
-            raise ValueError('Radio upgrade requires an ordinary app session')
-        with self.guard(), self.repository.conn.atomic(join=True):
-            self.repository.upgrade_native_owner(state['episode_id'], state['local_id'], expected=expected)
-            return self.save(encoded, expected=expected)
 
     @finalizer
     def save(self, encoded, *, expected):

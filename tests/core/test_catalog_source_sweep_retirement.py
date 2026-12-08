@@ -39,9 +39,12 @@ def test_upgrade_preserves_years_and_retires_only_source_sweep(tmp_path, monkeyp
             assert dict(store.conn.execute('SELECT key,value FROM settings')) == settings
             assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes ORDER BY version')] == history
 
-        migrate(store.conn)
+        with monkeypatch.context() as target:
+            target.setattr(regular, 'CHANGES', regular.CHANGES[:287])
+            migrate(store.conn)
         expected = {key: value for key, value in settings.items() if key != 'catalog_source_metadata_sweep'}
         assert dict(store.conn.execute('SELECT key,value FROM settings')) == expected
+        migrate(store.conn)
         assert supplied_year(store, entry) == '2001'
         assert store.tracks.get_track_enrichment(entry)[1] == '2000'
         assert [tuple(row) for row in store.conn.execute('SELECT * FROM schema_changes WHERE version<=286 ORDER BY version')] == history

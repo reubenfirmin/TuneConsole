@@ -15,6 +15,7 @@ import pytest
     "dislike_skip", "dislike_skip_already_set", "dislike_auto_advance", "dislike_no_next",
     "dislike_wrong_account", "next", "next_after_rating", "next_stale", "next_disabled", "next_wrong_account", "next_unknown_account",
     "next_other_playlist", "next_repeated_slot", "next_saved_repair",
+    "next_saved_repair_disabled_button",
     "next_duplicate", "next_inflight", "next_reinject",
     "rating_target_only", "controller_data", "conflicting_controller", "missing_binding",
     "delayed_binding", "expired_before_probe", "expired_during_probe", "cancelled_probe", "superseded_probe",
@@ -39,7 +40,7 @@ const initialStatus={like_again:'LIKE',dislike_again:'DISLIKE',unlike:'LIKE',
  dislike_skip_already_set:'DISLIKE'}[scenario] || 'INDIFFERENT';
 let ratingStatus=initialStatus;
 const video={paused:false,muted:false,volume:1,addEventListener(){},removeEventListener(){}};
-const window={dispatchEvent(){if(scenario==='next_saved_repair'){playerId=barId='B';return false;}return true;},ytcfg:['unknown_account','unknown_expected_account','next_unknown_account'].includes(scenario)?null:{get:key=>key==='LOGGED_IN'?true:'brand'},addEventListener(t,fn){if(t==='message')handlers.push(fn);},
+const window={dispatchEvent(){if(scenario==='next_saved_repair'||scenario==='next_saved_repair_disabled_button'){playerId=barId='B';return false;}return true;},ytcfg:['unknown_account','unknown_expected_account','next_unknown_account'].includes(scenario)?null:{get:key=>key==='LOGGED_IN'?true:'brand'},addEventListener(t,fn){if(t==='message')handlers.push(fn);},
  removeEventListener(t,fn){if(t==='message')handlers.splice(handlers.indexOf(fn),1);},
  postMessage(msg){queue.push(msg);if(msg.__tcNow)snapshots.push(msg.__tcNow);}};
 const document={addEventListener(){},removeEventListener(){},querySelector(s){
@@ -55,7 +56,7 @@ const document={addEventListener(){},removeEventListener(){},querySelector(s){
  if(s==='img.image.ytmusic-player-bar')return {src:albumArt?
    'https://lh3.googleusercontent.com/album':`https://i.ytimg.com/vi/${barId}/hqdefault.jpg`};
  if(s==='ytmusic-player-bar .next-button')return scenario==='dislike_no_next'?null:{
-   disabled:scenario==='next_disabled',getAttribute:()=>'',querySelector:()=>null,
+   disabled:scenario==='next_disabled'||scenario==='next_saved_repair_disabled_button',getAttribute:()=>'',querySelector:()=>null,
    click(){clicks.push('next');if(scenario!=='next_inflight')playerId=barId='B';}};
  if(s==='ytmusic-player-bar ytmusic-like-button-renderer')return {
    data:scenario==='controller_data'||missingBinding()?undefined:
@@ -183,7 +184,7 @@ if(scenario==='dislike_skip')assert.deepEqual(clicks,['#button-shape-dislike but
 else if(['dislike_skip_already_set','next','next_after_rating'].includes(scenario))assert.deepEqual(clicks,['next']);
 else if(scenario==='dislike_auto_advance' || scenario==='dislike_no_next')
  assert.deepEqual(clicks,['#button-shape-dislike button']);
-else if(scenario==='next_saved_repair')assert.equal(clicks.length,0);
+else if(scenario==='next_saved_repair'||scenario==='next_saved_repair_disabled_button')assert.equal(clicks.length,0);
 else assert.equal(clicks.length,rejected || alreadySet?0:1);
 if(scenario.startsWith('next')){
  assert.equal(ratingStatus,'INDIFFERENT');

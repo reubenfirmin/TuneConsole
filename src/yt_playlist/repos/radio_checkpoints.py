@@ -58,36 +58,6 @@ class RadioCheckpointRepo(Repo):
         with self.conn.atomic():
             return launch_id is None or self._record_launch(launch_id, episode)
 
-    @lookup_read
-    def resolve_track_source(self, recording_id, video_id):
-        row = self.conn.execute('''
-            SELECT id,recording_id FROM track_sources WHERE recording_id=?
-            ORDER BY CASE WHEN video_id=? THEN 0 ELSE 1 END,id LIMIT 1
-        ''', (recording_id, video_id)).fetchone()
-        return dict(row) if row is not None else None
-
-    @synchronized
-    def upgrade_native_owner(self, owner, playlist_id, *, expected):
-        """Upgrade the exact selected native owner inside its checkpoint transaction."""
-        if not self.conn.in_transaction:
-            raise RuntimeError('Radio checkpoint upgrade requires a transaction')
-        head = self.conn.execute(radio_storage.SELECTED_REVISION).fetchone()
-        if (tuple(head) if head else None) != expected or not head or head['id'] != owner:
-            raise ValueError('Radio session changed before its checkpoint upgrade')
-        target = self.conn.execute('''
-            SELECT p.playlist_scope_id FROM active_playlists p
-            JOIN playlist_scopes scope ON scope.id=p.playlist_scope_id AND scope.kind='app'
-            WHERE p.id=?
-        ''', (playlist_id,)).fetchone()
-        if target is None:
-            raise ValueError('Radio checkpoint upgrade requires its app playlist')
-        changed = self.conn.execute('''
-            UPDATE radio_sessions SET account_id=NULL,playlist_scope_id=?
-            WHERE id=? AND selected=1 AND account_id IS NOT NULL AND revision=?
-        ''', (target['playlist_scope_id'], owner, expected[1])).rowcount
-        if changed != 1:
-            raise ValueError('Radio checkpoint no longer has a native owner')
-
     @synchronized
     def reserve_file(self, owner, integrity):
         with self.conn.atomic(join=True):

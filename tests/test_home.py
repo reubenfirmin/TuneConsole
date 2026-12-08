@@ -44,13 +44,13 @@ def store(request, tmp_path, home_page_schema, monkeypatch):
             yield database
 
 
-def _client(store, now=1000.0, *, prepare=True):
+def _client(store, now=1000.0, *, prepare=True, background_work=None):
     iid = store.accounts.upsert_account("main", None, True)
     if prepare:
         # Page consumers start with completed worker output. Ranking and Home
         # preparation have their own owners in test_home_prepared.
         publish_menu(store, now, prefix='baseline', tracks_per_card=1)
-    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: now)
+    app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: now, background_work=background_work)
     return TestClient(app, base_url="http://127.0.0.1")
 
 
@@ -135,7 +135,7 @@ def test_home_sends_cards_while_menu_persistence_is_blocked(store, monkeypatch, 
 
     returning_listener(store, 'mixes', now=1000)
     publish_live_mix_inputs(store)
-    app = _client(store, prepare=False).app
+    app = _client(store, prepare=False, background_work=False).app
     surface = 'choice_window:mixes'
     newer = {'opportunity_id': 'newer-offer', 'window': '2'}
     from yt_playlist.library import observation_projection
@@ -153,7 +153,7 @@ def test_home_sends_cards_while_menu_persistence_is_blocked(store, monkeypatch, 
     monkeypatch.setattr(observation_projection, '_record_window', hold_save)
     with socket.create_server(('127.0.0.1', 0)) as listener:
         port = listener.getsockname()[1]
-        config = uvicorn.Config(app, log_config=None, lifespan='off', ws='none', http='h11')
+        config = uvicorn.Config(app, log_config=None, lifespan='on', ws='none', http='h11')
         with LiveServer(uvicorn.Server(config), sockets=[listener]):
             try:
                 with urlopen(f'http://127.0.0.1:{port}/?panel=directions&fragment=1', timeout=5) as response:

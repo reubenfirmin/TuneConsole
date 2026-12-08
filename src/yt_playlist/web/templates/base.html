@@ -90,7 +90,7 @@
   {% block page_assets %}{% endblock %}
   <script defer src="/static/vendor/alpine.min.js"></script>
 </head>
-<body data-player-tour-dismissed="{{ 'true' if player_tour_dismissed() else 'false' }}">
+<body data-player-tour-dismissed="{{ 'true' if not read_recovery and player_tour_dismissed() else 'false' }}">
   {% from '_partials/thumbnails.html' import track_template %}{{ track_template() }}
   {% include "_partials/setup_status.html" %}
   <div id="storage-maintenance" class="storage-maintenance"

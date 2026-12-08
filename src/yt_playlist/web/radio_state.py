@@ -15,20 +15,16 @@ logger = logging.getLogger(__name__)
 
 class Phase(StrEnum):
     PREPARING = "preparing"
-    AWAITING_PLAYBACK = "awaiting_playback"
     PLAYING = "playing"
-    APPENDING = "appending"
-    REPLACING = "replacing"
     CONFLICT = "conflict"
     STOPPING = "stopping"
     STOPPED = "stopped"
 
 
-_RUNNING = {Phase.AWAITING_PLAYBACK, Phase.PLAYING, Phase.APPENDING, Phase.REPLACING}
 _TRANSITIONS = {
-    Phase.PREPARING: {Phase.AWAITING_PLAYBACK, Phase.CONFLICT, Phase.STOPPING},
-    **{phase: (_RUNNING - {phase}) | {Phase.CONFLICT, Phase.STOPPING} for phase in _RUNNING},
-    Phase.CONFLICT: _RUNNING | {Phase.PREPARING, Phase.STOPPING},
+    Phase.PREPARING: {Phase.PLAYING, Phase.CONFLICT, Phase.STOPPING},
+    Phase.PLAYING: {Phase.CONFLICT, Phase.STOPPING},
+    Phase.CONFLICT: {Phase.PLAYING, Phase.PREPARING, Phase.STOPPING},
     Phase.STOPPING: {Phase.STOPPED},
     Phase.STOPPED: set(),
 }
@@ -97,7 +93,6 @@ class Session:
     metadata_rejected: set = field(default_factory=set)
     candidates_checked_at: float = 0
     feedback_checked_at: float = 0
-    preparation_requested: bool = False
     now_refreshing: bool = False
     now_requested_at: float | None = None
 

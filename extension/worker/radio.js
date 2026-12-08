@@ -30,7 +30,7 @@ function createRadioSession({pickTab, warn, report = () => false, hasPendingPlay
         args: [{playlist: frame.playlist, videoIds: frame.videoIds,
           videoIdGroups: frame.videoIdGroups ?? null,
           refresh: !!frame.refresh && !deferRefresh, forceRefresh,
-          removedCurrent: frame.removedCurrent ?? null, advanceFrom: frame.advanceFrom ?? null,
+          advanceFrom: frame.advanceFrom ?? null,
           seedPlayback: frame.seedPlayback ?? null}],
       });
       result = results[0]?.result || {ok: false, error: "The playlist observer returned no result."};

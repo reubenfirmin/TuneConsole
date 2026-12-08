@@ -134,69 +134,6 @@ class RadioPersistence:
         state, _ = reader.radio_checkpoints.load()
         return decode(state) if state else None
 
-    @finalizer
-    def upgrade_native(self, store, *, now):
-        """Import the old native checkpoint once into the ordinary queue.
-
-        This reads saved data only. In-flight provider receipts are deliberately
-        not replayed: committed playlist rows own order after cutover. Keep the
-        original saved user playlist and the same episode/history/launch IDs.
-        """
-        if self.paused():
-            return None
-        with self.lock:
-            with self.checkpoints.native_upgrade_transaction():
-                state = self.load()
-                if not state or state.get('app_owned'):
-                    return state
-                local_id = state.get('local_id')
-                mirror = store.playlists.mirror_state(local_id) if local_id else None
-                saved = store.playlists.device_playlist(local_id) if local_id else None
-                tracks = state.get('tracks') or state.get('initial_tracks') or []
-                if saved:
-                    originals = {track.get('recording_id'): track for track in tracks}
-                    tracks = [{**originals.get(row['recording_id'], {}), 'recording_id': row['recording_id'],
-                               'key': row['identity_key'], 'video_id': row['primary_video_id'],
-                               'title': row['title'], 'artist': row['artist']}
-                              for row in saved['entries']]
-                if not tracks:
-                    raise ValueError('Saved Radio checkpoint has no ordinary tracks')
-                if not mirror or mirror['scope_kind'] != 'app':
-                    if saved:
-                        entries = [tuple(row[key] for key in ('track_source_id', 'recording_id',
-                            'recording_reference', 'playback_source_policy', 'source_pin_id'))
-                            for row in saved['entries']]
-                    else:
-                        entries = []
-                        for track in tracks:
-                            source = self.checkpoints.resolve_track_source(
-                                track.get('recording_id'), track.get('video_id'))
-                            if source is None:
-                                raise ValueError('Saved Radio recording no longer has a canonical source')
-                            entries.append((source['id'], source['recording_id'], track.get('recording_reference'),
-                                            track.get('playback_source_policy'), track.get('source_pin_id')))
-                    # Preservation import uses the ordinary playlist API directly;
-                    # current recommendation/version/duration rules cannot filter
-                    # an already saved queue or collapse its repeated occurrences.
-                    local_id = store.playlists.create_device_playlist(state['title'], entries,
-                        generated=True, now=now)
-                state.update(app_owned=True, identity=None, local_id=local_id, tracks=tracks,
-                             phase=Phase.STOPPED if state.get('stopped') else Phase.PLAYING,
-                             halted=False, error=None)
-                for key in ('pending', 'pending_sent', 'pending_result', 'pending_started_at', 'pending_remove',
-                            'replacement', 'requested_direction', 'song_handoff', 'initial_tracks', 'initial_handles'):
-                    state.pop(key, None)
-                choices = state.get('choices', {})
-                state['choices'] = {next((track['key'] for track in tracks if track.get('video_id') == key), key): value
-                                    for key, value in choices.items()}
-                encoded = json.dumps(state, sort_keys=True)
-                revision = self.checkpoints.upgrade_native(encoded, expected=self.revision)
-            # Publish after commit, while still owning the save lock. Another
-            # local save cannot race into the gap with the pre-upgrade token.
-            # A failed import/repoint retains the old checkpoint and playlists.
-            self.revision, self.last_saved, self.transient = revision, encoded, None
-        return decode(state)
-
     def save_if_dirty(self, session: Session):
         """Avoid entering the SQLite writer on idle monitor ticks when unchanged."""
         encoded = self.snapshot(session)

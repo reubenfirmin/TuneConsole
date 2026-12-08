@@ -3,91 +3,42 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from collections import OrderedDict
 from copy import deepcopy
-import logging
-import threading
-import time
-
 from yt_playlist.core.activity import check_cancellable_work, work_budget
-from yt_playlist.core.lock_diagnostics import _operation
-from yt_playlist.core.work_diagnostics import current_phase
 from yt_playlist.core.read_role import is_background_read
 from yt_playlist.core.sqlite_lifecycle import enable_query_only, establish_committed_view
 
-MAX_READERS = 4
+MAX_BACKGROUND_READERS = 3
 READ_SECONDS = 10
-logger = logging.getLogger('yt_playlist.database')
 _ADMITTED_GATES = ContextVar('tuneconsole_admitted_reader_gates', default=frozenset())
 
 
-def _gate_for(source):
-    return source._background_readers if is_background_read() else source._analytics_readers
-
-
 def is_gate_admitted(source):
-    return _gate_for(source) in _ADMITTED_GATES.get()
-
-
-class ReaderDiagnostics:
-    """Retain only active read owners; report contention with bounded frequency."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.owners = {}
-        self.next_report = 0.
-
-    @contextmanager
-    def owner(self, background):
-        token = object()
-        with self.lock:
-            self.owners[token] = dict(tid=threading.get_native_id(), operation=_operation.get(),
-                phase=current_phase(), background=background, started=time.monotonic())
-        try:
-            yield
-        finally:
-            with self.lock:
-                self.owners.pop(token, None)
-
-    def waiting(self, started, background):
-        now = time.monotonic()
-        if now - started < .25 or now < self.next_report:
-            return
-        with self.lock:
-            if now < self.next_report:
-                return
-            self.next_report = now + 1
-            owners = [{**{key: value for key, value in owner.items() if key != 'started'},
-                       'held_s': round(now - owner['started'], 3)} for owner in self.owners.values()]
-        logger.warning('Reader admission wait: operation=%s phase=%s background=%s elapsed=%.3fs owners=%s',
-                       _operation.get(), current_phase(), background, now - started, owners)
+    return not is_background_read() or source._background_readers in _ADMITTED_GATES.get()
 
 
 @contextmanager
 def _admission(source, *, track_context=True):
-    # Frontend capacity is independent of retained background computations.
-    background = is_background_read()
-    gate = source._background_readers if background else source._analytics_readers
+    """Limit concurrent background readers; foreground reads are never queued."""
+    if not is_background_read():
+        yield
+        return
+    gate = source._background_readers
     held = _ADMITTED_GATES.get()
     if gate in held:
         yield
         return
-    acquired = []
-    started = time.monotonic()
     token = None
+    while not gate.acquire(timeout=.025):
+        check_cancellable_work()
     try:
-        while not gate.acquire(timeout=.025):
-            source._reader_diagnostics.waiting(started, background)
-            check_cancellable_work()
-        acquired.append(gate)
         check_cancellable_work()
         if track_context:
             token = _ADMITTED_GATES.set(held | {gate})
-        with source._reader_diagnostics.owner(background):
-            yield
+        yield
     finally:
         if token is not None:
             _ADMITTED_GATES.reset(token)
-        for held_gate in reversed(acquired):
-            held_gate.release()
+        gate.release()
 
 
 @contextmanager

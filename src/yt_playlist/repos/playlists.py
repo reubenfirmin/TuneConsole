@@ -457,13 +457,8 @@ class PlaylistRepo(Repo):
                 name = title.strip()
                 if not name:
                     raise ActionInputError('playlist_name_required')
-            elif action in ('append', 'insert_after', 'restore_after'):
-                # Native audio can start a just-removed On Air occurrence while
-                # Music refreshes its queue. Restore that exact occurrence,
-                # including its source choice, rather than inventing a listen
-                # against a different playlist item.
-                additions = ([[item[0], *_saved_item(item[1:])] for item in added]
-                             if action == 'restore_after' else [[None, *_saved_item(item)] for item in added])
+            elif action in ('append', 'insert_after'):
+                additions = [[None, *_saved_item(item)] for item in added]
                 if action == 'append':
                     items.extend(additions)
                 else:
@@ -968,57 +963,6 @@ class PlaylistRepo(Repo):
             return pid
 
     @synchronized
-    def publish_confirmed(self, playlist_id, title, videos, digest, entry_ids, now, *,
-                          expected_prefix=None, destination=None, empty_digest,
-                          preserve_local_edits=False):
-        """Conditionally replace playlist rows using already admitted catalog entries."""
-        prefix = list(expected_prefix) if expected_prefix is not None else None
-        with self.conn.atomic():
-            if playlist_id is None:
-                if destination is None:
-                    raise ValueError("A destination account and playlist are required")
-                account_id, remote_id = destination
-                row = self.conn.execute(
-                    'SELECT id FROM active_playlists WHERE account_id=? AND provider_playlist_id=?',
-                    (account_id, remote_id)).fetchone()
-                playlist_id = row[0] if row else self._upsert_playlist(
-                    account_id, remote_id, title, 0, empty_digest, now)
-            if not self.conn.execute("SELECT 1 FROM active_playlists WHERE id=?", (playlist_id,)).fetchone():
-                raise ValueError("Unknown playlist")
-            if preserve_local_edits:
-                owner = self.conn.execute('''
-                    SELECT p.local_revision,p.mirror_baseline,p.mirror_attempt,s.kind
-                    FROM playlists p JOIN playlist_scopes s ON s.id=p.playlist_scope_id
-                    WHERE p.id=?
-                ''', (playlist_id,)).fetchone()
-                if owner['kind'] == 'app':
-                    # Radio can confirm a changed provider queue after the user
-                    # has edited the saved playlist. Only its launch revision can
-                    # authorize replacing local rows; a newer local edit wins.
-                    proof = owner['mirror_baseline'] or owner['mirror_attempt']
-                    revision = json.loads(proof).get('local_revision') if proof else None
-                    if owner['local_revision'] != revision:
-                        return None
-            saved = self._playlist_videos(playlist_id)
-            incremental = (prefix is not None
-                           and saved == prefix
-                           and videos[:len(saved)] == prefix
-                           and None not in saved)
-            start = len(saved) if incremental else 0
-            if not incremental:
-                self.conn.execute("DELETE FROM playlist_items WHERE playlist_id=?", (playlist_id,))
-            self._insert_video_items(playlist_id, videos[start:], start)
-            track_sources.save_to_library(self.conn, entry_ids, now)
-            self.conn.execute(
-                "UPDATE main.playlists SET title=?,track_count=?,content_hash=?,last_seen=?,"
-                "last_changed=CASE WHEN content_hash<>? THEN ? ELSE last_changed END WHERE id=?",
-                (title, len(videos), digest, now, digest, now, playlist_id))
-            self.conn.execute(
-                f"UPDATE main.playlists AS p SET thumbnail={_FIRST_TRACK_THUMBNAIL} "
-                "WHERE p.id=? AND NULLIF(p.thumbnail, '') IS NULL", (playlist_id,))
-        return playlist_id
-
-    @synchronized
     def liked_membership_playlist(self, account_id, provider_playlist_id):
         lm = self.conn.execute(
             "SELECT id FROM active_playlists WHERE account_id=? AND provider_playlist_id=?",
@@ -1283,19 +1227,6 @@ class PlaylistRepo(Repo):
                 raise ValueError('Unknown track reference')
             result.append(dict(row))
         return result
-
-    @snapshot_read
-    def confirmed_facts(self, playlist_id, destination=None):
-        if playlist_id is None and destination is not None:
-            row = self.conn.execute('SELECT id FROM active_playlists WHERE account_id=? AND provider_playlist_id=?', destination).fetchone()
-            playlist_id = row[0] if row else None
-            if playlist_id is None:
-                return {'id': None, 'videos': [], 'unresolved': False}
-        if not self.conn.execute('SELECT 1 FROM active_playlists WHERE id=?', (playlist_id,)).fetchone():
-            return None
-        videos = self._playlist_videos(playlist_id)
-        return {'id': playlist_id, 'videos': [video for video in videos if video is not None],
-                'unresolved': None in videos}
 
     @snapshot_read
     def get_playlist_tracks_with_meta(self, playlist_id) -> list[tuple]:

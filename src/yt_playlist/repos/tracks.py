@@ -105,7 +105,7 @@ class TrackRepo(Repo):
                         worker_settings.save(self.conn, catalog_grooming.WORK_STATE, json.dumps(checkpoint))
                         saved = True
 
-                if not (snapshot.publish(save_checkpoint, validate_inputs=True) and saved):
+                if not (snapshot.publish(save_checkpoint) and saved):
                     return None
             return subject
 

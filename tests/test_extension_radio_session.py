@@ -11,7 +11,7 @@ import pytest
     "other_playlist", "missing_sidebar", "refresh_errors", "reinjection",
     "counterpart_refresh", "counterpart_confirmed", "counterpart_trimmed", "counterpart_repeat",
     "unrelated_selected", "counterpart_other_playlist", "counterpart_wrong_index", "counterpart_stale_endpoint",
-    "removed_current", "missing_row", "missing_row_repeat", "missing_row_wrong_playlist",
+    "missing_row", "missing_row_repeat", "missing_row_wrong_playlist",
     "malformed_automix", "malformed_counterpart", "playability_identity",
     "advance_saved", "advance_synced", "advance_other_account", "advance_other_playlist",
     "advance_wrong_index", "advance_local_next", "advance_local_handoff", "advance_cancelled", "advance_still_playing", "advance_other_media",
@@ -78,10 +78,6 @@ if (scenario.startsWith('counterpart_') || scenario === 'unrelated_selected') {
     selected = savedIndex = 3;
   }
   if (scenario === 'counterpart_other_playlist') nativePlaylist = 'OTHER';
-}
-if (scenario === 'removed_current') {
-  current = 'retired';
-  nativeIds = [current];
 }
 if (scenario.startsWith('missing_row')) {
   nativeIds = scenario === 'missing_row_wrong_playlist' ? ['old-next'] : [];
@@ -215,8 +211,8 @@ const context = vm.createContext({window, URL, URLSearchParams, AbortController,
 });
 vm.runInContext(code, context);
 const observer = window.__tcRadioSession;
-const update = (refresh = true, ids = expected, removedCurrent, forceRefresh = false) => observer.update({
-  playlist: 'PLSESSION', videoIds: ids, videoIdGroups, refresh, forceRefresh, removedCurrent,
+const update = (refresh = true, ids = expected, forceRefresh = false) => observer.update({
+  playlist: 'PLSESSION', videoIds: ids, videoIdGroups, refresh, forceRefresh,
 });
 const assertPlayback = () => {
   assert.equal(current, initialVideo);
@@ -336,14 +332,14 @@ if (scenario.startsWith('seed_')) {
   assert.equal(cancelled, false, 'counterpart next track already loaded must not hijack manual Next');
   assert.equal(navigations.length, 0);
 } else if (scenario === 'force_refresh_bypasses_8s_cooldown') {
-  const first = update(true, expected, null, false);
+  const first = update(true, expected, false);
   assert.equal(first.refresh, 'requested');
   assert.equal(commands.length, 1);
   now += 1500;
-  const throttled = update(true, expected, null, false);
+  const throttled = update(true, expected, false);
   assert.equal(throttled.refresh, 'waiting for native playlist refresh');
   assert.equal(commands.length, 1);
-  const forced = update(true, expected, null, true);
+  const forced = update(true, expected, true);
   assert.equal(forced.refresh, 'requested', 'onReconciled forceRefresh must bypass 8s cooldown');
   assert.equal(commands.length, 2);
   // One fast follow-up retry after 2000ms handles brief YouTube /next eventual consistency.
@@ -413,22 +409,6 @@ if (scenario.startsWith('seed_')) {
     }
   }
   playlist = 'PLSESSION';
-} else if (scenario === 'removed_current') {
-  const hint = {videoId: current, afterIndex: 1};
-  assert.equal(update().refresh, 'current song is not in saved playlist');
-  assert.equal(update(true, expected, {...hint, afterIndex: -1}).playback_synced, false);
-  nativePlaylist = 'OTHER';
-  assert.equal(update(true, expected, hint).refresh, 'current song is not in saved playlist');
-  nativePlaylist = playlist;
-  const waiting = update(true, expected, hint);
-  assert.equal(waiting.playback_synced, false);
-  // A fetch with the removed watch endpoint can restart the saved list at
-  // track one. Leave the current song playing until it can advance safely.
-  assert.equal(commands.length, 0);
-  assertPlayback();
-  nativeIds = ['retired', 'v3', 'v4'];
-  assert.equal(update(true, expected, hint).playback_synced, true);
-  assert.equal(commands.length, 0);
 } else if (scenario.startsWith('missing_row')) {
   const result = update();
   assert.equal(result.native.selectedItem, null);

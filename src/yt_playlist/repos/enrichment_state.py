@@ -487,8 +487,8 @@ class EnrichmentStateRepo(Repo):
                                           'AND status IS NOT NULL', (provider,)).fetchone()
         rows = []
         if refresh is not None:
-            rows = [dict(row) for row in self.conn.execute("SELECT r.id,r.enrichment_run_history->>'$[0][1]' first_enriched_at,s.at,s.status" +
-                f" FROM ({ENRICHMENT_SQL}) scope JOIN recordings r ON r.id=scope.recording_id "
+            rows = [dict(row) for row in self.conn.execute("SELECT r.id,r.enrichment_run_history->>'$[0][1]' first_enriched_at,s.at,s.status"
+                " FROM recordings r "
                 "LEFT JOIN enrichment_provider_state s ON s.recording_id=r.id AND s.provider=:provider AND s.status<>'queued' "
                 'WHERE r.id>:cursor ORDER BY r.id LIMIT :limit', dict(provider=provider, cursor=refresh['cursor'], limit=limit))]
         return {'frontier': refresh, 'configuration': dict(configuration) if configuration else None, 'runtime': True, 'rows': rows}

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from yt_playlist.core.activity import check_cancellable_work, interrupt_query, work_budget
 from yt_playlist.core.db_reads import (
-    MAX_READERS, READ_SECONDS, ReaderDiagnostics, _admission, is_gate_admitted, make_pinned_memo, read_view,
+    MAX_BACKGROUND_READERS, READ_SECONDS, _admission, is_gate_admitted, make_pinned_memo, read_view,
 )
 from yt_playlist.core.db_context import is_sql_only_read, request_view
 from yt_playlist.core.db_snapshot import read_snapshot
@@ -24,7 +24,7 @@ from yt_playlist.core.sqlite_lifecycle import (
     ensure_incremental_auto_vacuum, establish_committed_view,
 )
 
-MAX_POOLED_READERS = MAX_READERS * 2
+MAX_POOLED_READERS = 8
 
 
 class SQLiteDatabase:
@@ -69,9 +69,7 @@ class SQLiteDatabase:
             self.conn._repository_lock = self._lock
             self._connection._before_close_callbacks.append(self._close_reader_pool)
             self._evidence_state_lock = threading.Lock()
-            self._analytics_readers = threading.BoundedSemaphore(MAX_READERS)
-            self._background_readers = threading.BoundedSemaphore(MAX_READERS - 1)
-            self._reader_diagnostics = ReaderDiagnostics()
+            self._background_readers = threading.BoundedSemaphore(MAX_BACKGROUND_READERS)
             self.maintenance_diagnostics = MaintenanceDiagnostics()
         except BaseException:
             self.conn.close()
@@ -241,7 +239,7 @@ class SQLiteDatabase:
         reader._db_path = self._db_path
         reader._application = self._application
         reader._evidence_source = getattr(self, '_evidence_source', self)
-        reader._analytics_readers = self._analytics_readers
+        reader._background_readers = self._background_readers
         path = self._db_path.as_uri() + '?mode=ro' if self._db_path else ':memory:'
         reader.conn = sqlite3.connect(path, uri=self._db_path is not None,
                                       check_same_thread=False, cached_statements=cached_statements,

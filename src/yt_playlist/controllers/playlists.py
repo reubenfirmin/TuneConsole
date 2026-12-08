@@ -186,36 +186,6 @@ class Playlists:
             raise ValueError('Transfer source is not an ordinary playlist')
         return self._mirror_projection(state), len(state['entries'])
 
-    def native_playback_occurrence(self, playlist_id, provider_id, video_id, *, index=None, account_id=None,
-                                   playing=None):
-        """Match actual output to saved identity independently of mirror replies."""
-        state = self.repository.mirror_state(playlist_id)
-        if (not state or state['provider_playlist_id'] != provider_id
-                or account_id is not None and state['account_id'] != account_id):
-            return None
-        items = json.loads(state['mirror_baseline']).get('items', []) if state['mirror_baseline'] else []
-        candidates = [item for item in items if item['video_id'] == video_id]
-        # Music's selected queue slot can lag the actual player. A unique
-        # saved source is already unambiguous; repeats still need the slot.
-        if len(candidates) > 1:
-            candidates = [item for position, item in enumerate(items)
-                          if item['video_id'] == video_id and position == index]
-        if len(candidates) == 1:
-            occurrence_id = candidates[0]['local_id']
-            if self.occurrence_playback_context(playlist_id, occurrence_id, video_id,
-                                                allow_pending_append=True, state=state) is not None:
-                return occurrence_id
-        # Provider confirmation cannot veto a song independently observed in
-        # this account/playlist. A unique exact saved source identifies its
-        # occurrence while publication is pending. Repeats still need the
-        # confirmed ordering above; a stale native index cannot disambiguate.
-        desired = [item for item in self._mirror_projection(state) if item['video_id'] == video_id]
-        if len(desired) == 1:
-            return desired[0]['local_id']
-        if playing is not None:
-            return self.observed_playback_occurrence(playlist_id, playing, account_id=account_id)
-        return None
-
     def playback_context_playlist(self, account_id, reference):
         return self.repository.playback_context_playlist(account_id, reference)
 
@@ -1238,38 +1208,6 @@ class Playlists:
             result = self.repository.publish_playlist_snapshot(account_id, provider_playlist_id, title, track_ids, now,
                 expected_revision=expected_revision, digest=content_hash(entries.values()),
                 thumbnail=thumbnail, created_at=created_at, remote_items=remote_items)
-            if result is not None:
-                self.changed(before, result)
-                if self.library_published is not None:
-                    self.library_published(now)
-            return result
-
-    @finalizer
-    def publish_confirmed_tracks(self, playlist_id, title, tracks, now, *, expected_prefix=None,
-                                 destination=None, preserve_local_edits=False):
-        tracks = list(tracks)
-        videos = [track['video_id'] for track in tracks]
-        if any(not video for video in videos):
-            raise ValueError('Confirmed playlist must contain playable YouTube sources')
-        if playlist_id is None and destination is None:
-            raise ValueError('A destination account and playlist are required')
-        prefix = list(expected_prefix) if expected_prefix is not None else None
-        with self.guard():
-            facts = self.repository.confirmed_facts(playlist_id, destination)
-            if facts is None:
-                raise ValueError('Unknown playlist')
-            saved = facts['videos']
-            before = self.snapshot(facts['id'])
-            incremental = prefix is not None and saved == prefix and videos[:len(saved)] == prefix and not facts['unresolved']
-            start = len(saved) if incremental else 0
-            entries = [self._observe_video(track) for track in tracks[start:]]
-            # New observations can disambiguate earlier aliases. Hash their final identities.
-            keys = self.tracks.identity_keys_for_videos(videos)
-            if set(keys) != set(videos):
-                raise ValueError('Confirmed playlist contains an unknown YouTube source')
-            result = self.repository.publish_confirmed(facts['id'], title, videos, content_hash(set(keys.values())), entries, now,
-                expected_prefix=prefix, destination=destination, empty_digest=content_hash([]),
-                preserve_local_edits=preserve_local_edits)
             if result is not None:
                 self.changed(before, result)
                 if self.library_published is not None:

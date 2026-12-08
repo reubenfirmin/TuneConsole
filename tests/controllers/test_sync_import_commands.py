@@ -211,7 +211,8 @@ def test_submission_failure_releases_lock_and_retains_source():
     work.start_worker = Mock(side_effect=RuntimeError('submission failed'))
     with pytest.raises(RuntimeError, match='submission failed'):
         owner.start(token, 7, [0], False)
-    assert not owner.reports.lock.locked() and stored[0]['status'] == 'running'
+    assert not owner.reports.lock.locked() and stored[0]['status'] == 'error'
+    assert stored[0]['finished_at'] is not None and stored[0]['error']
     assert stored[0]['source']['playlists'][0]['name'] == 'Road songs'
     with pytest.raises(TransferRejected):
         owner.snapshot(token)

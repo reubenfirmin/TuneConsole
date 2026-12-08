@@ -108,13 +108,12 @@ def build(ctx):
             receipt = ctx.jobs.create(kind='mix_save_receipt')
             receipt.parameters = launch_id
         commands = ctx.generated_playlists()
-        intent = ctx.bridge.current_playback_intent()
 
         def run():
             try:
                 started = time.perf_counter()
                 try:
-                    return generate(request, form, commands, intent, receipt)
+                    return generate(request, form, commands, receipt)
                 finally:
                     ctx.logger.info('Mix save timing: queued=%.2fs ran=%.2fs',
                                     started - arrived, time.perf_counter() - started)
@@ -127,7 +126,7 @@ def build(ctx):
             receipt.future = future
         return await asyncio.shield(asyncio.wrap_future(future))
 
-    def generate(request, form, commands, intent, receipt):
+    def generate(request, form, commands, receipt):
         """Save the surviving mix rows and hand off to the appropriate player."""
         name = (form.get("name") or "").strip()
         try:
@@ -186,13 +185,7 @@ def build(ctx):
                     first = result['playback_queue'][0]
                     seed_playback_id = form.get('seed_playback_id')
                     if first.get('source') == 'youtube' and seed_playback_id:
-                        # Provisional creation can exceed the browser's 1.5s race
-                        # window, so /play may have arrived after /home/generate.
-                        # Resolve the exact retained intent for this seed playback.
-                        requested = ctx.background_jobs.requested_playback(
-                            seed_playback_id, ctx.bridge.current_playback_intent())
-                        playback_intent = requested.intent if requested is not None else intent
-                        ctx.background_jobs.playback(res['pid'], first['videoId'], seed_playback_id, playback_intent)
+                        ctx.background_jobs.bind_seed_playlist(seed_playback_id, res['pid'], first['videoId'])
                 if form.get('first_sounds') == '1' and res.get('added'):
                     try:
                         ctx.first_sounds.begin(res)

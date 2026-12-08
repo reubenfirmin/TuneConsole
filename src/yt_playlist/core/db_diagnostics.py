@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import tempfile
 from time import monotonic, thread_time
@@ -82,17 +83,27 @@ def _storage_detail(conn, error, stage):
                 available_bytes=usage.f_bavail * usage.f_frsize, available_inodes=usage.f_favail)
         except (OSError, AttributeError) as diagnostic_error:
             detail['filesystems'][name] = dict(path=path, error=type(diagnostic_error).__name__)
-    # SQLite immediately unlinks its temporary files. A directory-size scan
-    # misses them; inspect a bounded number of this process's own descriptors.
+    # SQLite immediately unlinks its temporary files (or opens unnamed O_TMPFILE
+    # descriptors on SQLite 3.54+ / Linux). A directory-size scan misses them;
+    # inspect a bounded number of this process's own descriptors.
     detail['sqlite_temporary_files'] = []
+    temp_roots = tuple(Path(path) for name, path in paths.items()
+                       if name in ('system_temp', 'python_temp', 'TMPDIR', 'SQLITE_TMPDIR'))
     try:
         for descriptor in islice(Path('/proc/self/fd').iterdir(), 256):
             try:
                 target = str(descriptor.readlink())
-                if 'etilqs_' in target:
+                is_etilqs = 'etilqs_' in target
+                is_tmpfile = False
+                if not is_etilqs and target.endswith(' (deleted)'):
+                    clean = Path(target.removesuffix(' (deleted)'))
+                    is_tmpfile = (clean.name.startswith('#') and clean.name[1:].isdigit()
+                                  and any(clean.is_relative_to(root) for root in temp_roots))
+                if is_etilqs or is_tmpfile:
                     info = descriptor.stat()
-                    detail['sqlite_temporary_files'].append(dict(
-                        path=target, bytes=info.st_size, allocated_bytes=info.st_blocks * 512))
+                    if stat.S_ISREG(info.st_mode):
+                        detail['sqlite_temporary_files'].append(dict(
+                            path=target, bytes=info.st_size, allocated_bytes=info.st_blocks * 512))
             except OSError:
                 continue
     except OSError:

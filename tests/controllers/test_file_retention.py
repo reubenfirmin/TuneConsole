@@ -41,9 +41,10 @@ def test_managed_file_deletion_requires_admission_and_sql_release(admitted, requ
     database = SimpleNamespace(_managed_file_orphans=files)
     owner = ManagedFileRetention(database, repository, (), ())
     assert owner.maintain(100) == int(admitted and not required)
-    expected = ['reserved', ('fence', 'root')]
+    # Inspection decodes the file outside the writer reservation.
+    expected = ['inspected', 'reserved', ('fence', 'root')]
     if admitted:
-        expected += ['inspected', 'checked']
+        expected += ['checked']
         if not required:
             expected += ['deleted']
         repository.required.assert_called_once_with('metadata-runtime', 'path', ('receipt', 7))
