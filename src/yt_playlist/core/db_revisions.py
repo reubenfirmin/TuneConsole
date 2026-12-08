@@ -4,7 +4,7 @@ TEMP triggers follow real writes, including cascades and rollbacks. The counters
 live in a memory database attached to this connection. Other connections are
 detected separately through SQLite's data_version.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import sqlite3
 
 from yt_playlist.core.sqlite_workspaces import image
@@ -122,11 +122,17 @@ def _literal(value):
 class Revisions(ConnectionRepo):
     @staticmethod
     def attach_workspace(conn):
-        if not any(name == _REVISION_DB for _, name, _ in conn.execute('PRAGMA database_list')):
+        with closing(conn.execute('PRAGMA database_list')) as cursor:
+            attached = any(name == _REVISION_DB for _, name, _ in cursor.fetchall())
+        if not attached:
             conn.execute(f"ATTACH DATABASE ':memory:' AS {_REVISION_DB}")
-        elif conn.execute(f"SELECT 1 FROM {_REVISION_DB}.sqlite_schema "
-                          "WHERE type='table' AND name='snapshot_revisions'").fetchone():
-            return
+        else:
+            with closing(conn.execute(
+                f"SELECT 1 FROM {_REVISION_DB}.sqlite_schema "
+                "WHERE type='table' AND name='snapshot_revisions'"
+            )) as cursor:
+                if cursor.fetchall():
+                    return
         # A cancelled ATTACH or failed image load can leave an empty attachment.
         conn.deserialize(image('snapshot_revisions'), name=_REVISION_DB)
 
@@ -143,9 +149,14 @@ class Revisions(ConnectionRepo):
 
     def __init__(self, conn):
         super().__init__(conn)
+        # Attach and deserialize outside any transaction so SQLite 3.54+ does
+        # not reject sqlite3_deserialize() with SQLITE_BUSY on a read-locked
+        # _REVISION_DB schema.
+        owned = not conn.in_transaction
+        if owned:
+            self.attach_workspace(conn)
         # Batch TEMP DDL, releasing only the transaction this constructor owns.
         # Admission can retry a cancelled bind without leaking a transaction.
-        owned = not conn.in_transaction
         try:
             # SQLite may open BEGIN's transaction before execute is interrupted.
             if owned:

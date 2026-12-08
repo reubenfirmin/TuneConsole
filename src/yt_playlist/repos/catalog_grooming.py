@@ -383,33 +383,49 @@ def _work_state(conn):
     return state if state.get('metadata_search') else {'metadata_search': True}
 
 
+def _next_work_recording_id(conn, state, now):
+    if now < state.get('next_at', 0):
+        return None
+    retries = state.get('retries', {})
+    cursor = 0 if 'next_at' in state else state.get('cursor', 0)
+    scope = enrichment_recordings_sql(
+        'SELECT id,identity_key FROM recordings WHERE id=s.recording_id')
+    # Deferred IDs are already retained separately. A new weekly sweep must
+    # not bypass their retry delay or consume them as completed negatives.
+    deferred = f"AND s.recording_id NOT IN ({in_placeholders(retries)})" if retries else ''
+    row = conn.execute(f'''
+        SELECT s.recording_id FROM track_sources s
+        WHERE s.recording_id>? AND s.source_type='youtube' AND s.effective_available IS NOT 0
+          AND s.duration_s>0
+          AND s.orig_title IS NOT NULL AND s.orig_artist IS NOT NULL AND s.album IS NOT NULL
+          {deferred}
+          AND EXISTS (SELECT 1 FROM ({scope}))
+        GROUP BY s.recording_id ORDER BY s.recording_id LIMIT 1
+    ''', (cursor, *map(int, retries))).fetchone()
+    return row[0] if row is not None else None
+
+
+def has_next_work_subject(conn, now):
+    """Concrete write-validity check: whether any eligible recording remains in the sweep."""
+    state = _work_state(conn)
+    if _next_work_recording_id(conn, state, now) is not None:
+        return True
+    return any(deadline <= now for deadline in state.get('retries', {}).values())
+
+
 def prepare_work_subject(conn, now):
     """Read the next subject and any sweep checkpoint without holding the writer."""
     state = _work_state(conn)
     checkpoint = None
     retries = state.get('retries', {})
     if now >= state.get('next_at', 0):
-        cursor = 0 if 'next_at' in state else state.get('cursor', 0)
-        scope = enrichment_recordings_sql(
-            'SELECT id,identity_key FROM recordings WHERE id=s.recording_id')
-        # Deferred IDs are already retained separately. A new weekly sweep must
-        # not bypass their retry delay or consume them as completed negatives.
-        deferred = f"AND s.recording_id NOT IN ({in_placeholders(retries)})" if retries else ''
-        row = conn.execute(f'''
-            SELECT s.recording_id FROM track_sources s
-            WHERE s.recording_id>? AND s.source_type='youtube' AND s.effective_available IS NOT 0
-              AND s.duration_s>0
-              AND s.orig_title IS NOT NULL AND s.orig_artist IS NOT NULL AND s.album IS NOT NULL
-              {deferred}
-              AND EXISTS (SELECT 1 FROM ({scope}))
-            GROUP BY s.recording_id ORDER BY s.recording_id LIMIT 1
-        ''', (cursor, *map(int, retries))).fetchone()
-        if row is not None:
+        recording_id = _next_work_recording_id(conn, state, now)
+        if recording_id is not None:
             if 'next_at' in state:
                 state.pop('next_at')
                 state.pop('cursor', None)
                 checkpoint = state
-            return _work_subject(conn, row[0]), checkpoint
+            return _work_subject(conn, recording_id), checkpoint
         state.pop('cursor', None)
         state['next_at'] = now + WORK_REVISIT_SECONDS
         checkpoint = state

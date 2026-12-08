@@ -155,11 +155,19 @@ def test_saved_native_boundaries_preserve_a_local_successor(store, monkeypatch, 
     app = create_app(store, lambda: {account: remote}, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         ctx, frames = app.state.ctx, []
-        monkeypatch.setattr(ctx.bridge, '_queue_control', frames.append)
+        queued = threading.Event()
+
+        def capture(frame):
+            frames.append(frame)
+            if frame['type'] == 'radio-session':
+                queued.set()
+
+        monkeypatch.setattr(ctx.bridge, '_queue_control', capture)
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}):
             first = store.playlists.device_playlist(playlist)['entries'][0]['id']
             assert client.post('/play', json={'url': 'https://music.youtube.com/watch?v=first',
                 'mixed': True, 'playlistId': playlist, 'occurrenceId': first}).json()['ok']
+            assert queued.wait(10)
             assert ctx.work.wait(10)
             queues = [frame for frame in frames if frame['type'] == 'radio-session']
             assert queues

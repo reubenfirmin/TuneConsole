@@ -69,7 +69,7 @@ def test_wikipedia_iao_serves_cache_and_availability_during_inflight_network():
         assert slow.result(5)['title'] == 'Slow Artist'
 
 
-def test_musicbrainz_iao_does_not_block_other_keys_during_inflight_network():
+def test_musicbrainz_iao_serves_cache_and_availability_during_inflight_network():
     entered, release = Event(), Event()
 
     def fetch(request, timeout=None):
@@ -77,15 +77,18 @@ def test_musicbrainz_iao_does_not_block_other_keys_during_inflight_network():
             entered.set()
             assert release.wait(5)
             return _json_response({'id': '00000000-0000-4000-8000-000000000001', 'name': 'Slow'})
-        return _json_response({'id': '00000000-0000-4000-8000-000000000002', 'name': 'Fast'})
+        return _json_response({'id': '00000000-0000-4000-8000-000000000002', 'name': 'Cached'})
 
     iao = MusicBrainzIAO(open_fn=fetch, pacer=SimpleNamespace(wait=lambda: None))
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    assert iao.get('artist/00000000-0000-4000-8000-000000000002', {'fmt': 'json'})['name'] == 'Cached'
+    with ThreadPoolExecutor(max_workers=3) as pool:
         slow = pool.submit(iao.get, 'artist/00000000-0000-4000-8000-000000000001', {'fmt': 'json', 'q': 'slow'})
         try:
             assert entered.wait(5)
-            fast = pool.submit(iao.get, 'artist/00000000-0000-4000-8000-000000000002', {'fmt': 'json'})
-            assert fast.result(2)['name'] == 'Fast'
+            # Cache hits and availability() must return immediately while another request is in urlopen().
+            assert pool.submit(iao.get, 'artist/00000000-0000-4000-8000-000000000002',
+                               {'fmt': 'json'}).result(2)['name'] == 'Cached'
+            assert pool.submit(iao.availability).result(2).ready(0)
         finally:
             release.set()
         assert slow.result(5)['name'] == 'Slow'

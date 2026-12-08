@@ -95,7 +95,7 @@ def test_cached_seed_suggestions_recheck_skip_breaks_and_return_after_expiry(poc
     c.ctx.store.player_events.record_player_event(
         c.ctx.store.accounts.get_master_account().id, 'next', track['video_id'], 1, 200, '', None, 1234)
     if restored:
-        c.work.command(lambda: None)
+        assert c.work.wait(5)
         c.offer = None
     assert track['key'] not in {item['key'] for item in c.bootstrap()['seeds']}
     assert c.bootstrap()['seedMenu'] == offer['menu_id']

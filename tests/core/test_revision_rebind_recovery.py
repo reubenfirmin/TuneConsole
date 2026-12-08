@@ -23,7 +23,17 @@ def test_retry_initializes_attachment_after_image_load_is_interrupted(monkeypatc
                 Revisions(conn)
         assert not conn.in_transaction
 
-        revisions = Revisions(conn)
+        deserialize = conn.deserialize
+        tx_during_deserialize = []
+
+        def checked_deserialize(*args, **kwargs):
+            tx_during_deserialize.append(conn.in_transaction)
+            return deserialize(*args, **kwargs)
+
+        with monkeypatch.context() as checked:
+            checked.setattr(conn, 'deserialize', checked_deserialize)
+            revisions = Revisions(conn)
+        assert tx_during_deserialize == [False]
         conn.execute("INSERT INTO settings VALUES ('guard-input', 'committed')")
         counters = revisions.capture()
         assert counters['settings', 'key:guard-input'] > 0

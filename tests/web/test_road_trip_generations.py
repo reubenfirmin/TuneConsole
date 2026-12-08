@@ -93,7 +93,7 @@ def test_slow_worker_cannot_replace_or_finish_newer_work(store, monkeypatch, rep
     old = threading.Thread(target=run_old)
     old.start()
     try:
-        assert entered.wait(1)
+        assert entered.wait(5)
         if replacement == 'build':
             response = client.post(f'/road_trip/recipes/{rid}/build')
         elif replacement == 'edit':

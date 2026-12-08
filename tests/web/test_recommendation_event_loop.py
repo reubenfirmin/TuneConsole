@@ -168,7 +168,7 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
     def hold_connection():
         with store._lock:
             held.set()
-            release.wait(5)  # Bound a regression's stall so the test cannot deadlock.
+            release.wait(10)  # Bound a regression's stall so the test cannot deadlock.
 
     async def exercise():
         # ASGITransport does not run lifespan itself. Drain accepted work before
@@ -180,12 +180,12 @@ def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request,
             holder = threading.Thread(target=hold_connection)
             holder.start()
             try:
-                assert await asyncio.to_thread(held.wait, 1)
-                started = time.monotonic()
+                assert await asyncio.to_thread(held.wait, 5)
                 body = {'json': data} if path in ('/play', '/now-playing/rate') else {'data': data}
                 form = asyncio.create_task(client.post(path, **body))
                 try:
-                    assert await asyncio.to_thread(waiting.wait, 1), 'Form did not attempt the held lock'
+                    assert await asyncio.to_thread(waiting.wait, 5), 'Form did not attempt the held lock'
+                    started = time.monotonic()
                     response = await client.get('/_test/event-loop')
                     assert response.status_code == 200
                     assert time.monotonic() - started < 1

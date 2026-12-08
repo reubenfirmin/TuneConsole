@@ -1186,6 +1186,14 @@ class PlaylistRadio:
             # track-count detector is needed to discover consumed previews.
             self.direction_jobs.request(s)
 
+    def _membership_lock(self, s):
+        with self.lock:
+            lock = getattr(s, 'membership_lock', None)
+            if lock is None:
+                lock = threading.Lock()
+                s.membership_lock = lock
+            return lock
+
     def _schedule_fast_mirror_dispatch(self, s):
         if s is self.session and not s.stop.is_set() and self.work.accepting:
             self.work.schedule(f'radio-select-dispatch-{id(s)}',
@@ -1200,7 +1208,7 @@ class PlaylistRadio:
         if not mirror or not mirror['provider_playlist_id']:
             return
         try:
-            self._sync_recording_queue(s)
+            self._sync_recording_queue(s, nonblocking=True)
         except WorkClosing:
             raise
         except Exception:
@@ -1269,25 +1277,32 @@ class PlaylistRadio:
                         s.queue_command = request
             return request
 
-    def _send_recording_membership(self, s, mirror):
+    def _send_recording_membership(self, s, mirror, *, nonblocking=False):
         """One-way delivery of the saved playlist's songs; deduplicated by our own last send."""
-        while not s.stop.is_set():
-            key = (mirror['provider_playlist_id'], mirror['local_revision'])
-            if mirror['provider_playlist_id'] and getattr(s, 'membership_command', None) == key:
-                return mirror
-            sent = self.ctx.store.playlists.publish_membership(s.local_id, self.ctx.client_provider() or {})
-            if not sent:
-                return mirror
-            # Stamp only the revision that publish_membership actually dispatched;
-            # a concurrent append can advance local_revision while sending.
-            s.membership_command = sent
-            latest = self.ctx.store.playlists.mirror_state(s.local_id) or mirror
-            if not latest['provider_playlist_id'] or (latest['provider_playlist_id'], latest['local_revision']) == sent:
-                return latest
-            mirror = latest
-        return mirror
+        lock = self._membership_lock(s)
+        if not lock.acquire(blocking=not nonblocking):
+            return mirror
+        try:
+            mirror = self.ctx.store.playlists.mirror_state(s.local_id) or mirror
+            while not s.stop.is_set():
+                key = (mirror['provider_playlist_id'], mirror['local_revision'])
+                if mirror['provider_playlist_id'] and getattr(s, 'membership_command', None) == key:
+                    return mirror
+                sent = self.ctx.store.playlists.publish_membership(s.local_id, self.ctx.client_provider() or {})
+                if not sent:
+                    return mirror
+                # Stamp only the revision that publish_membership actually dispatched;
+                # a concurrent append can advance local_revision while sending.
+                s.membership_command = sent
+                latest = self.ctx.store.playlists.mirror_state(s.local_id) or mirror
+                if not latest['provider_playlist_id'] or (latest['provider_playlist_id'], latest['local_revision']) == sent:
+                    return latest
+                mirror = latest
+            return mirror
+        finally:
+            lock.release()
 
-    def _sync_recording_queue(self, s):
+    def _sync_recording_queue(self, s, *, nonblocking=False):
         """Refresh Music's loaded tail from the ordinary playlist, without Play."""
         if s is not self.session or s.stop.is_set():
             return
@@ -1298,7 +1313,7 @@ class PlaylistRadio:
         # refreshes Music itself; the app never reads YouTube's playlist back
         # or waits for it to match the saved queue.
         try:
-            mirror = self._send_recording_membership(s, mirror)
+            mirror = self._send_recording_membership(s, mirror, nonblocking=nonblocking)
         except WorkClosing:
             raise
         except Exception:

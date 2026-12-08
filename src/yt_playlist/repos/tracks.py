@@ -102,6 +102,8 @@ class TrackRepo(Repo):
                     with self._lock:
                         if worker_settings.read(self.conn, catalog_grooming.WORK_STATE, '{}') != previous:
                             return
+                        if subject is None and catalog_grooming.has_next_work_subject(self.conn, now):
+                            return
                         worker_settings.save(self.conn, catalog_grooming.WORK_STATE, json.dumps(checkpoint))
                         saved = True
 

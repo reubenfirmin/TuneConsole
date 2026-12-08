@@ -180,6 +180,12 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
     # Replacing this stream is a new recommendation even for the same song;
     # changing the offer ID on a reused row must start a fresh visible dwell.
     # Change the served status too: an ordinary poll must retain the new offer.
+    # Freeze the fake clock across the offer/recording replacements so the
+    # 750ms dwell cannot fire during Playwright round-trips on a busy runner.
+    now = page.evaluate('Date.now() / 1000')
+    page.clock.set_fixed_time(now)
+    page.clock.pause_at(now)
+    page.clock.set_system_time(now)
     reused_row = tile.element_handle()
     reports = []
     page.on('request', lambda request: reports.append(request.post_data_json)

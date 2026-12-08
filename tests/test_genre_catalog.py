@@ -31,6 +31,7 @@ def store(_pristine_current_schema):
 @pytest.fixture(autouse=True)
 def isolated_matcher(monkeypatch):
     monkeypatch.setattr(genres, "_active", None)
+    monkeypatch.setattr(genres, "_active_keys", None)
 
 
 def test_equivalent_spellings_share_identity():
@@ -65,9 +66,12 @@ def test_restricted_catalog_caches_are_private_and_restore_the_full_vocabulary(s
         assert genre_map._load()[0]['rock'] == expected_family
         assert musical_profiles.genre_profile('Ambient') == {}
         assert not catalog.is_subgenre('Deep House', 'House')
+        assert genres.match_tag('Rock') == 'Rock'
+        assert genres.match_tag('Hip-Hop') is None
     assert genre_map.family('Rock') == family
     assert musical_profiles.genre_profile('Ambient') == profile
     assert catalog.is_subgenre('Deep House', 'House')
+    assert genres.match_tag('Hip-Hop') == 'Hip Hop'
 
 
 @pytest.mark.parametrize("left,right", [
