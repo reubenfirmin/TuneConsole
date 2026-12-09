@@ -208,6 +208,7 @@ def build(ctx, music):
             track['recordingId'] for track in catalog['tracks'].values()
             if track.get('recordingId') is not None)
         copies = catalog['copies']
+        stale_detail = False
         for row in visible:
             entry_recording_id = row['entry'].get('recordingId')
             detail = details.get(row['id'], {})
@@ -216,6 +217,7 @@ def build(ctx, music):
             # state with a stale, now-orphaned temporary recording_id.
             if entry_recording_id is not None and detail.get('recording_id') != entry_recording_id:
                 detail = {}
+                stale_detail = True
             if row['identified'] and detail:
                 row.update({field: detail[field] for field in ('title', 'artist', 'album', 'year')})
                 row['entry'] = {**row['entry'], **{field: row[field] for field in
@@ -240,12 +242,13 @@ def build(ctx, music):
             path = '/library/local/tracks' if partial else '/library/local'
             return f'{path}?{urlencode(query)}'
 
+        refresh_revision = '' if stale_detail else current_revision
         return templates.TemplateResponse(request, '_partials/local_tracks.html' if partial else 'local_tracks.html', {
             **(music.setup_status() if not partial else {}),
             **parameters, 'columns': TRACK_COLUMNS, 'counts': counts, 'tracks_url': tracks_url,
             'rows': visible, 'first': first + 1,
             'last': min(first + TRACKS_PER_PAGE, len(rows)), 'total': len(rows), 'pages': pages,
-            'refresh_url': tracks_url(partial=True, revision=current_revision),
+            'refresh_url': tracks_url(partial=True, revision=refresh_revision),
             'local_acoustid_needed': not configured, 'identifying': identifying, 'scan_active': scan_active,
             'identification_labels': IDENTIFICATION_LABELS,
         })

@@ -26,7 +26,8 @@ NOW_PLAYING_EXPIRY_S = 8.0
 _SIGNIFICANT_PLAYBACK_KEYS = (
     'video_id', 'paused', 'ended', 'output_ready', 'muted', 'tab_muted',
     'resume_unverified', 'playlist_ytm_id', 'playlist_context', 'queue_item',
-    'likeStatus', 'brand_id', 'brand_known', 'title', 'artist',
+    'likeStatus', 'brand_id', 'brand_known', 'title', 'artist', 'thumbnail',
+    'album_browse_id', 'album_context',
     'duration', 'duration_verified', 'playback_id', 'playback_failure',
 )
 
@@ -45,6 +46,8 @@ def _is_significant_observation(previous_pair, current_pair) -> bool:
             return True
     prev_pos = previous.get('position')
     cur_pos = current.get('position')
+    if _is_finite_number(prev_pos) != _is_finite_number(cur_pos):
+        return True
     if _is_finite_number(prev_pos) and _is_finite_number(cur_pos):
         if previous.get('paused') is False and prev_seen is not None and cur_seen is not None:
             expected = prev_pos + max(0.0, cur_seen - prev_seen)
@@ -154,8 +157,17 @@ class LiveEvents:
             immediate = _is_significant_observation(previous, current)
             self.notify('playback', immediate=immediate)
             return
-        if kind == 'sensor':
+        if kind == 'touch':
             self.notify('playback', immediate=False)
+            return
+        if kind == 'sensor':
+            immediate = (
+                previous is None
+                or current is None
+                or any(previous.get(k) != current.get(k)
+                       for k in ('healthy', 'recovering', 'ytm_tabs', 'responding_tabs', 'error'))
+            )
+            self.notify('playback', immediate=immediate)
             return
         self.notify('playback', immediate=True)
 
@@ -197,6 +209,10 @@ class LiveEvents:
                        if hasattr(bridge, 'expire_now_playing') else False)
             return expired, None
         return False, max(0.05, remaining + 0.05)
+
+    def open(self) -> None:
+        with self._lock:
+            self._closed = False
 
     def close(self) -> None:
         with self._lock:
@@ -251,13 +267,15 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
             return
         last_sent: dict[str, float] = {}
 
+        sender_done = asyncio.Event()
+
         async def sender():
             try:
                 while not client.closed and not live.closed:
                     client.wake.clear()
-                    expired, expiry_wait = live.check_expiry()
-                    if expired:
-                        live.notify('playback', immediate=True)
+                    # expire_now_playing() emits 'expire' -> bridge_changed('expire')
+                    # which notifies all connected clients once; do not double-notify here.
+                    _, expiry_wait = live.check_expiry()
                     control, ready, coalesce_wait = live.pop_ready(client, last_sent)
                     if control or ready:
                         for frame in control:
@@ -280,6 +298,7 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
             except (WebSocketDisconnect, RuntimeError):
                 pass
             finally:
+                sender_done.set()
                 if live.closed:
                     try:
                         await socket.close(code=1001)
@@ -287,9 +306,20 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
                         pass
 
         send_task = asyncio.create_task(sender())
+        stop_wait = asyncio.create_task(sender_done.wait())
         try:
-            while not client.closed and not live.closed:
-                message = await socket.receive_json()
+            while not client.closed and not live.closed and not sender_done.is_set():
+                recv_task = asyncio.create_task(socket.receive_json())
+                done, _ = await asyncio.wait(
+                    {recv_task, stop_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if recv_task not in done:
+                    recv_task.cancel()
+                    with CancelScope(shield=True):
+                        await asyncio.gather(recv_task, return_exceptions=True)
+                    break
+                message = recv_task.result()
                 if not isinstance(message, dict):
                     continue
                 kind = message.get('type')
@@ -301,8 +331,9 @@ def build(ctx, *, allowed_hosts=LOCAL_HOSTS) -> APIRouter:
             pass
         finally:
             live.unregister(client)
+            stop_wait.cancel()
             send_task.cancel()
             with CancelScope(shield=True):
-                await asyncio.gather(send_task, return_exceptions=True)
+                await asyncio.gather(send_task, stop_wait, return_exceptions=True)
 
     return router

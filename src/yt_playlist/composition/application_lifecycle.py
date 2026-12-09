@@ -1,6 +1,6 @@
 """Retained file, inbox and construction lifetimes shared by application readers."""
-import os
 import shutil
+import tempfile
 import uuid
 from contextlib import contextmanager, ExitStack
 
@@ -33,12 +33,13 @@ class ApplicationLifecycle:
         session.transient_radio_playlists = set()
         if session._db_path is None:
             # Register all retained owners before deriving their private memory roots.
-            roots = [metadata_runtime_files.root_for_database(None, session._evidence_key),
-                     evidence_ledger.root_for_database(None, session._evidence_key),
-                     file_paths.root_for_database(None, session._evidence_key, 'playback-feedback')]
+            owners = (evidence_ledger, served_facts, collection_recovery, group_documents,
+                      recommendation_outputs, metadata_runtime_files)
+            roots = [owner.root_for_database(None, session._evidence_key) for owner in owners]
+            roots.append(file_paths.root_for_database(None, session._evidence_key, 'playback-feedback'))
             roots.extend(file_paths.root_for_database(None, session._evidence_key, domain)
                          for domain in file_owners.owners())
-            for root in roots:
+            for root in dict.fromkeys(roots):
                 session.conn._close_callbacks.append(lambda root=root: shutil.rmtree(root, ignore_errors=True))
         session._playback_feedback = inbox_for_database(session._db_path, session._evidence_key)
         session.choice_capture = session._playback_feedback
@@ -49,7 +50,6 @@ class ApplicationLifecycle:
         reader.transient_radio_playlists = source.transient_radio_playlists
         reader.choice_capture = source.choice_capture
         reader.conn._policy_memory_key = source._evidence_key
-        reader._prepared_mix_listening = getattr(source, '_prepared_mix_listening', None)
 
     @staticmethod
     def copy_memory_state(source, reader):
@@ -68,7 +68,7 @@ class ApplicationLifecycle:
         owners = (evidence_ledger, served_facts, collection_recovery, group_documents,
                   recommendation_outputs, metadata_runtime_files)
         resolvers = tuple(owner.root_for_database for owner in owners)
-        cache_key = (path, key, os.environ.get('YT_PLAYLIST_HOME'), resolvers)
+        cache_key = (path, key, tempfile.gettempdir() if path is None else None, resolvers)
         cached = getattr(session, '_retained_reader_roots', None)
         if cached is not None and cached[0] == cache_key:
             roots = cached[1]

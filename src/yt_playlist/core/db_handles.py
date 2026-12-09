@@ -119,7 +119,9 @@ class Connection(sqlite3.Connection):
                 if isinstance(connection, Connection):
                     locks.enter_context(connection._sqlite_lock)
             result = super().backup(target, **kwargs)
-            if hasattr(target, '_write_epoch'):
+            if hasattr(target, 'bump_write_epoch'):
+                target.bump_write_epoch()
+            elif hasattr(target, '_write_epoch'):
                 target._write_epoch += 1
             return result
 

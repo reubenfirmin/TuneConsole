@@ -161,9 +161,27 @@ class Bridge:
 
     def touch_now_playing(self, *, seen_at=None):
         timestamp = time.monotonic() if seen_at is None else seen_at
+        touched = False
         with self._lock:
             if self.now_playing is not None:
                 self.now_playing_seen_at = timestamp
+                touched = True
+        if touched:
+            self._emit('touch')
+
+    def update_sensor_health(self, health: dict, *, clear_resumable: bool = False):
+        """Atomically publish sensor_health under self._lock without in-place mutation."""
+        copied = dict(health)
+        with self._lock:
+            previous = dict(self.sensor_health) if self.sensor_health is not None else None
+            self.sensor_health = copied
+            cleared_resumable = False
+            if clear_resumable:
+                cleared_resumable = self.resumable_player is not None
+                self.resumable_player = None
+                self.resumable_player_seen_at = None
+        if previous != copied or cleared_resumable:
+            self._emit('sensor', previous, copied)
 
     def clear_players(self):
         with self._lock:

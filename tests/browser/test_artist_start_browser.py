@@ -289,3 +289,70 @@ def test_required_picker_suggestions_spotify_draft_and_first_listen(
     page.screenshot(path=artifacts / 'artist-first-listen-durable.png', full_page=True)
     assert not errors
     artist_flow_evidence['status'] = 'passed'
+
+
+def test_artist_start_playback_clear_backoff_and_swap_retry(artist_app, store, page):
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    _save_artists(page, artist_app, 3)
+
+    state_requests = []
+    start_attempts = {'count': 0}
+
+    def intercept_state(route):
+        state_requests.append(time.monotonic())
+        route.continue_()
+
+    def intercept_start(route):
+        start_attempts['count'] += 1
+        if start_attempts['count'] == 1:
+            # First graduation swap fails transiently; subsequent retry must graduate.
+            route.fulfill(status=500, body='transient')
+            return
+        route.continue_()
+
+    page.goto(artist_app)
+    expect(page.locator('#onboarding-start[data-onboarding-artists]')).to_be_visible()
+
+    # 1. Cleared playback state ({error: undefined}) must not throw TypeError.
+    page.evaluate('''() => {
+        const el = document.querySelector('#onboarding-start');
+        const data = Alpine.$data(el);
+        data.pendingPlaylist = 42;
+        window.dispatchEvent(new CustomEvent('playback-state', {detail: {error: undefined}}));
+    }''')
+    assert not errors
+
+    # 2. Rapid playback-local-progress events while pending must respect backoff (no polling storm).
+    page.route('**/home/onboard/artists/state', intercept_state)
+    page.evaluate('''() => {
+        window.playbackController = {
+            state: () => ({entry: {playlistId: 42}, paused: false, starting: false, failed: false}),
+        };
+        const el = document.querySelector('#onboarding-start');
+        Alpine.$data(el).pendingPlaylist = 42;
+        sessionStorage.setItem('tc-artist-first-playlist', JSON.stringify({id: 42, expires: Date.now() + 600000}));
+        window.dispatchEvent(new CustomEvent('playback-state', {
+            detail: {entry: {playlistId: 42}, paused: false, starting: false, failed: false},
+        }));
+    }''')
+    # Wait for first check to finish and arm backoff timer, then spam 12 local progress ticks.
+    page.wait_for_function('() => Alpine.$data(document.querySelector("#onboarding-start")).playbackRetry !== null')
+    before_spam = len(state_requests)
+    page.evaluate('''() => {
+        for (let i = 0; i < 12; i++) {
+            window.dispatchEvent(new CustomEvent('playback-local-progress'));
+        }
+    }''')
+    page.wait_for_timeout(120)
+    assert len(state_requests) == before_spam, f'Expected backoff to hold, got {len(state_requests) - before_spam} extra requests'
+
+    # 3. Transient failure of /home/onboard/start swap must not prematurely graduate or clear sessionStorage.
+    page.route('**/home/onboard/start', intercept_start)
+    store.history.record_play_event(1, 'song 0-0|artist 0', 'song00', 1001,
+                                    context_choice=True, publish_progress=True)
+    page.evaluate('window.dispatchEvent(new CustomEvent("setup-progress"))')
+    page.wait_for_function('() => document.querySelector("#onboarding-start[data-onboarding-artists]") === null', timeout=5000)
+    assert start_attempts['count'] >= 2
+    assert page.evaluate('sessionStorage.getItem("tc-artist-first-playlist")') is None
+    assert not errors

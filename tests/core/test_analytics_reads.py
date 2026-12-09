@@ -44,11 +44,16 @@ def test_analytics_does_not_capture_publication_revisions_and_reuses_reader(data
     monkeypatch.setattr(database, '_make_reader', make_reader)
     assert Analytics(database).value() == 'old'
     assert Analytics(database).value() == 'old'
-    assert len(connections) == 1
-    assert not connections[0].in_transaction
-    database.conn.close()
-    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-        connections[0].execute('SELECT 1')
+    if database._db_path is not None:
+        assert len(connections) == 1
+        assert not connections[0].in_transaction
+        database.conn.close()
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connections[0].execute('SELECT 1')
+    else:
+        assert len(connections) == 2
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connections[0].execute('SELECT 1')
 
 
 def test_in_memory_private_reader_preserves_published_group_membership(store):
@@ -239,3 +244,49 @@ def test_slow_analytics_allows_foreground_write(file_backed_store, monkeypatch, 
         assert store.settings.get_setting('foreground') == 'saved'
     finally:
         store.conn.close()
+
+
+def test_pooled_reader_sees_updated_prepared_mix_listening(file_backed_store):
+    store = file_backed_store
+    try:
+        with store.read_view() as first:
+            first_conn = first.conn
+            assert first._prepared_mix_listening is None
+        marker = object()
+        store._prepared_mix_listening = marker
+        with store.read_view() as reused:
+            assert reused.conn is first_conn
+            assert reused._prepared_mix_listening is marker
+    finally:
+        store.conn.close()
+
+
+def test_top_level_pinned_read_view_tracks_pinned_epoch(file_backed_store):
+    store = file_backed_store
+    try:
+        with store.read_view(pinned=True) as reader:
+            assert reader.conn.in_transaction
+            pinned = reader.conn._pinned_epoch
+            assert pinned is not None
+            assert store.db_epoch(reader.conn) == pinned
+            store.settings.set_setting('after_pin', '1')
+            # Once a newer write commits, the pinned reader's epoch no longer matches current.
+            assert store.db_epoch(reader.conn) is None
+        assert reader.conn._pinned_epoch is None
+    finally:
+        store.conn.close()
+
+
+def test_memory_reader_db_epoch_invalidates_after_concurrent_write(store):
+    """#2428: a :memory: reader copy must not return the writer's newer epoch or poison shared caches."""
+    with store.read_view() as reader:
+        initial = store.db_epoch(reader.conn)
+        assert initial is not None
+        assert initial == store.db_epoch()
+        store.settings.set_setting('after_memory_copy', '1')
+        assert store.db_epoch(reader.conn) is None
+        # Querying a db_epoch-cached repository method on the stale reader must not store stale data
+        # under the writer's newer epoch.
+        store._local_display_metadata = None
+        reader.tracks.local_display_metadata()
+        assert getattr(store, '_local_display_metadata', None) is None

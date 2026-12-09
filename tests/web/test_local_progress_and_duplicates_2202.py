@@ -203,3 +203,29 @@ def test_duplicate_local_files_for_same_recording_show_filename_in_folder_cell(s
     assert 'Guy J - Stranger In A Strange World.mp3' in html
     assert html.count('class="local-track-filename"') == 2
     assert '<span class="local-track-filename">Unique Song.mp3</span>' not in html
+
+
+def test_local_tracks_stale_detail_mismatch_avoids_204_freeze(store, tmp_path, monkeypatch):
+    """#2428: if SQLite detail lags behind LocalMusic's published recordingId, refresh_url must not
+    carry the converged revision so the next HTMX poll renders 200 instead of freezing on 204."""
+    row = {
+        **_make_file(tmp_path, 'Z duplicate.wav'),
+        'identification': _verified(MBID_A, 'First local', 'Artist'),
+    }
+    store.tracks.publish_local_music(
+        {'folders': {str(tmp_path): {'available': True, 'indexed': 1}},
+         'files': {'local-dup': row}}, 1)
+
+    app = create_app(store, dict, background_work=False, now_fn=lambda: 100.0)
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        orig_registered = store.charts.registered_album_tracks
+        monkeypatch.setattr(
+            store.charts, 'registered_album_tracks',
+            lambda local_ids: [{**item, 'recording_id': -999} for item in orig_registered(local_ids)],
+        )
+        html = client.get('/library/local').text
+        assert 'revision=&' in html or 'revision="' in html
+        # Restoring aligned SQLite detail: polling the emitted empty-revision refresh_url returns 200, not 204.
+        monkeypatch.setattr(store.charts, 'registered_album_tracks', orig_registered)
+        resp = client.get('/library/local/tracks?q=&page=1&status=all&sort=title&direction=asc&revision=')
+        assert resp.status_code == 200

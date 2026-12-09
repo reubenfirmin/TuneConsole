@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 from time import monotonic, thread_time
 
 from yt_playlist.core.work_diagnostics import current_phase
@@ -182,7 +183,10 @@ class DiagnosticCursor(HandleCursor):
                         or self._sql.lstrip().upper().startswith(
                             ('CREATE ', 'DROP ', 'ALTER ', 'ATTACH ', 'DETACH ', 'VACUUM'))):
                     conn._last_total_changes = changes
-                    conn._write_epoch = getattr(conn, '_write_epoch', 0) + 1
+                    if hasattr(conn, 'bump_write_epoch'):
+                        conn.bump_write_epoch()
+                    else:
+                        conn._write_epoch = getattr(conn, '_write_epoch', 0) + 1
             # Sum only time inside SQLite, excluding Python work between fetches.
             try:
                 self._elapsed += monotonic() - started
@@ -267,10 +271,16 @@ class DiagnosticCursor(HandleCursor):
 
 class DiagnosticConnection(HandleConnection):
     def __init__(self, database, *args, **kwargs):
+        self._epoch_lock = threading.Lock()
         self._write_epoch = 0
         self._last_total_changes = 0
         self._is_reader = False
         super().__init__(database, *args, **kwargs)
+
+    def bump_write_epoch(self):
+        with self._epoch_lock:
+            self._write_epoch += 1
+            return self._write_epoch
     @contextmanager
     def atomic(self, *, join=False):
         """Commit an admitted unit and its receipt together across repository calls.
@@ -343,7 +353,7 @@ class DiagnosticConnection(HandleConnection):
         try:
             result = target(*args)
             if sql == "COMMIT":
-                self._write_epoch += 1
+                self.bump_write_epoch()
                 self._last_total_changes = self.total_changes
             return result
         except BaseException as exc:

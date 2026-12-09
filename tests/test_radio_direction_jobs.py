@@ -344,3 +344,103 @@ def test_initial_routing_does_not_load_restored_candidates_on_writer():
     s.directions = RadioDirections(restored, s.tracks[0])
     assert listening.direction_requests(s) == [0, 1, 2, 3]
     assert not restored.model_ready
+
+
+def test_retry_preserves_force_flag_and_notifies_when_pending_clears(monkeypatch):
+    s, listening = session()
+    work = Activity()
+    s.directions.filling = False
+    prepare = listening.prepare_direction
+    seen_force = []
+    notified = threading.Event()
+    settled = threading.Event()
+
+    def flaky(current, slot, *, force=False, **kwargs):
+        if slot == 2:
+            seen_force.append(force)
+            if len(seen_force) == 1:
+                raise RuntimeError('transient slot 2 failure')
+            return prepare(current, slot, force=force, **kwargs)
+        if slot == 3:
+            raise RuntimeError('permanent slot 3 failure')
+        return prepare(current, slot, force=force, **kwargs)
+
+    monkeypatch.setattr(listening, 'prepare_direction', flaky)
+    jobs = RadioDirectionJobs(work, listening, lambda current: current is s,
+                              lambda current, slot: None, notify=notified.set)
+    orig_finish = jobs._finish
+
+    def wrapped_finish(*args, **kwargs):
+        res = orig_finish(*args, **kwargs)
+        if not s.directions.pending:
+            settled.set()
+        return res
+
+    monkeypatch.setattr(jobs, '_finish', wrapped_finish)
+    try:
+        jobs.request(s, force=True, slots=[2, 3])
+        assert settled.wait(5)
+        assert seen_force == [True, True]
+        assert notified.is_set()
+    finally:
+        jobs.cancel(s)
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+
+
+def test_empty_publish_on_active_refill_releases_deferred_replacements(monkeypatch):
+    s, listening = session()
+    work = Activity()
+    s.directions.slots[0] = None
+    s.directions.slots[1] = None
+    released = threading.Event()
+    publish_orig = listening.publish_direction
+
+    def publish_noop(current, result):
+        if result.slot == 0:
+            return ()
+        res = publish_orig(current, result)
+        if result.slot == 1:
+            released.set()
+        return res
+
+    monkeypatch.setattr(listening, 'publish_direction', publish_noop)
+    jobs = RadioDirectionJobs(work, listening, lambda current: current is s,
+                              lambda current, slot: None)
+    try:
+        jobs.request(s, slots=[0, 1], defer_replacements=True)
+        assert released.wait(5), 'Deferred REPLACEMENT lane stayed stalled after non-None empty active publish'
+    finally:
+        jobs.cancel(s)
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+
+
+def test_schedule_runtime_error_while_closing_cancels_lane():
+    s, listening = session()
+
+    class ClosingWork:
+        accepting = False
+
+        class coordinator:
+            @staticmethod
+            def cancel(_name):
+                pass
+
+        def schedule(self, *_args, **_kwargs):
+            raise RuntimeError('coordinator closed')
+
+    work = ClosingWork()
+    jobs = RadioDirectionJobs(work, listening, lambda current: current is s, lambda *_: None)
+    # Force _current to pass during request lock, then flip accepting before schedule.
+    work.accepting = True
+
+    def closing_schedule(*_args, **_kwargs):
+        work.accepting = False
+        raise RuntimeError('coordinator closed')
+
+    work.schedule = closing_schedule
+    jobs.request(s, slots=[0])
+    assert not s.directions_pending
+    assert not s.directions.pending
+    assert not jobs._lanes

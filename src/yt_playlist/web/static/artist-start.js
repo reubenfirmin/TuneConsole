@@ -97,24 +97,30 @@ function artistStart(initial) {
       catch (error) { console.debug('[Music setup] first set playback not confirmed', error); }
     },
     checkingPlayback: false,
+    playbackRecheck: false,
     playbackRetry: null,
     playbackRetryDelay: 250,
     clearPlaybackRetry() {
       if (this.playbackRetry !== null) clearTimeout(this.playbackRetry);
       this.playbackRetry = null;
       this.playbackRetryDelay = 250;
+      this.playbackRecheck = false;
     },
-    async playback(state = window.playbackController?.state()) {
+    async playback(state = window.playbackController?.state(), {urgent = false} = {}) {
       // Creation and source dispatch do not prove listening. Observe the same
       // confirmed recording queue used by every playlist, then check history.
-      const playingPending = !!(this.pendingPlaylist && state?.entry.playlistId === this.pendingPlaylist
+      const playingPending = !!(this.pendingPlaylist && state?.entry?.playlistId === this.pendingPlaylist
           && state.paused === false && !state.starting && !state.failed);
       if (!playingPending) {
         this.clearPlaybackRetry();
         return;
       }
-      if (this.checkingPlayback) return;
+      if (this.checkingPlayback) {
+        if (urgent) this.playbackRecheck = true;
+        return;
+      }
       if (this.playbackRetry !== null) {
+        if (!urgent) return;
         clearTimeout(this.playbackRetry);
         this.playbackRetry = null;
       }
@@ -123,20 +129,30 @@ function artistStart(initial) {
       try {
         const response = await fetch('/home/onboard/artists/state', {signal: AbortSignal.timeout(3500)});
         if (response.ok && (await response.json()).complete && !this.destroyed) {
-          graduated = true;
-          this.clearPlaybackRetry();
-          this.$dispatch('artist-started');
+          const el = this.$el;
+          const host = el?.parentElement;
           await htmx.ajax('GET', '/home/onboard/start', {target: '#onboarding-start', swap: 'outerHTML'});
-          try { sessionStorage.removeItem('tc-artist-first-playlist'); } catch (_) {}
+          if (!el || !el.isConnected) {
+            graduated = true;
+            this.clearPlaybackRetry();
+            try { sessionStorage.removeItem('tc-artist-first-playlist'); } catch (_) {}
+            if (host?.isConnected) {
+              host.dispatchEvent(new CustomEvent('artist-started', {bubbles: true}));
+            } else if (typeof this.$dispatch === 'function') {
+              this.$dispatch('artist-started');
+            }
+          }
         }
       } catch (_) {} finally {
         this.checkingPlayback = false;
+        const recheck = this.playbackRecheck;
+        this.playbackRecheck = false;
         if (!graduated && !this.destroyed) {
           const current = window.playbackController?.state();
-          if (this.pendingPlaylist && current?.entry.playlistId === this.pendingPlaylist
+          if (this.pendingPlaylist && current?.entry?.playlistId === this.pendingPlaylist
               && current.paused === false && !current.starting && !current.failed) {
-            const delay = this.playbackRetryDelay;
-            this.playbackRetryDelay = Math.min(2000, delay * 2);
+            const delay = recheck ? 0 : this.playbackRetryDelay;
+            this.playbackRetryDelay = recheck ? 250 : Math.min(2000, delay * 2);
             this.playbackRetry = setTimeout(() => {
               this.playbackRetry = null;
               if (!this.destroyed) this.playback();
@@ -165,9 +181,9 @@ function artistStart(initial) {
         if (this.pendingPlaylist) {
           try { sessionStorage.setItem('tc-artist-first-playlist', JSON.stringify({id: this.pendingPlaylist, expires: Date.now() + 600000})); } catch (_) {}
         }
-        this.playback();
+        this.playback(undefined, {urgent: true});
       };
-      this.onSetupProgress = () => { if (!this.destroyed) this.playback(); };
+      this.onSetupProgress = () => { if (!this.destroyed) this.playback(undefined, {urgent: true}); };
       document.addEventListener('htmx:beforeSwap', this.beforeSwap);
       window.addEventListener('setup-progress', this.onSetupProgress);
     },

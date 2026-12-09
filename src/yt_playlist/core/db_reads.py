@@ -130,7 +130,11 @@ def read_view(source, make_reader, *, retain_files, pinned=False,
                     source._copy_memory_to(reader)
                 enable_query_only(reader.conn)
             if pinned:
-                establish_committed_view(reader.conn, pinned=True)
+                pin = getattr(source, '_pin_reader', None)
+                if pin is not None:
+                    pin(reader.conn)
+                else:
+                    establish_committed_view(reader.conn, pinned=True)
                 # Repeated work within this response sees the same SQL snapshot.
                 # Drop these values with the connection; no invalidation needed.
                 reader._memoized_read = make_pinned_memo()

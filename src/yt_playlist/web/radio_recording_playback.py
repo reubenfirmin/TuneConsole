@@ -250,21 +250,27 @@ class RecordingRadioPlayback:
         prepared = getattr(model, 'prepared', None)
         # Successive picks share catalog facts, not rankings. Each pick sees the
         # preceding saved recording, and every append retains its revision check.
-        with prepared.planning_read() if prepared is not None else nullcontext():
-            query = getattr(model, 'version_policy', None)
-            versions = query() if callable(query) else self.store.tracks.version_policy()
-            while len(s.tracks) < position + 3:
-                with self._session_lock():
-                    previous = self._selection_state(s)
-                    view = s.candidate_view()
-                # Selection can be slow. Never hold Radio's foreground lock or
-                # the writer while computing it. Publish only this prepared
-                # recording, rechecking the actual session before appending.
-                track = self.policy.next_track(view)
-                if track is None:
-                    return
-                if not self._append_prepared(s, track, previous, versions):
-                    return
+        appended = False
+        try:
+            with prepared.planning_read() if prepared is not None else nullcontext():
+                query = getattr(model, 'version_policy', None)
+                versions = query() if callable(query) else self.store.tracks.version_policy()
+                while len(s.tracks) < position + 3:
+                    with self._session_lock():
+                        previous = self._selection_state(s)
+                        view = s.candidate_view()
+                    # Selection can be slow. Never hold Radio's foreground lock or
+                    # the writer while computing it. Publish only this prepared
+                    # recording, rechecking the actual session before appending.
+                    track = self.policy.next_track(view)
+                    if track is None:
+                        break
+                    if not self._append_prepared(s, track, previous, versions, dispatch=False):
+                        break
+                    appended = True
+        finally:
+            if appended and self.dispatch_update is not None and not s.stop.is_set():
+                self.dispatch_update(s)
 
     @staticmethod
     def _selection_state(s):
@@ -277,7 +283,7 @@ class RecordingRadioPlayback:
                 active, branch['id'] if branch else None)
 
     @finalizer
-    def _append_prepared(self, s, track, previous, versions):
+    def _append_prepared(self, s, track, previous, versions, *, dispatch=True):
         with self._session_lock():
             if s.stop.is_set() or self._selection_state(s) != previous:
                 return False
@@ -289,7 +295,7 @@ class RecordingRadioPlayback:
                 self.reconcile(s)
                 return False
             s.tracks.append(track)
-            if self.dispatch_update is not None:
+            if dispatch and self.dispatch_update is not None:
                 self.dispatch_update(s)
             return True
 

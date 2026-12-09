@@ -15,3 +15,13 @@ class Store(SQLiteDatabase):
     @activity_paused.setter
     def activity_paused(self, value):
         self._activity_paused = value
+
+    @property
+    def _prepared_mix_listening(self):
+        source = getattr(self, '_evidence_source', self)
+        return source.__dict__.get('_prepared_mix_listening_value')
+
+    @_prepared_mix_listening.setter
+    def _prepared_mix_listening(self, value):
+        source = getattr(self, '_evidence_source', self)
+        source.__dict__['_prepared_mix_listening_value'] = value

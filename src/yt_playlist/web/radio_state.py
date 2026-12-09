@@ -94,6 +94,9 @@ class Session:
     feedback_checked_at: float = 0
     now_refreshing: bool = False
     now_requested_at: float | None = None
+    last_rotation_at: float = 0.0
+    membership_publishing: bool = False
+    membership_dirty: bool = False
 
     def candidate_view(self):
         future_start = max(0, self.position, self.furthest) + 1

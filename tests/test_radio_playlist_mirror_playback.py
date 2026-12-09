@@ -1127,3 +1127,153 @@ def test_server_side_observation_rotates_and_replenishes_on_air_without_ui_tab(s
         bridge.observe_player({**base, 'video_id': 'bg-rotate-01'}, seen_at=time.monotonic())
         assert radio._observe_recording_progress(s) is False
         assert s.position == 5
+
+        # History rewind via recording_resume / rotate_recording ignores stale (<8s) pre-rewind heartbeat (#2420).
+        pre_rewind_seen = time.monotonic()
+        bridge.observe_player({**base, 'video_id': 'bg-rotate-05'}, seen_at=pre_rewind_seen)
+        entries = store.playlists.device_playlist(s.local_id)['entries']
+        resumed = radio.recording_resume(s.local_id, s.episode_id, 1)
+        assert resumed['ok']
+        assert radio.rotate_recording(s.episode_id, entries[1]['id'])['changed'] is True
+        assert s.position == 1
+        assert radio._observe_recording_progress(s) is False
+        assert s.position == 1
+
+        # Atomic forward_only=True rejects backward rotation (closing concurrent skip TOCTOU).
+        assert radio.rotate_recording(s.episode_id, entries[0]['id'], forward_only=True) == {'ok': True, 'changed': False}
+        assert s.position == 1
+
+        # Intervening local-audio occurrence prevents server-side YouTube observation from skipping over it.
+        orig_entries = radio.recordings.entries
+
+        def with_local_slot(session, *, position=0, count=None, playlist=None):
+            resolved = orig_entries(session, position=position, count=count, playlist=playlist)
+            out = []
+            for offset, item in enumerate(resolved):
+                if position + offset == 2:
+                    item = {**item, 'source': 'local'}
+                out.append(item)
+            return out
+
+        monkeypatch.setattr(radio.recordings, 'entries', with_local_slot)
+        bridge.observe_player({**base, 'video_id': 'bg-rotate-03'}, seen_at=time.monotonic() + 1.0)
+        assert radio._observe_recording_progress(s) is False
+        assert s.position == 1
+        monkeypatch.setattr(radio.recordings, 'entries', orig_entries)
+
+        # Superseded playback_intent stops background observation from rotating the old On Air session.
+        bridge.begin_playback_intent()
+        bridge.observe_player({**base, 'video_id': 'bg-rotate-02'}, seen_at=time.monotonic() + 2.0)
+        assert radio._observe_recording_progress(s) is False
+        assert s.position == 1
+
+
+def test_membership_publish_single_flight_and_partial_fill_releases_replacements(store, monkeypatch):
+    """#2421: single-flight membership does not block concurrent callers, and partial fill releases Streams 2-4."""
+    account = store.accounts.upsert_account('main', None, True)
+    for index in range(4):
+        store.tracks.upsert_track(
+            f'sf-{index:02d}', f'Single Flight {index}', f'Artist {index}',
+            duration_s=180, available=True,
+        )
+    remote = MirrorClient()
+    app = create_app(store, lambda: {account: remote}, background_work=False)
+    with TestClient(app, base_url='http://localhost'):
+        ctx = app.state.ctx
+        radio = ctx.radio
+        rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
+        # Partial fill: yield only 1 successor then None (so queue length is 2 < 3).
+        monkeypatch.setattr(radio.policy, 'next_track', _next_from([rows['sf-01']]))
+        released = []
+        orig_release = radio.direction_jobs.release_replacements
+        monkeypatch.setattr(radio.direction_jobs, 'release_replacements',
+                            lambda session: (released.append(session), orig_release(session))[1])
+
+        started = radio.start(recording_key=rows['sf-00']['key'])
+        assert started['ok']
+        assert _wait_prepared(radio)
+        s = radio.session
+        assert len(s.tracks) == 2
+        assert s in released, 'Partial 1-track fill must still release deferred REPLACEMENT lane'
+
+        # Non-blocking single-flight membership: while one publish is blocked in provider I/O,
+        # a concurrent caller returns None immediately and marks membership_dirty instead of blocking.
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        mirror = store.playlists.mirror_state(s.local_id)
+
+        def slow_publish(local_id, clients):
+            calls.append(local_id)
+            entered.set()
+            assert release.wait(5)
+            return (mirror['provider_playlist_id'], mirror['local_revision'])
+
+        monkeypatch.setattr(store.playlists, 'publish_membership', slow_publish)
+        s.membership_command = None
+        holder_result = {}
+
+        def run_holder():
+            holder_result['mirror'] = radio._send_recording_membership(s, mirror)
+
+        thread = threading.Thread(target=run_holder)
+        thread.start()
+        try:
+            assert entered.wait(5)
+            t0 = time.monotonic()
+            skipped = radio._send_recording_membership(s, mirror)
+            elapsed = time.monotonic() - t0
+            assert skipped is None
+            assert elapsed < 0.5, f'Concurrent membership caller blocked for {elapsed:.2f}s'
+            assert s.membership_dirty is True
+        finally:
+            release.set()
+            thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert len(calls) == 1
+        assert s.membership_publishing is False
+
+
+def test_upgrade_persist_failure_keeps_live_candidates_open_and_closes_retired(store, monkeypatch):
+    """#2421: _persist failure after candidate swap must not close the live upgrade or leak source."""
+    account = store.accounts.upsert_account('main', None, True)
+    store.tracks.upsert_track('upg-0', 'Upgrade Song', 'Artist 0', duration_s=180, available=True)
+    remote = MirrorClient()
+    app = create_app(store, lambda: {account: remote}, background_work=False)
+    with TestClient(app, base_url='http://localhost'):
+        radio = app.state.ctx.radio
+        rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
+        started = radio.start(recording_key=rows['upg-0']['key'])
+        assert started['ok']
+        assert _wait_prepared(radio)
+        s = radio.session
+        source = s.candidates
+        closed = []
+        source_close = source.close
+        monkeypatch.setattr(source, 'close', lambda: (closed.append('source'), source_close()))
+
+        class DummyUpgradeCandidates:
+            modes = {'m': []}
+            by_key = {}
+            by_video = {}
+
+            def close(self):
+                closed.append('upgrade')
+
+        dummy = DummyUpgradeCandidates()
+        upgrade = type('Upgrade', (), {
+            'candidates': dummy,
+            'directions': type('Dirs', (), {'slots': [None, None, None, None]})(),
+        })()
+        s.candidates_checked_at = 0
+        s.metadata_checked_at = time.monotonic() + 100
+        s.feedback_checked_at = time.monotonic() + 100
+        monkeypatch.setattr(type(source), 'model_ready', property(lambda _self: True))
+        monkeypatch.setattr(source, 'modes', {}, raising=False)
+        monkeypatch.setattr(radio.preparation, 'upgrade', lambda *a, **k: upgrade)
+        monkeypatch.setattr(radio, '_persist', lambda _s: (_ for _ in ()).throw(RuntimeError('disk busy')))
+
+        with pytest.raises(RuntimeError, match='disk busy'):
+            radio._maintain_recordings(s)
+        assert s.candidates is dummy
+        assert closed == ['source'], f'Expected only retired source to close, got {closed}'

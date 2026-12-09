@@ -181,3 +181,93 @@ def test_status_endpoints_expose_monotonic_live_versions(store):
             assert ws.receive_json() == {'type': 'subscribed', 'radio': 1}
         assert client.get('/bridge/status').headers['x-live-version'] == '1'
         assert client.get('/radio/status').headers['x-live-version'] == '1'
+
+
+def test_live_ws_notifies_on_sensor_health_touch_and_thumbnail_metadata():
+    now = [100.0]
+    bridge = Bridge()
+    live = LiveEvents(bridge=bridge, monotonic=lambda: now[0], coalesce_s=4.0, expiry_s=8.0)
+    bridge.add_listener(live.bridge_changed)
+    client = TestClient(_minimal_app(bridge, live))
+
+    with client.websocket_connect('/live/ws', headers={'host': 'localhost:8080'}) as ws:
+        assert ws.receive_json() == {'type': 'hello', 'playback': 0}
+
+        before_health = bridge.sensor_health
+        bridge.update_sensor_health({
+            'healthy': False, 'recovering': True, 'ytm_tabs': 1,
+            'responding_tabs': 0, 'error': 'unresponsive',
+        })
+        assert before_health is None
+        assert ws.receive_json() == {'type': 'playback'}
+        v_after_sensor = live.version('playback')
+
+        # Updating sensor health replaces the dict rather than mutating in place.
+        snapshot_health = bridge.sensor_health
+        bridge.update_sensor_health({
+            'healthy': True, 'recovering': False, 'ytm_tabs': 1,
+            'responding_tabs': 1, 'error': None,
+        })
+        assert snapshot_health['healthy'] is False
+        assert bridge.sensor_health['healthy'] is True
+        assert ws.receive_json() == {'type': 'playback'}
+        assert live.version('playback') == v_after_sensor + 1
+
+        # Thumbnail metadata changes push immediately.
+        bridge.observe_player(
+            {'video_id': 'vid-a', 'paused': False, 'position': 10.0, 'thumbnail': 'https://a'},
+            seen_at=now[0],
+        )
+        assert ws.receive_json() == {'type': 'playback'}
+        now[0] += 0.5
+        bridge.observe_player(
+            {'video_id': 'vid-a', 'paused': False, 'position': 10.5, 'thumbnail': 'https://b'},
+            seen_at=now[0],
+        )
+        assert ws.receive_json() == {'type': 'playback'}
+
+        # touch_now_playing advances playback version cleanly (coalesced).
+        v_before_touch = live.version('playback')
+        bridge.touch_now_playing()
+        assert live.version('playback') == v_before_touch + 1
+
+
+def test_live_ws_expiry_advances_playback_version_once():
+    now = [10.0]
+    bridge = Bridge()
+    live = LiveEvents(bridge=bridge, monotonic=lambda: now[0], coalesce_s=4.0, expiry_s=0.15)
+    bridge.add_listener(live.bridge_changed)
+    client = TestClient(_minimal_app(bridge, live))
+
+    with client.websocket_connect('/live/ws', headers={'host': 'localhost:8080'}) as ws:
+        assert ws.receive_json() == {'type': 'hello', 'playback': 0}
+        bridge.observe_player({'video_id': 'expiring', 'paused': False, 'position': 5.0}, seen_at=now[0])
+        assert ws.receive_json() == {'type': 'playback'}
+        v_before = live.version('playback')
+
+        now[0] += 0.25
+        assert ws.receive_json() == {'type': 'playback'}
+        assert bridge.now_playing is None
+        assert live.version('playback') == v_before + 1
+
+
+def test_live_ws_lifespan_reentry_reopens_and_reattaches_listener(store):
+    bridge = Bridge()
+    app = create_app(store, lambda: {}, bridge=bridge, background_work=False)
+    live = app.state.ctx.live_events
+
+    with TestClient(app, base_url='http://localhost'):
+        assert live.bridge_changed in bridge._listeners
+        assert not live._closed
+
+    assert live.bridge_changed not in bridge._listeners
+    assert live._closed
+
+    with TestClient(app, base_url='http://localhost') as client:
+        assert live.bridge_changed in bridge._listeners
+        assert not live._closed
+        with client.websocket_connect('/live/ws', headers={'host': 'localhost'}) as ws:
+            hello = ws.receive_json()
+            assert hello['type'] == 'hello'
+            bridge.observe_player({'video_id': 'reopened', 'paused': False}, seen_at=time.monotonic())
+            assert ws.receive_json() == {'type': 'playback'}

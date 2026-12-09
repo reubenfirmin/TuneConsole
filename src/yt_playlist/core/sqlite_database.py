@@ -127,6 +127,7 @@ class SQLiteDatabase:
             raise RuntimeError('Cannot release a pooled reader while holding its connection lock')
         reader._memoized_read = None
         conn = reader.conn
+        conn._pinned_epoch = None
         if not getattr(conn, '_handle_closed', False):
             for cursor in tuple(conn._handle_cursors):
                 try:
@@ -157,6 +158,34 @@ class SQLiteDatabase:
                 parts.append(None)
         return tuple(parts)
 
+    def _sync_data_version(self, active):
+        source = getattr(self, '_evidence_source', self)
+        writer = source._connection
+        lock = getattr(writer, '_epoch_lock', nullcontext())
+        if source._db_path is not None:
+            dv = active.execute('PRAGMA data_version').fetchone()[0]
+            with lock:
+                previous = getattr(active, '_last_data_version', None)
+                if dv != previous:
+                    if previous is not None and writer._write_epoch == getattr(active, '_seen_write_epoch', -1):
+                        writer._write_epoch += 1
+                    active._last_data_version = dv
+                    active._seen_write_epoch = writer._write_epoch
+                return writer._write_epoch, getattr(source, '_database_generation', 0)
+        with lock:
+            current = (writer._write_epoch, getattr(source, '_database_generation', 0))
+        if getattr(active, '_is_reader', False):
+            captured = getattr(active, '_memory_epoch', None)
+            if captured is None or captured != current:
+                return None
+        return current
+
+    def _pin_reader(self, conn):
+        """Establish a committed read snapshot, then stamp its synchronized epoch."""
+        establish_committed_view(conn, pinned=True)
+        conn._pinned_epoch = self._sync_data_version(conn)
+        return conn._pinned_epoch
+
     def db_epoch(self, conn=None):
         """Return a committed-state cache key without touching the writer handle from readers."""
         source = getattr(self, '_evidence_source', self)
@@ -164,18 +193,13 @@ class SQLiteDatabase:
         writer = source._connection
         if active.in_transaction:
             pinned = getattr(active, '_pinned_epoch', None) if getattr(active, '_is_reader', False) else None
-            if pinned is not None and (writer._write_epoch, getattr(source, '_database_generation', 0)) == pinned:
+            lock = getattr(writer, '_epoch_lock', nullcontext())
+            with lock:
+                current = (writer._write_epoch, getattr(source, '_database_generation', 0))
+            if pinned is not None and current == pinned:
                 return pinned
             return None
-        if source._db_path is not None:
-            dv = active.execute('PRAGMA data_version').fetchone()[0]
-            previous = getattr(active, '_last_data_version', None)
-            if dv != previous:
-                if previous is not None and writer._write_epoch == getattr(active, '_seen_write_epoch', -1):
-                    writer._write_epoch += 1
-                active._last_data_version = dv
-                active._seen_write_epoch = writer._write_epoch
-        return writer._write_epoch, getattr(source, '_database_generation', 0)
+        return self._sync_data_version(active)
 
     def _bind_repositories(self):
         # SQL repositories and the connection share the same serving lock.
@@ -188,6 +212,8 @@ class SQLiteDatabase:
     def _copy_memory_to(self, reader):
         """Copy the database and its connection-local state under the source lock."""
         self.conn.backup(reader.conn, pages=128, progress=lambda *_: check_cancellable_work())
+        with getattr(self._connection, '_epoch_lock', nullcontext()):
+            reader.conn._memory_epoch = (self._connection._write_epoch, getattr(self, '_database_generation', 0))
         self._application.copy_memory_state(self, reader)
         reader._bind_repositories()
 
@@ -212,12 +238,10 @@ class SQLiteDatabase:
                         return
                 started = pinned and not current.conn.in_transaction
                 previous_memo = getattr(current, '_memoized_read', None) if started else None
-                if started:
-                    epoch = self.db_epoch(current.conn)
-                    establish_committed_view(current.conn, pinned=True)
-                    current.conn._pinned_epoch = epoch
-                    current._memoized_read = make_pinned_memo()
                 try:
+                    if started:
+                        self._pin_reader(current.conn)
+                        current._memoized_read = make_pinned_memo()
                     yield current
                 finally:
                     if started:
@@ -259,14 +283,16 @@ class SQLiteDatabase:
                 # intervening local write, so growing the reader pool never causes
                 # spurious cache invalidations.
                 sig = self._file_signature()
-                previous_sig = getattr(self, '_last_file_sig', None)
-                if (previous_sig is not None and sig != previous_sig
-                        and self._connection._write_epoch == getattr(self, '_last_file_sig_epoch', -1)):
-                    self._connection._write_epoch += 1
-                self._last_file_sig = sig
-                self._last_file_sig_epoch = self._connection._write_epoch
-                reader.conn._last_data_version = reader.conn.execute('PRAGMA data_version').fetchone()[0]
-                reader.conn._seen_write_epoch = self._connection._write_epoch
+                dv = reader.conn.execute('PRAGMA data_version').fetchone()[0]
+                with getattr(self._connection, '_epoch_lock', nullcontext()):
+                    previous_sig = getattr(self, '_last_file_sig', None)
+                    if (previous_sig is not None and sig != previous_sig
+                            and self._connection._write_epoch == getattr(self, '_last_file_sig_epoch', -1)):
+                        self._connection._write_epoch += 1
+                    self._last_file_sig = sig
+                    self._last_file_sig_epoch = self._connection._write_epoch
+                    reader.conn._last_data_version = dv
+                    reader.conn._seen_write_epoch = self._connection._write_epoch
             if self._db_path is not None and bind_repositories:
                 reader._bind_repositories()
             return reader

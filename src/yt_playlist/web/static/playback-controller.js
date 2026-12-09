@@ -1197,7 +1197,10 @@
             this.#pauseUnrelatedYouTube(local, {connected: data.connected, playing})) return;
         // A heartbeat can still describe the state before an in-flight Play or
         // Pause. Its response must not replace the listener's pending intent.
-        const matchingNewOutput = local.awaitingOutput && local.playbackId && playing?.playback_id === local.playbackId;
+        // An observation carrying this dispatch's exact playback_id cannot have
+        // come from an earlier playback before local.acquiredAt, even if HTTP
+        // latency pushes requestedAt - age * 1000 earlier than local.acquiredAt.
+        const matchingPlayback = Boolean(local.playbackId && playing?.playback_id === local.playbackId);
         if (this.#starting || local.releasing || local.pauseCommand ||
             (!local.started && this.#pauseRequested && !local.restored && playing?.ended !== true) ||
             (!matchesYouTubePlayback(playing, local.entry.videoId, local.playbackId,
@@ -1205,7 +1208,7 @@
               !this.#nativeYouTubeEntry(local, {connected: data.connected, playing})) ||
             typeof playing.paused !== 'boolean' ||
             !Number.isFinite(age) || age < 0 || age >= (data.now_playing ? 8 : 300) ||
-            (!matchingNewOutput && local.acquiredAt !== undefined && requestedAt - age * 1000 < local.acquiredAt)) return;
+            (!matchingPlayback && local.acquiredAt !== undefined && requestedAt - age * 1000 < local.acquiredAt)) return;
         const reconcile = async () => {
           if (this.#current !== local || this.#starting) return;
           const recovering = local.failed || local.pauseFromFailure;

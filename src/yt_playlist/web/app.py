@@ -200,6 +200,10 @@ def create_app(store, client_provider, *, now_fn=time.time,
             'radio_planning=detached live_radio_reader=checkpoint-only radio_rejoin=checkpoint',
             MAX_BACKGROUND_READERS)
         ctx.work.open()
+        if getattr(ctx, 'live_events', None) is not None:
+            ctx.live_events.open()
+            if hasattr(bridge, 'add_listener'):
+                bridge.add_listener(ctx.live_events.bridge_changed)
         stop.clear()
         ctx.work.coordinator.start()
         store.choice_capture.wake()

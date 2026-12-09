@@ -659,3 +659,60 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
                             capture_output=True, text=True, timeout=8)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_observe_youtube_accepts_matching_playback_id_pause_under_http_latency():
+    """#2427: matching playback_id proves post-acquisition ownership even when HTTP latency
+    pushes requestedAt - age * 1000 earlier than local.acquiredAt."""
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise playback observation')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget(), document = new EventTarget();
+window.navigator = {locks:{request: (_, __, callback) => callback({})}};
+let now = 5000;
+const fakePerformance = {now: () => now};
+const confirmed = body => ({ok: true, json: async () => body});
+const fetch = async url => {
+  if (url === '/radio/status') return confirmed({active: false});
+  if (url === '/bridge/track-end') return confirmed({connected: true});
+  if (url === '/play') return confirmed({ok: true, playback_id: 'tok-current'});
+  return confirmed({ok: true});
+};
+const context = vm.createContext({
+  window, document, fetch, URLSearchParams, AbortController, AbortSignal,
+  performance: fakePerformance, setTimeout, clearTimeout, console, CustomEvent,
+});
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+const controller = new window.playbackController.constructor();
+(async () => {
+  await controller.play([{source: 'youtube', videoId: 'vid-1'}]);
+  assert.equal(controller.state().starting, true);
+  // First live snapshot clears awaitingOutput (paused -> false).
+  await controller.observeYouTube({
+    connected: true,
+    now_playing: {video_id: 'vid-1', playback_id: 'tok-current', paused: false, output_ready: true, snapshot_age: 0.01},
+  }, now + 5);
+  assert.equal(controller.state().starting, false);
+  assert.equal(controller.state().paused, false);
+
+  // Subsequent pause snapshot with the exact same playback_id arrives with HTTP latency
+  // making requestedAt - age * 1000 < acquiredAt (5000). It must still transition paused -> true.
+  await controller.observeYouTube({
+    connected: true,
+    now_playing: {video_id: 'vid-1', playback_id: 'tok-current', paused: true, output_ready: true, snapshot_age: 0.5},
+  }, now + 10);
+  assert.equal(controller.state().paused, true);
+
+  // A stale tokenless snapshot whose requestedAt - age * 1000 < acquiredAt must still be ignored.
+  await controller.observeYouTube({
+    connected: true,
+    now_playing: {video_id: 'vid-1', paused: false, output_ready: true, snapshot_age: 0.5},
+  }, now + 10);
+  assert.equal(controller.state().paused, true);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr

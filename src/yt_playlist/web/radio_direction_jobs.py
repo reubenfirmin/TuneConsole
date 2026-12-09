@@ -28,9 +28,10 @@ class _Lane:
 
 
 class RadioDirectionJobs:
-    def __init__(self, work, listening, current, published):
+    def __init__(self, work, listening, current, published, *, notify=None):
         self.work, self.listening = work, listening
         self.current, self.published = current, published
+        self.notify = notify
         self.lock = listening.lock
         self._lanes = {}
 
@@ -40,6 +41,33 @@ class RadioDirectionJobs:
 
     def _current(self, s):
         return self.work.accepting and not s.stop.is_set() and self.current(s)
+
+    def _sync_pending_locked(self, s):
+        pending = {queued: ('refill' if other.kind == REFILL and s.directions.slots[queued]
+                            else 'replacement')
+                   for other in self._lanes.values() if other.session is s
+                   for queued in (*other.queued, *((other.running,) if other.running is not None else ()))}
+        if s.directions:
+            # Pending artwork describes admitted work, not a snapshot of
+            # the menu that a completed reader may have replaced.
+            s.directions.pending = pending
+        s.directions_pending = bool(pending)
+        s.directions_worker_active = s.directions_pending
+        return pending
+
+    def _schedule_lane(self, s, name):
+        try:
+            # Background stream calculations use BACKGROUND parallel so they
+            # never wait behind serial maintenance AND never occupy the single
+            # foreground INTERACTIVE slot reserved for user DB actions.
+            self.work.schedule(name, lambda name=name: self._turn(name),
+                               priority=BACKGROUND, parallel=True)
+        except WorkClosing:
+            self.cancel(s)
+        except RuntimeError:
+            if self.work.accepting:
+                raise
+            self.cancel(s)
 
     def request(self, s, *, force=False, slots=None, defer_replacements=False):
         """Coalesce an ordinary event, without cancelling useful calculations.
@@ -73,15 +101,8 @@ class RadioDirectionJobs:
                                               else 'replacement')
             s.directions_pending = bool(s.directions.pending)
             s.directions_worker_active = s.directions_pending
-        for name, kind in schedule:
-            try:
-                # Background stream calculations use BACKGROUND parallel so they
-                # never wait behind serial maintenance AND never occupy the single
-                # foreground INTERACTIVE slot reserved for user DB actions.
-                self.work.schedule(name, lambda name=name: self._turn(name),
-                                   priority=BACKGROUND, parallel=True)
-            except WorkClosing:
-                self.cancel(s)
+        for name, _kind in schedule:
+            self._schedule_lane(s, name)
 
     def release_replacements(self, s):
         """Schedule deferred alternative stream slots after initial queue fill."""
@@ -93,12 +114,9 @@ class RadioDirectionJobs:
             lane.deferred = False
             if not lane.queued:
                 self._lanes.pop(name, None)
+                self._sync_pending_locked(s)
                 return
-        try:
-            self.work.schedule(name, lambda name=name: self._turn(name),
-                               priority=BACKGROUND, parallel=True)
-        except WorkClosing:
-            self.cancel(s)
+        self._schedule_lane(s, name)
 
     def cancel(self, s):
         """Stop queued work and clear transient busy state; admitted reads unwind."""
@@ -113,19 +131,32 @@ class RadioDirectionJobs:
             s.directions_pending = s.directions_worker_active = False
 
     def _turn(self, name):
+        cleared_pending = False
         with self.lock:
             lane = self._lanes.get(name)
             if lane is None:
                 return
             s = lane.session
-            if not self._current(s) or not lane.queued:
+            if not self._current(s):
                 self.cancel(s)
                 return
-            slot = next(iter(lane.queued))
-            force = lane.queued.pop(slot)
-            requested_at = lane.requested.pop(slot)
-            lane.running = slot
-            started_at = time.monotonic()
+            if not lane.queued:
+                had_pending = bool(s.directions_pending)
+                self._lanes.pop(name, None)
+                pending = self._sync_pending_locked(s)
+                cleared_pending = had_pending and not pending
+            else:
+                slot = next(iter(lane.queued))
+                force = lane.queued.pop(slot)
+                requested_at = lane.requested.pop(slot)
+                lane.running = slot
+                started_at = time.monotonic()
+        if cleared_pending:
+            if self.notify is not None:
+                self.notify()
+            return
+        if lane.running is None:
+            return
         result = None
         with self.work.worker_run('radio_preview_refill' if lane.kind == REFILL
                                   else 'radio_stream_replacement') as execution:
@@ -139,7 +170,7 @@ class RadioDirectionJobs:
                 # ordinary event can try again after those retries are spent.
                 logger.warning('On Air stream preparation deferred: slot=%s kind=%s',
                                slot, lane.kind, exc_info=True)
-            finished = finalize(self._finish, name, lane, slot, result)
+            finished = finalize(self._finish, name, lane, slot, result, force)
             if execution is not None:
                 execution.status = 'completed' if result is not None else 'deferred'
                 execution.result = (f'episode={s.episode_id} slot={slot} transition={s.transition} '
@@ -147,7 +178,7 @@ class RadioDirectionJobs:
                     f'prepare_publish={time.monotonic() - started_at:.3f}s')
             return finished
 
-    def _finish(self, name, lane, slot, result):
+    def _finish(self, name, lane, slot, result, force=False):
         with self.lock:
             s = lane.session
             if self._lanes.get(name) is not lane:
@@ -155,6 +186,7 @@ class RadioDirectionJobs:
             if not self._current(s):
                 self.cancel(s)
                 return
+            had_pending = bool(s.directions_pending)
             published = self.listening.publish_direction(s, result) if result is not None else ()
             changed = bool(published) and published[0] is not None
             lane.running = None
@@ -166,7 +198,7 @@ class RadioDirectionJobs:
                     # Retry a transient read without holding a reader or the
                     # writer during backoff. Later alternatives go first.
                     delay = .5 * 2 ** (attempts - 1) if not lane.queued else 0
-                    lane.queued.setdefault(slot, False)
+                    lane.queued[slot] = force or lane.queued.get(slot, False)
                     lane.requested.setdefault(slot, time.monotonic())
             else:
                 lane.retries.pop(slot, None)
@@ -182,17 +214,9 @@ class RadioDirectionJobs:
             more = bool(lane.queued)
             if not more:
                 self._lanes.pop(name)
-            exhausted_active = bool(lane.kind == REFILL and result is None and not more)
-            pending = {queued: ('refill' if other.kind == REFILL and s.directions.slots[queued]
-                                else 'replacement')
-                       for other in self._lanes.values() if other.session is s
-                       for queued in (*other.queued, *((other.running,) if other.running is not None else ()))}
-            if s.directions:
-                # Pending artwork describes admitted work, not a snapshot of
-                # the menu that a completed reader may have replaced.
-                s.directions.pending = pending
-            s.directions_pending = bool(pending)
-            s.directions_worker_active = s.directions_pending
+            exhausted_active = bool(lane.kind == REFILL and not changed and not more)
+            pending = self._sync_pending_locked(s)
+            cleared_pending = had_pending and not pending
             was_filling = bool(s.directions and s.directions.filling)
             if s.directions and not pending:
                 s.directions.filling = False
@@ -213,4 +237,6 @@ class RadioDirectionJobs:
             except Exception:
                 logger.warning('On Air stream publication callback deferred: slot=%s kind=%s',
                                slot, lane.kind, exc_info=True)
+        elif cleared_pending and self.notify is not None:
+            self.notify()
         return Again(delay) if more else None

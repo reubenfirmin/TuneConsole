@@ -146,13 +146,14 @@ def build(ctx, *, observations=None) -> APIRouter:
 
     @router.get("/bridge/track-end")
     def track_end():
-        playing = bridge.now_playing
-        seen = bridge.now_playing_seen_at
+        if hasattr(bridge, 'player_snapshot'):
+            playing, seen, retained, retained_at = bridge.player_snapshot()
+        else:
+            playing, seen = bridge.now_playing, bridge.now_playing_seen_at
+            retained, retained_at = bridge.resumable_player, bridge.resumable_player_seen_at
         if playing and (seen is None or time.monotonic() - seen > 8):
             playing = None
         if not playing:
-            retained = bridge.resumable_player
-            retained_at = bridge.resumable_player_seen_at
             if (bridge.connected and retained and retained.get('paused') and retained.get('ended') is True
                     and retained.get('playback_id') and retained_at is not None
                     and time.monotonic() - retained_at < 300):
@@ -390,28 +391,17 @@ def build(ctx, *, observations=None) -> APIRouter:
                     except (TypeError, ValueError):
                         logger.warning("malformed sensor-health frame, ignoring: %r", msg)
                         continue
-                    prev_health = bridge.sensor_health
-                    bridge.sensor_health = {**counts, "healthy": bool(msg.get("healthy")),
+                    health = {**counts, "healthy": bool(msg.get("healthy")),
                         "recovering": bool(msg.get("recovering")), "error": str(msg.get("error") or "")[:500]}
-                    if counts["ytm_tabs"] == 0:
-                        bridge.resumable_player = None
-                        bridge.resumable_player_seen_at = None
                     versions = msg.get("versions")
                     if isinstance(versions, list):
-                        bridge.sensor_health["versions"] = [
+                        health["versions"] = [
                             {"ok": bool(item.get("ok")), **{
                                 key: value if type(value := item.get(key)) is int and 0 <= value < 2**53 else None
                                 for key in ("tabId", "receiverRevision", "mainVersion", "mainRevision", "mainAgeMs")},
                              "capture": _capture_diagnostics(item.get("capture"))}
                             for item in versions[:8] if isinstance(item, dict)]
-                    live = getattr(ctx, 'live_events', None)
-                    if live is not None:
-                        changed = (prev_health is None
-                                   or prev_health.get('healthy') != bridge.sensor_health['healthy']
-                                   or prev_health.get('recovering') != bridge.sensor_health['recovering']
-                                   or prev_health.get('ytm_tabs') != bridge.sensor_health['ytm_tabs'])
-                        if changed:
-                            live.notify('playback', immediate=True)
+                    bridge.update_sensor_health(health, clear_resumable=counts["ytm_tabs"] == 0)
                     continue
                 if kind == "player-closed":
                     bridge.clear_players()
