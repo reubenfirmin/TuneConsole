@@ -128,6 +128,7 @@ def test_radio_starter_choices_keep_separate_offers_across_restart(route_poc, mo
         assert result['ok'] and result['used_seed_menu'] == offer['menu_id'], result
         assert result['entries'][0]['videoId'] == request['video_id']
         wait_for_preparation(current)
+        assert current.work.wait(5)
         current.work.command(drain, store, limit=128)
         return request, current.session.episode_id
 

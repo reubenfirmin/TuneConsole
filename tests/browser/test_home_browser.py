@@ -285,7 +285,8 @@ def test_genre_controls_make_mixes_in_the_tabbed_configurator(prepared_genre_app
             }
         });
     }""")
-    button.click()
+    with page.expect_response(lambda r: r.url.endswith('/home/other-genres') and r.status == 200):
+        button.click()
     expect(panel.locator("dialog")).not_to_be_visible()
     during_swap = set(page.evaluate("window.shuffledGenresBeforeSettle"))
     assert during_swap == {"ambient", "classical", "indie rock", "trance"} and not before & during_swap
@@ -293,7 +294,10 @@ def test_genre_controls_make_mixes_in_the_tabbed_configurator(prepared_genre_app
     assert after == during_swap
     cards = page.locator("#home-mode-cards [data-recipe]")
     expect(cards).to_have_count(4)
-    assert cards.evaluate_all("cards => cards.map(card => JSON.parse(card.dataset.tracks).length)") == [12] * 4
+    page.wait_for_function("""() => {
+        const cards = [...document.querySelectorAll('#home-mode-cards [data-recipe]')];
+        return cards.length === 4 && cards.every(card => JSON.parse(card.dataset.tracks).length === 12);
+    }""")
     themes = cards.evaluate_all("cards => cards.flatMap(card => JSON.parse(card.dataset.recipe).facets.genres)")
     assert len(themes) == 4 and set(themes) == {"ambient", "classical", "rock-indie", "trance"}
     panel.locator(".fp-collapse").click()

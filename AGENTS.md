@@ -344,9 +344,20 @@ gh api 'https://uploads.github.com/user-attachments/assets?name=SCREENSHOT.png&c
 - Review tickets in **In review** for correctness, implementation quality, test
   coverage, and UI behavior. Move accepted tickets to **Verified** and reopen
   tickets with demonstrated defects to **Ready**.
-- Run focused checks as needed. Share the command, result, and any failures when
-  handing testing back. Do not repeat an unchanged passing run just to produce
-  another report.
+- Run focused checks by tracing the real blast radius — never pick tests by
+  guessing filenames. Before handing work off to **In review**, grep `tests/`
+  (including ticket-numbered files like `test_*_<number>.py` and subdirectories
+  `tests/core/`, `tests/repos/`, `tests/controllers/`, `tests/providers/`,
+  `tests/web/`, `tests/browser/`) for every modified production module, changed
+  function/class/exception/key name, route path, template, and static JS/CSS
+  asset, and run all matching tests. Always run the fast repo-wide invariant
+  checks (`tests/core/test_import_boundaries.py`, `tests/test_architecture.py`,
+  `tests/core/test_fao_adoption.py`, `tests/test_theming.py`) on every change;
+  whenever app lifespan/shutdown, middleware, or `WorkerCoordinator` is touched,
+  also run representative `TestClient` lifespan route suites (e.g.,
+  `tests/test_playlists_web.py`, `tests/test_onboarding_routes.py`). Share the
+  commands, results, and any failures when handing testing back. Do not repeat
+  an unchanged passing run just to produce another report.
 - Global-suite runs share the same per-user machine lock across TuneConsole
   checkouts and worktrees. Respect that owner; do not bypass the lock for another
   global-suite run, delete its file, or kill another agent's test process.
@@ -442,11 +453,16 @@ agents hand their work to the reviewer for independent acceptance.
 - Reject thin happy-path coverage. Return tickets when obvious adjacent user
   states are unexercised or fail under real-path checks, and file targeted
   tickets immediately for adjacent surface defects uncovered during review.
-- Exercise broader adjacent browser and integration suites beyond the handoff
-  command, and whenever migrations, SQL queries, or live-library behavior are
-  involved, verify against the actual-library snapshot via
-  `./scripts/test-library.py` rather than trusting synthetic unit fixtures
-  alone.
+- Independently verify the change's blast radius before accepting: grep `tests/`
+  for all modified modules, symbols, routes, templates, and static assets
+  (including ticket-numbered test files), run any uncovered affected tests plus
+  the fast repo-wide invariant suite (`tests/core/test_import_boundaries.py`,
+  `tests/test_architecture.py`, `tests/core/test_fao_adoption.py`,
+  `tests/test_theming.py`), and exercise broader adjacent browser and
+  integration suites beyond the handoff command. Whenever migrations, SQL
+  queries, or live-library behavior are involved, verify against the
+  actual-library snapshot via `./scripts/test-library.py` rather than trusting
+  synthetic unit fixtures alone.
 - For playback, rating, queue, bridge, or extension changes, never verify using
   mocked-bridge browser tests alone or skip `full_app` / `installed_extension`
   coverage (e.g., `-k "not full_app and not installed_extension"`). Run real

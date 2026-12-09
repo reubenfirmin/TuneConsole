@@ -117,7 +117,8 @@ def test_cancelled_output_batch_keeps_only_committed_prefix_and_allows_fresh_rep
             store.recommendations.stage(prepared, build)
     committed = manifest(store, build.generation_id)
     assert len(committed) == 16
-    assert all(Path(filename).is_file() for filename, _, _ in produced)
+    assert all(Path(filename).is_file() for filename, _, _ in produced[:16])
+    assert all(not Path(filename).exists() for filename, _, _ in produced[16:])
     assert store.recommendations.head('home')['id'] == previous.generation_id
 
     monkeypatch.setattr(store.recommendations.files, 'publish_reserved', real_publish)

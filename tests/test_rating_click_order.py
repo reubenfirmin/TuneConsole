@@ -92,6 +92,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length, 5, 'dislike/skip cannot be issued twice while pending');
   assert.equal(calls[4].body.videoId, 'song');
   calls[4].resolve({ok: true, status:'DISLIKE'}); await dislike;
+  assert.equal(player.skipping, false);
 })().catch(error => {console.error(error);process.exitCode=1;});
 """
     result = subprocess.run([node, "-e", script], cwd=Path(__file__).parents[1],

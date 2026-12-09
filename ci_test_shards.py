@@ -17,7 +17,7 @@ import uuid
 import pytest
 
 BASELINE = Path(__file__).parent / ".github/test-durations.json"
-SHARD_COUNTS = (1, 2, 4, 8)
+SHARD_COUNTS = (1, 2, 4, 8, 12)
 DIAGNOSTIC_BYTES = 64 * 1024
 
 

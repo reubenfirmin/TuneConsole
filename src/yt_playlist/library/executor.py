@@ -19,8 +19,7 @@ from yt_playlist.library.playlist_mutation import (
 from yt_playlist.library.playlist_snapshot import http_status, playlist_if_present, validate_playlist, read_playlist, saved_video
 from yt_playlist.library.playlist_deletion import (
     delete_backed_up, deletion_status, pending_deletion, resume_pending_deletion, reconcile_deletion)
-from yt_playlist.library.undo_capture import (
-    capture_copy, capture_post as _capture_post, capture_post_snapshot as _capture_post_snapshot)
+from yt_playlist.library.undo_capture import capture_copy
 from yt_playlist.library.playlist_writes import (
     add_items as _add_items, add_items_resilient, account_additions, AdditionOutcome,
     PlaylistAddUncertain, retain_addition_snapshot, observe_snapshot_sources)

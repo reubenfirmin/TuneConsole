@@ -64,10 +64,10 @@ def home_control_routes(monkeypatch, home_routes_only):
 
 
 @pytest.fixture(scope='module')
-def home_page_bytecode(tmp_path_factory):
-    from jinja2 import FileSystemBytecodeCache
+def home_page_bytecode():
+    from tests.conftest import _get_session_jinja_bytecode_cache
 
-    return FileSystemBytecodeCache(str(tmp_path_factory.mktemp('home-page-bytecode')))
+    return _get_session_jinja_bytecode_cache()
 
 
 @pytest.fixture

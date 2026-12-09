@@ -150,6 +150,10 @@ class WorkerCoordinator:
         self._stopping = False
 
     @property
+    def stopping(self):
+        return self._stopping
+
+    @property
     def current(self):
         return _CURRENT.get() is self
 

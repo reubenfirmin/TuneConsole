@@ -1,6 +1,7 @@
 """Stop interrupts preparation through the ordinary application's HTTP routes."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import json
 from threading import Event, current_thread
 
 import pytest
@@ -77,6 +78,10 @@ def test_http_stop_interrupts_preparation_and_queues_only_its_checkpoint(
             # Capture the checkpoint and install save tracking only once the
             # actual writer is held, before Stop can change any live state.
             before = radio.persistence.load()
+            before_directions = {
+                'active': radio.session.directions.active,
+                'slots': json.loads(json.dumps(radio.session.directions.slots)),
+            }
             playlist = store.playlists.device_playlist(started['local_id'])
             monkeypatch.setattr(radio.persistence, 'save', record_save)
             for _ in range(2):
@@ -94,7 +99,7 @@ def test_http_stop_interrupts_preparation_and_queues_only_its_checkpoint(
                 'selected_occurrence_id'):
         assert checkpoint[key] == before[key]
     for key in ('active', 'slots'):
-        assert checkpoint['directions'][key] == before['directions'][key]
+        assert checkpoint['directions'][key] == before_directions[key]
     assert store.playlists.device_playlist(started['local_id']) == playlist
     assert saved_on and set(saved_on) == {'worker-coordinator'}
 

@@ -141,7 +141,7 @@ def live_app(store, monkeypatch, browser_template_bytecode, without_metadata_pro
 
 
 @pytest.fixture(scope='session')
-def browser_template_bytecode(tmp_path_factory):
-    from jinja2 import FileSystemBytecodeCache
+def browser_template_bytecode():
+    from tests.conftest import _get_session_jinja_bytecode_cache
 
-    return FileSystemBytecodeCache(str(tmp_path_factory.mktemp('browser-template-bytecode')))
+    return _get_session_jinja_bytecode_cache()

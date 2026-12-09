@@ -47,7 +47,7 @@ def test_2264_musicbrainz_outage_stops_work_churn_and_connected_artist_youtube_l
     now = 5000.0
     store.tracks.upsert_track('v1', 'Track One', 'Shared Name', 'Album', 200, True,
                               artist_browse_id='artist-one', created_at=10)
-    store.tracks.upsert_track('v2', 'Track Two', 'Shared Name', 'Album', 200, True,
+    store.tracks.upsert_track('v2', 'Track One (Remix)', 'Shared Name', 'Album', 200, True,
                               artist_browse_id='artist-two', created_at=11)
     a1 = store.artists.repository.provider_id('youtube', 'artist-one')
     with store.artists.repository.transaction():
@@ -95,7 +95,7 @@ def test_2264_musicbrainz_outage_stops_work_churn_and_connected_artist_youtube_l
         other.init_schema()
         other.tracks.upsert_track('o1', 'Other One', 'Shared Name', 'Album', 200, True,
                                   artist_browse_id='other-one', created_at=10)
-        other.tracks.upsert_track('o2', 'Other Two', 'Shared Name', 'Album', 200, True,
+        other.tracks.upsert_track('o2', 'Other One (Remix)', 'Shared Name', 'Album', 200, True,
                                   artist_browse_id='other-two', created_at=11)
         other_calls = []
         other_client = SimpleNamespace(

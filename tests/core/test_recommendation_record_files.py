@@ -45,14 +45,13 @@ def test_interrupted_display_retains_the_prior_head_and_pending_identity_across_
     with closing(sqlite3.connect(store._db_path)) as observer:
         observer.row_factory = sqlite3.Row
         rows = [dict(row) for row in observer.execute(RECEIPTS + ' ORDER BY id')]
-    if workflow == 'listening' and failure == 'file':
+    if failure == 'file':
         assert [row['file_status'] for row in rows] == ['ready']
     else:
         assert [row['file_status'] for row in rows] == ['ready', 'pending']
         pending = recommendation_content.record_path(owner.files.root, rows[-1]['id'])
-        assert pending.exists() is (failure == 'status')
-        if pending.exists():
-            assert fao.read(pending).bytes
+        assert pending.exists()
+        assert fao.read(pending).bytes
 
     restarted = Store(store._db_path)
     try:

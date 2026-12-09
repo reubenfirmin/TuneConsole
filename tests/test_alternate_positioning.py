@@ -266,7 +266,8 @@ def test_merge_removal_then_undo_and_sync_never_resume_the_old_placement(
     client.fail_moves = True
     executor.add_tracks_to_playlist(store, pid, chosen, client, 100, after_video_id="anchor")
     placement = store.actions.get_actions()[0]
-    before = remote(client)
+    before_local = local(store, pid)
+    before_remote = remote(client)
     other = store.playlists.upsert_playlist(iid, "OTHER", "Other", 0, "", 1)
     client._tracks["OTHER"] = []
     executor.apply_result(store, {iid: client}, [pid, other], ["anchor", "next"], pid, 101)
@@ -276,10 +277,14 @@ def test_merge_removal_then_undo_and_sync_never_resume_the_old_placement(
     for refresh in (lambda: sync.refresh_playlist(store, iid, client, "PL", "Mix", 102),
                     lambda: sync.sync_identity(store, iid, client, 103)):
         refresh()
-        assert local(store, pid) == remote(client) == ["anchor", "next"]
+        assert local(store, pid) == ["anchor", "next"]
+        assert remote(client) == before_remote
+        assert client.edited == []
     undo_action(store, merge_action.id, {iid: client}, 104)
     sync.refresh_playlist(store, iid, client, "PL", "Mix", 105)
-    assert local(store, pid) == remote(client) == before
+    assert local(store, pid) == before_local
+    assert remote(client) == before_remote
+    assert client.edited == []
     assert store.actions.get_action(placement.id).status == "cancelled"
     assert store.actions.get_action(merge_action.id).status == "undone"
 

@@ -50,3 +50,34 @@ def test_shutdown_budget_covers_first_queued_maintenance_turn(expire):
         pending.result(2)
         work.coordinator.shutdown()
         assert work.coordinator.join(2)
+
+
+def test_drain_application_handles_already_stopping_coordinator():
+    work = Activity()
+    maintenance = Event()
+    work.coordinator.shutdown()
+
+    async def close():
+        pass
+
+    worker = SimpleNamespace(shutdown=lambda: None, join=lambda timeout: True)
+    ctx = SimpleNamespace(work=work, pending_restart=SimpleNamespace(close=close),
+        radio=SimpleNamespace(stop_workers=maintenance.set), rec_worker=worker,
+        enrich_worker=worker, updater=None)
+
+    asyncio.run(drain_application(ctx, Event(), Lock(),
+        SimpleNamespace(stop=lambda: None), (), timeout=2))
+    assert maintenance.is_set()
+    assert work.coordinator.join(2)
+
+
+def test_drain_created_clients_preserves_active_lifespan_clients(store):
+    from tests.web_support import account_client, drain_created_clients
+
+    unmanaged, _, _ = account_client(store, background_work=False)
+    managed, _, _ = account_client(store, background_work=False)
+    with managed:
+        drain_created_clients()
+        assert unmanaged.app.state.ctx.work.coordinator.stopping is True
+        assert managed.app.state.ctx.work.coordinator.stopping is False
+    assert managed.app.state.ctx.work.coordinator.stopping is True

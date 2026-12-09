@@ -194,7 +194,7 @@ def test_song_version_grooming_explains_unreadable_response_recovery(live_app, p
     references = panel.locator('.mm-sources')
     references.get_by_text('Implementation references', exact=True).click()
     expect(references).to_contain_text('malformed video details, duration and credit sections')
-    expect(references).to_contain_text('Missing catalog access, temporary provider failures')
+    expect(references).to_contain_text('Missing catalog access, non-outage per-recording provider failures')
     expect(references).to_contain_text('an hourly retry while the forward sweep processes later independent recordings')
     expect(references).to_contain_text('both survive restarts')
     expect(references).to_contain_text('so a credits 404 can finish as a miss')

@@ -15,6 +15,7 @@ from .db_context import release_request_read, sql_only_request_read
 from .evidence_ledger import _mkdir, canonical
 
 _CURSORS = OrderedDict()
+_MAX_CURSORS = 32
 _LOCK = RLock()
 _ACTIVE_COLLECTORS = threading.local()
 ORPHAN_GRACE_SECONDS = 15 * 60
@@ -186,12 +187,24 @@ def collection(conn, root, *, name, valid_shard, prefixes=('',)):
     prefixes = tuple(prefixes)
     resolved_root = Path(root).resolve()
     has_close_cb = hasattr(conn, '_close_callbacks')
+    weakrefable = False
     if has_close_cb:
         key = (conn, resolved_root, name, prefixes)
-    elif isinstance(conn, (Path, str)) or conn is None:
-        key = (None, resolved_root, name, prefixes)
-    else:
-        key = (id(conn), resolved_root, name, prefixes)
+    elif conn is not None and not isinstance(conn, (Path, str)):
+        try:
+            weakref.ref(conn)
+        except TypeError:
+            weakrefable = False
+        else:
+            weakrefable = True
+            key = (id(conn), resolved_root, name, prefixes)
+    if not has_close_cb and not weakrefable:
+        cursor = Cursor(root, name, valid_shard, prefixes)
+        try:
+            yield cursor
+        finally:
+            cursor.close()
+        return
     evicted = None
     with _LOCK:
         entry = _CURSORS.pop(key, None)
@@ -214,13 +227,10 @@ def collection(conn, root, *, name, valid_shard, prefixes=('',)):
                 finalizer = None
                 if has_close_cb:
                     conn._close_callbacks.append(release)
-                elif not isinstance(conn, (Path, str)) and conn is not None:
-                    try:
-                        finalizer = weakref.finalize(conn, release)
-                    except TypeError:
-                        finalizer = None
+                else:
+                    finalizer = weakref.finalize(conn, release)
                 entry = (new_cursor, new_lock, conn if has_close_cb else None, release, finalizer)
-                if len(_CURSORS) >= 32:
+                if len(_CURSORS) >= _MAX_CURSORS:
                     evicted = _CURSORS.popitem(last=False)[1]
             else:
                 new_cursor.close()

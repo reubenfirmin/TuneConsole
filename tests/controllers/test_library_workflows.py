@@ -181,5 +181,8 @@ def test_merge_keeps_distinct_videos_and_reviewed_draft_when_write_is_uncertain(
     command = MergeDrafts(playlists, accounts, actions, apply=apply, now=lambda: 20)
     with pytest.raises(PlaylistAddUncertain):
         command.apply([1, 2])
-    apply.assert_called_once_with([1, 2], ['video-1', 'video-2'], '1', reviewed_draft=(11, 4))
+    apply.assert_called_once_with(
+        [1, 2], ['video-1', 'video-2'], '1',
+        reviewed_draft=(11, 4), ordered_tids=['v:video-1', 'v:video-2'],
+    )
     actions.delete_action.assert_not_called()

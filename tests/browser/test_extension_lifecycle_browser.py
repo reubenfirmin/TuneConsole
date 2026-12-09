@@ -33,10 +33,31 @@ EXT = Path(__file__).resolve().parents[2] / "extension"
 HTML = Path(__file__).with_name("fixtures") / "music_player.html"
 
 
-@pytest.fixture
-def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, request):
+_MUSIC_TLS_CERT = None
+
+
+def _music_tls_cert():
+    global _MUSIC_TLS_CERT
+    if _MUSIC_TLS_CERT is not None and _MUSIC_TLS_CERT[0].is_file() and _MUSIC_TLS_CERT[1].is_file():
+        return _MUSIC_TLS_CERT
     if shutil.which("openssl") is None:
         pytest.fail("OpenSSL is required for the local Music TLS fixture")
+    import atexit
+    import tempfile
+    cert_dir = Path(tempfile.mkdtemp(prefix="tc-music-tls-"))
+    atexit.register(shutil.rmtree, cert_dir, True)
+    key, certificate = cert_dir / "music.key", cert_dir / "music.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(key), "-out", str(certificate), "-days", "1",
+                    "-subj", "/CN=music.youtube.com"],
+                   check=True, capture_output=True, timeout=10)
+    _MUSIC_TLS_CERT = (key, certificate)
+    return _MUSIC_TLS_CERT
+
+
+@pytest.fixture
+def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, request):
+    key, certificate = _music_tls_cert()
     main = next((row.id for row in store.accounts.get_accounts() if row.is_master), None)
     if main is None:
         main = store.accounts.upsert_account("main", None, True)
@@ -109,11 +130,6 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
     requests = []
     # An extension-created tab can start its first navigation before Playwright attaches
     # request interception. A local TLS origin also covers that initial browser request.
-    key, certificate = tmp_path / "music.key", tmp_path / "music.crt"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                    "-keyout", str(key), "-out", str(certificate), "-days", "1",
-                    "-subj", "/CN=music.youtube.com"],
-                   check=True, capture_output=True, timeout=10)
 
     music_app = FastAPI()
     music_content = {'render': HTML.read_text}

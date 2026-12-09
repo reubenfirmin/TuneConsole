@@ -203,7 +203,8 @@ def test_mb_dependency_outage_keeps_known_mbid_and_other_providers_usable(store,
         tracks.append(store.tracks.track_for_waterfall(tid))
     providers = [musicbrainz, acousticbrainz, healthy]
     config = [{'name': p.name, 'enabled': True} for p in providers]
-    run_waterfall(store, tracks, config, lambda e: None,
+    events = []
+    run_waterfall(store, tracks, config, events.append,
                   registry={p.name: p for p in providers}, now_fn=lambda: clock[0])
     assert len(calls) == 1 and len(acoustic_calls) == 2
     assert healthy_calls == ['Song 0', 'Song 1']
@@ -211,8 +212,12 @@ def test_mb_dependency_outage_keeps_known_mbid_and_other_providers_usable(store,
     assert set(cooldowns) == {'musicbrainz'} and cooldowns['musicbrainz']['failures'] == 1
     unknown = store.enrichment_state.enrichment_provider_state(tracks[0]['recording_id'])
     known = store.enrichment_state.enrichment_provider_state(tracks[1]['recording_id'])
-    assert unknown['musicbrainz']['status'] == unknown['acousticbrainz']['status'] == 'retry'
-    assert unknown['acousticbrainz']['retry_at'] == 1120
+    assert unknown['musicbrainz']['status'] == 'retry' and unknown['musicbrainz']['retry_at'] == 1120
+    assert 'acousticbrainz' not in unknown
+    assert any(
+        e.get('provider') == 'acousticbrainz' and e.get('deferred') == 'metadata' and e.get('retry_at') == 1120
+        for e in events
+    )
     assert known['acousticbrainz']['status'] == 'found'
     assert known['acousticbrainz']['fields']['bpm'] == 123
 

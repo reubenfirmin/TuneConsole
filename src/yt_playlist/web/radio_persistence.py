@@ -1,25 +1,16 @@
 """Versioned radio checkpoints. Restoring never performs a remote read or write."""
-import hashlib
 import json
 import logging
 import threading
 
 from yt_playlist.core import radio_checkpoint
+from yt_playlist.core.radio_checkpoint import encoder_digest
 from yt_playlist.core.worker_coordinator import finalizer
 
 from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.web.radio_state import Phase, Session
 
 logger = logging.getLogger(__name__)
-
-
-def encoder_digest(model):
-    """Compact content digest so checkpoints don't embed the full ~140 KiB encoder JSON."""
-    if not isinstance(model, str) or not model:
-        return model
-    if model.startswith('sha256:') and len(model) == 71:
-        return model
-    return 'sha256:' + hashlib.sha256(model.encode('utf-8')).hexdigest()
 
 
 def _durable_signature(encoded):

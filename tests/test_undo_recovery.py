@@ -203,10 +203,13 @@ def test_original_surviving_failed_forward_delete_is_reused_without_duplicate(st
     def failed_delete(pid):
         raise TimeoutError("Forward deletion reply lost")
 
+    from yt_playlist.library.playlist_deletion import run_playlist_delete
+
     monkeypatch.setattr(client, "delete_playlist", failed_delete)
-    with pytest.raises(TimeoutError):
-        executor.apply_result(store, {iid: client}, [src, keep], ["a"], keep, 2)
+    executor.apply_result(store, {iid: client}, [src, keep], ["a"], keep, 2)
     aid = store.actions.get_actions()[0].id
+    with pytest.raises(TimeoutError):
+        run_playlist_delete(store, aid, {iid: client}, 2)
     # A later edit to the surviving original is independent of this incomplete forward delete.
     client._tracks["SOURCE"].append(_track("later", "Later", "Artist", set_video_id="later"))
     monkeypatch.setattr(client, "delete_playlist", delete)

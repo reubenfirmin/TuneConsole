@@ -145,8 +145,8 @@ if __name__ == "__main__":
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID"))
     parser.add_argument("--attempt", default=os.environ.get("GITHUB_RUN_ATTEMPT"))
-    parser.add_argument("--shards", type=int, choices=(1, 2, 4, 8), default=int(os.environ.get("SHARD_TOTAL", "4")))
-    parser.add_argument("--browser-shards", type=int, choices=(1, 2, 4, 8),
+    parser.add_argument("--shards", type=int, choices=(1, 2, 4, 8, 12), default=int(os.environ.get("SHARD_TOTAL", "4")))
+    parser.add_argument("--browser-shards", type=int, choices=(1, 2, 4, 8, 12),
                         default=int(os.environ['BROWSER_SHARD_TOTAL']) if 'BROWSER_SHARD_TOTAL' in os.environ else None)
     parser.add_argument("--timings", type=Path, default=Path("evidence"))
     parser.add_argument("--output", type=Path)

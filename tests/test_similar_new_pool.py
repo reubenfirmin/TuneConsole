@@ -5,6 +5,7 @@ only tracks that are already in your playlists: the out-of-corpus discovered poo
 it, no matter how close a match. The content space (genre/era/audio) is where that pool lives, so the
 seed's neighbours are now merged across both.
 """
+import html as html_lib
 import re
 
 from fastapi.testclient import TestClient
@@ -70,7 +71,10 @@ def test_modal_renders_a_neighbour_that_only_exists_in_the_new_pool(store, monke
                    base_url="http://127.0.0.1")
     html = c.get("/track/seedvid/similar").text
     assert "Overkill" in html and "Motorhead" in html
-    assert "ovk1" in html            # the Play link + the add-to-playlist payload both need the vid
+    discovered = store.discovery.discovered_tracks_by_keys(["overkill|motorhead"])["overkill|motorhead"]
+    assert f'"id": {discovered["recording_id"]}' in html_lib.unescape(html)
+    playlist_html = html_lib.unescape(c.get("/track/seedvid/similar?pid=1").text)
+    assert '"videoId": "ovk1"' in playlist_html
     assert tid is not None and seed_key
 
 
@@ -89,9 +93,9 @@ def test_similar_modal_uses_an_available_discovery_video_or_skips_the_recording(
                         base_url='http://127.0.0.1')
 
     def offered_videos():
-        response = client.get('/track/seed-video/similar')
+        response = client.get('/track/seed-video/similar?pid=1')
         assert response.status_code == 200
-        return re.findall(r'tcPlaySong\(\{[^}]*"video_id": "([^"]+)"', response.text)
+        return re.findall(r'"videoId":\s*"([^"]+)"', html_lib.unescape(response.text))
 
     assert offered_videos() == ['preferred-video', 'other-video']
     mark_video_unavailable(store, 'preferred-video', now=1000.)

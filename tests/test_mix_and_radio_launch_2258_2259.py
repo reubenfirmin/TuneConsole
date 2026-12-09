@@ -156,10 +156,12 @@ def test_on_air_direction_and_queue_refill_jobs_use_background_parallel_priority
         radio._dispatch_recording_boundary(s)
         radio.session = None
     names = {name.split('-')[1]: kwargs for name, kwargs in radio_scheduled}
-    for kind in ('fill', 'queue', 'publish'):
+    for kind in ('fill', 'publish'):
         assert kind in names
         assert names[kind].get('priority') == BACKGROUND
         assert names[kind].get('parallel') is True
+    assert 'queue' in names
+    assert names['queue'].get('priority') == INTERACTIVE
 
 
 def test_shell_version_meta_changes_only_on_shell_script_edits(store, tmp_path, monkeypatch):

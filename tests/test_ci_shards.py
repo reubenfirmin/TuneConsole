@@ -189,14 +189,17 @@ def test_shards_cover_every_parameter_once_and_keep_modules_together(total):
         verify(rows, "unit", total=total)
 
 
-@pytest.mark.parametrize("shard", ["1/1", "2/2", "1/4", "4/4", "1/8", "8/8", "0/4", "5/4", "1/3", "9/8", "1/16"])
+@pytest.mark.parametrize("shard", [
+    "1/1", "2/2", "1/4", "4/4", "1/8", "8/8", "1/12", "12/12",
+    "0/4", "5/4", "1/3", "9/8", "13/12", "1/16",
+])
 def test_runner_configuration_accepts_supported_splits_and_rejects_invalid_indices(tmp_path, shard):
     options = {"ci_shard": shard, "ci_shard_report": tmp_path / "shard.json",
                "ci_suite": "unit", "ci_duration_baseline": BASELINE, 'ci_source_report': None}
     registered = []
     config = SimpleNamespace(getoption=options.__getitem__, pluginmanager=SimpleNamespace(
         register=lambda plugin, name: registered.append(plugin)))
-    if shard in {"0/4", "5/4", "1/3", "9/8", "1/16"}:
+    if shard in {"0/4", "5/4", "1/3", "9/8", "13/12", "1/16"}:
         with pytest.raises(pytest.UsageError, match="INDEX/TOTAL"):
             configure_shard(config)
     else:

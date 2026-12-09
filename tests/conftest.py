@@ -71,11 +71,17 @@ def session_isolated_app_home(tmp_path_factory):
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item, nextitem):
     # Drain background coordinators for TestClients created without lifespan
-    # before Store/app-home teardown removes their database or workspace.
+    # before Store/app-home teardown removes their database or workspace, while
+    # letting lifespan-managed clients shut down cleanly during fixture teardown.
     web_support = sys.modules.get('tests.web_support')
     if web_support is not None:
         web_support.drain_created_clients()
-    return (yield)
+    try:
+        return (yield)
+    finally:
+        web_support = sys.modules.get('tests.web_support')
+        if web_support is not None:
+            web_support.drain_created_clients()
 
 
 @pytest.fixture(autouse=True)
@@ -91,11 +97,50 @@ def isolated_app_home(tmp_path, monkeypatch):
 
 _SYNC_PATCH_MODULES = frozenset({'yt_playlist.web.app', 'yt_playlist.web.background_jobs'})
 _active_sync_monkeypatch = None
+_session_jinja_bytecode_cache = None
+
+
+def _get_session_jinja_bytecode_cache():
+    global _session_jinja_bytecode_cache
+    if _session_jinja_bytecode_cache is None:
+        import jinja2
+
+        class _MemoryBytecodeCache(jinja2.BytecodeCache):
+            def __init__(self):
+                self._entries = {}
+
+            def load_bytecode(self, bucket):
+                data = self._entries.get((bucket.key, bucket.checksum))
+                if data is not None:
+                    bucket.bytecode_from_string(data)
+
+            def dump_bytecode(self, bucket):
+                if len(self._entries) > 1024:
+                    self._entries.clear()
+                self._entries[(bucket.key, bucket.checksum)] = bucket.bytecode_to_string()
+
+            def clear(self):
+                self._entries.clear()
+
+        _session_jinja_bytecode_cache = _MemoryBytecodeCache()
+    return _session_jinja_bytecode_cache
 
 
 def _patch_periodic_sync_module(monkeypatch, name, module):
     if name == 'yt_playlist.web.app':
         monkeypatch.setattr(module, 'BACKGROUND_WORK', False)
+        base_templates = module.Jinja2Templates
+        if not getattr(base_templates, '_tc_session_cached', False):
+            cache = _get_session_jinja_bytecode_cache()
+
+            def cached_templates(*args, **kwargs):
+                result = base_templates(*args, **kwargs)
+                if result.env.bytecode_cache is None:
+                    result.env.bytecode_cache = cache
+                return result
+
+            cached_templates._tc_session_cached = True
+            monkeypatch.setattr(module, 'Jinja2Templates', cached_templates)
     elif name == 'yt_playlist.web.background_jobs':
         monkeypatch.setattr(module.BackgroundJobs, '_sync', lambda *args, **kwargs: None)
 

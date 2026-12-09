@@ -62,7 +62,7 @@ BOUNDARIES = {
  },
  'external network, zip, package metadata, OS or developer log': {
   'core/command_log.py': ('CommandLog._compact', 'CommandLog.append', 'CommandLog.page', 'CommandLog.recent_like_run'),
-  'core/worker_ledger.py': ('WorkerLedger._prune_locked', 'WorkerLedger._read', 'WorkerLedger.append', 'WorkerLedger.records'),
+  'core/worker_ledger.py': ('WorkerLedger._prune_locked', 'WorkerLedger._read_lines', 'WorkerLedger.append', 'WorkerLedger.records'),
   # These open a member of an imported ZIP, bounded downloaded audio, or a
   # registered user file. None is an application-owned persisted body.
   'composition/updatecheck.py': ('_is_editable_install',),

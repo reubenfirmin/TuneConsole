@@ -165,17 +165,23 @@ def conflict(status, *, field='genre'):
             'status': status, 'revision': 3, 'evidence': {'reference': (12, 3)}}
 
 
-@pytest.mark.parametrize(('status', 'offered', 'expected'), [
-    (1, 'Rock', 1), (1, 'Jazz', 1), (2, 'Rock', 0), (0, 'Rock', 0),
+@pytest.mark.parametrize(('status', 'offered', 'expected', 'writes'), [
+    (1, 'Rock', 1, False), (1, 'Jazz', 1, True), (2, 'Rock', 0, True),
+    (0, 'Rock', 0, False), (0, 'Jazz', 0, True),
 ])
-def test_new_offers_preserve_a_user_resolution_and_reopen_automatic_convergence(enrichment, status, offered, expected):
+def test_new_offers_preserve_a_user_resolution_and_reopen_automatic_convergence(
+        enrichment, status, offered, expected, writes):
     row = conflict(status)
     enrichment.files.read.return_value = {'candidates': [{'provider': 'a', 'value': 'Rock', 'at': 9}]}
     enrichment.repository.conflict_inputs.return_value['conflicts'] = [row]
     enrichment.upsert_conflict(7, 'genre', [{'provider': 'a', 'value': offered}], now=10)
-    args = enrichment.repository.store_conflict.call_args.args
-    assert args[3] == expected
-    assert args[2][0]['value'] == offered
+    if writes:
+        args = enrichment.repository.store_conflict.call_args.args
+        assert args[3] == expected
+        assert args[2][0]['value'] == offered
+    else:
+        enrichment.repository.store_conflict.assert_not_called()
+        enrichment.files.write_reserved.assert_not_called()
     enrichment.choices.select.assert_not_called()
 
 

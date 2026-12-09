@@ -226,7 +226,7 @@ function playerStatus() {
           }
         });
       const skip = advancing
-        ? Promise.resolve(window.playbackController.command('next', entry ? undefined : videoId))
+        ? Promise.resolve(window.playbackController?.command('next', entry ? undefined : videoId))
             .catch(() => false)
         : Promise.resolve();
       const done = Promise.all([task, skip]).finally(() => {

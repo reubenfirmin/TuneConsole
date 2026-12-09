@@ -51,15 +51,20 @@ def private_store(path):
 
 def test_current_unsent_intent_survives_repair_and_admits_keeper_write(
         tmp_path, monkeypatch, _pristine_current_schema, native_sql_calls, without_query_timing):
+    from tests.sync_support import refresh_playlist
+
     monkeypatch.setenv('YT_PLAYLIST_HOME',str(tmp_path/'home'))
     path = tmp_path/'unsent.db'
     store = private_store(path)
     try:
         initialize_consumer(store, _pristine_current_schema)
         account = store.accounts.upsert_account('Owner',None,True)
-        memberships = [store.playlists.upsert_playlist(account,remote,remote,2,'',1)
-                       for remote in ('SOURCE','KEEP')]
         client = InterruptedDeletion()
+        for remote in ('SOURCE', 'KEEP'):
+            refresh_playlist(store, account, client, remote, remote, 1)
+        store.tracks.upsert_track('c', 'c', 'Artist', '', 180)
+        memberships = [store.playlists.get_playlist_for_account(account, remote).id
+                       for remote in ('SOURCE', 'KEEP')]
         def before_admission(*args,**kwargs):
             raise SystemExit('before admission')
         with monkeypatch.context() as patch:
@@ -75,6 +80,8 @@ def test_current_unsent_intent_survives_repair_and_admits_keeper_write(
         store.init_schema()
         assert dict(_step(store,action.id))==step
         _merge(store,account,memberships,client,3)
+        for pid in memberships:
+            store.playlists.reconcile_mirror(pid, {account: client})
         assert not client.attempts
         assert [[row['videoId'] for row in client._tracks[remote]] for remote in ('SOURCE','KEEP')]==[
             ['a','b','c'],['a','b','c']]

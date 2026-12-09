@@ -19,6 +19,20 @@ from yt_playlist.web.update_labels import update_instruction
 from yt_playlist.web.artist_links import navigation, radio_navigation
 
 
+_TEMPLATE_REFERENCES: dict[tuple[str, str], tuple[str, ...]] = {}
+
+
+def _referenced_templates(environment, name, source):
+    key = (name, source)
+    refs = _TEMPLATE_REFERENCES.get(key)
+    if refs is None:
+        refs = tuple(ref for ref in find_referenced_templates(environment.parse(source)) if ref)
+        if len(_TEMPLATE_REFERENCES) > 512:
+            _TEMPLATE_REFERENCES.clear()
+        _TEMPLATE_REFERENCES[key] = refs
+    return refs
+
+
 def preload_templates(environment):
     """Compile Home and its static includes before the server accepts a visit."""
     pending = ['home.html']
@@ -30,7 +44,7 @@ def preload_templates(environment):
         visited.add(name)
         environment.get_template(name)
         source, _, _ = environment.loader.get_source(environment, name)
-        pending.extend(reference for reference in find_referenced_templates(environment.parse(source)) if reference)
+        pending.extend(_referenced_templates(environment, name, source))
 
 
 def page_view(model, artists):

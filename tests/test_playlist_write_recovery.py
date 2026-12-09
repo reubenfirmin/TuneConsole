@@ -149,44 +149,7 @@ def test_uncertain_batch_distinguishes_later_unattempted_items():
     assert len(client.calls) == 1
 
 
-def test_partial_merge_does_not_claim_a_concurrent_addition_for_undo(store, monkeypatch):
-    import json
-    from tests.conftest import FakeClient, _track
-    from yt_playlist.library import executor, playlist_undo
-
-    iid = store.accounts.upsert_account('Main', None, True)
-    keeper = store.playlists.upsert_playlist(iid, 'KEEP', 'Keeper', 1, '', 1)
-    source = store.playlists.upsert_playlist(iid, 'SOURCE', 'Source', 2, '', 1)
-    tracks = {v: _track(v, v, 'Artist') for v in ('a', 'b', 'c', 'd')}
-    tids = {v: store.tracks.upsert_track(v, v, 'Artist', '', 200) for v in tracks}
-    store.playlists.set_playlist_tracks(keeper, [tids['a']])
-    store.playlists.set_playlist_tracks(source, [tids['b'], tids['d']])
-    client = FakeClient(tracks={'KEEP': [tracks['a']], 'SOURCE': [tracks['b'], tracks['d']]}, catalog=tracks)
-    add = client.add_playlist_items
-
-    def partial(playlist, videos, **kwargs):
-        add(playlist, videos[:1], **kwargs)
-        client._tracks[playlist].append(tracks['c'])  # An independent concurrent edit.
-        raise TimeoutError('response lost')
-
-    monkeypatch.setattr(client, 'add_playlist_items', partial)
-    with pytest.raises(PlaylistAddUncertain) as caught:
-        executor.apply_result(store, {iid: client}, [keeper, source], ['a', 'b', 'd'], keeper, 2)
-    assert caught.value.confirmed == ('b',) and caught.value.uncertain == ('d',)
-    assert caught.value.skipped == () and caught.value.unattempted == ()
-    assert not client.deleted and store.playlists.get_playlist(source)
-    assert store.playlists.get_playlist_track_ids(keeper) == [tids[v] for v in ('a', 'b', 'c')]
-    action = store.actions.get_actions()[0]
-    entry = json.loads(action.undo_json)['restored'][0]
-    assert entry['prev'] == ['a'] and entry['post_state'] is None and entry['post'] is None
-    writes = (list(client.added), list(client.removed), list(client.edited))
-    with pytest.raises(ValueError, match='snapshot could not be verified'):
-        playlist_undo.undo_action(store, action.id, {iid: client}, 3)
-    assert (client.added, client.removed, client.edited) == writes
-    assert [t['videoId'] for t in client._tracks['KEEP']] == ['a', 'b', 'c']
-
-
-@pytest.mark.parametrize("operation", ["generated", "add_tracks", "merge"])
+@pytest.mark.parametrize("operation", ["generated", "add_tracks"])
 def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, operation):
     import json
     from tests.conftest import FakeClient, _track
@@ -221,12 +184,9 @@ def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, o
         assert store.playlists.is_quarantined_playlist(state['playlist_scope_id'])
         return
     with pytest.raises(PlaylistAddUncertain) as failure:
-        if operation == "merge":
-            executor.apply_result(store, {identity: destination}, [source, target], ["v1", "v2"], target, 10)
-        else:
-            executor.add_tracks_to_playlist(store, target, [
-                {"videoId": t["videoId"], "title": t["title"], "artist": "Artist", "duration": 200}
-                for t in tracks], destination, 10)
+        executor.add_tracks_to_playlist(store, target, [
+            {"videoId": t["videoId"], "title": t["title"], "artist": "Artist", "duration": 200}
+            for t in tracks], destination, 10)
     assert calls == [["v1", "v2"]]
     retained = next(p for p in store.playlists.get_playlists()
                     if p.provider_playlist_id == failure.value.playlist_id)
@@ -234,13 +194,13 @@ def test_other_mutation_boundaries_retain_partial_progress(store, monkeypatch, o
     action = store.actions.get_actions()[0]
     assert json.loads(action.params_json)["added"] == 1
     undo = json.loads(action.undo_json)
-    addition = undo["restored"][0]["addition"] if operation == "merge" else undo["addition"]
-    assert addition["uncertain"] == ["v2"]
+    assert undo["addition"]["uncertain"] == ["v2"]
 
 
-@pytest.mark.parametrize('operation', ['album', 'copy_into'])
+@pytest.mark.parametrize('operation', ['album', 'copy_into', 'merge'])
 def test_album_and_copy_into_save_full_local_order_without_provider_write(store, monkeypatch, operation):
     from tests.conftest import FakeClient, _track
+    from yt_playlist.library import executor
 
     identity = store.accounts.upsert_account('Main', None, True)
     tracks = [_track('v1', 'One', 'Artist'), _track('v2', 'Two', 'Artist')]
@@ -255,12 +215,16 @@ def test_album_and_copy_into_save_full_local_order_without_provider_write(store,
         raise AssertionError('Local playlist edits must not write to YouTube')
     monkeypatch.setattr(client, 'create_playlist', unexpected_write)
     monkeypatch.setattr(client, 'add_playlist_items', unexpected_write)
+    monkeypatch.setattr(client, 'delete_playlist', unexpected_write)
 
     if operation == 'album':
         result = playlist_creation.create_playlist_from_album(store, 'ALBUM', 'Album', client, 10, identity)
         saved = result['db_pid']
-    else:
+    elif operation == 'copy_into':
         playlist_creation.copy_into_playlist(store, [source], target, client, 10)
+        saved = target
+    else:
+        executor.apply_result(store, {identity: client}, [source, target], ['v1', 'v2'], target, 10)
         saved = target
     assert store.playlists.get_playlist_track_ids(saved) == sources
     assert [item['primary_video_id'] for item in store.playlists.device_playlist(saved)['entries']] == [

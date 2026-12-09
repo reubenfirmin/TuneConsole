@@ -29,12 +29,18 @@ async def drain_application(ctx, stop, worker_lifecycle, diagnostics, threads, *
     # The deadline starts BEFORE admission to the writer. Waiting via call()
     # here used to strand an executor thread indefinitely behind a blocked
     # rating, before either of the later timed drain checks could even begin.
-    maintenance = ctx.work.coordinator.submit(stop_maintenance,
-        name='stop application maintenance', priority=URGENT)
     try:
-        await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(maintenance)), remaining())
-    except TimeoutError:
-        raise RuntimeError(f"Application shutdown timed out: {ctx.work.active}") from None
+        maintenance = ctx.work.coordinator.submit(stop_maintenance,
+            name='stop application maintenance', priority=URGENT)
+    except RuntimeError:
+        if not ctx.work.coordinator.stopping:
+            raise
+        stop_maintenance()
+    else:
+        try:
+            await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(maintenance)), remaining())
+        except TimeoutError:
+            raise RuntimeError(f"Application shutdown timed out: {ctx.work.active}") from None
     drained = await asyncio.to_thread(ctx.work.wait, remaining())
     joined = await asyncio.to_thread(ctx.work.coordinator.join, remaining())
     for thread in threads:

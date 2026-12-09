@@ -497,7 +497,7 @@ class RadioCandidates:
                         gain if posterior else 0., now, {version: allocation.get(group['group_id'], 0.)
                                     for version, group in self.modes.items()})
             posterior, gain = scoring.mode_prior(store, now) if self.modes else (None, 0.)
-            from yt_playlist.web.radio_persistence import encoder_digest
+            from yt_playlist.core.radio_checkpoint import encoder_digest
             if encoder_digest(store.rec_model.recording_encoder()) != encoder_digest(self.encoding_model):
                 posterior = None
             return ({str(mid): share for mid, share in (posterior or {}).items()
@@ -671,7 +671,7 @@ class RadioCandidates:
         # Incremental placements retain these coordinates. Only a model refit changes them.
         store = self.read_store
         with store._lock:
-            from yt_playlist.web.radio_persistence import encoder_digest
+            from yt_playlist.core.radio_checkpoint import encoder_digest
             if encoder_digest(store.rec_model.recording_encoder()) != encoder_digest(self.encoding_model):
                 return
             pools = store.rec_model.content_vector_pools(keys)

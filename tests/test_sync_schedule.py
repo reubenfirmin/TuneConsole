@@ -81,7 +81,7 @@ def test_two_accounts_retry_only_four_incomplete_playlists_and_failed_listing(no
                                    SimpleNamespace(id=second, label='Second')]},
         settings={'get_setting': None, 'set_setting': None, 'publish_values': None},
         tracks={'upsert_track': 1, 'observe_track_entry': None},
-        actions={'versions': {}, 'guard': nullcontext()},
+        actions={'versions': {}, 'guard': nullcontext(), 'get_pending_deletion': None},
         playlists={'playlist_revisions': {}, 'get_playlists': [], 'get_playlist_groups': {},
                    'playlist_reference': None, 'publish_playlist_snapshot': 1,
                    'get_playlist': None, 'ensure_playlist_thumbnail': None,

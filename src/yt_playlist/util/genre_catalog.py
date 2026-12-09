@@ -199,6 +199,7 @@ _GENRES = [
 ]
 
 
+@functools.lru_cache(maxsize=16384)
 def normalize(text):
     """Ignore case/punctuation without erasing word boundaries or accents.
 

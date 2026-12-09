@@ -330,7 +330,7 @@ def test_prepared_candidates_workflow_builds_all_platforms_without_legacy_recove
 
 def test_serial_shards_keep_minimum_runtime_resolution_checks_and_diagnostics(tmp_path, monkeypatch):
     jobs = workflow("ci")["jobs"]
-    for name, count in (("unit", 8), ("browser", 4)):
+    for name, count in (("unit", 8), ("browser", 12)):
         job = jobs[name]
         assert job["strategy"]["fail-fast"] == "false"
         assert job["strategy"]["matrix"]["shard"] == [str(index) for index in range(1, count + 1)]
@@ -428,7 +428,7 @@ def test_tests_and_measurements_can_only_run_on_prs():
         'uv run python ci_test_shards.py evidence browser --total="$BROWSER_SHARD_TOTAL"',
     ]
     assert jobs["coverage"]["env"]["UNIT_SHARD_TOTAL"] == "8"
-    assert jobs["coverage"]["env"]["BROWSER_SHARD_TOTAL"] == "4"
+    assert jobs["coverage"]["env"]["BROWSER_SHARD_TOTAL"] == "12"
     # The reporting job must never become a prerequisite of the gate it measures.
     assert "metrics" not in jobs["checks"]["needs"]
 

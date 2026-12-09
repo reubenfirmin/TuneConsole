@@ -48,9 +48,10 @@ def test_saved_radio_survives_browser_restart_and_reclaims_playback(live_app, st
             history_play.click()
         assert resumed.value.post_data_json == {
             'episode_id': 'recovery-episode', 'playlist_id': local_id, 'position': 0}
-        frame = json.loads(extension.recv(timeout=5))
-        while frame == {'ping': 1}:
+        for _ in range(10):
             frame = json.loads(extension.recv(timeout=5))
+            if frame != {'ping': 1} and frame.get('type') != 'radio-session':
+                break
         assert frame['type'] == 'navigate'
         assert f'v=saved-video&list={remote_id}' in frame['url']
         extension.send(json.dumps({'type': 'play', 'videoId': 'saved-video', 'title': 'Take Me (Mixed)',

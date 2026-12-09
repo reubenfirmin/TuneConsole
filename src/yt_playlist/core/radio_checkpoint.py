@@ -1,4 +1,14 @@
 """Decode the versioned Radio wire format without controller dependencies."""
+import hashlib
+
+
+def encoder_digest(model):
+    """Compact content digest so checkpoints don't embed the full ~140 KiB encoder JSON."""
+    if not isinstance(model, str) or not model:
+        return model
+    if model.startswith('sha256:') and len(model) == 71:
+        return model
+    return 'sha256:' + hashlib.sha256(model.encode('utf-8')).hexdigest()
 
 
 def choice_key(choice):

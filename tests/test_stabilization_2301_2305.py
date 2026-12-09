@@ -196,13 +196,13 @@ def test_request_read_honors_pinned_memo_and_preparation(file_backed_store):
 
 def test_file_collection_eviction_prunes_close_callbacks(store, tmp_path):
     before = len(store.conn._close_callbacks)
-    for index in range(12):
+    for index in range(file_collection._MAX_CURSORS + 4):
         root = tmp_path / f'root-{index}'
         root.mkdir()
         with file_collection.collection(store.conn, root, name='.cursor.json', valid_shard=lambda s: len(s) == 2):
             pass
     added = len(store.conn._close_callbacks) - before
-    assert added <= 8
+    assert added <= file_collection._MAX_CURSORS
 
 
 # --- #2303 ---

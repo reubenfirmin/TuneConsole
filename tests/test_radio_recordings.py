@@ -617,6 +617,8 @@ def test_application_rotation_immediately_removes_current_song_from_up_next(
                 assert all(current != track['key'] for branch in state['directions'] for track in branch['tracks'])
             # Showing the rotated state does not change the cached plan.
             assert radio.session.directions.slots == planned
+            if planning == 'failed':
+                assert radio.work.wait(5)
             branch = next(branch for branch in planned if branch and any(t['key'] == current for t in branch['tracks']))
             playlist = store.playlists.device_playlist(radio.session.local_id)
             stale = radio.select(branch['id'], before['menu_id'], recording_key=current)
