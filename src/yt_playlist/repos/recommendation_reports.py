@@ -156,6 +156,11 @@ class RecommendationReportsRepo(_Repo):
         with self.conn.atomic():
             return _recommendation_file_writes.reserve(self.conn, 'recommendation_report_files', surface, chunk_key, integrity)
 
+    @synchronized
+    def discard_pending_files(self, identities):
+        with self.conn.atomic():
+            return _recommendation_file_writes.discard_pending(self.conn, identities)
+
     @snapshot_read
     def manifest(self, surface):
         return manifest(self.conn, surface)

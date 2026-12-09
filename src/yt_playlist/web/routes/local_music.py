@@ -209,12 +209,18 @@ def build(ctx, music):
             if track.get('recordingId') is not None)
         copies = catalog['copies']
         for row in visible:
+            entry_recording_id = row['entry'].get('recordingId')
             detail = details.get(row['id'], {})
+            # An in-flight identification can advance LocalMusic's snapshot after
+            # this request opened its SQLite read view; never pair identified
+            # state with a stale, now-orphaned temporary recording_id.
+            if entry_recording_id is not None and detail.get('recording_id') != entry_recording_id:
+                detail = {}
             if row['identified'] and detail:
                 row.update({field: detail[field] for field in ('title', 'artist', 'album', 'year')})
                 row['entry'] = {**row['entry'], **{field: row[field] for field in
                     ('title', 'artist', 'album', 'year')}}
-            recording_id = detail.get('recording_id')
+            recording_id = entry_recording_id if entry_recording_id is not None else detail.get('recording_id')
             ref = row['entry'].get('recordingReference')
             show_file = (
                 (recording_id is not None and recording_counts.get(recording_id, 0) > 1)

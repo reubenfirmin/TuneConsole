@@ -470,3 +470,20 @@ def test_choice_inbox_queries_skip_non_choice_payloads(file_backed_store, monkey
     assert len(reads) == 2
     assert all('-choice_offer-' in name or '-choice_response-' in name for name in reads)
 
+
+def test_older_local_rating_replay_cannot_overwrite_newer_recording_rating(file_backed_store, tmp_path):
+    from tests.web.test_recording_ratings import identified_local
+    from yt_playlist.library import rating_actions
+
+    store = file_backed_store
+    recording = identified_local(store, tmp_path)
+    assert rating_actions.save(store, recording, 'LIKE', 100.0)['status'] == 'LIKE'
+    store.choice_capture.record('local_rating', {
+        'media_id': 'local-song', 'reference': '11111111-1111-4111-8111-111111111111',
+        'recording_id': recording, 'status': 'DISLIKE', 'emit': False,
+    }, 30.0)
+    assert playback_feedback.apply_frontend(store) >= 1
+    assert store.tracks.repository.recording_rating_status(recording) == 'LIKE'
+    assert store.tracks.repository.device_rating('local-song') == 'LIKE'
+
+

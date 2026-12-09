@@ -1,4 +1,5 @@
 """Versioned radio checkpoints. Restoring never performs a remote read or write."""
+import hashlib
 import json
 import logging
 import threading
@@ -10,6 +11,29 @@ from yt_playlist.rec.radio_directions import RadioDirections
 from yt_playlist.web.radio_state import Phase, Session
 
 logger = logging.getLogger(__name__)
+
+
+def encoder_digest(model):
+    """Compact content digest so checkpoints don't embed the full ~140 KiB encoder JSON."""
+    if not isinstance(model, str) or not model:
+        return model
+    if model.startswith('sha256:') and len(model) == 71:
+        return model
+    return 'sha256:' + hashlib.sha256(model.encode('utf-8')).hexdigest()
+
+
+def _durable_signature(encoded):
+    """Compare checkpoints while ignoring volatile idle now_sampled_at ticks."""
+    try:
+        state = json.loads(encoded)
+    except (TypeError, ValueError):
+        return encoded
+    context = state.get('candidate_context')
+    if isinstance(context, dict) and 'now_sampled_at' in context:
+        context = {**context, 'now_sampled_at': None}
+        state = {**state, 'candidate_context': context}
+        return json.dumps(state, sort_keys=True)
+    return encoded
 
 
 def decode(state: dict) -> dict:
@@ -33,7 +57,7 @@ def encode(s: Session) -> str:
             'now_posterior': getattr(s.candidates, 'now_posterior', {}),
             'now_sampled_at': getattr(s.candidates, 'now_sampled_at', 0),
             'now_gain': getattr(s.candidates, 'now_gain', 0.),
-            'encoding_model': getattr(s.candidates, 'encoding_model', None)},
+            'encoding_model': encoder_digest(getattr(s.candidates, 'encoding_model', None))},
         "choices": s.choices, "rejected": sorted(s.rejected),
         "selected_occurrence_id": s.selected_occurrence_id,
         "stopped": s.stopped_by_user, "halted": s.halted, "error": s.error,
@@ -139,7 +163,9 @@ class RadioPersistence:
         encoded = self.snapshot(session)
         if encoded is None:
             return
-        if encoded == self.last_saved and self.transient is None:
+        if self.transient is None and self.last_saved is not None and (
+                encoded == self.last_saved
+                or _durable_signature(encoded) == _durable_signature(self.last_saved)):
             return
         self.save(session)
 

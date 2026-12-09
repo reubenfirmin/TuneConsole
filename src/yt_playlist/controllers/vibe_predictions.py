@@ -169,7 +169,10 @@ class VibePredictions:
                 return examined
             if removed_ids:
                 self.repository.delete_unreferenced_provenance_receipts(removed_ids)
-            if not state['more'] or state['blocked']:
+            if state['blocked']:
+                self.pending_collection = True
+                return examined
+            if not state['more']:
                 self.pending_collection = False
                 return examined
             if time.monotonic() >= deadline:

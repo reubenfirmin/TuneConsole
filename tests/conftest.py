@@ -68,6 +68,16 @@ def session_isolated_app_home(tmp_path_factory):
         yield
 
 
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item, nextitem):
+    # Drain background coordinators for TestClients created without lifespan
+    # before Store/app-home teardown removes their database or workspace.
+    web_support = sys.modules.get('tests.web_support')
+    if web_support is not None:
+        web_support.drain_created_clients()
+    return (yield)
+
+
 @pytest.fixture(autouse=True)
 def isolated_app_home(tmp_path, monkeypatch):
     """Backups, action locks and settings must never touch the user's app data."""

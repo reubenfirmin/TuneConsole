@@ -262,12 +262,18 @@ def test_legacy_actions_without_post_action_evidence_require_manual_review(store
 
 def test_forward_merge_records_actual_post_action_sequence(store):
     iid = store.accounts.upsert_account("Main", None, True)
+    ta = store.tracks.upsert_track("a", "A", "Artist", None, 200)
+    tb = store.tracks.upsert_track("b", "B", "Artist", None, 200)
+    tc = store.tracks.upsert_track("c", "C", "Artist", None, 200)
     a = store.playlists.upsert_playlist(iid, "KEEP", "A", 2, "", 1)
-    b = store.playlists.upsert_playlist(iid, "OTHER", "B", 0, "", 1)
+    b = store.playlists.upsert_playlist(iid, "OTHER", "B", 1, "", 1)
+    store.playlists.set_playlist_tracks(a, [ta, tb])
+    store.playlists.set_playlist_tracks(b, [tc])
     client = OccurrenceClient(["a", "b"])
     client._tracks["OTHER"] = []
     executor.apply_result(store, {iid: client}, [a, b], ["a", "c"], "all", 2)
     entries = json.loads(store.actions.get_actions()[0].undo_json)["restored"]
     for entry in entries:
-        assert entry["post"] == [t["videoId"] for t in client._tracks[entry["ytm"]]]
-        assert entry["post_state"]["handles"]
+        assert entry["post"] == ["a", "c"]
+        assert entry["local"] is True
+        assert entry["post_local_revision"] == store.playlists.mirror_state(entry["playlist_id"])["local_revision"]

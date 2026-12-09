@@ -38,13 +38,15 @@ def credit_pair(store, monkeypatch, *, shared=True):
 
     monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_candidates', unavailable)
     youtube = SimpleNamespace(get_song=lambda video: {'videoDetails': facts[video]},
-        get_song_credits=lambda browse: credits[browse.removeprefix('MPTC')])
+        get_song_credits=lambda browse: credits[browse.removeprefix('MPTC')],
+        get_watch_playlist=lambda *_, **__: {'tracks': []},
+        get_album=lambda *_: {'tracks': []},
+        get_artist=lambda *_: {})
     return first, second, lambda: {1: youtube}, facts, credits
 
 
 def investigate(store, clients, now=30):
-    assert catalog_work_grooming._run_work_one(store, now, clients=clients)
-    assert catalog_work_grooming._run_work_one(store, now + 1, clients=clients)
+    assert catalog_work_grooming.run_one(store, now, clients=clients)
     sweep(store, now + 2)
 
 
@@ -84,7 +86,8 @@ def test_same_writers_and_shared_identity_link_different_complete_credits_during
     assert evidence['sources'][1]['songwriter_credit']['supplied_writers'] == ['A. Writer/B. Composer']
     with closing(Store(store._db_path).conn) as restarted:
         assert recording_relationships.policy(restarted) == store.tracks.version_policy()
-    assert len(json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE))['retries']) == (1 if original_work_found else 2)
+    work_state = json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE, '{}'))
+    assert 'retries' not in work_state
 
 
 def test_completed_work_persists_while_its_unreadable_video_credit_retries(store, monkeypatch):
@@ -95,8 +98,8 @@ def test_completed_work_persists_while_its_unreadable_video_credit_retries(store
     assert not grouped(store, first, second)
     detail = store.tracks.recording_relationships('original')
     assert any(row['kind'] == 'performance_of' and row['status'] == 'accepted' for row in detail['relationships'])
-    assert set(json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE))['retries']) == {
-        str(first['recording_id']), str(second['recording_id'])}
+    credit_state = json.loads(worker_settings.read(store.conn, catalog_grooming.CREDIT_STATE))
+    assert set(credit_state['retries']) == {str(first['recording_id'])}
     credits['original']['written_by']['data'] = ['A. Writer', 'B. Composer']
     investigate(store, clients, 30 + catalog_grooming.REVISIT_SECONDS)
     assert grouped(store, first, second)
@@ -134,8 +137,10 @@ def test_writer_proof_does_not_bypass_attribution_or_identity_boundaries(store, 
                     'component_of' if case == 'component' and row == second else 'performance_of',
                     'work_id', work, 'accepted', {}, row['video_id'], 20)
     # A corrected source may not be in the provider queue at all.
-    for now in (30, 31):
-        catalog_work_grooming._run_work_one(store, now, clients=clients)
+    try:
+        catalog_work_grooming.run_one(store, 30, clients=clients)
+    except IntegrationUnavailable:
+        pass
     sweep(store, 32)
     assert not grouped(store, first, second)
 
@@ -151,7 +156,7 @@ def test_retry_preserves_proof_but_confirmed_change_withdraws_it(store, monkeypa
         del credits['edit']['written_by']
     else:
         credits['edit']['written_by']['data'] = ['Other Writer']
-    investigate(store, clients, 30 + catalog_grooming.REVISIT_SECONDS)
+    investigate(store, clients, 30 + catalog_grooming.WORK_REVISIT_SECONDS)
     assert grouped(store, first, second) is (later_response == 'unreadable')
 
 
@@ -161,5 +166,5 @@ def test_manual_split_survives_repeated_writer_evidence(store, monkeypatch):
     relationship = next(row['id'] for row in store.tracks.recording_relationships('original')['relationships']
                         if row['status'] == 'accepted' and row['kind'] == 'version_group')
     store.tracks.edit_recording_relationships('original', 'split', relationship=relationship, now=40)
-    investigate(store, clients, 30 + catalog_grooming.REVISIT_SECONDS)
+    investigate(store, clients, 30 + catalog_grooming.WORK_REVISIT_SECONDS)
     assert not grouped(store, first, second)

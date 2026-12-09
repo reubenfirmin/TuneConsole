@@ -342,7 +342,9 @@ class RecordingRadioPlayback:
                 s.selected_occurrence_id = playlist['entries'][queued]['id']
             return {'ok': True, '_entry_position': queued,
                     **({} if record_choice else {'_choice': choice_payload})}
+        replay = bool(track.get('_radio_replay'))
         result = self.music().add_recording(s.local_id, TrackSelection(track_id=track['recording_id']),
+                                            allow_version_conflict=replay, allow_duplicate=replay,
                                             version_policy=version_policy)
         if result['added']:
             s.tracks.append(track)
@@ -353,16 +355,22 @@ class RecordingRadioPlayback:
             blocked = (getattr(s.candidates, 'blocked', ()) or ()) if ready else s.directions.blocked
             muted = (getattr(s.candidates, 'muted', ()) or ()) if ready else ()
             target_len = max(0, s.position) + 3
+            future_start = max(0, s.position)
             for extra in tracks[1:]:
                 if len(s.tracks) >= target_len:
                     break
+                extra_replay = bool(extra.get('_radio_replay'))
+                duplicate = (any(row['key'] == extra['key'] for row in s.tracks[future_start:])
+                             if extra_replay else any(row['key'] == extra['key'] for row in s.tracks))
                 if (extra['key'] in blocked
                         or (extra.get('artist') or '').casefold() in muted
-                        or any(row['key'] == extra['key'] for row in s.tracks)):
+                        or duplicate
+                        or (s.tracks and s.tracks[-1]['key'] == extra['key'])):
                     continue
                 try:
                     extra_result = self.music().add_recording(
                         s.local_id, TrackSelection(track_id=extra['recording_id']),
+                        allow_version_conflict=extra_replay, allow_duplicate=extra_replay,
                         version_policy=version_policy)
                 except ActionInputError as exc:
                     if exc.code == 'version_conflict':

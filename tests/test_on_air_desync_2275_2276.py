@@ -77,11 +77,11 @@ def test_update_widens_fallback_before_leaving_alternative_deck_blank():
     orig_anchor = s.candidates.direction_anchor
     calls = []
 
-    def strict_then_wide(history, other_anchors, *, excluded=(), feedback=None, mix_position=None):
+    def strict_then_wide(history, other_anchors, *, excluded=(), feedback=None, mix_position=None, **kwargs):
         calls.append((len(other_anchors), mix_position))
         if other_anchors:
             return None
-        return orig_anchor(history, [], excluded=excluded, feedback=feedback, mix_position=mix_position)
+        return orig_anchor(history, [], excluded=excluded, feedback=feedback, mix_position=mix_position, **kwargs)
 
     s.candidates.direction_anchor = strict_then_wide
     s.directions.slots[3] = None
@@ -120,4 +120,48 @@ def test_native_queue_request_includes_video_id_groups_for_multi_source_recordin
     payload = RadioPlayback._payload(req)
     assert 'videoIdGroups' in payload
     assert set(payload['videoIdGroups'][1]) == {'lnHEm3zSGrE', 'Xn37eZ3rTfs'}
+
+
+def test_mirror_requeues_changed_and_contended_publish_wakes_mirror(store):
+    account = store.accounts.upsert_account('main', None, True)
+    remote = MirrorClient()
+    pid = store.playlists.create_device_playlist(
+        'On Air Race', [_video(store, 'r0'), _video(store, 'r1')], account_id=account, generated=True)
+    store.playlists.create_first_mirror(pid, {account: remote})
+
+    outcomes = iter(['changed', 'confirmed'])
+    orig_reconcile = store.playlists.reconcile_mirror
+
+    def scripted(playlist_id, clients, **kwargs):
+        result = next(outcomes)
+        if result == 'confirmed':
+            while (res := orig_reconcile(playlist_id, clients, **kwargs)) == 'pending_update':
+                pass
+            return res
+        return result
+
+    store.playlists.reconcile_mirror = scripted
+    work = Activity()
+    try:
+        ctx = SimpleNamespace(store=store, work=work, clients=lambda: {account: remote},
+                              now_fn=lambda: 1000.0, setup=None, bridge=SimpleNamespace(connected=True, connection_id=1))
+        jobs = BackgroundJobs(ctx)
+        assert jobs._mirror() == Again(0)
+        assert list(jobs._mirror_priority) == [pid]
+        assert jobs._dirty_mirror_cursor == 0
+        assert jobs._mirror() == Again(0)
+        assert list(jobs._mirror_priority) == []
+    finally:
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)
+
+    woken = []
+    store.playlists.wake = woken.append
+    store.playlists._mirroring.add(pid)
+    try:
+        assert store.playlists.publish_membership(pid, {account: remote})
+    finally:
+        store.playlists._mirroring.remove(pid)
+    assert woken == [pid]
+
 

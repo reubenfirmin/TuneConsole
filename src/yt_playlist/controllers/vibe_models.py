@@ -121,7 +121,7 @@ class VibeModels:
             try:
                 with self.files.collection() as work:
                     if work is None:
-                        self.pending_collection = False
+                        self.pending_collection = True
                         return removed
                     for generation in work.generations(slice_limit, state=state):
                         check_cancellable_work()

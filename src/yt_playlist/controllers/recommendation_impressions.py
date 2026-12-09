@@ -41,13 +41,15 @@ class RecommendationImpressions:
         cutoff = now - served_facts.RETAIN_SECONDS
         with self.files.collector() as admitted:
             if not admitted:
-                return
+                return True
             expired = self.repository.expire_diagnostics(cutoff, limit=RETENTION_BATCH_SIZE)
             self.repository._prune_impression_batch(before)
             self.repository._prune_response_batch(before)
             if expired:
                 self.files.delete_many(expired)
-            candidates = self.files.orphan_candidates(cutoff, limit=RETENTION_BATCH_SIZE)
+            state = {'more': False}
+            candidates = self.files.orphan_candidates(cutoff, limit=RETENTION_BATCH_SIZE, state=state)
             if candidates:
                 owned = self.repository.active_diagnostics([identity for identity, _ in candidates])
                 self.files.delete_orphans([(identity, expected) for identity, expected in candidates if identity not in owned])
+            return bool(len(expired) >= RETENTION_BATCH_SIZE or state['more'])

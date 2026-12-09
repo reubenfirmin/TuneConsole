@@ -72,13 +72,18 @@ def _refresh(store, client, identity, playlist_id, title, now, *, created_at=Non
 
 def recovery_steps(undo, markers):
     steps = []
+    cancelled_backups = {entry.get("backup") for entry in undo.get("deletions", [])
+                         if entry.get("phase") == "cancelled" and entry.get("backup")}
     backups = list(undo.get("backups", []))
     if undo.get("backup"):
         backups.append(undo["backup"])
     # Restore deleted sources before removing transferred songs from keepers or a move destination.
     for index, backup in enumerate(dict.fromkeys(backups)):
-        steps.append({"kind": "backup", "backup": backup, "phase": "pending",
-                      "marker": markers[index]})
+        step = {"kind": "backup", "backup": backup, "phase": "pending",
+                "marker": markers[index]}
+        if backup in cancelled_backups:
+            step["deletion_cancelled"] = True
+        steps.append(step)
     steps.extend({"kind": "keeper", "entry": entry, "phase": "pending"}
                  for entry in undo.get("restored", []))
     if undo.get("new_ytm") is not None:
@@ -97,12 +102,16 @@ def _steps(undo, action_id):
     return recovery_steps(undo, markers)
 
 
-def _verify_restored_sources(clients, steps, files):
+def _verify_restored_sources(store, clients, steps, files):
     """Recheck durable completed steps before taking away another remote copy on a retry."""
     for step in steps:
         if step["kind"] != "backup":
             continue
         payload = files.load(step['backup'])
+        if payload.get('ytm_playlist_id') is None or step.get('restored_local_only'):
+            if store.playlists.get_playlist(step.get('created_id')) is None:
+                raise ValueError("A restored source is missing. The remaining playlists were preserved.")
+            continue
         client = _client(clients, payload.get("identity_id"))
         detail = _existing(client, step["created_id"])
         required = Counter(t["video_id"] for t in payload.get("tracks", []))
@@ -172,6 +181,11 @@ def _find_created(client, marker):
 def _restore_backup(store, clients, step, now, save, files):
     payload = files.load(step['backup'])
     if payload.get('snapshot_version') == 3 and payload.get('ytm_playlist_id') is None:
+        _restore_saved_backup(store, payload, step, now, save)
+        return
+    if (payload.get('snapshot_version') == 3 and step.get('deletion_cancelled')
+            and payload.get('identity_id') not in clients):
+        step['restored_local_only'] = True
         _restore_saved_backup(store, payload, step, now, save)
         return
     if payload.get('snapshot_version', 1) not in (1, 2, 3):
@@ -355,6 +369,9 @@ def undo_action(store, action_id, clients, now, *, files=None):
     files = files or PlaylistBackupFiles(paths.backups_dir())
     with ExitStack() as claims:
         action = store.actions.get_action(action_id)
+        if action is not None and action.status == "delete_pending":
+            from yt_playlist.library.playlist_deletion import cancel_prepared_deletions
+            action = cancel_prepared_deletions(store, action_id, now)
         if action is not None and action.status in ("delete_pending", "delete_failed"):
             from yt_playlist.library.playlist_deletion import reconcile_deletion
             reconcile_deletion(store, action_id, clients, now)
@@ -393,28 +410,53 @@ def undo_action(store, action_id, clients, now, *, files=None):
                 if step["phase"] == "complete":
                     continue
                 if step["kind"] in ("keeper", "copy", "local_copy") and not sources_verified:
-                    _verify_restored_sources(clients, recovery["steps"], files)
+                    _verify_restored_sources(store, clients, recovery["steps"], files)
                     sources_verified = True
                 if step["kind"] == "keeper":
                     entry = step["entry"]
-                    client = _client(clients, entry["identity"])
-                    target = step.get("target")
-                    if step["phase"] != "remote_complete":
-                        if target is None:
-                            detail = _existing(client, entry["ytm"])
-                            if detail is None:
-                                raise ValueError("The kept playlist is missing. Review it in YouTube Music.")
-                            target = keeper_target(entry, playlist_state(detail))
-                    pl = next((p for p in store.playlists.get_playlists() if p.account_id == entry["identity"]
-                               and p.provider_playlist_id == entry["ytm"]), None)
-                    if pl is not None:
-                        # Retire placement intent before recovery writes or its targeted
-                        # refresh; a failed recovery must not resume the superseded move.
+                    if entry.get("local"):
+                        pl = (store.playlists.get_playlist(entry["playlist_id"])
+                              if entry.get("playlist_id") is not None else None)
+                        if pl is None and entry.get("ytm") is not None:
+                            pl = next((p for p in store.playlists.get_playlists()
+                                       if p.account_id == entry["identity"]
+                                       and p.provider_playlist_id == entry["ytm"]), None)
+                        if pl is None:
+                            raise ValueError("The kept playlist is missing.")
+                        state = store.playlists.mirror_state(pl.id)
+                        if (entry.get("post_local_revision") is not None
+                                and (state is None or state["local_revision"] != entry["post_local_revision"])):
+                            raise ValueError("The saved playlist has changed. Its local edits were preserved; "
+                                             "review this Undo before continuing.")
                         cancel_insertions(store, pl.id, now)
-                    if step["phase"] != "remote_complete":
-                        _restore(client, entry["ytm"], target, step, save)
-                    _refresh(store, client, entry["identity"], entry["ytm"], pl.title if pl else None, now,
-                             merge_local=True, expected_videos=step['target'])
+                        payload = files.load(entry["backup"])
+                        saved = payload["local_playlist"]
+                        restored_entries = [
+                            (item["id"], item["track_source_id"], item["recording_id"],
+                             item["recording_reference"], item["playback_source_policy"],
+                             item["source_pin_id"])
+                            for item in saved["entries"]
+                        ]
+                        store.playlists.replace_device_playlist(pl.id, restored_entries, now=now)
+                    else:
+                        client = _client(clients, entry["identity"])
+                        target = step.get("target")
+                        if step["phase"] != "remote_complete":
+                            if target is None:
+                                detail = _existing(client, entry["ytm"])
+                                if detail is None:
+                                    raise ValueError("The kept playlist is missing. Review it in YouTube Music.")
+                                target = keeper_target(entry, playlist_state(detail))
+                        pl = next((p for p in store.playlists.get_playlists() if p.account_id == entry["identity"]
+                                   and p.provider_playlist_id == entry["ytm"]), None)
+                        if pl is not None:
+                            # Retire placement intent before recovery writes or its targeted
+                            # refresh; a failed recovery must not resume the superseded move.
+                            cancel_insertions(store, pl.id, now)
+                        if step["phase"] != "remote_complete":
+                            _restore(client, entry["ytm"], target, step, save)
+                        _refresh(store, client, entry["identity"], entry["ytm"], pl.title if pl else None, now,
+                                 merge_local=True, expected_videos=step['target'])
                 elif step["kind"] == "backup":
                     _restore_backup(store, clients, step, now, save, files)
                 elif step["kind"] == "copy":

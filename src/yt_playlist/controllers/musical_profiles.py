@@ -58,7 +58,10 @@ class MusicalProfiles:
                 return removed
             if removed_ids:
                 self.repository.delete_unreferenced_receipts(removed_ids)
-            if not state['more'] or state['blocked']:
+            if state['blocked']:
+                self.pending_collection = True
+                return removed
+            if not state['more']:
                 self.pending_collection = False
                 return removed
             if time.monotonic() >= deadline:

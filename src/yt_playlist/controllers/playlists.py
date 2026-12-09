@@ -360,6 +360,10 @@ class Playlists:
             finally:
                 with self._mirror_locks[playlist_id]:
                     self._mirroring.remove(playlist_id)
+        else:
+            # Another mirror turn held the playlist while we dispatched; wake
+            # reconciliation so this published revision is never left unrecorded.
+            self.wake(playlist_id)
         return (state['provider_playlist_id'], state['local_revision'])
 
     def create_first_mirror(self, playlist_id, clients, *, first=None, write=None):
@@ -1141,6 +1145,16 @@ class Playlists:
                 self.changed(before, playlist_id)
                 self.wake(playlist_id)
             return result
+
+    @finalizer
+    def replace_device_playlist(self, playlist_id, entries, *, now=None):
+        with self.guard():
+            before = self.snapshot(playlist_id)
+            revision = self.repository.replace_device_playlist(playlist_id, entries, now=now)
+            if revision is not None:
+                self.changed(before, playlist_id)
+                self.wake(playlist_id)
+            return revision
 
     def cleanup_attempts(self):
         return self.repository.cleanup_attempts()

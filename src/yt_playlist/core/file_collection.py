@@ -7,6 +7,7 @@ from pathlib import Path
 import threading
 from threading import RLock
 import time
+import weakref
 
 from . import fao, file_paths
 from .activity import check_cancellable_work
@@ -179,55 +180,65 @@ class Cursor:
 
 @contextmanager
 def collection(conn, root, *, name, valid_shard, prefixes=('',)):
-    # Keep at most two live directory streams per owner and eight owners in all.
-    # Restart repeats the current shard; completed shard progress survives it.
+    # Keep live directory streams per owner so 256-entry slices advance
+    # monotonically across shards of any size without livelocking on entry 0.
+    # Completed shard progress survives restarts via `.collect.json`.
     prefixes = tuple(prefixes)
-    cacheable = hasattr(conn, '_close_callbacks')
+    resolved_root = Path(root).resolve()
+    has_close_cb = hasattr(conn, '_close_callbacks')
+    if has_close_cb:
+        key = (conn, resolved_root, name, prefixes)
+    elif isinstance(conn, (Path, str)) or conn is None:
+        key = (None, resolved_root, name, prefixes)
+    else:
+        key = (id(conn), resolved_root, name, prefixes)
     evicted = None
-    if cacheable:
-        key = conn, root, name, prefixes
+    with _LOCK:
+        entry = _CURSORS.pop(key, None)
+        if entry is not None:
+            _CURSORS[key] = entry
+    if entry is None:
+        # Read checkpoint metadata outside the module lock so concurrent
+        # collectors never wait on filesystem I/O.
+        new_cursor = Cursor(root, name, valid_shard, prefixes)
+        new_lock = RLock()
         with _LOCK:
             entry = _CURSORS.pop(key, None)
-            if entry is not None:
-                _CURSORS[key] = entry
-        if entry is None:
-            # Read checkpoint metadata outside the module lock so concurrent
-            # collectors never wait on filesystem I/O.
-            new_cursor = Cursor(root, name, valid_shard, prefixes)
-            new_lock = RLock()
-            with _LOCK:
-                entry = _CURSORS.pop(key, None)
-                if entry is None:
-                    def release():
-                        with _LOCK:
-                            if _CURSORS.get(key) is entry:
-                                del _CURSORS[key]
-                        with new_lock:
-                            new_cursor.close()
-                    entry = (new_cursor, new_lock, conn, release)
-                    if len(_CURSORS) == 8:
-                        evicted = _CURSORS.popitem(last=False)[1]
+            if entry is None:
+                def release():
+                    with _LOCK:
+                        if _CURSORS.get(key) is entry:
+                            del _CURSORS[key]
+                    with new_lock:
+                        new_cursor.close()
+                finalizer = None
+                if has_close_cb:
                     conn._close_callbacks.append(release)
-                else:
-                    new_cursor.close()
-                _CURSORS[key] = entry
-        cursor, cursor_lock = entry[0], entry[1]
-        if evicted is not None:
-            evicted_cursor, evicted_lock, evicted_conn, evicted_release = evicted
+                elif not isinstance(conn, (Path, str)) and conn is not None:
+                    try:
+                        finalizer = weakref.finalize(conn, release)
+                    except TypeError:
+                        finalizer = None
+                entry = (new_cursor, new_lock, conn if has_close_cb else None, release, finalizer)
+                if len(_CURSORS) >= 32:
+                    evicted = _CURSORS.popitem(last=False)[1]
+            else:
+                new_cursor.close()
+            _CURSORS[key] = entry
+    cursor, cursor_lock = entry[0], entry[1]
+    if evicted is not None:
+        evicted_cursor, evicted_lock, evicted_conn, evicted_release, evicted_finalizer = evicted
+        if evicted_conn is not None:
             try:
                 evicted_conn._close_callbacks.remove(evicted_release)
             except (AttributeError, ValueError):
                 pass
-            with evicted_lock:
-                evicted_cursor.close()
-        with cursor_lock:
-            yield cursor
-    else:
-        cursor = Cursor(root, name, valid_shard, prefixes)
-        try:
-            yield cursor
-        finally:
-            cursor.close()
+        if evicted_finalizer is not None:
+            evicted_finalizer.detach()
+        with evicted_lock:
+            evicted_cursor.close()
+    with cursor_lock:
+        yield cursor
 
 
 def step_cursor(work, limit, classify, *, state=None):

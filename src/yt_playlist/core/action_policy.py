@@ -103,9 +103,12 @@ def progress(kind, params, plan, undo, status):
                         or item['method'] not in ('reuse', 'search', 'unresolved')):
                     raise ValueError('Unsupported merge plan resolution')
     for position, entry in enumerate(undo.get('restored', [])):
-        targets.append(('keeper', position, dict(account=entry.get('identity'), remote=entry.get('ytm'))))
+        target_key = None
+        if entry.get('ytm') is not None:
+            target_key = ('keeper', position)
+            targets.append(('keeper', position, dict(account=entry.get('identity'), remote=entry.get('ytm'))))
         if entry.get('backup'):
-            steps.append((500000 + position, 'merge_plan', entry, ('keeper', position), entry['backup']))
+            steps.append((500000 + position, 'merge_plan', entry, target_key, entry['backup']))
     if undo.get('new_ytm') is not None:
         targets.append(('destination', 0, dict(account=undo.get('target_identity'), remote=undo['new_ytm'])))
     for position, entry in enumerate(undo.get('deletions', [])):
@@ -123,7 +126,7 @@ def progress(kind, params, plan, undo, status):
             backup = (entry.get('backup') if operation == 'restore_backup' else
                       entry.get('deletion_backup') if operation == 'delete_copy' else None)
             target = None
-            if operation == 'restore_keeper':
+            if operation == 'restore_keeper' and entry['entry'].get('ytm') is not None:
                 target = dict(account=entry['entry'].get('identity'), remote=entry['entry'].get('ytm'))
             elif operation == 'delete_copy' and entry.get('ytm') is not None:
                 target = dict(account=entry.get('identity'), remote=entry.get('ytm'))

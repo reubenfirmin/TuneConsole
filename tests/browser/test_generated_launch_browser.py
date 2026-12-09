@@ -154,9 +154,11 @@ def _await_playback(page, playlist):
 
 
 def _published_queue(page, store, playlist, provider):
-    expected = [row['video_id'] for row in store.charts.playlist_tracks_detail(playlist)]
     deadline = time.monotonic() + 15
+    state = None
+    expected = []
     while time.monotonic() < deadline:
+        expected = [row['video_id'] for row in store.charts.playlist_tracks_detail(playlist)]
         state = store.playlists.mirror_state(playlist)
         remote = state['provider_playlist_id'] if state else None
         if remote:
@@ -167,7 +169,10 @@ def _published_queue(page, store, playlist, provider):
                     and [track['videoId'] for track in provider._tracks.get(remote, ())] == expected):
                 return remote
         page.wait_for_timeout(25)
-    pytest.fail('The complete saved queue was not published')
+    remote = state['provider_playlist_id'] if state else None
+    pytest.fail(f'The complete saved queue was not published: expected={expected!r} '
+                f'remote={remote!r} provider_tracks={[t["videoId"] for t in provider._tracks.get(remote, ())]!r} '
+                f'mirror_state={state!r}')
 
 
 @pytest.mark.parametrize('response_kind', ['fragment', 'redirect', 'artist'])

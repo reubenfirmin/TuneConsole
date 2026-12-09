@@ -244,7 +244,7 @@ def test_concurrent_evidence_and_calculation_are_not_added_to_global_wall_time(t
         # A later completed job persisted a snapshot of the still-active reader.
         retained = executions.ledger.records(timings=True)
         earlier = next(row for row in retained if row['finished_at'] == 10_015)
-        assert {phase['job'] for phase in earlier['phases']} == {'enrichment', 'playback_feedback'}
+        assert set(earlier['jobs']) == {'enrichment', 'playback_feedback'}
     finally:
         release.set()
         activity.coordinator.shutdown()
@@ -349,3 +349,48 @@ def test_clean_shutdown_flushes_recent_worker_phase_timings(tmp_path):
     restarted = WorkerExecutions(WorkerLedger(tmp_path / 'workers'), now=clock.now,
                                  monotonic=lambda: clock.tick)
     assert totals(restarted)[1]['enrichment']['read'] == pytest.approx(3.0)
+
+
+def test_high_frequency_phase_switches_serialize_to_one_compact_summary(tmp_path):
+    import json
+    from yt_playlist.controllers.worker_executions import waiting_for_publication
+
+    clock, executions = measured(tmp_path)
+    with executions.track('retention'):
+        for i in range(1000):
+            clock.advance(0.002)
+            with waiting_for_publication():
+                pass
+            finalize(clock.advance, 0.003 if i != 500 else 0.015)
+    phase_files = list((tmp_path / 'workers').glob('phases-*.jsonl'))
+    assert len(phase_files) == 1
+    lines = phase_files[0].read_text().splitlines()
+    assert len(lines) == 1
+    assert len(lines[0]) < 512
+    row = json.loads(lines[0])
+    assert 'phases' not in row
+    assert row['jobs']['retention']['max_finalize'] == pytest.approx(0.015)
+    bars, jobs = totals(executions)
+    assert bars['read'] == pytest.approx(2.0)
+    assert bars['finalize'] == pytest.approx(3.012)
+    assert jobs['retention']['max_finalize'] == pytest.approx(0.015)
+
+
+def test_hourly_phases_combines_legacy_raw_and_compact_summary_across_cutover():
+    legacy = dict(kind='phases', id='before', started_at=3000, finished_at=3500, phases=[
+        dict(job='enrichment', phase='read', started_at=3000, finished_at=3100, call_duration=100),
+        dict(job='enrichment', phase='finalize', started_at=3100, finished_at=3110, call_duration=10),
+    ])
+    compact = dict(
+        kind='phases', id='after', started_at=3500, finished_at=4000,
+        read=200.0, finalize=20.0,
+        read_span=[3500, 3700], finalize_span=[3700, 3720],
+        jobs=dict(enrichment=dict(read=200.0, finalize=20.0, max_finalize=15.0,
+                                  read_span=[3500, 3700], finalize_span=[3700, 3720])),
+    )
+    bars, jobs = hourly_phases([legacy, compact], now=4000)
+    by_key = {bar['key']: bar['seconds'] for bar in bars}
+    assert by_key == dict(idle=670.0, read=300.0, finalize=30.0)
+    assert jobs['enrichment']['read'] == pytest.approx(300.0)
+    assert jobs['enrichment']['finalize'] == pytest.approx(30.0)
+    assert jobs['enrichment']['max_finalize'] == pytest.approx(15.0)

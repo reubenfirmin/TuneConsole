@@ -136,7 +136,9 @@ def test_worker_publication_continues_themed_from_singleton_into_same_genre(stor
         chosen = candidates.next_track([seed], excluded={anchor['video_id']})
         assert {anchor['key'], chosen['key']} == {'other-one', 'other-two'}
         assert candidates.fits(chosen, seed)
-        assert candidates.next_track([seed, anchor, chosen]) is None
+        relaxed = candidates.next_track([seed, anchor, chosen])
+        assert relaxed is not None and relaxed['key'] == 'techno'
+        assert relaxed.get('_radio_relaxed_genre') == 'house'
     finally:
         candidates.close()
 

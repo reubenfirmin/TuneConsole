@@ -337,14 +337,19 @@ def test_confirmed_copies_share_persisted_track_info_rating(song_app, page, tmp_
     record_observations(store, main, {'owned-song': 'DISLIKE'}, source='sync', now=10)
     source = music.catalog['tracks']['matched-copy']
     assert music.rate('matched-copy', source['recordingReference'], 'DISLIKE', 30)
+    eventually(lambda: store.tracks.repository.device_rating('matched-copy') == 'DISLIKE')
     page.goto(f"{song_app['base']}/track/recording/{recording}")
     like = page.get_by_role('button', name='Like', exact=True)
     expect(like).to_have_attribute('aria-pressed', 'false')
-    like.click()
+    with page.expect_response(lambda response: response.url.endswith('/rating')
+                              and response.request.method == 'POST' and response.ok):
+        like.click()
     expect(like).to_have_attribute('aria-pressed', 'true')
     page.reload()
     expect(like).to_have_attribute('aria-pressed', 'true')
-    like.click()
+    with page.expect_response(lambda response: response.url.endswith('/rating')
+                              and response.request.method == 'POST' and response.ok):
+        like.click()
     expect(like).to_have_attribute('aria-pressed', 'false')
     page.reload()
     expect(like).to_have_attribute('aria-pressed', 'false')
@@ -352,7 +357,9 @@ def test_confirmed_copies_share_persisted_track_info_rating(song_app, page, tmp_
     removed = page.request.post(song_app['base'] + '/setup/local-music/remove', form={'folder': str(tmp_path)})
     assert removed.ok
     page.reload()
-    like.click()
+    with page.expect_response(lambda response: response.url.endswith('/rating')
+                              and response.request.method == 'POST' and response.ok):
+        like.click()
     expect(like).to_have_attribute('aria-pressed', 'true')
     page.reload()
     expect(like).to_have_attribute('aria-pressed', 'true')

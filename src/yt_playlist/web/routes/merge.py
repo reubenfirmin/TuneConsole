@@ -52,13 +52,13 @@ def build(ctx) -> APIRouter:
     def merge_editor(request: Request):
         # N-way track-level merge editor for a set of playlists (?ids=1,2,3).
         ids = _ids(request.query_params.get("ids", ""))
-        mt = _members_tracks(ids)
-        if mt is None:
-            raise HTTPException(status_code=404, detail="need at least two existing playlists")
-        members, tracks = mt
         ret = request.query_params.get("return", "/cleanup")
         if not (ret.startswith("/") and not ret.startswith("//")):
             ret = "/cleanup"
+        mt = _members_tracks(ids)
+        if mt is None:
+            return RedirectResponse(ret, status_code=303)
+        members, tracks = mt
         draft = _draft(ids, members, return_to=ret)
         view = _view(request, ids, members, tracks, draft)
         job = ctx.jobs.latest('merge_update', ids)
@@ -108,6 +108,8 @@ def build(ctx) -> APIRouter:
             return JSONResponse({'status': 'pending'}, status_code=202, headers=headers)
         if job.outcome != 'complete':
             return JSONResponse({'status': 'failed'}, headers=headers)
+        if job.result is None:
+            return JSONResponse({'status': 'gone', 'redirect': '/cleanup'}, headers=headers)
         members, tracks, draft = job.result
         return templates.TemplateResponse(request, "_partials/merge_body.html",
             _view(request, job.parameters, members, tracks, draft), headers=headers)
@@ -126,6 +128,8 @@ def build(ctx) -> APIRouter:
         except Exception:  # noqa: BLE001
             logger.exception("merge/apply failed")
             return Response(status_code=503, headers={"HX-Reswap": "none"})
+        if s is None:
+            return Response(status_code=200, headers={"HX-Redirect": draft_params["return_to"]})
         parts = []
         if s["added"]:
             parts.append(f"{s['added']} added")
@@ -138,7 +142,8 @@ def build(ctx) -> APIRouter:
         detail = (", " + ", ".join(parts)) if parts else ""
         msg = f"Merged into “{s['kept_title']}”{detail}."
         ret = urlsplit(draft_params["return_to"])
-        query = (ret.query + "&" if ret.query else "") + f"flash={quote(msg)}&flash_pl={quote(s['kept_ytm'])}"
+        flash_pl = f"&flash_pl={quote(s['kept_ytm'])}" if s.get("kept_ytm") else ""
+        query = (ret.query + "&" if ret.query else "") + f"flash={quote(msg)}{flash_pl}"
         url = urlunsplit((ret.scheme, ret.netloc, ret.path, query, ret.fragment))
         return Response(status_code=200, headers={"HX-Redirect": url})
 

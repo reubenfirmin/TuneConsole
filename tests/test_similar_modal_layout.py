@@ -53,7 +53,8 @@ def test_similar_results_absorbs_the_row_bleed():
            / "src/yt_playlist/web/static/app-styles.css").read_text()
     results = re.search(r"\.modal\.modal-similar #similar-results \{([^}]*)\}", css)
     assert results, "#similar-results rule missing"
-    assert "padding-inline: 0.4rem" in results.group(1)
+    assert "margin-inline: -1.5rem" in results.group(1)
+    assert "padding-inline: 1.5rem" in results.group(1)
     bleed = re.search(r"\.modal\.modal-similar \.alt-list \{([^}]*)\}", css)
     assert "-0.4rem" in bleed.group(1), "the padding above must match the bleed it absorbs"
 

@@ -278,11 +278,14 @@ class RadioDirections:
                          if slot != only and branch and branch['tracks'])
             used.update(heads)
 
+        current_played = {history[-1]['key']} if history else set()
+
         def stale(slot, branch):
             return (branch is None or not branch['tracks'] or force or slot == refresh_slot
                     or genres.pinned and (not self._genre_allows(genres, branch['anchor'])
                                           or any(not self._genre_allows(genres, t) for t in branch['tracks']))
-                    or any(track_excluded(t, self.blocked if t.get('_radio_replay') else played | self.retired)
+                    or any(track_excluded(t, self.blocked | current_played if t.get('_radio_replay')
+                                          else played | self.retired)
                            or not self._allowed(t) for t in branch['tracks'])
                     or changed and any(not t.get('_radio_replay') and track_excluded(t, used)
                                        for t in branch['tracks']))
@@ -461,11 +464,13 @@ class RadioDirections:
                   if isinstance(self.candidates, RestoredCandidates) and not self.candidates.model_ready
                   else self._genres(history))
         slots = [self.active]
+        current_played = {history[-1]['key']} if history else set()
         for slot, branch in enumerate(self.slots):
             if slot == self.active:
                 continue
             if (force or branch is None or not branch['tracks'] or slot == expired or self.filling
-                    or any(track_excluded(track, self.blocked if track.get('_radio_replay') else played)
+                    or any(track_excluded(track, self.blocked | current_played if track.get('_radio_replay')
+                                          else played)
                            or not self._allowed(track) for track in branch['tracks'])
                     or genres.pinned and (not self._genre_allows(genres, branch['anchor'])
                         or any(not self._genre_allows(genres, track) for track in branch['tracks']))
@@ -572,7 +577,7 @@ class RadioDirections:
 
     def public(self, scheduled, *, transition):
         """Display expiry against the session's playback count, even during planning."""
-        saved = {t["key"] for t in scheduled}
+        saved = {t["key"] for t in scheduled if not t.get('_radio_replay')}
         branches = [(slot, branch or {'id': f'pending-{slot}', 'label': '', 'artists': '', 'tracks': []})
                     for slot, branch in enumerate(self.slots) if branch or slot in self.pending]
         return [{"id": branch["id"], "slot": slot, "active": slot == self.active,

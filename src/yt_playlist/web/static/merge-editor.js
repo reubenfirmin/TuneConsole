@@ -11,10 +11,16 @@ function mergeEditor() {
       return event.detail.requestConfig?.path.split('?')[0] === '/merge/update'
         && event.detail.requestConfig?.verb?.toLowerCase() === 'post';
     },
+    isApply(event) {
+      return event.detail.requestConfig?.path.split('?')[0] === '/merge/apply'
+        && event.detail.requestConfig?.verb?.toLowerCase() === 'post';
+    },
     start(event) {
-      if (!this.isEdit(event)) return;
+      if (!this.isEdit(event) && !this.isApply(event)) return;
       if (this.busy) { event.preventDefault(); return; }
-      event.detail.requestConfig.elt.dataset.writeRecovery = 'local';
+      if (this.isEdit(event)) {
+        event.detail.requestConfig.elt.dataset.writeRecovery = 'local';
+      }
       this.busy = true;
     },
     receive(event) {
@@ -30,6 +36,12 @@ function mergeEditor() {
       }
     },
     settle(event) {
+      if (this.isApply(event)) {
+        if (!event.detail.xhr?.getResponseHeader?.('HX-Redirect')) {
+          this.busy = false;
+        }
+        return;
+      }
       if (this.isEdit(event) && event.detail.xhr.status !== 202) this.recoverReceipt();
     },
     recoverReceipt() {
@@ -51,10 +63,18 @@ function mergeEditor() {
               const timer = setTimeout(() => {
                 signal.removeEventListener('abort', abort);
                 resolve();
-              }, 400);
+              }, 50);
               signal.addEventListener('abort', abort, {once: true});
             });
             continue;
+          }
+          if (response.ok && response.headers.get('Content-Type')?.includes('application/json')) {
+            const payload = await response.json();
+            if (payload?.status === 'gone' && payload.redirect) {
+              window.location.assign(payload.redirect);
+              return;
+            }
+            throw new Error('Merge update unavailable');
           }
           if (!response.ok || !response.headers.get('Content-Type')?.includes('text/html'))
             throw new Error('Merge update unavailable');

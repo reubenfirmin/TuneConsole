@@ -112,10 +112,10 @@ def impression_facts(items, keys, resolved, content, discovered, last_plays, gen
 
 def maintain_storage(store, now, *, progress=False):
     """Keep served impression and response retention bounded."""
-    store.rec_ledger.maintain_impressions(now)
+    pending = bool(store.rec_ledger.maintain_impressions(now))
     store.rec_ledger.maintain_responses(now)
     if progress:
-        return {'published': True, 'pending': False}
+        return {'published': True, 'pending': pending}
     return True
 
 

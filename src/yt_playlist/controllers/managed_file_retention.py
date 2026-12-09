@@ -57,6 +57,7 @@ class ManagedFileRetention:
         self.pending = False
         self._pending_watermark = None
         self._detached_rec_cursor = 0
+        self._next_pending_scan_at = 0.0
 
     def _domain_roots(self):
         roots = {}
@@ -82,9 +83,10 @@ class ManagedFileRetention:
             total = len(self.contracts)
             while completed < total:
                 position = work.position
-                for root, domain, path, info in work.candidates(now):
-                    owner = work.owner(root, domain, path)
-                    removed += self._collect(work, root, domain, path, info, owner)
+                batch = [(root, domain, path, info, work.owner(root, domain, path))
+                         for root, domain, path, info in work.candidates(now)]
+                if batch:
+                    removed += self._collect_batch(work, batch)
                 if work.position != position:
                     completed += 1
                 if time.monotonic() >= deadline:
@@ -96,29 +98,32 @@ class ManagedFileRetention:
                     self.pending = True
                     break
         else:
-            for root, domain, path, info in work.candidates(now):
-                owner = work.owner(root, domain, path)
-                removed += self._collect(work, root, domain, path, info, owner)
+            batch = [(root, domain, path, info, work.owner(root, domain, path))
+                     for root, domain, path, info in work.candidates(now)]
+            if batch:
+                removed += self._collect_batch(work, batch)
         if self.pending_roots:
             pending = getattr(self.database, '_managed_file_pending', None)
-            if pending is None:
+            if pending is None and now >= self._next_pending_scan_at:
                 pending = self.database._managed_file_pending = Pending(self.pending_roots)
-            deadline = time.monotonic() + max_seconds
-            while not pending.complete:
-                removed += pending.step(now)
-                if pending.complete:
-                    pending.close()
-                    del self.database._managed_file_pending
-                    break
-                if time.monotonic() >= deadline:
-                    self.pending = True
-                    break
-                try:
-                    check_cancellable_work()
-                except WorkBudgetExceeded:
-                    self.pending = True
-                    break
-            removed += self._prune_dead_receipts(now)
+            if pending is not None:
+                deadline = time.monotonic() + max_seconds
+                while not pending.complete:
+                    removed += pending.step(now)
+                    if pending.complete:
+                        pending.close()
+                        del self.database._managed_file_pending
+                        self._next_pending_scan_at = now + file_collection.ORPHAN_GRACE_SECONDS
+                        break
+                    if time.monotonic() >= deadline:
+                        self.pending = True
+                        break
+                    try:
+                        check_cancellable_work()
+                    except WorkBudgetExceeded:
+                        self.pending = True
+                        break
+            removed += self._prune_dead_receipts(now, max_seconds=max_seconds)
         if self.retired_roots or self.retired_files or self.retired_globs:
             removed += self._prune_retired(max_seconds=max_seconds)
         return removed
@@ -162,17 +167,24 @@ class ManagedFileRetention:
                     return removed
         return removed
 
-    def _prune_dead_receipts(self, now):
+    def _prune_dead_receipts(self, now, *, max_seconds=1.0):
         roots = self._domain_roots()
         removed = 0
+        slice_budget = max(0.25, max_seconds * 0.5)
         evidence_root = roots.get('evidence')
         if evidence_root is not None and hasattr(self.repository, 'unselected_evidence_receipts'):
-            rows = self.repository.unselected_evidence_receipts(limit=256)
-            if rows:
-                cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
+            deadline = time.monotonic() + slice_budget
+            cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
+            while True:
+                rows = self.repository.unselected_evidence_receipts(limit=256)
+                if not rows:
+                    break
                 removable = []
+                blocked = False
                 with file_collection.collector(evidence_root) as admitted:
-                    if admitted:
+                    if not admitted:
+                        blocked = True
+                    else:
                         for file_address, sub in rows:
                             path = evidence_root / sub / f'{file_address % 256:02x}' / f'{file_address}.json'
                             try:
@@ -199,24 +211,40 @@ class ManagedFileRetention:
                                     removable.append(file_address)
                             except fao.FileChanged:
                                 continue
+                if blocked:
+                    self.pending = True
+                    break
                 if removable:
                     self.repository.delete_evidence_receipts(removable)
-                    if len(rows) == 256:
-                        self.pending = True
+                if len(rows) < 256 or not removable:
+                    break
+                if time.monotonic() >= deadline:
+                    self.pending = True
+                    break
+                try:
+                    check_cancellable_work()
+                except WorkBudgetExceeded:
+                    self.pending = True
+                    break
         rec_root = roots.get('recommendations')
         if rec_root is not None and hasattr(self.repository, 'detached_recommendation_receipts'):
-            rows = self.repository.detached_recommendation_receipts(self._detached_rec_cursor, limit=256)
-            if not rows:
-                self._detached_rec_cursor = 0
-            else:
-                cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
+            deadline = time.monotonic() + slice_budget
+            cutoff = now - file_collection.ORPHAN_GRACE_SECONDS
+            while True:
+                rows = self.repository.detached_recommendation_receipts(self._detached_rec_cursor, limit=256)
+                if not rows:
+                    self._detached_rec_cursor = 0
+                    break
                 paths = {
                     row_id: rec_root / 'by-id' / f'{file_address % 256:02x}' / f'{file_address}.json'
                     for row_id, file_address in rows
                 }
                 removable = []
+                blocked = False
                 with file_collection.collector(rec_root) as admitted:
-                    if admitted:
+                    if not admitted:
+                        blocked = True
+                    else:
                         protected = self.repository.protected_recommendation_files([str(p) for p in paths.values()])
                         for row_id, _file_address in rows:
                             path = paths[row_id]
@@ -246,13 +274,24 @@ class ManagedFileRetention:
                                     removable.append(row_id)
                             except fao.FileChanged:
                                 continue
+                if blocked:
+                    # Do NOT advance _detached_rec_cursor when blocked by a reader lease.
+                    self.pending = True
+                    break
                 if removable:
                     self.repository.delete_detached_recommendation_receipts(removable)
-                if len(rows) == 256:
-                    self._detached_rec_cursor = rows[-1][1]
-                    self.pending = True
-                else:
+                if len(rows) < 256:
                     self._detached_rec_cursor = 0
+                    break
+                self._detached_rec_cursor = rows[-1][1]
+                if time.monotonic() >= deadline:
+                    self.pending = True
+                    break
+                try:
+                    check_cancellable_work()
+                except WorkBudgetExceeded:
+                    self.pending = True
+                    break
         if hasattr(self.repository, 'max_pending_receipt_id'):
             if self._pending_watermark is None:
                 max_id = self.repository.max_pending_receipt_id()
@@ -261,12 +300,14 @@ class ManagedFileRetention:
             else:
                 watermark_id, observed_at = self._pending_watermark
                 if now - observed_at >= file_collection.PENDING_STAGE_GRACE_SECONDS:
-                    rows = self.repository.pending_receipts_up_to(watermark_id, limit=256)
-                    if not rows:
-                        max_id = self.repository.max_pending_receipt_id()
-                        self._pending_watermark = (max_id, now) if max_id is not None else None
-                    else:
-                        cutoff = now - file_collection.PENDING_STAGE_GRACE_SECONDS
+                    deadline = time.monotonic() + slice_budget
+                    cutoff = now - file_collection.PENDING_STAGE_GRACE_SECONDS
+                    while True:
+                        rows = self.repository.pending_receipts_up_to(watermark_id, limit=256)
+                        if not rows:
+                            max_id = self.repository.max_pending_receipt_id()
+                            self._pending_watermark = (max_id, now) if max_id is not None else None
+                            break
                         removable = []
                         for row_id, kind, owner_id, file_address in rows:
                             path = _pending_receipt_path(roots, kind, owner_id, file_address)
@@ -292,25 +333,54 @@ class ManagedFileRetention:
                                         removable.append(row_id)
                         if removable:
                             self.repository.delete_pending_receipts(removable)
-                        if len(rows) == 256 and removable:
-                            self.pending = True
-                        elif not removable:
+                        if not removable:
                             max_id = self.repository.max_pending_receipt_id()
                             self._pending_watermark = (max_id, now) if max_id is not None else None
+                            break
+                        if len(rows) < 256:
+                            max_id = self.repository.max_pending_receipt_id()
+                            self._pending_watermark = (max_id, now) if max_id is not None else None
+                            break
+                        if time.monotonic() >= deadline:
+                            self.pending = True
+                            break
+                        try:
+                            check_cancellable_work()
+                        except WorkBudgetExceeded:
+                            self.pending = True
+                            break
         return removed
 
     @finalizer
-    def _collect(self, work, root, domain, path, info, owner=None):
-        # Only this candidate's ownership check and deletion exclude publishers;
-        # filesystem enumeration and bz2 envelope decoding never reserve the writer.
+    def _collect_batch(self, work, batch):
+        # Group by (root, domain) so one slice takes one writer reservation and
+        # collector lease per domain instead of one finalizer per file.
         deleted = 0
-        with self.repository.reservation(domain), work.collecting(root) as admitted:
-            if admitted:
-                if not self.repository.required(domain, path, owner):
-                    deleted = work.remove(path, info)
-        if deleted and domain == 'metadata-runtime' and isinstance(owner, tuple) and owner[0] == 'receipt':
-            self.repository.delete_metadata_receipt(owner[1])
+        receipt_ids = []
+        grouped = {}
+        for root, domain, path, info, owner in batch:
+            grouped.setdefault((root, domain), []).append((path, info, owner))
+        for (root, domain), entries in grouped.items():
+            with self.repository.reservation(domain), work.collecting(root) as admitted:
+                if not admitted:
+                    continue
+                for path, info, owner in entries:
+                    if not self.repository.required(domain, path, owner):
+                        if work.remove(path, info):
+                            deleted += 1
+                            if domain == 'metadata-runtime' and isinstance(owner, tuple) and owner[0] == 'receipt':
+                                receipt_ids.append(owner[1])
+        if receipt_ids:
+            if hasattr(self.repository, 'delete_metadata_receipts'):
+                self.repository.delete_metadata_receipts(receipt_ids)
+            else:
+                for identity in receipt_ids:
+                    self.repository.delete_metadata_receipt(identity)
         return deleted
+
+    @finalizer
+    def _collect(self, work, root, domain, path, info, owner=None):
+        return self._collect_batch(work, [(root, domain, path, info, owner)])
 
     def close(self):
         for name in ('_managed_file_orphans', '_managed_file_pending'):

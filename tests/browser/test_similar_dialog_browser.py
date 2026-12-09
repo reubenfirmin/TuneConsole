@@ -10,6 +10,13 @@ from tests.prepared_fixture_support import prepared_template
 from tests.browser.quiet_action_support import action_evidence  # noqa: F401
 
 
+@pytest.fixture(scope='session')
+def browser_type_launch_args(browser_type_launch_args):
+    # Paint scrollbars so dark scrollbar styling in the Similar dialog is rendered and verified.
+    return {**browser_type_launch_args, 'ignore_default_args': [
+        *browser_type_launch_args.get('ignore_default_args', []), '--hide-scrollbars']}
+
+
 @pytest.fixture(scope='module')
 def similar_catalog_template(_pristine_current_schema):
     def seed(store):
@@ -91,18 +98,32 @@ def test_similar_results_scroll_without_clipping_actions(similar_dialog, page, r
     results = dialog.locator("#similar-results")
     rows = results.locator(".alt-row")
     expect(rows).to_have_count(12)
-    dimensions = results.evaluate("el => ({w: el.clientWidth, sw: el.scrollWidth, h: el.clientHeight, sh: el.scrollHeight})")
+    dimensions = results.evaluate(
+        "el => ({w: el.clientWidth, ow: el.offsetWidth, sw: el.scrollWidth, h: el.clientHeight, sh: el.scrollHeight})")
     assert dimensions["sh"] > dimensions["h"], "The fixture must exercise vertical scrolling"
     assert dimensions["sw"] <= dimensions["w"], "Results must not require horizontal scrolling"
-    expect(rows.first.get_by_role("button", name="Play", exact=True)).to_be_in_viewport(ratio=1)
+    assert dimensions["ow"] - dimensions["w"] <= 10, "Scrollbar must use compact styled width, not native chrome"
+    res_box = results.bounding_box()
+    assert abs((res_box["x"] + res_box["width"]) - (bounds["x"] + bounds["width"])) <= 2, (
+        "Scrollbar must sit flush against the modal's right-hand edge")
+    expect(rows.get_by_role("button", name="Play", exact=True)).to_have_count(0)
+    close_btn = dialog.locator(".modal-head .song-dialog-close")
+    expect(close_btn).to_be_visible()
+    expect(close_btn).to_have_attribute("aria-label", "Close")
+    expect(dialog.locator(".modal-actions").get_by_role("button", name="Close", exact=True)).to_have_count(0)
+    close_box = close_btn.bounding_box()
+    assert close_box["y"] < res_box["y"] and close_box["x"] > bounds["x"] + bounds["width"] / 2
+    first_play_btn = rows.first.locator("button.pl-play")
+    rows.first.locator(".entity-thumbnail").hover()
+    expect(first_play_btn).to_be_in_viewport(ratio=1)
+    expect(first_play_btn).to_have_css("opacity", "1")
     page.route('**/api/music/play', lambda route: route.fulfill(json={'status': 'playing'}))
     first_index = int(rows.first.locator('.alt-title').inner_text().split()[1])
     with page.expect_request('**/api/music/play') as first_play:
-        rows.first.get_by_role('button', name='Play', exact=True).click()
+        first_play_btn.click()
     assert first_play.value.post_data_json == {
         'kind': 'track', 'id': store.tracks.recording_for_source(f'layout{first_index}')}
     expect(dialog).to_be_visible()
-    expect(dialog.get_by_role("button", name="Close", exact=True)).to_be_in_viewport()
     if kind == "playlist":
         expect(dialog.get_by_role("button", name="Add to playlist", exact=True)).to_be_in_viewport()
         checkbox = rows.first.get_by_role("checkbox")
@@ -111,7 +132,9 @@ def test_similar_results_scroll_without_clipping_actions(similar_dialog, page, r
     output = Path(request.config.getoption('output'))
     page.screenshot(path=output / f'similar-{kind}-{artwork}-first.png')
     results.evaluate("el => el.scrollTop = el.scrollHeight")
-    expect(rows.last.get_by_role("button", name="Play", exact=True)).to_be_in_viewport(ratio=1)
+    last_play_btn = rows.last.locator("button.pl-play")
+    rows.last.locator(".entity-thumbnail").hover()
+    expect(last_play_btn).to_be_in_viewport(ratio=1)
     images = rows.locator("img")
     expect(images).to_have_count(12 if artwork else 0)
     if artwork:
@@ -123,15 +146,16 @@ def test_similar_results_scroll_without_clipping_actions(similar_dialog, page, r
         dimensions = results.evaluate("el => ({w: el.clientWidth, sw: el.scrollWidth})")
         assert dimensions["sw"] <= dimensions["w"]
         results.evaluate("el => el.scrollTop = 0")
-        expect(rows.first.get_by_role("button", name="Play", exact=True)).to_be_in_viewport(ratio=1)
+        expect(first_play_btn).to_be_in_viewport(ratio=1)
         results.evaluate("el => el.scrollTop = el.scrollHeight")
-        expect(rows.last.get_by_role("button", name="Play", exact=True)).to_be_in_viewport(ratio=1)
+        expect(last_play_btn).to_be_in_viewport(ratio=1)
     page.screenshot(path=output / f'similar-{kind}-{artwork}-last.png')
     last_index = int(rows.last.locator('.alt-title').inner_text().split()[1])
+    rows.last.locator(".entity-thumbnail").hover()
     with page.expect_request('**/api/music/play') as last_play:
-        rows.last.get_by_role('button', name='Play', exact=True).click()
+        last_play_btn.click()
     assert last_play.value.post_data_json == {
         'kind': 'track', 'id': store.tracks.recording_for_source(f'layout{last_index}')}
     expect(dialog).to_be_visible()
-    page.keyboard.press("Escape")
+    close_btn.click()
     expect(dialog).to_be_hidden()

@@ -26,6 +26,8 @@ def history_chart(timeline, runs, total):
         return datetime.fromtimestamp(at).strftime('%b %-d, %Y · %H:%M')
 
     series = [{'label': 'First checks', 'count': timeline[-1]['n'] if timeline else 0,
+               'started': date(timeline[0]['t']) if timeline else '',
+               'finished': date(timeline[-1]['t']) if timeline else '',
                'color': ALL_COLOR, 'points': timeline, 'first': True}]
     series += [{**run, 'label': ('Earlier checks' if run.get('id') == 'retained-repeat-checks'
                               else date(run['started_at'])),

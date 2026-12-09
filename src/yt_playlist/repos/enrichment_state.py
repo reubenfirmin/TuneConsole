@@ -205,10 +205,11 @@ class EnrichmentStateRepo(Repo):
         recording, cycle = inputs['recording_id'], inputs['cycle']
         with self.conn.atomic(join=True):
             self._check_subject(subject)
-            if file_record is None:
+            if file_record is not None:
+                metadata_file_writes.complete(self.conn, file_record, kind='alternatives',
+                    owner=(recording, inputs['provider_id']), revision=result['at'])
+            elif result['status'] != 'retry' or result.get('fields'):
                 raise ValueError('Provider attempt requires its reserved file')
-            metadata_file_writes.complete(self.conn, file_record, kind='alternatives',
-                owner=(recording, inputs['provider_id']), revision=result['at'])
             self.conn.execute('INSERT INTO enrichment_provider_state(recording_id,provider,cycle,at,status,failures,retry_at,error) '
                 'VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(recording_id,provider) DO UPDATE SET '
                 'cycle=excluded.cycle,at=excluded.at,status=excluded.status,failures=excluded.failures,'
@@ -413,9 +414,11 @@ class EnrichmentStateRepo(Repo):
     def retry_status_inputs(self):
         tracks = enrichment_tracks_sql('SELECT r.id,r.identity_key')
         row = self.conn.execute(
-            "SELECT COUNT(*) OVER () AS count,s.error,MAX(s.retry_at,COALESCE(cfg.cooldown_retry_at,0)) retry_at "
+            "SELECT COUNT(*) OVER () AS count,s.error,"
+            "MAX(s.retry_at,COALESCE(cfg.cooldown_retry_at,0),COALESCE(auth.cooldown_retry_at,0)) retry_at "
             "FROM enrichment_provider_state s JOIN recordings r ON r.id=s.recording_id "
             "LEFT JOIN enrichment_provider_config cfg ON cfg.provider=s.provider "
+            "LEFT JOIN enrichment_provider_config auth ON auth.provider=s.provider || ':auth' "
             "WHERE s.status='retry' AND s.cycle=COALESCE(r.enrichment_run_history->>'$[#-1][1]',-1) "
             f"AND EXISTS ({_ENRICHMENT_SUBJECT}) "
             "AND (cfg.status IS NULL OR cfg.status='available') "
@@ -473,11 +476,15 @@ class EnrichmentStateRepo(Repo):
                     self.conn.execute("INSERT INTO enrichment_provider_config(provider,fingerprint,status) VALUES (?,?,?) "
                                       "ON CONFLICT(provider) DO UPDATE SET fingerprint=excluded.fingerprint,status=excluded.status",
                                       (provider,current["fingerprint"],current["status"]))
+                    self.conn.execute('UPDATE enrichment_provider_config SET cooldown_failures=NULL,cooldown_retry_at=NULL,cooldown_error=NULL '
+                                      'WHERE provider=?', (f'{provider}:auth',))
                 if change['clear']:
                     provider_frontiers.clear(self.conn, provider)
                 if change['restart']:
                     self.conn.execute('UPDATE enrichment_provider_config SET cooldown_failures=NULL,cooldown_retry_at=NULL,cooldown_error=NULL '
-                                      'WHERE provider=?', (provider,))
+                                      'WHERE provider IN (?,?)', (provider, f'{provider}:auth'))
+                    self.conn.execute("UPDATE enrichment_provider_state SET retry_at=0,failures=0 WHERE provider=? AND status='retry'",
+                                      (provider,))
                     provider_frontiers.start(self.conn, provider, cutoff, current['fingerprint'])
 
     @synchronized

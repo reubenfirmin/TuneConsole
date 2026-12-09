@@ -437,16 +437,34 @@ class PlaybackCommands:
                      *, playlist: str | None = None, queue_index: int | None = None):
         if action not in ("toggle", "play", "pause"):
             return {"ok": False, "error": "invalid playback action"}
-        player = (self.player.resumable_player if resume else self.player.now_playing) or {}
+        if not self.player.connected:
+            return {'ok': False}
+        if action == 'toggle' and not resume:
+            playing = self.player.now_playing
+            seen = getattr(self.player, 'now_playing_seen_at', None)
+            if playing is not None and seen is not None and self.monotonic() - seen > 8:
+                playing = None
+            if playing and playing.get('video_id'):
+                player = playing
+            else:
+                resumable = self.player.resumable_player
+                if (resumable and resumable.get('video_id') and resumable.get('paused')
+                        and resumable.get('ended') is not True):
+                    player = resumable
+                    resume = True
+                else:
+                    player = {}
+        else:
+            player = (self.player.resumable_player if resume else self.player.now_playing) or {}
         video = videoId or player.get('video_id')
-        if not self.player.connected or not video:
+        if not video:
             return {'ok': False}
         # Convert a click to an idempotent desired state before dispatch. The
         # extension may retry; replaying a toggle would invert a successful try.
         if action == 'toggle':
             if player.get('video_id') != video:
                 return {'ok': False}
-            action = 'play' if player.get('paused') else 'pause'
+            action = 'play' if (player.get('paused') or player.get('resume_unverified') or resume) else 'pause'
         frame = {'type': 'playpause', 'action': action, 'videoId': video}
         if resume:
             frame['resumeOnly'] = True

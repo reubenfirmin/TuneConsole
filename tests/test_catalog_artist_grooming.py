@@ -798,6 +798,7 @@ def test_work_provider_outage_does_not_block_independent_artist_evidence(store, 
     # responses leave that evidence unresolved while artist work proceeds.
     connected[1].get_watch_playlist = lambda **kwargs: {}
     connected[1].get_album = lambda browse: {}
+    connected[1].get_song = lambda video: {}
     assert catalog_work_grooming.run_one(store, 100, clients=lambda: connected)
     assert store.artists.repository.provider_id('youtube', 'artist-one') == \
         store.artists.repository.provider_id('youtube', 'artist-two')

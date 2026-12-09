@@ -158,8 +158,7 @@ test('a rejected early recording does not prevent later recordings from being sa
   const items = Array.from({length: 101}, (_, i) => f.item(i + 1, `song-${i}`));
   await worker.ensure(f.command(items)); await worker.tick();
   assert(f.trackIds().includes('song-100'), 'the later independent batch must progress');
-  await worker.tick();
-  assert.equal(f.tracks.length, 100);
+  assert.equal(f.tracks.length, 100, 'rejected multi-item batch must fall back to single-item adds in the same turn');
   assert.deepEqual(f.storage['playlist-requirements'][0].items.map(item => item.videoId), ['song-0']);
   f.invalid = null;
   await f.create().tick();

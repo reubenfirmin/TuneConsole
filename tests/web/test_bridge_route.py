@@ -954,6 +954,69 @@ def test_now_playing_toggle_sends_playpause_control_frame():
         assert frame == {'type': 'playpause', 'action': 'pause', 'videoId': 'displayed'}
 
 
+def test_untargeted_toggle_resolves_live_state_track_advance_and_resumable_fallback(monkeypatch):
+    from types import SimpleNamespace
+    from yt_playlist.web.routes import bridge as route
+
+    clock = [100.0]
+    monkeypatch.setattr(route, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]))
+    bridge = Bridge()
+    client = TestClient(_app(bridge))
+    with client.websocket_connect("/bridge/ws", headers={"origin": EXTENSION_ORIGIN}) as ws:
+        ws.send_json({"type": "now-heartbeat", "title": "Song 1", "videoId": "v1",
+                      "paused": False, "metadataVerified": True,
+                      "playlist": "PL1", "queueItem": {"index": 2, "videoId": "v1", "playlist": "PL1"}})
+        _ws_barrier(ws, bridge)
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {
+            "type": "playpause", "action": "pause", "videoId": "v1",
+            "playlist": "PL1", "queueIndex": 2,
+        }
+
+        # Live WS pause event updates server state; next untargeted toggle immediately resumes.
+        ws.send_json({"type": "pevent", "kind": "state", "state": "paused",
+                      "videoId": "v1", "position": 10, "duration": 180})
+        _ws_barrier(ws, bridge)
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {
+            "type": "playpause", "action": "play", "videoId": "v1",
+            "playlist": "PL1", "queueIndex": 2,
+        }
+
+        # Unverified resume treats the song as needing play.
+        ws.send_json({"type": "now-heartbeat", "title": "Song 1", "videoId": "v1",
+                      "paused": False, "resumeUnverified": True, "metadataVerified": True})
+        _ws_barrier(ws, bridge)
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {
+            "type": "playpause", "action": "play", "videoId": "v1", "playlist": "PL1",
+        }
+
+        # Native track advance updates live videoId without requiring a fresh client poll.
+        ws.send_json({"type": "now-heartbeat", "title": "Song 2", "videoId": "v2",
+                      "paused": False, "metadataVerified": True})
+        _ws_barrier(ws, bridge)
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {"type": "playpause", "action": "pause", "videoId": "v2"}
+
+        # Targeted toggle still rejects a stale videoId mismatch.
+        assert client.post("/now-playing/toggle?action=toggle&videoId=v1").json() == {"ok": False}
+
+        # Expired paused now_playing falls back to resumable_player with resumeOnly=True.
+        ws.send_json({"type": "now-heartbeat", "title": "Song 2", "videoId": "v2",
+                      "paused": True, "metadataVerified": True})
+        _ws_barrier(ws, bridge)
+        clock[0] += 16 * 60
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
+        assert ws.receive_json() == {
+            "type": "playpause", "action": "play", "videoId": "v2", "resumeOnly": True,
+        }
+
+        # Ended resumable_player is not resumed by untargeted toggle.
+        bridge.resumable_player["ended"] = True
+        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": False}
+
+
 def test_now_playing_toggle_returns_ok_false_when_not_connected():
     bridge = Bridge()
     client = TestClient(_app(bridge))

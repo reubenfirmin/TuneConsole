@@ -495,11 +495,27 @@ class PlaylistRepo(Repo):
             if items == prior and name == row['title']:
                 return True
             # Ordered occurrences retain IDs through reordering and undo.
+            # Avoid rewriting untouched prefix/other rows on common suffix or source edits.
             if items != prior:
-                self.conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (playlist_id,))
-                self.conn.executemany(
-                    f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
-                    ((item[0], playlist_id, position, *item[1:]) for position, item in enumerate(items)))
+                if action == 'append' and items[:len(prior)] == prior:
+                    self.conn.executemany(
+                        f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
+                        ((item[0], playlist_id, position, *item[1:])
+                         for position, item in enumerate(items[len(prior):], start=len(prior))))
+                elif action == 'truncate_after' and prior[:len(items)] == items:
+                    self.conn.execute(
+                        'DELETE FROM playlist_items WHERE playlist_id=? AND position>=?',
+                        (playlist_id, len(items)))
+                elif action == 'source' and len(items) == len(prior):
+                    self.conn.execute(
+                        'UPDATE playlist_items SET playback_source_policy=?, source_pin_id=? '
+                        'WHERE id=? AND playlist_id=?',
+                        (source_policy, source_pin_id, occurrence, playlist_id))
+                else:
+                    self.conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (playlist_id,))
+                    self.conn.executemany(
+                        f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
+                        ((item[0], playlist_id, position, *item[1:]) for position, item in enumerate(items)))
             self.conn.execute('UPDATE playlists SET title=?,track_count=?,local_revision=?, '
                               'edit_undo=?,last_seen=?,last_changed=? WHERE id=?',
                               (name, len(items), uuid4().hex, undo, current_time, current_time, playlist_id))
@@ -507,6 +523,36 @@ class PlaylistRepo(Repo):
                 f"UPDATE main.playlists AS p SET thumbnail={_FIRST_TRACK_THUMBNAIL} "
                 "WHERE p.id=? AND NULLIF(p.thumbnail, '') IS NULL", (playlist_id,))
             return True
+
+    @synchronized
+    def replace_device_playlist(self, playlist_id, entries, *, now=None):
+        """Atomically replace a local-owner playlist's ordered occurrences."""
+        with self.conn.atomic(join=True):
+            row = self.conn.execute(
+                f'SELECT title,local_revision FROM playlists WHERE id=? AND {_LOCAL_OWNER}',
+                (playlist_id,)).fetchone()
+            if row is None:
+                return None
+            prior = [list(item) for item in self.conn.execute(
+                f'SELECT id,{_ITEM_COLUMNS} FROM playlist_items WHERE playlist_id=? ORDER BY position',
+                (playlist_id,))]
+            items = [[entry[0], *_saved_item(entry[1:])] for entry in entries]
+            current_time = time.time() if now is None else now
+            if items == prior:
+                return row['local_revision']
+            undo = json.dumps({'title': row['title'], 'entries': prior})
+            self.conn.execute('DELETE FROM playlist_items WHERE playlist_id=?', (playlist_id,))
+            self.conn.executemany(
+                f'INSERT INTO playlist_items(id,playlist_id,position,{_ITEM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)',
+                ((item[0], playlist_id, position, *item[1:]) for position, item in enumerate(items)))
+            revision = uuid4().hex
+            self.conn.execute(
+                'UPDATE playlists SET track_count=?,local_revision=?,edit_undo=?,last_seen=?,last_changed=? WHERE id=?',
+                (len(items), revision, undo, current_time, current_time, playlist_id))
+            self.conn.execute(
+                f"UPDATE main.playlists AS p SET thumbnail={_FIRST_TRACK_THUMBNAIL} "
+                "WHERE p.id=? AND NULLIF(p.thumbnail, '') IS NULL", (playlist_id,))
+            return revision
 
     @snapshot_read
     def mirror_batch(self, after=0, limit=12, *, dirty_only=False):

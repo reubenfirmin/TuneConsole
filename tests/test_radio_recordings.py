@@ -328,7 +328,10 @@ def test_ordinary_radio_transport_persists_and_continues_local_recordings(store,
         assert any(heard == continued['entries'][0]['recordingKey'] for _, heard, _ in updates)
         assert all(not force for _, _, force in updates)
         saved, _ = store.radio_checkpoints.load()
-        assert len(saved['tracks']) == 2
+        assert len(saved['tracks']) == 3
+        assert saved['tracks'][0]['key'] == seed['key']
+        assert saved['tracks'][1]['key'] == continued['entries'][0]['recordingKey']
+        assert saved['tracks'][2]['key'] == seed['key']
         assert {t['key'] for t in saved['tracks']} == {t['key'] for t in radio.session.tracks}
         assert store.conn.execute('SELECT account_id FROM radio_sessions WHERE selected=1').fetchone()[0] is None
         assert all(row[0] is None for row in store.conn.execute('SELECT video_id FROM radio_queue_items'))
@@ -942,12 +945,14 @@ def test_radio_history_resumes_the_saved_occurrence_in_the_same_session(store, t
         wait_for_preparation(radio)
         second, = radio.recording_transition(started['episode_id'], first['occurrenceId'], advance=True)['entries']
         radio.rotate_recording(started['episode_id'], second['occurrenceId'])
+        wait_for_preparation(radio)
         before = store.playlists.device_playlist(started['local_id'])
         request = {'playlist_id': started['local_id'], 'episode_id': started['episode_id'], 'position': 0}
         resumed = client.post('/radio/resume', json=request).json()
         assert resumed['ok'] and resumed['episode_id'] == started['episode_id']
-        assert resumed['entries'] == [first, second]
-        for invalid in ({'episode_id': 'previous-session'}, {'position': 2}, {'position': -1}):
+        assert resumed['entries'][:2] == [first, second]
+        assert len(resumed['entries']) == len(before['entries']) == 3
+        for invalid in ({'episode_id': 'previous-session'}, {'position': len(before['entries'])}, {'position': -1}):
             assert client.post('/radio/resume', json={**request, **invalid}).json() == {'ok': False}
         assert store.playlists.device_playlist(started['local_id']) == before
         assert store.history.listening_window_plays(0, 10**12) == []

@@ -20,6 +20,8 @@ import pytest
     "seed_bare_wrong_token", "seed_bare_other_song", "seed_bare_no_request", "seed_bare_endpoint_other_song",
     "seed_spa_rewrite", "seed_other_document", "seed_later", "seed_repeat", "seed_wrong_token", "seed_other_song", "seed_paused", "seed_no_request", "advance_queue",
     "manual_saved", "manual_synced", "manual_other_account", "manual_repeat",
+    "manual_missing_row", "manual_missing_row_repeat", "manual_missing_row_wrong_playlist", "manual_seed_attach",
+    "advance_missing_row",
     "trimmed_row_index", "trimmed_row_index_repeat", "trimmed_row_index_other_playlist",
     "native_unavailable_then_ready", "player_ahead_of_selected_row",
     "prefix_desync_not_synced", "advance_over_unremoved_prefix",
@@ -241,15 +243,27 @@ if (scenario.startsWith('manual_')) {
   if (scenario === 'manual_repeat') {
     expected = ['v1', 'v2', 'v2', 'v4']; nativeIds = ['v1', 'v2', 'wrong']; selected = savedIndex = 1;
   }
+  if (scenario.startsWith('manual_missing_row')) {
+    nativeIds = scenario === 'manual_missing_row_wrong_playlist' ? ['old-next'] : [];
+    if (scenario === 'manual_missing_row_wrong_playlist') nativePlaylist = 'OTHER';
+    if (scenario === 'manual_missing_row_repeat') expected = ['v1', 'v2', 'v3', 'v2', 'v4'];
+  }
+  const token = 'a'.repeat(32);
+  if (scenario === 'manual_seed_attach') {
+    playlist = nativePlaylist = 'RDAMVMv2';
+    nativeIds = ['v2', 'unwanted-automix'];
+    context.location.href = 'https://music.youtube.com/watch?v=v2&tcPlayback=' + token;
+  }
   const frame = {playlist: 'PLSESSION', videoIds: expected, advanceFrom: {
     indices: [1], brandId: scenario === 'manual_other_account' ? 'OTHER' : '',
-  }};
+  }, ...(scenario === 'manual_seed_attach' ? {seedPlayback: {videoId: 'v2', playbackId: token}} : {})};
   observer.update(frame);
   let cancelled = false;
   const skip = listeners.find(listener => listener.type === 'tc-next').callback;
   skip({preventDefault() { cancelled = true; }, stopImmediatePropagation() {}});
-  assert.equal(cancelled, !['manual_synced', 'manual_other_account'].includes(scenario));
-  assert.equal(navigations.length, ['manual_saved', 'manual_repeat'].includes(scenario) ? 1 : 0);
+  const shouldAdvance = ['manual_saved', 'manual_repeat', 'manual_missing_row', 'manual_seed_attach'].includes(scenario);
+  assert.equal(cancelled, shouldAdvance);
+  assert.equal(navigations.length, shouldAdvance ? 1 : 0);
   if (navigations.length) {
     assert.deepEqual(navigations[0].watchEndpoint,
       {videoId: expected[2], playlistId: 'PLSESSION', index: 2});
@@ -377,6 +391,7 @@ if (scenario.startsWith('seed_')) {
   if (scenario === 'advance_local_next') delete frame.advanceFrom;
   if (scenario === 'advance_wrong_index') frame.advanceFrom.indices = [2];
   if (scenario === 'advance_synced') nativeIds = [...expected];
+  if (scenario === 'advance_missing_row') nativeIds = [];
   observer.update(frame);
   if (scenario === 'advance_cancelled') observer.cancel();
   assert.equal(navigations.length, 0, 'selecting a stream cannot interrupt the current song');
@@ -392,7 +407,8 @@ if (scenario.startsWith('seed_')) {
     stopImmediatePropagation() { stopped++; }};
   const ended = listeners.find(listener => listener.type === 'ended');
   ended.callback(event);
-  const shouldAdvance = ['advance_saved', 'advance_repeat', 'advance_latest_choice', 'advance_queue'].includes(scenario);
+  const shouldAdvance = ['advance_saved', 'advance_repeat', 'advance_latest_choice',
+    'advance_queue', 'advance_missing_row'].includes(scenario);
   assert.equal(stopped, Number(shouldAdvance || scenario === 'advance_local_handoff'));
   assert.equal(navigations.length, Number(shouldAdvance));
   if (shouldAdvance) {

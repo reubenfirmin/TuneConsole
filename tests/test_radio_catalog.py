@@ -917,7 +917,8 @@ def test_themed_keeps_refilling_beyond_one_catalog_batch(catalog_inputs, monkeyp
     phases['eligible_draws_seconds'] = time.perf_counter() - started
     assert {t["video_id"] for t in history[1:]} == expected
     started = time.perf_counter()
-    assert c.next_track(history) is None
+    replay = c.next_track(history)
+    assert replay is not None and replay["key"] == seed["key"] and replay.get("_radio_replay")
     phases['exhaustion_seconds'] = time.perf_counter() - started
     assert max(batches) == CLUSTER_POOL_LIMIT
     assert any(call.args[1] >= CLUSTER_POOL_LIMIT for call in catalog_inputs.pages.call_args_list)
@@ -959,7 +960,9 @@ def test_themed_catalog_respects_exclusions_and_current_metadata(store, seed):
     pick = c.next_track(history, excluded=excluded)
     assert pick["video_id"] == good["video_id"]
     assert genre(pick) == genre(seed)
-    assert c.next_track(history + [pick], excluded=excluded) is None
+    relaxed = c.next_track(history + [pick], excluded=excluded)
+    assert relaxed is not None and relaxed["video_id"] == "same-family"
+    assert relaxed.get("_radio_relaxed_genre") == genre(seed)
 
 
 @pytest.mark.parametrize("comfort", [0, 1])
@@ -995,4 +998,5 @@ def test_catalog_workaround_is_limited_to_fully_themed(store, seed, monkeypatch,
 
     monkeypatch.setattr(radio_catalog, "themed_pool", forbidden)
     c = candidates(store, theme=theme)
-    assert c.next_track([seed]) is None
+    pick = c.next_track([seed])
+    assert pick is not None and pick["video_id"] == "unprepared" and not pick.get("_radio_replay")

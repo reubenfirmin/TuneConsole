@@ -8,6 +8,7 @@ from yt_playlist.enrich import reporting
 from yt_playlist.providers.base import FIELD_SPECS
 from yt_playlist.core.provider_queries import recording_mbid
 from yt_playlist.core.enrichment_state_policy import has_suggestions
+from yt_playlist.core.worker_coordinator import finalizer
 
 _FIELDS = {field: spec[0] for field, spec in FIELD_COLUMN.items()}
 
@@ -117,7 +118,7 @@ class EnrichmentReports:
                    'single' if supporting else 'no_support'] += 1
         return counts
 
-    def provider_outcomes(self):
+    def provider_outcomes(self, *, persist=True, on_missing=None):
         """Count real provider wins separately from retained genre coverage.
 
         All uses the latest completed check per recording/provider and the
@@ -210,7 +211,10 @@ class EnrichmentReports:
                     run_accounting['retained'] -= 1
                     run_accounting['provider'] += 1
         if prepared:
-            self.repository.save_missing_provider_outcomes(prepared)
+            if on_missing is not None:
+                on_missing(prepared)
+            elif persist:
+                self.save_missing_provider_outcomes(prepared)
         self._provider_answers = retained_answers
         for key, pct in (('used', 'win_pct'), ('run_used', 'run_win_pct')):
             wins = sum(counts[key] for counts in grouped.values())
@@ -228,6 +232,14 @@ class EnrichmentReports:
                 'wins': accounting['provider'], 'run_wins': run_accounting['provider'],
                 'total': sum(accounting.values()), 'run_total': sum(run_accounting.values()),
                 'accounting': accounting, 'run_accounting': run_accounting}
+
+    def save_missing_provider_outcomes(self, outcomes, *, batch_size=500):
+        for start in range(0, len(outcomes), batch_size):
+            self._save_missing_provider_outcomes_batch(outcomes[start:start + batch_size])
+
+    @finalizer
+    def _save_missing_provider_outcomes_batch(self, batch):
+        self.repository.save_missing_provider_outcomes(batch)
 
     def _outcome_answer(self, facts, state, retained_answers):
         """Prepare an older state's summary from its existing retained answer."""

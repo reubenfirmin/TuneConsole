@@ -358,6 +358,8 @@ def _sync_playlists_steps(store, account_id, client, now, on_progress, label, on
     for i, pl in enumerate(fetch_order, 1):
         check_stopping()
         pid = pl["playlistId"]
+        if store.actions.get_pending_deletion(account_id, pid) is not None:
+            continue
         context = f"playlist {pl.get('title', '')!r} ({pid}), account {label!r} (identity {account_id})"
         seen_ytm.add(pid)  # mark seen before fetch so a transient read failure doesn't prune it
         previous = previous_items.get(pid, {})

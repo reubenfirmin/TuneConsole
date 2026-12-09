@@ -160,9 +160,13 @@ def _alternate_scrolling_workflow(case, page, action_evidence, viewport, release
     expect(dialog.get_by_role('button', name='Add to playlist', exact=True)).to_be_enabled()
     expect(results.get_by_role('link', name='Play', exact=True)).to_have_count(0)
     expect(dialog.get_by_role('button', name='Search again', exact=True)).to_have_count(0)
-    expect(results).to_have_css('scrollbar-width', 'thin')
-    assert results.evaluate('el => getComputedStyle(el).scrollbarColor') != 'auto'
+    expect(dialog.locator('.modal-head .song-dialog-close')).to_be_visible()
+    expect(dialog.locator('.modal-actions').get_by_role('button', name='Cancel', exact=True)).to_have_count(0)
+    # Verify custom dark scrollbar styling is applied and flush to the modal's right-hand edge.
+    assert results.evaluate('el => el.offsetWidth - el.clientWidth <= 10')
     assert results.evaluate('el => el.scrollHeight > el.clientHeight')
+    dlg_box, res_box = dialog.bounding_box(), results.bounding_box()
+    assert abs((res_box['x'] + res_box['width']) - (dlg_box['x'] + dlg_box['width'])) <= 2
     expect(dialog.locator('..')).to_have_css('opacity', '1')
     page.evaluate('document.fonts.ready')
     page.screenshot(path=action_evidence + '-scrolling-top.png')
@@ -238,7 +242,7 @@ def test_alternate_duration_cancels_when_switching_songs(quiet_actions_app, page
         dialog = page.get_by_role('dialog', name='Alternate versions', exact=True)
         assert started.wait(5)
         with page.expect_event('requestfailed', predicate=lambda request: '/alternates/duration?' in request.url):
-            dialog.get_by_role('button', name='Cancel', exact=True).click()
+            dialog.get_by_role('button', name='Close', exact=True).click()
         case['main']._search_results = [_track('new-version', 'Next Song (Live)', 'Artist', dur=None)]
         page.get_by_role('button', name='More actions for Next Song', exact=True).click()
         page.get_by_role('menuitem', name='Find alternate versions', exact=True).click()

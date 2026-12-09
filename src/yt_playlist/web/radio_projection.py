@@ -40,42 +40,42 @@ def history_tracks(tracks, heard, position, furthest):
     Attempted songs stay visible in their saved queue positions even if their
     source could not play. Displaying them does not add listening evidence.
     """
-    indices = {track['key']: i for i, track in enumerate(tracks)}
-    video_keys = {track['video_id']: track['key'] for track in tracks if track.get('video_id')}
     end = min(len(tracks), max(1, furthest + 1, position + 1))
     prefix = tracks[:end]
-    history, seen, cursor = [], set(), 0
+    prefix_indices = {}
+    for i, track in enumerate(prefix):
+        prefix_indices.setdefault(track['key'], []).append(i)
+    video_keys = {track['video_id']: track['key'] for track in tracks if track.get('video_id')}
+    for track in prefix:
+        if track.get('video_id'):
+            video_keys[track['video_id']] = track['key']
+    history, cursor = [], 0
 
     def queue_key(track):
         video = track.get('_radio_queue_video_id') or track.get('video_id')
         return video_keys.get(video) or track.get('_radio_queue_key') or track['key']
 
-    def append_prefix(track):
-        if track['key'] not in seen:
-            history.append(track)
-            seen.add(track['key'])
-
     for track in heard:
-        index = indices.get(queue_key(track))
+        candidates = prefix_indices.get(queue_key(track))
+        index = (next((i for i in candidates if i >= cursor), candidates[0])
+                 if candidates else None)
         if index is not None:
-            for previous in prefix[cursor:index]:
-                append_prefix(previous)
+            for pos in range(cursor, index):
+                history.append((prefix[pos], pos))
             cursor = max(cursor, index + 1)
-            queued = tracks[index]
+            queued = prefix[index]
             if track.get('video_id') and track['video_id'] == queued.get('video_id'):
                 track = {**track, **queued}
             # A different video observed at this slot proves position only;
             # it must keep its own recording identity and rating.
         # Observations are consecutive-playback occurrences. A return to an
         # earlier song after another listen belongs in the timeline as well.
-        history.append(track)
-        seen.add(track['key'])
-    for track in prefix[cursor:]:
-        append_prefix(track)
+        history.append((track, index))
+    for pos in range(cursor, len(prefix)):
+        history.append((prefix[pos], pos))
     # Observations can repeat a song or outlive its removal from the queue.
     # History row numbers are therefore not saved playlist positions.
-    positions = {track['key']: i for i, track in enumerate(prefix)}
-    return [{**track, 'radio_position': positions.get(queue_key(track))} for track in history]
+    return [{**track, 'radio_position': pos} for track, pos in history]
 
 
 def upcoming_tracks(tracks, history, scheduled=(), *, excluded=()):
@@ -86,9 +86,11 @@ def upcoming_tracks(tracks, history, scheduled=(), *, excluded=()):
     Display and selection share this rule; neither reranks or replaces the plan.
     """
     heard = {track['key'] for track in history}
-    queued = {track['key'] for track in scheduled}
-    return [track for track in tracks if track['key'] not in excluded and
-            (track.get('saved') or track.get('_radio_replay') or track['key'] in queued or track['key'] not in heard)]
+    queued = {track['key'] for track in scheduled if not track.get('_radio_replay')}
+    current_key = history[-1]['key'] if history else None
+    return [track for track in tracks if track['key'] not in excluded and (
+        track.get('saved') or track['key'] in queued or track['key'] not in heard
+        or bool(track.get('_radio_replay')) and track['key'] != current_key)]
 
 
 def status_view(s: Session | None, *, active: bool, connected: bool, now: float) -> dict:
@@ -131,7 +133,8 @@ def saved_view(saved: dict, *, active: bool) -> dict:
     tracks = saved.get("tracks", [])
     unplayed = {t['key'] for t in tracks if t.get('unplayed')}
     history = history_tracks(tracks, saved.get("heard", []), saved.get("position", -1), saved.get("furthest", -1))
-    scheduled = {t['key'] for t in tracks[max(0, saved.get("furthest", -1)) + 1:]}
+    scheduled = {t['key'] for t in tracks[max(0, saved.get("furthest", -1)) + 1:]
+                 if not t.get('_radio_replay')}
     selected = plan.get("active", 0)
     filling = bool(plan.get("filling"))
     directions = []

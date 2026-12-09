@@ -127,14 +127,26 @@ class RecommendationPublications:
             # Files become durable before their bounded SQL manifest. The file
             # lifetime spans that gap, without holding a database transaction.
             with self.files.retained():
-                files = []
-                for output in outputs:
-                    check_cancellable_work()
-                    integrity = self.files.describe(output.encoded)
-                    identity = self.repository.reserve_file(build, output.surface, output.chunk_key, integrity)
-                    reference = self.files.publish_reserved(identity, output.encoded, expected=integrity)
-                    files.append((output, reference, identity))
-                self.repository.record_outputs(plan, build, files)
+                files, pending_ids = [], []
+                try:
+                    for output in outputs:
+                        check_cancellable_work()
+                        integrity = self.files.describe(output.encoded)
+                        identity = self.repository.reserve_file(build, output.surface, output.chunk_key, integrity)
+                        pending_ids.append(identity)
+                        reference = self.files.publish_reserved(identity, output.encoded, expected=integrity)
+                        files.append((output, reference, identity))
+                    self.repository.record_outputs(plan, build, files)
+                except BaseException:
+                    if hasattr(self.files, 'delete_file'):
+                        for _, reference, _ in files:
+                            self.files.delete_file(reference[0])
+                    if pending_ids and hasattr(self.repository, 'discard_pending_files'):
+                        try:
+                            self.repository.discard_pending_files(pending_ids)
+                        except Exception:
+                            pass
+                    raise
             if checkpoint is not None:
                 checkpoint()
         if still_current is not None and not still_current():

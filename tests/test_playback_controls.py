@@ -48,7 +48,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(session.playbackState,'playing'); assert.equal(session.metadata.title,'Song');
   assert(key().defaultPrevented); await flush();
   assert.equal(calls.length,1,'script remount does not duplicate a Space command');
-  assert.equal(calls[0].url,'/now-playing/toggle?action=pause&videoId=one'); assert.equal(refreshes,1);
+  assert.equal(calls[0].url,'/now-playing/toggle?action=toggle'); assert.equal(refreshes,1);
   for (const property of ['repeat','isComposing','altKey','ctrlKey','metaKey','shiftKey']) {
     assert(!key({[property]:true}).defaultPrevented);
   }
@@ -89,7 +89,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   window.dispatchEvent(new Event('bridge-status'));
   assert.equal(session.playbackState,'paused'); assert.equal(session.metadata.title,'Paused song');
   assert(key().defaultPrevented); await flush();
-  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=paused%2Fsong&resume=true');
+  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=toggle');
   handlers.play(); await flush();
   assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=paused%2Fsong&resume=true');
   const resumedCalls=calls.length;
@@ -108,7 +108,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
   const beforeRecovery=calls.length;
   assert(key().defaultPrevented); handlers.play(); handlers.nexttrack(); await flush();
   assert.equal(calls.length,beforeRecovery+1);
-  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=play&videoId=saved-video&resume=true');
+  assert.equal(calls.at(-1).url,'/now-playing/toggle?action=toggle');
   assert.equal(session.playbackState,'paused','dispatch is not playing confirmation');
   [...deadlines.values()].find(timer => timer.ms===12000).fn(); await flush();
   assert(calls.at(-1).options.signal.aborted);
@@ -513,4 +513,149 @@ const queue = new window.playbackController.constructor({local: source, youtube:
 """
     result = subprocess.run([node, '-e', script, storage, str(initial_failure).lower()],
                             cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_space_toggle_routes_directly_to_extension_even_with_stale_or_restored_youtube_queue():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise playback controls')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget(), document = new EventTarget();
+const saved = new Map([['tuneconsole.playback.queue', JSON.stringify({
+  entries: [
+    {source: 'youtube', videoId: 'B23N2uNUrJE', playlistId: 1047, occurrenceId: 81274, title: 'Old Track'},
+    {source: 'youtube', videoId: 'V5e79-sOH3Q', playlistId: 1047, occurrenceId: 81275, title: 'Current Track'},
+  ],
+  index: 0,
+  position: 0,
+  pauseRequested: true,
+  playbackId: 'old-playback-id',
+})]]);
+window.localStorage = {
+  get length() { return saved.size; }, key(index) { return [...saved.keys()][index]; },
+  getItem(key) { return saved.get(key) ?? null; },
+  setItem(key, value) { saved.set(key, value); }, removeItem(key) { saved.delete(key); },
+};
+// Simulate another tab holding the playback Web Lock: Space on this tab must still control YouTube.
+window.navigator = {locks: {request: (_, __, callback) => callback(null)}};
+const calls = [];
+const fetch = async (url, options) => {
+  calls.push({url, options});
+  return {ok: true, json: async () => ({ok: true})};
+};
+let followUps = 0;
+window.playbackStatus = {
+  snapshot: {
+    connected: true,
+    now_playing: {
+      video_id: 'V5e79-sOH3Q', title: 'Current Track', artist: 'Artist',
+      paused: false, playback_id: 'live-playback-id', playlist_ytm_id: 'PLeECJOGtaH0g',
+      queue_item: {index: 3},
+    },
+  },
+  refresh() {},
+  refreshSoon() { followUps++; },
+};
+const context = vm.createContext({window, document, fetch, URLSearchParams, AbortController,
+  setTimeout, clearTimeout, console});
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controller.js', 'utf8'), context);
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-controls.js', 'utf8'), context);
+const pressSpace = () => {
+  const event = new Event('keydown', {cancelable: true});
+  Object.assign(event, {key: ' ', code: 'Space'});
+  document.dispatchEvent(event);
+  return event;
+};
+const flush = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  assert.equal(window.playbackController.state().entry.videoId, 'B23N2uNUrJE');
+  // 1) Space sends server-resolved toggle without stale client paused/videoId, never restarting B23N2uNUrJE via /play.
+  assert(pressSpace().defaultPrevented);
+  await flush();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/now-playing/toggle?action=toggle');
+  assert.equal(followUps, 1);
+
+  // 2) Pressing Space again before the tab's snapshot updates still sends action=toggle so the server toggles live state.
+  assert(pressSpace().defaultPrevented);
+  await flush();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, '/now-playing/toggle?action=toggle');
+  assert.equal(followUps, 2);
+
+  // 3) Targeted toggle keeps expectedVideo while still letting the server resolve play vs pause.
+  assert.equal(await window.playbackController.command('toggle', 'V5e79-sOH3Q'), true);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, '/now-playing/toggle?action=toggle&videoId=V5e79-sOH3Q');
+
+  // 4) Resuming a paused resumable_player on the restored song via Space also uses /now-playing/toggle?action=toggle, never /play.
+  window.playbackStatus.snapshot = {
+    connected: true,
+    now_playing: null,
+    resumable_player: {video_id: 'B23N2uNUrJE', paused: true, ended: false},
+  };
+  assert(pressSpace().defaultPrevented);
+  await flush();
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].url, '/now-playing/toggle?action=toggle');
+  assert(!calls.some(call => call.url === '/play'), 'Space toggle must never dispatch /play');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_playback_status_refresh_soon_coalesces_and_cancels():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise playback status')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const window = new EventTarget();
+const document = Object.assign(new EventTarget(), {
+  readyState: 'complete', hidden: false, getElementById: () => null,
+});
+let fetches = 0, timerId = 0;
+const timeouts = new Map();
+const fetch = async () => {
+  fetches++;
+  return {ok: true, json: async () => ({connected: true, now_playing: null})};
+};
+const context = vm.createContext({
+  window, document, fetch, CustomEvent, AbortController,
+  setInterval: () => 1, clearInterval: () => {},
+  setTimeout: (fn, ms) => { const id = ++timerId; timeouts.set(id, {fn, ms}); return id; },
+  clearTimeout: id => timeouts.delete(id),
+});
+vm.runInContext(fs.readFileSync('src/yt_playlist/web/static/playback-status.js', 'utf8'), context);
+const flush = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  await flush();
+  assert.equal(fetches, 1);
+  // Coalesces multiple refreshSoon calls into one bounded follow-up timer.
+  window.playbackStatus.refreshSoon(250);
+  window.playbackStatus.refreshSoon(250);
+  const followUps = [...timeouts.entries()].filter(([, t]) => t.ms === 250);
+  assert.equal(followUps.length, 1);
+  timeouts.delete(followUps[0][0]);
+  followUps[0][1].fn();
+  await flush();
+  assert.equal(fetches, 2);
+  // Explicit refresh cancels a pending follow-up timer.
+  window.playbackStatus.refreshSoon(250);
+  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 1);
+  await window.playbackStatus.refresh();
+  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 0);
+  assert.equal(fetches, 3);
+  // stop() cancels a pending follow-up timer.
+  window.playbackStatus.refreshSoon(250);
+  window.playbackStatus.stop();
+  assert.equal([...timeouts.values()].filter(t => t.ms === 250).length, 0);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=8)
     assert result.returncode == 0, result.stdout + result.stderr

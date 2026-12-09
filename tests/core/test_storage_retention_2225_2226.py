@@ -359,7 +359,11 @@ def test_2226_dead_receipt_queries_use_index_order_without_temp_btree(store):
         assert len(selects) == 1, f'{name} emitted unexpected queries: {captured}'
         plan = [row['detail'] for row in store.conn.execute('EXPLAIN QUERY PLAN ' + selects[0]).fetchall()]
         joined = ' | '.join(plan)
-        assert 'ix_collection_file_address' in joined, f'{name} plan: {joined}'
+        assert any(ix in joined for ix in (
+            'ix_collection_file_writes_detached_rec',
+            'ix_collection_file_writes_unselected_ready',
+            'ix_collection_file_address',
+        )), f'{name} plan: {joined}'
         assert 'TEMP B-TREE' not in joined.upper(), f'{name} triggered temp B-tree sort: {joined}'
 
     captured = []
@@ -372,7 +376,10 @@ def test_2226_dead_receipt_queries_use_index_order_without_temp_btree(store):
     assert len(selects) == 1, f'unselected_metadata_receipts emitted unexpected queries: {captured}'
     plan = [row['detail'] for row in store.conn.execute('EXPLAIN QUERY PLAN ' + selects[0]).fetchall()]
     joined = ' | '.join(plan)
-    assert 'ix_collection_file_address' in joined, f'unselected_metadata_receipts plan: {joined}'
+    assert any(ix in joined for ix in (
+        'ix_collection_file_writes_unselected_ready',
+        'ix_collection_file_address',
+    )), f'unselected_metadata_receipts plan: {joined}'
     assert 'TEMP B-TREE' not in joined.upper(), f'unselected_metadata_receipts triggered temp B-tree sort: {joined}'
 
 

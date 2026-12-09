@@ -24,6 +24,8 @@ class CandidateView:
     metadata_rejected: frozenset[str]
     playlist_id: int | None = None
     current: dict | None = None
+    scheduled: tuple[dict, ...] = ()
+    heard: tuple[dict, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -96,12 +98,19 @@ class RadioPolicy:
                 return pick
         pick = None
         hard_excluded = view.rejected | (directions.blocked if directions else frozenset())
+        replay_blocked = set(hard_excluded) | {t['key'] for t in view.scheduled}
+        if view.selected:
+            replay_blocked.add(view.selected[-1]['key'])
+        if view.current is not None:
+            replay_blocked.add(view.current['key'])
         share = view.candidates.tuning['energy']
         pinned_token = (genres.key(genres.current) or True) if genres.pinned else None
         if directions and (active := directions.slots[directions.active]):
             used = {t["key"] for t in view.selected} | excluded
+            replay_eligible = {t['key'] for t in view.heard} if view.heard is not None else None
             pick = next((t for t in active["tracks"]
-                         if not track_excluded(t, hard_excluded if t.get('_radio_replay') else used)
+                         if not track_excluded(t, replay_blocked if t.get('_radio_replay') else used)
+                         and (not t.get('_radio_replay') or replay_eligible is None or t['key'] in replay_eligible)
                          and t['key'] not in view.candidates.blocked
                          and (genres.allows(t) or (genres.pinned and t.get('_radio_relaxed_genre') == pinned_token))
                          and (radio_intensity.allows(t, share)
@@ -115,8 +124,9 @@ class RadioPolicy:
             pick = view.candidates.next_track(list(view.selected), excluded=excluded,
                 destination=[(t['key'], t['video_id']) for t in view.selected],
                 recipe={'surface': 'radio', 'tuning': dict(view.candidates.tuning)}, policy='source',
-                mix_position=mix_position, hard_excluded=hard_excluded,
-                **({'current': view.current} if view.current is not None else {}))
+                mix_position=mix_position, hard_excluded=replay_blocked,
+                **({'current': view.current} if view.current is not None else {}),
+                **({'replay_history': list(view.heard)} if view.heard is not None else {}))
         return pick
 
     def startup_tracks(self, view: CandidateView, count):

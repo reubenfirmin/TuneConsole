@@ -662,7 +662,7 @@ def test_source_sweep_uses_shared_library_scope_and_revisits_hourly(store):
 def test_catalog_subject_queries_keep_the_shared_scope(population, independent, store):
     account = store.accounts.upsert_account('main', None, True)
     for video in ('outside-one', 'outside-two'):
-        store.tracks.upsert_track(video, video, 'Outside', 'Outside album', 200, True,
+        store.tracks.upsert_track(video, 'Song' if video == 'outside-two' else video, 'Outside', 'Outside album', 200, True,
             video_type=ATV if video == 'outside-two' else None,
             artist_browse_id=video, album_browse_id='release-' + video, library=False)
     first = official(store, 'original', 'Song', artist_id='artist-one', video_type=None, library=False)
@@ -698,8 +698,16 @@ def test_catalog_subject_queries_keep_the_shared_scope(population, independent, 
         artists=[{'name': 'Artist', 'id': 'artist-one'}])))
     assert store.tracks.repository.catalog_source_subject(first['id'])['video_type'] == ATV
     assert store.conn.execute("SELECT video_type FROM track_sources WHERE video_id='outside-one'").fetchone()[0] is None
-    work = store.tracks.next_catalog_work_subject(100)
+    # Out-of-scope 'outside-two' shares the title 'Song' but must not make singleton 'first' eligible.
+    assert store.tracks.next_catalog_work_subject(100) is None
+    assert store.tracks.next_catalog_credit_subject(100) is None
+    # Once a second scoped recording joins the song family, both work and credit sweeps select 'first'.
+    official(store, 'song-live', 'Song (Live)', artist_id='artist-three', library=True)
+    from yt_playlist.repos import catalog_grooming
+    work = store.tracks.next_catalog_work_subject(100 + catalog_grooming.WORK_REVISIT_SECONDS)
     assert work['recording_id'] == first['recording_id']
+    credit = store.tracks.next_catalog_credit_subject(100 + catalog_grooming.WORK_REVISIT_SECONDS)
+    assert credit['recording_id'] == first['recording_id']
 
 
 def test_unknown_availability_does_not_repeat_unproductive_watch_lookup(store):

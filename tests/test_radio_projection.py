@@ -101,3 +101,24 @@ def test_stream_projection_preserves_explicit_pending_jobs_without_count_inferen
         'slots': [{'tracks': [{'key': 'short-saved'}]}]}}, active=True)
     assert saved['directions'][0]['more_pending'] is False
     assert saved['directions'][0]['preparing'] is False
+
+
+def test_history_tracks_ignores_queued_future_replays_and_preserves_occurrence_positions():
+    a = {'key': 'a', 'video_id': 'vid-a', 'title': 'Song A'}
+    b = {'key': 'b', 'video_id': 'vid-b', 'title': 'Song B'}
+    a_replay = {**a, '_radio_replay': True}
+
+    # Queued replay at index 2 must not duplicate Song A while still at position 0.
+    at_start = history_tracks([a, b, a_replay], [a], 0, 0)
+    assert [row['key'] for row in at_start] == ['a']
+    assert [row['radio_position'] for row in at_start] == [0]
+
+    # Once the replay actually plays at position 2, each row keeps its own queue position.
+    after_replay = history_tracks([a, b, a_replay], [a, b, a_replay], 2, 2)
+    assert [row['key'] for row in after_replay] == ['a', 'b', 'a']
+    assert [row['radio_position'] for row in after_replay] == [0, 1, 2]
+
+    # Auto-queued _radio_replay in scheduled must not rescue a stale now-playing entry.
+    stale_menu = [{'key': 'b'}, {'key': 'a', '_radio_replay': True}]
+    scheduled_replay = [{'key': 'a', '_radio_replay': True}, {'key': 'b', '_radio_replay': True}]
+    assert [t['key'] for t in upcoming_tracks(stale_menu, [a, b], scheduled_replay)] == ['a']

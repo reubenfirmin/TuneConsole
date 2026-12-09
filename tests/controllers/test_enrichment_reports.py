@@ -135,6 +135,20 @@ def test_provider_rates_do_not_infer_a_genre_from_an_expired_metadata_match(repo
     assert [json.loads(row[0]) for row in saved] == [[[999999., True, None]], [[0, False, None]]]
 
 
+def test_provider_outcomes_persist_false_defers_writes_and_chunks_backfill(reports):
+    reports.repository.provider_outcome_facts.return_value = {
+        'runtime': True, 'tracks': {}, 'sources': {},
+        'states': [{'provider': 'one', 'provider_id': 5, 'recording_id': i, 'status': 'no_match', 'at': float(i)}
+                   for i in range(5)]}
+    seen = []
+    ledger = reports.provider_outcomes(persist=False, on_missing=seen.extend)
+    assert ledger['providers'][0]['checked'] == 5
+    reports.repository.save_missing_provider_outcomes.assert_not_called()
+    assert len(seen) == 5
+    reports.save_missing_provider_outcomes(seen, batch_size=2)
+    assert [len(call.args[0]) for call in reports.repository.save_missing_provider_outcomes.call_args_list] == [2, 2, 1]
+
+
 def test_ledger_keeps_selected_genres_without_retained_provider_answers(reports):
     reports.repository.provider_outcome_facts.return_value = {
         'runtime': False,

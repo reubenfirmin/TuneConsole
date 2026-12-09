@@ -175,7 +175,19 @@ def test_short_catalog_continues_by_replaying_oldest_played_track(poc):
     c, _, _, _, pool = poc
     del pool[2:]
     assert c.start()['ok']
-    settled(c)
+    _wait_for(lambda: len(saved(c)['entries']) == 2 and not c.session.directions_worker_active,
+              'On Air reader jobs did not fill the two-track catalog', timeout=15)
+    assert c.work.wait(5)
+    # Before playback starts and while song 0 is playing, song 0 is not replayed.
+    assert [row['identity_key'] for row in saved(c)['entries']] == [pool[0]['key'], pool[1]['key']]
+    assert c.rotate_recording(c.session.episode_id, saved(c)['entries'][0]['id'])['ok']
+    assert c.work.wait(5)
+    assert [row['identity_key'] for row in saved(c)['entries']] == [pool[0]['key'], pool[1]['key']]
+    # Once song 1 plays, oldest played track (song 0) is replayed without back-to-back repeat.
+    assert c.rotate_recording(c.session.episode_id, saved(c)['entries'][1]['id'])['ok']
+    _wait_for(lambda: len(saved(c)['entries']) == 3 and not c.session.directions_worker_active,
+              'On Air reader jobs did not replay oldest played track', timeout=15)
+    assert c.work.wait(5)
     rows = saved(c)['entries']
     assert len(rows) == 3
     assert [row['identity_key'] for row in rows] == [pool[0]['key'], pool[1]['key'], pool[0]['key']]
@@ -195,3 +207,62 @@ def test_stop_during_preparation_prevents_session_adoption(poc, monkeypatch):
     assert not c.start()['ok']
     assert c.session is None and not c.launch_requests
     assert not frames
+
+
+def test_real_three_track_library_rotates_replays_and_handles_replay_clicks(store):
+    from fastapi.testclient import TestClient
+    from tests.test_playlist_mirroring import MirrorClient
+    from yt_playlist.web.app import create_app
+
+    account = store.accounts.upsert_account('main', None, True)
+    playlist = store.playlists.upsert_playlist(account, 'LIBRARY', 'Library', 3, 'hash', 1)
+    entries = []
+    for index in range(3):
+        vid = f'vid0000000{index}'
+        tid = store.tracks.upsert_track(vid, f'Song {index}', f'Artist {index}', '', duration_s=180, available=True)
+        entries.append(tid)
+    store.playlists.set_playlist_tracks(playlist, entries)
+
+    app = create_app(store, lambda: {account: MirrorClient()}, background_work=False)
+    with TestClient(app, base_url='http://localhost'):
+        radio = app.state.ctx.radio
+        seed = next(row for row in store.radio_catalog.starter_library_tracks(600)
+                    if row['video_id'] == 'vid00000000')
+        started = radio.start(recording_key=seed['key'])
+        assert started['ok']
+        settled(radio)
+
+        # Advance through positions 0 -> 3; replay must rotate all 3 tracks with no back-to-back repeats.
+        for pos in range(4):
+            rotate(radio, pos)
+            videos = [t['video_id'] for t in radio.session.tracks]
+            assert len(videos) >= pos + 3
+            assert all(videos[i] != videos[i - 1] for i in range(1, len(videos))), videos
+            status = radio.status()
+            active = next(b for b in status['directions'] if b['active'])
+            active_keys = [t['key'] for t in active['tracks']]
+            assert len(active_keys) == len(set(active_keys)), active_keys
+            assert active['tracks']
+
+        # Clicking a _radio_replay song in an alternative stream must play that exact song.
+        status = radio.status()
+        alt = next(b for b in status['directions'] if not b['active'] and b['tracks'])
+        queued_future = {t['key'] for t in radio.session.tracks[radio.session.position + 1:]}
+        target_song = next((t for t in alt['tracks'] if t['key'] not in queued_future), alt['tracks'][0])
+        before_pos = radio.session.position
+        result = radio.select(alt['id'], status['menu_id'], recording_key=target_song['key'])
+        assert result['ok'], result
+        assert result['entries'][0]['title'] == target_song['title']
+        assert len(radio.session.tracks) >= before_pos + 2
+        settled(radio)
+
+        # Clicking an alternative stream heading whose tracks are replays must append its head and tail cleanly.
+        status = radio.status()
+        other = next(b for b in status['directions'] if not b['active'] and b['tracks'])
+        heading_result = radio.select(other['id'], status['menu_id'])
+        assert heading_result['ok'], heading_result
+        tail = [t['video_id'] for t in radio.session.tracks[max(0, radio.session.position):]]
+        assert len(tail) >= 3
+        assert all(tail[i] != tail[i - 1] for i in range(1, len(tail))), tail
+        assert tail[1] == other['tracks'][0]['video_id']
+        settled(radio)

@@ -1,6 +1,20 @@
 """Local-host TestClient factory shared by focused route tests."""
 from yt_playlist.web.app import create_app
 
+_created_works = []
+
+
+def drain_created_clients(*, timeout=5.0):
+    """Stop coordinator workers for TestClients created without entering lifespan."""
+    works = list(_created_works)
+    _created_works.clear()
+    for work in works:
+        work.close_admission('shutdown')
+        work.coordinator.shutdown()
+    for work in works:
+        work.wait(timeout)
+        work.coordinator.join(timeout)
+
 
 def make_client(store, provider, *, now=1.0, backend_options=None, **app_kwargs):
     from fastapi.testclient import TestClient
@@ -9,7 +23,9 @@ def make_client(store, provider, *, now=1.0, backend_options=None, **app_kwargs)
     client_kwargs = {'base_url': 'http://127.0.0.1'}
     if backend_options is not None:
         client_kwargs['backend_options'] = backend_options
-    return TestClient(create_app(store, provider, now_fn=now_fn, **app_kwargs), **client_kwargs)
+    app = create_app(store, provider, now_fn=now_fn, **app_kwargs)
+    _created_works.append(app.state.ctx.work)
+    return TestClient(app, **client_kwargs)
 
 
 def account_client(store, fake=None, *, now=1.0, account='main', backend_options=None, **app_kwargs):

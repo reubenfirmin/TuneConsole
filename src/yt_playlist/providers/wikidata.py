@@ -127,6 +127,34 @@ def work_candidate(track, recording, payload):
             'recording_disambiguation': payload.get('disambiguation') or ''}
 
 
+def _saved_work(track, recording, store):
+    if store is None or not track.get('recording_id'):
+        return None
+    candidate, blocked = store.enrichment_state.genre_work(track['recording_id'], recording)
+    # A false candidate stops the fallback without replacing a listener's
+    # rejected or conflicting work association with a fresh network answer.
+    if blocked:
+        return {}
+    if candidate is not None:
+        if not eligible_work(track, candidate):
+            return {}
+        # A composition link alone cannot establish this version's genre.
+        # Fetch recording details if the saved evidence omitted its qualifier.
+        if 'recording_disambiguation' in candidate:
+            return candidate
+    payload = store.enrichment_state.source_observation(
+        track['id'], 'musicbrainz', 'recording', recording, 'work_relations')
+    if payload is not None:
+        return work_candidate(track, recording, payload) or {}
+    return None
+
+
+def has_saved_work(track, store) -> bool:
+    """True when Wikidata will not need a live MusicBrainz recording lookup."""
+    recording = mbid(track.get('mb_recording_id'))
+    return bool(recording) and _saved_work(track, recording, store) is not None
+
+
 def probe(track, store=None):
     recording = mbid(track.get('mb_recording_id'))
     if not recording:
@@ -135,25 +163,7 @@ def probe(track, store=None):
     matcher = genres.snapshot(store) if store is not None else None
 
     def saved_work():
-        if store is None or not track.get('recording_id'):
-            return None
-        candidate, blocked = store.enrichment_state.genre_work(track['recording_id'], recording)
-        # A false candidate stops the fallback without replacing a listener's
-        # rejected or conflicting work association with a fresh network answer.
-        if blocked:
-            return {}
-        if candidate is not None:
-            if not eligible_work(track, candidate):
-                return {}
-            # A composition link alone cannot establish this version's genre.
-            # Fetch recording details if the saved evidence omitted its qualifier.
-            if 'recording_disambiguation' in candidate:
-                return candidate
-        payload = store.enrichment_state.source_observation(
-            track['id'], 'musicbrainz', 'recording', recording, 'work_relations')
-        if payload is not None:
-            return work_candidate(track, recording, payload) or {}
-        return None
+        return _saved_work(track, recording, store)
 
     def project_with_matcher(rows, recording, **kwargs):
         return project(rows, recording, matcher=matcher, **kwargs)

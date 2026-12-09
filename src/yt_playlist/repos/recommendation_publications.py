@@ -25,6 +25,11 @@ class RecommendationPublicationsRepo(Repo):
         with publication.staging_write(self) as conn:
             return recommendation_file_writes.reserve(conn, recommendation_chunks.OWNER, surface, chunk_key, integrity)
 
+    @finalizer
+    def discard_pending_files(self, identities):
+        with publication.staging_write(self) as conn:
+            return recommendation_file_writes.discard_pending(conn, identities)
+
     @snapshot_read
     def clicked_pool_header(self, surface):
         from yt_playlist.repos import library_pool_state

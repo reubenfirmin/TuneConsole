@@ -1630,6 +1630,10 @@
     [
       300,
       "retire_native_radio_sessions"
+    ],
+    [
+      301,
+      "storage_retention_and_trigger_fixes"
     ]
   ],
   "destination_statements": [
@@ -1804,6 +1808,7 @@
     "CREATE INDEX ix_artist_discovery_candidate ON artists(discovery_genre_key) WHERE discovery_candidate=1",
     "CREATE INDEX ix_artist_embedding_files_file_id ON artist_embedding_files(file_id) WHERE file_id IS NOT NULL",
     "CREATE INDEX ix_artist_embedding_files_order ON artist_embedding_files(insertion_order)",
+    "CREATE INDEX ix_artist_embedding_files_publication ON artist_embedding_files(publication) WHERE file_id IS NULL",
     "CREATE INDEX ix_artist_embedding_files_space ON artist_embedding_files(space,model_version,artist_id)",
     "CREATE INDEX ix_artist_provider_subject ON artist_provider_ids(artist_id)",
     "CREATE INDEX ix_artist_provisional_name ON artists(name) WHERE provisional=1",
@@ -1814,6 +1819,9 @@
     "CREATE INDEX ix_choice_response_playback_coordinates ON collection_file_writes(playback_account_id,playback_scope_id,playback_video_id,playback_at) WHERE kind='listening-evidence' AND selected=1 AND playback_account_id IS NOT NULL",
     "CREATE INDEX ix_choice_response_playback_window ON collection_file_writes(playback_account_id,playback_at) WHERE kind='listening-evidence' AND selected=1 AND playback_account_id IS NOT NULL",
     "CREATE UNIQUE INDEX ix_collection_file_address ON collection_file_writes(kind,file_address)",
+    "CREATE INDEX ix_collection_file_writes_detached_rec ON collection_file_writes(file_address) WHERE kind='recommendation-output' AND file_status='ready' AND chunk_id IS NULL AND display_key IS NULL",
+    "CREATE INDEX ix_collection_file_writes_pending ON collection_file_writes(id) WHERE file_status='pending' AND id>0",
+    "CREATE INDEX ix_collection_file_writes_unselected_ready ON collection_file_writes(kind, file_address) WHERE selected=0 AND file_status='ready'",
     "CREATE INDEX ix_collection_metadata_subject\n        ON collection_file_writes(owner_id->>0,owner_id->>3) WHERE kind='runtime-metadata'",
     "CREATE UNIQUE INDEX ix_collection_selected_evidence\n        ON collection_file_writes(owner_id) WHERE kind='listening-evidence' AND selected=1",
     "CREATE UNIQUE INDEX ix_collection_selected_metadata\n        ON collection_file_writes(metadata_owner_key,owner_id->>0,owner_id->>2)\n        WHERE kind='runtime-metadata' AND selected=1",
@@ -1902,6 +1910,7 @@
     "CREATE UNIQUE INDEX ix_rec_model_selection_runs_is_displayed_selection ON rec_model_selection_runs(is_displayed_selection) WHERE is_displayed_selection=1",
     "CREATE UNIQUE INDEX ix_rec_model_selection_runs_restore_requested ON rec_model_selection_runs(restore_requested) WHERE restore_requested=1",
     "CREATE INDEX ix_rec_musical_sources_musical_profile_file ON rec_musical_sources(musical_profile_file_id) WHERE musical_profile_file_id IS NOT NULL",
+    "CREATE INDEX ix_rec_musical_sources_musical_profile_publication ON rec_musical_sources(musical_profile_publication) WHERE musical_profile_file_id IS NULL AND musical_profile_publication IS NOT NULL",
     "CREATE INDEX ix_rec_musical_sources_musical_profile_version ON rec_musical_sources(musical_profile_version,source_key) WHERE musical_profile_version IS NOT NULL",
     "CREATE INDEX ix_rec_playlist_scope_cursor ON playlists(playlist_scope_id,id)",
     "CREATE INDEX ix_rec_response_at ON rec_response_events(at)",
@@ -1923,6 +1932,7 @@
     "CREATE INDEX ix_recording_discovery_candidate ON recordings(discovery_entry_id) WHERE discovery_entry_id IS NOT NULL",
     "CREATE INDEX ix_recording_embedding_files_file_id ON recording_embedding_files(file_id) WHERE file_id IS NOT NULL",
     "CREATE INDEX ix_recording_embedding_files_order ON recording_embedding_files(insertion_order)",
+    "CREATE INDEX ix_recording_embedding_files_publication ON recording_embedding_files(publication) WHERE file_id IS NULL",
     "CREATE INDEX ix_recording_embedding_files_space ON recording_embedding_files(space,model_version,recording_id)",
     "CREATE INDEX ix_recording_identifier ON recording_identifiers(scheme,entity_type,value)",
     "CREATE INDEX ix_recording_mix_inputs ON recordings(\n        id,identity_key,effective_artist,effective_album,effective_genre_key,effective_unresolved_genre,\n        effective_duration_s,effective_mb_year,is_discovery,has_eligible_listen,primary_credit_artist_id,\n        redirect_recording_id,has_playable_source,has_saved_source,in_collection_album)\n        WHERE redirect_recording_id IS NULL AND has_playable_source\n          AND (has_saved_source OR has_eligible_listen OR in_collection_album OR is_discovery)",
@@ -1937,6 +1947,7 @@
     "CREATE INDEX ix_recordings_genre ON recordings(genre_key)",
     "CREATE INDEX ix_recordings_metadata_selections ON recordings(id) WHERE metadata_selections<>'{}'",
     "CREATE INDEX ix_recordings_musical_profile_file ON recordings(musical_profile_file_id) WHERE musical_profile_file_id IS NOT NULL",
+    "CREATE INDEX ix_recordings_musical_profile_publication ON recordings(musical_profile_publication) WHERE musical_profile_file_id IS NULL AND musical_profile_publication IS NOT NULL",
     "CREATE INDEX ix_recordings_musical_profile_version ON recordings(musical_profile_version,identity_key) WHERE musical_profile_version IS NOT NULL",
     "CREATE INDEX ix_recordings_redirect_target ON recordings(redirect_recording_id) WHERE redirect_recording_id IS NOT NULL",
     "CREATE UNIQUE INDEX ix_runtime_conflict_entry ON metadata_conflicts(entry_id,field) WHERE entry_id IS NOT NULL",
@@ -2231,9 +2242,9 @@
     "CREATE TRIGGER rec_capture_player_events_delete AFTER DELETE ON player_events WHEN OLD.kind IN ('track_exit','bye','ended') BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='recommendation_refresh_revision'; END",
     "CREATE TRIGGER rec_capture_player_events_insert AFTER INSERT ON player_events WHEN NEW.kind IN ('track_exit','bye','ended') BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='recommendation_refresh_revision'; END",
     "CREATE TRIGGER rec_capture_player_events_update AFTER UPDATE ON player_events WHEN (NEW.kind IN ('track_exit','bye','ended') OR OLD.kind IN ('track_exit','bye','ended')) AND (OLD.video_id IS NOT NEW.video_id OR OLD.position IS NOT NEW.position OR OLD.duration IS NOT NEW.duration OR OLD.kind IS NOT NEW.kind OR OLD.at IS NOT NEW.at) BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key='recommendation_refresh_revision'; END",
-    "CREATE TRIGGER rec_capture_playlist_items_delete AFTER DELETE ON playlist_items BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",
-    "CREATE TRIGGER rec_capture_playlist_items_insert AFTER INSERT ON playlist_items BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",
-    "CREATE TRIGGER rec_capture_playlist_items_update AFTER UPDATE ON playlist_items WHEN OLD.playlist_id IS NOT NEW.playlist_id OR OLD.track_source_id IS NOT NEW.track_source_id BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",
+    "CREATE TRIGGER rec_capture_playlist_items_delete AFTER DELETE ON playlist_items WHEN NOT EXISTS (SELECT 1 FROM playlists WHERE id=OLD.playlist_id AND device_generated=1) BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",
+    "CREATE TRIGGER rec_capture_playlist_items_insert AFTER INSERT ON playlist_items WHEN NOT EXISTS (SELECT 1 FROM playlists WHERE id=NEW.playlist_id AND device_generated=1) BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",
+    "CREATE TRIGGER rec_capture_playlist_items_update AFTER UPDATE ON playlist_items WHEN (OLD.playlist_id IS NOT NEW.playlist_id OR OLD.track_source_id IS NOT NEW.track_source_id) AND (NOT EXISTS (SELECT 1 FROM playlists WHERE id=NEW.playlist_id AND device_generated=1) OR NOT EXISTS (SELECT 1 FROM playlists WHERE id=OLD.playlist_id AND device_generated=1)) BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",
     "CREATE TRIGGER rec_capture_playlist_scope_preferences_delete AFTER DELETE ON playlist_scopes WHEN OLD.group_name IS NOT NULL OR OLD.origin IS NOT NULL BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",
     "CREATE TRIGGER rec_capture_playlist_scope_preferences_insert AFTER INSERT ON playlist_scopes WHEN NEW.group_name IS NOT NULL OR NEW.origin IS NOT NULL BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",
     "CREATE TRIGGER rec_capture_playlist_scope_preferences_update AFTER UPDATE ON playlist_scopes WHEN OLD.group_name IS NOT NEW.group_name OR OLD.origin IS NOT NEW.origin OR OLD.adopted IS NOT NEW.adopted BEGIN UPDATE settings SET value=CAST(value AS INTEGER)+1 WHERE key IN ('recommendation_refresh_revision','recommendation_evidence_revision'); END",

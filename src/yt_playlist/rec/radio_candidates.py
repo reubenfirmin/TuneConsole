@@ -497,7 +497,8 @@ class RadioCandidates:
                         gain if posterior else 0., now, {version: allocation.get(group['group_id'], 0.)
                                     for version, group in self.modes.items()})
             posterior, gain = scoring.mode_prior(store, now) if self.modes else (None, 0.)
-            if store.rec_model.recording_encoder() != self.encoding_model:
+            from yt_playlist.web.radio_persistence import encoder_digest
+            if encoder_digest(store.rec_model.recording_encoder()) != encoder_digest(self.encoding_model):
                 posterior = None
             return ({str(mid): share for mid, share in (posterior or {}).items()
                      if str(mid) in self.modes}, gain, now, {})
@@ -670,7 +671,8 @@ class RadioCandidates:
         # Incremental placements retain these coordinates. Only a model refit changes them.
         store = self.read_store
         with store._lock:
-            if store.rec_model.recording_encoder() != self.encoding_model:
+            from yt_playlist.web.radio_persistence import encoder_digest
+            if encoder_digest(store.rec_model.recording_encoder()) != encoder_digest(self.encoding_model):
                 return
             pools = store.rec_model.content_vector_pools(keys)
             for key, blob in {**pools['library'], **pools['discovered']}.items():
@@ -1051,23 +1053,39 @@ class RadioCandidates:
             if self.prepared.has_intensity:
                 with self.prepared.planning_read():
                     eligible = self._stored_intensity_candidates(history, excluded, genres, modes, None)
-                return self._choose(eligible, history, target, feedback, genres,
+                pick = self._choose(eligible, history, target, feedback, genres,
                                     other_anchors=other_anchors, sequence=sequence)
-            eligible, non_empty = [], 0
-            for mid in dict.fromkeys([*modes, *self.pools]):
-                pool = self._cluster_pool(mid, history, excluded, genres=genres)
-                if not pool:
-                    continue
-                eligible.extend(pool)
-                non_empty += 1
-                if non_empty >= GENRE_POOL_LIMIT:
-                    break
-            used = {track['key'] for track in [*history, *eligible]}
+            else:
+                eligible, non_empty = [], 0
+                for mid in dict.fromkeys([*modes, *self.pools]):
+                    pool = self._cluster_pool(mid, history, excluded, genres=genres)
+                    if not pool:
+                        continue
+                    eligible.extend(pool)
+                    non_empty += 1
+                    if non_empty >= GENRE_POOL_LIMIT:
+                        break
+                used = {track['key'] for track in [*history, *eligible]}
+                used.update(self.by_video[video]['key'] for video in excluded if video in self.by_video)
+                eligible = self._selection_tier(eligible, history, excluded, genres, used, modes,
+                                                preference=None, reserved=())
+                pick = self._choose(eligible, history, target, feedback, genres,
+                                    other_anchors=other_anchors, sequence=sequence)
+            if pick is not None:
+                return pick
+            pool = self._live_group_pool(None, history, excluded, genres=genres)
+            if pool:
+                pick = self._choose(pool, history, target, feedback, genres,
+                                    other_anchors=other_anchors, sequence=sequence)
+                if pick is not None:
+                    return pick
+            used = {track['key'] for track in history}
             used.update(self.by_video[video]['key'] for video in excluded if video in self.by_video)
-            eligible = self._selection_tier(eligible, history, excluded, genres, used, modes,
-                                            preference=None, reserved=())
-            return self._choose(eligible, history, target, feedback, genres,
-                                other_anchors=other_anchors, sequence=sequence)
+            pool = self._fallback_catalog_pool(excluded, used, genres)
+            if pool:
+                return self._choose(pool, history, target, feedback, genres,
+                                    other_anchors=other_anchors, sequence=sequence)
+            return None
         if genres.pinned:
             genre = genres.key(genres.current)
             modes[1:] = sorted(modes[1:], key=lambda mid: not any(
@@ -1978,25 +1996,28 @@ class RadioCandidates:
         return self._choose(band, history, target, feedback, genres, other_anchors=other_anchors,
                             sequence=sequence, allow_any_intensity=True)
 
-    def _replay_pick(self, history, hard_excluded, *, current=None, other_anchors=()):
+    def _replay_pick(self, history, hard_excluded, *, current=None, other_anchors=(), replay_history=None):
         """Replay the oldest played eligible track when no unplayed allowed tracks remain."""
-        if not history:
+        source = history if replay_history is None else replay_history
+        if not source:
             return None
         self.refresh_exclusions()
         latest = {}
-        for index, track in enumerate(history):
+        for index, track in enumerate(source):
             latest[track['key']] = (index, track)
         ordered = [track for _, track in sorted(latest.values(), key=lambda item: item[0])]
+        blocked = set(hard_excluded)
+        if history:
+            blocked.add(history[-1]['key'])
+        if current is not None:
+            blocked.add(current['key'])
         eligible = [track for track in ordered
                     if not track.get('unplayed')
-                    and not track_excluded(track, hard_excluded)
+                    and not track_excluded(track, blocked)
                     and self._allowed(track)]
         if not eligible:
             return None
-        avoid = {history[-1]['key']}
-        if current is not None:
-            avoid.add(current['key'])
-        preferred = [track for track in eligible if track['key'] not in avoid] or eligible
+        preferred = eligible
         if other_anchors:
             taken = {track['key'] for track in other_anchors}
             distinct = [track for track in preferred if track['key'] not in taken]
@@ -2014,7 +2035,7 @@ class RadioCandidates:
         return chosen
 
     def _relaxed_pick(self, history, *, excluded, hard_excluded, target, feedback, current,
-                      mix_position, other_anchors=(), sequence=False):
+                      mix_position, other_anchors=(), sequence=False, replay_history=None):
         """Progressively relax genre pin, then intensity range, then replay oldest played."""
         observed = current or (history[-1] if history else None)
         pinned = self.tuning['theme'] == 1
@@ -2080,8 +2101,18 @@ class RadioCandidates:
                         result['_radio_relaxed_genre'] = pinned_token
                     return result
 
+        # Ensure any remaining unplayed eligible catalog track is chosen before replaying history.
+        if not pinned and not intensity_active:
+            pool = self._collect_unplayed_candidates(history, excluded, current=observed,
+                                                     require_intensity=True, other_anchors=other_anchors)
+            pick = self._choose(pool, history, target, feedback, relaxed_genres,
+                                other_anchors=other_anchors, sequence=sequence)
+            if pick is not None:
+                return pick
+
         # 3. Every unplayed allowed track is exhausted: replay oldest played eligible track.
-        return self._replay_pick(history, hard_excluded, current=observed, other_anchors=other_anchors)
+        return self._replay_pick(history, hard_excluded, current=observed, other_anchors=other_anchors,
+                                 replay_history=replay_history)
 
     def _primary_next_track(self, history, *, excluded, target, feedback, current, mix_position, reserved):
         if (mix_position is not None and self.lazy_modes and self.cluster_members
@@ -2156,7 +2187,7 @@ class RadioCandidates:
 
     def next_track(self, history, *, excluded=(), target=None, feedback=None, current=None,
                    destination=(), recipe=None, policy='source', mix_position=None, reserved=(),
-                   hard_excluded=None, allow_relax=True):
+                   hard_excluded=None, allow_relax=True, replay_history=None):
         if self.modes or self.tuning['theme'] != .5:
             self._load_taxonomy()
         # Callers supply the persisted destination facts on fresh and resumed
@@ -2172,7 +2203,7 @@ class RadioCandidates:
         return self._relaxed_pick(history, excluded=full_excluded | {t['key'] for t in history},
                                   hard_excluded=set(hard_excluded) if hard_excluded is not None else caller_excluded,
                                   target=target, feedback=feedback, current=current, mix_position=mix_position,
-                                  sequence=True)
+                                  sequence=True, replay_history=replay_history)
 
     def _primary_direction_anchor(self, history, other_anchors, *, excluded, feedback, mix_position):
         if (mix_position is not None and self.lazy_modes and self.cluster_members

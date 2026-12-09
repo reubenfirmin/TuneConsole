@@ -58,6 +58,8 @@ def test_retained_work_links_upload_and_different_performer_but_not_homonym(
 @pytest.mark.parametrize('defect', ['release', 'duration', 'title', 'artist', 'partial', 'conflicting-work'])
 def test_retained_lead_requires_corroboration_and_a_unique_whole_work(store, monkeypatch, defect):
     row = upload(store, 'upload', 'First')
+    peer = upload(store, 'peer', 'Peer')
+    retain(store, peer, provider_recording('Peer', str(UUID(int=90)), str(UUID(int=91))))
     payload = provider_recording('First', str(UUID(int=1)), str(UUID(int=10)))
     if defect == 'release':
         payload['releases'] = [{'title': 'Other album'}]
@@ -80,13 +82,19 @@ def test_retained_lead_requires_corroboration_and_a_unique_whole_work(store, mon
         retain(store, row, payload)
     monkeypatch.setattr(musicbrainz, 'recording_candidates', outage)
     monkeypatch.setattr(musicbrainz, 'recording_details', outage)
-    assert catalog_work_grooming.run_one(store, 30)
+    if defect == 'conflicting-work':
+        assert catalog_work_grooming.run_one(store, 30)
+    else:
+        with pytest.raises(IntegrationUnavailable):
+            catalog_work_grooming.run_one(store, 30)
     assert row['identity_key'] not in store.tracks.version_policy()['confirmed_memberships']
 
 
 def test_saved_upload_leads_are_checked_and_retained_across_restart(file_consumer_store, monkeypatch):
     store = file_consumer_store
     row = upload(store, 'upload', 'First')
+    peer = upload(store, 'peer', 'Peer')
+    retain(store, peer, provider_recording('Peer', str(UUID(int=90)), str(UUID(int=91))))
     refs = [str(UUID(int=index)) for index in (1, 2)]
     for reference in refs:
         with store.conn.atomic():
@@ -108,13 +116,14 @@ def test_saved_upload_leads_are_checked_and_retained_across_restart(file_consume
     monkeypatch.setattr(musicbrainz, 'recording_candidates', lambda *_, **__: pytest.fail('Needless search'))
     assert catalog_work_grooming.run_one(store, 30)
     assert reads == refs
-    assert not catalog_work_grooming.run_one(store, 31)
+    assert catalog_work_grooming.run_one(store, 31)
+    assert not catalog_work_grooming.run_one(store, 32)
     assert {payload['id'] for payload in store.tracks.catalog_work_recordings(row['recording_id'])} == set(refs)
     monkeypatch.setattr(musicbrainz, 'recording_details', lambda *_, **__: pytest.fail('Needless repeat'))
     restarted = Store(store._db_path)
     with closing(restarted.conn):
         restarted.init_schema()
-        assert catalog_work_grooming.run_one(restarted, 32 + catalog_grooming.WORK_REVISIT_SECONDS)
+        assert catalog_work_grooming.run_one(restarted, 33 + catalog_grooming.WORK_REVISIT_SECONDS)
         assert row['identity_key'] in restarted.tracks.version_policy()['confirmed_memberships']
         assert [item[0] for item in restarted.conn.execute(
             "SELECT status FROM recording_identifiers WHERE entity_type='recording' ORDER BY value")] == [
@@ -124,6 +133,8 @@ def test_saved_upload_leads_are_checked_and_retained_across_restart(file_consume
 
 def test_completed_empty_work_observation_can_gain_a_work_on_revisit(store, monkeypatch):
     row = upload(store, 'upload', 'First')
+    peer = upload(store, 'peer', 'Peer')
+    retain(store, peer, provider_recording('Peer', str(UUID(int=90)), str(UUID(int=91))))
     reference = str(UUID(int=1))
     payload = provider_recording('First', reference, str(UUID(int=10)))
     retain(store, row, {**payload, 'relations': []})
@@ -135,6 +146,8 @@ def test_completed_empty_work_observation_can_gain_a_work_on_revisit(store, monk
 
 def test_pending_work_suggestion_supplies_a_recording_lead_without_an_exact_identifier(store, monkeypatch):
     row = upload(store, 'upload', 'First')
+    peer = upload(store, 'peer', 'Peer')
+    retain(store, peer, provider_recording('Peer', str(UUID(int=90)), str(UUID(int=91))))
     reference = str(UUID(int=1))
     payload = provider_recording('First', reference, str(UUID(int=10)))
     with store.conn.atomic():
@@ -152,13 +165,14 @@ def test_retained_work_lead_requires_exact_video_writers_and_their_provider_iden
         store, monkeypatch, defect):
     capture = json.loads((Path(__file__).parent / 'fixtures/salva_mea_work_evidence.json').read_text())
     row = source(store, 'original', 'First')
+    peer = source(store, 'peer', 'Peer')
     # The recording lead has a different release and length. Only its work ID
     # can be investigated; its work is independently proved by exact credits.
     lead = provider_recording('First', str(UUID(int=1)), capture['work']['id'])
     lead['relations'][0]['work']['title'] = 'A song'
     lead['length'] = 400000
     retain(store, row, lead)
-    clients, _, credits, _ = install_credits(monkeypatch, [row])
+    clients, _, credits, _ = install_credits(monkeypatch, [row, peer])
     credits['original']['written_by']['data'] = ['Maxwell Fraser', 'Ayalah Bentovim', 'Rollo Armstrong']
     work = {**capture['work'], 'title': 'A song'}
     artists = {artist['id']: artist for artist in capture['artists']}
@@ -173,7 +187,11 @@ def test_retained_work_lead_requires_exact_video_writers_and_their_provider_iden
     monkeypatch.setattr(musicbrainz, 'work_details', lambda *_, **__: work)
     monkeypatch.setattr(musicbrainz, 'artist_details', outage if defect == 'outage'
                         else lambda reference, **_: artists[reference])
-    assert catalog_work_grooming._run_work_one(store, 30, clients=clients)
-    assert (row['identity_key'] in store.tracks.version_policy()['confirmed_memberships']) == (defect is None)
     if defect == 'outage':
-        assert str(row['recording_id']) in json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE))['retries']
+        with pytest.raises(IntegrationUnavailable):
+            catalog_work_grooming._run_work_one(store, 30, clients=clients)
+        assert row['identity_key'] not in store.tracks.version_policy()['confirmed_memberships']
+        assert 'retries' not in json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE, '{}'))
+    else:
+        assert catalog_work_grooming._run_work_one(store, 30, clients=clients)
+        assert (row['identity_key'] in store.tracks.version_policy()['confirmed_memberships']) == (defect is None)

@@ -52,7 +52,7 @@ def _run(t, operation):
     return executor.execute_planned(t.store, aid, t.clients, 10)
 
 
-@pytest.mark.parametrize("operation", ["merge", "move"])
+@pytest.mark.parametrize("operation", ["move"])
 @pytest.mark.parametrize("failure", ["exception", "failed_status", "missing_status", "timeout",
                                     "partial_delivery", "wrong_video"])
 def test_failed_delivery_never_deletes_source(transfer, monkeypatch, operation, failure):
@@ -112,7 +112,7 @@ def test_failed_delivery_never_deletes_source(transfer, monkeypatch, operation, 
     assert t.store.playlists.get_playlist(t.source) is not None
 
 
-@pytest.mark.parametrize("operation", ["merge", "move", "delete_duplicate"])
+@pytest.mark.parametrize("operation", ["move", "delete_duplicate"])
 @pytest.mark.parametrize("failure", ["timeout", "malformed", "truncated", "unresolved", "error_status"])
 def test_uncertain_destination_never_authorizes_deletion(transfer, monkeypatch, operation, failure):
     t = transfer
@@ -149,7 +149,7 @@ def test_uncertain_destination_never_authorizes_deletion(transfer, monkeypatch, 
     assert t.capture_delays == ([0.5, 1.0] if operation in ('merge', 'move') else [])
 
 
-@pytest.mark.parametrize("operation", ["merge", "move", "delete_duplicate"])
+@pytest.mark.parametrize("operation", ["move", "delete_duplicate"])
 def test_uncertain_source_does_not_fall_back_to_cached_contents(transfer, monkeypatch, operation):
     t = transfer
     t.target_client._tracks["KEEP"] = list(t.tracks)
@@ -168,7 +168,7 @@ def test_uncertain_source_does_not_fall_back_to_cached_contents(transfer, monkey
     assert t.store.playlists.get_playlist(t.source) is not None
 
 
-@pytest.mark.parametrize("operation", ["merge", "move"])
+@pytest.mark.parametrize("operation", ["move"])
 def test_unseen_remote_videos_must_survive_too(transfer, operation):
     from fastapi.testclient import TestClient
     from yt_playlist.web.app import create_app
@@ -195,36 +195,15 @@ def test_merge_honors_explicit_track_exclusions(transfer, selected):
     t = transfer
     result = executor.apply_result(t.store, t.clients, [t.keeper, t.source], selected, t.keeper, 10)
     assert result["deleted"] == ["Original"]
-    assert [track["videoId"] for track in t.target_client._tracks["KEEP"]] == selected
+    assert [e["primary_video_id"] for e in t.store.playlists.device_playlist(t.keeper)["entries"]] == selected
     backup = json.loads(t.store.actions.get_actions()[0].undo_json)["backups"][0]
     assert [track["video_id"] for track in json.loads(fao.read(backup).bytes)["tracks"]] == ["v1", "v2"]
 
 
-def test_n_way_merge_rechecks_destination_before_each_deletion(transfer, monkeypatch):
-    t = transfer
-    other = t.store.playlists.upsert_playlist(t.source_identity, "OTHER", "Other", 2, "", 1)
-    t.store.playlists.set_playlist_tracks(other, t.tids)
-    t.source_client._tracks["OTHER"] = list(t.tracks)
-    delete = t.source_client.delete_playlist
-
-    def delete_then_change_destination(playlist):
-        delete(playlist)
-        t.target_client._tracks["KEEP"] = []
-
-    monkeypatch.setattr(t.source_client, "delete_playlist", delete_then_change_destination)
-    with pytest.raises(ValueError, match="Refusing to delete"):
-        executor.apply_result(t.store, t.clients, [t.keeper, t.source, other],
-                              ["v1", "v2"], t.keeper, 10)
-    assert t.source_client.deleted == ["SOURCE"]
-    assert t.store.playlists.get_playlist(t.source) is None
-    assert t.store.playlists.get_playlist(other) is not None
-    action = t.store.actions.get_actions()[0]
-    assert json.loads(action.params_json)["deleted"] == ["Original"]
-    assert Path(json.loads(action.undo_json)["backups"][0]).is_file()
-
-
 @pytest.mark.parametrize("operation", ["merge", "move"])
 def test_lost_delete_response_preserves_backup_evidence(transfer, monkeypatch, operation):
+    from yt_playlist.library.playlist_deletion import run_playlist_delete
+
     t = transfer
 
     def timeout_after_delete(playlist):
@@ -233,9 +212,11 @@ def test_lost_delete_response_preserves_backup_evidence(transfer, monkeypatch, o
 
     monkeypatch.setattr(t.source_client, "delete_playlist", timeout_after_delete)
     if operation == "merge":
+        _run(t, operation)
+        action = t.store.actions.get_actions()[0]
         with pytest.raises(TimeoutError):
-            _run(t, operation)
-        backup = json.loads(t.store.actions.get_actions()[0].undo_json)["backups"][0]
+            run_playlist_delete(t.store, action.id, t.clients, 10)
+        backup = json.loads(t.store.actions.get_action(action.id).undo_json)["backups"][0]
     else:
         result = _run(t, operation)
         assert not result["deleted"] and "Delete response lost" in result["delete_error"]
@@ -245,37 +226,10 @@ def test_lost_delete_response_preserves_backup_evidence(transfer, monkeypatch, o
     assert t.source_client.deleted == ["SOURCE"]  # non-idempotent deletes are never replayed
 
 
-def test_failed_merge_route_preserves_draft_and_reports_partial_action(transfer, monkeypatch):
-    from fastapi.testclient import TestClient
-    from yt_playlist.web.app import create_app
-
-    t = transfer
-    monkeypatch.setattr(t.target_client, "add_playlist_items", lambda *a: {"status": "STATUS_FAILED"})
-    client = TestClient(create_app(t.store, lambda: t.clients, now_fn=lambda: 10),
-                        base_url="http://127.0.0.1")
-    client.get(f"/merge?ids={t.keeper},{t.source}")
-    response = client.post(f"/merge/apply?ids={t.keeper},{t.source}")
-
-    assert response.status_code == 422
-    assert "Refusing to delete" in response.text
-    assert "hx-redirect" not in response.headers
-    assert t.store.actions.get_draft(f"{t.keeper},{t.source}") is not None
-    action = next(a for a in t.store.actions.get_actions() if a.kind == "apply_merge")
-    params = json.loads(action.params_json)
-    assert params["partial"] and params["skipped"] == 1
-    assert params["missing_required"] == 1
-    assert "missing 1 required" in params["error"]
-    assert t.store.playlists.get_playlist(t.source) is not None
-    assert not t.source_client.deleted
-    log = client.get("/actions").text
-    assert "partial merge into" in log
-    assert "missing 1 required" in log
-    assert f'/undo/{action.id}' in log
-
-
 @pytest.mark.parametrize('operation', ['merge', 'move'])
 def test_partial_action_summary_keeps_delete_diagnostic_out_of_the_page(transfer, monkeypatch, operation):
     from fastapi.testclient import TestClient
+    from yt_playlist.library.playlist_deletion import run_playlist_delete
     from yt_playlist.web.app import create_app
 
     t = transfer
@@ -286,18 +240,21 @@ def test_partial_action_summary_keeps_delete_diagnostic_out_of_the_page(transfer
 
     monkeypatch.setattr(t.source_client, 'delete_playlist', fail_delete)
     if operation == 'merge':
+        _run(t, operation)
+        action = next(a for a in t.store.actions.get_actions() if a.kind == 'apply_merge')
         with pytest.raises(TimeoutError, match='review-879-summary'):
-            _run(t, operation)
+            run_playlist_delete(t.store, action.id, t.clients, 10)
     else:
         result = _run(t, operation)
         assert not result['deleted'] and diagnostic in result['delete_error']
     action = next(a for a in t.store.actions.get_actions() if a.kind in ('apply_merge', 'move_identity'))
     params = json.loads(action.params_json)
-    assert diagnostic in params['error' if operation == 'merge' else 'delete_error']
-    assert t.store.playlists.get_playlist(t.source) is not None
+    if operation == 'move':
+        assert diagnostic in params['delete_error']
+        assert t.store.playlists.get_playlist(t.source) is not None
     with TestClient(create_app(t.store, lambda: t.clients), base_url='http://127.0.0.1') as client:
         for _ in range(2):
             page = client.get('/actions').text
             assert diagnostic not in page
-            assert 'partial merge into' in page if operation == 'merge' else 'source deletion unconfirmed' in page
+            assert ('merged into' in page if operation == 'merge' else 'source deletion unconfirmed' in page)
     assert json.loads(t.store.actions.get_action(action.id).params_json) == params

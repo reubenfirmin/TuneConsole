@@ -120,7 +120,14 @@ def build(ctx) -> APIRouter:
 
     @router.get('/enrich/providers')
     def provider_outcomes(request: Request):
-        ledger = store.enrichment_reports.provider_outcomes()
+        def persist_missing(rows):
+            if ctx.work.accepting:
+                ctx.work.schedule(
+                    'enrichment provider outcomes backfill',
+                    lambda: store.enrichment_reports.save_missing_provider_outcomes(rows),
+                )
+
+        ledger = store.enrichment_reports.provider_outcomes(persist=False, on_missing=persist_missing)
         outcomes = {row['provider']: row for row in ledger['providers']}
         providers = [dict(provider=row['name'], label=row['label']) for row in enrichment.PROVIDERS]
         rows = []

@@ -141,14 +141,17 @@ class DiscogsIAO(BaseIAO):
             with self._lock:
                 check_cancellable_work()
                 auth_wait = self._waits.get(('credential', digest), (Availability(), False))[0]
-                # A known bad optional token must not prevent unrelated public reads.
-                used_token = configured if search or auth_wait.ready(self.now()) else None
                 cached = self._cache.get(key)
                 if cached and self.monotonic() < cached[1]:
                     self._cache.move_to_end(key)
                     _LOG.debug('Discogs request endpoint=%s outcome=cache', path.split('/')[0])
                     return deepcopy(cached[0])
                 key_wait = self._waits.get(key, (Availability(), False))
+            persisted_auth, auth_saved = self._auth_cooldown(digest)
+            if persisted_auth.retry_at > auth_wait.retry_at:
+                auth_wait = persisted_auth
+            # A known bad optional token must not prevent unrelated public reads.
+            used_token = configured if search or auth_wait.ready(self.now()) else None
             availability = self.availability()
             candidates = [(availability, True), key_wait]
             if search:
@@ -161,6 +164,10 @@ class DiscogsIAO(BaseIAO):
                 with self._lock:
                     key_wait = self._waits.get(key, (Availability(), False))
                     auth_wait = self._waits.get(('credential', digest), (Availability(), False))[0]
+                persisted_auth, auth_saved = self._auth_cooldown(digest)
+                if persisted_auth.retry_at > auth_wait.retry_at:
+                    auth_wait = persisted_auth
+                used_token = configured if search or auth_wait.ready(self.now()) else None
                 candidates = [(availability, True), key_wait]
                 if search:
                     candidates.append((auth_wait, False))
@@ -209,6 +216,8 @@ class DiscogsIAO(BaseIAO):
                 state = self._scope.get()
                 if state:
                     state.clear_integration_cooldown('discogs', availability.retry_at)
+                    if used_token:
+                        self._clear_auth_cooldown(auth_saved, state=state)
                 useful = bool(data.get('results')) if search else bool(data)
                 cached_value = deepcopy(data)
                 with self._lock:
@@ -235,9 +244,13 @@ class DiscogsIAO(BaseIAO):
         retry_after = net.retry_after(exc, now)
         if outage:
             retry_at = self._handle_outage(retry_after, message, now=now)
+            wait = Availability(retry_at, message)
+        elif auth:
+            retry_at = self._backoff_deadline(retry_after, now)
+            wait = self._record_auth_failure(credential, retry_at, message, now=now)
         else:
             retry_at = self._backoff_deadline(retry_after, now)
-        wait = Availability(retry_at, message)
+            wait = Availability(retry_at, message)
         wait_key = ('credential', credential) if auth else key
         self._record_wait(wait_key, (wait, outage), limit=CACHE_SIZE)
         return self._error(wait, outage=outage)

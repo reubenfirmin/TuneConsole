@@ -465,7 +465,8 @@ class Ctx:
     def merge_drafts(self):
         from yt_playlist.controllers.merge_drafts import MergeDrafts
         return MergeDrafts(self.store.playlists, self.store.accounts, self.store.actions,
-                           apply=self.ops().apply_merge, now=self.now_fn)
+                           apply=self.ops().apply_merge, now=self.now_fn,
+                           wake_deletions=lambda: self.background_jobs.wake('playlist deletion'))
 
     def playback_observations(self):
         from yt_playlist.composition.playback_composition import observations

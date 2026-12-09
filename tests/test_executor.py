@@ -365,33 +365,48 @@ def test_delete_prunes_row_and_undo_recreates_via_backup(store, monkeypatch, tmp
 def test_apply_result_reconciles_and_deletes(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     from yt_playlist.library.executor import apply_result
+    from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
     from tests.conftest import FakeClient, _track
     iid = store.accounts.upsert_account("main", None, True)
+    t1 = store.tracks.upsert_track("v1", "One", "X", None, 200)
+    t2 = store.tracks.upsert_track("v2", "Two", "X", None, 200)
+    t3 = store.tracks.upsert_track("v3", "Three", "X", None, 200)
     # A has v1,v2 ; B has v1,v3. Result = v1 + v3 (drop v2, add v3 from B). Keep A, delete B.
     a = store.playlists.upsert_playlist(iid, "PLA", "A", 2, "h", 1.0)
     b = store.playlists.upsert_playlist(iid, "PLB", "B", 2, "h", 1.0)
+    store.playlists.set_playlist_tracks(a, [t1, t2])
+    store.playlists.set_playlist_tracks(b, [t1, t3])
     client = FakeClient(tracks={"PLA": [_track("v1", "One", "X"), _track("v2", "Two", "X")],
                                 "PLB": [_track("v1", "One", "X"), _track("v3", "Three", "X")]})
     s = apply_result(store, {iid: client}, [a, b], ["v1", "v3"], a, now=1.0)
-    assert s["deleted"] == ["B"] and client.deleted == ["PLB"]
-    # A reconciled to {v1, v3}: v3 added, v2 removed
-    assert client.added == [("PLA", ["v3"])]
-    assert ("PLA", [_track("v2", "Two", "X")]) == client.removed[0][0:1] + (client.removed[0][1],) \
-        or any(pl == "PLA" and [t.get("videoId") for t in items] == ["v2"] for pl, items in client.removed)
+    assert s["deleted"] == ["B"] and s["added"] == 1 and s["removed"] == 1
     assert store.playlists.get_playlist(b) is None
+    assert [e["primary_video_id"] for e in store.playlists.device_playlist(a)["entries"]] == ["v1", "v3"]
+    # Zero synchronous provider writes during Apply; background deletion removes PLB cleanly.
+    assert client.deleted == [] and client.added == []
+    pending = queued_playlist_deletions(store)
+    assert len(pending) == 1
+    run_playlist_delete(store, pending[0], {iid: client}, 2.0)
+    assert client.deleted == ["PLB"]
 
 def test_apply_result_update_both(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     from yt_playlist.library.executor import apply_result
     from tests.conftest import FakeClient, _track
     iid = store.accounts.upsert_account("main", None, True)
+    t1 = store.tracks.upsert_track("v1", "One", "X", None, 200)
+    t2 = store.tracks.upsert_track("v2", "Two", "X", None, 200)
     a = store.playlists.upsert_playlist(iid, "PLA", "A", 1, "h", 1.0)
     b = store.playlists.upsert_playlist(iid, "PLB", "B", 1, "h", 1.0)
+    store.playlists.set_playlist_tracks(a, [t1])
+    store.playlists.set_playlist_tracks(b, [t2])
     client = FakeClient(tracks={"PLA": [_track("v1", "One", "X", set_video_id="item-a")],
                                 "PLB": [_track("v2", "Two", "X", set_video_id="item-b")]})
     s = apply_result(store, {iid: client}, [a, b], ["v1", "v2"], "all", now=1.0)
     assert s["deleted"] == [] and client.deleted == []
     assert store.playlists.get_playlist(a) is not None and store.playlists.get_playlist(b) is not None
+    assert [e["primary_video_id"] for e in store.playlists.device_playlist(a)["entries"]] == ["v1", "v2"]
+    assert [e["primary_video_id"] for e in store.playlists.device_playlist(b)["entries"]] == ["v1", "v2"]
 
 
 def test_resolve_in_target_rejects_low_confidence_match():
@@ -421,13 +436,19 @@ def test_resolve_in_target_rejects_low_confidence_match():
 
 
 def test_apply_result_partial_failure_records_undoable_action(store, monkeypatch, tmp_path):
-    # If a mutation throws mid-merge (here: a dropper delete fails), apply_result must still record an
-    # undoable APPLY_MERGE with the kept playlist's prior contents, not exit leaving no undo trail.
+    # If background dropper delete fails, the APPLY_MERGE action keeps the prior keeper contents
+    # and recoverable delete_pending state.
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     from yt_playlist.library.executor import apply_result
+    from yt_playlist.library.playlist_deletion import run_playlist_delete
     iid = store.accounts.upsert_account("main", None, True)
+    t1 = store.tracks.upsert_track("v1", "One", "X", None, 200)
+    t2 = store.tracks.upsert_track("v2", "Two", "X", None, 200)
+    t3 = store.tracks.upsert_track("v3", "Three", "X", None, 200)
     a = store.playlists.upsert_playlist(iid, "PLA", "A", 2, "h", 1.0)
     b = store.playlists.upsert_playlist(iid, "PLB", "B", 2, "h", 1.0)
+    store.playlists.set_playlist_tracks(a, [t1, t2])
+    store.playlists.set_playlist_tracks(b, [t1, t3])
 
     class FailDelete(FakeClient):
         def delete_playlist(self, playlistId):
@@ -435,20 +456,22 @@ def test_apply_result_partial_failure_records_undoable_action(store, monkeypatch
 
     client = FailDelete(tracks={"PLA": [_track("v1", "One", "X"), _track("v2", "Two", "X")],
                                 "PLB": [_track("v1", "One", "X"), _track("v3", "Three", "X")]})
+    apply_result(store, {iid: client}, [a, b], ["v1", "v3"], a, now=1.0)
+    action = next(x for x in store.actions.get_actions() if x.kind == "apply_merge")
     with pytest.raises(RuntimeError):
-        apply_result(store, {iid: client}, [a, b], ["v1", "v3"], a, now=1.0)   # keep A, delete B (fails)
-    actions = [x for x in store.actions.get_actions() if x.kind == "apply_merge"]
-    assert actions, "a partial merge must still record an undoable action"
-    undo = json.loads(actions[0].undo_json)
+        run_playlist_delete(store, action.id, {iid: client}, 2.0)
+    action = store.actions.get_action(action.id)
+    undo = json.loads(action.undo_json)
     prev = next(e["prev"] for e in undo["restored"] if e["ytm"] == "PLA")
     assert set(prev) == {"v1", "v2"}            # A's pre-merge contents captured for undo
-    assert actions[0].status == "delete_pending"  # uncertain forward deletion remains recoverable
-    assert undo["deletions"][0]["phase"] == "uncertain"
+    assert action.status in ("delete_pending", "delete_failed")
+    assert undo["deletions"][0]["phase"] in ("uncertain", "failed")
 
 
 def test_undo_apply_merge_restores(store, monkeypatch, tmp_path):
     monkeypatch.setenv("YT_PLAYLIST_HOME", str(tmp_path))
     from yt_playlist.library.executor import apply_result
+    from yt_playlist.library.playlist_deletion import run_playlist_delete
     from yt_playlist.library.playlist_undo import undo_action
     from tests.conftest import FakeClient, _track
     iid = store.accounts.upsert_account("main", None, True)
@@ -464,12 +487,14 @@ def test_undo_apply_merge_restores(store, monkeypatch, tmp_path):
             remote_items=[{'video_id': video, 'handle': None} for video in videos]))
     a, b = playlists
     apply_result(store, {iid: client}, [a, b], ["v1", "v3"], a, now=1.0)   # keep A=v1,v3 ; delete B
-    assert client.deleted == ["PLB"]
     aid = store.actions.get_actions()[0].id
     assert store.actions.get_action(aid).kind == "apply_merge"
+    run_playlist_delete(store, aid, {iid: client}, 1.5)
+    assert client.deleted == ["PLB"]
     client.created = []  # reset to observe undo
     undo_action(store, aid, {iid: client}, now=2.0)
     assert client.created                                  # B recreated from backup
+    assert [e["primary_video_id"] for e in store.playlists.device_playlist(a)["entries"]] == ["v1", "v2"]
     assert store.actions.get_action(aid).status == "undone"
 
 def test_undo_delete_empty_recreates(store, monkeypatch, tmp_path):

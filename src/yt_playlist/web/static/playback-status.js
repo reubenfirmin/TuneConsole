@@ -2,7 +2,7 @@
 // read the cached snapshot when they mount after the first response or an HTMX replacement.
 (function () {
   if (window.playbackStatus) return;
-  let timer = null, inFlight = null, queued = null, progressTimer = null, expiry = null, sample = null, bridgeSnapshot = null;
+  let timer = null, followUp = null, inFlight = null, queued = null, progressTimer = null, expiry = null, sample = null, bridgeSnapshot = null;
   const clock = () => window.performance?.now() ?? Date.now();
   const number = value => typeof value === 'number' && Number.isFinite(value);
 
@@ -111,7 +111,13 @@
     return request.promise;
   }
 
+  function cancelFollowUp() {
+    if (followUp !== null) clearTimeout(followUp);
+    followUp = null;
+  }
+
   function refresh() {
+    cancelFollowUp();
     if (!inFlight) return fetchStatus();
     if (!queued) {
       const pending = inFlight.promise.then(() => {
@@ -122,6 +128,14 @@
       queued = pending;
     }
     return queued;
+  }
+
+  function refreshSoon(delayMs = 250) {
+    cancelFollowUp();
+    followUp = setTimeout(() => {
+      followUp = null;
+      refresh();
+    }, delayMs);
   }
 
   function pollTick() {
@@ -139,6 +153,7 @@
   function stop() {
     clearInterval(timer);
     timer = null;
+    cancelFollowUp();
     const request = inFlight;
     inFlight = null;
     queued = null;
@@ -150,7 +165,7 @@
     emitProgress();
   }
 
-  window.playbackStatus = {snapshot: null, start, refresh, stop, progress};
+  window.playbackStatus = {snapshot: null, start, refresh, refreshSoon, stop, progress};
   window.addEventListener('tv-playback-state', () => publish(bridgeSnapshot || {connected: false}));
   window.addEventListener('pagehide', stop);
   window.addEventListener('pageshow', start);

@@ -1,5 +1,6 @@
 """Coordinate provider evidence, retries and restartable configuration refreshes."""
 from contextlib import nullcontext
+import time
 
 from yt_playlist.core import enrichment_state_policy as policy, file_collection
 from yt_playlist.core import enrichment_selection_policy as selections, metadata_values
@@ -83,6 +84,10 @@ class EnrichmentState:
         """Read one retained provider fact without scanning the recording's history."""
         fact = self._source_fact(entry_id, provider, scope, entity, field)
         return fact['value'] if fact is not None else None
+
+    def source_observation_fact(self, entry_id, provider, scope, entity, field):
+        """Read one retained provider fact with its observation timestamp."""
+        return self._source_fact(entry_id, provider, scope, entity, field)
 
     def genre_work(self, recording_id, reference):
         return self.repository.genre_work(recording_id, reference)
@@ -198,15 +203,26 @@ class EnrichmentState:
             history = policy.answer_history(prior, result['fields'])
             if history:
                 document['history'] = history
-            record = describe('alternatives', (subject['recording_id'], provider_id), at, document)
-            record['file_id'] = self.repository.reserve_file(record)
-            with self.files.write_reserved([record]):
+            empty_retry = (retry and not result['fields'] and not retained_tags
+                           and not history and current.get('file') is None)
+            if empty_retry:
+                retry_result = {**result, 'error': error or ''}
                 with self.repository.state_transaction():
                     checked = self.repository.attempt_context(identity_key, provider, video_id,
                         entry_id=subject['entry_id'])
                     if checked != current:
-                        raise SubjectChanged('Provider attempt changed during file publication')
-                    self.repository.store_attempt(current, provider, fields, result, file_record=record)
+                        raise SubjectChanged('Provider attempt changed during state update')
+                    self.repository.store_attempt(current, provider, fields, retry_result, file_record=None)
+            else:
+                record = describe('alternatives', (subject['recording_id'], provider_id), at, document)
+                record['file_id'] = self.repository.reserve_file(record)
+                with self.files.write_reserved([record]):
+                    with self.repository.state_transaction():
+                        checked = self.repository.attempt_context(identity_key, provider, video_id,
+                            entry_id=subject['entry_id'])
+                        if checked != current:
+                            raise SubjectChanged('Provider attempt changed during file publication')
+                        self.repository.store_attempt(current, provider, fields, result, file_record=record)
         if not retry:
             self._complete_provider(subject['recording_id'], provider, fields, providers, at)
 
@@ -242,7 +258,7 @@ class EnrichmentState:
             if video_id is not None and data.get('input_video_id') != video_id:
                 continue
             fields = selections.scoped_fields(inputs['subject'], data) if inputs['subject'] else data.get('fields', {})
-            state = {**state, 'error': data.get('error', ''), 'run_id': data.get('run_id'),
+            state = {**state, 'error': data.get('error', state.get('error', '')), 'run_id': data.get('run_id'),
                      **({'genre_tags': tuple(data['genre_tags'])} if 'genre_tags' in data else {})}
             result[state['provider']] = {**state, 'fields': fields,
                 'evidence_available': document is not None,
@@ -258,6 +274,7 @@ class EnrichmentState:
         # Provider publication can pin these files while owning the writer.
         with self.repository.expiry_guard(), self.files.collecting() as acquired:
             if not acquired:
+                self.pending_expiry = True
                 return 0
             state = self.repository.expiry_state()
             # Current provider answers and unresolved offers are metadata
@@ -265,15 +282,21 @@ class EnrichmentState:
             removed, shard = self.repository.collect_orphan_alternatives(
                 self.files, state['gc_shard'], now)
             self.repository.store_expiry_shard(shard)
-            unselected = self.repository.unselected_metadata_receipts(limit=256)
-            if isinstance(unselected, (list, tuple)) and unselected:
+            receipt_deadline = time.monotonic() + 0.5
+            while True:
+                unselected = self.repository.unselected_metadata_receipts(limit=256)
+                if not isinstance(unselected, (list, tuple)) or not unselected:
+                    break
                 deleted_files, removable_ids = self.files.delete_expired_or_missing_reserved(
                     unselected, now - file_collection.ORPHAN_GRACE_SECONDS)
                 removed += deleted_files
                 if removable_ids:
                     self.repository.delete_metadata_receipts(removable_ids)
-                if len(unselected) == 256 and removable_ids:
+                if len(unselected) < 256 or not removable_ids:
+                    break
+                if time.monotonic() >= receipt_deadline:
                     self.pending_expiry = True
+                    break
             if state['gc_after'] > now:
                 return removed
             rows = self.repository.expiry_page(state['gc_cursor'], limit=128)

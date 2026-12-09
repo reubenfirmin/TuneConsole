@@ -1,6 +1,7 @@
 """Exact binary embedding chunks and typed canonical subject heads (#694)."""
 from yt_playlist.core import file_paths
 import hashlib
+import os
 import struct
 from pathlib import Path
 
@@ -106,7 +107,18 @@ def _prepare(root, kind, dimensions, rows):
     result = []
     for batch, raw in _encoded(dimensions, rows):
         publication = hashlib.sha256(raw).digest()
-        fao.write(root / relative(kind, publication), raw)
+        path = root / relative(kind, publication)
+        reused = False
+        try:
+            if path.stat().st_size > 0:
+                # Refresh mtime so retention's grace window protects the reused
+                # content-addressed pack until SQL publication commits its reference.
+                os.utime(path, None)
+                reused = True
+        except OSError:
+            pass
+        if not reused:
+            fao.write(path, raw)
         for position, (subject, vector, built, order) in enumerate(batch):
             result.append((subject, dimensions, publication, position, order, built))
     return tuple(result)

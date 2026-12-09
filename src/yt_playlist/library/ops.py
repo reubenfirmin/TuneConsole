@@ -49,9 +49,9 @@ class PlaylistOps:
             return None
 
     # --- merge / duplicate resolution ---------------------------------------
-    def apply_merge(self, playlist_ids, result_video_ids, keep, *, reviewed_draft=None) -> dict:
+    def apply_merge(self, playlist_ids, result_video_ids, keep, *, reviewed_draft=None, ordered_tids=None) -> dict:
         return apply_result(self.store, self._clients(), playlist_ids, result_video_ids, keep, self.now_fn(),
-                            reviewed_draft=reviewed_draft)
+                            reviewed_draft=reviewed_draft, ordered_tids=ordered_tids)
 
     def delete_dupe(self, source, target) -> str:
         """Plan + remote-verified delete of `source` (keeping `target`). Returns the deleted title."""

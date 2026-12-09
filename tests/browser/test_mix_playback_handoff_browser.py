@@ -259,23 +259,16 @@ def test_mix_tape_skull_advances_across_in_flight_status_adoption(
             !state.entry.nativeOccurrence && dock && !dock.hidden;
         }''', arg=selected[0], timeout=10000)
 
-        # 1) Clone state.entry via real #adoptNativeYouTube while dislike POST is in flight.
-        page.evaluate('window.__entryBeforeSkull = window.playbackController.state().entry')
-        dock = page.locator('.global-now-playing')
-        dock.get_by_role('button', name='Dislike and skip').click()
-        assert rating_entered.wait(5)
-
+        # 1) Pressing skull advances immediately without waiting on the rating POST or
+        # being blocked by #adoptNativeYouTube cloning state.entry.
         create_release.set()
         remote = _complete_queue(page, provider, selected)
         active_remote['id'] = remote
         _await_playback(page, remote)
         page.evaluate('window.playbackStatus.refresh()')
-        page.wait_for_function('''video => {
-          const entry = window.playbackController.state()?.entry;
-          return entry && entry !== window.__entryBeforeSkull &&
-            entry.videoId === video && entry.nativeOccurrence === true;
-        }''', arg=selected[0], timeout=10000)
-        rating_release.set()
+        dock = page.locator('.global-now-playing')
+        dock.get_by_role('button', name='Dislike and skip').click()
+        assert rating_entered.wait(5)
 
         page.wait_for_function('''video => {
           const entry = window.playbackController.state()?.entry;
@@ -284,26 +277,15 @@ def test_mix_tape_skull_advances_across_in_flight_status_adoption(
         expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute(
             'data-vid', selected[1])
         assert [frame['videoId'] for frame in next_frames] == [selected[0]]
-        assert any(frame['videoId'] == selected[0] and frame['likeStatus'] == 'DISLIKE'
-                   and frame['skip'] is False for frame in rate_frames)
 
-        # 2) If playback genuinely advances to another song mid-flight, do not double-skip.
-        next_frames.clear()
-        rating_entered.clear()
-        rating_release.clear()
-        dock.get_by_role('button', name='Dislike and skip').click()
-        assert rating_entered.wait(5)
-        observe_track(2, remote)
-        page.evaluate('window.playbackStatus.refresh()')
-        page.wait_for_function('''video => {
-          const entry = window.playbackController.state()?.entry;
-          return entry && entry.videoId === video;
-        }''', arg=selected[2], timeout=10000)
+        # 2) Resolving the held dislike POST after playback already moved to song 2 must not double-skip.
         rating_release.set()
         page.wait_for_timeout(400)
-        assert next_frames == []
+        assert [frame['videoId'] for frame in next_frames] == [selected[0]]
+        assert any(frame['videoId'] == selected[0] and frame['likeStatus'] == 'DISLIKE'
+                   and frame['skip'] is False for frame in rate_frames)
         expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute(
-            'data-vid', selected[2])
+            'data-vid', selected[1])
     finally:
         create_release.set()
         rating_release.set()

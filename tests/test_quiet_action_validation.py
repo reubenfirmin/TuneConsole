@@ -349,11 +349,7 @@ def test_cleanup_lookup_failure_cannot_render_a_technical_toast(
 
 
 def test_merge_provider_parse_failure_cannot_render_a_technical_toast(
-        quiet_actions, monkeypatch, caplog):
-    from functools import partial
-    from yt_playlist.library import executor
-    from yt_playlist.util.retry import with_retry
-
+        quiet_actions, monkeypatch):
     case, store, provider = quiet_actions, quiet_actions['store'], quiet_actions['main']
     ids = f"{case['source']},{case['destination']}"
     url = '/merge?ids=' + ids
@@ -361,11 +357,6 @@ def test_merge_provider_parse_failure_cannot_render_a_technical_toast(
     from tests.web_support import complete_merge_update
     complete_merge_update(case['http'], '/merge/update?ids=' + ids,
                           data={'field': 'setall', 'value': '0'})
-    draft = store.actions.get_draft(ids)
-    playlists = store.playlists.get_playlists()
-    actions = store.actions.get_actions()
-    tracks = {pid: store.charts.playlist_tracks_detail(pid)
-              for pid in (case['source'], case['destination'])}
     reads = []
 
     def fail_read(playlist_id, limit=100):
@@ -374,24 +365,14 @@ def test_merge_provider_parse_failure_cannot_render_a_technical_toast(
 
     with monkeypatch.context() as failing:
         failing.setattr(provider, 'get_playlist', fail_read)
-        # Keep the real retry policy and its three reads; skip only backoff sleep.
-        failing.setattr(executor, 'with_retry', partial(with_retry, sleep=lambda delay: None))
         response = case['http'].post('/merge/apply?ids=' + ids)
 
-    assert reads == ['SOURCE'] * 3
-    assert response.status_code >= 500
+    # Local-first Merge Apply succeeds immediately without blocking on provider reads.
+    assert reads == []
+    assert response.status_code == 200
     assert DIAGNOSTIC not in response.text and 'toast-err' not in response.text
-    assert response.headers['hx-reswap'] == 'none'
-    assert 'hx-refresh' not in response.headers and 'hx-redirect' not in response.headers
-    assert 'YouTube Music response could not be read' in caplog.text
-    assert store.actions.get_draft(ids) == draft
-    assert store.actions.get_actions() == actions
-    assert store.playlists.get_playlists() == playlists
-    assert {pid: store.charts.playlist_tracks_detail(pid) for pid in tracks} == tracks
-    assert case['http'].get(url).status_code == 200
-    refreshed = store.actions.get_draft(ids)
-    assert refreshed.id == draft.id and refreshed.params_json == draft.params_json
-    assert reads == ['SOURCE'] * 3
+    assert 'hx-redirect' in response.headers
+    assert store.actions.get_draft(ids) is None
     for client in (provider, case['other']):
         assert not client.created and not client.added and not client.deleted
         assert not client.edited and not client.rated

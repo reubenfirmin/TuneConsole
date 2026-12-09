@@ -46,14 +46,17 @@ class ServedFiles:
                 removed.append(identity)
         return removed
 
-    def orphan_candidates(self, before, *, limit):
+    def orphan_candidates(self, before, *, limit, state=None):
         def shard(name):
             return isinstance(name, str) and len(name) == 2 and name.isascii() and name.isdecimal()
 
         result = []
         with file_collection.collection(self, self.root, name='.collect-orphans.json', valid_shard=shard) as work:
+            work.finished = False
             for _ in range(limit):
                 path = work.next()
+                if work.finished:
+                    break
                 if path is None or path.suffix != '.json' or not path.stem.isascii() or not path.stem.isdecimal():
                     continue
                 identity = int(path.stem)
@@ -66,6 +69,8 @@ class ServedFiles:
                     continue
                 if info.ctime_ns / 1e9 <= before:
                     result.append((identity, info.identity))
+            if state is not None and not work.finished:
+                state['more'] = True
             work.save()
         return result
 

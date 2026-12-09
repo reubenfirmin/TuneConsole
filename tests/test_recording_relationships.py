@@ -447,6 +447,9 @@ def test_provider_work_support_withdraws_after_actual_input_change(store, field,
     source = store.tracks.upsert_track('supported', 'A song', 'Artist', 'Album', 200, True,
         video_type='MUSIC_VIDEO_TYPE_ATV', artist_browse_id='artist-supported',
         album_browse_id='album-supported')
+    store.tracks.upsert_track('supported-peer', 'A song (Live)', 'Other Artist', 'Live Album', 210, True,
+        video_type='MUSIC_VIDEO_TYPE_ATV', artist_browse_id='artist-peer',
+        album_browse_id='album-peer')
     recording = store.tracks.catalog_subject(source)['recording_id']
     with store.conn.atomic():
         store.conn.execute('''
@@ -496,6 +499,9 @@ def test_provider_work_groomer_retries_input_changed_during_lookup(store):
     source = store.tracks.upsert_track('changing', 'A song', 'Artist', 'First album', 200, True,
         video_type='MUSIC_VIDEO_TYPE_ATV', artist_browse_id='artist-changing',
         album_browse_id='album-changing')
+    store.tracks.upsert_track('changing-peer', 'A song (Live)', 'Other Artist', 'Live album', 210, True,
+        video_type='MUSIC_VIDEO_TYPE_ATV', artist_browse_id='artist-peer',
+        album_browse_id='album-peer')
     recording = store.tracks.catalog_subject(source)['recording_id']
     with store.conn.atomic():
         store.conn.execute('''

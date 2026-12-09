@@ -42,7 +42,7 @@ def live_merge_app(monkeypatch, tmp_path, store):
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     with LiveServer(server):
         yield {"base": f"http://127.0.0.1:{port}", "ids": f"{a},{b}", "store": s,
-               "client": client, "ctx": app.state.ctx}
+               "client": client, "ctx": app.state.ctx, "iid": iid}
 
 
 @pytest.mark.parametrize('delivery,width', [('normal', 1440), ('lost-receipt', 1920), ('interrupted-poll', 1440)])
@@ -158,40 +158,67 @@ def test_leaving_merge_stops_polling_without_canceling_the_accepted_edit(live_me
         holding.result(5)
 
 
-@pytest.mark.parametrize('failure', ['rejected', 'unexpected'])
-def test_failed_delivery_keeps_editor_and_source(live_merge_app, page, monkeypatch, failure, action_evidence):
+def test_failed_delivery_keeps_editor_and_source(live_merge_app, page, monkeypatch, action_evidence):
+    from yt_playlist.library.ops import PlaylistOps
     client = live_merge_app["client"]
-    client._tracks["PLA"] = [_track("v1", "Alpha Song", "X")]
-    client._tracks["PLB"] = [_track("v1", "Alpha Song", "X"), _track("v2", "Beta Song", "X")]
-    monkeypatch.setattr(client, "add_playlist_items", lambda *a: {"status": "STATUS_FAILED"})
     calls = []
-    if failure == 'unexpected':
-        from yt_playlist.library.ops import PlaylistOps
-        def unavailable(*args, **kwargs):
-            calls.append(1)
-            raise TypeError('Private provider diagnostic')
-        monkeypatch.setattr(PlaylistOps, 'apply_merge', unavailable)
+
+    def unavailable(*args, **kwargs):
+        calls.append(1)
+        raise TypeError('Private provider diagnostic')
+
+    monkeypatch.setattr(PlaylistOps, 'apply_merge', unavailable)
     url = f"{live_merge_app['base']}/merge?ids={live_merge_app['ids']}"
     page.goto(url)
-    if failure == 'unexpected':
-        with page.expect_response('**/merge?*'):
-            with page.expect_response('**/merge/apply?*') as response:
-                page.get_by_role("button", name="Apply", exact=True).click()
-        assert response.value.status == 503 and response.value.body() == b''
-        expect(page.locator('#toasts [role="alert"], #connection-error')).to_have_count(0)
-        expect(page.get_by_role('button', name='Apply', exact=True)).to_be_enabled()
-        assert calls == [1]
-    else:
-        with page.expect_response('**/merge/apply?*'):
+    with page.expect_response('**/merge?*'):
+        with page.expect_response('**/merge/apply?*') as response:
             page.get_by_role("button", name="Apply", exact=True).click()
-        expect(page.locator('#merge-outcome')).to_contain_text('Refusing to delete')
+    assert response.value.status == 503 and response.value.body() == b''
+    expect(page.locator('#toasts [role="alert"], #connection-error')).to_have_count(0)
+    expect(page.get_by_role('button', name='Apply', exact=True)).to_be_enabled()
+    assert calls == [1]
     assert_quiet_action(page)
-    page.screenshot(path=action_evidence + '-merge-' + failure + '.png', full_page=True)
+    page.screenshot(path=action_evidence + '-merge-unexpected.png', full_page=True)
     expect(page).to_have_url(url)
     expect(page.locator("#merge-body")).to_be_visible()
     assert client.deleted == []
     assert live_merge_app["store"].actions.get_draft(live_merge_app["ids"]) is not None
     assert live_merge_app["store"].playlists.get_playlist(int(live_merge_app["ids"].split(",")[1])) is not None
+
+
+def test_apply_disables_controls_while_in_flight_and_blocks_double_click(live_merge_app, page, monkeypatch):
+    import threading
+    from yt_playlist.library.ops import PlaylistOps
+
+    entered, release = threading.Event(), threading.Event()
+    original_apply = PlaylistOps.apply_merge
+    calls = []
+
+    def slow_apply(self, *args, **kwargs):
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return original_apply(self, *args, **kwargs)
+
+    monkeypatch.setattr(PlaylistOps, 'apply_merge', slow_apply)
+    posts = []
+    page.on('request', lambda req: posts.append(req.url) if req.method == 'POST' and '/merge/apply' in req.url else None)
+    url = f"{live_merge_app['base']}/merge?ids={live_merge_app['ids']}"
+    page.goto(url)
+    apply_btn = page.get_by_role('button', name='Apply', exact=True)
+    try:
+        apply_btn.click()
+        assert entered.wait(5)
+        expect(apply_btn).to_be_disabled()
+        expect(page.locator('#merge-body fieldset.merge-fields')).to_have_attribute('aria-busy', 'true')
+        # A second click cannot fire a competing Apply request while the first is in flight.
+        apply_btn.click(force=True)
+    finally:
+        release.set()
+    page.wait_for_url('**/cleanup?**')
+    expect(page.get_by_text('Merged into', exact=False)).to_be_visible()
+    expect(page.get_by_text('Choose at least two existing playlists to merge.', exact=False)).to_have_count(0)
+    assert calls == [1] and len(posts) == 1
 
 
 def test_merge_returns_to_the_cleanup_list_before_and_after_applying(live_merge_app, page, request):
@@ -232,12 +259,9 @@ def test_merge_from_playlists_returns_to_playlists(live_merge_app, page):
 
 
 @pytest.mark.parametrize('kind', ['json', 'value'])
-def test_provider_read_failure_keeps_merge_draft_without_technical_toast(
+def test_provider_read_failure_does_not_block_local_merge_apply(
         live_merge_app, page, monkeypatch, kind, action_evidence):
     import json
-    from functools import partial
-    from yt_playlist.library import executor
-    from yt_playlist.util.retry import with_retry
     from tests.quiet_validation_support import DIAGNOSTIC
 
     case, store = live_merge_app, live_merge_app['store']
@@ -246,10 +270,6 @@ def test_provider_read_failure_keeps_merge_draft_without_technical_toast(
     with page.expect_response('**/merge/update?*'):
         page.locator('input[type=checkbox]').first.uncheck()
     expect(page.get_by_text('1 / 2', exact=True)).to_be_visible()
-    draft = store.actions.get_draft(case['ids'])
-    playlists = store.playlists.get_playlists()
-    tracks = {int(pid): store.charts.playlist_tracks_detail(int(pid))
-              for pid in case['ids'].split(',')}
     reads, posts = [], []
 
     def fail_read(playlist_id, limit=100):
@@ -259,29 +279,19 @@ def test_provider_read_failure_keeps_merge_draft_without_technical_toast(
         raise ValueError(DIAGNOSTIC)
 
     monkeypatch.setattr(case['client'], 'get_playlist', fail_read)
-    monkeypatch.setattr(executor, 'with_retry', partial(with_retry, sleep=lambda delay: None))
     page.on('request', lambda request: posts.append(request.url) if request.method == 'POST'
             and '/merge/' in request.url else None)
-    # Register both listeners before the click, including the quiet GET recovery.
-    with page.expect_response('**/merge?*'):
-        with page.expect_response('**/merge/apply?*') as response:
-            page.get_by_role('button', name='Apply', exact=True).click()
-        assert response.value.status >= 500
-        assert DIAGNOSTIC not in response.value.text()
-
-    expect(page).to_have_url(url)
-    expect(page.get_by_text('1 / 2', exact=True)).to_be_visible()
-    expect(page.get_by_role('button', name='Apply', exact=True)).to_be_enabled()
+    with page.expect_response('**/merge/apply?*') as response:
+        page.get_by_role('button', name='Apply', exact=True).click()
+    assert response.value.status == 200
+    page.wait_for_url('**/cleanup?**')
+    expect(page.get_by_text('Merged into', exact=False)).to_be_visible()
     expect(page.locator('#toasts .toast-err, #connection-error')).to_have_count(0)
     expect(page.get_by_text(DIAGNOSTIC, exact=False)).to_have_count(0)
     assert len(posts) == 1 and '/merge/apply?' in posts[0]
-    assert reads == ['PLA'] * 3
-    refreshed = store.actions.get_draft(case['ids'])
-    assert refreshed.id == draft.id and refreshed.params_json == draft.params_json
-    assert store.playlists.get_playlists() == playlists
-    assert {pid: store.charts.playlist_tracks_detail(pid) for pid in tracks} == tracks
-    client = case['client']
-    assert not client.added and not client.deleted and not client.edited and not client.created
+    assert 'PLA' not in reads
+    assert store.actions.get_draft(case['ids']) is None
+    assert store.playlists.get_playlist(int(case['ids'].split(',')[1])) is None
     assert_quiet_action(page)
     page.screenshot(path=action_evidence + '-merge-provider-' + kind + '.png', full_page=True)
 
@@ -289,13 +299,13 @@ def test_provider_read_failure_keeps_merge_draft_without_technical_toast(
 def test_lost_merge_deletion_receipt_finishes_apply_with_backup_and_single_attempt(
         live_merge_app, page, monkeypatch, action_evidence):
     import json
+    import time
     from yt_playlist.core import fao
 
     case, client, store = live_merge_app, live_merge_app['client'], live_merge_app['store']
     page.set_viewport_size({'width': 1440, 'height': 1000})
     url = f"{case['base']}/merge?ids={case['ids']}"
     page.goto(url)
-    draft = store.actions.get_draft(case['ids'])
     posts, attempts = [], []
     original = client.delete_playlist
 
@@ -314,14 +324,20 @@ def test_lost_merge_deletion_receipt_finishes_apply_with_backup_and_single_attem
     page.wait_for_url('**/cleanup?**')
     expect(page.get_by_text('Merged into', exact=False)).to_be_visible()
     expect(page.get_by_text("Apply isn't confirmed.", exact=False)).to_have_count(0)
-    assert attempts == client.deleted == ['PLB'] and len(posts) == 1
+    assert len(posts) == 1
     assert store.actions.get_draft(case['ids']) is None
+    assert store.playlists.get_playlist(int(case['ids'].split(',')[1])) is None
     action, = [item for item in store.actions.get_actions() if item.kind == 'apply_merge']
+    # Background deletion runs once, loses the receipt after commit, and reconciles cleanly.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and store.actions.get_action(action.id).status != 'executed':
+        time.sleep(0.05)
+    assert attempts == client.deleted == ['PLB']
+    action = store.actions.get_action(action.id)
     assert action.status == 'executed'
     deletion, = json.loads(action.undo_json)['deletions']
     assert deletion['phase'] == 'complete'
     backup = fao.read(deletion['backup']).bytes
-    assert store.playlists.get_playlist(int(case['ids'].split(',')[1])) is None
     assert_quiet_action(page)
     page.screenshot(path=action_evidence + '-merge-recovered-delete.png', full_page=True, animations='disabled')
     page.reload()

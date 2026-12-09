@@ -63,11 +63,11 @@
         <path class="enrich-run-line {{ 'enrich-first-line' if series.first else '' }}" d="{{ series.path }}" />
         <circle class="enrich-run-dot" cx="{{ series.x }}" cy="{{ series.y }}" r="6" />
         <circle class="enrich-run-ring" cx="{{ series.x }}" cy="{{ series.y }}" r="11" />
-        {% if not series.first %}<g class="enrich-run-readout" aria-hidden="true">
+        <g class="enrich-run-readout" aria-hidden="true">
           <circle cx="79" cy="18" r="6" />
-          <text x="96" y="24">{{ 'Earlier checks' if series.id == 'retained-repeat-checks' else 'Latest run' if series.id == latest_run_id else 'Re-enrichment' }} · {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}</text>
+          <text x="96" y="24">{{ 'First checks' if series.first else 'Earlier checks' if series.id == 'retained-repeat-checks' else 'Latest run' if series.id == latest_run_id else 'Re-enrichment' }} · {{ '{:,}'.format(series.count) }} {{ 'track' if series.count == 1 else 'tracks' }}</text>
           <text class="enrich-run-dates" x="96" y="49">{{ series.started }}{% if series.finished != series.started %} to {{ series.finished }}{% endif %}</text>
-        </g>{% endif %}
+        </g>
       </g>
       {% endfor %}
       {% for tick in time_ticks %}<text class="enrich-axis-time" x="{{ tick.x }}" y="{{ chart_bottom + 30 }}" text-anchor="{{ 'start' if loop.first else 'end' if loop.last else 'middle' }}">{{ tick.label }}{% if tick.time %}<tspan x="{{ tick.x }}" dy="20">{{ tick.time }}</tspan>{% endif %}</text>{% endfor %}

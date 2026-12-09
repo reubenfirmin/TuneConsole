@@ -182,6 +182,50 @@ class BaseIAO:
             return Availability(saved['retry_at'], saved['error'])
         return current
 
+    @staticmethod
+    def _auth_tag(credential):
+        return credential.hex()[:16] if credential else ''
+
+    @classmethod
+    def _encode_auth_error(cls, credential, message):
+        return f'{cls._auth_tag(credential)}|{message}'
+
+    @classmethod
+    def _decode_auth_error(cls, credential, saved):
+        if not saved or not credential:
+            return None
+        prefix = f'{cls._auth_tag(credential)}|'
+        error = saved.get('error') or ''
+        if not error.startswith(prefix):
+            return None
+        return Availability(saved['retry_at'], error[len(prefix):])
+
+    def _auth_cooldown(self, credential, *, provider_name=None, state=None):
+        scope_state = self._scope.get() if state is None else state
+        if scope_state is None or not credential:
+            return Availability(), None
+        saved = scope_state.integration_cooldown(provider_name or f'{self.provider_name}:auth')
+        decoded = self._decode_auth_error(credential, saved)
+        return (decoded or Availability()), saved
+
+    def _record_auth_failure(self, credential, retry_at, message, *, now, provider_name=None, state=None):
+        scope_state = self._scope.get() if state is None else state
+        if scope_state is None or not credential:
+            return Availability(retry_at, message)
+        target = provider_name or f'{self.provider_name}:auth'
+        saved = scope_state.integration_cooldown(target)
+        if saved and self._decode_auth_error(credential, saved) is None:
+            scope_state.clear_integration_cooldown(target, saved['retry_at'])
+        persisted = scope_state.defer_integration(
+            target, now=now, retry_after=retry_at, error=self._encode_auth_error(credential, message))
+        return Availability(persisted['retry_at'], message)
+
+    def _clear_auth_cooldown(self, saved, *, provider_name=None, state=None):
+        scope_state = self._scope.get() if state is None else state
+        if scope_state is None or not saved:
+            return
+        scope_state.clear_integration_cooldown(provider_name or f'{self.provider_name}:auth', saved['retry_at'])
+
     def availability(self):
         with self._lock:
             current = self._availability

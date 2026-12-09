@@ -50,7 +50,7 @@ class VibeModelFiles:
             if not admitted:
                 yield None
                 return
-            with file_collection.collection(self.root, self.root, name='.collection.json',
+            with file_collection.collection(self, self.root, name='.collection.json',
                     valid_shard=file_paths.is_shard_dir,
                     prefixes=('', 'by-id')) as work:
                 yield ModelCollection(self.root, work)

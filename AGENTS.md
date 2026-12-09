@@ -447,6 +447,20 @@ agents hand their work to the reviewer for independent acceptance.
   involved, verify against the actual-library snapshot via
   `./scripts/test-library.py` rather than trusting synthetic unit fixtures
   alone.
+- For playback, rating, queue, bridge, or extension changes, never verify using
+  mocked-bridge browser tests alone or skip `full_app` / `installed_extension`
+  coverage (e.g., `-k "not full_app and not installed_extension"`). Run real
+  installed-extension Chromium checks, test `.global-now-playing` controls
+  after navigating away from the originating screen (both SPA navigation and
+  full reload), and probe real provider failure states such as empty or stale
+  native queues, disabled controls, paused playback, and concurrent status
+  updates.
+- For UI, template, or static-asset changes (including asset deletions or
+  renames), audit both literal and dynamic template/JS/CSS references (such as
+  interpolated filenames) and verify affected screens in a live browser for
+  zero `>= 400` asset/API responses, zero broken `<img>` elements
+  (`complete && naturalWidth > 0`), zero console/page errors, and no clipped or
+  overlapping controls by directly inspecting rendered screenshots.
 - For a requirement shared by multiple entry points or consumers, enumerate the
   production call sites before accepting the change. Check each path that can
   carry the required input or use the result, including unchanged paths outside

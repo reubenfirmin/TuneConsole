@@ -1,9 +1,12 @@
 """SQLite operations used to configure, pin and inspect database connections."""
 from contextlib import closing, contextmanager
 import logging
+from pathlib import Path
 import sqlite3
 
 logger = logging.getLogger(__name__)
+JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+WAL_TRUNCATE_THRESHOLD_BYTES = 32 * 1024 * 1024
 
 
 def enable_foreign_keys(conn):
@@ -17,12 +20,16 @@ def configure_connection_pragmas(conn, *, file_backed=False, read_only=False):
     conn.execute('PRAGMA cache_size=-16384')
     if file_backed:
         conn.execute('PRAGMA mmap_size=268435456')
+        if not read_only:
+            conn.execute(f'PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}')
 
 
 def enable_wal(conn):
     wal = conn.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() == 'wal'
-    if wal and conn.execute('PRAGMA synchronous').fetchone()[0] != 0:
-        conn.execute('PRAGMA synchronous=NORMAL')
+    if wal:
+        if conn.execute('PRAGMA synchronous').fetchone()[0] != 0:
+            conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute(f'PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}')
     return wal
 
 
@@ -176,6 +183,52 @@ def set_wal_autocheckpoint(conn, pages):
 
 def passive_wal_checkpoint(conn):
     return conn.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+
+
+def wal_file_size(path):
+    if not path:
+        return 0
+    wal_path = Path(str(path) + '-wal')
+    try:
+        return wal_path.stat().st_size
+    except OSError:
+        return 0
+
+
+def truncate_wal_checkpoint(conn, *, threshold_bytes=WAL_TRUNCATE_THRESHOLD_BYTES, busy_timeout_ms=50):
+    """Run a bounded PASSIVE + TRUNCATE checkpoint when the WAL exceeds threshold_bytes."""
+    if conn.in_transaction or conn.execute('PRAGMA query_only').fetchone()[0]:
+        return {'busy': 0, 'log': 0, 'checkpointed': 0, 'wal_bytes': 0, 'pending': False}
+    db_path = database_path(conn)
+    if not db_path:
+        return {'busy': 0, 'log': 0, 'checkpointed': 0, 'wal_bytes': 0, 'pending': False}
+    before_bytes = wal_file_size(db_path)
+    if threshold_bytes > 0 and before_bytes < threshold_bytes:
+        return {'busy': 0, 'log': 0, 'checkpointed': 0, 'wal_bytes': before_bytes, 'pending': False}
+    conn.execute(f'PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}')
+    busy, log_frames, checkpointed = passive_wal_checkpoint(conn)
+    if busy == 0 and log_frames == checkpointed:
+        prior_timeout = busy_timeout(conn)
+        try:
+            set_busy_timeout(conn, busy_timeout_ms)
+            busy, log_frames, checkpointed = conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+        finally:
+            set_busy_timeout(conn, prior_timeout)
+    after_bytes = wal_file_size(db_path)
+    if before_bytes - after_bytes >= 16 * 1024 * 1024:
+        logger.info('Truncated WAL checkpoint: before=%.1f MiB after=%.1f MiB busy=%d log=%d checkpointed=%d',
+                    before_bytes / (1024 * 1024), after_bytes / (1024 * 1024), busy, log_frames, checkpointed)
+    elif busy or after_bytes >= max(1, threshold_bytes):
+        logger.debug('WAL checkpoint partial: before=%.1f MiB after=%.1f MiB busy=%d log=%d checkpointed=%d',
+                     before_bytes / (1024 * 1024), after_bytes / (1024 * 1024), busy, log_frames, checkpointed)
+    still_large = threshold_bytes > 0 and after_bytes >= threshold_bytes
+    return {
+        'busy': busy,
+        'log': log_frames,
+        'checkpointed': checkpointed,
+        'wal_bytes': after_bytes,
+        'pending': bool(still_large and (busy or log_frames > checkpointed)),
+    }
 
 
 def record_storage_details(conn, detail):

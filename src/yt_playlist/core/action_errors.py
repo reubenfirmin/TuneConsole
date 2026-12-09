@@ -31,7 +31,6 @@ MESSAGES = {
     'version_conflict': 'Another version of this song is already in the playlist. Choose Add anyway to keep both versions.',
     'playlist_copy_account_mismatch': 'Choose a destination on the same account as the source playlists.',
     'playlist_transfer_no_exact_tracks': 'This playlist has no exact YouTube tracks to transfer.',
-    'merge_unavailable': 'Choose at least two existing playlists to merge.',
     'merge_keeper_required': 'Choose one of these playlists to keep, or update all of them.',
     'merge_system_keeper': "Can't merge into a system playlist. Pick a different playlist to keep.",
     'merge_missing_required': 'The kept playlist is missing {count} required track(s). Refusing to delete the source. Re-sync and check again.',

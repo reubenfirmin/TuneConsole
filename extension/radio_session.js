@@ -2,7 +2,7 @@
 // and retries stay inside the extension; they never complete an app handshake.
 // Ask Music to fetch the saved playlist; never supply playback items ourselves.
 (() => {
-  const VERSION = 28;
+  const VERSION = 29;
   if (window.__tcRadioSession?.version === VERSION) return;
   let expected = null;
   let advanceFrom = null;
@@ -407,7 +407,18 @@
     if (!advanceFrom || !video || (!manual && !video.ended) ||
         (!manual && event && event.target !== video)) return;
     const current = player(), native = nativePlayback();
-    const slot = playbackSlot(current, native);
+    let slot = playbackSlot(current, native);
+    if (!slot && expected && current.video_id) {
+      const matches = expectedIndicesFor([current.video_id]);
+      const missingRow = current.playlist_ytm_id === expected.playlist && !native.selectedItem &&
+        matches.length === 1 && (!native.playlistIds || native.playlistIds.every(id => id === expected.playlist));
+      const seed = expected.seedPlayback;
+      const documentUrl = window.performance?.getEntriesByType?.('navigation')?.[0]?.name || location.href;
+      const attachingSeed = current.playlist_ytm_id !== expected.playlist &&
+        seed?.playbackId && new URL(documentUrl).searchParams.get('tcPlayback') === seed.playbackId &&
+        current.video_id === seed.videoId && matches.length === 1;
+      if (missingRow || attachingSeed) slot = {savedIndex: matches[0], loadedIndex: -1};
+    }
     if (!slot ||
         !current.brand_known || current.brand_id !== advanceFrom.brandId ||
         document.querySelector('.ad-showing, .ad-interrupting')) return;
@@ -422,25 +433,28 @@
     }
     if (!advanceFrom.indices.includes(slot.savedIndex)) return;
     const index = slot.savedIndex + 1, videoId = expected.videoIds[index];
-    if (!videoId || slotMatches(native, slot.loadedIndex + 1, index)) return;
+    if (!videoId || (slot.loadedIndex >= 0 && slotMatches(native, slot.loadedIndex + 1, index))) return;
     const app = document.querySelector('ytmusic-app');
     if (!app?.polymerController) return;
     // If unremoved tracks still sit ahead of the newly appended successor in
     // Music's loaded queue, target its actual loaded position and native row ID
     // rather than a stale index pointing at a discarded song.
     let nativeIndex = -1;
-    for (let i = slot.loadedIndex + 1; i < native.videoIds.length; i++) {
-      if (slotMatches(native, i, index)) {
-        nativeIndex = i;
-        break;
+    const nativeIds = native.videoIds || [];
+    if (slot.loadedIndex >= 0) {
+      for (let i = slot.loadedIndex + 1; i < nativeIds.length; i++) {
+        if (slotMatches(native, i, index)) {
+          nativeIndex = i;
+          break;
+        }
       }
     }
-    const directNative = index > slot.loadedIndex && slotMatches(native, index, index);
+    const directNative = slot.loadedIndex >= 0 && index > slot.loadedIndex && slotMatches(native, index, index);
     const watchIndex = directNative ? index
       : nativeIndex > slot.loadedIndex ? nativeIndex
       : index;
     const navVideoId = (directNative || nativeIndex > slot.loadedIndex)
-      ? (native.videoIds[watchIndex] || videoId) : videoId;
+      ? (nativeIds[watchIndex] || videoId) : videoId;
     // A delayed /next refresh must not let the old stream choose this song.
     // Use Music's ordinary watch endpoint at the actual media boundary, in
     // this same player/document/playlist. The current song is never sought,

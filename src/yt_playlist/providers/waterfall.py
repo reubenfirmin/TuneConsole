@@ -14,6 +14,7 @@ belong to the WorkerCoordinator.
 import uuid
 import time
 from collections.abc import Mapping
+from hashlib import sha256
 
 from yt_playlist.core.metadata_observations import SubjectChanged
 from yt_playlist.core.activity import WorkClosing, WorkBudgetExceeded
@@ -40,6 +41,31 @@ _INTERNAL = ("mb_release_ids", "artist_credits")
 # first, deezer last, by default), so a fill-only write would let whoever ran first win. Art is
 # picked once per track, after every provider has answered, by THIS order instead.
 _ART_SOURCES = ("deezer",)
+SUSTAINED_OUTAGE_FAILURES = 3
+
+
+def _provider_credential_digest(mod, store):
+    secret = (mod.api_key(store) if mod.name == 'lastfm' and hasattr(mod, 'api_key') else
+              mod.token(store) if mod.name == 'discogs' and hasattr(mod, 'token') else None)
+    return sha256(secret.encode()).hexdigest()[:16] if secret else ''
+
+
+def _auth_cooldown_retry_at(mod, store, cooldowns):
+    saved = cooldowns.get(f'{mod.name}:auth')
+    if not saved:
+        return 0
+    tag = _provider_credential_digest(mod, store)
+    return saved.get('retry_at', 0) if tag and (saved.get('error') or '').startswith(f'{tag}|') else 0
+
+
+def _host_degraded(name, cooldowns, now):
+    host = cooldowns.get(name)
+    return bool(host and host.get('retry_at', 0) > now
+                and (host.get('failures') or 0) >= SUSTAINED_OUTAGE_FAILURES)
+
+
+def _provider_degraded(mod, store, cooldowns, now):
+    return _auth_cooldown_retry_at(mod, store, cooldowns) > now or _host_degraded(mod.name, cooldowns, now)
 
 
 class TrackSink:
@@ -270,6 +296,7 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
     names = ", ".join(m.name for m in chosen)
     on_progress({"type": "info", "text": f"Enriching {total} track(s) via {names}…", "total": total})
     dead = set()                                  # providers whose breaker tripped mid-run
+    chosen_names = {m.name for m in chosen}
     conflicts_found = 0
     fully_attempted = []
     with work_span('provider waterfall'):
@@ -278,6 +305,7 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
             if should_stop and should_stop():
                 on_progress({"type": "info", "text": "Stopped."})
                 return fully_attempted
+            cooldowns = store.enrichment_state.enrichment_cooldowns()
             subject = store.tracks.catalog_subject(t['id']) or {}
             if t.get('recording_id') is not None and t['recording_id'] != subject.get('recording_id'):
                 _changed_subject(store, t, on_progress, i, total)
@@ -289,6 +317,8 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
             results = []
             successful = set()
             attempted = 0
+            fresh_completed = 0
+            degraded_skipped = set()
             stale = False
             key = t.get("identity_key") or identity_key(t["title"], t.get("artist", ""))
             coverage = t.get("provider_jobs")
@@ -378,14 +408,53 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                     successful.add(m.name)
                     attempted += 1
                     continue
+                if m is acousticbrainz and not (t.get('mb_recording_id') or '').strip():
+                    if 'musicbrainz' in chosen_names and 'musicbrainz' in successful:
+                        now = now_fn()
+                        try:
+                            _publish_for_subject(store, t, lambda:
+                                store.enrichment_state.record_enrichment_attempt(
+                                    key, m.name, {}, retry=False, video_id=t.get("video_id"), now=now,
+                                    providers=[mod.name for mod in chosen],
+                                    **({'run_id': run_id} if isinstance(sink, TrackSink) else {})))
+                        except SubjectChanged:
+                            stale = True
+                            break
+                        attempted += 1
+                        fresh_completed += 1
+                        successful.add(m.name)
+                        continue
+                    now = now_fn()
+                    mb_deadline = cooldowns.get('musicbrainz', {}).get('retry_at', 0)
+                    if 'musicbrainz' in chosen_names or mb_deadline > now:
+                        on_progress({"type": "info", "provider": m.name, "deferred": "metadata",
+                                     **({'retry_at': mb_deadline} if mb_deadline > now else {}),
+                                     "text": f"{labels[m.name]}: Waiting for a MusicBrainz recording ID."})
+                        if _host_degraded('musicbrainz', cooldowns, now) or 'musicbrainz' in degraded_skipped:
+                            degraded_skipped.add(m.name)
+                        continue
                 if m.name in dead:
+                    if _provider_degraded(m, store, cooldowns, now_fn()):
+                        degraded_skipped.add(m.name)
                     continue
+                now = now_fn()
                 deadline = max(prior.get("retry_at", 0),
-                               cooldowns.get(m.name, {}).get("retry_at", 0))
-                if deadline > now_fn():
+                               cooldowns.get(m.name, {}).get("retry_at", 0),
+                               _auth_cooldown_retry_at(m, store, cooldowns))
+                if deadline > now:
                     on_progress({"type": "info", "warning": True, "retry_at": deadline,
                                  "text": f"{labels[m.name]} deferred for {t['title']}; "
-                                         f"retry in {max(1, int(deadline - now_fn()))} seconds."})
+                                         f"retry in {max(1, int(deadline - now))} seconds."})
+                    if _provider_degraded(m, store, cooldowns, now):
+                        degraded_skipped.add(m.name)
+                    continue
+                mb_deadline = cooldowns.get('musicbrainz', {}).get('retry_at', 0)
+                if m is wikidata and mb_deadline > now and not wikidata.has_saved_work(t, store):
+                    on_progress({"type": "info", "warning": True, "retry_at": mb_deadline,
+                                 "text": f"{labels[m.name]} deferred for {t['title']} while MusicBrainz backs off; "
+                                         f"retry in {max(1, int(mb_deadline - now))} seconds."})
+                    if _host_degraded('musicbrainz', cooldowns, now) or 'musicbrainz' in degraded_skipped:
+                        degraded_skipped.add(m.name)
                     continue
                 on_progress({"type": "activity", "provider": m.name,
                              "retrying": prior.get('status') == 'retry' or bool(cooldowns.get(m.name, {}).get('failures')),
@@ -456,9 +525,17 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
                     break
                 if not retry:
                     attempted += 1
+                    fresh_completed += 1
                     successful.add(m.name)
                 else:
                     cooldowns = store.enrichment_state.enrichment_cooldowns()
+                    if (_provider_degraded(m, store, cooldowns, now)
+                            or (m.name in ('acousticbrainz', 'wikidata') and errors
+                                and all(isinstance(err, net.IntegrationUnavailable)
+                                        and err.provider == 'musicbrainz' for err in errors)
+                                and (_host_degraded('musicbrainz', cooldowns, now)
+                                     or 'musicbrainz' in degraded_skipped))):
+                        degraded_skipped.add(m.name)
                     state = store.enrichment_state.enrichment_provider_state(t["recording_id"]).get(m.name, {})
                     retry_at = state.get('retry_at', now + 30)
                     on_progress({"type": "info", "warning": True,
@@ -489,19 +566,35 @@ def run_waterfall(store, tracks, config, on_progress, should_stop=None, run_id=N
             except Exception as exc:
                 on_progress({"type": "info", "warning": True,
                              "text": f"Cover art lookup failed for {t['title']}: {exc}"})
+            all_attempted = attempted == len(chosen)
+            degraded_complete = (
+                not all_attempted
+                and bool(degraded_skipped)
+                and attempted > 0
+                and attempted + len(degraded_skipped) == len(chosen)
+                and (fresh_completed > 0 or t.get('last_enriched_at') is None)
+            )
             try:
                 count, (eff_genre, eff_year) = _publish_for_subject(store, t, lambda:
                     _finish(sink, results, successful,
-                        attempted == len(chosen), matcher=matcher, now=now_fn()))
+                        all_attempted, matcher=matcher, now=now_fn()))
                 conflicts_found += count
             except SubjectChanged:
                 _changed_subject(store, t, on_progress, i, total)
                 continue
-            if attempted == len(chosen):
+            if degraded_complete:
+                try:
+                    store.enrichment_state.queue_provider_jobs(
+                        t['id'], t['recording_id'], sorted(degraded_skipped))
+                except SubjectChanged:
+                    _changed_subject(store, t, on_progress, i, total)
+                    continue
+            completed_recording = all_attempted or degraded_complete
+            if completed_recording:
                 fully_attempted.append(t.get("job_id", t["id"]))
             on_progress({"type": "track", "i": i, "n": total, "video_id": t["video_id"],
                          "track_id": t.get("id"), "job_id": t.get("job_id", t["id"]), "identity_key": t.get("identity_key"),
-                         "fully_attempted": attempted == len(chosen),
+                         "fully_attempted": completed_recording,
                          "genre": eff_genre, "year": eff_year, "text": f"{i}/{total} {t['title']}"})
         note = f" · {conflicts_found} disagreement(s) to review" if conflicts_found else ""
         remaining = total - len(fully_attempted)

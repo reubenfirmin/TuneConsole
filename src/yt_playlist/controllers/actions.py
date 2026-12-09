@@ -52,6 +52,9 @@ class Actions:
     def merge_attempt(self, draft_id):
         return self._one(self.repository.merge_attempt, draft_id)
 
+    def latest_merge_for_signature(self, signature):
+        return self._one(self.repository.latest_merge_for_signature, signature)
+
     def get_pending_deletion(self, account_id, provider_playlist_id):
         return self._one(self.repository.deletion_owner, account_id, provider_playlist_id, 'delete_pending')
 
@@ -64,8 +67,8 @@ class Actions:
     def get_pending_actions(self, kind):
         return self._many(self.repository.pending_actions, kind)
 
-    def playlist_deletions(self, status):
-        return self._many(self.repository.playlist_deletions, status)
+    def playlist_deletions(self, status, *, include_merges=False):
+        return self._many(self.repository.playlist_deletions, status, include_merges)
 
     def get_pending_placements(self, membership_id):
         return self._many(self.repository.pending_placements, membership_id)

@@ -223,6 +223,15 @@ class Tracks:
     def next_catalog_work_subject(self, now):
         return self.repository.next_catalog_work_subject(now)
 
+    def next_catalog_credit_subject(self, now):
+        return self.repository.next_catalog_credit_subject(now)
+
+    def catalog_credit_retry_pending(self, recording, now):
+        return self.repository.catalog_credit_retry_pending(recording, now)
+
+    def catalog_credit_sweep_current(self, recording, now):
+        return self.repository.catalog_credit_sweep_current(recording, now)
+
     def catalog_work_recordings(self, recording):
         return self.repository.catalog_work_recordings(recording)
 
@@ -282,6 +291,14 @@ class Tracks:
     @finalizer
     def defer_catalog_work_subject(self, subject, now):
         self.repository.defer_catalog_work_subject(subject, now)
+
+    @finalizer
+    def finish_catalog_credit_subject(self, subject, now):
+        return self.repository.finish_catalog_credit_subject(subject, now)
+
+    @finalizer
+    def defer_catalog_credit_subject(self, subject, now):
+        self.repository.defer_catalog_credit_subject(subject, now)
 
     def version_exclusion_videos(self, selected, versions):
         return self.repository.version_exclusion_videos(selected, versions)

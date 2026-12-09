@@ -143,6 +143,7 @@ function tcPlayPlaylist(id, startIndex = 0) {
   return tcPlayMusic({kind: 'playlist', id, start_index: startIndex});
 }
 window.tcPlayPlaylist = tcPlayPlaylist;
+// Capture phase so recording play buttons inside modals carrying @click.stop still trigger.
 if (!window.__musicPlayBound) {
   window.__musicPlayBound = true;
   document.addEventListener('click', async event => {
@@ -161,7 +162,7 @@ if (!window.__musicPlayBound) {
     }
     catch (error) { console.debug('Playback was not confirmed', error); }
     finally { button.removeAttribute('aria-disabled'); }
-  });
+  }, true);
 }
 // Capture phase (the `true` below) so we run BEFORE the target's own handlers: some play links live
 // inside modals and carry @click.stop, which would hide the click from a normal bubble listener.

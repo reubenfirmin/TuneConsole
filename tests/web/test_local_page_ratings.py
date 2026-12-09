@@ -102,3 +102,26 @@ def test_local_page_uses_saved_device_heart_without_an_account(file_backed_store
         finally:
             release.set()
         current.result(5)
+
+
+def test_local_tracks_uses_snapshot_recording_id_when_read_view_is_stale(file_backed_store, tmp_path, monkeypatch):
+    store = file_backed_store
+    recording = identified_local(store, tmp_path)
+    monkeypatch.setattr(LocalMusic, 'schedule_identification', lambda _: None)
+    app = create_app(store, dict, background_work=False)
+    orig = store.charts.registered_album_tracks
+    stale_id = recording + 999
+
+    def stale_details(local_ids):
+        return [{**row, 'recording_id': stale_id, 'title': 'Stale Title'} for row in orig(local_ids)]
+
+    monkeypatch.setattr(store.charts, 'registered_album_tracks', stale_details)
+    with TestClient(app, base_url='http://localhost') as client:
+        response = client.get('/library/local/tracks')
+        assert response.status_code == 200
+        row, = response.context['rows']
+        assert row['identified'] is True
+        assert row['local_metadata'] is False
+        assert row['recording_id'] == recording
+        meta = client.get('/songs/metadata', params={'recording_id': row['recording_id']}).json()
+        assert meta['metadata']['track_id'] is not None

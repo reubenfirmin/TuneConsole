@@ -153,6 +153,7 @@ def content_deltas(decoded, raw_model, pools, axes, character=None):
 
 
 AGED_EVIDENCE_SECONDS = 6 * 3600
+ARTIST_REBUILD_COOLDOWN_SECONDS = 3600
 FULL_EVIDENCE_THRESHOLD = 50
 
 
@@ -174,8 +175,12 @@ def basis_reason(previous, *, changed, has_model, has_evidence, coherent, genre_
 
 def full_due_values(previous, config, fitted, artist_fitted, changed, evidence_changed, now):
     saved = previous.get('config')
-    if saved is None or config[:4] != saved[:4] or not fitted or not artist_fitted:
+    if saved is None or config[:4] != saved[:4] or not fitted:
         return True
+    if not artist_fitted:
+        last_at = previous.get('at')
+        if last_at is None or now is None or now - last_at >= ARTIST_REBUILD_COOLDOWN_SECONDS:
+            return True
     return bool(evidence_changed >= FULL_EVIDENCE_THRESHOLD or changed >= _threshold(previous['rows'])
                 or (now is not None and (changed or evidence_changed)
                     and now - (previous['at'] if previous.get('at') is not None else now) >= AGED_EVIDENCE_SECONDS))

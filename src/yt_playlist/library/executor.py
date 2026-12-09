@@ -6,10 +6,12 @@ from contextlib import ExitStack
 from dataclasses import dataclass, asdict
 from types import SimpleNamespace
 from yt_playlist.core.action_errors import ActionInputError
+from yt_playlist.core.db_writes import atomic_write
+from yt_playlist.core.worker_coordinator import finalizer
 from yt_playlist.util.matching import fuzzy_ratio, normalize, track_artist
 from yt_playlist.util.music_catalog import source_fields
 from yt_playlist.util.retry import with_retry
-from yt_playlist.library.playlist_backups import backup_playlist
+from yt_playlist.library.playlist_backups import backup_playlist, backup_playlist_local
 from yt_playlist.library.playlist_catalog import fetch_song_duration
 from yt_playlist.library.playlist_positions import cancel_insertions, retry_insertions
 from yt_playlist.library.playlist_mutation import (
@@ -170,79 +172,78 @@ def _verify_and_delete(store, source_playlist_id, source_client, target_client, 
                      action_id=action_id)
     return backup_path
 
-def _reconcile(client, provider_playlist_id, desired_video_ids, *, snapshot=None):
-    """Reconcile unique membership, retaining the write-constrained append order.
-
-    Returns counts, the complete pre-write baseline, rejected IDs and the sequence
-    constrained by those writes. A separate complete read must verify that sequence
-    before it becomes Undo evidence.
-    """
-    detail = _remote_snapshot(client, provider_playlist_id) if snapshot is None else snapshot
-    tracks = [{**t, 'videoId': saved_video(t)} for t in detail['tracks']]
-    from yt_playlist.library.playlist_policy import unique_reconciliation
-    to_add, to_remove, retained = unique_reconciliation(tracks, desired_video_ids)
-    added, skipped = _add_items(client, provider_playlist_id, to_add, prior_tracks=tracks)
-    if to_remove:
-        client.remove_playlist_items(provider_playlist_id, to_remove)
-    expected = retained + [v for v in to_add if v not in skipped]
-    return added, len(to_remove), skipped, expected
-
-def apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *, reviewed_draft=None) -> dict:
-    if reviewed_draft is None:
-        return _apply_result(store, clients, playlist_ids, result_video_ids, keep, now)
-    # The editor owns its saved attempt. Re-read before continuing an interrupted
-    # write, including a lost deletion receipt; never create another action for it.
-    for attempt in range(3):
-        try:
-            return _apply_result(store, clients, playlist_ids, result_video_ids, keep, now,
-                                 reviewed_draft=reviewed_draft)
-        except ActionInputError:
-            raise
-        except Exception:
-            if attempt == 2 or store.actions.merge_attempt(reviewed_draft[0]) is None:
-                raise
-            logger.warning('resuming interrupted merge draft=%s attempt=%s/3',
-                           reviewed_draft[0], attempt + 2)
+def _entry_tid(entry):
+    video = entry.get('primary_video_id')
+    return 'v:' + video if video else 'k:' + entry['identity_key']
 
 
-def _apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *, reviewed_draft=None) -> dict:
-    """N-way track-level merge: set the kept playlist(s) to exactly result_video_ids.
+def _entry_tuple(entry, *, keep_id):
+    return (
+        entry['id'] if keep_id else None,
+        entry['track_source_id'],
+        entry['recording_id'],
+        entry['recording_reference'],
+        entry['playback_source_policy'],
+        entry['source_pin_id'],
+    )
+
+
+def _merged_keeper_entries(store, keeper_entries, all_entries, *, ordered_tids=None, result_video_ids=()):
+    """Build the keeper's ordered local occurrences, preserving existing occurrence IDs."""
+    by_key = {}
+    if ordered_tids is not None:
+        keys = list(dict.fromkeys(ordered_tids))
+        key_fn = _entry_tid
+    else:
+        keys = list(dict.fromkeys(v for v in result_video_ids if v))
+        key_fn = lambda entry: entry.get('primary_video_id')
+
+    keeper_pool = {}
+    for entry in keeper_entries:
+        key = key_fn(entry)
+        if key:
+            keeper_pool.setdefault(key, deque()).append(entry)
+    for entry in all_entries:
+        key = key_fn(entry)
+        if key and key not in by_key:
+            by_key[key] = entry
+
+    merged, kept_ids, added = [], set(), 0
+    for key in keys:
+        owned = keeper_pool.get(key)
+        if owned:
+            entry = owned.popleft()
+            merged.append(_entry_tuple(entry, keep_id=True))
+            kept_ids.add(entry['id'])
+        elif key in by_key:
+            merged.append(_entry_tuple(by_key[key], keep_id=False))
+            added += 1
+        elif ordered_tids is None:
+            track_id = store.tracks.track_ids_for_videos([key]).get(key)
+            if track_id is not None:
+                subject = store.tracks.catalog_subject(track_id)
+                merged.append((None, track_id, subject['recording_id'], None, None, None))
+                added += 1
+    removed = sum(1 for entry in keeper_entries if entry['id'] not in kept_ids)
+    return merged, added, removed
+
+
+def apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *,
+                 reviewed_draft=None, ordered_tids=None) -> dict:
+    """Instant local-first N-way merge; background workers mirror keepers and delete remote sources.
 
     keep == "all": set every playlist in playlist_ids to the result (keep them all).
-    keep == <playlist id>: set that one to the result and delete the others (each backed up first).
+    keep == <playlist id>: set that one to the result and retire the others (each backed up first).
     """
-    previous = store.actions.merge_attempt(reviewed_draft[0]) if reviewed_draft else None
-    if previous and previous.status in ('undoing', 'undo_failed'):
-        raise ValueError('Merge recovery is already being undone')
-    if previous and previous.status in ('delete_pending', 'delete_failed'):
-        previous = reconcile_deletion(store, previous.id, clients, now)
-    saved_plan = json.loads(previous.plan_json) if previous else {}
-    old_undo = json.loads(previous.undo_json) if previous else {}
-    if saved_plan and saved_plan.get('draft_revision') == reviewed_draft[1]:
-        result_video_ids, keep = saved_plan['videos'], saved_plan['keep']
-    elif previous and saved_plan and not old_undo.get('deletions') and all(
-            e.get('phase') == 'complete' for e in old_undo.get('restored', [])):
-        # A changed editor selection is a new operation once the earlier writes
-        # are completely known. Keep its Undo history as a separate action.
-        previous, saved_plan, old_undo = None, {}, {}
-    saved_members = {p['id']: SimpleNamespace(**p) for p in saved_plan.get('members', [])}
-    pls = [store.playlists.get_playlist(pid) or saved_members.get(pid) for pid in playlist_ids]
-    if any(p is None for p in pls):
+    pls = [store.playlists.get_playlist(pid) for pid in playlist_ids]
+    if any(p is None for p in pls) or len(pls) < 2:
         raise ActionInputError('playlist_missing')
-    if len(pls) < 2:
-        raise ActionInputError('merge_unavailable')
     by_scope = {}
     for playlist in pls:
         duplicate = by_scope.get(playlist.playlist_scope_id)
         if duplicate is not None:
             _require_distinct_playlists(duplicate, playlist)
         by_scope[playlist.playlist_scope_id] = playlist
-
-    def client_for(pl):
-        c = clients.get(pl.account_id)
-        if c is None:
-            raise ActionInputError('playlist_account_disconnected')
-        return c
 
     keep_all = (str(keep) == "all")
     try:
@@ -252,163 +253,119 @@ def _apply_result(store, clients, playlist_ids, result_video_ids, keep, now, *, 
     keepers = pls if keep_all else [p for p in pls if p.id == keep_id]
     if not keepers:
         raise ActionInputError('merge_keeper_required')
-    # YouTube auto-manages system playlists (Liked Music, Episodes for Later) and rejects every
-    # added track. Merging *into* one would silently add nothing yet still delete the source. Refuse.
-    sysk = next((p for p in keepers if p.provider_playlist_id in SYSTEM_PLAYLIST_IDS), None)
-    if sysk is not None:
+    # YouTube auto-manages system playlists (Liked Music, Episodes for Later). Refuse as keeper or dropper.
+    if any(p.provider_playlist_id in SYSTEM_PLAYLIST_IDS for p in keepers):
         raise ActionInputError('merge_system_keeper')
     droppers = [] if keep_all else [p for p in pls if p.id != int(keep)]
-    result_video_ids = list(dict.fromkeys(v for v in result_video_ids if v))
-    old_params = json.loads(previous.params_json) if previous else {}
-    summary = {"added": old_params.get('added', 0), "removed": old_params.get('removed', 0),
-               "skipped": 0, "deleted": old_params.get('deleted', []),
-               "kept_ytm": keepers[0].provider_playlist_id, "kept_title": keepers[0].title}
-    # Retain every keeper before mutation and record failures too. Undo evidence
-    # stays unknown until an operation-constrained complete read verifies it.
-    restored = old_undo.get('restored', [])
-    for entry in restored:
-        if entry['phase'] in ('pending', 'uncertain') and not any(
-                p.account_id == entry['identity'] and p.provider_playlist_id == entry['ytm'] for p in keepers):
-            _remote_snapshot(clients[entry['identity']], entry['ytm'])
-            entry['phase'] = 'failed'  # read resolved; the changed selection no longer writes this keeper
-    # Publish complete keeper backups before any membership or positional write.
-    # These stay separate from deleted-source backups: Undo restores each keeper
-    # through its conflict-aware keeper step rather than creating another playlist.
-    aliases = {}
-    keeper_snapshots = {}
+    if any(p.provider_playlist_id in SYSTEM_PLAYLIST_IDS for p in droppers):
+        raise ActionInputError('playlist_system_removal')
+
+    saved_by_id = {}
+    all_entries = []
+    for pl in pls:
+        saved = store.playlists.device_playlist(pl.id)
+        if saved is None:
+            raise ActionInputError('playlist_missing')
+        saved_by_id[pl.id] = saved
+        all_entries.extend(saved['entries'])
+
+    keeper_plans = []
+    total_added, total_removed = 0, 0
     for pl in keepers:
-        snapshot = _remote_snapshot(client_for(pl),pl.provider_playlist_id)
-        keeper_snapshots[(pl.account_id, pl.provider_playlist_id)] = snapshot
-        # A stable occurrence handle ties a cached source to Music's current
-        # saved source. Do not add a second copy merely because that ID changed.
-        state = store.playlists.mirror_state(pl.id)
-        baseline = json.loads(state['mirror_baseline']) if state and state['mirror_baseline'] else {}
-        current = {t.get('setVideoId'): saved_video(t) for t in snapshot['tracks'] if t.get('setVideoId')}
-        present = {saved_video(t) for t in snapshot['tracks']}
-        for item in baseline.get('items', []):
-            if item['video_id'] not in present and item.get('handle') in current:
-                aliases[item['video_id']] = current[item['handle']]
-        if not any(e['ytm'] == pl.provider_playlist_id and e['identity'] == pl.account_id for e in restored):
-            restored.append(dict(ytm=pl.provider_playlist_id, identity=pl.account_id,
-                prev=[track['videoId'] for track in snapshot['tracks']], post_state=None,
-                backup=backup_playlist(store,pl.id,now,client_for(pl),snapshot=snapshot), phase='pending'))
-    result_video_ids = list(dict.fromkeys(aliases.get(v, v) for v in result_video_ids))
-    retained = set(result_video_ids)
-    plan = json.dumps(dict(members=[dict(id=p.id, account_id=p.account_id,
-        provider_playlist_id=p.provider_playlist_id, playlist_scope_id=p.playlist_scope_id, title=p.title) for p in pls],
-        videos=result_video_ids, keep=keep, draft_revision=reviewed_draft[1] if reviewed_draft else None))
-    backups = old_undo.get('backups', [])
-    action_id = previous.id if previous else None
-    claims = ExitStack()
-    keeper_claims = []
+        keeper_entries = saved_by_id[pl.id]['entries']
+        merged_entries, added, removed = _merged_keeper_entries(
+            store, keeper_entries, all_entries,
+            ordered_tids=ordered_tids, result_video_ids=result_video_ids)
+        total_added += added
+        total_removed += removed
+        keeper_backup = backup_playlist_local(store, pl.id, now)
+        prev_videos = [e['primary_video_id'] for e in keeper_entries if e.get('primary_video_id')]
+        keeper_plans.append((pl, merged_entries, keeper_backup, prev_videos))
 
-    def _record(extra=None):
-        nonlocal action_id
-        for entry in restored:
-            post = entry["post_state"]
-            entry["post"] = post["videos"] if post is not None else None
-        params = json.dumps({"kept": summary["kept_title"], "deleted": summary["deleted"],
-                                        "added": summary["added"], "removed": summary["removed"],
-                                        "skipped": summary["skipped"],
-                                        "members": [p.title for p in pls], **(extra or {})})
-        undo = {"restored": restored, "backups": backups}
-        if action_id is None:
-            action_id = store.actions.record_action(
-                APPLY_MERGE, params, plan, "executed", json.dumps(undo), now,
+    backups, deletions, deleted_titles = [], [], []
+    for pl in droppers:
+        dropper_backup = backup_playlist_local(store, pl.id, now)
+        backups.append(dropper_backup)
+        if pl.provider_playlist_id:
+            deletions.append({
+                'identity': pl.account_id,
+                'ytm': pl.provider_playlist_id,
+                'title': pl.title,
+                'backup': dropper_backup,
+                'phase': 'prepared',
+                'playlist_id': pl.id,
+            })
+        deleted_titles.append(pl.title)
+
+    plan_videos = list(dict.fromkeys(v for v in result_video_ids if v))
+    summary = {
+        'added': total_added,
+        'removed': total_removed,
+        'skipped': 0,
+        'deleted': deleted_titles,
+        'kept_ytm': keepers[0].provider_playlist_id,
+        'kept_title': keepers[0].title,
+        'has_remote_deletions': bool(deletions),
+    }
+
+    @finalizer
+    def publish():
+        restored = []
+        with atomic_write(store):
+            for pl, merged_entries, keeper_backup, prev_videos in keeper_plans:
+                cancel_insertions(store, pl.id, now)
+                post_revision = store.playlists.replace_device_playlist(pl.id, merged_entries, now=now)
+                if post_revision is None:
+                    raise ActionInputError('playlist_missing')
+                updated = store.playlists.device_playlist(pl.id)
+                post_videos = [e['primary_video_id'] for e in (updated['entries'] if updated else ())
+                               if e.get('primary_video_id')]
+                restored.append({
+                    'playlist_id': pl.id,
+                    'ytm': pl.provider_playlist_id,
+                    'identity': pl.account_id,
+                    'prev': prev_videos,
+                    'post': post_videos,
+                    'post_local_revision': post_revision,
+                    'backup': keeper_backup,
+                    'phase': 'complete',
+                    'local': True,
+                })
+            for pl in droppers:
+                store.playlists.remove_playlist(pl.id)
+            params = json.dumps({
+                'kept': summary['kept_title'],
+                'kept_ytm': summary['kept_ytm'],
+                'deleted': summary['deleted'],
+                'added': summary['added'],
+                'removed': summary['removed'],
+                'skipped': 0,
+                'members': [p.title for p in pls],
+            })
+            plan = json.dumps({
+                'members': [
+                    {
+                        'id': p.id,
+                        'account_id': p.account_id,
+                        'provider_playlist_id': p.provider_playlist_id,
+                        'playlist_scope_id': p.playlist_scope_id,
+                        'title': p.title,
+                    }
+                    for p in pls
+                ],
+                'videos': plan_videos,
+                'keep': keep,
+                'draft_revision': reviewed_draft[1] if reviewed_draft else None,
+            })
+            undo = {'restored': restored, 'backups': backups}
+            if deletions:
+                undo['deletions'] = deletions
+            status = 'delete_pending' if deletions else 'executed'
+            store.actions.record_action(
+                APPLY_MERGE, params, plan, status, json.dumps(undo), now,
                 reviewed_draft=reviewed_draft)
-        else:
-            action = store.actions.get_action(action_id)
-            if action.status not in ("executed", "delete_pending", "delete_failed"):
-                return  # an earlier recovery must never be overwritten
-            undo.update({"deletions": json.loads(action.undo_json).get("deletions", [])})
-            store.actions.update_action(action_id, deletion_status(undo), now,
-                                        json.dumps(undo), params_json=params, plan_json=plan, target_claims=keeper_claims)
 
-    try:
-        # Freeze the reviewed draft and commit the backup and intent before mutation.
-        _record()
-        for pl in sorted(pls,key=lambda item:(item.account_id,item.provider_playlist_id)):
-            store.actions.require_known_remote_outcome(pl.account_id,pl.provider_playlist_id, action_id=action_id)
-        keeper_claims = store.actions.claim_forward_targets(action_id,'keeper',now, reconcile=previous is not None)
-        for keeper_claim in keeper_claims:
-            claims.callback(store.actions.release_deletion,keeper_claim)
-        for pl in keepers:
-            # This editor's membership and order replace any earlier alternate placement,
-            # including when the new remote mutation later needs recovery.
-            cancel_insertions(store, pl.id, now)
-            entry = next(e for e in restored if e['ytm']==pl.provider_playlist_id and e['identity']==pl.account_id)
-            if entry['phase'] == 'complete':
-                if _capture_post(client_for(pl), pl.provider_playlist_id,
-                                 expected_videos=result_video_ids) is None:
-                    raise ValueError('The completed merge keeper no longer matches its selected contents')
-                continue
-            entry['phase'] = 'uncertain'
-            _record()
-            try:
-                added, removed, skipped, expected = _reconcile(
-                    client_for(pl), pl.provider_playlist_id, result_video_ids,
-                    snapshot=keeper_snapshots.get((pl.account_id, pl.provider_playlist_id)))
-            except PlaylistAddUncertain as exc:
-                addition = AdditionOutcome(exc.confirmed, exc.skipped, exc)
-                summary["added"] += addition.added
-                summary["skipped"] += len(addition.skipped)
-                entry = next(e for e in restored if e["ytm"] == pl.provider_playlist_id and e['identity']==pl.account_id)
-                # This read may contain independent concurrent additions. It is
-                # valid mirror data, but cannot establish ownership for Undo.
-                entry["post_state"] = None
-                entry["addition"] = addition.diagnostics()
-                retain_addition_snapshot(store, pl.id, addition, now)
-                raise
-            summary["added"] += added
-            summary["removed"] += removed
-            summary["skipped"] += len(skipped)
-            entry = next(e for e in restored if e["ytm"] == pl.provider_playlist_id and e['identity']==pl.account_id)
-            entry["post_state"], post_snapshot = _capture_post_snapshot(
-                client_for(pl), pl.provider_playlist_id, expected_videos=expected)
-            if entry["post_state"] is None:
-                raise ValueError("Couldn't verify the merged playlist contents. Refusing to delete any source. "
-                                 "Re-sync and check again.")
-            desired = [v for v in result_video_ids if v not in skipped]
-            if expected != desired:
-                # Use the current occurrence handles from the verified membership read.
-                # Once positional writes start, that baseline is no longer Undo evidence.
-                state, entry["post_state"] = entry["post_state"], None
-                tracks = [{"videoId": video, "setVideoId": handle}
-                          for video, handle in zip(expected, state["handles"])]
-                indices = {track["videoId"]: index for index, track in enumerate(tracks)}
-                apply_playlist_permutation(client_for(pl), pl.provider_playlist_id, tracks,
-                                           [indices[video] for video in desired], saved_membership=True)
-                entry["post_state"], post_snapshot = _capture_post_snapshot(
-                    client_for(pl), pl.provider_playlist_id, expected_videos=desired)
-                if entry["post_state"] is None:
-                    raise ValueError("Couldn't verify the merged playlist order. Refusing to delete any source. "
-                                     "Re-sync and check again.")
-            store.playlists.accept_confirmed_remote_edit(pl.id, post_snapshot)
-            entry['phase'] = 'failed' if skipped else 'complete'
-            _record()
-        if droppers:
-            _record()
-        for pl in droppers:
-            if any(e['identity'] == pl.account_id and e['ytm'] == pl.provider_playlist_id
-                   and e['phase'] == 'complete' for e in old_undo.get('deletions', [])):
-                continue
-            # Exclusions only apply to sources the editor could show, never unseen remote changes.
-            excluded = {row[1] for row in _tracks_with_meta(store, pl.id) if row[1]} - retained
-            _verify_and_delete(
-                store, pl.id, client_for(pl), client_for(keepers[0]), keepers[0].provider_playlist_id, now,
-                retained_video_ids=retained, excluded_video_ids=excluded, backups=backups,
-                action_id=action_id)
-            summary["deleted"].append(pl.title)
-    except Exception as e:
-        extra = {"partial": True, "error": str(e)}
-        if isinstance(e, _MissingRequiredTracks):
-            extra["missing_required"] = e.count
-        _record(extra)  # partial merges must remain undoable
-        raise
-    else:
-        _record()
-    finally:
-        claims.close()
+    publish()
     return summary
 
 def copy_or_move_playlist(store, playlist_id, target_account_id, source_client, target_client, now,

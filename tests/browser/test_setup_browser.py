@@ -21,6 +21,28 @@ from yt_playlist.web.app import create_app
 pytestmark = pytest.mark.browser
 
 
+def test_setup_home_tiles_load_images_without_404s(live_identity_setup, page, request):
+    failed_static = []
+    page.on('response', lambda resp: failed_static.append((resp.status, resp.url))
+            if '/static/' in resp.url and resp.status >= 400 else None)
+    page.set_viewport_size({'width': 1440, 'height': 950})
+    page.goto(f'{live_identity_setup.base}/setup', wait_until='networkidle')
+    expect(page.get_by_role('tab', name='Home', exact=True)).to_have_attribute('aria-selected', 'true')
+    imgs = page.locator('.setup-home-tile img')
+    expect(imgs).to_have_count(3)
+    states = imgs.evaluate_all(
+        '(els) => els.map(el => ({src: el.getAttribute("src"), complete: el.complete, '
+        'naturalWidth: el.naturalWidth, naturalHeight: el.naturalHeight}))')
+    assert [s['src'] for s in states] == [
+        '/static/onboarding-mixes.webp',
+        '/static/onboarding-albums.webp',
+        '/static/onboarding-radio.webp',
+    ]
+    assert all(s['complete'] and s['naturalWidth'] > 0 and s['naturalHeight'] > 0 for s in states)
+    assert failed_static == []
+    page.screenshot(path=str(Path(request.config.getoption('output')) / 'setup-home-tiles.png'))
+
+
 def test_itunes_provider_card_keeps_its_icon_after_setup_refresh(live_app, page, request):
     page.set_viewport_size({'width': 1440, 'height': 1000})
     page.goto(live_app + '/setup?tab=enrichment')

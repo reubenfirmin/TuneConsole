@@ -24,6 +24,8 @@ def _eligible_providers(*, coverage=False):
         LEFT JOIN enrichment_provider_state s ON s.recording_id=t.recording_id
           AND s.provider=p.value AND (s.cycle=COALESCE(t.last_enriched_at,-1) OR s.queued=1)
         LEFT JOIN enrichment_provider_config c ON c.provider=p.value
+        LEFT JOIN enrichment_provider_config ca ON ca.provider=p.value || ':auth'
+        LEFT JOIN enrichment_provider_config cm ON cm.provider='musicbrainz'
         WHERE (s.recording_id IS NULL OR s.status IN ('queued','retry') OR s.queued=1)"""
     if coverage:
         pending += (" AND (t.first_enriched_at IS NULL OR EXISTS (SELECT 1 FROM "
@@ -31,8 +33,19 @@ def _eligible_providers(*, coverage=False):
                     "AND j.provider=p.value AND j.queued=1))")
     input_ready = (f"(p.value<>'lastfm' OR ({LASTFM_READY})) "
                    f"AND (p.value<>'wikidata' OR ({WIKIDATA_READY}))")
+    mb_cycle = ("(mb.cycle=COALESCE(t.last_enriched_at,-1) OR t.first_enriched_at IS NOT NULL)"
+                if coverage else "mb.cycle=COALESCE(t.last_enriched_at,-1)")
+    mb_ready = (
+        "(COALESCE(cm.cooldown_retry_at,0)<=:now"
+        " OR (p.value='acousticbrainz' AND (trim(COALESCE(t.mb_recording_id,''))<>'' OR EXISTS ("
+        "SELECT 1 FROM enrichment_provider_state mb WHERE mb.recording_id=t.recording_id "
+        "AND mb.provider='musicbrainz' AND mb.status IN ('found','no_match') AND mb.queued=0 "
+        f"AND {mb_cycle})))"
+        " OR p.value NOT IN ('acousticbrainz','wikidata'))"
+    )
     return (f"(:providers IS NULL OR EXISTS (SELECT 1 {pending} AND {input_ready}"
-            " AND COALESCE(s.retry_at,0)<=:now AND COALESCE(c.cooldown_retry_at,0)<=:now) "
+            " AND COALESCE(s.retry_at,0)<=:now AND COALESCE(c.cooldown_retry_at,0)<=:now"
+            f" AND COALESCE(ca.cooldown_retry_at,0)<=:now AND {mb_ready}) "
             f"OR (NOT EXISTS (SELECT 1 {pending}) AND EXISTS "
             f"(SELECT 1 FROM json_each(:providers) p WHERE {input_ready})))")
 

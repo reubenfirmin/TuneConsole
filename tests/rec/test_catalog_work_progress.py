@@ -23,9 +23,12 @@ def test_recurring_work_retains_failed_subject_and_serves_later_evidence_after_r
         file_consumer_store, monkeypatch, record_property, failure):
     store = file_consumer_store
     early = source(store, 'early-credit', 'First')
+    peer = store.tracks.catalog_subject(
+        store.tracks.upsert_track('early-peer', 'A song', 'Peer', 'Peer album', 200, True))
     clients, _, _, _ = install_credits(monkeypatch, [early])
     assert catalog_work_grooming.run_one(store, 30, clients=clients)
-    assert not catalog_work_grooming._run_work_one(store, 31, clients=clients)
+    assert catalog_work_grooming._run_work_one(store, 31, clients=clients)
+    assert not catalog_work_grooming._run_work_one(store, 32, clients=clients)
     before = [tuple(row) for row in store.conn.execute(
         'SELECT * FROM recording_relationships WHERE recording_id=? ORDER BY id', (early['recording_id'],))]
     state = json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE))
@@ -45,14 +48,14 @@ def test_recurring_work_retains_failed_subject_and_serves_later_evidence_after_r
 
     def recording_candidates(title, artist, **kwargs):
         if broken and failure == 'musicbrainz-unavailable' and artist == 'First':
-            raise IntegrationUnavailable('musicbrainz', 'Controlled metadata outage', clock[0] + 60)
+            raise IntegrationUnavailable('musicbrainz', 'Controlled metadata outage', clock[0] + 60, outage=False)
         return search(title, artist, **kwargs)
 
     def credits(reference):
         if reference.removeprefix('MPTC') == early['video_id']:
             credit_reads.append(reference)
             if broken and failure == 'youtube-unavailable':
-                raise IntegrationUnavailable('youtube_music', 'Controlled credits outage', clock[0] + 60)
+                raise IntegrationUnavailable('youtube_music', 'Controlled credits outage', clock[0] + 60, outage=False)
             if broken and failure == 'youtube-http503':
                 raise HTTPError('https://music.youtube.com/', 503, 'Unavailable', None, None)
         return get_credits(reference)
@@ -60,7 +63,7 @@ def test_recurring_work_retains_failed_subject_and_serves_later_evidence_after_r
     monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_candidates', recording_candidates)
     youtube.get_song_credits = credits
     current_clients = lambda: {} if broken and failure == 'disconnected' else clients()
-    first_pass = _poll_catalog(store, current_clients, clock, 3)
+    first_pass = _poll_catalog(store, current_clients, clock, 4)
     retry_at = first_pass['checkpoint']['retries'][str(early['recording_id'])]
     assert first_pass['checkpoint']['cursor'] == later[-1]['recording_id']
     keys = [row['identity_key'] for row in later]
@@ -88,7 +91,7 @@ def test_recurring_work_retains_failed_subject_and_serves_later_evidence_after_r
         assert [tuple(row) for row in restarted.conn.execute(
             'SELECT * FROM recording_relationships WHERE recording_id=? ORDER BY id',
             (early['recording_id'],))] == before
-        assert [restarted.tracks.catalog_subject(row['id']) for row in [early, *later]] == [early, *later]
+        assert [restarted.tracks.catalog_subject(row['id']) for row in [early, peer, *later]] == [early, peer, *later]
     assert searches.count(('A song', 'Second')) == searches.count(('A song', 'Third')) == 1
     record_property('catalog_work_recovery', json.dumps({
         'failure': failure, 'first_pass': first_pass,

@@ -6,6 +6,7 @@ read back on recovery; recovery never replays a destructive request.
 import json
 import logging
 from contextlib import ExitStack
+from types import SimpleNamespace
 
 from yt_playlist.core.db_writes import atomic_write
 from yt_playlist.core.worker_coordinator import finalizer
@@ -52,9 +53,28 @@ def _confirm_after_write(client, playlist_id):
 
 def deletion_status(undo):
     phases = {entry["phase"] for entry in undo.get("deletions", [])}
-    if phases - {"complete", "failed"}:
+    if phases - {"complete", "failed", "cancelled"}:
         return "delete_pending"
     return "delete_failed" if "failed" in phases else "executed"
+
+
+@finalizer
+def cancel_prepared_deletions(store, action_id, now):
+    """Cancel queued remote deletions that have not yet been sent to YouTube."""
+    action = store.actions.get_action(action_id)
+    if action is None or action.status != 'delete_pending':
+        return action
+    undo = json.loads(action.undo_json or '{}')
+    entries = undo.get('deletions', [])
+    changed = False
+    for entry in entries:
+        if entry.get('phase') == 'prepared':
+            entry['phase'] = 'cancelled'
+            changed = True
+    if not changed:
+        return action
+    store.actions.update_action(action_id, deletion_status(undo), now, json.dumps(undo))
+    return store.actions.get_action(action_id)
 
 
 def delete_saved_playlist(store, playlist_id, now):
@@ -119,26 +139,28 @@ def queue_retry_playlist_delete(store, action_id, now):
     return queued
 
 
-def _queued_entry(action):
-    if action is None or action.kind != DELETE_PLAYLIST or action.status != 'delete_pending':
-        return None
+def _queued_entries(action):
+    if action is None or action.kind not in (DELETE_PLAYLIST, APPLY_MERGE) or action.status != 'delete_pending':
+        return []
     entries = json.loads(action.undo_json).get('deletions', [])
-    return entries[0] if len(entries) == 1 and entries[0].get('phase') == 'prepared' else None
+    if action.kind == DELETE_PLAYLIST:
+        return entries if len(entries) == 1 and entries[0].get('phase') == 'prepared' else []
+    return [entry for entry in entries if entry.get('phase') == 'prepared']
 
 
 def queued_playlist_deletions(store):
-    return [action.id for action in store.actions.playlist_deletions('delete_pending')
-            if _queued_entry(action) is not None]
+    return [action.id for action in store.actions.playlist_deletions('delete_pending', include_merges=True)
+            if _queued_entries(action)]
 
 
 def unconfirmed_playlist_deletions(store):
     pending = []
-    for action in store.actions.playlist_deletions('delete_pending'):
+    for action in store.actions.playlist_deletions('delete_pending', include_merges=True):
         try:
             entries = json.loads(action.undo_json).get('deletions', [])
         except (ValueError, TypeError, AttributeError):
             continue
-        if entries and all(entry.get('phase') != 'prepared' for entry in entries):
+        if entries and any(entry.get('phase') not in ('prepared', 'complete', 'cancelled') for entry in entries):
             pending.append(action.id)
     return pending
 
@@ -148,11 +170,17 @@ def _reconcile_failed_run(store, action_id, clients, now):
         action = store.actions.get_action(action_id)
         if action is not None and action.status in ('delete_pending', 'delete_failed'):
             undo = json.loads(action.undo_json)
-            entry = undo['deletions'][0]
-            if entry['phase'] == 'prepared':
+            entries = undo.get('deletions', [])
+            if any(entry.get('phase') not in ('prepared', 'complete', 'cancelled') for entry in entries):
+                reconcile_deletion(store, action_id, clients, now)
+                return
+            changed = False
+            for entry in entries:
+                if entry.get('phase') != 'prepared':
+                    continue
                 client = clients.get(entry['identity'])
                 if client is None:
-                    return
+                    continue
                 confirmed = _deletion_confirmed(client, entry['ytm'])
                 current = store.actions.get_action(action_id)
                 if current is None or current.revision != action.revision:
@@ -166,9 +194,9 @@ def _reconcile_failed_run(store, action_id, clients, now):
                     entry['phase'] = 'failed'
                     entry['error'] = 'The playlist is still on YouTube.'
                     entry['confirmed_present'] = True
+                changed = True
+            if changed:
                 _save(store, action_id, undo, now)
-            else:
-                reconcile_deletion(store, action_id, clients, now)
     except Exception:
         # An unavailable read keeps the saved intent pending. Only a complete
         # read that confirms the playlist still exists can create a retry card.
@@ -176,11 +204,30 @@ def _reconcile_failed_run(store, action_id, clients, now):
 
 
 def run_playlist_delete(store, action_id, clients, now):
-    """Complete one queued deletion or explicit retry from its durable action."""
+    """Complete one queued deletion or merge background deletion from its durable action."""
     action = store.actions.get_action(action_id)
-    entry = _queued_entry(action)
-    if entry is None:
+    entries = _queued_entries(action)
+    if not entries:
         return
+    if action.kind == APPLY_MERGE:
+        for entry in entries:
+            client = clients.get(entry['identity'])
+            if client is None:
+                continue
+            target = SimpleNamespace(
+                id=entry.get('playlist_id'),
+                account_id=entry['identity'],
+                provider_playlist_id=entry['ytm'],
+                title=entry.get('title') or entry['ytm'],
+            )
+            try:
+                delete_backed_up(store, target, client, entry['backup'], now,
+                                 kind=APPLY_MERGE, action_id=action_id)
+            except Exception:
+                _reconcile_failed_run(store, action_id, clients, now)
+                raise
+        return
+    entry = entries[0]
     client = clients.get(entry['identity'])
     if client is None:
         return
@@ -233,7 +280,7 @@ def _begin_reconciliation(store, action_id, now):
     try:
         for entry in undo.get('deletions', []):
             target = entry['identity'], entry['ytm']
-            if entry['phase'] not in ('prepared', 'complete') and target not in tokens:
+            if entry['phase'] not in ('prepared', 'complete', 'cancelled') and target not in tokens:
                 tokens[target] = store.actions.begin_deletion(action_id, *target, now, reconcile=True)
     except BaseException:
         for token in tokens.values():
@@ -249,7 +296,7 @@ def reconcile_deletion(store, action_id, clients, now):
         for token in tokens.values():
             claims.callback(store.actions.release_deletion, token)
         for entry in undo.get("deletions", []):
-            if entry["phase"] == "complete":
+            if entry["phase"] in ("complete", "cancelled"):
                 continue
             if entry["phase"] == "prepared":
                 continue
@@ -371,7 +418,7 @@ def _begin_backed_up_deletion(store, playlist, backup, now, *, kind, action_id, 
                      and item["ytm"] == playlist.provider_playlist_id)
         merge_retry = (action.kind == APPLY_MERGE and entry['phase'] == 'failed'
                        and entry.get('confirmed_present') is True)
-        if not merge_retry and (action.kind != DELETE_PLAYLIST or entry["phase"] != "prepared"):
+        if not merge_retry and entry["phase"] != "prepared":
             raise ValueError("This deletion already has a saved attempt. Recheck it in the Action Log.")
         entry.update(backup=backup, phase="pending")
         entry.pop("error", None)

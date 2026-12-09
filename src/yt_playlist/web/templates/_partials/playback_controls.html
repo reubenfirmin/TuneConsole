@@ -10,7 +10,7 @@
          x-show="mixedEntry && timing.duration !== null" x-cloak
          :max="timing.duration || 1" :value="timing.position || 0"
          @change="window.playbackController.seek($event.target.valueAsNumber)">
-  <button type="button" class="hs-playpause btn-primary" @click="toggle()"
+  <button type="button" class="hs-playpause btn-primary" @click="toggle(); if ($event.detail > 0) $el.blur()"
           :disabled="toggling || statusPending || !connected" :aria-busy="toggling"
           :title="statusPending ? 'Play or pause' : controlPaused() ? 'Play (Space)' : 'Pause (Space)'"
           :aria-label="statusPending ? 'Play or pause' : controlPaused() ? 'Play' : 'Pause'">
@@ -30,12 +30,12 @@
     <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m3 6 6 6-6 6m7-12 6 6-6 6M20 5v14"/></svg>
   </button>
   <button type="button" class="hs-rate hs-heart" :class="{ on: nowPlaying?.likeStatus === 'LIKE' }"
-          @click="rate('like')" :disabled="skipping || statusPending || !connected || !(nowPlaying?.recording_id || nowPlaying?.video_id)"
+          @click="rate('like'); if ($event.detail > 0) $el.blur()" :disabled="skipping || statusPending || !connected || !(nowPlaying?.recording_id || nowPlaying?.video_id)"
           :aria-pressed="nowPlaying?.likeStatus === 'LIKE'" title="Like" aria-label="Like">
     <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
   </button>
   <button type="button" class="hs-rate hs-skull" :class="{ on: nowPlaying?.likeStatus === 'DISLIKE' }"
-          @click="rate('dislike')" :disabled="skipping || statusPending || !connected || !!resumeMode || !(nowPlaying?.recording_id || nowPlaying?.video_id)"
+          @click="rate('dislike'); if ($event.detail > 0) $el.blur()" :disabled="skipping || statusPending || !connected || !!resumeMode || !(nowPlaying?.recording_id || nowPlaying?.video_id)"
           :aria-pressed="nowPlaying?.likeStatus === 'DISLIKE'" :title="nowPlaying?.likeStatus === 'DISLIKE' ? 'Remove dislike' : 'Dislike and skip'"
           :aria-label="nowPlaying?.likeStatus === 'DISLIKE' ? 'Remove dislike' : 'Dislike and skip'">
     <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C7.58 2 4 5.58 4 10c0 2.4 1.06 4.55 2.73 6.02.17.15.27.36.27.59V19c0 .55.45 1 1 1h.5v.5a1 1 0 1 0 2 0V20h1v.5a1 1 0 1 0 2 0V20h.5c.55 0 1-.45 1-1v-2.39c0-.23.1-.44.27-.59A7.99 7.99 0 0 0 20 10c0-4.42-3.58-8-8-8ZM9 8.5A1.5 1.5 0 1 0 9 11.5 1.5 1.5 0 0 0 9 8.5Zm6 0A1.5 1.5 0 1 0 15 11.5 1.5 1.5 0 0 0 15 8.5Z"/></svg>

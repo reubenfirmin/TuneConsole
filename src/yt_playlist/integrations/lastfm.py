@@ -213,6 +213,11 @@ class LastFmIAO(BaseIAO):
                 cred_wait = (waits.get(('credential', credential), (Availability(), False))
                              if credential else (Availability(), False))
             availability = self.availability(scope)
+            auth_saved = None
+            if scope == 'api' and credential:
+                persisted_auth, auth_saved = self._auth_cooldown(credential)
+                if persisted_auth.retry_at > cred_wait[0].retry_at:
+                    cred_wait = (persisted_auth, False)
             wait, outage = max(((availability, True), key_wait, cred_wait),
                                key=lambda item: item[0].retry_at)
             if wait.ready(self.now()):
@@ -224,6 +229,10 @@ class LastFmIAO(BaseIAO):
                     key_wait = waits.get(key, (Availability(), False))
                     cred_wait = (waits.get(('credential', credential), (Availability(), False))
                                  if credential else (Availability(), False))
+                if scope == 'api' and credential:
+                    persisted_auth, auth_saved = self._auth_cooldown(credential)
+                    if persisted_auth.retry_at > cred_wait[0].retry_at:
+                        cred_wait = (persisted_auth, False)
                 wait, outage = max(((availability, True), key_wait, cred_wait),
                                    key=lambda item: item[0].retry_at)
             if not wait.ready(self.now()):
@@ -266,6 +275,8 @@ class LastFmIAO(BaseIAO):
                 state = self._scope.get()
                 if state:
                     state.clear_integration_cooldown(self._provider(scope), availability.retry_at)
+                    if scope == 'api' and credential:
+                        self._clear_auth_cooldown(auth_saved, state=state)
                 positive = useful(data)
                 cached_value = deepcopy(data)
                 with self._locks[scope]:
@@ -324,6 +335,8 @@ class LastFmIAO(BaseIAO):
             with self._locks[scope]:
                 if wait.retry_at >= self._availability[scope].retry_at:
                     self._availability[scope] = wait
+        elif auth and credential and scope == 'api':
+            wait = self._record_auth_failure(credential, retry_at, message, now=now)
         wait_key = ('credential', credential) if auth else key
         with self._locks[scope]:
             waits = self._waits[scope]

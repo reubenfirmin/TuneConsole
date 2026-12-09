@@ -46,14 +46,28 @@ class HomeOutputs:
                 pass  # A matching SQL digest cannot establish file health.
         roots = self.references.prepare_references(surface, prepared.value, now)
         filenames, file_ids = [], []
-        for position, encoded in enumerate(prepared.parts):
-            key = str(position)
-            integrity = self.files.describe(encoded)
-            identity = self.repository.reserve_file(surface, key, integrity)
-            reference = self.files.publish_reserved(identity, encoded, expected=integrity)
-            file_ids.append(identity)
-            filenames.append((surface, key, *reference))
+        try:
+            for position, encoded in enumerate(prepared.parts):
+                key = str(position)
+                integrity = self.files.describe(encoded)
+                identity = self.repository.reserve_file(surface, key, integrity)
+                file_ids.append(identity)
+                reference = self.files.publish_reserved(identity, encoded, expected=integrity)
+                filenames.append((surface, key, *reference))
+        except BaseException:
+            self._discard_pending(filenames, file_ids)
+            raise
         return Publication(prepared, tuple(filenames), roots, tuple(file_ids))
+
+    def _discard_pending(self, filenames, file_ids):
+        if hasattr(self.files, 'delete_file'):
+            for entry in filenames:
+                self.files.delete_file(entry[2])
+        if file_ids and hasattr(self.repository, 'discard_pending_files'):
+            try:
+                self.repository.discard_pending_files(file_ids)
+            except Exception:
+                pass
 
     def publish(self, publication, *, input_revision=None):
         return self.repository.publish(publication.prepared, publication.filenames,

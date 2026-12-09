@@ -90,26 +90,32 @@ class TrackRepo(Repo):
         from yt_playlist.repos import catalog_source_grooming
         catalog_source_grooming.finish(self.conn, subject, changed=changed, checked_at=checked_at)
 
-    def next_catalog_work_subject(self, now):
+    def _next_catalog_sweep_subject(self, now, *, state_key, prepare, has_next):
         with self._store.read_snapshot() as snapshot:
-            previous = worker_settings.read(snapshot.store.conn, catalog_grooming.WORK_STATE, '{}')
-            subject, checkpoint = catalog_grooming.prepare_work_subject(snapshot.store.conn, now)
+            previous = worker_settings.read(snapshot.store.conn, state_key, '{}')
+            subject, checkpoint = prepare(snapshot.store.conn, now)
             if checkpoint is not None:
                 saved = False
 
                 def save_checkpoint():
                     nonlocal saved
                     with self._lock:
-                        if worker_settings.read(self.conn, catalog_grooming.WORK_STATE, '{}') != previous:
+                        if worker_settings.read(self.conn, state_key, '{}') != previous:
                             return
-                        if subject is None and catalog_grooming.has_next_work_subject(self.conn, now):
+                        if subject is None and has_next(self.conn, now):
                             return
-                        worker_settings.save(self.conn, catalog_grooming.WORK_STATE, json.dumps(checkpoint))
+                        worker_settings.save(self.conn, state_key, json.dumps(checkpoint))
                         saved = True
 
                 if not (snapshot.publish(save_checkpoint) and saved):
                     return None
             return subject
+
+    def next_catalog_work_subject(self, now):
+        return self._next_catalog_sweep_subject(
+            now, state_key=catalog_grooming.WORK_STATE,
+            prepare=catalog_grooming.prepare_work_subject,
+            has_next=catalog_grooming.has_next_work_subject)
 
     @synchronized
     def finish_catalog_work_subject(self, subject, candidate, now):
@@ -120,6 +126,30 @@ class TrackRepo(Repo):
     def defer_catalog_work_subject(self, subject, now):
         with self.conn.atomic():
             catalog_grooming.defer_work_subject(self.conn, subject, now)
+
+    def next_catalog_credit_subject(self, now):
+        return self._next_catalog_sweep_subject(
+            now, state_key=catalog_grooming.CREDIT_STATE,
+            prepare=catalog_grooming.prepare_credit_subject,
+            has_next=catalog_grooming.has_next_credit_subject)
+
+    @synchronized
+    def finish_catalog_credit_subject(self, subject, now):
+        with self.conn.atomic():
+            return catalog_grooming.finish_credit_subject(self.conn, subject, now)
+
+    @synchronized
+    def defer_catalog_credit_subject(self, subject, now):
+        with self.conn.atomic():
+            catalog_grooming.defer_credit_subject(self.conn, subject, now)
+
+    @lookup_read
+    def catalog_credit_retry_pending(self, recording, now):
+        return catalog_grooming.credit_retry_pending(self.conn, recording, now)
+
+    @lookup_read
+    def catalog_credit_sweep_current(self, recording, now):
+        return catalog_grooming.credit_sweep_current(self.conn, recording, now)
 
     @snapshot_read
     def catalog_work_recordings(self, recording):

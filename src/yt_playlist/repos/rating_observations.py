@@ -55,6 +55,8 @@ def rate_local_recording(conn, media_id, reference, status, now):
     if row is None:
         return None
     prior = _device_rating(conn, row['id'])
+    if prior and prior['observed_at'] > now:
+        return row['identity_key']
     return _write_device_rating(conn, row, reference, status, now, prior)
 
 

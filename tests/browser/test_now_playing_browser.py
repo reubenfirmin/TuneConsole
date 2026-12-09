@@ -176,9 +176,13 @@ def test_space_after_pointer_skip_pauses_new_song_instead_of_skipping_again(live
 
     def toggle(route):
         data = parse_qs(urlsplit(route.request.url).query)
-        assert data['videoId'] == [remote['playing']['video_id']]
-        controls.append(data['action'][0])
-        remote['playing']['paused'] = data['action'] == ['pause']
+        action = data['action'][0]
+        if 'videoId' in data:
+            assert data['videoId'] == [remote['playing']['video_id']]
+        if action == 'toggle':
+            action = 'play' if remote['playing']['paused'] else 'pause'
+        controls.append(action)
+        remote['playing']['paused'] = action == 'pause'
         route.fulfill(json={'ok': True})
 
     def release_source(route):
@@ -318,3 +322,19 @@ def test_space_controls_playback_without_intercepting_search_or_focused_buttons(
             expect(heart).to_have_attribute('aria-pressed', pressed)
             expect(heart).to_be_focused()
             assert len(commands) == toggles
+
+    # Pointer clicks on Now Playing dock controls also release focus so Space still toggles playback.
+    dock_heart = player.locator('.hs-heart')
+    with page.expect_request(lambda request: request.url.endswith(('/now-playing/rate', '/rating'))):
+        dock_heart.click()
+    expect(dock_heart).not_to_be_focused()
+    before_ratings = len(ratings)
+    toggles = len(commands)
+    with page.expect_request('**/now-playing/toggle*'):
+        page.keyboard.press('Space')
+    assert len(commands) == toggles + 1
+    assert len(ratings) == before_ratings
+    dock_playpause = player.locator('.hs-playpause')
+    with page.expect_request('**/now-playing/toggle*'):
+        dock_playpause.click()
+    expect(dock_playpause).not_to_be_focused()

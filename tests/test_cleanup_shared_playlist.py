@@ -106,8 +106,12 @@ def test_distinct_cross_account_copy_can_be_deleted_and_undone(
     elif entry == 'keep_one':
         assert ops.keep_one(memberships[0]) == (1, [])
     else:
+        from yt_playlist.library.playlist_deletion import queued_playlist_deletions, run_playlist_delete
         result = ops.apply_merge([memberships[0], duplicate], ['one'], memberships[0])
         assert result['deleted'] == ['Copy']
+        pending = queued_playlist_deletions(store)
+        assert len(pending) == 1
+        run_playlist_delete(store, pending[0], clients, 2)
     assert clients[saved_by].deleted == ['COPY']
     assert not clients[owner].deleted
     assert all(store.playlists.get_playlist(pid) is not None for pid in memberships)

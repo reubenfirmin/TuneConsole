@@ -7,6 +7,7 @@ from collections import deque
 from contextlib import contextmanager
 from uuid import uuid4
 
+from yt_playlist.controllers.worker_timing import _union
 from yt_playlist.core.work_budget import WorkClosing
 from yt_playlist.core.work_errors import WorkBudgetExceeded
 from yt_playlist.core.worker_phases import (
@@ -46,15 +47,48 @@ class WorkerExecutions:
             return previous['phase'] if previous else None
 
     def _snapshot(self, tick, identity):
-        phases = []
+        intervals, jobs = {'read': [], 'finalize': []}, {}
+        read_span, fin_span = None, None
         for phase in (*self._closed, *self._active.values()):
             start, end = max(self._observed, phase['start']), min(tick, phase.get('end', tick))
-            if end > start:
-                phases.append(dict(job=phase['job'], phase=phase['phase'],
-                    started_at=self._at(start), finished_at=self._at(end),
-                    call_duration=max(0., end - phase['start'])))
-        return dict(kind='phases', id=identity, started_at=self._at(self._observed),
-                    finished_at=self._at(tick), phases=phases)
+            if end <= start:
+                continue
+            kind = phase['phase']
+            intervals[kind].append((start, end))
+            if kind == 'read':
+                read_span = (start, end) if read_span is None else (min(read_span[0], start), max(read_span[1], end))
+            else:
+                fin_span = (start, end) if fin_span is None else (min(fin_span[0], start), max(fin_span[1], end))
+            job = jobs.setdefault(phase['job'], dict(read=0., finalize=0., max_finalize=None))
+            job[kind] += end - start
+            span_key = 'read_span' if kind == 'read' else 'finalize_span'
+            prev_span = job.get(span_key)
+            job[span_key] = (start, end) if prev_span is None else (min(prev_span[0], start), max(prev_span[1], end))
+            if kind == 'finalize':
+                call_duration = max(0., end - phase['start'])
+                job['max_finalize'] = max(job['max_finalize'] or 0., call_duration)
+        busy = _union(intervals['read'] + intervals['finalize'])
+        finalizing = _union(intervals['finalize'])
+        read = max(0., busy - finalizing)
+        for stats in jobs.values():
+            for span_key in ('read_span', 'finalize_span'):
+                if span_key in stats:
+                    s, e = stats[span_key]
+                    stats[span_key] = [self._at(s), self._at(e)]
+        record = dict(
+            kind='phases',
+            id=identity,
+            started_at=self._at(self._observed),
+            finished_at=self._at(tick),
+            read=read,
+            finalize=finalizing,
+            jobs=jobs,
+        )
+        if read > 0 and read_span is not None:
+            record['read_span'] = [self._at(read_span[0]), self._at(read_span[1])]
+        if finalizing > 0 and fin_span is not None:
+            record['finalize_span'] = [self._at(fin_span[0]), self._at(fin_span[1])]
+        return record
 
     def observe(self, *, force=False):
         """Retain a complete observation, including concurrent and idle time.

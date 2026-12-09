@@ -246,7 +246,7 @@ def validate(conn, *, foreign_keys=True, data=True):
     from . import local_source_cutover, playlist_occurrence_uniqueness
     from . import local_listening_playlist
     from . import consolidate_schema_triggers, drop_dead_schema_columns, optimize_schema_views
-    from . import simplify_recommendation_publication, retire_legacy_modes_and_mood_events
+    from . import simplify_recommendation_publication, retire_legacy_modes_and_mood_events, storage_retention_and_trigger_fixes
 
     applied = _applied_changes(conn)
     if len(applied) < destination_schema.RELEASE_CHANGE:
@@ -254,6 +254,8 @@ def validate(conn, *, foreign_keys=True, data=True):
     statements = (tuple(destination_schema.statements()) if 'retire_metadata_evidence' in applied
                   else _metadata_predecessor_statements())
     if 'retire_metadata_evidence' in applied:
+        if storage_retention_and_trigger_fixes.NAME not in applied:
+            statements = storage_retention_and_trigger_fixes.predecessor(statements)
         if retire_legacy_modes_and_mood_events.NAME not in applied:
             statements = retire_legacy_modes_and_mood_events.predecessor(statements)
         if simplify_recommendation_publication.NAME not in applied:

@@ -66,13 +66,13 @@ def test_catalog_work_sweep_publishes_checkpoint_despite_unrelated_metadata_edit
     store = file_backed_store
     account = store.accounts.upsert_account('Main', None, True)
     early = store.tracks.upsert_track('vid-early', 'Early Song', 'Early Artist', 'Early Album', 200)
-    later = store.tracks.upsert_track('vid-later', 'Later Song', 'Later Artist', 'Later Album', 210)
+    later = store.tracks.upsert_track('vid-later', 'Early Song (Live)', 'Later Artist', 'Later Album', 210)
     early_rid = store.tracks.catalog_subject(early)['recording_id']
     later_rid = store.tracks.catalog_subject(later)['recording_id']
     playlist = store.playlists.upsert_playlist(account, 'PL1', 'Saved', 2, '', 1)
     store.playlists.set_playlist_tracks(playlist, [early, later])
 
-    initial = {'metadata_search': True, 'cursor': later_rid, 'retries': {str(early_rid): 50}}
+    initial = {'metadata_search': True, 'cursor': later_rid, 'retries': {str(early_rid): 200}}
     with store.conn:
         worker_settings.save(store.conn, catalog_grooming.WORK_STATE, json.dumps(initial))
 
@@ -85,7 +85,7 @@ def test_catalog_work_sweep_publishes_checkpoint_despite_unrelated_metadata_edit
 
     monkeypatch.setattr(catalog_grooming, 'prepare_work_subject', edit_unrelated_mid_sweep)
     subject = store.tracks.next_catalog_work_subject(100)
-    assert subject is not None and subject['recording_id'] == early_rid
+    assert subject is None
     saved_state = json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE, '{}'))
     assert saved_state['next_at'] == 100 + catalog_grooming.WORK_REVISIT_SECONDS
     assert str(early_rid) in saved_state['retries']

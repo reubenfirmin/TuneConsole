@@ -132,10 +132,14 @@ class RadioListening:
             tracks = [track for track in prefix
                       if not track_excluded(track, source.blocked) and source._allowed(track)]
             seen = {track['key'] for track in tracks}
+            current_key = history.current['key'] if history.current else None
             for track in branch['tracks']:
                 if track['key'] in seen:
                     continue
-                blocked = source.blocked if track.get('_radio_replay') else excluded
+                if track.get('_radio_replay'):
+                    blocked = source.blocked | ({current_key} if current_key is not None else set())
+                else:
+                    blocked = excluded
                 if track_excluded(track, blocked) or not source._allowed(track):
                     continue
                 tracks.append(track)

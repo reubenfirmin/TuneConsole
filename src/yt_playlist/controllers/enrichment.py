@@ -227,7 +227,11 @@ class Enrichment:
                 current.append({'provider': candidate['provider'], 'value': candidate['value'], 'at': captured_at})
             current = [*current, *policy.retain_candidates(old, prepared)]
             status = policy.refreshed_status(previous['status'] if previous else 0, old, current)
-            if previous and current == old and status == previous['status']:
+            same_candidates = (
+                [(item['provider'], item['value']) for item in current]
+                == [(item['provider'], item['value']) for item in old]
+            )
+            if previous and same_candidates and status == previous['status']:
                 return
             identity = previous['id'] if previous else None
             with self.repository.file_reservation():

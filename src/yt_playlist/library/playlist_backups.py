@@ -1,10 +1,63 @@
 """Publish complete, durable playlist backups before any destructive operation."""
+import json
 from types import SimpleNamespace
 
 from yt_playlist.library.cleanup_analysis import SYSTEM_PLAYLIST_IDS
 from yt_playlist.library.playlist_snapshot import validate_playlist
 from yt_playlist.util.matching import track_artist
 from yt_playlist.util.retry import with_retry
+
+
+def backup_playlist_local(store, playlist_id, now) -> str:
+    """Capture a complete local playlist backup without making provider network calls."""
+    pl = store.playlists.get_playlist(playlist_id)
+    if pl is None:
+        raise ValueError("playlist no longer exists")
+    if pl.provider_playlist_id in SYSTEM_PLAYLIST_IDS:
+        raise ValueError(f"“{pl.title}” is a system playlist and can't be deleted")
+    saved = store.playlists.device_playlist(playlist_id)
+    if saved is None:
+        raise ValueError('The complete saved playlist is unavailable for backup')
+    scope = pl.playlist_scope_id
+    provenance = store.playlists.playlist_provenance(scope)
+    group = store.playlists.get_playlist_groups().get(scope)
+    state = store.playlists.mirror_state(playlist_id)
+    handles = {}
+    if state and state['mirror_baseline']:
+        baseline = json.loads(state['mirror_baseline'])
+        handles = {item['local_id']: item.get('handle') for item in baseline.get('items', [])
+                   if item.get('local_id') is not None}
+    tracks = [
+        {
+            'video_id': entry['primary_video_id'],
+            'set_video_id': handles.get(entry['id']),
+            'position': pos,
+            'title': entry.get('title'),
+            'artist': entry.get('artist') or '',
+            'duration_s': entry.get('duration_s'),
+        }
+        for pos, entry in enumerate(saved['entries'])
+        if entry.get('primary_video_id')
+    ]
+    projected = {item['local_id']: item for item in store.playlists.transfer_projection(playlist_id)[0]}
+    projected.update({entry['id']: {'local_id': entry['id'], 'video_id': entry['primary_video_id']}
+                      for entry in saved['entries'] if entry.get('primary_video_id')})
+    local_projection = [projected[entry['id']] for entry in saved['entries'] if entry['id'] in projected]
+    return store.playlist_backups.capture({
+        'snapshot_version': 3,
+        'playlist_id': playlist_id,
+        'ytm_playlist_id': pl.provider_playlist_id,
+        'identity_id': pl.account_id,
+        'title': saved['title'],
+        'tracks': tracks,
+        'description': provenance.get('description'),
+        'captured_at': now,
+        'local_playlist': saved,
+        'local_projection': local_projection,
+        'group': group,
+        'provenance': provenance,
+        'recipe': store.playlist_recipes.get_recipe(scope),
+    })
 
 
 def backup_playlist(store, playlist_id, now, client, *, snapshot=None) -> str:

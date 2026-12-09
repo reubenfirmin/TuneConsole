@@ -42,6 +42,12 @@ def test_home_format_setting_is_in_setup_and_persists(
         assert all(c.get('/home/growth').json()['ready_formats'].values())
         html = c.get('/setup?tab=home').text
         assert 'class="setup-home-formats"' in html
+        for panel in ('mixes', 'albums', 'radio'):
+            asset = f'/static/onboarding-{panel}.webp'
+            assert f'src="{asset}"' in html
+            resp = c.get(asset)
+            assert resp.status_code == 200
+            assert resp.content
         assert 'Follow my listening' not in html
         assert 'hx-post="/home/format"' in html
         assert 'Start Home with' not in c.get('/taste/panels/settings').text

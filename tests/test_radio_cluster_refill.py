@@ -139,8 +139,7 @@ def test_correcting_feedback_readmits_a_recording_in_the_same_session(store, see
     track = indexed(store, seed, 1)[0]
     c = RadioCandidates(store, 1000, {**radio_tuning.DEFAULTS, 'theme': 1})
     seed_dislike(store, track['key'], 1001, 1)
-    fallback = c.next_track([seed])
-    assert fallback is not None and fallback['key'] != track['key'] and fallback.get('_radio_replay')
+    assert c.next_track([seed]) is None
     remove_rating(store, track['key'], 'dislike')
     assert c.next_track([seed])['key'] == track['key']
 

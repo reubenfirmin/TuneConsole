@@ -16,6 +16,7 @@ from yt_playlist.core.sql import in_placeholders
 
 STATE = 'catalog_relationship_groom_v1'
 WORK_STATE = 'catalog_provider_work_sweep'
+CREDIT_STATE = 'catalog_youtube_credits_sweep'
 BATCH_SIZE = 200
 REVISIT_SECONDS = 3600
 WORK_REVISIT_SECONDS = 7 * 24 * 3600
@@ -376,71 +377,153 @@ def _unsupported_album_works(conn, recordings):
     return unsupported
 
 
-def _work_state(conn):
-    state = json.loads(worker_settings.read(conn, WORK_STATE, '{}'))
+def _sweep_state(conn, state_key):
+    state = json.loads(worker_settings.read(conn, state_key, '{}'))
     # The former queue only traversed saved enrichment IDs. Start the expanded
     # metadata queue once, even when that old cursor has a future weekly deadline.
-    return state if state.get('metadata_search') else {'metadata_search': True}
+    if state_key == WORK_STATE and not state.get('metadata_search'):
+        return {'metadata_search': True}
+    return state
 
 
-def _next_work_recording_id(conn, state, now):
+def _work_state(conn):
+    return _sweep_state(conn, WORK_STATE)
+
+
+def _eligible_work_cte(*, official_only=False):
+    scope = enrichment_recordings_sql('SELECT id,identity_key FROM recordings')
+    official = "AND s.video_type='MUSIC_VIDEO_TYPE_ATV'" if official_only else ''
+    return f'''
+        WITH scoped AS MATERIALIZED ({scope}),
+        scoped_sources AS MATERIALIZED (
+            SELECT s.recording_id, s.video_type, groom_song_family(s.orig_title) AS family
+            FROM track_sources s
+            JOIN scoped ON scoped.recording_id=s.recording_id
+            WHERE s.source_type='youtube' AND s.effective_available IS NOT 0
+              AND s.duration_s>0
+              AND s.orig_title IS NOT NULL AND s.orig_artist IS NOT NULL AND s.album IS NOT NULL
+              AND trim(s.orig_title)!='' AND trim(s.orig_artist)!='' AND trim(s.album)!=''
+        ),
+        shared_families AS MATERIALIZED (
+            SELECT family FROM scoped_sources
+            WHERE family!=''
+            GROUP BY family
+            HAVING COUNT(DISTINCT recording_id)>=2
+        ),
+        eligible_recordings AS (
+            SELECT DISTINCT s.recording_id
+            FROM scoped_sources s
+            WHERE 1=1 {official}
+              AND (
+                  s.family IN (SELECT family FROM shared_families)
+                  OR EXISTS (
+                      SELECT 1 FROM recording_relationships l
+                      WHERE l.recording_id=s.recording_id
+                        AND l.kind='performance_of' AND l.status='accepted'
+                        AND {recording_relationships.CURRENT}
+                  )
+              )
+        )
+    '''
+
+
+def _eligible_work_recording_ids(conn, *, official_only=False):
+    cte = _eligible_work_cte(official_only=official_only)
+    return {row[0] for row in conn.execute(f'{cte} SELECT recording_id FROM eligible_recordings')}
+
+
+def _next_sweep_recording_id(conn, state, now, *, official_only=False):
     if now < state.get('next_at', 0):
         return None
-    retries = state.get('retries', {})
+    retries = {int(recording) for recording in state.get('retries', {})}
     cursor = 0 if 'next_at' in state else state.get('cursor', 0)
-    scope = enrichment_recordings_sql(
-        'SELECT id,identity_key FROM recordings WHERE id=s.recording_id')
-    # Deferred IDs are already retained separately. A new weekly sweep must
-    # not bypass their retry delay or consume them as completed negatives.
-    deferred = f"AND s.recording_id NOT IN ({in_placeholders(retries)})" if retries else ''
-    row = conn.execute(f'''
-        SELECT s.recording_id FROM track_sources s
-        WHERE s.recording_id>? AND s.source_type='youtube' AND s.effective_available IS NOT 0
-          AND s.duration_s>0
-          AND s.orig_title IS NOT NULL AND s.orig_artist IS NOT NULL AND s.album IS NOT NULL
-          {deferred}
-          AND EXISTS (SELECT 1 FROM ({scope}))
-        GROUP BY s.recording_id ORDER BY s.recording_id LIMIT 1
-    ''', (cursor, *map(int, retries))).fetchone()
-    return row[0] if row is not None else None
+    cte = _eligible_work_cte(official_only=official_only)
+    for (recording_id,) in conn.execute(
+            f'{cte} SELECT recording_id FROM eligible_recordings WHERE recording_id>? ORDER BY recording_id',
+            (cursor,)):
+        if recording_id not in retries:
+            return recording_id
+    return None
 
 
-def has_next_work_subject(conn, now):
-    """Concrete write-validity check: whether any eligible recording remains in the sweep."""
-    state = _work_state(conn)
-    if _next_work_recording_id(conn, state, now) is not None:
-        return True
-    return any(deadline <= now for deadline in state.get('retries', {}).values())
+def _has_next_sweep_subject(conn, now, *, state_key, official_only=False):
+    state = _sweep_state(conn, state_key)
+    retries = state.get('retries', {})
+    if retries:
+        due_ids = {int(recording) for recording, deadline in retries.items() if deadline <= now}
+        if due_ids and due_ids & _eligible_work_recording_ids(conn, official_only=official_only):
+            return True
+    return _next_sweep_recording_id(conn, state, now, official_only=official_only) is not None
 
 
-def prepare_work_subject(conn, now):
-    """Read the next subject and any sweep checkpoint without holding the writer."""
-    state = _work_state(conn)
+def _prepare_sweep_subject(conn, now, *, state_key, official_only=False):
+    state = _sweep_state(conn, state_key)
     checkpoint = None
     retries = state.get('retries', {})
+    if retries:
+        eligible = _eligible_work_recording_ids(conn, official_only=official_only)
+        pruned = {recording: deadline for recording, deadline in retries.items()
+                  if int(recording) in eligible}
+        if len(pruned) != len(retries):
+            state = state.copy()
+            if pruned:
+                state['retries'] = pruned
+            else:
+                state.pop('retries', None)
+            checkpoint = state
+            retries = pruned
+        due = [(deadline, int(recording)) for recording, deadline in retries.items() if deadline <= now]
+        if due:
+            return _work_subject(conn, min(due)[1]), checkpoint
     if now >= state.get('next_at', 0):
-        recording_id = _next_work_recording_id(conn, state, now)
+        recording_id = _next_sweep_recording_id(conn, state, now, official_only=official_only)
         if recording_id is not None:
             if 'next_at' in state:
+                state = state.copy()
                 state.pop('next_at')
                 state.pop('cursor', None)
                 checkpoint = state
             return _work_subject(conn, recording_id), checkpoint
+        state = state.copy()
         state.pop('cursor', None)
         state['next_at'] = now + WORK_REVISIT_SECONDS
         checkpoint = state
-    due = [(deadline, int(recording)) for recording, deadline in retries.items() if deadline <= now]
-    return (_work_subject(conn, min(due)[1]) if due else None), checkpoint
+    return None, checkpoint
+
+
+def _defer_sweep_subject(conn, state_key, recording, now):
+    state = _sweep_state(conn, state_key)
+    state.setdefault('retries', {})[str(recording)] = now + REVISIT_SECONDS
+    if 'next_at' not in state:
+        state['cursor'] = max(state.get('cursor', 0), recording)
+    worker_settings.save(conn, state_key, json.dumps(state))
+
+
+def _finish_sweep_state(conn, state_key, recording):
+    state = _sweep_state(conn, state_key)
+    if str(recording) in state.get('retries', {}):
+        del state['retries'][str(recording)]
+        if not state['retries']:
+            state.pop('retries')
+    else:
+        state['cursor'] = recording
+        state.pop('next_at', None)
+    worker_settings.save(conn, state_key, json.dumps(state))
+
+
+def has_next_work_subject(conn, now):
+    """Concrete write-validity check: whether any eligible recording remains in the sweep."""
+    return _has_next_sweep_subject(conn, now, state_key=WORK_STATE, official_only=False)
+
+
+def prepare_work_subject(conn, now):
+    """Read the next subject and any sweep checkpoint without holding the writer."""
+    return _prepare_sweep_subject(conn, now, state_key=WORK_STATE, official_only=False)
 
 
 def defer_work_subject(conn, subject, now):
     """Keep proof untouched and retain a retry without blocking later recordings."""
-    state = _work_state(conn)
-    recording = subject['recording_id']
-    state.setdefault('retries', {})[str(recording)] = now + REVISIT_SECONDS
-    if 'next_at' not in state:
-        state['cursor'] = max(state.get('cursor', 0), recording)
-    worker_settings.save(conn, WORK_STATE, json.dumps(state))
+    _defer_sweep_subject(conn, WORK_STATE, subject['recording_id'], now)
 
 
 def finish_work_subject(conn, subject, candidate, now):
@@ -455,16 +538,48 @@ def finish_work_subject(conn, subject, candidate, now):
     changed = recording_relationships.sync_supported_work(conn, recording, candidate, now)
     if changed:
         recording_relationships._changed(conn)
-    state = _work_state(conn)
-    if str(recording) in state.get('retries', {}):
-        del state['retries'][str(recording)]
-        if not state['retries']:
-            state.pop('retries')
-    else:
-        state['cursor'] = recording
-        state.pop('next_at', None)
-    worker_settings.save(conn, WORK_STATE, json.dumps(state))
+    _finish_sweep_state(conn, WORK_STATE, recording)
     return changed
+
+
+def has_next_credit_subject(conn, now):
+    """Whether any eligible official YouTube recording remains in the song-credits sweep."""
+    return _has_next_sweep_subject(conn, now, state_key=CREDIT_STATE, official_only=True)
+
+
+def prepare_credit_subject(conn, now):
+    """Read the next official YouTube recording for songwriter-credit capture."""
+    return _prepare_sweep_subject(conn, now, state_key=CREDIT_STATE, official_only=True)
+
+
+def defer_credit_subject(conn, subject, now):
+    """Retain a per-recording YouTube credit retry without blocking later recordings."""
+    _defer_sweep_subject(conn, CREDIT_STATE, subject['recording_id'], now)
+
+
+def finish_credit_subject(conn, subject, now):
+    """Advance the YouTube credits sweep only if its captured catalog input still agrees."""
+    recording = subject['recording_id']
+    if _work_subject(conn, recording) != subject:
+        return False
+    _finish_sweep_state(conn, CREDIT_STATE, recording)
+    return True
+
+
+def credit_retry_pending(conn, recording, now):
+    """Whether the independent YouTube credit sweep already deferred this recording."""
+    deadline = _sweep_state(conn, CREDIT_STATE).get('retries', {}).get(str(recording))
+    return isinstance(deadline, (int, float)) and deadline > now
+
+
+def credit_sweep_current(conn, recording, now):
+    """Whether the independent YouTube credit sweep already verified this recording in this cycle."""
+    state = _sweep_state(conn, CREDIT_STATE)
+    if not state or str(recording) in state.get('retries', {}):
+        return False
+    if 'next_at' in state:
+        return now < state['next_at']
+    return recording <= state.get('cursor', 0)
 
 
 @dataclass

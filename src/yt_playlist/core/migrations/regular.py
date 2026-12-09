@@ -44,7 +44,7 @@ from . import query_index_cleanup
 from . import metadata_delivery_view_cleanup
 from . import action_history_retention
 from . import consolidate_schema_triggers, optimize_schema_views, drop_dead_schema_columns
-from . import repair_compaction_file_paths, retire_legacy_modes_and_mood_events, retire_native_radio_sessions, simplify_recommendation_publication, slow_sql_indexes
+from . import repair_compaction_file_paths, retire_legacy_modes_and_mood_events, retire_native_radio_sessions, simplify_recommendation_publication, slow_sql_indexes, storage_retention_and_trigger_fixes
 from . import retire_archive_evidence_view, retire_archive_publications, retire_generic_proposals, retire_group_evidence_views, source_pin_retirement
 from .runner import Context, RELEASE_VERSION, _release_changes, release_version, validate_version
 
@@ -193,6 +193,9 @@ POST_RELEASE_CHANGES = (
     Change(300, retire_native_radio_sessions.NAME,
            retire_native_radio_sessions.install,
            retire_native_radio_sessions.validate),
+    Change(301, storage_retention_and_trigger_fixes.NAME,
+           storage_retention_and_trigger_fixes.install,
+           storage_retention_and_trigger_fixes.validate),
 )
 
 CHANGES = tuple(Change(*entry) for entry in destination_schema.release_definition()['regular_history']) + POST_RELEASE_CHANGES

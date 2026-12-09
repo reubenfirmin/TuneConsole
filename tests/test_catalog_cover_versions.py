@@ -11,7 +11,7 @@ from yt_playlist.rec import catalog_work_grooming
 from yt_playlist.repos import catalog_grooming, recording_relationships, worker_settings
 
 
-def covers(store, monkeypatch, *, homonym=False):
+def covers(store, monkeypatch, *, homonym=False, deferred=False):
     sources = []
     credits = {}
     for video, artist, identity, duration in (
@@ -24,28 +24,36 @@ def covers(store, monkeypatch, *, homonym=False):
         credits[video] = {'performed_by': {'data': [artist]}, 'written_by': {'data': ['The Writer']}}
 
     def unavailable(*_, **__):
-        raise IntegrationUnavailable('musicbrainz', 'MusicBrainz HTTP 503', 100)
+        raise IntegrationUnavailable('musicbrainz', 'MusicBrainz HTTP 503', 100, outage=True, deferred=deferred)
 
     monkeypatch.setattr(catalog_work_grooming.musicbrainz, 'recording_candidates', unavailable)
     facts = {row['video_id']: {'videoDetails': dict(videoId=row['video_id'], title='A Song',
         lengthSeconds=str(row['duration_s']), channelId='writer' if row['video_id'] == 'original' else 'band',
         musicVideoType='MUSIC_VIDEO_TYPE_ATV')} for row in sources}
     youtube = SimpleNamespace(get_song=lambda video: facts[video],
-        get_song_credits=lambda browse: credits[browse.removeprefix('MPTC')])
+        get_song_credits=lambda browse: credits[browse.removeprefix('MPTC')],
+        get_watch_playlist=lambda *_, **__: {'tracks': []},
+        get_album=lambda *_: {'tracks': []},
+        get_artist=lambda *_: {})
     return sources, credits, lambda: {1: youtube}
 
 
-def test_writer_attributed_original_and_cover_link_without_musicbrainz(store, monkeypatch):
-    (first, second), _, clients = covers(store, monkeypatch)
+@pytest.mark.parametrize('deferred', [False, True])
+def test_writer_attributed_original_and_cover_link_without_musicbrainz(store, monkeypatch, deferred):
+    from yt_playlist.rec import catalog_artist_grooming, catalog_source_grooming
+
+    (first, second), _, clients = covers(store, monkeypatch, deferred=deferred)
+    monkeypatch.setattr(catalog_source_grooming, 'run_one', lambda *_: False)
+    monkeypatch.setattr(catalog_artist_grooming, 'run_one', lambda *_: False)
     before = [tuple(row) for row in store.conn.execute('SELECT * FROM track_sources ORDER BY id')]
-    for now in (30, 31):
-        assert catalog_work_grooming._run_work_one(store, now, clients=clients)
+    assert catalog_work_grooming.run_one(store, 30, clients=clients)
     sweep(store, 32)
     assert grouped(store, first, second)
     assert not store.conn.execute("SELECT 1 FROM recording_identifiers WHERE scheme='musicbrainz'").fetchone()
     assert [tuple(row) for row in store.conn.execute('SELECT * FROM track_sources ORDER BY id')] == before
-    assert set(json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE))['retries']) == {
-        str(first['recording_id']), str(second['recording_id'])}
+    # Host-wide MusicBrainz outages pause the work cursor in place without bloating retries.
+    work_state = json.loads(worker_settings.read(store.conn, catalog_grooming.WORK_STATE, '{}'))
+    assert 'retries' not in work_state
 
 
 @pytest.mark.parametrize('case', ['different-writer', 'unattributed-writer', 'homonym'])
@@ -56,8 +64,7 @@ def test_equal_titles_do_not_establish_a_cover(store, monkeypatch, case):
     elif case == 'unattributed-writer':
         credits['original']['written_by']['data'] = ['Unidentified Composer']
         credits['cover']['written_by']['data'] = ['Unidentified Composer']
-    for now in (30, 31):
-        assert catalog_work_grooming._run_work_one(store, now, clients=clients)
+    assert catalog_work_grooming.run_one(store, 30, clients=clients)
     sweep(store, 32)
     assert not grouped(store, first, second)
 
@@ -72,8 +79,7 @@ def test_cover_attribution_preserves_contrary_relationship_decisions(store, monk
                 recording_relationships._add(store.conn, row['recording_id'],
                     'component_of' if case == 'component' and row == second else 'performance_of',
                     'work_id', work, 'accepted', {}, row['video_id'], 20)
-    for now in (30, 31):
-        catalog_work_grooming._run_work_one(store, now, clients=clients)
+    catalog_work_grooming.run_one(store, 30, clients=clients)
     sweep(store, 32)
     if case == 'manual-split':
         assert grouped(store, first, second)

@@ -2,36 +2,50 @@
 
 import logging
 import re
+from time import monotonic
 from urllib.error import HTTPError
 from uuid import uuid4
 
 from yt_playlist.core.accounts import catalog_client
+from yt_playlist.core.activity import check_stopping
+from yt_playlist.core.worker_coordinator import checkpoint
 from yt_playlist.providers import musicbrainz
 from yt_playlist.integrations.base import IntegrationUnavailable
 from yt_playlist.integrations.youtube_music_access import YouTubeMusicAccess
 from yt_playlist.util.matching import normalize
 from yt_playlist.util.song_versions import song_title
-from yt_playlist.repos.catalog_grooming import SONG_SOURCE_FIELDS
+from yt_playlist.repos.catalog_grooming import SONG_SOURCE_FIELDS, WORK_REVISIT_SECONDS
 from yt_playlist.repos.metadata_observations import MetadataObservation, SubjectChanged
 
 
 logger = logging.getLogger(__name__)
+CREDIT_TURN_SECONDS = 5
 
 
 class _IncompleteYouTubeLookup(Exception):
     """A response could not be read, so it cannot replace earlier evidence."""
 
 
+class _DisconnectedYouTube(Exception):
+    """No catalog YouTube client is currently connected."""
+
+
 def run_one(store, now, *, clients=None):
     from yt_playlist.rec import catalog_artist_grooming, catalog_source_grooming
 
     unavailable = None
+    worked = False
+    connected = clients() if clients is not None else None
+    if connected is not None:
+        try:
+            worked = _run_credits_turn(store, now, connected) or worked
+        except (IntegrationUnavailable, HTTPError) as error:
+            unavailable = unavailable or error
     try:
-        worked = _run_work_one(store, now, clients=clients)
+        worked = _run_work_one(store, now, clients=clients) or worked
     except (IntegrationUnavailable, HTTPError) as error:
-        unavailable, worked = error, False
-    if clients is not None:
-        connected = clients()
+        unavailable = unavailable or error
+    if connected is not None:
         try:
             worked = catalog_source_grooming.run_one(store, now, connected) or worked
         except (IntegrationUnavailable, HTTPError) as error:
@@ -43,6 +57,65 @@ def run_one(store, now, *, clients=None):
     if unavailable is not None and not worked:
         raise unavailable
     return worked
+
+
+def _run_credits_turn(store, now, connected):
+    """Capture YouTube songwriter credits independently of MusicBrainz availability."""
+    youtube = YouTubeMusicAccess.for_client(catalog_client(connected))
+    if youtube is None:
+        return False
+    deadline = monotonic() + CREDIT_TURN_SECONDS
+    worked, failures = False, []
+    try:
+        while _run_credits_one(store, now, youtube, failures=failures):
+            worked = True
+            # Stop starting further captures this turn after a failed lookup so a transient
+            # YouTube burst does not defer dozens of recordings in one 5-second loop.
+            if failures or monotonic() >= deadline:
+                break
+            check_stopping()
+            checkpoint()
+    except (IntegrationUnavailable, HTTPError) as error:
+        if not worked:
+            raise
+        logger.debug('YouTube song credit sweep paused after completed captures: %s', error)
+    return worked
+
+
+def _run_credits_one(store, now, youtube, *, failures=None):
+    """Capture exact-video songwriter credits for one eligible official recording."""
+    subject = store.tracks.next_catalog_credit_subject(now)
+    if subject is None:
+        return False
+    sources = subject['sources']
+    official_sources = [source for source in sources
+                        if source['video_type'] == 'MUSIC_VIDEO_TYPE_ATV']
+    if not official_sources or len(sources) > 4:
+        store.tracks.finish_catalog_credit_subject(subject, now)
+        return True
+    try:
+        for source in official_sources:
+            _fetch_source_credits(store, source, youtube, now=now)
+    except IntegrationUnavailable as error:
+        if error.outage:
+            raise
+        if failures is not None:
+            failures.append(error)
+        logger.warning('Songwriter credit lookup deferred for recording %s: %s: %s',
+                       subject['recording_id'], type(error).__name__,
+                       str(error).partition('\n')[0][:240])
+        store.tracks.defer_catalog_credit_subject(subject, now)
+        return True
+    except (_IncompleteYouTubeLookup, HTTPError, SubjectChanged) as error:
+        if failures is not None:
+            failures.append(error)
+        logger.warning('Songwriter credit lookup deferred for recording %s: %s: %s',
+                       subject['recording_id'], type(error).__name__,
+                       str(error).partition('\n')[0][:240])
+        store.tracks.defer_catalog_credit_subject(subject, now)
+        return True
+    store.tracks.finish_catalog_credit_subject(subject, now)
+    return True
 
 
 def _run_work_one(store, now, *, clients=None):
@@ -59,33 +132,27 @@ def _run_work_one(store, now, *, clients=None):
         candidate, known_works, pending = _album_work(store, subject, now)
     except (IntegrationUnavailable, HTTPError, SubjectChanged) as error:
         candidate, known_works, pending = None, None, error
-    if (candidate is None and isinstance(pending, IntegrationUnavailable)
-            and pending.outage and pending.deferred):
-        # MusicBrainz is already in host outage cooldown. Let the turn back off
-        # instead of deferring every recording in a 2-second churn loop.
+    if candidate is None and isinstance(pending, IntegrationUnavailable) and pending.outage:
+        # Host-wide MusicBrainz outages pause the work cursor in place rather than
+        # pushing every recording into retries. Independent YouTube sweeps keep running.
         raise pending
     try:
         official_sources = [source for source in sources
                             if source['video_type'] == 'MUSIC_VIDEO_TYPE_ATV']
-        if clients is not None and official_sources and (
-                candidate is not None or known_works is not None or pending is not None):
-            youtube = YouTubeMusicAccess.for_client(catalog_client(clients()))
-            if youtube is None:
-                # Confirmed work is complete without a catalog connection.
-                # Missing work still needs its existing credit retry.
-                if candidate is not None:
-                    store.tracks.finish_catalog_work_subject(subject, candidate, now)
-                else:
-                    store.tracks.defer_catalog_work_subject(subject, now)
+        if candidate is None and known_works is not None and official_sources and official_sources == sources:
+            if store.tracks.catalog_credit_retry_pending(subject['recording_id'], now):
+                store.tracks.defer_catalog_work_subject(subject, now)
                 return True
-            writer_candidate = _writer_work(store, official_sources, youtube, now=now,
-                lookup=candidate is None and known_works is not None and official_sources == sources)
-            if candidate is None and writer_candidate is not None:
+            writer_candidate = _writer_work(store, official_sources, clients=clients, now=now)
+            if writer_candidate is not None:
                 candidate = writer_candidate if not known_works - {writer_candidate['work_reference']} else None
+    except _DisconnectedYouTube:
+        store.tracks.defer_catalog_work_subject(subject, now)
+        return True
     except (_IncompleteYouTubeLookup, IntegrationUnavailable, HTTPError, SubjectChanged) as error:
         pending = pending or error
     if pending is not None:
-        if candidate is None and isinstance(pending, IntegrationUnavailable) and pending.outage and pending.deferred:
+        if candidate is None and isinstance(pending, IntegrationUnavailable) and pending.outage:
             raise pending
         if isinstance(pending, IntegrationUnavailable) and pending.deferred:
             logger.debug('Composition lookup deferred for recording %s: %s: %s',
@@ -228,71 +295,128 @@ def _writer_names(names):
 def _retain_song_credit(store, source, performers, support, now):
     """Retain exact-video proof through the existing native metadata path."""
     proof = None
-    if support and performers['identities'] and {
+    if support:
+        attributed = bool(performers['identities'] and {
             normalize(member['credit']) for member in performers['members']} == {
-            normalize(name) for name in support['performers']}:
+            normalize(name) for name in support['performers']})
         proof = {**support, 'supplied_writers': support['writers'], 'writers': _writer_names(support['writers']),
-                 'performing_artists': list(performers['identities']),
+                 'performing_artists': list(performers['identities']) if attributed else None,
                  'source_metadata': {field: source[field] for field in SONG_SOURCE_FIELDS}}
     entry, video = performers['source_id'], source['video_id']
-    previous = store.enrichment_state.source_observation(entry, 'youtube', 'item', video, 'song_credits')
-    if previous == proof:
+    fact = store.enrichment_state.source_observation_fact(entry, 'youtube', 'item', video, 'song_credits')
+    previous = fact['value'] if fact is not None else None
+    fresh = fact is not None and isinstance(fact.get('at'), (int, float)) and fact['at'] + WORK_REVISIT_SECONDS > now
+    if fresh and previous == proof:
         return
     store.enrichment_state.record_metadata_observations(entry, 'youtube', [MetadataObservation(
         'song_credits', proof, 'item', video, 'reported', source_path='get_song_credits')],
         run_id=uuid4().hex, now=now, expected_recording_id=performers['recording_id'])
-    store.tracks.revisit_catalog_song(performers['recording_id'], source['orig_title'])
+    prev_attributed = previous if isinstance(previous, dict) and previous.get('performing_artists') else None
+    next_attributed = proof if isinstance(proof, dict) and proof.get('performing_artists') else None
+    if prev_attributed != next_attributed:
+        store.tracks.revisit_catalog_song(performers['recording_id'], source['orig_title'])
 
 
-def _writer_work(store, sources, youtube, *, now, lookup=True):
+def _fetch_source_credits(store, source, youtube, *, now):
+    """Fetch exact-video details and songwriter credits, retaining attributable proof."""
+    video = source['video_id']
+    performers = store.tracks.catalog_song_performers(video)
+    if performers is None:
+        raise SubjectChanged('Song credit source was removed during lookup')
+    response = _youtube_lookup(youtube.get_song, video)
+    if response is None:
+        _retain_song_credit(store, source, performers, None, now)
+        return performers, None
+    details = response.get('videoDetails')
+    if not isinstance(details, dict) or not all(
+            isinstance(details.get(field), str) and details[field].strip()
+            for field in ('videoId', 'channelId', 'musicVideoType', 'title')):
+        raise _IncompleteYouTubeLookup(f'Invalid video details for {video}')
+    length = details.get('lengthSeconds')
+    if not isinstance(length, (str, int)) or isinstance(length, bool):
+        raise _IncompleteYouTubeLookup(f'Invalid video duration for {video}')
+    try:
+        duration = int(length)
+    except ValueError as error:
+        raise _IncompleteYouTubeLookup(f'Invalid video duration for {video}') from error
+    if duration <= 0:
+        raise _IncompleteYouTubeLookup(f'Invalid video duration for {video}')
+    if (details.get('videoId') != video or details.get('channelId') != source['artist_browse_id']
+            or details.get('musicVideoType') != 'MUSIC_VIDEO_TYPE_ATV'
+            or abs(duration - source['duration_s']) > 3
+            or details['title'].strip().casefold() != source['orig_title'].strip().casefold()):
+        _retain_song_credit(store, source, performers, None, now)
+        return performers, None
+    credits = _youtube_lookup(youtube.get_song_credits, video)
+    if credits is None:
+        _retain_song_credit(store, source, performers, None, now)
+        return performers, None
+    writers, performed_by = _credit_names(credits, 'written_by'), _credit_names(credits, 'performed_by')
+    support = dict(video_id=video, title=details['title'], duration_s=duration,
+                   channel_id=details['channelId'], writers=writers, performers=performed_by,
+                   suppliers=_credit_names(credits, 'music_metadata_provided_by')) if writers else None
+    _retain_song_credit(store, source, performers, support, now)
+    return performers, support
+
+
+def _retained_source_credits(store, source, performers, now):
+    """Reuse fresh retained YouTube credits for this exact source without repeating API calls."""
+    fact = store.enrichment_state.source_observation_fact(
+        performers['source_id'], 'youtube', 'item', source['video_id'], 'song_credits')
+    if fact is None:
+        return False, None
+    fresh = (
+        (isinstance(fact.get('at'), (int, float)) and fact['at'] + WORK_REVISIT_SECONDS > now)
+        or store.tracks.catalog_credit_sweep_current(performers['recording_id'], now)
+    )
+    if not fresh:
+        return False, None
+    proof = fact.get('value')
+    if proof is None:
+        return True, None
+    if not isinstance(proof, dict):
+        return False, None
+    if proof.get('source_metadata') != {field: source[field] for field in SONG_SOURCE_FIELDS}:
+        return False, None
+    writers = proof.get('supplied_writers')
+    performed_by = proof.get('performers')
+    if not writers or not isinstance(performed_by, list):
+        return False, None
+    return True, dict(video_id=proof['video_id'], title=proof['title'], duration_s=proof['duration_s'],
+                      channel_id=proof['channel_id'], writers=list(writers), performers=list(performed_by),
+                      suppliers=list(proof.get('suppliers') or ()))
+
+
+def _writer_work(store, sources, *, clients, now):
     """Use explicit writer credits from the exact official video.
 
-    Retain attributable credits independently of the optional MusicBrainz lookup.
-    A performer name cannot stand in for a songwriter. A MusicBrainz work must
-    account for every supplied writer. Named parts and medleys keep their
-    qualifiers; neither this evidence nor a work ID identifies the recording.
+    Reuse fresh retained credits captured by the independent YouTube sweep when
+    available; otherwise fetch from YouTube if connected. A performer name cannot
+    stand in for a songwriter. A MusicBrainz work must account for every supplied
+    writer. Named parts and medleys keep their qualifiers; neither this evidence
+    nor a work ID identifies the recording.
     """
     candidates, supports = [], []
+    youtube = None
+    youtube_resolved = False
     for source in sources:
         video = source['video_id']
         performers = store.tracks.catalog_song_performers(video)
         if performers is None:
             raise SubjectChanged('Song credit source was removed during lookup')
-        response = _youtube_lookup(youtube.get_song, video)
-        if response is None:
-            _retain_song_credit(store, source, performers, None, now)
+        reused, support = _retained_source_credits(store, source, performers, now)
+        if not reused:
+            if clients is None:
+                return None
+            if not youtube_resolved:
+                youtube = YouTubeMusicAccess.for_client(catalog_client(clients()))
+                youtube_resolved = True
+            if youtube is None:
+                raise _DisconnectedYouTube()
+            performers, support = _fetch_source_credits(store, source, youtube, now=now)
+        if support is None:
             return None
-        details = response.get('videoDetails')
-        if not isinstance(details, dict) or not all(
-                isinstance(details.get(field), str) and details[field].strip()
-                for field in ('videoId', 'channelId', 'musicVideoType', 'title')):
-            raise _IncompleteYouTubeLookup(f'Invalid video details for {video}')
-        length = details.get('lengthSeconds')
-        if not isinstance(length, (str, int)) or isinstance(length, bool):
-            raise _IncompleteYouTubeLookup(f'Invalid video duration for {video}')
-        try:
-            duration = int(length)
-        except ValueError as error:
-            raise _IncompleteYouTubeLookup(f'Invalid video duration for {video}') from error
-        if duration <= 0:
-            raise _IncompleteYouTubeLookup(f'Invalid video duration for {video}')
-        if (details.get('videoId') != video or details.get('channelId') != source['artist_browse_id']
-                or details.get('musicVideoType') != 'MUSIC_VIDEO_TYPE_ATV'
-                or abs(duration - source['duration_s']) > 3
-                or details['title'].strip().casefold() != source['orig_title'].strip().casefold()):
-            _retain_song_credit(store, source, performers, None, now)
-            return None
-        credits = _youtube_lookup(youtube.get_song_credits, video)
-        if credits is None:
-            _retain_song_credit(store, source, performers, None, now)
-            return None
-        writers, performed_by = _credit_names(credits, 'written_by'), _credit_names(credits, 'performed_by')
-        support = dict(video_id=video, title=details['title'], duration_s=duration,
-                       channel_id=details['channelId'], writers=writers, performers=performed_by,
-                       suppliers=_credit_names(credits, 'music_metadata_provided_by')) if writers else None
-        _retain_song_credit(store, source, performers, support, now)
-        if not lookup:
-            continue  # Completed YouTube proof does not depend on a MusicBrainz lookup.
+        writers, performed_by = support['writers'], support['performers']
         if not writers or normalize(source['orig_artist']) not in {normalize(name) for name in performed_by}:
             return None
         title = song_title(source['orig_title'])[0]

@@ -59,14 +59,25 @@ class RecommendationProposals:
             prepared = reports.prepare(surface, encoded, now)
             with self.files.retained():
                 durable, file_ids = [], []
-                for position, part in enumerate(prepared.parts):
-                    key = str(position)
-                    integrity = self.files.describe(part)
-                    identity = finalize(self.report_repository.reserve_file, surface, key, integrity)
-                    reference = self.files.publish_reserved(identity, part, expected=integrity)
-                    durable.append((surface, key, *reference))
-                    file_ids.append(identity)
-                finalize(self.report_repository.publish, prepared, durable, file_ids=file_ids)
+                try:
+                    for position, part in enumerate(prepared.parts):
+                        key = str(position)
+                        integrity = self.files.describe(part)
+                        identity = finalize(self.report_repository.reserve_file, surface, key, integrity)
+                        file_ids.append(identity)
+                        reference = self.files.publish_reserved(identity, part, expected=integrity)
+                        durable.append((surface, key, *reference))
+                    finalize(self.report_repository.publish, prepared, durable, file_ids=file_ids)
+                except BaseException:
+                    if hasattr(self.files, 'delete_file'):
+                        for entry in durable:
+                            self.files.delete_file(entry[2])
+                    if file_ids and hasattr(self.report_repository, 'discard_pending_files'):
+                        try:
+                            finalize(self.report_repository.discard_pending_files, file_ids)
+                        except Exception:
+                            pass
+                    raise
             return
         self.repository.put_encoded(surface, encoded, now)
 

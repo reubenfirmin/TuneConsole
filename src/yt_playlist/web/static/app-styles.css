@@ -965,8 +965,8 @@ main:not(.page-clusters) .page-head p {
     width: min(var(--maxw), calc(100vw - 27rem));
     margin-inline: auto;
   }
-  /* Charts and wide tables use the space beside the rail. */
-  body:not(:has(.page-clusters)) main:is(.page-taste, .page-discovery, .page-worker-audit, .page-local-tracks) {
+  /* Taste's charts and Discovery's tables use the space beside the rail. */
+  body:not(:has(.page-clusters)) main:is(.page-taste, .page-discovery, .page-worker-audit) {
     width: calc(100% - 13.5rem);
     max-width: none;
     margin-inline: 13.5rem 0;
@@ -1404,6 +1404,8 @@ a.tab-btn { text-decoration: none; }
 .modal { background: var(--surface-card); border: 1px solid var(--border-strong); border-radius: 14px;
   padding: 1.375rem 1.5rem; max-width: 24rem; box-shadow: 0 20px 60px color-mix(in srgb, var(--shadow-ink) 60%, transparent); }
 .modal h3 { margin: 0 0 0.6rem; font-family: var(--font-sans); font-size: var(--type-lg); font-weight: var(--weight-bold); }
+.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.6rem; }
+.modal-head h3 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .modal p { margin: 0 0 1.1rem; color: var(--dim); font-size: var(--type-ui); line-height: var(--leading-body); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 0.6rem; }
 .playlist-source-modal { max-height: calc(100dvh - 2rem); overflow: auto; }
@@ -1569,12 +1571,11 @@ tbody.empty-row.htmx-swapping { opacity: 0; transition: opacity .3s ease; }
 /* "Songs like this" modal: narrower, and never taller than the viewport (the row list scrolls). */
 .modal.modal-similar { width: min(34rem, calc(100vw - 2rem)); max-width: none;
   max-height: calc(100dvh - 3rem); display: flex; flex-direction: column; }
-/* padding-inline matches .alt-list's negative margins below: the rows bleed outward so a row hover
-   spans the full width, and this is the room they bleed INTO. Without it they overhang this box,
-   and since overflow-y:auto forces overflow-x to compute to auto, that overhang became a horizontal
-   scrollbar (#106). */
-.modal.modal-similar #similar-results { flex: 1; min-height: 0; overflow-y: auto; padding-inline: 0.4rem; }
-.modal.modal-similar .alt-list { max-height: none; overflow: visible; margin: 0.2rem -0.4rem 0; }
+/* Flush to the modal's inner edge so the scrollbar sits on the right-hand side while
+   padding-inline absorbs .alt-list's -0.4rem row hover bleed without horizontal overflow (#106). */
+.modal.modal-similar #similar-results { flex: 1; min-height: 0; overflow-y: auto; margin-inline: -1.5rem; padding-inline: 1.5rem; }
+.modal.modal-similar .alt-list { max-height: none; overflow: visible; margin: 0.2rem -0.4rem 0; padding-inline: 0; }
+.modal.modal-similar .modal-actions { margin-top: 0.9rem; }
 /* These rows have optional checkboxes and artwork. Let metadata take the remaining width without
    shifting it into a fixed grid column when either is absent (#106). */
 .modal.modal-similar .alt-row { display: flex; }
@@ -1643,6 +1644,8 @@ tbody.empty-row.htmx-swapping { opacity: 0; transition: opacity .3s ease; }
 .song-dialog-close { display: grid; place-items: center; flex: none; width: 2rem; height: 2rem;
   margin: -.15rem -.35rem 0 0; padding: 0; color: var(--faint); background: transparent;
   border: 0; border-radius: 50%; box-shadow: none; }
+.song-dialog-close svg { width: 1.25rem; height: 1.25rem; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .song-dialog-close:hover { color: var(--text); background: var(--surface-interactive); box-shadow: none; transform: none; }
 .song-dialog-track { display: flex; align-items: center; gap: 1rem; min-width: 0; }
 .song-dialog-art { position: relative; display: grid; place-items: center; width: 4rem; aspect-ratio: 1; flex: none;
@@ -1710,9 +1713,26 @@ tbody.empty-row.htmx-swapping { opacity: 0; transition: opacity .3s ease; }
 .song-dialog-close:focus-visible, .song-dialog-actions :focus-visible { outline: 2px solid var(--accent-2); outline-offset: 4px; }
 @keyframes song-dialog-enter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 
-/* alternate-versions list */
-.alt-list { max-height: 52vh; overflow-y: auto; margin: 0.2rem -0.4rem 1.1rem;
-  scrollbar-width: thin; scrollbar-color: var(--border-strong) var(--surface-card); }
+/* alternate-versions list & "Songs like this" results list */
+.alt-list { max-height: 52vh; overflow-y: auto; margin: 0.2rem -1.5rem 1.1rem; padding-inline: 1.1rem; }
+:is(.alt-list, .modal.modal-similar #similar-results) {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--accent-2) 38%, var(--surface-raised)) transparent;
+}
+@supports selector(::-webkit-scrollbar) {
+  :is(.alt-list, .modal.modal-similar #similar-results) { scrollbar-width: auto; scrollbar-color: auto; }
+  :is(.alt-list, .modal.modal-similar #similar-results)::-webkit-scrollbar { width: 8px; height: 8px; }
+  :is(.alt-list, .modal.modal-similar #similar-results)::-webkit-scrollbar-track { background: transparent; }
+  :is(.alt-list, .modal.modal-similar #similar-results)::-webkit-scrollbar-thumb {
+    border: 2px solid transparent; border-radius: 999px; background-clip: padding-box;
+    background-color: color-mix(in srgb, var(--accent-2) 38%, var(--surface-raised));
+  }
+  :is(.alt-list, .modal.modal-similar #similar-results)::-webkit-scrollbar-thumb:hover {
+    background-color: color-mix(in srgb, var(--accent-2) 65%, var(--surface-raised));
+  }
+  :is(.alt-list, .modal.modal-similar #similar-results)::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+  :is(.alt-list, .modal.modal-similar #similar-results)::-webkit-scrollbar-corner { background: transparent; }
+}
 .alt-row { display: grid; grid-template-columns: auto 2.4rem minmax(0,1fr) auto auto; align-items: center;
   gap: 0.7rem; padding: 0.5rem 0.4rem; border-radius: 8px; cursor: pointer; }
 .alt-row:hover { background: var(--surface-interactive); }
@@ -6074,7 +6094,7 @@ main:where(.page-home, .page-playlists, .page-playlist, .page-artists, .page-art
 .local-track-filters span { margin-inline-start: .3rem; color: var(--dim); font-size: var(--type-sm);
   font-variant-numeric: tabular-nums; }
 .local-track-progress { display: flex; gap: .65rem; margin-block: .7rem; }
-.local-track-card { border-block: 0; container-type: inline-size; }
+.local-track-card { border-block: 0; container: local-tracks / inline-size; }
 .local-track-table { width: 100%; --track-row-height: 2.5rem; --track-row-padding: .55rem;
   --local-genre-width: max(5.5rem, calc((100cqw - 20.25rem) * .13));
   --local-folder-width: max(4.75rem, calc((100cqw - 20.25rem) * .15));
@@ -6128,8 +6148,38 @@ main:where(.page-home, .page-playlists, .page-playlist, .page-artists, .page-art
 .local-track-pages { display: flex; align-items: center; justify-content: flex-end; gap: .75rem;
   flex-wrap: wrap; padding-block: 1rem; color: var(--dim); }
 .local-track-pages > :first-child { margin-inline-end: auto; }
-@media (min-width: 65rem) and (max-width: 75rem) {
-  main.page-local-tracks { padding-inline: 1rem; }
+/* Match Playlist detail's two-line grid when the centered desktop container is narrow. */
+@container local-tracks (max-width: 54rem) {
+  .local-track-card .local-track-table,
+  .local-track-card .local-track-table :is(thead, tbody) { display: block; }
+  .local-track-card .local-track-table tr {
+    display: grid;
+    grid-template-columns: 1.5rem 2.6rem 1.5rem minmax(0, 1.3fr) minmax(0, 1.05fr) minmax(0, 1fr) 3rem 3.75rem;
+    gap: .3rem;
+    padding-block: .65rem;
+    border-block-end: 1px solid var(--border-subtle);
+  }
+  .local-track-card .local-track-table :is(th, td) {
+    display: block; width: auto; min-width: 0; padding: 0; border: 0;
+  }
+  .local-track-card .local-track-table :is(th, td):nth-child(1) { grid-column: 1; grid-row: 1; }
+  .local-track-card .local-track-table :is(th, td):nth-child(2) { grid-column: 2; grid-row: 1; }
+  .local-track-card .local-track-table :is(th, td):nth-child(3) { grid-column: 3; grid-row: 1; }
+  .local-track-card .local-track-table :is(th, td):nth-child(4) { grid-column: 4; grid-row: 1; }
+  .local-track-card .local-track-table :is(th, td):nth-child(5) { grid-column: 5; grid-row: 1; }
+  .local-track-card .local-track-table :is(th, td):nth-child(6) { grid-column: 6 / 8; grid-row: 1; }
+  .local-track-card .local-track-table :is(th, td):nth-child(7) { grid-column: 4; grid-row: 2; }
+  .local-track-card .local-track-table :is(th, td):nth-child(8) { grid-column: 5; grid-row: 2; }
+  .local-track-card .local-track-table :is(th, td):nth-child(9) { grid-column: 6; grid-row: 2; }
+  .local-track-card .local-track-table :is(th, td):nth-child(10) { grid-column: 7; grid-row: 2; }
+  .local-track-card .local-track-table :is(th, td):nth-child(11) { grid-column: 8; grid-row: 2; }
+  .local-track-card .local-track-table :is(th, td):nth-child(12) { grid-column: 8; grid-row: 1; }
+  .local-track-card .local-track-table :is(.local-year-column, .local-plays-column, .mb-year, .col-count) { text-align: start; }
+  .local-track-card .local-track-table :is(.mb-year, .col-count) > .track-cell { justify-content: flex-start; }
+  .local-track-card .local-track-table :is(.local-duration-column, .col-length) { text-align: end; }
+  .local-track-card .local-track-table :is(.mb-year, .local-track-genre, .local-track-folder, .col-count, .col-length) > .track-cell {
+    min-height: 1.4rem;
+  }
 }
 .local-recording-review { width: min(34rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
   padding: 1.5rem; overflow-y: auto; color: var(--text); background: var(--surface-card);

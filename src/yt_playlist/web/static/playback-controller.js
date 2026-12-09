@@ -1293,6 +1293,9 @@
     command(action, expectedVideo) {
       const native = this.nativeStatus();
       const actual = native?.connected && native.now_playing;
+      const resumable = native?.connected && !actual &&
+        native.resumable_player?.ended !== true && native.resumable_player;
+      const nativePlaying = actual || resumable;
       const localNext = action === 'next' && this.#current?.entry.source === 'youtube' &&
         !this.#current.contextPaused && this.#hasLocalSuccessor(this.#current) &&
         (!expectedVideo || this.#current.entry.videoId === expectedVideo) &&
@@ -1308,12 +1311,24 @@
           .finally(() => {
             this.#nativeAction = null;
             window.playbackStatus?.refresh();
+            window.playbackStatus?.refreshSoon?.();
           });
         return this.#nativeAction;
       }
-      if (expectedVideo && this.#current?.entry.source === 'youtube' &&
-          this.#current.entry.videoId === expectedVideo) return this.command(action);
-      if (!expectedVideo && this.#current) {
+      // YouTube play/pause/toggle are one-way extension commands targeting the
+      // live/resumable player below. Keep #current handling only for local audio,
+      // YouTube->local crossings, canceling an unconfirmed launch, or an explicit
+      // Play that starts/resumes a retained playlist without a live YouTube player.
+      const current = this.#current;
+      const useCurrent = current && (
+        (!expectedVideo && current.entry.source === 'local') ||
+        (!expectedVideo && !native) ||
+        localNext || (!expectedVideo && action === 'next' && !actual?.video_id) ||
+        (current.awaitingOutput && (action === 'pause' || action === 'toggle') &&
+          (!expectedVideo || current.entry.videoId === expectedVideo)) ||
+        (!expectedVideo && action === 'play' && (current.contextPaused || !nativePlaying?.video_id))
+      );
+      if (useCurrent) {
         const control = () => {
           if (action === 'next') {
             this.#starting?.abort();
@@ -1322,7 +1337,7 @@
           }
           return this.#setPaused(action === 'toggle' ? !this.#pauseRequested : action === 'pause');
         };
-        return this.#current.restored ? this.#whileOwned(control) : control();
+        return current.restored ? this.#whileOwned(control) : control();
       }
       const tv = window.tvPlaybackControls;
       if (tv?.active()) return (!expectedVideo || expectedVideo === tv.snapshot().video_id) && tv.command(action);
@@ -1332,38 +1347,44 @@
         (status.resumable_player?.ended !== true && status.resumable_player));
       if (!playing?.video_id || (expectedVideo && playing.video_id !== expectedVideo)) return false;
       if (action === 'next' && !status.now_playing) return false;
-      const nativeAction = action === 'toggle' ? (playing.paused ? 'play' : 'pause') : action;
+      const untargetedToggle = action === 'toggle' && !expectedVideo;
       if ((action === 'play' && playing.paused === false && !playing.resume_unverified) ||
           (action === 'pause' && playing.paused === true)) return true;
       if (this.#nativeAction) return this.#nativeAction;
-      this.#nativeAction = this.#whileOwned(() => this.#enqueue(() => {
+      this.#nativeAction = this.#enqueue(() => {
         const current = this.nativeStatus();
-        const target = current?.now_playing || current?.resumable_player;
-        if (current?.last_known_player || target?.video_id !== playing.video_id ||
+        const target = current?.connected && (current.now_playing ||
+          (current.resumable_player?.ended !== true && current.resumable_player));
+        if (!current || current.last_known_player || !target?.video_id) return false;
+        if (!untargetedToggle && (target.video_id !== playing.video_id ||
             target.playback_id !== playing.playback_id || target.playlist_ytm_id !== playing.playlist_ytm_id ||
-            target.queue_item?.index !== playing.queue_item?.index) return false;
-        return this.#controlNative(nativeAction, current, target);
-      }))
+            target.queue_item?.index !== playing.queue_item?.index)) return false;
+        return this.#controlNative(action, current, target, expectedVideo);
+      })
         .catch(error => { console.debug('Playback command dispatch unavailable', error); return false; })
         .finally(() => {
           this.#nativeAction = null;
           window.playbackStatus?.refresh();
+          window.playbackStatus?.refreshSoon?.();
         });
       return this.#nativeAction;
     }
 
-    async #controlNative(action, status, playing) {
+    async #controlNative(action, status, playing, expectedVideo = null) {
       const videoId = playing.video_id;
       const controller = new AbortController();
       const options = {method: 'POST', signal: controller.signal};
       let url = '/now-playing/next';
       let body = {videoId};
       if (action !== 'next') {
-        const params = new URLSearchParams({action, videoId});
-        if (!status.now_playing) params.set('resume', 'true');
-        if (action === 'play' && playing.playlist_ytm_id) {
-          params.set('playlist', playing.playlist_ytm_id);
-          if (Number.isSafeInteger(playing.queue_item?.index)) params.set('queueIndex', playing.queue_item.index);
+        const params = new URLSearchParams({action});
+        if (action !== 'toggle' || expectedVideo) {
+          params.set('videoId', expectedVideo || videoId);
+          if (!status.now_playing) params.set('resume', 'true');
+          if (action === 'play' && playing.playlist_ytm_id) {
+            params.set('playlist', playing.playlist_ytm_id);
+            if (Number.isSafeInteger(playing.queue_item?.index)) params.set('queueIndex', playing.queue_item.index);
+          }
         }
         url = '/now-playing/toggle?' + params;
         body = null;

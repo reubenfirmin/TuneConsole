@@ -96,9 +96,11 @@ class Session:
     now_requested_at: float | None = None
 
     def candidate_view(self):
+        future_start = max(0, self.position, self.furthest) + 1
         return CandidateView(self.candidates, self.directions, tuple(self.tracks),
                              frozenset(self.rejected), frozenset(self.metadata_rejected), self.local_id,
-                             self.history_view().current)
+                             self.history_view().current, tuple(self.tracks[future_start:]),
+                             tuple(self.heard))
 
     def history_view(self):
         return PlaybackHistory(tuple(self.tracks), tuple(self.heard), self.position, self.furthest, self.transition)

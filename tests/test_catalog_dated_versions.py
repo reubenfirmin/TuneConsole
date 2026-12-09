@@ -32,7 +32,10 @@ def offshore_sources(store, monkeypatch, *, title=None, artist=None):
         tracks.append(store.tracks.catalog_subject(entry))
     by_video = {source['video_id']: source for source in sources}
     youtube = SimpleNamespace(get_song=lambda video: {'videoDetails': by_video[video]['details']},
-        get_song_credits=lambda browse: by_video[browse.removeprefix('MPTC')]['credits'])
+        get_song_credits=lambda browse: by_video[browse.removeprefix('MPTC')]['credits'],
+        get_watch_playlist=lambda *_, **__: {'tracks': []},
+        get_album=lambda *_: {'tracks': []},
+        get_artist=lambda *_: {})
 
     def unavailable(*_, **__):
         raise IntegrationUnavailable('musicbrainz', 'Controlled MusicBrainz HTTP 503', 100)
@@ -42,11 +45,13 @@ def offshore_sources(store, monkeypatch, *, title=None, artist=None):
 
 
 def investigate(store, tracks, clients, now=100):
+    youtube = catalog_work_grooming.YouTubeMusicAccess.for_client(
+        catalog_work_grooming.catalog_client(clients()))
     for track in tracks:
         with store.conn.atomic():
-            worker_settings.save(store.conn, catalog_grooming.WORK_STATE,
-                json.dumps({'metadata_search': True, 'cursor': track['recording_id'] - 1}))
-        assert catalog_work_grooming._run_work_one(store, now, clients=clients)
+            worker_settings.save(store.conn, catalog_grooming.CREDIT_STATE,
+                json.dumps({'cursor': track['recording_id'] - 1}))
+        catalog_work_grooming._run_credits_one(store, now, youtube)
     sweep(store, now)
 
 

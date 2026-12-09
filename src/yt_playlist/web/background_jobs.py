@@ -108,10 +108,11 @@ class BackgroundJobs:
                     return
                 playlist_id = ids[0]
         deferred = [None]
+        outcome = [None]
 
         def run():
             try:
-                ctx.store.playlists.reconcile_mirror(
+                outcome[0] = ctx.store.playlists.reconcile_mirror(
                     playlist_id, ctx.clients() or {}, defer_uncertain=True)
             except (YouTubeMusicUnavailable, IntegrationUnavailable, BridgeError) as exc:
                 deferred[0] = exc
@@ -126,7 +127,10 @@ class BackgroundJobs:
                         playlist_id, exc, delay)
             return Again(delay)
         with self._mirror_lock:
-            if source == 'dirty':
+            if outcome[0] == 'changed':
+                if playlist_id not in self._mirror_priority:
+                    self._mirror_priority.append(playlist_id)
+            elif source == 'dirty':
                 self._dirty_mirror_cursor = playlist_id
             elif source == 'scan':
                 self._mirror_cursor = playlist_id

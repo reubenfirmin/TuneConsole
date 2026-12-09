@@ -490,14 +490,21 @@ def test_failed_intent_commit_never_authorizes_transport(deletion, monkeypatch):
 
 
 def test_merge_interruption_keeps_one_owner_with_keeper_and_source_recovery(deletion, monkeypatch):
+    from yt_playlist.library.playlist_deletion import run_playlist_delete
+
     store, database, identity, source, keeper, client = deletion
+    for pid, vids in ((keeper, ["a", "b"]), (source, ["a", "b"])):
+        tids = [store.tracks.upsert_track(v, v.upper(), "Artist", None, 200) for v in vids]
+        store.playlists.set_playlist_tracks(pid, tids)
 
     def interrupted(playlist_id):
         raise SystemExit("Process died in transport")
 
     monkeypatch.setattr(client, "delete_playlist", interrupted)
+    executor.apply_result(store, {identity: client}, [keeper, source], ["a", "b"], keeper, 2)
+    action, = store.actions.get_actions()
     with pytest.raises(SystemExit):
-        executor.apply_result(store, {identity: client}, [keeper, source], ["a", "b"], keeper, 2)
+        run_playlist_delete(store, action.id, {identity: client}, 2)
     reopened = _reopen(database)
     try:
         action, = reopened.actions.get_actions()

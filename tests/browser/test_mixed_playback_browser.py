@@ -215,7 +215,8 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
             page.screenshot(path=str(Path(pytestconfig.getoption('--output')) / 'ordinary-track-playback.png'))
             dock.get_by_role('button', name='Dislike and skip').click()
             page.wait_for_function('id => window.playbackController.state()?.entry.recordingId !== id', arg=recording)
-            assert page.request.get(f'{base}/track/recording/{recording}/rating').json()['status'] == 'DISLIKE'
+            page.wait_for_function('''async id => (await (await fetch(`/track/recording/${id}/rating`)).json()).status === 'DISLIKE' ''',
+                                   arg=recording)
             assert len(page.context.pages) == 1 and not store.accounts.get_accounts()
 
 
@@ -714,6 +715,15 @@ def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, req
     assert max(alignment['offsets']) <= 2, alignment
     card = page.get_by_role('region', name='Track table')
     page.evaluate('document.fonts.ready')
+    # Local page stays inside the standard centered main container, not full viewport-minus-rail width.
+    main_box = page.locator('main.page-local-tracks').bounding_box()
+    assert main_box is not None
+    if width >= 1040:
+        expected_main = min(1088, width - 432)
+        assert abs(main_box['width'] - expected_main) <= 2, (width, main_box, expected_main)
+        assert abs((main_box['x'] + main_box['width'] / 2) - width / 2) <= 2, (width, main_box)
+    else:
+        assert main_box['width'] <= 1088 + 1, (width, main_box)
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert card.evaluate('element => element.scrollWidth <= element.clientWidth + 1')
     assert table.locator('tbody td').evaluate_all('''cells => cells.every(cell => {

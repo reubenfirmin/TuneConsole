@@ -32,10 +32,18 @@ class ModelPreparation:
             with column_group_reads(snapshot.store, 'recordings', 'catalog'):
                 prepared = self.prepare(snapshot.store, now, **options)
             recording, artist = prepared['recording'], prepared['artist']
+            check_kwargs = {'check_recording': recording is not None, 'check_artist': artist is not None}
+            expected = (self.capture_destination(snapshot.store, prepared['vectors'], **check_kwargs)
+                        if self.capture_destination is not None else None)
+            if expected is not None and self.current_destination is not None:
+                reasons = _destination_mismatch(expected, self.current_destination(prepared['vectors'], **check_kwargs))
+                if reasons:
+                    if self.record_deferred is not None:
+                        self.record_deferred(reasons)
+                    return None
             changes = snapshot.store.rec_model.prepare_training_changes(prepared['vectors'],
                 recording=recording, artist=artist)
             prepared['vector_changes'] = changes
-            check_kwargs = {'check_recording': recording is not None, 'check_artist': artist is not None}
             expected = (self.capture_destination(snapshot.store, changes, **check_kwargs)
                         if self.capture_destination is not None else None)
             installed = False

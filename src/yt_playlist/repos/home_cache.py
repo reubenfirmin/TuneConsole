@@ -20,6 +20,12 @@ class HomeCacheRepo(Repo):
         with self.conn.atomic():
             return recommendation_file_writes.reserve(self.conn, 'home_display_files', surface, chunk_key, integrity)
 
+    @finalizer
+    @synchronized
+    def discard_pending_files(self, identities):
+        with self.conn.atomic():
+            return recommendation_file_writes.discard_pending(self.conn, identities)
+
     @lookup_read
     def unchanged(self, prepared):
         """Identical bytes retain their existing head, files and evidence roots."""

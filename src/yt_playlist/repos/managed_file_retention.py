@@ -7,7 +7,7 @@ from yt_playlist.core.db_writes import atomic_write, reserved_write
 from yt_playlist.core.worker_coordinator import finalize, finalizer
 from .base import Repo, lookup_read, snapshot_read, synchronized
 from . import metadata_file_writes
-from yt_playlist.core.sqlite_lifecycle import incremental_vacuum
+from yt_playlist.core.sqlite_lifecycle import incremental_vacuum, truncate_wal_checkpoint
 from yt_playlist.core.sql import chunked, in_placeholders
 
 RELATIONS = {
@@ -58,6 +58,14 @@ class ManagedFileRetentionRepo(Repo):
     def delete_metadata_receipt(self, identity):
         with self.conn.atomic():
             return metadata_file_writes.delete_unselected(self.conn, (identity,))
+
+    @finalizer
+    @synchronized
+    def delete_metadata_receipts(self, identities):
+        if not identities:
+            return 0
+        with self.conn.atomic():
+            return metadata_file_writes.delete_unselected(self.conn, identities)
 
     @snapshot_read
     def unselected_evidence_receipts(self, *, limit=256):
@@ -170,4 +178,6 @@ class ManagedFileRetentionRepo(Repo):
     @finalizer
     @synchronized
     def reclaim_pages(self, pages=256):
-        return incremental_vacuum(self.conn, pages=pages)
+        vacuum = incremental_vacuum(self.conn, pages=pages)
+        wal = truncate_wal_checkpoint(self.conn)
+        return {**vacuum, 'wal': wal, 'pending': bool(vacuum['pending'] or wal['pending'])}

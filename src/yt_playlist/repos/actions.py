@@ -194,8 +194,9 @@ class ActionRepo(Repo):
         return self._owned_records("WHERE kind=? AND status='pending'", (kind,), order='id')
 
     @synchronized
-    def playlist_deletions(self, status):
-        return self._owned_records("WHERE kind='delete_playlist' AND status=?", (status,), order='id')
+    def playlist_deletions(self, status, include_merges=False):
+        clause = "kind IN ('delete_playlist','apply_merge')" if include_merges else "kind='delete_playlist'"
+        return self._owned_records(f"WHERE {clause} AND status=?", (status,), order='id')
 
     @synchronized
     def pending_placements(self, membership):
@@ -237,6 +238,12 @@ class ActionRepo(Repo):
         row = self.conn.execute("SELECT id FROM actions WHERE reviewed_draft_id=? AND kind='apply_merge' "
             "AND status NOT IN ('undone','cancelled') ORDER BY EXISTS (SELECT 1 FROM action_steps s "
             "WHERE s.action_id=actions.id AND s.outcome='unknown') DESC, id DESC LIMIT 1", (draft_id,)).fetchone()
+        return self.get_action(row['id']) if row else None
+
+    @synchronized
+    def latest_merge_for_signature(self, signature):
+        row = self.conn.execute("SELECT id FROM actions WHERE reviewed_draft_signature=? AND kind='apply_merge' "
+            "AND status IN ('executed','delete_pending') ORDER BY id DESC LIMIT 1", (signature,)).fetchone()
         return self.get_action(row['id']) if row else None
 
     @synchronized

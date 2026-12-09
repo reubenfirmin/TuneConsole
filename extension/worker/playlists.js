@@ -440,6 +440,28 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
         if (result.status !== 'STATUS_SUCCEEDED') {
           note(job, 'add-rejected', result.status);
           job.single = true; // A rejected item must not block unrelated recordings.
+          if (batch.length > 1) {
+            for (const item of batch) {
+              if (jobs.get(job.key) !== job) return;
+              try {
+                const singleResult = await request(job, 'browse/edit_playlist', {
+                  playlistId: job.playlist,
+                  actions: [{action: 'ACTION_ADD_VIDEO', addedVideoId: item.videoId}],
+                });
+                if (jobs.get(job.key) !== job) return;
+                if (singleResult.status === 'STATUS_SUCCEEDED') {
+                  mutated = true;
+                  job.items = job.items.filter(current => current.recordingId !== item.recordingId);
+                  await save();
+                } else {
+                  note(job, 'add-rejected', singleResult.status);
+                }
+              } catch (error) {
+                note(job, 'add-failed', error);
+                warn('Playlist membership remains pending');
+              }
+            }
+          }
           continue;
         }
         mutated = true;

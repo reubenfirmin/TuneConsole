@@ -1105,10 +1105,11 @@ class PlaylistRadio:
         self._schedule_recording_fill(s)
 
     def _recording_direction_published(self, s, slot):
-        """Checkpoint one useful stream before scheduling further reader work."""
+        """Checkpoint active or final stream publication to avoid per-slot write amplification."""
         if s is not self.session or s.stop.is_set():
             return
-        self._persist(s)
+        if slot == s.directions.active or not s.directions_pending:
+            self._persist(s)
         if slot == s.directions.active:
             self._schedule_recording_fill(s)
 

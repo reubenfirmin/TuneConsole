@@ -135,7 +135,7 @@ def test_provider_chart_compares_time_ranges_without_synthetic_providers(store, 
     rows = [dict(provider='musicbrainz', checked=2, offered=1, used=1,
                  run_checked=1, run_offered=1, run_used=1,
                  offer_pct=50., run_offer_pct=100., win_pct=100., run_win_pct=100.)]
-    monkeypatch.setattr(store.enrichment_reports, 'provider_outcomes', lambda: {
+    monkeypatch.setattr(store.enrichment_reports, 'provider_outcomes', lambda **_: {
         'providers': rows, 'wins': 1, 'run_wins': 1, 'has_prior': prior,
         'total': 4, 'run_total': 4, 'run_id': 'repeat' if active else None})
     runs = [{'id': 'earlier'}, {'id': 'repeat'}]
@@ -168,6 +168,7 @@ def test_chart_shows_every_reenrichment_run_and_latest_count(store):
     store.enrichment_queue.mark_recordings_enriched([recording], now=30.0)
     html = _client(store).get('/enrich/stats').text
     assert 'Checked at least once' in html
+    assert 'First checks · 1 track' in html
     assert 'Latest run · 1 track' in html
     assert 'enrich-first-line' in html
     assert html.count('class="enrich-series enrich-repeat-series') == 2
@@ -578,3 +579,46 @@ def test_conflict_review_is_paginated(store):
     assert "Conflict song 20" not in c.get("/enrich/conflicts").text
     second = c.get("/enrich/conflicts?page=2").text
     assert "Conflict song 20" in second and "Conflict song 00" not in second
+
+
+def test_enrich_providers_succeeds_under_readonly_http_middleware_with_empty_outcomes(file_backed_store):
+    import json
+    import time
+    from fastapi.testclient import TestClient
+    from yt_playlist.web.app import create_app
+
+    store = file_backed_store
+    first, second = _seed(store)
+    rec1 = store.tracks.catalog_subject(first)['recording_id']
+    rec2 = store.tracks.catalog_subject(second)['recording_id']
+    # Seed legacy enrichment_provider_state rows with outcomes='[]' and status in ('found', 'no_match').
+    store.conn.execute(
+        "INSERT INTO enrichment_provider_state(recording_id, provider, cycle, at, status, failures, retry_at, error, outcomes) "
+        "VALUES (?, 'musicbrainz', 0, 100.0, 'found', 0, 0.0, '', '[]'), "
+        "(?, 'lastfm', 0, 101.0, 'no_match', 0, 0.0, '', '[]')",
+        (rec1, rec2),
+    )
+    store.conn.commit()
+
+    app = create_app(store, lambda: {}, now_fn=lambda: 200.0, background_work=False)
+    with TestClient(app, base_url='http://127.0.0.1') as client:
+        response = client.get('/enrich/providers')
+        assert response.status_code == 200
+        assert 'class="enrich-provider-row"' in response.text
+        assert 'data-provider="musicbrainz"' in response.text
+        assert 'data-provider="lastfm"' in response.text
+        # Background coordinator backfill persists the missing outcomes without blocking or writing on HTTP.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            rows = dict(store.conn.execute(
+                "SELECT provider, outcomes FROM enrichment_provider_state WHERE recording_id IN (?, ?)",
+                (rec1, rec2),
+            ).fetchall())
+            if rows.get('musicbrainz') != '[]' and rows.get('lastfm') != '[]':
+                break
+            time.sleep(0.05)
+        assert json.loads(rows['musicbrainz']) == [[100.0, True, None]]
+        assert json.loads(rows['lastfm']) == [[101.0, False, None]]
+        # Subsequent poll succeeds cleanly with no remaining missing outcomes.
+        second_response = client.get('/enrich/providers')
+        assert second_response.status_code == 200

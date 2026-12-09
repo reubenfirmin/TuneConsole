@@ -183,5 +183,6 @@ def test_single_artist_can_continue_when_there_is_no_alternative(store):
     history = [tracks[0]]
     for _ in range(2):
         history.append(c.next_track(history))
-    assert c.next_track(history) is None
     assert len({t["video_id"] for t in history}) == 3
+    replay = c.next_track(history)
+    assert replay is not None and replay["video_id"] == tracks[0]["video_id"] and replay.get("_radio_replay")

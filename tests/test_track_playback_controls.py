@@ -86,14 +86,15 @@ dock.applyQueue({entry, paused:false});
   assert.equal(requests[1].options.body.get('status'),'DISLIKE');
   assert.deepEqual(commands,['next']);
   assert.equal(dock.skipping,false);
-  // An old response must not advance a song selected in the meantime.
+  // Dislike advances immediately on click and never advances a second time when the rating response settles.
   dock.skipping = false;
   dock.mixedEntry = entry;
   dock.nowPlaying.likeStatus = 'INDIFFERENT';
   const rating = dock.rate('dislike');
+  assert.deepEqual(commands,['next','next']);
   dock.mixedEntry = {...entry, recordingId:43};
   await rating;
-  assert.deepEqual(commands,['next']);
+  assert.deepEqual(commands,['next','next']);
 })().catch(error => {console.error(error);process.exitCode=1;});
 """, storage)
 
