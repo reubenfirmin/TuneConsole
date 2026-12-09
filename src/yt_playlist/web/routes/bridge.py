@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from anyio import CancelScope
 from contextlib import nullcontext
-from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.websockets import WebSocketState
 from starlette.concurrency import run_in_threadpool
@@ -82,7 +82,10 @@ def build(ctx, *, observations=None) -> APIRouter:
     lifecycle_lock = asyncio.Lock()
 
     @router.get("/bridge/status")
-    def bridge_status():
+    def bridge_status(response: Response):
+        live = getattr(ctx, 'live_events', None)
+        if live is not None:
+            response.headers['X-Live-Version'] = str(live.version('playback'))
         if getattr(ctx, 'store', None) is None:
             return Ctx.playback_commands(ctx, monotonic=time.monotonic).status()
         with sql_only_request_read(), ctx.store.read_view() as reader:
@@ -387,6 +390,7 @@ def build(ctx, *, observations=None) -> APIRouter:
                     except (TypeError, ValueError):
                         logger.warning("malformed sensor-health frame, ignoring: %r", msg)
                         continue
+                    prev_health = bridge.sensor_health
                     bridge.sensor_health = {**counts, "healthy": bool(msg.get("healthy")),
                         "recovering": bool(msg.get("recovering")), "error": str(msg.get("error") or "")[:500]}
                     if counts["ytm_tabs"] == 0:
@@ -400,6 +404,14 @@ def build(ctx, *, observations=None) -> APIRouter:
                                 for key in ("tabId", "receiverRevision", "mainVersion", "mainRevision", "mainAgeMs")},
                              "capture": _capture_diagnostics(item.get("capture"))}
                             for item in versions[:8] if isinstance(item, dict)]
+                    live = getattr(ctx, 'live_events', None)
+                    if live is not None:
+                        changed = (prev_health is None
+                                   or prev_health.get('healthy') != bridge.sensor_health['healthy']
+                                   or prev_health.get('recovering') != bridge.sensor_health['recovering']
+                                   or prev_health.get('ytm_tabs') != bridge.sensor_health['ytm_tabs'])
+                        if changed:
+                            live.notify('playback', immediate=True)
                     continue
                 if kind == "player-closed":
                     bridge.clear_players()

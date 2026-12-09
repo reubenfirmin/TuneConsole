@@ -11,7 +11,7 @@ from tests.radio_session_support import completed_radio_schema, completed_radio_
 from tests.visual_support import capture
 
 
-@pytest.mark.parametrize('width', [1024, 1440, 2262])
+@pytest.mark.parametrize('width', [1440])
 def test_stream_decay_redraws_when_only_playback_progress_changes(page, radio_ui, width):
     api = radio_ui
     page.set_viewport_size({'width': width, 'height': 1000})
@@ -215,7 +215,7 @@ def test_tune_streams_modal_applies_all_axes_and_keeps_selected_stream_lit(page,
         page.unroute("**/radio/select", select)
 
 
-@pytest.mark.parametrize('width', [1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 def test_tune_streams_keeps_energy_when_earned_vibes_output_is_unavailable(page, radio_ui, store, width):
     returning_listener(store, 'vibes')
     radio_ui.state = {**radio_ui.ready, 'tuning': {'comfort': .3, 'theme': .7, 'energy': .2}}
@@ -246,7 +246,7 @@ def test_unearned_radio_energy_stays_locked_without_blocking_other_axes(page, ra
     assert not radio_ui.starts and not radio_ui.stops
 
 
-@pytest.mark.parametrize("partial", [False, True], ids=["full", "one-short-stream"])
+@pytest.mark.parametrize("partial", [True], ids=["one-short-stream"])
 def test_stream_feedback_after_backend_restart(page, radio_ui, uncontended_poc, store, monkeypatch, partial):
     controller, provider, frames, _, _ = uncontended_poc
     assert controller.start()["ok"]

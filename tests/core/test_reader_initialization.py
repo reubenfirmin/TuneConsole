@@ -149,3 +149,71 @@ def test_interrupted_reader_setup_closes_handle_and_releases_admission(
         opened[0].execute('SELECT 1')
     with store.read_view() as reader:
         assert reader.conn.execute('SELECT count(*) FROM accounts').fetchone()[0] == 0
+
+
+def test_memory_reader_pool_reuses_snapshot_until_write_ddl_or_backup(store, monkeypatch):
+    from yt_playlist.core.db_reads import read_sql_snapshot
+
+    backups = 0
+    original_backup = store.conn.backup
+
+    def counted_backup(*args, **kwargs):
+        nonlocal backups
+        backups += 1
+        return original_backup(*args, **kwargs)
+
+    monkeypatch.setattr(store.conn, 'backup', counted_backup)
+    store.settings.set_setting('pool-probe', 'v1')
+    with store.read_view() as reader:
+        assert reader.settings.get_setting('pool-probe') == 'v1'
+    assert backups == 1
+
+    # Repeated read_view calls with no intervening writes reuse the pooled snapshot.
+    for _ in range(5):
+        with store.read_view() as reader:
+            assert reader.settings.get_setting('pool-probe') == 'v1'
+    assert backups == 1
+
+    # read_sql_snapshot also reuses a pooled reader without repeating backups.
+    with read_sql_snapshot(store) as conn:
+        assert conn.execute("SELECT value FROM settings WHERE key='pool-probe'").fetchone()[0] == 'v1'
+    assert backups == 1
+    with read_sql_snapshot(store) as conn:
+        assert conn.execute("SELECT value FROM settings WHERE key='pool-probe'").fetchone()[0] == 'v1'
+    assert backups == 1
+
+    # DML write advances epoch and refreshes the pooled reader.
+    store.settings.set_setting('pool-probe', 'v2')
+    with store.read_view() as reader:
+        assert reader.settings.get_setting('pool-probe') == 'v2'
+    assert backups == 2
+
+    # DDL (total_changes == 0) advances epoch and refreshes the pooled reader.
+    with store.conn:
+        store.conn.execute('CREATE TABLE pool_ddl_probe(id INTEGER)')
+    with store.read_view() as reader:
+        row = reader.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='pool_ddl_probe'").fetchone()
+        assert row is not None
+    assert backups == 3
+
+    # executescript DDL also advances epoch.
+    store.conn.executescript('CREATE TABLE pool_script_probe(id INTEGER);')
+    with store.read_view() as reader:
+        row = reader.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='pool_script_probe'").fetchone()
+        assert row is not None
+    assert backups == 4
+
+    # backup() into store.conn advances target._write_epoch.
+    replacement = Store(':memory:')
+    try:
+        replacement.init_schema()
+        replacement.settings.set_setting('pool-probe', 'from-backup')
+        with store._lock:
+            replacement.conn.backup(store.conn)
+        with store.read_view() as reader:
+            assert reader.settings.get_setting('pool-probe') == 'from-backup'
+        assert backups == 5
+    finally:
+        replacement.conn.close()

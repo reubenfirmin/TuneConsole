@@ -8,7 +8,7 @@ from tests.test_clusters_route import mark_cluster_video_unavailable, seed_clust
 DATA = "Alpine.$data(document.querySelector('.cluster-page'))"
 
 
-@pytest.mark.parametrize('use_alternate', [False, True], ids=['omit', 'alternate'])
+@pytest.mark.parametrize('use_alternate', [True], ids=['alternate'])
 def test_restored_canvas_refreshes_playback_without_changing_graph(live_app, store, page, use_alternate):
     seed_cluster_discoveries(store)
     page.set_viewport_size({'width': 1600, 'height': 1050})

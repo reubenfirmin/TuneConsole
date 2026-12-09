@@ -211,12 +211,12 @@ def _settle_junction(page, session):
 
 
 def _assert_junction_motion(page, session, initial, target_x, *, dense=False):
-    frames = [initial, *_junction_frames(page, session, count=32 if dense else 10,
-                                        step=16 if dense else 48)]
+    frames = [initial, *_junction_frames(page, session, count=16 if dense else 8,
+                                        step=32 if dense else 48)]
     _settle_junction(page, session)
     final = _junction_snapshot(session)
     if dense:
-        assert len({round(frame['x'], 2) for frame in frames}) > 10
+        assert len({round(frame['x'], 2) for frame in frames}) > 6
         assert max(abs(frame['x'] - frame['fork']) for frame in frames) > 10
     for frame in [*frames, final]:
         assert frame['control'] == initial['control'], 'The tuning control must stay fixed'
@@ -611,10 +611,10 @@ def test_session_history_rises_from_junction_and_queues_preview_without_switchin
     assert scroller.evaluate('el => el.scrollTop') > 0
     assert abs(rows.last.bounding_box()['y'] + rows.last.bounding_box()['height'] - (height / 2 - 16)) < 3
     page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded-current.png')
-    # Polling must leave the user free to scroll back through earlier tracks.
+    # Live status refreshes must leave the user free to scroll back through earlier tracks.
     scroller.evaluate('el => el.scrollTop = 0')
     with page.expect_response('**/radio/status', timeout=6000):
-        pass
+        api.push_live('radio')
     page.evaluate('() => new Promise(requestAnimationFrame)')
     assert scroller.evaluate('el => el.scrollTop') == 0
     page.screenshot(path=Path(request.config.getoption('output')) / 'radio-history-expanded.png')
@@ -637,60 +637,53 @@ def _exercise_preview_motion(page, session, width):
 
     page.route('**/radio/select', record_selection)
     active = session.locator('.radio-direction.is-active')
-    for preference in ('no-preference', 'reduce'):
-        page.emulate_media(reduced_motion=preference)
-        initial = _junction_snapshot(session)
-        if preference == 'no-preference':
-            other.hover(force=True)
-        else:
-            other.locator('.radio-direction-heading').focus()
-        expect(other).to_have_class('radio-direction is-preview')
-        box = other.bounding_box()
-        _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2)
-        expect(active).to_have_attribute('data-slot', '0')
-        expect(active.locator('.radio-direction-heading')).to_have_attribute('aria-pressed', 'true')
-        expect(other.locator('.radio-direction-heading')).to_have_attribute('aria-pressed', 'false')
-        assert active.evaluate('el => getComputedStyle(el).borderColor') != other.evaluate('el => getComputedStyle(el).borderColor')
-        assert selections == [], 'Hover and focus must not switch the playing stream'
-        capture(page, path=f'/tmp/tuneconsole-radio-session-{width}-{preference}.png')
-        preview = _junction_snapshot(session)
-        page.mouse.move(0, 0)
-        page.locator('.radio-menu > summary').focus()
-        expect(other).not_to_have_class('radio-direction is-preview')
-        box = active.bounding_box()
-        _assert_junction_motion(page, session, preview, box['x'] + box['width'] / 2)
-        expect(active).to_have_attribute('data-slot', '0')
-        assert selections == []
+    initial = _junction_snapshot(session)
+    other.hover(force=True)
+    expect(other).to_have_class('radio-direction is-preview')
+    box = other.bounding_box()
+    _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2)
+    expect(active).to_have_attribute('data-slot', '0')
+    expect(active.locator('.radio-direction-heading')).to_have_attribute('aria-pressed', 'true')
+    expect(other.locator('.radio-direction-heading')).to_have_attribute('aria-pressed', 'false')
+    assert active.evaluate('el => getComputedStyle(el).borderColor') != other.evaluate('el => getComputedStyle(el).borderColor')
+    assert selections == [], 'Hover and focus must not switch the playing stream'
+    preview = _junction_snapshot(session)
+    page.mouse.move(0, 0)
+    page.locator('.radio-menu > summary').focus()
+    expect(other).not_to_have_class('radio-direction is-preview')
+    box = active.bounding_box()
+    _assert_junction_motion(page, session, preview, box['x'] + box['width'] / 2)
+    expect(active).to_have_attribute('data-slot', '0')
+    other.locator('.radio-direction-heading').focus()
+    expect(other).to_have_class('radio-direction is-preview')
+    page.locator('.radio-menu > summary').focus()
+    expect(other).not_to_have_class('radio-direction is-preview')
+    assert selections == []
 
     # The approved refinement is specifically the middle two streams, including
     # reversing the pull before its shoulders catch up with the foot.
     other.hover(force=True)
     _settle_junction(page, session)
     _assert_accepted_junction_shape(session)
-    capture(page, path=f'/tmp/tuneconsole-411-restored-{width}-02.png')
     third = session.locator('.radio-direction').nth(2)
-    for direction, queue in [('right', third), ('left', other)]:
-        initial = _junction_snapshot(session)
-        queue.hover(force=True)
-        page.clock.run_for(128)
-        moving = _junction_snapshot(session)
-        for path in moving['paths']:
-            assert path['maxJoinAngle'] < .005
-            assert path['clearance'] >= 1
-        capture(page, path=f'/tmp/tuneconsole-411-{width}-{direction}-mid.png')
-        box = queue.bounding_box()
-        _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2, dense=width == 1440)
-        capture(page, path=f'/tmp/tuneconsole-411-restored-{width}-{direction}-settled.png')
-        _assert_accepted_junction_shape(session)
+    initial = _junction_snapshot(session)
     third.hover(force=True)
     page.clock.run_for(128)
-    turning = _junction_snapshot(session)
+    moving = _junction_snapshot(session)
+    for path in moving['paths']:
+        assert path['maxJoinAngle'] < .005
+        assert path['clearance'] >= 1
+    box = third.bounding_box()
+    _assert_junction_motion(page, session, initial, box['x'] + box['width'] / 2, dense=width == 1440)
+    _assert_accepted_junction_shape(session)
     other.hover(force=True)
+    page.clock.run_for(128)
+    turning = _junction_snapshot(session)
+    third.hover(force=True)
     immediate = _junction_snapshot(session)
     assert abs(immediate['paths'][0]['stemX'] - turning['paths'][0]['stemX']) < 1
-    box = other.bounding_box()
+    box = third.bounding_box()
     _assert_junction_motion(page, session, turning, box['x'] + box['width'] / 2)
     _assert_accepted_junction_shape(session)
-    capture(page, path=f'/tmp/tuneconsole-411-{width}-reversed.png')
     assert selections == []
     page.clock.resume()

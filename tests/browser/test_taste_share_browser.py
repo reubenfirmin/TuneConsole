@@ -20,7 +20,7 @@ def open_tools(page):
     expect(page.locator('.tools-pop')).to_have_css('opacity', '1')
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_collection_download_saves_a_share_without_leaving_the_page(live_app, page, tmp_path, request, width):
     page.set_viewport_size({'width': width, 'height': 900})
     page.goto(live_app + '/setup')

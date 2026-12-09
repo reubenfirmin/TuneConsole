@@ -353,8 +353,10 @@ def test_genre_controls_make_mixes_in_the_tabbed_configurator(prepared_genre_app
     assert set(page.evaluate("homeOfferedGenres()")) == after
 
 
-@pytest.mark.parametrize('draft', [[], ['classical']], ids=['shuffle', 'different-genre'])
-@pytest.mark.parametrize('refresh', ['cards', 'page'])
+@pytest.mark.parametrize('draft,refresh', [
+    ([], 'cards'),
+    (['classical'], 'page'),
+], ids=['shuffle-cards', 'different-genre-page'])
 def test_background_refresh_preserves_newer_genre_draft(prepared_genre_app, store, page, draft, refresh, output_path):
     import json
     import re

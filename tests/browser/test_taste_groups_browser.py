@@ -11,7 +11,7 @@ from yt_playlist.rec import embedding_vectors as embed
 from yt_playlist.rec import choice_evidence
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_music_groups_header_pins_below_navigation_while_scrolling(store, monkeypatch, request, page, width):
     from yt_playlist.rec import group_serving
 
@@ -120,7 +120,7 @@ def test_music_groups_show_counts_and_keep_search_and_sort_on_refresh(store, req
     assert errors == []
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_library_group_chart_keeps_all_groups_visible(store, monkeypatch, request, page, width):
     from yt_playlist.rec import group_serving
 

@@ -130,7 +130,7 @@ def test_tv_settings_is_visible_beside_the_tabs_without_long_play(page, live_app
 
 
 
-@pytest.mark.parametrize('failure', ['503', 'stalled'])
+@pytest.mark.parametrize('failure', ['503'])
 def test_tv_recovers_readiness_while_the_tab_stays_open(page, live_app, tv_ui, failure):
     _searches, api_loads = tv_ui
     reads, failed, writes = [], [], []

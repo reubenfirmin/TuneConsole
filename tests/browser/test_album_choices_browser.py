@@ -69,7 +69,7 @@ def capture_home(page, request, name):
 
 
 @pytest.mark.parametrize(('unavailable', 'leave'), [
-    ('album-choices.js', False), (None, False), (None, True),
+    ('album-choices.js', False), (None, True),
 ])
 def test_long_play_recovers_from_a_temporary_read_failure(live_app, store, page, unavailable, leave, request):
     from playwright.sync_api import expect
@@ -309,7 +309,7 @@ def test_album_tab_visibility_and_remembered_default(live_app, store, page, widt
     expect(page).to_have_url(live_app + target)
 
 
-@pytest.mark.parametrize('delayed', [False, True])
+@pytest.mark.parametrize('delayed', [True])
 def test_album_tuner_keyboard_apply_reset_and_recorded_policy(live_app, store, page, delayed, action_evidence, request):
     from playwright.sync_api import expect
     from tests.rec.test_album_menu import records

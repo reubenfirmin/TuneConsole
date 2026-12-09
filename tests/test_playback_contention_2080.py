@@ -245,10 +245,10 @@ def test_non_writer_playback_endpoints_complete_while_sqlite_writer_is_held(file
         ctx.radio.stop_workers()
         ctx.work.wait(2.0)
 
-        # Re-populate a known queued song in slot 2 so queued-song select has no playlist write.
+        # Re-populate a known queued song in active slot 1 so queued-song select has no playlist write.
         queued_key = s.tracks[1]['key']
         with ctx.radio.lock:
-            s.directions.slots[2]['tracks'][0] = dict(s.tracks[1])
+            s.directions.slots[1]['tracks'][0] = dict(s.tracks[1])
 
         entered, release = threading.Event(), threading.Event()
 
@@ -280,7 +280,7 @@ def test_non_writer_playback_endpoints_complete_while_sqlite_writer_is_held(file
             assert r_unchanged.status_code == 200 and r_unchanged.json().get('unchanged') is True
 
             r_queued = client.post('/radio/select', json={
-                'proposal_id': 'branch-2', 'menu_id': s.directions.menu_id, 'recording_key': queued_key,
+                'proposal_id': 'branch-1', 'menu_id': s.directions.menu_id, 'recording_key': queued_key,
             }, headers=headers)
             assert r_queued.status_code == 200 and r_queued.json()['ok'] is True
             assert r_queued.json()['entries'][0]['recordingKey'] == queued_key

@@ -8,6 +8,10 @@ async def drain_application(ctx, stop, worker_lifecycle, diagnostics, threads, *
     deadline = loop.time() + timeout
     remaining = lambda: max(0, deadline - loop.time())
     ctx.work.close_admission()
+    if getattr(ctx, 'live_events', None) is not None:
+        if getattr(ctx, 'bridge', None) is not None and hasattr(ctx.bridge, 'remove_listener'):
+            ctx.bridge.remove_listener(ctx.live_events.bridge_changed)
+        ctx.live_events.close()
     if getattr(ctx, 'custom_commands', None) is not None:
         await asyncio.to_thread(ctx.custom_commands.shutdown)
     await ctx.pending_restart.close()

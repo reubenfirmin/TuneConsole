@@ -44,16 +44,11 @@ def test_analytics_does_not_capture_publication_revisions_and_reuses_reader(data
     monkeypatch.setattr(database, '_make_reader', make_reader)
     assert Analytics(database).value() == 'old'
     assert Analytics(database).value() == 'old'
-    if database._db_path is not None:
-        assert len(connections) == 1
-        assert not connections[0].in_transaction
-        database.conn.close()
-        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-            connections[0].execute('SELECT 1')
-    else:
-        assert len(connections) == 2
-        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-            connections[0].execute('SELECT 1')
+    assert len(connections) == 1
+    assert not connections[0].in_transaction
+    database.conn.close()
+    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+        connections[0].execute('SELECT 1')
 
 
 def test_in_memory_private_reader_preserves_published_group_membership(store):

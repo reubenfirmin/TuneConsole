@@ -752,3 +752,45 @@ def test_first_failure_finalizes_per_test_coverage(tmp_path, monkeypatch, damage
     assert destination.read_bytes() == retained
     assert not list(tmp_path.glob('.coverage-report-*'))
     assert all(path.read_bytes() == content for path, content in originals.items())
+
+
+def test_case_timeout_arms_and_cancels_and_rejects_non_positive_values(monkeypatch):
+    import faulthandler
+    import pytest_time_limit
+
+    events = []
+    monkeypatch.setattr(faulthandler, 'dump_traceback_later',
+                        lambda seconds, repeat=False, file=None, exit=False: events.append(('arm', seconds, repeat, exit)))
+    monkeypatch.setattr(faulthandler, 'cancel_dump_traceback_later', lambda: events.append(('cancel',)))
+    plugin = pytest_time_limit.CaseTimeout(30.0)
+    gen = plugin.pytest_runtest_protocol(SimpleNamespace(nodeid='test_example.py::test_ok'), None)
+    next(gen)
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert events == [('arm', 30.0, False, True), ('cancel',)]
+
+    class FakePluginManager:
+        def __init__(self):
+            self.registered = []
+
+        def register(self, plugin, name=None):
+            self.registered.append((name, plugin))
+
+    config = SimpleNamespace(
+        getoption=lambda name: -1.0 if name == 'test_case_timeout' else None,
+        pluginmanager=FakePluginManager(),
+        add_cleanup=lambda fn: None,
+    )
+    with pytest.raises(pytest.UsageError, match='--test-case-timeout'):
+        pytest_time_limit.pytest_configure(config)
+
+    cleanups = []
+    ok_config = SimpleNamespace(
+        getoption=lambda name: 120.0 if name == 'test_case_timeout' else None,
+        pluginmanager=FakePluginManager(),
+        add_cleanup=cleanups.append,
+    )
+    pytest_time_limit.pytest_configure(ok_config)
+    assert any(name == 'test-case-timeout' and isinstance(p, pytest_time_limit.CaseTimeout)
+               for name, p in ok_config.pluginmanager.registered)
+    assert len(cleanups) == 1

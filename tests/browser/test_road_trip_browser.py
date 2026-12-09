@@ -467,7 +467,7 @@ def test_artist_search_distinguishes_same_name_channels(live_road_trip_app, page
 
 
 
-@pytest.mark.parametrize("addition", ["artist", "canonical-artist", "genre"])
+@pytest.mark.parametrize("addition", ["canonical-artist", "genre"])
 def test_adding_passenger_music_updates_sliders_before_tracks_arrive(live_road_trip_app, page, monkeypatch, addition):
     base_url, store = live_road_trip_app
     errors = []

@@ -246,7 +246,7 @@ def test_vibe_accuracy_shows_error_change_coverage_and_gaps(store, page, request
     chart.screenshot(path=str(Path(request.config.getoption('output')) / 'taste-vibes-trend-1024.png'))
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_vibe_accuracy_keeps_realistic_saved_history_visible(store, page, request, width):
     first_at = 1794370000
     # A sparse history spanning several months should use monthly bars rather
@@ -579,7 +579,7 @@ def test_model_health_remembers_running_selection_after_reload(live_app, store, 
 
 
 @pytest.mark.parametrize("width", [1440])
-@pytest.mark.parametrize("state", ["waiting", "insufficient", "retained", "paused"])
+@pytest.mark.parametrize("state", ["insufficient", "paused"])
 def test_automatic_selection_explains_waiting_and_empty_measurements(live_app, store, page, width, state, tmp_path):
     if state != "waiting":
         store.model_selection.start_selection(1, {

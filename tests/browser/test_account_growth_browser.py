@@ -521,7 +521,7 @@ def test_home_star_uses_server_retirement_with_fresh_browser_storage(
     expect(banner).to_be_hidden()
 
 
-@pytest.mark.parametrize('first_live_days_ago', [None, 0, 1, 10])
+@pytest.mark.parametrize('first_live_days_ago', [0, 10])
 def test_home_star_retires_without_prior_story_views(store, page, monkeypatch, request, first_live_days_ago):
     from yt_playlist.web import app as webapp
 

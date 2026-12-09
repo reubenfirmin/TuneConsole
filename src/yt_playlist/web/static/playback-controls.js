@@ -70,6 +70,7 @@ function tcPlay(url, {signal} = {}) {
     if (!d || !d.ok) return failed();
     window.dispatchEvent(new CustomEvent('playback-settled', {detail: {requestId, ok: true}}));
     document.getElementById('playback-error')?.remove();
+    window.playbackStatus?.refresh();
     if (d.tv_url && requestId === window.tcPlaybackRequestSequence) window.location.assign(d.tv_url);
     return true;
   }).catch(failed);

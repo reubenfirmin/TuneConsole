@@ -192,3 +192,41 @@ def test_rotation_and_saved_successors_progress_while_source_planner_is_held(que
     finally:
         release.set()
     _settled(h, position=1)
+
+
+def test_initial_launch_fills_and_publishes_between_stream_one_and_stream_two(queue_radio, monkeypatch):
+    """Launch prepares Stream 1, commits tracks 2-3, and schedules YouTube publish before Stream 2 (#2414)."""
+    h = queue_radio
+    events = []
+    prepare = h.radio.listening.prepare_direction
+    sync_queue = h.radio._sync_recording_queue
+
+    def tracked_prepare(session, slot, **kwargs):
+        if slot != session.directions.active:
+            events.append(('alt_start', slot, len(_saved(h)['entries'])))
+        result = prepare(session, slot, **kwargs)
+        if slot == session.directions.active and not any(e[0] == 'stream1_done' for e in events):
+            events.append(('stream1_done', slot, len(_saved(h)['entries'])))
+        return result
+
+    def tracked_sync(session):
+        events.append(('publish', len(_saved(h)['entries'])))
+        return sync_queue(session)
+
+    monkeypatch.setattr(h.radio.listening, 'prepare_direction', tracked_prepare)
+    monkeypatch.setattr(h.radio, '_sync_recording_queue', tracked_sync)
+
+    _start(h)
+
+    stream1_idx = next(i for i, e in enumerate(events) if e[0] == 'stream1_done')
+    alt_starts = [(i, e) for i, e in enumerate(events) if e[0] == 'alt_start']
+    assert alt_starts, events
+    first_alt_idx, first_alt = alt_starts[0]
+    assert stream1_idx < first_alt_idx, events
+    # By the time Stream 2 starts preparing, all 3 initial tracks are already saved.
+    assert first_alt[2] == 3, events
+    # YouTube publish ran with the filled queue (not starved behind all 4 streams).
+    assert any(e == ('publish', 3) for e in events), events
+    first_full_publish = next(i for i, e in enumerate(events) if e == ('publish', 3))
+    # Publish is scheduled ahead of Streams 2-4 (runs concurrently or before Stream 2).
+    assert stream1_idx < first_full_publish, events

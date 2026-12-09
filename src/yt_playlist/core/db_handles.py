@@ -118,7 +118,10 @@ class Connection(sqlite3.Connection):
             for connection in connections:
                 if isinstance(connection, Connection):
                     locks.enter_context(connection._sqlite_lock)
-            return super().backup(target, **kwargs)
+            result = super().backup(target, **kwargs)
+            if hasattr(target, '_write_epoch'):
+                target._write_epoch += 1
+            return result
 
     @_serialized
     def close(self):

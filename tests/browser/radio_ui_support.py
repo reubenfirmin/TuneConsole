@@ -32,9 +32,47 @@ def radio_ui(home_pages_only, live_app, store, page):
     page.add_init_script('''localStorage.setItem('tc-growth-notices-v1', JSON.stringify({
       seen: ['listening', 'radio', 'vibes'], later: true,
     }))''')
-    api = SimpleNamespace(state={"active": False}, starts=[], seeds=[], plays=[], playlists=[], stops=[],
-                          launches={}, launch_reads=[], controls=[],
-                          hold_seed=False, hold_playlist=False, playing=None, errors=[], tracks=tracks)
+    live_sockets = {}
+
+    def push_live(topic):
+        payload = json.dumps({'type': topic})
+        for ws, radio_on in list(live_sockets.items()):
+            if topic == 'radio' and not radio_on:
+                continue
+            try:
+                ws.send(payload)
+            except Exception:
+                live_sockets.pop(ws, None)
+
+    class _RadioApi(SimpleNamespace):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == 'state' and getattr(self, '_live_push', False):
+                push_live('radio')
+
+    api = _RadioApi(state={"active": False}, starts=[], seeds=[], plays=[], playlists=[], stops=[],
+                    launches={}, launch_reads=[], controls=[],
+                    hold_seed=False, hold_playlist=False, playing=None, errors=[], tracks=tracks,
+                    _live_push=False)
+    api.push_live = push_live
+
+    def live_ws(ws):
+        live_sockets[ws] = False
+
+        def on_msg(data):
+            try:
+                msg = json.loads(data)
+            except (TypeError, ValueError):
+                return
+            if msg.get('type') == 'subscribe' and 'radio' in msg:
+                live_sockets[ws] = bool(msg.get('radio'))
+            elif msg.get('type') == 'sync':
+                ws.send(json.dumps({'type': 'playback'}))
+                if live_sockets.get(ws):
+                    ws.send(json.dumps({'type': 'radio'}))
+
+        ws.on_message(on_msg)
+        ws.on_close(lambda code, reason: live_sockets.pop(ws, None))
 
     def entry(track):
         return {'source': 'youtube', 'videoId': track['video_id'],
@@ -137,6 +175,7 @@ def radio_ui(home_pages_only, live_app, store, page):
           <circle cx="150" cy="150" r="22" fill="white" fill-opacity=".65"/></svg>''')
 
     page.on("pageerror", lambda error: api.errors.append(str(error)))
+    page.route_web_socket("**/live/ws", live_ws)
     page.route("**/radio-art/*.svg", art)
     page.route("**/radio/seeds", lambda route: route.fulfill(json={"tracks": tracks, "menu_id": "seeds"}))
     page.route("**/radio/seed", seed)
@@ -159,5 +198,6 @@ def radio_ui(home_pages_only, live_app, store, page):
     page.set_viewport_size({"width": 1440, "height": 1000})
     page.goto(f"{live_app}/#radio")
     expect(page.locator(".radio-seed")).to_have_count(16)
+    api._live_push = True
     yield api
     assert not api.errors, api.errors

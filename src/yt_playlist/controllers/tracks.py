@@ -57,12 +57,13 @@ class Tracks:
                                      source_path=year_source, now=now)
         if deferred['first_sounds'] is not None and self.first_sounds is not None:
             self.first_sounds(deferred['first_sounds'])
-        if deferred['associate_videos'] and self.repository.has_local_sources():
+        if deferred['associate_videos']:
+            has_local = self.repository.has_local_sources()
             seen = set()
             for video_id, now in deferred['associate_videos']:
                 if video_id not in seen:
                     seen.add(video_id)
-                    self.associate_local_metadata(now, video=video_id)
+                    self.associate_local_metadata(now, video=video_id, has_local=has_local)
 
     @finalizer
     def upsert_tracks_batch(self, items):
@@ -364,10 +365,10 @@ class Tracks:
         for entry, fields in metadata:
             self.metadata_choices.select_fields(entry, fields, 'musicbrainz', now=now)
 
-    def associate_local_metadata(self, now, *, video=None):
+    def associate_local_metadata(self, now, *, video=None, has_local=None):
         # Ordinary YouTube imports need no comparison reader when there are no
         # present files to associate. Keep the full comparison off the writer.
-        if not self.repository.has_local_sources():
+        if has_local is False or (has_local is None and not self.repository.has_local_sources()):
             return None
         rows = self.repository.local_youtube_metadata_sources(video)
         local_sources = {}
@@ -490,7 +491,7 @@ class Tracks:
                      created_at=None, *, library=True, source_ref=None, preferred_key=None, credits=None,
                      year=None, year_source='year'):
         now = clock(created_at)
-        entry = self._publish_track(video_id, title, artist, album=album, duration_s=duration_s,
+        entry, has_local = self._publish_track(video_id, title, artist, album=album, duration_s=duration_s,
             available=available, video_type=video_type, artist_browse_id=artist_browse_id,
             album_browse_id=album_browse_id, thumbnail=thumbnail, created_at=now, library=library,
             source_ref=source_ref, preferred_key=preferred_key, credits=credits, year=year, year_source=year_source)
@@ -498,7 +499,7 @@ class Tracks:
             if self._write_batch is not None:
                 self._write_batch['associate_videos'].append((video_id, now))
             else:
-                self.associate_local_metadata(now, video=video_id)
+                self.associate_local_metadata(now, video=video_id, has_local=has_local)
         return entry
 
     @finalizer
@@ -521,26 +522,27 @@ class Tracks:
                 entry = self.repository.create_entry(recording, key, video_id, source_ref, title, artist)
             else:
                 entry, recording = current['id'], current['recording_id']
-        source = 'youtube' if video_id else 'source_entry'
-        if preferred != alias and (current is None or self.repository.alias_binding_exists(preferred, recording)):
-            self.keys.add_alias(preferred, recording, source)
-        self.keys.add_alias(alias, recording, source)
-        self.repository.reconcile_admission(recording, video_id, now)
-        values = dict(album=album, duration_s=duration_s, available=None if available is None else int(available),
-            video_type=video_type, artist_browse_id=artist_browse_id, album_browse_id=album_browse_id)
-        originals = dict(title=title, artist=artist, orig_title=title, orig_artist=artist)
-        inputs = self.repository.catalog_metadata_inputs(entry, [*values, *originals])
-        selected = {field: value for field, value in values.items()
-                    if value is not None and inputs['sources'][field] in (None, 'youtube', 'legacy_unknown')}
-        selected.update((field, value) for field, value in originals.items() if inputs['sources'][field] is None)
-        self.metadata_choices.select_fields(entry, selected, 'youtube', now=now)
-        self.artists.observe(entry, artist, credits, browse_id=artist_browse_id, now=now)
-        self.set_track_art(entry, thumbnail, source='youtube', now=now)
-        if library:
-            self.repository.add_library_membership(entry, now)
-        if album_browse_id or album:
-            self.albums.link(entry, album_browse_id, title=album, artist=artist)
-        self.keys.resolve_listening(recording)
+            source = 'youtube' if video_id else 'source_entry'
+            if preferred != alias and (current is None or self.repository.alias_binding_exists(preferred, recording)):
+                self.keys.add_alias(preferred, recording, source)
+            self.keys.add_alias(alias, recording, source)
+            self.repository.reconcile_admission(recording, video_id, now)
+            values = dict(album=album, duration_s=duration_s, available=None if available is None else int(available),
+                video_type=video_type, artist_browse_id=artist_browse_id, album_browse_id=album_browse_id)
+            originals = dict(title=title, artist=artist, orig_title=title, orig_artist=artist)
+            inputs = self.repository.catalog_metadata_inputs(entry, [*values, *originals])
+            selected = {field: value for field, value in values.items()
+                        if value is not None and inputs['sources'][field] in (None, 'youtube', 'legacy_unknown')}
+            selected.update((field, value) for field, value in originals.items() if inputs['sources'][field] is None)
+            self.metadata_choices.select_fields(entry, selected, 'youtube', now=now)
+            self.artists.observe(entry, artist, credits, browse_id=artist_browse_id, now=now)
+            self.set_track_art(entry, thumbnail, source='youtube', now=now)
+            if library:
+                self.repository.add_library_membership(entry, now)
+            if album_browse_id or album:
+                self.albums.link(entry, album_browse_id, title=album, artist=artist)
+            self.keys.resolve_listening(recording)
+            has_local = bool(video_id and self._write_batch is None and self.repository.has_local_sources())
         if video_id and release_year(year) is not None:
             if self._write_batch is not None:
                 self._write_batch['years'].append((entry, video_id, year, album_browse_id, year_source, now))
@@ -552,7 +554,7 @@ class Tracks:
                 self._write_batch['first_sounds'] = now
             else:
                 self.first_sounds(now)
-        return entry
+        return entry, has_local
 
     @finalizer
     def retain_youtube_year(self, entry, video, year, *, album_browse_id=None, source_path='year', now):

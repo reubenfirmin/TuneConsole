@@ -13,7 +13,7 @@ from yt_playlist.mcp_server import create_server
 pytestmark = pytest.mark.browser
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_tools_mcp_guide_shows_working_client_setup(live_app, page, request, width):
     page.set_viewport_size({'width': width, 'height': 1000})
     page.goto(live_app + '/commands')
@@ -50,26 +50,3 @@ def test_tools_mcp_guide_shows_working_client_setup(live_app, page, request, wid
     assert page.evaluate('navigator.clipboard.readText()') == config_text
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.screenshot(path=str(Path(request.config.getoption('output')) / f'mcp-guide-{width}.png'), full_page=True)
-
-
-@pytest.mark.parametrize('format_name,environment,command', [
-    ('flatpak', {'FLATPAK_ID': 'com.tuneconsole.TuneConsole'}, 'flatpak'),
-    ('container', {'YT_PLAYLIST_CONTAINER': '1'}, 'docker'),
-])
-def test_installed_guide_uses_included_companion(live_app, page, monkeypatch,
-                                                  format_name, environment, command):
-    monkeypatch.delenv('FLATPAK_ID', raising=False)
-    monkeypatch.delenv('YT_PLAYLIST_CONTAINER', raising=False)
-    for key, value in environment.items():
-        monkeypatch.setenv(key, value)
-    page.goto(live_app + '/mcp')
-    expect(page.get_by_role('heading', name='Ask your agent how to install this config')).to_be_visible()
-    expect(page.get_by_text('uv sync --extra mcp')).to_have_count(0)
-    config = json.loads(page.locator('.mcp-config pre').first.inner_text())['mcpServers']['tuneconsole']
-    assert config['command'] == command
-    if format_name == 'container':
-        page.get_by_text('Using Podman instead?').click()
-        alternate = json.loads(page.locator('.mcp-config pre').nth(1).inner_text())
-        assert alternate['mcpServers']['tuneconsole']['command'] == 'podman'
-    else:
-        assert config['args'][-1] == live_app

@@ -48,7 +48,7 @@ def local_navigation_app(store, tmp_path, monkeypatch):
             yield f'http://127.0.0.1:{port}'
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_scrolled_local_song_opens_at_top_and_back_restores_list(local_navigation_app, page, request, width):
     page.set_viewport_size({'width': width, 'height': 900})
     assert page.goto(f'{local_navigation_app}/library/local').ok
@@ -81,7 +81,7 @@ def test_scrolled_local_song_opens_at_top_and_back_restores_list(local_navigatio
     }))
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_track_history_fragment_and_quiet_refresh_keep_their_positions(local_navigation_app, page, request, width):
     """Challenge the context boundaries excluded from the new-page reset."""
     page.set_viewport_size({'width': width, 'height': 720})

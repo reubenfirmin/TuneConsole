@@ -231,7 +231,7 @@ def test_failed_album_start_and_missing_artwork_keep_playback_usable(album_app, 
     assert response.value.json()['status'] == 'unavailable'
     status['now_playing']['playlist_ytm_id'] = 'ALBUM_QUEUE'
     with page.expect_response('**/bridge/status'):
-        pass
+        page.evaluate('window.playbackStatus.refresh()')
     expect(dialog).to_be_hidden()
     expect(page.get_by_role('button', name='Show album artwork')).to_be_hidden()
     # Start a new album request, then let its exact queue arrive without artwork.
@@ -242,6 +242,7 @@ def test_failed_album_start_and_missing_artwork_keep_playback_usable(album_app, 
         page.get_by_role('button', name='Play Late Night', exact=True).click()
     assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
     status['now_playing']['playlist_ytm_id'] = 'ALBUM_QUEUE'
+    page.evaluate('window.playbackStatus.refresh()')
     expect(dialog).to_be_visible(timeout=6000)
     expect(dialog.get_by_role('img', name='Album artwork unavailable')).to_be_visible()
     assert failures and all(code == 404 for code in failures)

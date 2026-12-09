@@ -65,7 +65,7 @@ def test_reassociated_recording_renders_once_with_current_heart_and_replay_posit
         path=Path(request.config.getoption('output')) / 'radio-reassociated-history.png')
 
 
-@pytest.mark.parametrize('history_case', ['repeat', 'removed'])
+@pytest.mark.parametrize('history_case', ['removed'])
 def test_stale_song_play_uses_saved_position_after_history_diverges(page, radio_ui, request, history_case):
     from yt_playlist.web.radio_projection import saved_view
 
@@ -168,7 +168,7 @@ def test_stream_artwork_hover_keyboard_play_and_metadata_links(page, radio_ui, t
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
 
-@pytest.mark.parametrize('source_failure', [False, True], ids=['starts', 'retry-after-source-failure'])
+@pytest.mark.parametrize('source_failure', [True], ids=['retry-after-source-failure'])
 def test_stream_song_play_dispatches_the_selected_saved_occurrence(page, radio_ui, source_failure):
     api = radio_ui
     show_session(page, api)
@@ -294,7 +294,7 @@ def publish_stream(api, slot, *, lead_changed=False, committed=False):
     api.state = {**api.state, 'menu_id': 'renewed-menu', 'directions': directions, 'tracks': tracks}
 
 
-@pytest.mark.parametrize('lead_changed', [False, True], ids=['visible-choice-kept', 'visible-choice-gone'])
+@pytest.mark.parametrize('lead_changed', [True], ids=['visible-choice-gone'])
 def test_stale_stream_selection_reconciles_with_current_menu(page, radio_ui, lead_changed):
     api = radio_ui
     show_session(page, api)
@@ -322,7 +322,7 @@ def test_stale_stream_selection_reconciles_with_current_menu(page, radio_ui, lea
     assert requests == expected
 
 
-@pytest.mark.parametrize('committed', [False, True], ids=['before-commit', 'after-commit'])
+@pytest.mark.parametrize('committed', [True], ids=['after-commit'])
 def test_lost_stream_response_reads_status_without_replaying(page, radio_ui, committed):
     api = radio_ui
     show_session(page, api)

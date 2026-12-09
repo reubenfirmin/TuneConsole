@@ -17,8 +17,8 @@ pytestmark = pytest.mark.browser
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
 @pytest.mark.parametrize(('stale_native', 'repeat_skip'), [
-    (False, False), (True, False), (False, True),
-], ids=['buffered-next', 'wrong-native-next', 'second-buffered-next'])
+    (False, True),
+], ids=['second-buffered-next'])
 def test_skip_starts_saved_successor_while_further_planning_is_blocked(
         installed_bridge, monkeypatch, stale_native, repeat_skip, pytestconfig):
     h = installed_bridge

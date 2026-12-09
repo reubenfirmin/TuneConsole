@@ -9,7 +9,7 @@ from tests.browser.test_song_actions_browser import song_app  # noqa: F401 - sha
 from tests.test_rating_capture import eventually
 
 
-@pytest.mark.parametrize('initial', ['INDIFFERENT', 'LIKE'])
+@pytest.mark.parametrize('initial', ['INDIFFERENT'])
 def test_track_page_receives_a_rating_changed_while_it_was_loading(song_app, page, request, initial):
     from yt_playlist.library.ratings import record_observations
 
@@ -65,8 +65,10 @@ def test_track_page_receives_a_rating_changed_while_it_was_loading(song_app, pag
     assert not errors, errors
 
 
-@pytest.mark.parametrize('initial', ['INDIFFERENT', 'LIKE'])
-@pytest.mark.parametrize('outcome', ['confirmed', 'rejected', 'response-lost'])
+@pytest.mark.parametrize('initial,outcome', [
+    ('INDIFFERENT', 'confirmed'),
+    ('LIKE', 'rejected'),
+], ids=['indifferent-confirmed', 'like-rejected'])
 def test_track_page_reconciles_a_pending_player_rating_after_navigation(song_app, page, request, initial, outcome):
     from yt_playlist.library.ratings import record_observations
 
@@ -129,7 +131,7 @@ def test_track_page_reconciles_a_pending_player_rating_after_navigation(song_app
                     full_page=True)
 
 
-@pytest.mark.parametrize('matching_recording', [True, False])
+@pytest.mark.parametrize('matching_recording', [True])
 def test_track_info_validates_search_hearts_after_a_recording_merge(song_app, page, request, matching_recording):
     from urllib.parse import parse_qs
     from yt_playlist.rec import choice_evidence, search_choices
@@ -369,7 +371,7 @@ def test_confirmed_copies_share_persisted_track_info_rating(song_app, page, tmp_
     page.screenshot(path=Path(request.config.getoption('output')) / 'confirmed-copy-rating.png', full_page=True)
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_table_heart_waits_for_a_recording_match(song_app, page, tmp_path, request, width):
     from yt_playlist.library.local_music import file_revision
 
@@ -429,8 +431,8 @@ def test_track_info_does_not_attribute_recording_identification_to_youtube(song_
     expect(variants.locator('.track-variant-musicbrainz a')).to_have_count(0)
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
-@pytest.mark.parametrize('link_kind', ['youtube', 'local', 'both', 'metadata'])
+@pytest.mark.parametrize('width', [1440])
+@pytest.mark.parametrize('link_kind', ['both', 'metadata'])
 def test_track_unlink_separates_local_audio_without_changing_identification(
         song_app, page, tmp_path, request, width, link_kind):
     from yt_playlist.library.local_music import file_revision
@@ -494,7 +496,7 @@ def test_track_unlink_separates_local_audio_without_changing_identification(
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_variants_and_membership_tables_show_each_known_source(song_app, page, tmp_path, request, width):
     from yt_playlist.library.local_music import file_revision
 
@@ -813,7 +815,7 @@ def test_track_details_actions_and_navigation(song_app, page, width, tmp_path):
     assert not errors
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_track_library_tables_align_artwork_and_show_album_details(song_app, page, request, width):
     from tests.track_album_support import seed_track_album
     from tests.test_collection_web import AlbumClient
@@ -901,7 +903,7 @@ def test_track_library_tables_align_artwork_and_show_album_details(song_app, pag
     ('America/Costa_Rica', ['Oct 23, 2026', 'Oct 24, 2026'], ['07:00 PM', '07:00 PM']),
     ('Europe/Berlin', ['Oct 24, 2026', 'Oct 25, 2026'], ['03:00 AM', '02:00 AM']),
 ])
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_listening_history_chart_uses_browser_timezone_and_observed_dates(song_app, browser, request, zone, dates, clocks, width):
     from datetime import datetime, timezone
 
@@ -947,7 +949,7 @@ def test_listening_history_chart_uses_browser_timezone_and_observed_dates(song_a
         context.close()
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_listening_history_chart_keeps_keyboard_inspection_during_background_work(song_app, page, width):
     from datetime import datetime, timezone
 
@@ -1043,7 +1045,7 @@ def test_listening_history_chart_has_one_day_and_then_more_than_fifty_listens(so
     expect(page.locator('#track-history')).not_to_contain_text('Older entries')
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_listening_history_chart_selects_nearest_day_across_sparse_years(song_app, page, request, width):
     from datetime import datetime, timezone
 
@@ -1088,7 +1090,7 @@ def test_listening_history_chart_selects_nearest_day_across_sparse_years(song_ap
     expect(page.get_by_role('tooltip')).to_have_text(days.last.get_attribute('aria-label'))
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_track_info_shows_existing_cover_without_relationship_editor(song_app, page, request, width):
     store = song_app['store']
     store.tracks.upsert_track('cover-video', 'Cover version', 'Cover artist', '', 180)

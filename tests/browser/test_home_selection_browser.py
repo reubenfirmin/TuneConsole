@@ -21,11 +21,10 @@ def _settled_capture(page, path):
     page.screenshot(path=path, full_page=True)
 
 
-@pytest.mark.parametrize('format,area,ready', [
-    ('mixes', 'directions', '.gen-card-body[data-tracks]'),
-    ('albums', 'album-choices', '.album-choice[aria-labelledby]'),
+@pytest.mark.parametrize('format,area,ready,leave', [
+    ('mixes', 'directions', '.gen-card-body[data-tracks]', False),
+    ('albums', 'album-choices', '.album-choice[aria-labelledby]', True),
 ])
-@pytest.mark.parametrize('leave', [False, True])
 def test_home_shell_shows_skeleton_before_selected_fragment(
         store, home_pages_only, page, request, format, area, ready, leave):
     from tests.onboarding_support import publish_live_mix_inputs

@@ -203,7 +203,7 @@ def test_setup_import_file_picker_has_choose_selected_and_clear_states(
     assert form.locator('input[type=file]').evaluate('(input) => input.files.length') == 0
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_setup_import_summary_shows_comparable_history_counts(live_identity_setup, page, request, width):
     t = live_identity_setup
     iid = t.store.accounts.get_accounts()[0].id

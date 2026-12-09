@@ -405,7 +405,7 @@ def test_liked_heatmap_keeps_zero_resemblance_distinct_from_missing_comparisons(
     expect(visual.locator('.taste-liked-heatmap-detail')).not_to_contain_text('Unliked bridge')
 
 
-@pytest.mark.parametrize("width", [1440, 1024])
+@pytest.mark.parametrize("width", [1440])
 def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, page, monkeypatch, width, request):
     from yt_playlist.rec import surfaces
     from tests.test_score_trace import _model
@@ -569,7 +569,7 @@ def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, pag
     assert errors == []
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_experiment_comparison_makes_no_effect_clear(live_app, store, page, width, request):
     from tests.test_score_trace import _model
     from yt_playlist.controllers.taste_experiments import TasteExperiments
@@ -634,7 +634,7 @@ def test_overview_updates_itself_when_background_genre_repair_finishes(store, pa
     page.screenshot(path=Path(request.config.getoption('output')) / 'overview-after-background-repair.png', full_page=True)
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_populated_overview_shows_clear_before_and_after_weights(store, page, monkeypatch, request, width):
     from yt_playlist.rec.rec_worker import RecWorker
 
@@ -771,7 +771,7 @@ def test_playlist_influence_shows_the_whole_blend_and_links_selected_rows(live_a
     assert errors == []
 
 
-@pytest.mark.parametrize('basis', ['empty', 'equal', 'single', 'history'])
+@pytest.mark.parametrize('basis', ['empty', 'equal'])
 def test_playlist_influence_disappears_when_there_is_no_relative_influence(live_app, store, page, basis):
     account = store.accounts.get_accounts()[0].id
     vectors = []

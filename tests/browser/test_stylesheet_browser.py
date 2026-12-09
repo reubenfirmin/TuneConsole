@@ -83,7 +83,7 @@ def test_installed_stylesheet_delivery(page, request):
         (output / 'installed-stylesheet.json').write_text(json.dumps(report, indent=2))
 
 
-@pytest.mark.parametrize(('path', 'features'), [
+SECTION_CASCADE_PAGES = (
     ('/playlists', ('library-controls', 'generated-mixes', 'mix-feedback', 'home-discovery',
                     'library', 'library-tables', 'artwork')),
     ('/taste', ('library-controls', 'generated-mixes', 'mix-feedback', 'visualizations',
@@ -96,67 +96,69 @@ def test_installed_stylesheet_delivery(page, request):
                 'listening-analytics', 'listening-editorial')),
     ('/schema-admin', ('artwork', 'schema-admin')),
     ('/model-admin', ('artwork', 'model-admin')),
-])
-def test_page_sections_preserve_full_stylesheet_cascade(page, live_app, path, features, pytestconfig):
+)
+
+
+def test_page_sections_preserve_full_stylesheet_cascade(page, live_app, pytestconfig):
     page.route('https://**', lambda route: route.abort())
-    page.goto(live_app + path)
-    expect(page.locator('#app-page')).to_be_visible()
-    if path == '/enrich':
-        # The provider fragment loads separately. Compare the completed chart
-        # on both sides instead of measuring its arrival as a CSS difference.
-        expect(page.locator('#enrich-provider-chart .enrich-provider-legend')).to_be_visible()
-        expect(page.locator('#enrich-provider-chart.htmx-settling')).to_have_count(0)
-    elif path == '/taste':
-        expect(page.locator('.taste-overview-cards')).to_be_visible()
-    elif path == '/model-admin':
-        expect(page.locator('#mm-canvas')).to_have_attribute('data-settled', 'true')
-    # This tests section isolation in the current bundle, not historical styling.
-    reference = '\n'.join(styles(name)
-                          for name in (*SHARED, *features, *TRAILING))
-    differences = page.evaluate('''async reference => {
-      await document.fonts.ready;
-      document.getAnimations().forEach(animation => animation.pause());
-      const bundle = [...document.styleSheets].find(sheet => sheet.href?.includes('/app-styles.css'));
-      const properties = ['display', 'position', 'color', 'backgroundColor', 'fontFamily', 'fontSize',
-        'fontWeight', 'lineHeight', 'letterSpacing', 'padding', 'margin', 'gap', 'border',
-        'borderRadius', 'width', 'height', 'maxWidth', 'minWidth', 'overflow', 'gridTemplateColumns',
-        'alignItems', 'justifyContent', 'boxShadow', 'content'];
-      const elements = [...document.querySelectorAll('body, body *')]
-        .filter(el => el.getClientRects().length && !el.closest('script, style'));
-      // The maps continually write inline geometry. Compare the same DOM state
-      // on both sides, rather than comparing successive animation frames.
-      const inline = elements.map(el => el.getAttribute('style'));
-      const snapshot = () => {
-        elements.forEach((el, i) => inline[i] === null ? el.removeAttribute('style') : el.setAttribute('style', inline[i]));
-        return elements.map(el => ['', '::before', '::after'].map(pseudo => {
-        const style = getComputedStyle(el, pseudo || null);
-        return Object.fromEntries(properties.map(key => [key, style[key]]));
-        }));
-      };
-      const sheet = document.createElement('style'); sheet.textContent = reference;
-      bundle.disabled = true; document.head.append(sheet);
-      await document.fonts.ready;
-      const before = snapshot();
-      sheet.remove(); bundle.disabled = false;
-      await document.fonts.ready;
-      const after = snapshot(), differences = [];
-      const same = (key, left, right) => {
-        if (left === right) return true;
-        // Used dimensions can differ by serialization/rounding below a tenth
-        // of a CSS pixel. Keep every non-geometric property exact.
-        return ['width', 'height'].includes(key) &&
-          /^-?[0-9]+(?:[.][0-9]+)?px$/.test(left) && /^-?[0-9]+(?:[.][0-9]+)?px$/.test(right) &&
-          Math.abs(parseFloat(left) - parseFloat(right)) < .05;
-      };
-      before.forEach((styles, index) => styles.forEach((style, pseudo) => {
-        for (const key of properties) if (!same(key, style[key], after[index][pseudo][key]))
-          differences.push({element: elements[index].outerHTML.slice(0, 200),
-            pseudo, property: key, before: style[key], after: after[index][pseudo][key]});
-      }));
-      return differences;
-    }''', reference)
     output = Path(pytestconfig.getoption('output')) / 'styles'
     output.mkdir(parents=True, exist_ok=True)
-    (output / (path.strip('/') + '.json')).write_text(json.dumps(differences, indent=2))
-    page.screenshot(path=str(output / (path.strip('/') + '.png')), full_page=True)
-    assert not differences, json.dumps(differences[:30], indent=2)
+    for path, features in SECTION_CASCADE_PAGES:
+        page.goto(live_app + path)
+        expect(page.locator('#app-page')).to_be_visible()
+        if path == '/enrich':
+            # The provider fragment loads separately. Compare the completed chart
+            # on both sides instead of measuring its arrival as a CSS difference.
+            expect(page.locator('#enrich-provider-chart .enrich-provider-legend')).to_be_visible()
+            expect(page.locator('#enrich-provider-chart.htmx-settling')).to_have_count(0)
+        elif path == '/taste':
+            expect(page.locator('.taste-overview-cards')).to_be_visible()
+        elif path == '/model-admin':
+            expect(page.locator('#mm-canvas')).to_have_attribute('data-settled', 'true')
+        # This tests section isolation in the current bundle, not historical styling.
+        reference = '\n'.join(styles(name)
+                              for name in (*SHARED, *features, *TRAILING))
+        differences = page.evaluate('''async reference => {
+          await document.fonts.ready;
+          document.getAnimations().forEach(animation => animation.pause());
+          const bundle = [...document.styleSheets].find(sheet => sheet.href?.includes('/app-styles.css'));
+          const properties = ['display', 'position', 'color', 'backgroundColor', 'fontFamily', 'fontSize',
+            'fontWeight', 'lineHeight', 'letterSpacing', 'padding', 'margin', 'gap', 'border',
+            'borderRadius', 'width', 'height', 'maxWidth', 'minWidth', 'overflow', 'gridTemplateColumns',
+            'alignItems', 'justifyContent', 'boxShadow', 'content'];
+          const elements = [...document.querySelectorAll('body, body *')]
+            .filter(el => el.getClientRects().length && !el.closest('script, style'));
+          // The maps continually write inline geometry. Compare the same DOM state
+          // on both sides, rather than comparing successive animation frames.
+          const inline = elements.map(el => el.getAttribute('style'));
+          const snapshot = () => {
+            elements.forEach((el, i) => inline[i] === null ? el.removeAttribute('style') : el.setAttribute('style', inline[i]));
+            return elements.map(el => ['', '::before', '::after'].map(pseudo => {
+            const style = getComputedStyle(el, pseudo || null);
+            return Object.fromEntries(properties.map(key => [key, style[key]]));
+            }));
+          };
+          const sheet = document.createElement('style'); sheet.textContent = reference;
+          bundle.disabled = true; document.head.append(sheet);
+          await document.fonts.ready;
+          const before = snapshot();
+          sheet.remove(); bundle.disabled = false;
+          await document.fonts.ready;
+          const after = snapshot(), differences = [];
+          const same = (key, left, right) => {
+            if (left === right) return true;
+            // Used dimensions can differ by serialization/rounding below a tenth
+            // of a CSS pixel. Keep every non-geometric property exact.
+            return ['width', 'height'].includes(key) &&
+              /^-?[0-9]+(?:[.][0-9]+)?px$/.test(left) && /^-?[0-9]+(?:[.][0-9]+)?px$/.test(right) &&
+              Math.abs(parseFloat(left) - parseFloat(right)) < .05;
+          };
+          before.forEach((styles, index) => styles.forEach((style, pseudo) => {
+            for (const key of properties) if (!same(key, style[key], after[index][pseudo][key]))
+              differences.push({element: elements[index].outerHTML.slice(0, 200),
+                pseudo, property: key, before: style[key], after: after[index][pseudo][key]});
+          }));
+          return differences;
+        }''', reference)
+        (output / (path.strip('/') + '.json')).write_text(json.dumps(differences, indent=2))
+        assert not differences, (path, json.dumps(differences[:30], indent=2))

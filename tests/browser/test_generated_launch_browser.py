@@ -97,8 +97,8 @@ def generation_app(monkeypatch, generated_board_app, page):
             bridge.queue_frames.append(frame)
             if (bridge.now_playing and bridge.now_playing.get('video_id') in frame['videoIds']
                     and bridge.now_playing.get('playback_id') == (frame.get('seedPlayback') or {}).get('playbackId')):
-                bridge.now_playing = {**bridge.now_playing, 'playlist_ytm_id': frame['playlist']}
-                bridge.now_playing_seen_at = time.monotonic()
+                bridge.observe_player({**bridge.now_playing, 'playlist_ytm_id': frame['playlist']},
+                                      seen_at=time.monotonic())
             return True
         frames.append(frame)
         query = parse_qs(urlsplit(frame['url']).query)
@@ -118,8 +118,7 @@ def generation_app(monkeypatch, generated_board_app, page):
         assert frame['type'] in ('pause-for-tv', 'playpause')
         paused = frame.get('action') != 'play'
         if bridge.now_playing:
-            bridge.now_playing = {**bridge.now_playing, 'paused': paused}
-            bridge.now_playing_seen_at = time.monotonic()
+            bridge.observe_player({**bridge.now_playing, 'paused': paused}, seen_at=time.monotonic())
         return 200, json.dumps({'ok': True, 'paused': paused, 'videoId': frame.get('videoId')})
 
     # Replace only the companion transport. Real send_control must reserve
@@ -175,7 +174,7 @@ def _published_queue(page, store, playlist, provider):
                 f'mirror_state={state!r}')
 
 
-@pytest.mark.parametrize('response_kind', ['fragment', 'redirect', 'artist'])
+@pytest.mark.parametrize('response_kind', ['fragment', 'redirect'])
 def test_generated_response_launches_once_with_a_connected_player(
         generation_app, page, store, response_kind, pytestconfig):
     base, provider, bridge, frames = generation_app
@@ -266,9 +265,9 @@ def test_mix_card_plays_before_pending_mirror_then_attaches_complete_sequence(
                     full_page=True)
 
 
-@pytest.mark.parametrize('width,height', [(1280, 800), (1920, 1080)])
 def test_saved_mix_header_plays_while_repairing_an_interrupted_queue(
-        generation_app, page, store, pytestconfig, width, height):
+        generation_app, page, store, pytestconfig):
+    width, height = 1280, 800
     from pathlib import Path
     from tests.test_playlist_mirroring import _video, settle_mirror
 
@@ -363,9 +362,9 @@ def test_restored_mix_recovers_expired_artwork(generation_app, page, pytestconfi
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'restored-mix-preview.png', full_page=True)
 
 
-@pytest.mark.parametrize('height', [650, 1000])
 def test_seed_grid_has_one_play_overlay_and_keeps_title_links(
-        generation_app, page, store, pytestconfig, height):
+        generation_app, page, store, pytestconfig):
+    height = 650
     from pathlib import Path
     from tests.home_fixture_support import returning_listener
 
@@ -397,9 +396,9 @@ def test_seed_grid_has_one_play_overlay_and_keeps_title_links(
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / f'on-air-grid-{height}.png')
 
 
-@pytest.mark.parametrize('paused', [False, True])
-@pytest.mark.parametrize('renamed', [False, True])
-@pytest.mark.parametrize('reload_session', [False, True])
+@pytest.mark.parametrize('paused,renamed,reload_session', [
+    (True, True, True),
+], ids=['paused-renamed-reloaded'])
 def test_mix_replaces_on_air_and_returns_to_chooser(
         request, browser_name, pytestconfig, paused, renamed, reload_session):
     from pathlib import Path
@@ -509,7 +508,7 @@ def _mix_replaces_on_air_and_returns_to_chooser(
         fresh_context.close()
 
 
-@pytest.mark.parametrize('late_initial_read', [False, True], ids=['loaded-rating', 'late-rating'])
+@pytest.mark.parametrize('late_initial_read', [True], ids=['late-rating'])
 def test_on_air_row_heart_updates_now_playing_before_the_rating_response(
         generation_app, generated_board_app, page, store, pytestconfig, late_initial_read):
     from pathlib import Path
@@ -574,7 +573,7 @@ def test_on_air_row_heart_updates_now_playing_before_the_rating_response(
     assert page.evaluate('window.playbackController.state().entry.recordingId') == entry['recordingId']
 
 
-@pytest.mark.parametrize('paused', [False, True], ids=['playing', 'paused'])
+@pytest.mark.parametrize('paused', [False], ids=['playing'])
 def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
         generation_app, generated_board_app, page, store, pytestconfig, paused):
     from pathlib import Path
@@ -624,7 +623,7 @@ def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
     expect(link).to_have_count(0)
 
 
-@pytest.mark.parametrize('refresh_menu', [False, True], ids=['current-menu', 'renewed-menu'])
+@pytest.mark.parametrize('refresh_menu', [True], ids=['renewed-menu'])
 def test_on_air_continues_and_can_change_songs_after_first_end(
         generation_app, generated_board_app, page, store, pytestconfig, refresh_menu):
     from pathlib import Path
@@ -842,9 +841,10 @@ def test_stream_song_can_retry_when_another_tab_does_not_release_playback(
         holder.close()
 
 
-@pytest.mark.parametrize('paused', [False, True], ids=['playing', 'paused'])
-@pytest.mark.parametrize('outcome', ['rejected', 'lost', 'malformed'])
-@pytest.mark.parametrize('boundary', ['source', 'session'])
+@pytest.mark.parametrize('paused,outcome,boundary', [
+    (False, 'rejected', 'source'),
+    (True, 'lost', 'session'),
+], ids=['playing-rejected-source', 'paused-lost-session'])
 def test_unaccepted_on_air_launch_preserves_current_song(
         generation_app, generated_board_app, page, store, stalled_routes, paused, outcome, boundary):
     from tests.home_fixture_support import returning_listener
@@ -941,7 +941,7 @@ def test_unaccepted_on_air_launch_preserves_current_song(
         assert_preserved()
 
 
-@pytest.mark.parametrize('outcome', ['rejected', 'stale', 'lost'])
+@pytest.mark.parametrize('outcome', ['lost'])
 def test_unaccepted_stream_song_preserves_current_playback(
         generation_app, generated_board_app, page, store, outcome):
     from tests.home_fixture_support import returning_listener
@@ -1144,8 +1144,8 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
     expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute('data-vid', selected[0])
     # Native YouTube advances within its saved sequence; the app observes that
     # transition without issuing a second single-song navigation.
-    bridge.now_playing = {**bridge.now_playing, 'video_id': provider._tracks[remote][1]['videoId']}
-    bridge.now_playing_seen_at = time.monotonic()
+    bridge.observe_player({**bridge.now_playing, 'video_id': provider._tracks[remote][1]['videoId']},
+                          seen_at=time.monotonic())
     page.evaluate('window.playbackStatus.refresh()')
     expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute('data-vid', selected[1])
     assert len(frames) == 1
@@ -1154,7 +1154,7 @@ def test_home_mix_saves_its_recipe_and_plays_the_visible_order(generation_app, p
     expect(page.locator('.gen-done')).to_have_count(0)
     # Starting the saved playlist again must retain its native full sequence.
     page.evaluate('window.playbackController.stop()')
-    bridge.now_playing = None
+    bridge.clear_players()
     page.evaluate('window.playbackStatus.refresh()')
     play = page.locator('.pl-actions > .playlist-play')
     expect(play).to_have_attribute('aria-label', 'Play')

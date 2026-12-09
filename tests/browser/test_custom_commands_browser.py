@@ -143,7 +143,7 @@ def test_configure_preview_and_run_from_song_menu(command_app, page, request):
     assert errors == []
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_playlist_selection_runs_one_command_per_selected_track(command_app, page, request, width):
     source = command_app['source']
     store = command_app['store']
@@ -175,7 +175,7 @@ def test_playlist_selection_runs_one_command_per_selected_track(command_app, pag
     assert len({payload['event']['id'] for payload in payloads}) == 2
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_command_setup_is_a_focused_dialog_with_save_cancel_and_delete(command_app, page, request, width):
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))

@@ -88,6 +88,25 @@ class Bridge:
         self._track_end_sequence = itertools.count(1)
         self.sensor_health = None  # latest extension probe of YTM tab/content-script health
         self.source_timezone = None  # browser timezone for YouTube's local-day history shelves
+        self._listeners = []
+
+    def add_listener(self, callback) -> None:
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback) -> None:
+        with self._lock:
+            self._listeners = [cb for cb in self._listeners if cb != callback]
+
+    def _emit(self, kind: str, previous=None, current=None) -> None:
+        with self._lock:
+            listeners = tuple(self._listeners)
+        for callback in listeners:
+            try:
+                callback(kind, previous, current)
+            except Exception:
+                logger.debug("Bridge listener %r failed for %s", callback, kind, exc_info=True)
 
     @property
     def connected(self) -> bool:
@@ -103,6 +122,8 @@ class Bridge:
         copied = dict(snapshot)
         timestamp = time.monotonic() if seen_at is None else seen_at
         with self._lock:
+            previous = dict(self.now_playing) if self.now_playing is not None else None
+            prev_seen = self.now_playing_seen_at
             self.now_playing = copied
             self.now_playing_seen_at = timestamp
             self.resumable_player = dict(copied)
@@ -113,7 +134,8 @@ class Bridge:
                          or (copied.get('video_id') == self._mixed_playback[0]
                              and copied.get('playback_id') is None))):
                 self._mixed_output_observed = True
-            return copied
+        self._emit('observe', (previous, prev_seen), (copied, timestamp))
+        return copied
 
     def player_snapshot(self):
         """Return immutable copies of current player snapshots under self._lock."""
@@ -127,12 +149,15 @@ class Bridge:
 
     def expire_now_playing(self, expected_seen_at):
         """Atomically expire stale now_playing only if no newer observation arrived."""
+        expired = False
         with self._lock:
             if self.now_playing_seen_at == expected_seen_at:
                 self.now_playing = None
                 self.now_playing_seen_at = None
-                return True
-            return False
+                expired = True
+        if expired:
+            self._emit('expire')
+        return expired
 
     def touch_now_playing(self, *, seen_at=None):
         timestamp = time.monotonic() if seen_at is None else seen_at
@@ -142,13 +167,17 @@ class Bridge:
 
     def clear_players(self):
         with self._lock:
+            changed = self.now_playing is not None or self.resumable_player is not None
             self.now_playing = None
             self.now_playing_seen_at = None
             self.resumable_player = None
             self.resumable_player_seen_at = None
+        if changed:
+            self._emit('clear')
 
     def update_player_state(self, playback_id, video_id, *, paused, ended=None, seen_at=None):
         """Copy-on-write state update for matching player snapshots under self._lock."""
+        changed = False
         with self._lock:
             now = time.monotonic() if seen_at is None else seen_at
             for attr, seen_attr in (('now_playing', 'now_playing_seen_at'),
@@ -165,15 +194,23 @@ class Bridge:
                     if ended:
                         setattr(self, seen_attr, now)
                 setattr(self, attr, updated)
+                changed = True
+        if changed:
+            self._emit('state')
 
     def bye_player(self, playback_id):
+        changed = False
         with self._lock:
             if (self.now_playing or {}).get('playback_id') == playback_id:
                 self.now_playing = None
                 self.now_playing_seen_at = None
+                changed = True
             if (self.resumable_player or {}).get('playback_id') == playback_id:
                 self.resumable_player = None
                 self.resumable_player_seen_at = None
+                changed = True
+        if changed:
+            self._emit('bye')
 
     def track_ended(self, video_id: str, playback_id):
         with self._lock:
@@ -224,7 +261,9 @@ class Bridge:
             self._loop = loop
             self.source_timezone = None
             self.sensor_health = None
-            return self._conn_id
+            conn_id = self._conn_id
+        self._emit('connect')
+        return conn_id
 
     def disconnect(self, conn_id: int | None = None) -> bool:
         """Clear presence with the owned transport; report whether teardown was applied."""
@@ -251,6 +290,7 @@ class Bridge:
         for fut in pending.values():
             if not fut.done():
                 fut.set_exception(BridgeError("bridge disconnected"))
+        self._emit('disconnect')
         return True
 
     def resolve(self, req_id: int, status: int, text: str, source_timezone=None,

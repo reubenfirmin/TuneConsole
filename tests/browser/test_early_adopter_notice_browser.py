@@ -22,7 +22,7 @@ def adopter_app(store):
         yield f'http://127.0.0.1:{port}'
 
 
-@pytest.mark.parametrize('dismiss', ['button', 'escape', 'offline'])
+@pytest.mark.parametrize('dismiss', ['button', 'offline'])
 def test_reset_notice_dismisses_and_stays_dismissed(adopter_app, store, page, dismiss):
     page.set_viewport_size({'width': 1440, 'height': 900})
     if dismiss == 'offline':

@@ -44,16 +44,25 @@ def pytest_addoption(parser):
         "--test-runtime-slack", type=float, default=None, metavar="SECONDS",
         help="Allowed delay behind the runtime target line (default: 10%% of the target).",
     )
+    group.addoption(
+        "--test-case-timeout", type=float, default=0, metavar="SECONDS",
+        help="Abort with all-thread tracebacks if any single test hangs past SECONDS (0 disables).",
+    )
 
 
 def pytest_configure(config):
     seconds = config.getoption("test_time_limit")
     target = config.getoption("test_runtime_target")
     slack = config.getoption("test_runtime_slack")
+    case_timeout = config.getoption("test_case_timeout")
     for option, value in (("test-time-limit", seconds), ("test-runtime-target", target),
-                          ("test-runtime-slack", slack)):
+                          ("test-runtime-slack", slack), ("test-case-timeout", case_timeout)):
         if value is not None and (not math.isfinite(value) or value < 0):
             raise pytest.UsageError(f"--{option} must be a finite, nonnegative number")
+    if case_timeout:
+        watchdog = CaseTimeout(case_timeout)
+        config.pluginmanager.register(watchdog, "test-case-timeout")
+        config.add_cleanup(watchdog.cleanup)
     if seconds and target:
         raise pytest.UsageError("Choose --test-time-limit or --test-runtime-target")
     if slack is not None and not target:
@@ -413,3 +422,21 @@ class RuntimeTarget(SessionLimit):
     def cleanup(self):
         super().cleanup()
         # The pytest factory retains ownership through session/report teardown.
+
+
+class CaseTimeout:
+    """Abort with C-level all-thread tracebacks if a single test hangs indefinitely."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        faulthandler.dump_traceback_later(self.seconds, repeat=False, file=sys.__stderr__, exit=True)
+        try:
+            return (yield)
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+
+    def cleanup(self):
+        faulthandler.cancel_dump_traceback_later()

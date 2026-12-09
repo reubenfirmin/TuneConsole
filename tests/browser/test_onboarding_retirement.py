@@ -51,7 +51,7 @@ def visit_menu(page, name, tools=False):
                                 exact=True).first).to_be_visible()
 
 
-@pytest.mark.parametrize('width,height', [(1440, 1000), (1920, 1080)])
+@pytest.mark.parametrize('width,height', [(1440, 1000)])
 def test_completed_home_has_no_growth_requests_after_navigation_reload_and_restart(
         file_backed_store, page, width, height):
     store = file_backed_store

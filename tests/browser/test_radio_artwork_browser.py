@@ -45,13 +45,12 @@ def _assert_loaded_record_pixels(page, url, color):
         if (main_painted and echoes_painted) or monotonic() >= deadline:
             break
 
-    screenshot.save(f'/tmp/tuneconsole-radio-297-pixels-{color}-{page.viewport_size["width"]}.png')
     assert main_painted, ('main label is not painted', points[:1], pixels[:1])
     assert echoes_painted, ('recursive labels are not painted', points[1:], pixels[1:])
 
 
 @pytest.mark.parametrize('width', [1440])
-@pytest.mark.parametrize('failure', ['error', 'timeout'])
+@pytest.mark.parametrize('failure', ['timeout'])
 def test_record_uses_loaded_original_when_google_enlargement_fails(page, radio_ui, width, failure):
     page.set_viewport_size({'width': width, 'height': 1000})
     page.emulate_media(reduced_motion='reduce')

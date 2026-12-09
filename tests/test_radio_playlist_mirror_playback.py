@@ -1053,3 +1053,77 @@ def test_concurrent_create_first_mirror_waits_and_returns_linked_playlist(store)
     assert waiter_result['value'] == {'provider_id': 'PL_MIRROR_1', 'index': 0}
     assert remote.creations == 1
     assert playlist not in store.playlists._mirroring
+
+
+def test_server_side_observation_rotates_and_replenishes_on_air_without_ui_tab(store, monkeypatch):
+    """Confirmed bridge playback advances On Air forward past song 5 with zero /radio/rotate calls (#2412)."""
+    account = store.accounts.upsert_account('main', None, True)
+    for index in range(10):
+        store.tracks.upsert_track(
+            f'bg-rotate-{index:02d}', f'Background song {index}', f'Artist {index}',
+            duration_s=180, available=True,
+        )
+    remote = MirrorClient()
+    app = create_app(store, lambda: {account: remote}, background_work=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        ctx = app.state.ctx
+        radio = ctx.radio
+        bridge = ctx.bridge
+        bridge._send = lambda frame: None  # mark bridge connected without an active WS loop
+        rows = {row['video_id']: row for row in store.radio_catalog.starter_library_tracks(600)}
+        monkeypatch.setattr(
+            radio.policy, 'next_track',
+            _next_from(rows[f'bg-rotate-{index:02d}'] for index in range(1, 10)),
+        )
+        started = radio.start(recording_key=rows['bg-rotate-00']['key'])
+        assert _wait_prepared(radio)
+        _settle(client, store, started['local_id'], {account: remote})
+        s = radio.session
+        assert s.position == -1 and len(store.playlists.device_playlist(s.local_id)['entries']) == 3
+
+        # Unverified, disconnected, paused, muted, stale, wrong-account, wrong-playlist snapshots must not rotate.
+        base = dict(
+            video_id='bg-rotate-00', playback_id='a' * 32, output_ready=True, paused=False,
+            ended=False, muted=False, tab_muted=False, brand_known=True, brand_id='',
+            playlist_ytm_id='PL_MIRROR_1',
+        )
+        for bad in (
+            {**base, 'paused': True},
+            {**base, 'ended': True},
+            {**base, 'output_ready': False},
+            {**base, 'muted': True},
+            {**base, 'tab_muted': True},
+            {**base, 'brand_known': False},
+            {**base, 'brand_id': 'other-account'},
+            {**base, 'playlist_ytm_id': 'OTHER_PLAYLIST'},
+            {**base, 'video_id': 'unrelated-vid'},
+        ):
+            bridge.observe_player(bad, seen_at=time.monotonic())
+            assert not radio._observe_recording_progress(s), bad
+            assert s.position == -1
+
+        # Stale (>8s) snapshot must not rotate.
+        bridge.observe_player(base, seen_at=time.monotonic() - 10)
+        assert not radio._observe_recording_progress(s)
+        assert s.position == -1
+
+        # Disconnected bridge must not rotate.
+        bridge._send = None
+        bridge.observe_player(base, seen_at=time.monotonic())
+        assert not radio._observe_recording_progress(s)
+        bridge._send = lambda frame: None
+
+        # Advance tracks 0..5 purely from server-side bridge observations without any /radio/rotate request.
+        for pos in range(6):
+            bridge.observe_player({**base, 'video_id': f'bg-rotate-{pos:02d}'}, seen_at=time.monotonic())
+            assert radio._observe_recording_progress(s) is True
+            assert _wait_prepared(radio)
+            assert s.position == pos
+            assert len(store.playlists.device_playlist(s.local_id)['entries']) >= pos + 3
+            # Repeated observation of the same slot is a clean no-op.
+            assert radio._observe_recording_progress(s) is False
+
+        # Backward observation (earlier song in the session) does not rewind server-side position.
+        bridge.observe_player({**base, 'video_id': 'bg-rotate-01'}, seen_at=time.monotonic())
+        assert radio._observe_recording_progress(s) is False
+        assert s.position == 5

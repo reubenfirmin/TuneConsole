@@ -48,3 +48,22 @@ def test_source_setup_uses_current_interpreter(monkeypatch):
     assert Path(setup['config']['mcpServers']['tuneconsole']['command']).is_file()
     assert setup['config']['mcpServers']['tuneconsole']['args'] == [
         '-m', 'yt_playlist.mcp_server', '--url', 'http://127.0.0.1:8765']
+
+
+def test_mcp_guide_route_renders_flatpak_and_container_configs(store, monkeypatch):
+    from fastapi.testclient import TestClient
+    from yt_playlist.web.app import create_app
+
+    with TestClient(create_app(store, lambda: {}, background_work=False),
+                    base_url='http://127.0.0.1') as client:
+        monkeypatch.delenv('YT_PLAYLIST_CONTAINER', raising=False)
+        monkeypatch.setenv('FLATPAK_ID', 'com.tuneconsole.TuneConsole')
+        flatpak = client.get('/mcp').text
+        assert 'Ask your agent how to install this config' in flatpak
+        assert 'uv sync --extra mcp' not in flatpak
+        assert 'flatpak' in flatpak
+
+        monkeypatch.delenv('FLATPAK_ID', raising=False)
+        monkeypatch.setenv('YT_PLAYLIST_CONTAINER', '1')
+        container = client.get('/mcp').text
+        assert 'docker' in container and 'podman' in container and 'Using Podman instead?' in container

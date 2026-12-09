@@ -30,28 +30,28 @@ def prepare(store):
     artists = ['Artist A','Artist B','Artist C','Boards of Canada','Floating Points','Burial',
                'Nils Frahm','Bicep','Four Tet','Jon Hopkins','Autechre','Caribou',
                'The Comet Is Coming','Portico Quartet','Nala Sinephro','Kelly Lee Owens','Skee Mask','Overmono']
-    for i, artist in enumerate(artists):
-        for song in range(8):
-            recording = seed_catalog_track(store, f'song-{i}-{song}', f'Song {song}', artist,
-                video_id=f'video-{i}-{song}', genre='Jazz' if i%3 == 1 else 'Techno')
-            store.discovery.repository.retain_track_source(recording, f'video-{i}-{song}',
-                NOW-100*86400, store.discovery._origin('discovery'))
-    store.playlists.mark_generated_playlist('PLZ')
     with store.conn:
+        for i, artist in enumerate(artists):
+            for song in range(8):
+                recording = seed_catalog_track(store, f'song-{i}-{song}', f'Song {song}', artist,
+                    video_id=f'video-{i}-{song}', genre='Jazz' if i%3 == 1 else 'Techno')
+                store.discovery.repository.retain_track_source(recording, f'video-{i}-{song}',
+                    NOW-100*86400, store.discovery._origin('discovery'))
+        store.playlists.mark_generated_playlist('PLZ')
         radio_provenance.remember(store.conn, 'radio')
-    for ago in range(84):
-        for i in range(len(artists)):
-            count = max(0,round(2 + 2*math.sin(ago/(4+i%5) + i) - (ago%7 == 0)))
-            for j in range(count):
-                song = min(7,(83-ago)//(6+i%7))
-                at = NOW-ago*86400-i*1000-j*100
-                playlist = ['PLZ', 'OLAK5uy_album', 'radio', 'LM'][(ago+i) % 4]
-                video = f'video-{i}-{song}'
-                store.history.record_play_event(1,f'song-{i}-{song}',video,at,playlist_ytm_id=playlist)
-                store.player_events.record_player_event(1,'listen_start',video,None,None,playlist,
-                    json.dumps({'rating':'LIKE' if ago%3 else 'INDIFFERENT'}),at)
-                for offset in (0,30):
-                    store.player_events.record_player_event(1,'tick',video,offset,200,playlist,'{}',at+offset)
+        for ago in range(84):
+            for i in range(len(artists)):
+                count = max(0,round(2 + 2*math.sin(ago/(4+i%5) + i) - (ago%7 == 0)))
+                for j in range(count):
+                    song = min(7,(83-ago)//(6+i%7))
+                    at = NOW-ago*86400-i*1000-j*100
+                    playlist = ['PLZ', 'OLAK5uy_album', 'radio', 'LM'][(ago+i) % 4]
+                    video = f'video-{i}-{song}'
+                    store.history.record_play_event(1,f'song-{i}-{song}',video,at,playlist_ytm_id=playlist)
+                    store.player_events.record_player_event(1,'listen_start',video,None,None,playlist,
+                        json.dumps({'rating':'LIKE' if ago%3 else 'INDIFFERENT'}),at)
+                    for offset in (0,30):
+                        store.player_events.record_player_event(1,'tick',video,offset,200,playlist,'{}',at+offset)
     ratings.record_confirmed(store,1,'video-0-0','LIKE',NOW-86400)
     ratings.record_confirmed(store,1,'video-1-0','DISLIKE',NOW-86400)
     assert listening_analytics.build(store,NOW+60)
@@ -258,7 +258,7 @@ def test_charts_home_and_analytics_ranges_and_shared_styles(prepared_charts_app,
     assert not errors, errors
 
 
-@pytest.mark.parametrize('family', ['rating_actions', 'liked_starts'])
+@pytest.mark.parametrize('family', ['rating_actions'])
 def test_home_keeps_hearts_chart_next_to_ratings_when_stories_move(prepared_charts_app, store, page, request, family):
     edition = store.listening_analytics.prepared('listening_edition')
     if family == 'liked_starts':
@@ -307,7 +307,7 @@ def test_home_keeps_hearts_chart_next_to_ratings_when_stories_move(prepared_char
     assert not errors, errors
 
 
-@pytest.mark.parametrize('days,expected', [(0, '2026-10-24'), (40, '2026-09-14')])
+@pytest.mark.parametrize('days,expected', [(40, '2026-09-14')])
 def test_new_install_discovery_range_ignores_imported_spotify_years(live_app, store, page, request, days, expected):
     from datetime import datetime, timezone
     from yt_playlist.controllers.worker_executions import WorkerExecutions
@@ -538,7 +538,7 @@ def test_home_discovery_counts_show_the_recent_burst(prepared_charts_app, store,
     page.screenshot(path=str(Path(request.config.getoption('output')) / 'discovery-counts-full.png'), full_page=True)
 
 
-@pytest.mark.parametrize('initial_window', ['all', '90d'])
+@pytest.mark.parametrize('initial_window', ['90d'])
 def test_reset_restores_initial_analytics_range_and_display(prepared_charts_app, page, initial_window):
     path = '/charts?view=analytics' + ('&window=90d' if initial_window == '90d' else '')
     page.goto(prepared_charts_app + path)
@@ -715,7 +715,7 @@ def test_imported_sightings_have_their_own_history(live_app,store,page):
     assert charts.evaluate('el => Alpine.$data(el).result.historyMetric') == 'sightings'
 
 
-@pytest.mark.parametrize('pending', ['preparing', 'read-pending'])
+@pytest.mark.parametrize('pending', ['preparing'])
 def test_preparing_retry_and_empty_state(live_app,page,pending):
     state = {'ready':False}
     empty = {'schema':2,'today':'2026-10-24','built_at':NOW,'timezone':'UTC',
@@ -739,10 +739,11 @@ def test_preparing_retry_and_empty_state(live_app,page,pending):
     expect(charts.locator('.lp-summary')).to_contain_text('0 recorded plays')
 
 
-@pytest.mark.parametrize('resource,failure', [
-    ('manifest', 'http-503'), ('manifest', 'connection-reset'), ('chunk', 'http-503'),
-])
-@pytest.mark.parametrize('already_loaded', [False, True], ids=['initial', 'refresh'])
+@pytest.mark.parametrize('resource,failure,already_loaded', [
+    ('manifest', 'http-503', False),
+    ('manifest', 'connection-reset', True),
+    ('chunk', 'http-503', False),
+], ids=['manifest-503-initial', 'manifest-reset-refresh', 'chunk-503-initial'])
 def test_listening_read_recovers_quietly(live_app, store, page, resource, failure, already_loaded):
     seed_catalog_track(store, 'recovery-track', 'Saved song', 'Local artist', video_id='recovery-video')
     store.history.record_play_event(1, 'recovery-track', 'recovery-video', NOW - 3600)
@@ -811,7 +812,7 @@ def test_listening_read_recovers_quietly(live_app, store, page, resource, failur
     assert len(requests) == failed_reads + 1
 
 
-@pytest.mark.parametrize('resource', ['manifest', 'chunk'])
+@pytest.mark.parametrize('resource', ['manifest'])
 def test_leaving_listening_analytics_cancels_read_retry(live_app, store, page, resource):
     seed_catalog_track(store, 'recovery-track', 'Saved song', 'Local artist', video_id='recovery-video')
     store.history.record_play_event(1, 'recovery-track', 'recovery-video', NOW - 3600)

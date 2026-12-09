@@ -1,4 +1,5 @@
 """Own live ASGI servers until their requests and lifespan have finished."""
+import asyncio
 import threading
 import time
 
@@ -17,6 +18,10 @@ class LiveServer:
         self.server = server
         self.error = None
         self._finished = threading.Event()
+        self._started = threading.Event()
+        self._loop = None
+        self._exit_event = None
+        self._install_fast_loop(server)
         self.thread = threading.Thread(target=self._run, args=(sockets,), name='test-asgi-server')
         self.thread.start()
         try:
@@ -24,10 +29,33 @@ class LiveServer:
             while not server.started:
                 if not self.thread.is_alive() or time.monotonic() >= deadline:
                     raise RuntimeError(f'Test server did not start within {startup_timeout} seconds')
-                time.sleep(.01)
+                self._started.wait(0.005)
         except BaseException:
             self.close()
             raise
+
+    def _install_fast_loop(self, server):
+        if not hasattr(server, 'main_loop') or not hasattr(server, 'on_tick'):
+            return
+
+        async def fast_main_loop():
+            self._loop = asyncio.get_running_loop()
+            self._exit_event = asyncio.Event()
+            self._started.set()
+            counter = 0
+            should_exit = await server.on_tick(counter)
+            while not should_exit:
+                counter += 1
+                counter = counter % 864000
+                if server.should_exit:
+                    break
+                try:
+                    await asyncio.wait_for(self._exit_event.wait(), timeout=0.1)
+                except TimeoutError:
+                    pass
+                should_exit = await server.on_tick(counter)
+
+        server.main_loop = fast_main_loop
 
     def _run(self, sockets):
         try:
@@ -35,6 +63,7 @@ class LiveServer:
         except BaseException as error:
             self.error = error
         finally:
+            self._started.set()
             self._finished.set()
 
     def close(self):
@@ -42,6 +71,13 @@ class LiveServer:
         while True:
             try:
                 self.server.should_exit = True
+                loop = self._loop
+                exit_event = self._exit_event
+                if loop is not None and exit_event is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(exit_event.set)
+                    except RuntimeError:
+                        pass
                 # A first runtime interrupt can arrive during normal teardown,
                 # after pytest has popped this finalizer. Preserve the owner
                 # until run() has finished requests, lifespan and logging.

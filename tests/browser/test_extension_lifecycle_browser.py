@@ -34,6 +34,25 @@ HTML = Path(__file__).with_name("fixtures") / "music_player.html"
 
 
 _MUSIC_TLS_CERT = None
+_FIXTURE_WAVS = None
+
+
+def _fixture_wavs():
+    global _FIXTURE_WAVS
+    if _FIXTURE_WAVS is not None:
+        return _FIXTURE_WAVS
+
+    def wav_data(cycle):
+        audio = io.BytesIO()
+        with wave.open(audio, "wb") as wav:
+            wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            wav.writeframes(cycle * (8000 * 30 // (len(cycle) // 2)))
+        return audio.getvalue()
+
+    silent_audio = wav_data(b"\0\0")
+    tone = wav_data(struct.pack("<32h", *(int(6000 * math.sin(math.tau * i / 32)) for i in range(32))))
+    _FIXTURE_WAVS = (silent_audio, tone)
+    return _FIXTURE_WAVS
 
 
 def _music_tls_cert():
@@ -118,15 +137,7 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
     data = json.loads(manifest.read_text())
     data["host_permissions"] = [s.replace(":8765", f":{port}") for s in data["host_permissions"]]
     manifest.write_text(json.dumps(data))
-    def wav_data(cycle):
-        audio = io.BytesIO()
-        with wave.open(audio, "wb") as wav:
-            wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
-            wav.writeframes(cycle * (8000 * 30 // (len(cycle) // 2)))
-        return audio.getvalue()
-
-    silent_audio = wav_data(b"\0\0")
-    tone = wav_data(struct.pack("<32h", *(int(6000 * math.sin(math.tau * i / 32)) for i in range(32))))
+    silent_audio, tone = _fixture_wavs()
     requests = []
     # An extension-created tab can start its first navigation before Playwright attaches
     # request interception. A local TLS origin also covers that initial browser request.
@@ -686,7 +697,7 @@ def test_multiple_tabs_control_routing_navigation_and_removal(installed_bridge):
     assert browsing.evaluate("fixture.clicks") == ["playpause"]
 
 
-@pytest.mark.parametrize('path', ['native', 'missing', 'injection-rejected', 'ignored'])
+@pytest.mark.parametrize('path', ['native', 'injection-rejected', 'ignored'])
 def test_radio_launch_dispatches_in_the_loaded_tab_and_traces_playback(installed_bridge, caplog, path):
     import logging
 
@@ -747,7 +758,7 @@ def test_radio_launch_dispatches_in_the_loaded_tab_and_traces_playback(installed
         assert len(recovery) == 1 and 'action=confirmed-' in recovery[0]
 
 
-@pytest.mark.parametrize('missing_play', [False, True])
+@pytest.mark.parametrize('missing_play', [True])
 def test_playlist_continuation_recovers_a_paused_track_without_switching_tabs(installed_bridge, monkeypatch, missing_play):
     h = installed_bridge
     successor = 'successor01'

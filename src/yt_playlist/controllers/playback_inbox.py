@@ -21,6 +21,8 @@ class PlaybackInbox:
         self.frontend_replaying = threading.Lock()
         self.frontend_sequence = 0
         self._capture_lock = threading.RLock()
+        self._offer_files = {}
+        self._file_offers = {}
         self.wake = lambda: None
 
     def capture(self, kind, identity, body, now):
@@ -34,6 +36,12 @@ class PlaybackInbox:
         validate_capture(row)
         with self._capture_lock:
             self.file.append(row)
+            if kind == 'choice_offer':
+                record = (body.get('data') or {}).get('record')
+                if isinstance(record, dict) and record.get('id') is not None:
+                    name = self.file._record(row).name
+                    self._offer_files[record['id']] = name
+                    self._file_offers[name] = record['id']
         try:
             self.wake()
         except RuntimeError:
@@ -57,16 +65,49 @@ class PlaybackInbox:
             self.capture(kind, None, {'data': data}, now)
         return True
 
+    def _offer_row(self, identity):
+        with self._capture_lock:
+            cached = self._offer_files.get(identity)
+        if cached is not None:
+            for row in self.file.rows(kind='choice_offer', names=(cached,)):
+                offer = row['body']['data']['record']
+                if offer and offer['id'] == identity:
+                    return row
+            with self._capture_lock:
+                if self._offer_files.get(identity) == cached:
+                    self._offer_files.pop(identity, None)
+                    self._file_offers.pop(cached, None)
+        names = [name for name in self.file.names()
+                 if name[21:].split('-', 1)[0] == 'choice_offer']
+        present = set(names)
+        with self._capture_lock:
+            stale = [name for name in self._file_offers if name not in present]
+            for name in stale:
+                old_id = self._file_offers.pop(name)
+                if self._offer_files.get(old_id) == name:
+                    self._offer_files.pop(old_id, None)
+            unknown = [name for name in names if name not in self._file_offers]
+        if not unknown:
+            return None
+        found = None
+        for name in unknown:
+            for row in self.file.rows(kind='choice_offer', names=(name,)):
+                offer = row['body']['data']['record']
+                if offer and offer.get('id') is not None:
+                    with self._capture_lock:
+                        self._offer_files[offer['id']] = name
+                        self._file_offers[name] = offer['id']
+                    if offer['id'] == identity and found is None:
+                        found = row
+        return found
+
     def get(self, identity):
-        for row in self.file.rows(kind='choice_offer'):
-            offer = row['body']['data']['record']
-            if offer and offer['id'] == identity:
-                return deepcopy(offer)
+        row = self._offer_row(identity)
+        return deepcopy(row['body']['data']['record']) if row is not None else None
 
     def context(self, identity):
-        for row in self.file.rows(kind='choice_offer'):
-            if row['body']['data']['record']['id'] == identity:
-                return deepcopy(row['body']['data']['context'])
+        row = self._offer_row(identity)
+        return deepcopy(row['body']['data']['context']) if row is not None else None
 
     def artifacts(self):
         result = set()

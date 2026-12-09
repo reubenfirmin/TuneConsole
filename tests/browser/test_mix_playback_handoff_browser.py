@@ -171,8 +171,9 @@ def test_music_substitution_keeps_saved_membership_and_highlights_its_occurrence
     assert [row['videoId'] for row in provider._tracks[remote]] == selected
     assert len(provider.created) == 1
     assert sum(len(videos) for _, videos in provider.added if _ == remote) == len(selected) - 1
-    bridge.now_playing = {**bridge.now_playing, 'video_id': 'music-playback-substitute',
-        'queue_item': {'playlist': remote, 'video_id': selected[1], 'index': 1}}
+    bridge.observe_player({**bridge.now_playing, 'video_id': 'music-playback-substitute',
+        'queue_item': {'playlist': remote, 'video_id': selected[1], 'index': 1}},
+        seen_at=time.monotonic())
     page.evaluate('window.playbackStatus.refresh()')
     expect(page.locator('#playlist-track-body > tr.now-playing')).to_have_attribute('data-vid', selected[1])
     assert len(provider.created) == len(frames) == 1

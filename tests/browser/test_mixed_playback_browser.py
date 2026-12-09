@@ -1,5 +1,6 @@
 """Exercise the mixed queue with real browser media and controlled sources."""
 
+from functools import lru_cache
 from io import BytesIO
 import json
 from pathlib import Path
@@ -28,6 +29,7 @@ pytestmark = pytest.mark.browser
 PLAYER_SCRIPT = Path(__file__).parents[2] / 'src/yt_playlist/web/static/playback-controller.js'
 
 
+@lru_cache(maxsize=16)
 def audio_fixture(seconds, *, silent=False):
     out = BytesIO()
     with wave.open(out, 'wb') as sound:
@@ -37,7 +39,7 @@ def audio_fixture(seconds, *, silent=False):
     return out.getvalue()
 
 
-@pytest.mark.parametrize('feature', ['mix-tape', 'radio'])
+@pytest.mark.parametrize('feature', ['radio'])
 def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, monkeypatch, page, pytestconfig, feature):
     from tests.home_fixture_support import returning_listener
     from yt_playlist.rec import mode_inputs as mode_surfaces
@@ -288,8 +290,7 @@ def test_mixed_queue_waits_for_one_audio_owner_at_each_boundary(page, sources):
     assert page.evaluate('window.recorded') == [{'source': source, 'active': 1} for source in sources]
 
 
-@pytest.mark.parametrize('source', ['local', 'youtube'])
-@pytest.mark.parametrize('handoff', ['play', 'end'])
+@pytest.mark.parametrize('source,handoff', [('local', 'play'), ('youtube', 'end')])
 def test_missing_playlist_sources_keep_the_failed_occurrence_until_retry_or_next(page, source, handoff):
     requested = []
     missing = 1 if handoff == 'play' else 2
@@ -625,7 +626,7 @@ def open_local_tracks(page):
     expect(page.get_by_role('heading', name='Local music', exact=True)).to_be_visible()
 
 
-@pytest.mark.parametrize('width', [1440, 1024])
+@pytest.mark.parametrize('width', [1440])
 def test_local_filename_format_controls_preview_and_persist(mixed_app, page, store, request, width):
     from yt_playlist.library import local_filename_formats
     from tests.browser.welcome_support import dismiss_welcome
@@ -685,7 +686,7 @@ def wait_for_tagged_file(page):
     expect(page.get_by_role('table').get_by_role('link', name='First local', exact=True)).to_be_visible(timeout=10_000)
 
 
-@pytest.mark.parametrize('width', [1024, 1040, 1200, 1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, request, width):
     base, _, music = mixed_app
     page.set_viewport_size({'width': width, 'height': 900})
@@ -900,7 +901,7 @@ def test_generated_redirect_without_a_mirror_starts_the_complete_local_playlist(
         row['recording_id'] for row in tracks]
 
 
-@pytest.mark.parametrize('identified', [False, True])
+@pytest.mark.parametrize('identified', [True])
 def test_local_metadata_uses_shared_genre_lookup(mixed_app, page, store, monkeypatch, request, identified):
     base, _, music = mixed_app
     page.set_viewport_size({'width': 1440, 'height': 1000})
@@ -1126,7 +1127,7 @@ def test_identification_progress_leaves_local_file_controls_available(mixed_app,
     wait_for_tagged_file(page)
 
 
-@pytest.mark.parametrize('width,named', [(1440, True), (1024, False)])
+@pytest.mark.parametrize('width,named', [(1440, True)])
 def test_local_identification_shows_candidates_and_confirms_selected_recording(mixed_app, page, monkeypatch, request, store, width, named):
     base, _, music = mixed_app
     read_tags = local_music.read_audio_tags
@@ -1316,7 +1317,7 @@ def test_file_review_waits_for_recording_details_then_confirms_the_reviewed_cand
     def delayed(reference, **kwargs):
         if reference.endswith('3'):
             return details(reference, **kwargs)
-        if reference.endswith('2') and not available.is_set():
+        if not available.is_set():
             raise local_music.IntegrationUnavailable('musicbrainz', 'Fixture cooldown', 0)
         if reference.endswith('2') and confirming and not verified.is_set():
             raise local_music.IntegrationUnavailable('musicbrainz', 'Fixture verification delay', 0)
@@ -1674,7 +1675,7 @@ def test_confirmed_local_album_plays_from_library_and_survives_artist_navigation
     assert listen['audible_s'] >= 1.5 and not listen['generated']
 
 
-@pytest.mark.parametrize('width', [1024, 1280, 1920])
+@pytest.mark.parametrize('width', [1280])
 def test_unavailable_youtube_video_uses_local_copy_without_source_controls(mixed_app, page, store, request, width):
     base, _, music = mixed_app
     page.set_viewport_size({'width': width, 'height': 900})

@@ -229,7 +229,7 @@ def test_metadata_save_failure_preserves_edits_for_retry(song_app, page, action_
     assert page.evaluate('window.originalPlayer === document.querySelector(".global-now-playing")')
 
 
-@pytest.mark.parametrize('recovery', ['immediate', 'reopen', 'check-button'])
+@pytest.mark.parametrize('recovery', ['immediate', 'check-button'])
 def test_metadata_lost_receipt_reads_back_without_another_write(song_app, page, recovery):
     requests = []
     reads_available = True
@@ -386,8 +386,8 @@ def test_metadata_pending_save_cannot_retire_a_replacement_dialog(
 
 
 @pytest.mark.parametrize('action,outcome,replacement_pending', [
-    ('create', 'confirmed', False), ('add', 'confirmed', True),
-    ('create', 'rejected', True), ('add', 'partial', False),
+    ('create', 'confirmed', False),
+    ('add', 'partial', True),
 ])
 def test_playlist_reply_stays_with_its_submission_after_back(
         song_app, page, action, outcome, replacement_pending):

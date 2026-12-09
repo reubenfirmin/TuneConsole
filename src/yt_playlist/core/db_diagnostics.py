@@ -177,7 +177,10 @@ class DiagnosticCursor(HandleCursor):
             if (error is None and stage in ("execute", "executemany", "executescript")
                     and not getattr(conn, '_is_reader', False)):
                 changes = conn.total_changes
-                if changes != getattr(conn, '_last_total_changes', 0):
+                if (changes != getattr(conn, '_last_total_changes', 0)
+                        or stage == "executescript"
+                        or self._sql.lstrip().upper().startswith(
+                            ('CREATE ', 'DROP ', 'ALTER ', 'ATTACH ', 'DETACH ', 'VACUUM'))):
                     conn._last_total_changes = changes
                     conn._write_epoch = getattr(conn, '_write_epoch', 0) + 1
             # Sum only time inside SQLite, excluding Python work between fetches.

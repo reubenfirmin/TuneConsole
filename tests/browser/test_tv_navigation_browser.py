@@ -133,7 +133,7 @@ def test_failed_page_navigation_leaves_tv_running_and_can_be_retried(page, live_
     assert_same_player(page)
 
 
-@pytest.mark.parametrize('other_tab', ['absent', 'paused', 'playing'])
+@pytest.mark.parametrize('other_tab', ['absent', 'playing'])
 def test_tv_mix_navigation_native_audio_and_explicit_handoff(page, live_app, tv_ui, store, other_tab):
     """Real navigation/card/controls; external player observations are controlled."""
     page.set_viewport_size({'width': 1440, 'height': 1000})

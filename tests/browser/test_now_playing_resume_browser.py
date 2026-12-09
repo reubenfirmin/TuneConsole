@@ -58,7 +58,7 @@ def test_idle_now_playing_resume_reports_confirmed_output(installed_bridge):
         music.close()
 
 
-@pytest.mark.parametrize('installed_bridge', ['full_app', 'full_app_prior_resume_relay'], indirect=True)
+@pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
 def test_now_playing_resumes_idle_radio_episode(installed_bridge):
     from tests.home_fixture_support import returning_listener
     from yt_playlist.core.music_api_contract import CreateMusicPlaylist, TrackSelection

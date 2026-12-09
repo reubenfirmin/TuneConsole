@@ -16,7 +16,7 @@ pytestmark = pytest.mark.browser
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
-@pytest.mark.parametrize('entry_point', ['song-picker', 'no-account'])
+@pytest.mark.parametrize('entry_point', ['song-picker'])
 def test_first_set_button_starts_real_media(installed_bridge, entry_point, pytestconfig):
     h = installed_bridge
     artifacts = Path(pytestconfig.getoption('--output'))

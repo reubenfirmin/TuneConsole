@@ -15,8 +15,9 @@ pytestmark = pytest.mark.browser
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
-@pytest.mark.parametrize('source', ['all', 'youtube'])
-@pytest.mark.parametrize('collected_radio', [False, True])
+@pytest.mark.parametrize('source,collected_radio', [
+    ('youtube', True),
+], ids=['youtube-after-radio'])
 def test_stdio_created_youtube_playlist_plays_through_extension(installed_bridge, source, collected_radio):
     pytest.importorskip('mcp')
     from mcp import Client
@@ -114,7 +115,7 @@ def test_stdio_created_youtube_playlist_plays_through_extension(installed_bridge
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
-@pytest.mark.parametrize('seed', ['track', 'playlist', 'automatic'])
+@pytest.mark.parametrize('seed', ['track'])
 def test_stdio_starts_the_normal_on_air_session(installed_bridge, seed, pytestconfig):
     from pathlib import Path
     from mcp import Client

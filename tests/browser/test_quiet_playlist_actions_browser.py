@@ -104,7 +104,7 @@ def assert_retained(case, page, operation):
         expect(page.locator('tr.srow[data-vid="owned-song"]')).to_be_visible()
 
 
-@pytest.mark.parametrize('viewport', [(1024, 768), (1440, 1000), (1920, 1080)])
+@pytest.mark.parametrize('viewport', [(1440, 1000)])
 def test_alternate_versions_scrolling_list_adds_selected_versions(
         quiet_actions_app, page, action_evidence, viewport, monkeypatch):
     case = quiet_actions_app

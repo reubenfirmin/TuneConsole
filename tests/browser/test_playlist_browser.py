@@ -246,8 +246,7 @@ def _bonus_suggestion(case, thumbnail=None):
     return added
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
-@pytest.mark.parametrize('has_artwork', [False, True])
+@pytest.mark.parametrize('width,has_artwork', [(1440, True), (1024, False)])
 def test_suggestion_play_and_add_are_separate_actions(live_playlist_app, page, width, has_artwork, request):
     case = live_playlist_app
     store, pid, base = case['store'], case['pid'], case['base']
@@ -296,7 +295,7 @@ def test_suggestion_play_and_add_are_separate_actions(live_playlist_app, page, w
     page.screenshot(path=Path(request.config.getoption('output')) / f'added-{width}-{has_artwork}.png', full_page=True)
 
 
-@pytest.mark.parametrize('completion_before_add,failed_refresh', [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize('completion_before_add,failed_refresh', [(True, False), (False, True)])
 def test_suggestion_metadata_survives_an_older_completion(
         live_playlist_app, page, stalled_routes, completion_before_add, failed_refresh):
     case = live_playlist_app

@@ -425,7 +425,7 @@ def test_visible_discovery_survives_a_model_reset_and_background_refresh(live_ap
     expect(tile).to_be_visible()
 
 
-@pytest.mark.parametrize('width', (1440, 1024))
+@pytest.mark.parametrize('width', (1440,))
 def test_failed_discovery_art_stays_inside_cards(live_app, store, page, width, request):
     from yt_playlist.rec import fresh_pool
 

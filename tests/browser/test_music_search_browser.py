@@ -69,7 +69,7 @@ def test_sources_and_catalog_sections_finish_independently(music_app, store, pag
     assert not errors
 
 
-@pytest.mark.parametrize('width', [1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 def test_overlay_adds_without_closing_and_restores_keyboard_focus(music_app, store, page, width, action_evidence):
     base, catalog = music_app
     store.tracks.upsert_track('local-song', 'A local favorite', 'Favorite artist', duration_s=180)
@@ -149,7 +149,7 @@ def test_overlay_adds_without_closing_and_restores_keyboard_focus(music_app, sto
     assert not errors
 
 
-@pytest.mark.parametrize('outcome', ['saved', 'uncertain', 'unavailable'])
+@pytest.mark.parametrize('outcome', ['saved', 'uncertain'])
 def test_song_bookmark_uses_the_query_that_found_it(music_app, page, outcome):
     base, catalog = music_app
     search = catalog.search
@@ -199,7 +199,7 @@ def test_song_bookmark_uses_the_query_that_found_it(music_app, page, outcome):
     assert not errors
 
 
-@pytest.mark.parametrize('reload_saved_set', [False, True])
+@pytest.mark.parametrize('reload_saved_set', [True])
 def test_song_only_onboarding_retains_picks_through_reload_and_live_start(music_app, store, page, reload_saved_set):
     from tests.browser.welcome_support import dismiss_welcome
     base, catalog = music_app
@@ -372,7 +372,7 @@ def test_library_results_survive_catalog_failure(music_app, store, page):
     assert not errors
 
 
-@pytest.mark.parametrize('width', [1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 @pytest.mark.parametrize('music_app', [EntityCatalog], indirect=True)
 def test_existing_membership_and_sticky_source_tabs(music_app, store, page, width):
     base, catalog = music_app

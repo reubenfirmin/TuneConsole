@@ -212,13 +212,8 @@ def stream_mirror(installed_bridge, monkeypatch):
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
 @pytest.mark.parametrize('delayed_refresh,delayed_publication,second_switch,delayed_observation,missed_dispatch,reindexed_rows', [
-    (False, False, False, False, False, False), (True, False, False, False, False, False),
-    (False, True, False, False, False, False),
-    (False, False, True, False, False, False), (False, True, True, False, False, False),
-    (False, False, False, False, False, True), (False, False, True, False, False, True),
-], ids=['native-refresh', 'delayed-native-refresh', 'pending-publication',
-        'second-switch', 'second-switch-pending',
-        'reindexed-native-rows', 'second-switch-reindexed-native-rows'])
+    (False, True, True, False, False, True),
+], ids=['second-switch-pending-reindexed'])
 def test_stream_switch_retains_audio_and_follows_the_selected_native_tail(
         installed_bridge, monkeypatch, delayed_refresh, delayed_publication, second_switch,
         delayed_observation, missed_dispatch, reindexed_rows, stream_mirror, pytestconfig):

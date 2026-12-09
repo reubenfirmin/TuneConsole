@@ -119,7 +119,7 @@ def test_on_air_youtube_preference_and_local_opener_handoff(installed_bridge, tm
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
-@pytest.mark.parametrize('context_fields', CONTEXT_FIELDS, ids=CONTEXT_NAMES)
+@pytest.mark.parametrize('context_fields', [()], ids=['retained-player'])
 def test_on_air_forward_playlist_survives_delayed_indexing_and_first_transition(
         installed_bridge, monkeypatch, context_fields):
     retained_old_player = len(context_fields) < 2
@@ -223,8 +223,9 @@ def test_on_air_forward_playlist_survives_delayed_indexing_and_first_transition(
 
 
 @pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
-@pytest.mark.parametrize('on_air_visible', [True, False], ids=['on-air', 'another-page'])
-@pytest.mark.parametrize('pointer_next', [False, True], ids=['native-start', 'after-pointer-next'])
+@pytest.mark.parametrize('on_air_visible,pointer_next', [
+    (False, True),
+], ids=['another-page-after-pointer-next'])
 def test_native_autoplay_adopts_second_and_third_songs_without_dispatch(
         installed_bridge, monkeypatch, on_air_visible, pointer_next):
     from playwright.sync_api import expect

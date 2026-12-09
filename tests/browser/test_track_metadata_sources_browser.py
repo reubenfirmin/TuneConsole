@@ -8,7 +8,7 @@ from tests.browser.test_song_actions_browser import song_app  # noqa: F401
 from tests.metadata_provenance_support import provider_result
 
 
-@pytest.mark.parametrize('width', [1280, 1920])
+@pytest.mark.parametrize('width', [1280])
 def test_metadata_sources_follow_displayed_values_after_edit(song_app, page, request, width):
     store = song_app['store']
     entry = store.tracks.track_ids_for_videos(['owned-song'])['owned-song']

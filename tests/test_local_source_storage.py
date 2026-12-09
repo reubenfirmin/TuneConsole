@@ -73,7 +73,8 @@ def test_startup_restores_missing_local_albums_without_republishing_sources(stor
         "SELECT id,recording_id,local_details FROM track_sources WHERE source_type='local' ORDER BY id")] == sources
 
 
-def test_source_row_authorizes_media_from_the_explicit_local_locator(store, tmp_path):
+def test_source_row_authorizes_media_from_the_explicit_local_locator(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(LocalMusic, 'schedule_identification', lambda _: None)
     saved = snapshot(tmp_path)
     store.tracks.publish_local_music(saved, 10)
     media = 'local-file-0'
@@ -94,8 +95,9 @@ def test_source_row_authorizes_media_from_the_explicit_local_locator(store, tmp_
         # Neither a stale settings record nor the process's in-memory catalog
         # grants access once its registered source has gone away.
         store.settings.set_setting(REGISTRY_KEY, json.dumps(saved))
-        store.conn.execute('UPDATE track_sources SET local_id=? WHERE id=?', ('different-file-id', source['id']))
-        store.conn.commit()
+        with store._lock:
+            store.conn.execute('UPDATE track_sources SET local_id=? WHERE id=?', ('different-file-id', source['id']))
+            store.conn.commit()
         # Inspect the retained in-memory value without refreshing it from SQL.
         # The public snapshot property deliberately observes source changes.
         assert media in app.state.local_music._published[0]['files']

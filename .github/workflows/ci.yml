@@ -1,6 +1,6 @@
 # Tests run only on PRs. Maintainer PRs retain the final packages for deployment.
 #
-# Unit tests use eight isolated runners; browser tests use twelve. Each runs serial pytest.
+# Unit tests use eight isolated runners; browser tests use four. Each runs serial pytest.
 name: PR checks
 
 on:
@@ -32,6 +32,7 @@ jobs:
     needs: plan
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
@@ -67,7 +68,7 @@ jobs:
       - name: Run the unit / route suite
         env:
           SHARD_BASELINE: ${{ needs.plan.outputs.timing_artifact != '' && 'shard-baseline' || '.github/test-durations.json' }}
-        run: uv run pytest --test-progress=evidence/progress.jsonl --ci-suite=unit --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml
+        run: uv run pytest --test-progress=evidence/progress.jsonl --test-case-timeout=120 --ci-suite=unit --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -79,6 +80,7 @@ jobs:
     needs: plan
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     container:
       # Match the locked Playwright version; browsers and OS dependencies are preinstalled.
       image: mcr.microsoft.com/playwright/python:v1.60.0-noble
@@ -86,13 +88,13 @@ jobs:
     permissions:
       contents: read
       actions: read
-    name: browser (${{ matrix.shard }}/12)
+    name: browser (${{ matrix.shard }}/4)
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4]
     env:
-      SHARD_TOTAL: '12'
+      SHARD_TOTAL: '4'
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -111,7 +113,7 @@ jobs:
       - name: Run the live-browser suite
         env:
           SHARD_BASELINE: ${{ needs.plan.outputs.timing_artifact != '' && 'shard-baseline' || '.github/test-durations.json' }}
-        run: uv run pytest tests/browser -m browser --test-progress=evidence/progress.jsonl --ci-suite=browser --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml --tracing=retain-on-failure --output=evidence/browser-traces
+        run: uv run pytest tests/browser -m browser --test-progress=evidence/progress.jsonl --test-case-timeout=120 --ci-suite=browser --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml --tracing=retain-on-failure --output=evidence/browser-traces
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -125,7 +127,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UNIT_SHARD_TOTAL: '8'
-      BROWSER_SHARD_TOTAL: '12'
+      BROWSER_SHARD_TOTAL: '4'
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -174,7 +176,7 @@ jobs:
       actions: read
     env:
       SHARD_TOTAL: '8'
-      BROWSER_SHARD_TOTAL: '12'
+      BROWSER_SHARD_TOTAL: '4'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

@@ -24,6 +24,7 @@ class _Lane:
     requested: dict = field(default_factory=dict)
     retries: dict = field(default_factory=dict)
     running: int | None = None
+    deferred: bool = False
 
 
 class RadioDirectionJobs:
@@ -40,12 +41,14 @@ class RadioDirectionJobs:
     def _current(self, s):
         return self.work.accepting and not s.stop.is_set() and self.current(s)
 
-    def request(self, s, *, force=False, slots=None):
+    def request(self, s, *, force=False, slots=None, defer_replacements=False):
         """Coalesce an ordinary event, without cancelling useful calculations.
 
         Alternative replacements are sequential with each other. They use a
         different worker type and reader slot from the active refill, so either
-        can publish while the other is still calculating.
+        can publish while the other is still calculating. On initial launch,
+        ``defer_replacements=True`` keeps alternative slots pending until the
+        active stream publishes and the 2-track fill schedules YouTube publish.
         """
         schedule = []
         with self.lock:
@@ -57,7 +60,12 @@ class RadioDirectionJobs:
                 name = self._name(s, kind)
                 lane = self._lanes.get(name)
                 if lane is None:
-                    lane = self._lanes[name] = _Lane(s, kind)
+                    deferred = bool(defer_replacements and kind == REPLACEMENT)
+                    lane = self._lanes[name] = _Lane(s, kind, deferred=deferred)
+                    if not deferred:
+                        schedule.append((name, kind))
+                elif lane.deferred and not defer_replacements:
+                    lane.deferred = False
                     schedule.append((name, kind))
                 lane.queued[slot] = force or lane.queued.get(slot, False)
                 lane.requested.setdefault(slot, time.monotonic())
@@ -74,6 +82,23 @@ class RadioDirectionJobs:
                                    priority=BACKGROUND, parallel=True)
             except WorkClosing:
                 self.cancel(s)
+
+    def release_replacements(self, s):
+        """Schedule deferred alternative stream slots after initial queue fill."""
+        name = self._name(s, REPLACEMENT)
+        with self.lock:
+            lane = self._lanes.get(name)
+            if lane is None or not lane.deferred or not self._current(s):
+                return
+            lane.deferred = False
+            if not lane.queued:
+                self._lanes.pop(name, None)
+                return
+        try:
+            self.work.schedule(name, lambda name=name: self._turn(name),
+                               priority=BACKGROUND, parallel=True)
+        except WorkClosing:
+            self.cancel(s)
 
     def cancel(self, s):
         """Stop queued work and clear transient busy state; admitted reads unwind."""
@@ -157,6 +182,7 @@ class RadioDirectionJobs:
             more = bool(lane.queued)
             if not more:
                 self._lanes.pop(name)
+            exhausted_active = bool(lane.kind == REFILL and result is None and not more)
             pending = {queued: ('refill' if other.kind == REFILL and s.directions.slots[queued]
                                 else 'replacement')
                        for other in self._lanes.values() if other.session is s
@@ -173,6 +199,8 @@ class RadioDirectionJobs:
                 s.feedback_dirty = False
             finished_filling = was_filling and bool(
                 s.directions and not s.directions.filling and any(s.directions.slots))
+        if exhausted_active:
+            self.release_replacements(s)
         if changed or finished_filling:
             # The controller checkpoints and schedules queue work here; provider
             # acquisition and ranking must stay out of this writer callback.

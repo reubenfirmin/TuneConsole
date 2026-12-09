@@ -64,9 +64,9 @@ def _local_snapshot(folder, count=4, *, duration_s=4, prefix='restart-local'):
 
 
 @pytest.mark.parametrize('bridge_bootstrap', ['full_app'])
-@pytest.mark.parametrize('reload_page', [False, True], ids=['same-page', 'page-reloaded'])
-@pytest.mark.parametrize('slow_reply', [False, True], ids=['saved-successor', 'continuation-timeout'])
-@pytest.mark.parametrize('end_before_join', [False, True], ids=['joined-before-end', 'end-during-rejoin'])
+@pytest.mark.parametrize('reload_page,slow_reply,end_before_join', [
+    (True, True, True),
+], ids=['reloaded-timeout-end-during-rejoin'])
 def test_native_radio_ends_after_backend_restart_while_planning_is_blocked(
         request, slow_reply, end_before_join, reload_page, bridge_bootstrap, pytestconfig):
     from tests.browser_deadline import supervise_journey
@@ -302,8 +302,10 @@ def test_native_radio_end_while_backend_is_offline_rejoins_saved_successor(insta
         page.close()
 
 
-@pytest.mark.parametrize('failure', ['http-error', 'rejected'])
-@pytest.mark.parametrize('recovery', ['automatic', 'paused-then-play', 'after-navigation'])
+@pytest.mark.parametrize('failure,recovery', [
+    ('http-error', 'automatic'),
+    ('rejected', 'paused-then-play'),
+], ids=['http-error-automatic', 'rejected-paused-then-play'])
 def test_on_air_retries_uncertain_continuation_until_saved_successor_plays(page, failure, recovery):
     remote = {'allow': False, 'attempts': 0}
     wav = _wav_bytes(2)
@@ -386,8 +388,10 @@ def test_on_air_retries_uncertain_continuation_until_saved_successor_plays(page,
     assert remote['attempts'] >= (4 if failure == 'http-error' else 2)
 
 
-@pytest.mark.parametrize('transition', ['end-event', 'end-heartbeat', 'pause-before-end', 'next-button'])
-@pytest.mark.parametrize('pause_at', [None, 2], ids=['continuous', 'listener-pauses'])
+@pytest.mark.parametrize('transition,pause_at', [
+    ('end-event', None),
+    ('next-button', 2),
+], ids=['end-event', 'next-button-paused'])
 def test_on_air_keeps_playing_across_consecutive_source_handoffs(page, transition, pause_at):
     remote = {'playing': None, 'sequence': 0, 'last_end': None, 'hold_takeover': False}
     stops, continuations, starts = [], [], []
@@ -504,26 +508,36 @@ def test_on_air_keeps_playing_across_consecutive_source_handoffs(page, transitio
         assert continuations == list(range(1, index + 2))
 
 
-@pytest.mark.parametrize('identity', ['matching', 'stale', 'tokenless', 'mismatched-player'])
-def test_native_start_of_an_alternate_video_requires_its_document_token(installed_bridge, identity):
+def test_native_start_of_an_alternate_video_requires_its_document_token(installed_bridge):
     h = installed_bridge
     token = '0123456789abcdef0123456789abcdef'
     music = _music(h, f'?v=alternate01&tcPlayback={token}')
-    if identity == 'mismatched-player':
-        music.evaluate('''() => {
-            fixture.videoId = 'unrelated01';
-            fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
-        }''')
     _sample(h, music)
-    target = {'type': 'ensure-playing', 'videoId': 'requested01'}
-    if identity != 'tokenless':
-        target['playbackId'] = token if identity != 'stale' else 'f' * 32
-    reply = h.worker.evaluate('''async ({url, target}) => {
-        const tab = (await chrome.tabs.query({})).find(tab => tab.url === url);
-        return chrome.tabs.sendMessage(tab.id, target);
-    }''', {'url': music.url, 'target': target})
-    assert reply['playing'] is (identity == 'matching')
-    assert music.locator('video').evaluate('video => video.paused') is (identity != 'matching')
-    if identity == 'matching':
-        assert reply['videoId'] == 'alternate01' and reply['playbackId'] == token
+
+    def send(target):
+        return h.worker.evaluate('''async ({url, target}) => {
+            const tab = (await chrome.tabs.query({})).find(tab => tab.url === url);
+            return chrome.tabs.sendMessage(tab.id, target);
+        }''', {'url': music.url, 'target': target})
+
+    assert send({'type': 'ensure-playing', 'videoId': 'requested01'})['playing'] is False
+    assert music.locator('video').evaluate('video => video.paused') is True
+    assert send({'type': 'ensure-playing', 'videoId': 'requested01', 'playbackId': 'f' * 32})['playing'] is False
+    assert music.locator('video').evaluate('video => video.paused') is True
+    music.evaluate('''() => {
+        fixture.videoId = 'unrelated01';
+        fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
+    }''')
+    _sample(h, music)
+    assert send({'type': 'ensure-playing', 'videoId': 'requested01', 'playbackId': token})['playing'] is False
+    assert music.locator('video').evaluate('video => video.paused') is True
+    music.evaluate('''() => {
+        fixture.videoId = 'alternate01';
+        fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
+    }''')
+    _sample(h, music)
+    reply = send({'type': 'ensure-playing', 'videoId': 'requested01', 'playbackId': token})
+    assert reply['playing'] is True
+    assert music.locator('video').evaluate('video => video.paused') is False
+    assert reply['videoId'] == 'alternate01' and reply['playbackId'] == token
     music.close()

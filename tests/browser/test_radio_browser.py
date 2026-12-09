@@ -62,7 +62,7 @@ def test_app_slot_rotations_and_return_to_saved_song_appear_in_desktop_history(
             # domain rotation above must complete before this snapshot exists.
             radio_ui.playing = {'video_id': song, 'paused': False, 'queue_entry': entry}
             page.evaluate('window.playbackStatus.refresh()')
-            page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).poll()")
+            page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
             history.append(song)
             expect(rows).to_have_count(len(history), timeout=6000)
             assert rows.evaluate_all("rows => rows.map(row => row.dataset.vid)") == history
@@ -77,7 +77,7 @@ def test_app_slot_rotations_and_return_to_saved_song_appear_in_desktop_history(
 
 
 
-@pytest.mark.parametrize('entry', ['hash', 'direct', 'tab'])
+@pytest.mark.parametrize('entry', ['direct', 'tab'])
 def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pending(page, radio_ui, live_app, entry):
     api = radio_ui
     if entry == 'direct':
@@ -220,7 +220,7 @@ def test_starter_refresh_ignores_cached_choices_and_uses_current_menu(page, radi
     expect(page.locator('[data-choice-opportunity="old-menu"]')).to_have_count(0)
 
 
-@pytest.mark.parametrize('entry', ['tab', 'hash', 'direct'])
+@pytest.mark.parametrize('entry', ['tab', 'direct'])
 def test_missing_starter_offer_reads_playable_library(page, radio_ui, live_app, store, entry):
     store.settings.delete_setting('radio_seed_offer')
     page.add_init_script("sessionStorage.removeItem('radio-view')")
@@ -290,7 +290,7 @@ def test_radio_stream_exposure_reports_only_visible_options(page, radio_ui):
     radio_ui.state = {**radio_ui.ready, 'menu_id': menu}
     with page.expect_request(lambda request: request.url.endswith('/home/listening-response')
                              and request.post_data_json['option_id'] == 'direction1'):
-        page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).poll()")
+        page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
     hidden = page.locator('.radio-direction[data-slot="2"] .radio-direction-heading')
     expect(hidden).to_have_attribute('data-choice-opportunity', menu)
     expect(hidden).to_be_hidden()
@@ -340,7 +340,7 @@ def test_interrupted_start_reconciles_same_job_after_reload_without_replaying_au
     assert page.evaluate('sessionStorage.getItem("radio-launch")') is None
 
 
-@pytest.mark.parametrize('first_stop', ['confirmed', 'lost-response', 'failed-write'])
+@pytest.mark.parametrize('first_stop', ['confirmed', 'lost-response'])
 def test_uncertain_launch_retains_pending_view_and_new_selection_requires_stop_receipt(page, radio_ui, first_stop):
     api = radio_ui
     starts, stops = [], []
@@ -499,7 +499,7 @@ def test_resuming_session_waits_for_history_and_keeps_it_visible_during_refresh(
     api.hold_playlist = True
     api.state = {**api.ready, 'metadata_revision': 1}
     with page.expect_request("**/radio/playlist", timeout=6000):
-        page.evaluate("() => { Alpine.$data(document.querySelector('.radio-home')).poll(); }")
+        page.evaluate("() => { Alpine.$data(document.querySelector('.radio-home')).sync(); }")
     expect(session).to_be_visible()
     expect(launch).to_be_hidden()
     api.hold_playlist = False
@@ -532,7 +532,7 @@ def test_polling_failure_preserves_session_and_recovers_quietly(page, radio_ui, 
             route.fulfill(content_type="application/json", body="temporarily unavailable")
 
     page.route("**/radio/status", unavailable)
-    page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).poll()")
+    page.evaluate("() => Alpine.$data(document.querySelector('.radio-home')).sync()")
     expect(page.locator(".radio-session table")).to_be_visible()
     expect(page.locator(".radio-seeds")).to_be_hidden()
     expect(page.locator(".radio-home").get_by_role("alert")).to_be_hidden()

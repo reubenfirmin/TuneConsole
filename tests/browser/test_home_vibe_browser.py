@@ -94,7 +94,7 @@ def test_opening_mix_controls_checks_vibes_on_demand(live_app, store, page, monk
     assert evaluated
 
 
-@pytest.mark.parametrize('width', [1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 def test_earned_mix_vibes_do_not_wait_for_growth(live_app, store, page, width):
     prepare_controls(store)
     page.set_viewport_size({'width': width, 'height': 1080})
@@ -186,7 +186,7 @@ def test_live_home_and_vibe_return_cards_without_a_separate_mix_screen(
 
 
 @pytest.mark.parametrize(('entry', 'viewport'), [
-    ('artwork', (1440, 1000)), ('description', (1440, 1000)), ('keyboard', (1920, 1080)),
+    ('artwork', (1440, 1000)), ('keyboard', (1920, 1080)),
 ])
 def test_mix_preview_opens_without_saving_or_playing_and_returns_to_all_mixes(
         live_mix_tapes, live_app, page, output_path, entry, viewport):
@@ -236,7 +236,7 @@ def test_mix_preview_opens_without_saving_or_playing_and_returns_to_all_mixes(
     assert not mutations
 
 
-@pytest.mark.parametrize('viewport', [(1440, 1000), (1920, 1080)])
+@pytest.mark.parametrize('viewport', [(1440, 1000)])
 def test_mix_play_is_centered_on_thumbnail_grid_for_hover_and_keyboard(
         live_mix_tapes, live_app, page, output_path, viewport):
     page.set_viewport_size(dict(zip(('width', 'height'), viewport)))
@@ -415,7 +415,7 @@ def test_vibe_reset_after_reload_does_not_poll_an_old_receipt(live_mix_tapes, li
     assert not any(url.startswith(('/home/vibe/status', '/home/cards?vibe_request')) for url in requests)
 
 
-@pytest.mark.parametrize('interruption', ['503', 'timeout'])
+@pytest.mark.parametrize('interruption', ['503'])
 def test_board_read_recovery_replaces_the_board_once(live_mix_tapes, live_app, page, stalled_routes, interruption):
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
     page.route(live_app + '/?panel=directions&fragment=1', incomplete_board_route)

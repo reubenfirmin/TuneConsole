@@ -343,6 +343,7 @@ def test_track_page_explains_older_saved_musical_profile(songs):
     relax = body.split('data-vibe-evidence="relax"')[1].split('</dd>')[0]
     assert 'High' in relaxed
     assert '70/100' in relax and 'Audio model estimate' in relax
+    assert 'Estimate versions' not in body
 
 
 def test_musical_evidence_distinguishes_genre_hints_corrections_and_unknowns(songs):

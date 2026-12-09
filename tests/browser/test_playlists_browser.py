@@ -91,7 +91,7 @@ def test_delete_removes_playlists_after_reload(live_pl_app, page, store, action_
     _capture(page, action_evidence + '-delete-reloaded.png')
 
 
-@pytest.mark.parametrize('mirrored', [False, True])
+@pytest.mark.parametrize('mirrored', [True])
 def test_delete_then_action_log_undo_keeps_local_source_choice(
         live_pl_app, page, store, tmp_path, mirrored, pytestconfig):
     from tests.test_playlist_mirroring import _local

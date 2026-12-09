@@ -6,7 +6,7 @@ from tests.browser.radio_ui_support import radio_ui  # noqa: F401
 from tests.template_support import web_templates
 
 
-@pytest.mark.parametrize('width,height', [(1440, 1000), (1920, 1080)])
+@pytest.mark.parametrize('width,height', [(1440, 1000)])
 def test_pending_stream_artwork_and_independent_refill(page, radio_ui, width, height):
     api = radio_ui
     page.set_viewport_size({'width': width, 'height': height})

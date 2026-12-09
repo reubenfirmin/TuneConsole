@@ -4,7 +4,7 @@ from contextlib import ExitStack
 import logging
 import time
 
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -84,7 +84,10 @@ def build(ctx):
         return await run_in_threadpool(run)
 
     @router.get("/radio/status")
-    def status():
+    def status(response: Response):
+        live = getattr(ctx, 'live_events', None)
+        if live is not None:
+            response.headers['X-Live-Version'] = str(live.version('radio'))
         from yt_playlist.core.db_context import sql_only_request_read
         with sql_only_request_read():
             radio.prepare()

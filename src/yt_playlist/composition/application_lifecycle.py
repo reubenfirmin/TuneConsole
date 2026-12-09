@@ -1,4 +1,5 @@
 """Retained file, inbox and construction lifetimes shared by application readers."""
+import os
 import shutil
 import uuid
 from contextlib import contextmanager, ExitStack
@@ -66,8 +67,16 @@ class ApplicationLifecycle:
         path, key = session._db_path, session._evidence_key
         owners = (evidence_ledger, served_facts, collection_recovery, group_documents,
                   recommendation_outputs, metadata_runtime_files)
+        resolvers = tuple(owner.root_for_database for owner in owners)
+        cache_key = (path, key, os.environ.get('YT_PLAYLIST_HOME'), resolvers)
+        cached = getattr(session, '_retained_reader_roots', None)
+        if cached is not None and cached[0] == cache_key:
+            roots = cached[1]
+        else:
+            roots = tuple(resolver(path, key) for resolver in resolvers)
+            session._retained_reader_roots = (cache_key, roots)
         with ExitStack() as retained:
             retained.enter_context(file_owners.readers(path, key))
-            for owner in owners:
-                retained.enter_context(retained_reader(owner.root_for_database(path, key)))
+            for root in roots:
+                retained.enter_context(retained_reader(root))
             yield

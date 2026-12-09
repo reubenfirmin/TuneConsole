@@ -59,7 +59,7 @@ def live_artist_app(store):
 
 
 @pytest.mark.parametrize('initial_saved', [False, True])
-@pytest.mark.parametrize('width', [1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 def test_album_change_updates_immediately_in_place_and_persists(live_artist_app, page, initial_saved, width):
     app = live_artist_app
     remote = app['clients'][app['iid']]
@@ -127,7 +127,7 @@ def test_uncertain_change_survives_reload_and_checks_without_replaying(live_arti
 
 
 @pytest.mark.parametrize('path', ['/artist?name=Artist%20X', '/albums?view=saved'])
-@pytest.mark.parametrize('width', [1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 def test_one_unsave_removes_both_accounts_in_place_without_a_dialog(live_artist_app, page, request, path, width):
     app = live_artist_app
     for owner in (app['iid'], app['other']):

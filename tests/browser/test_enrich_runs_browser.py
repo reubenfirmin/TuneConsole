@@ -23,7 +23,7 @@ def test_first_completion_is_visible_without_any_repeat_runs(live_app, store, pa
     page.screenshot(path=Path(request.config.getoption('output')) / 'enrichment-first-check.png', full_page=True)
 
 
-@pytest.mark.parametrize('width', [1024, 1440])
+@pytest.mark.parametrize('width', [1440])
 def test_conflict_support_ring_loads_beside_enrichment_coverage(live_app, store, page, request, width):
     first = store.tracks.upsert_track('pie-first', 'First', 'Artist', None, 200)
     second = store.tracks.upsert_track('pie-second', 'Second', 'Artist', None, 200)

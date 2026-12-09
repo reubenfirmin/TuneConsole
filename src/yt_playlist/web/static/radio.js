@@ -28,8 +28,8 @@ function radioHome(initial = {}) {
     state, seeds, visible: false, loading: !seeds.length, busy: false, resolving: !!state.resolving,
     playback: globalThis.window?.playbackController?.state?.(),
     bridgeStatus: globalThis.window?.playbackStatus?.snapshot || null,
-    loaded: !!seeds.length, seedRequest: null, seedRetryAt: 0,
-    timer: null, playlistKey: '', playlistSessionId: null, destroyed: false,
+    loaded: !!seeds.length, seedRequest: null, seedRetryAt: 0, seedRetryTimer: null,
+    retryTimer: null, playlistKey: '', playlistSessionId: null, destroyed: false,
     playlistRequest: null,
     busyAction: '', seedMenu: seeds.length ? initial.seedMenu : null,
     seenMenu: null, recordedMenu: null, currentVideo: null, requestSerial: 0,
@@ -386,6 +386,7 @@ function radioHome(initial = {}) {
         const saved = JSON.parse(sessionStorage.getItem('radio-launch'));
         if (saved?.id === this.launchAttempt) sessionStorage.removeItem('radio-launch');
       } catch (_) {}
+      this.clearRetry();
       this.launchAttempt = null;
       this.launchRequest = null;
       this.launchUncertain = false;
@@ -397,14 +398,43 @@ function radioHome(initial = {}) {
       this.launchSong ||= this.recoverySong;
       // Preserve the existing launch presentation while its application job
       // is pending. Lost delivery is not a rejection or a reason to show seeds.
+      this.scheduleRetry();
+    },
+    clearRetry() {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    },
+    clearSeedRetry() {
+      clearTimeout(this.seedRetryTimer);
+      this.seedRetryTimer = null;
+    },
+    scheduleSeedRetry(delayMs = 5000) {
+      this.clearSeedRetry();
+      if (this.destroyed || !this.visible || this.state.active || this.loaded) return;
+      this.seedRetryTimer = setTimeout(() => {
+        this.seedRetryTimer = null;
+        this.loadSeeds();
+      }, delayMs);
+    },
+    scheduleRetry(delayMs = 2000) {
+      this.clearRetry();
+      if (this.destroyed || !this.visible) return;
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        this.sync();
+      }, delayMs);
     },
     init() {
-      this._resumePoll = () => {
-        if (!this.destroyed && this.visible && !document.hidden) this.poll();
+      this._onRadioLive = () => {
+        if (!this.destroyed && this.visible) this.sync();
       };
-      document.addEventListener('visibilitychange', this._resumePoll);
-      window.addEventListener('focus', this._resumePoll);
-      window.addEventListener('pageshow', this._resumePoll);
+      this._onResume = () => {
+        if (!this.destroyed && this.visible && !document.hidden) this.sync();
+      };
+      window.addEventListener('radio-live-update', this._onRadioLive);
+      document.addEventListener('visibilitychange', this._onResume);
+      window.addEventListener('focus', this._onResume);
+      window.addEventListener('pageshow', this._onResume);
       this.syncRecordPlayback(window.playbackStatus?.snapshot);
       this.initArtwork();
       this.publishSessionState();
@@ -454,8 +484,10 @@ function radioHome(initial = {}) {
         if (this.destroyed || controller.signal.aborted || this.state.active) return;
         if (!offer.menu_id || !offer.tracks?.length || offer.menu_id === this.state.used_seed_menu) {
           this.seedRetryAt = performance.now() + 5000;
+          this.scheduleSeedRetry(5000);
           return;
         }
+        this.clearSeedRetry();
         this.seeds = offer.tracks;
         this.seedMenu = offer.menu_id;
         this.loaded = true;
@@ -464,6 +496,7 @@ function radioHome(initial = {}) {
       } catch (error) {
         if (!controller.signal.aborted) {
           this.seedRetryAt = performance.now() + 5000;
+          this.scheduleSeedRetry(5000);
           console.debug('[Radio] seed refresh deferred', error);
         }
       } finally { this.seedRequest = null; this.loading = false; }
@@ -474,24 +507,28 @@ function radioHome(initial = {}) {
       this.syncArtworkMotion();
       if (value) {
         this.$nextTick(() => { this.fitSpace(); document.dispatchEvent(new Event('listening-options')); });
+        window.playbackStatus?.subscribeRadio?.(true);
         this.loadSeeds();
-        this.poll();
+        this.sync();
       }
       else {
-        clearTimeout(this.timer);
-        this.timer = null;
+        window.playbackStatus?.subscribeRadio?.(false);
+        this.clearRetry();
+        this.clearSeedRetry();
         this.seedRequest?.abort();
         cancelSeedFocus?.();
       }
     },
     destroy() {
       this.destroyed = true;
-      clearTimeout(this.timer);
-      this.timer = null;
-      if (this._resumePoll) {
-        document.removeEventListener('visibilitychange', this._resumePoll);
-        window.removeEventListener('focus', this._resumePoll);
-        window.removeEventListener('pageshow', this._resumePoll);
+      window.playbackStatus?.subscribeRadio?.(false);
+      this.clearRetry();
+      this.clearSeedRetry();
+      if (this._onRadioLive) window.removeEventListener('radio-live-update', this._onRadioLive);
+      if (this._onResume) {
+        document.removeEventListener('visibilitychange', this._onResume);
+        window.removeEventListener('focus', this._onResume);
+        window.removeEventListener('pageshow', this._onResume);
       }
       this.seedRequest?.abort();
       this.playlistRequest?.controller.abort();
@@ -507,7 +544,12 @@ function radioHome(initial = {}) {
       // receiving a stale/lost reply must not clear the playing or paused queue.
       const response = await send();
       if (!response.ok) throw new Error('Could not reach Radio. Try again.');
-      return response.json();
+      const liveVersion = path === 'status' ? response.headers?.get?.('x-live-version') : null;
+      const body = await response.json();
+      if (liveVersion !== null && liveVersion !== undefined) {
+        window.playbackStatus?.noteRadioVersion?.(liveVersion);
+      }
+      return body;
     },
     async refreshPlaylist(state) {
       const key = this.tableKey(state);
@@ -710,10 +752,11 @@ function radioHome(initial = {}) {
           this.busyAction = '';
           this.finishLaunch();
           if (this.showSeeds) this.focusSeedWhenReady(previousFocus);
-          await this.refresh().catch(error => console.debug('[Radio] refresh deferred', error));
-          if (!this.destroyed && this.visible && !this.timer && (!document.hidden || this.streamsPending)) {
-            this.timer = setTimeout(() => this.poll(), 2000);
-          }
+          await this.refresh().catch(error => {
+            console.debug('[Radio] refresh deferred', error);
+            this.scheduleRetry();
+          });
+          if (this.launchUncertain) this.scheduleRetry();
         }
       }
     },
@@ -862,21 +905,19 @@ function radioHome(initial = {}) {
         await this.refresh().catch(error => console.debug('[Radio] refresh deferred', error));
       }
     },
-    async poll() {
-      clearTimeout(this.timer);
-      this.timer = null;
+    async sync() {
+      this.clearRetry();
       if (this.destroyed || !this.visible) return;
-      if (document.hidden && !this.streamsPending) return;
       if (!this.busy) this.loadSeeds();
-      try { if (!this.busy) await this.refresh(); }
-      catch (error) {
+      try {
+        if (!this.busy) await this.refresh();
+      } catch (error) {
         console.debug('[Radio] refresh deferred', error);
         this.loading = false;
+        this.scheduleRetry();
+        return;
       }
-      if (!this.destroyed && this.visible && (!document.hidden || this.streamsPending)) {
-        clearTimeout(this.timer);
-        this.timer = setTimeout(() => this.poll(), 2000);
-      }
+      if (this.launchUncertain) this.scheduleRetry();
     },
   }, Object.getOwnPropertyDescriptors(radioArtwork()));
 }

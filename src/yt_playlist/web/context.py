@@ -77,6 +77,7 @@ class Ctx:
     discovery_catalog: object | None = None  # retains bounded album-scan scheduling between worker passes
     custom_commands: object | None = None
     music_player: object | None = None
+    live_events: object | None = None
     guest_profile: object | None = None
     updater: object | None = None         # platform updater (Flatpak portal / macOS Sparkle)
     # A Spotify Account Data import may spend hours resolving tracks through the extension. This
@@ -531,6 +532,12 @@ class Ctx:
         def duration(video):
             with store.read_view() as reader:
                 return reader.tracks.duration_for_video(video)
+        live = getattr(self, 'live_events', None)
+        def save_rating(*args, **kwargs):
+            result = rating_actions.save(store, *args, **kwargs)
+            if live is not None and isinstance(result, dict) and result.get('ok'):
+                live.notify('playback', immediate=True)
+            return result
         return PlaybackCommands(self.bridge, getattr(store, 'accounts', None), getattr(store, 'tracks', None),
             getattr(store, 'playlists', None), getattr(store, 'playlist_recipes', None),
             getattr(store, 'collection', None), radio=getattr(self, 'radio', None), work=activity_for(self),
@@ -548,7 +555,7 @@ class Ctx:
                 activity_for(self), store.playlists, lambda: getattr(self, 'client_provider', dict)() or {},
                 playlist_id, first=(occurrence_id, video_id)),
             playlist_playback=self.first_sounds.played if getattr(self, 'first_sounds', None) else None,
-            save_rating=lambda *args, **kwargs: rating_actions.save(store, *args, **kwargs))
+            save_rating=save_rating)
 
     def bridge_connection(self):
         from contextlib import nullcontext

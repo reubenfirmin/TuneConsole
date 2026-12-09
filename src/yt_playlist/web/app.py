@@ -420,6 +420,9 @@ def create_app(store, client_provider, *, now_fn=time.time,
 
     ctx = Ctx(store=store, client_provider=client_provider, now_fn=now_fn,
               templates=templates, jobs=SyncJobs(), setup=setup, bridge=bridge)
+    from yt_playlist.web.live_events import LiveEvents, build as build_live_events
+    ctx.live_events = LiveEvents(bridge=bridge)
+    bridge.add_listener(ctx.live_events.bridge_changed)
     @app.middleware('http')
     async def guest_page_scope(request, call_next):
         if (ctx.guest_profile is not None and request.method == 'GET'
@@ -503,6 +506,7 @@ def create_app(store, client_provider, *, now_fn=time.time,
 
     from yt_playlist.web.commands import include_commands
     include_commands(app, build_bridge_route(ctx), ctx.work)
+    app.include_router(build_live_events(ctx, allowed_hosts=allowed))
     from yt_playlist.rec.rec_worker import RecWorker
     ctx.rec_worker = RecWorker(ctx, enabled=background_work)
     from yt_playlist.enrich.enrich_worker import EnrichWorker

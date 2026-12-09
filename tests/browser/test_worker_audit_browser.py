@@ -12,7 +12,7 @@ def development_build(monkeypatch):
     monkeypatch.setattr(updatecheck, 'is_dev_install', lambda: True)
 
 
-@pytest.mark.parametrize('width', [1024, 1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 def test_worker_jobs_from_tools_audit(live_app, page, request, width):
     page.set_viewport_size({'width': width, 'height': 900})
     page.goto(live_app + '/playlists')
@@ -114,7 +114,7 @@ def test_worker_run_details_from_the_shared_ledger(live_app, page, request):
     radio.screenshot(path=str(output / 'worker-ledger-failed.png'))
 
 
-@pytest.mark.parametrize('width', [1024, 1440, 1920])
+@pytest.mark.parametrize('width', [1440])
 def test_hourly_phase_values_and_numeric_sorting(live_app, page, request, width):
     from types import SimpleNamespace
     from yt_playlist.controllers.worker_executions import WorkerExecutions

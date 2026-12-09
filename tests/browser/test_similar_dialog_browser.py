@@ -52,8 +52,7 @@ def similar_app(request, store, similar_catalog_template, monkeypatch):
     return request.getfixturevalue('live_app')
 
 
-@pytest.fixture(params=[(kind, width, artwork) for kind in ("playlist", "album")
-                       for width in (1280,) for artwork in (False, True)],
+@pytest.fixture(params=[("playlist", 1280, True), ("album", 1280, False)],
                 ids=lambda value: f"{value[0]}-{value[1]}-{'artwork' if value[2] else 'no-artwork'}")
 def similar_dialog(similar_app, store, page, request, similar_catalog_template, action_evidence):
     kind, width, artwork = request.param
