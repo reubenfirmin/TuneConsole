@@ -734,7 +734,7 @@ class PlaylistRadio:
                 return {'ok': True, 'unchanged': True, **self.status()}
             queued = (next((i for i, saved in enumerate(s.tracks)
                             if i > s.position and saved['key'] == key), None)
-                      if key is not None else None)
+                      if key is not None and slot == s.directions.active else None)
             local_id = s.local_id
 
         if key is not None and queued is not None and not self.work.coordinator.writing:
@@ -756,8 +756,7 @@ class PlaylistRadio:
                     track = next((t for t in tracks if t['key'] == key), None)
                     if track is None:
                         return {'ok': False, 'stale': True, **self.status()}
-                    current_queued = next((i for i, saved in enumerate(s.tracks)
-                                           if i > s.position and saved['key'] == key), None)
+                    current_queued = self.recordings.reusable_queued_position(s, slot, branch, track)
                     if (current_queued == queued and entries
                             and entries[0].get('occurrenceId') == expected_occurrence
                             and entries[0].get('recordingKey') == key):

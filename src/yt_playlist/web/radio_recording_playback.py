@@ -293,6 +293,22 @@ class RecordingRadioPlayback:
                 self.dispatch_update(s)
             return True
 
+    @staticmethod
+    def reusable_queued_position(s, slot, branch, track):
+        """Reuse an already-queued occurrence only on the active stream without retaining skipped tracks."""
+        if slot != s.directions.active:
+            return None
+        key = track['key']
+        queued = next((i for i, saved in enumerate(s.tracks)
+                       if i > s.position and saved['key'] == key), None)
+        if queued is None:
+            return None
+        index = branch['tracks'].index(track)
+        skipped = {t['key'] for t in branch['tracks'][:index]}
+        if any(saved['key'] in skipped for saved in s.tracks[queued + 1:]):
+            return None
+        return queued
+
     def select(self, s, proposal_id, menu_id, recording_key=None, *,
                version_policy=None, record_choice=True, resolve_entries=True):
         slot, branch = s.directions.find(proposal_id)
@@ -311,8 +327,7 @@ class RecordingRadioPlayback:
             return {'ok': False, 'stale': True}
         stream = recording_key is None
         track = tracks[0] if stream else next(t for t in tracks if t['key'] == recording_key)
-        queued = next((i for i, saved in enumerate(s.tracks)
-                       if i > s.position and saved['key'] == recording_key), None)
+        queued = None if stream else self.reusable_queued_position(s, slot, branch, track)
         if stream or queued is None:
             self._discard_future(s, dispatch=False)
         choice_payload = (s.directions.exposure_id, branch['id'], {

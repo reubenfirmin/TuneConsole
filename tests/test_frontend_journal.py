@@ -339,6 +339,7 @@ def test_restart_after_local_commit_keeps_background_jobs_and_original_action_ev
     recording = store.tracks.recording_for_source('song')
     app = create_app(store, dict, now_fn=lambda: 100., background_work=False)
     monkeypatch.setattr(app.state.ctx, '_apply_observations', lambda: None)
+    monkeypatch.setattr(app.state.ctx, '_deliver_ratings', lambda: None)
     with TestClient(app, base_url='http://localhost') as http:
         for status in ('LIKE', 'INDIFFERENT'):
             result = http.post(f'/track/recording/{recording}/rating', data={'status': status}).json()
