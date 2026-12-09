@@ -113,7 +113,7 @@ class SQLiteDatabase:
         return _admission(self, track_context=track_context)
 
     def _acquire_reader(self, *, bind_repositories=True, cached_statements=128):
-        if cached_statements > 0:
+        if self._db_path is not None and cached_statements > 0:
             with self._reader_pool_lock:
                 if not self._reader_pool_closed and self._reader_pool:
                     return self._reader_pool.pop()
@@ -138,7 +138,7 @@ class SQLiteDatabase:
                     conn.rollback()
                 except sqlite3.Error:
                     failed = True
-        if (not failed and not held and getattr(reader, '_poolable', False)
+        if (not failed and not held and self._db_path is not None and getattr(reader, '_poolable', False)
                 and not getattr(conn, '_handle_closed', False)):
             with self._reader_pool_lock:
                 if not self._reader_pool_closed and len(self._reader_pool) < MAX_POOLED_READERS:
@@ -187,26 +187,9 @@ class SQLiteDatabase:
 
     def _copy_memory_to(self, reader):
         """Copy the database and its connection-local state under the source lock."""
-        reader.conn.execute('PRAGMA query_only = OFF')
-        try:
-            self.conn.backup(reader.conn, pages=128, progress=lambda *_: check_cancellable_work())
-        finally:
-            enable_query_only(reader.conn)
+        self.conn.backup(reader.conn, pages=128, progress=lambda *_: check_cancellable_work())
         self._application.copy_memory_state(self, reader)
-        if 'settings' not in reader.__dict__:
-            reader._bind_repositories()
-
-    def _refresh_memory_reader(self, reader):
-        """Refresh a pooled :memory: reader only when the writer's committed epoch advanced."""
-        epoch = (self._connection._write_epoch, getattr(self, '_database_generation', 0))
-        if getattr(reader, '_memory_epoch', None) != epoch:
-            reader.conn.execute('PRAGMA query_only = OFF')
-            try:
-                self.conn.backup(reader.conn, pages=128, progress=lambda *_: check_cancellable_work())
-            finally:
-                enable_query_only(reader.conn)
-            reader._memory_epoch = epoch
-        self._application.copy_memory_state(self, reader)
+        reader._bind_repositories()
 
     @contextmanager
     def read_snapshot(self, *, dependencies=None, memo=None, allow_stale_keys=frozenset()):
@@ -268,7 +251,7 @@ class SQLiteDatabase:
             reader._lock = ConnectionLock()
             reader.conn._repository_lock = reader._lock
             reader._read_only = True
-            reader._poolable = bool(bind_repositories and cached_statements > 0)
+            reader._poolable = bool(self._db_path is not None and bind_repositories and cached_statements > 0)
             reader.maintenance_diagnostics = self.maintenance_diagnostics
             if self._db_path is not None:
                 # A freshly opened connection starts at data_version=1. Only bump
@@ -284,9 +267,7 @@ class SQLiteDatabase:
                 self._last_file_sig_epoch = self._connection._write_epoch
                 reader.conn._last_data_version = reader.conn.execute('PRAGMA data_version').fetchone()[0]
                 reader.conn._seen_write_epoch = self._connection._write_epoch
-            else:
-                enable_query_only(reader.conn)
-            if bind_repositories:
+            if self._db_path is not None and bind_repositories:
                 reader._bind_repositories()
             return reader
         except BaseException:

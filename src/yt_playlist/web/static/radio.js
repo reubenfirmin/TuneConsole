@@ -431,11 +431,11 @@ function radioHome(initial = {}) {
       this._onResume = () => {
         if (!this.destroyed && this.visible && !document.hidden) this.sync();
       };
-      window.addEventListener('radio-live-update', this._onRadioLive);
+      globalThis.window?.addEventListener?.('radio-live-update', this._onRadioLive);
       document.addEventListener('visibilitychange', this._onResume);
-      window.addEventListener('focus', this._onResume);
-      window.addEventListener('pageshow', this._onResume);
-      this.syncRecordPlayback(window.playbackStatus?.snapshot);
+      globalThis.window?.addEventListener?.('focus', this._onResume);
+      globalThis.window?.addEventListener?.('pageshow', this._onResume);
+      this.syncRecordPlayback(globalThis.window?.playbackStatus?.snapshot);
       this.initArtwork();
       this.publishSessionState();
       const url = new URL(location.href);
@@ -507,12 +507,12 @@ function radioHome(initial = {}) {
       this.syncArtworkMotion();
       if (value) {
         this.$nextTick(() => { this.fitSpace(); document.dispatchEvent(new Event('listening-options')); });
-        window.playbackStatus?.subscribeRadio?.(true);
+        globalThis.window?.playbackStatus?.subscribeRadio?.(true);
         this.loadSeeds();
         this.sync();
       }
       else {
-        window.playbackStatus?.subscribeRadio?.(false);
+        globalThis.window?.playbackStatus?.subscribeRadio?.(false);
         this.clearRetry();
         this.clearSeedRetry();
         this.seedRequest?.abort();
@@ -521,14 +521,14 @@ function radioHome(initial = {}) {
     },
     destroy() {
       this.destroyed = true;
-      window.playbackStatus?.subscribeRadio?.(false);
+      globalThis.window?.playbackStatus?.subscribeRadio?.(false);
       this.clearRetry();
       this.clearSeedRetry();
-      if (this._onRadioLive) window.removeEventListener('radio-live-update', this._onRadioLive);
+      if (this._onRadioLive) globalThis.window?.removeEventListener?.('radio-live-update', this._onRadioLive);
       if (this._onResume) {
         document.removeEventListener('visibilitychange', this._onResume);
-        window.removeEventListener('focus', this._onResume);
-        window.removeEventListener('pageshow', this._onResume);
+        globalThis.window?.removeEventListener?.('focus', this._onResume);
+        globalThis.window?.removeEventListener?.('pageshow', this._onResume);
       }
       this.seedRequest?.abort();
       this.playlistRequest?.controller.abort();
@@ -547,7 +547,7 @@ function radioHome(initial = {}) {
       const liveVersion = path === 'status' ? response.headers?.get?.('x-live-version') : null;
       const body = await response.json();
       if (liveVersion !== null && liveVersion !== undefined) {
-        window.playbackStatus?.noteRadioVersion?.(liveVersion);
+        globalThis.window?.playbackStatus?.noteRadioVersion?.(liveVersion);
       }
       return body;
     },

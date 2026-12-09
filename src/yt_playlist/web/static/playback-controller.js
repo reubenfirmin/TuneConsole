@@ -1357,8 +1357,9 @@
           (current.resumable_player?.ended !== true && current.resumable_player));
         if (!current || current.last_known_player || !target?.video_id) return false;
         if (!untargetedToggle && (target.video_id !== playing.video_id ||
-            target.playback_id !== playing.playback_id || target.playlist_ytm_id !== playing.playlist_ytm_id ||
-            target.queue_item?.index !== playing.queue_item?.index)) return false;
+            target.playback_id !== playing.playback_id ||
+            (playing.playlist_ytm_id && target.playlist_ytm_id !== playing.playlist_ytm_id) ||
+            (playing.queue_item?.index != null && target.queue_item?.index !== playing.queue_item?.index))) return false;
         return this.#controlNative(action, current, target, expectedVideo);
       })
         .catch(error => { console.debug('Playback command dispatch unavailable', error); return false; })

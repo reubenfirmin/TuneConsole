@@ -91,7 +91,7 @@ def test_taste_sample_items_carry_trace_but_normal_serving_does_not(store):
         vector = vectors[index[item.key]]
         assert np.linalg.norm(vector) > 0
         positive = sorted(
-            ((name, float(weight * np.dot(centroid, vector) / np.linalg.norm(vector)))
+            ((name, float(weight * np.dot(centroid, vector) / (np.linalg.norm(vector) + 1e-9)))
              for name, centroid, weight in zip(taste.titles, taste.centroids, taste.weights)),
             key=lambda row: -row[1])
         positive = [(name, value) for name, value in positive if value > 0][:3]

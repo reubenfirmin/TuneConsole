@@ -15,7 +15,11 @@ class WikiRepo(Repo):
 
     def _read(self):
         if self._path is None:
-            return self._cards
+            cards = getattr(self.conn, '_wiki_cards', None)
+            if cards is None:
+                cards = self._cards
+                self.conn._wiki_cards = cards
+            return cards
         try:
             stamp = self._path.stat()
         except OSError:

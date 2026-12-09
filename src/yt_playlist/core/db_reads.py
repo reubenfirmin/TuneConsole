@@ -50,6 +50,10 @@ def read_sql_snapshot(source):
     controller and its temporary projections for each read serves no purpose.
     Memory stores use a private SQLite copy.
     """
+    if source._db_path is None:
+        with source.read_snapshot() as snapshot:
+            yield snapshot.store.conn
+        return
     # A SQL-only inspection does not read retained artifacts. Its connection
     # owns the database handle lease; callers that read files own those domain
     # fences explicitly, rather than fencing every artifact domain here.
@@ -64,11 +68,6 @@ def read_sql_snapshot(source):
         failed = False
         try:
             check_cancellable_work()
-            if source._db_path is None:
-                with source._lock:
-                    if source.conn.in_transaction:
-                        raise RuntimeError('Cannot copy uncommitted changes for analytics')
-                    source._refresh_memory_reader(reader)
             establish_committed_view(reader.conn, pinned=True)
             yield reader.conn
         except BaseException:
@@ -122,13 +121,14 @@ def read_view(source, make_reader, *, retain_files, pinned=False,
             if source._db_path is not None:
                 reader = source._acquire_reader(cached_statements=128)
             else:
-                reader = source._acquire_reader(cached_statements=128)
+                reader = make_reader(cached_statements=128)
                 # In-memory fixtures have no shared database file. Production
                 # file readers use ordinary committed reads without copying pages.
                 with source._lock:
                     if source.conn.in_transaction:
                         raise RuntimeError('Cannot copy uncommitted changes for analytics')
-                    source._refresh_memory_reader(reader)
+                    source._copy_memory_to(reader)
+                enable_query_only(reader.conn)
             if pinned:
                 establish_committed_view(reader.conn, pinned=True)
                 # Repeated work within this response sees the same SQL snapshot.

@@ -422,7 +422,8 @@ def create_app(store, client_provider, *, now_fn=time.time,
               templates=templates, jobs=SyncJobs(), setup=setup, bridge=bridge)
     from yt_playlist.web.live_events import LiveEvents, build as build_live_events
     ctx.live_events = LiveEvents(bridge=bridge)
-    bridge.add_listener(ctx.live_events.bridge_changed)
+    if hasattr(bridge, 'add_listener'):
+        bridge.add_listener(ctx.live_events.bridge_changed)
     @app.middleware('http')
     async def guest_page_scope(request, call_next):
         if (ctx.guest_profile is not None and request.method == 'GET'

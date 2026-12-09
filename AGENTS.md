@@ -453,9 +453,13 @@ agents hand their work to the reviewer for independent acceptance.
 - Reject thin happy-path coverage. Return tickets when obvious adjacent user
   states are unexercised or fail under real-path checks, and file targeted
   tickets immediately for adjacent surface defects uncovered during review.
-- Independently verify the change's blast radius before accepting: grep `tests/`
-  for all modified modules, symbols, routes, templates, and static assets
-  (including ticket-numbered test files), run any uncovered affected tests plus
+- Independently verify the change's full blast radius before accepting or
+  reopening: grep `tests/` for every modified production module, constructor or
+  dependency-injection point (e.g., `create_app(..., bridge=...)`), transaction
+  boundary (e.g., `catalog_transaction`, `in_transaction`), reader/cache path
+  (`read_view`, `read_snapshot`, `:memory:`), changed symbol, route, template,
+  and static JS/CSS asset (including ticket-numbered test files and node/JS
+  unit harnesses — not just newly introduced names). Run all matching tests plus
   the fast repo-wide invariant suite (`tests/core/test_import_boundaries.py`,
   `tests/test_architecture.py`, `tests/core/test_fao_adoption.py`,
   `tests/test_theming.py`), and exercise broader adjacent browser and
@@ -463,6 +467,13 @@ agents hand their work to the reviewer for independent acceptance.
   queries, or live-library behavior are involved, verify against the
   actual-library snapshot via `./scripts/test-library.py` rather than trusting
   synthetic unit fixtures alone.
+- Do not stop at the first failure and return a partial list of regressions.
+  Whenever a change touches core or shared infrastructure (database/readers/
+  transactions, `create_app`/lifespan, `Bridge`, `WorkerCoordinator`,
+  `tracks.py`, or shared static JS such as `playback-status.js` / `radio.js`),
+  run the full local unit suite (`uv run pytest`) before verifying or reopening
+  so the implementing agent gets the complete regression list in one pass
+  instead of discovering missed failures in CI.
 - For playback, rating, queue, bridge, or extension changes, never verify using
   mocked-bridge browser tests alone or skip `full_app` / `installed_extension`
   coverage (e.g., `-k "not full_app and not installed_extension"`). Run real

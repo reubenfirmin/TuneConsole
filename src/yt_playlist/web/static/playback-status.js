@@ -4,7 +4,7 @@
 (function () {
   if (window.playbackStatus) return;
   let active = false, socket = null, reconnectTimer = null, reconnectDelay = 250, hadOpened = false;
-  let radioSubscribed = false, followUp = null, inFlight = null, queued = null;
+  let radioSubscribed = false, followUp = null, inFlight = null, pendingRefresh = false, queuedPromise = null, resolveQueued = null;
   let progressTimer = null, expiry = null, sample = null, bridgeSnapshot = null;
   let lastPlaybackVersion = null, serverPlaybackVersion = null;
   let lastRadioVersion = null, serverRadioVersion = null;
@@ -127,9 +127,18 @@
         clearTimeout(deadline);
         if (inFlight === request) {
           inFlight = null;
-          if (active && lastPlaybackVersion !== null && serverPlaybackVersion !== null &&
-              serverPlaybackVersion > lastPlaybackVersion) {
-            refresh();
+          const stale = active && lastPlaybackVersion !== null && serverPlaybackVersion !== null &&
+              serverPlaybackVersion > lastPlaybackVersion;
+          const runNext = active && (pendingRefresh || stale);
+          pendingRefresh = false;
+          const done = resolveQueued;
+          resolveQueued = null;
+          queuedPromise = null;
+          if (runNext) {
+            const next = fetchStatus();
+            if (done) next.finally(done);
+          } else {
+            done?.();
           }
         }
       });
@@ -241,15 +250,11 @@
   function refresh() {
     cancelFollowUp();
     if (!inFlight) return fetchStatus();
-    if (!queued) {
-      const pending = inFlight.promise.then(() => {
-        if (queued !== pending) return;
-        queued = null;
-        return fetchStatus();
-      });
-      queued = pending;
+    pendingRefresh = true;
+    if (!queuedPromise) {
+      queuedPromise = new Promise(resolve => { resolveQueued = resolve; });
     }
-    return queued;
+    return queuedPromise;
   }
 
   function refreshSoon(delayMs = 250) {
@@ -280,7 +285,11 @@
     cancelFollowUp();
     const request = inFlight;
     inFlight = null;
-    queued = null;
+    pendingRefresh = false;
+    const done = resolveQueued;
+    resolveQueued = null;
+    queuedPromise = null;
+    done?.();
     request?.controller.abort();
     stopProgressTimer();
     if (expiry !== null) clearTimeout(expiry);
