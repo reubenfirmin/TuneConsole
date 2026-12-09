@@ -41,7 +41,7 @@ def test_retry_initializes_attachment_after_image_load_is_interrupted(monkeypatc
         assert revisions.capture() == counters
 
 
-@pytest.mark.parametrize('database', ['store', 'file_backed_store'])
+@pytest.mark.parametrize('database', ['memory_store', 'file_backed_store'])
 @pytest.mark.parametrize('failure', ['begin-cancel', 'cancel', 'timeout', 'schema-denied', 'trigger-denied'])
 def test_failed_revision_binding_retries_without_writes_or_restart(
         request, monkeypatch, database, failure):

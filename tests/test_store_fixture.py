@@ -48,7 +48,7 @@ def consumer_file(consumer_store, tmp_path):
     return consumer_store(tmp_path / 'consumer.db')
 
 
-@pytest.mark.parametrize('fixture_name', ['store', 'file_backed_store', 'browser_store',
+@pytest.mark.parametrize('fixture_name', ['store', 'memory_store', 'file_backed_store', 'browser_store',
                                        'consumer_memory', 'consumer_file'])
 def test_consumer_fixture_matches_a_genuine_fresh_bootstrap(
         request, fixture_name, _pristine_current_schema, fresh_reference):
@@ -90,7 +90,7 @@ def test_consumer_fixture_matches_a_genuine_fresh_bootstrap(
 
 
 @pytest.mark.parametrize('value', ['first consumer', 'second consumer'])
-@pytest.mark.parametrize('fixture_name', ['store', 'file_backed_store', 'browser_store',
+@pytest.mark.parametrize('fixture_name', ['store', 'memory_store', 'file_backed_store', 'browser_store',
                                        'consumer_memory', 'consumer_file'])
 def test_consumer_mutations_never_reach_another_fixture(request, fixture_name, _pristine_current_schema, value,
                                                       consumer_store, tmp_path):

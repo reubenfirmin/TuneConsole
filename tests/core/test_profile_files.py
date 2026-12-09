@@ -105,7 +105,7 @@ def test_cached_profile_page_keeps_file_and_caller_budget_checks(store, monkeypa
 
 def test_snapshot_retains_old_body_and_independent_restore(store, tmp_path):
     keys, bodies = seed(store)
-    with store.read_view() as snapshot:
+    with store.read_view(pinned=True) as snapshot:
         before = owner.read(snapshot.conn, 'recording', keys[0])
         raw, digest = payload('successor')
         store.musical_profiles.publish_recordings([(keys[0], raw, 'v2', digest)], 2)

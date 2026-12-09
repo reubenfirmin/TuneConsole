@@ -351,6 +351,11 @@ class DiagnosticConnection(HandleConnection):
         started = monotonic()
         error = None
         try:
+            if sql == "COMMIT":
+                # Bracket SQLite's COMMIT with epoch bumps (seqlock style) so a
+                # reader pinning a WAL snapshot mid-commit cannot stamp stale
+                # rows under the post-commit live epoch.
+                self.bump_write_epoch()
             result = target(*args)
             if sql == "COMMIT":
                 self.bump_write_epoch()

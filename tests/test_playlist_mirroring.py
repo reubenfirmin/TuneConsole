@@ -364,6 +364,7 @@ def test_generated_partial_write_recovers_the_latest_saved_order_after_restart(s
 
     restarted = Store(path)
     with closing(restarted.conn):
+        restarted.conn.execute('PRAGMA synchronous=OFF')
         restarted.init_schema()
         assert restarted.playlists.reconcile_mirror(playlist, {}) == 'waiting_for_account'
         assert restarted.playlists.device_playlist(playlist) == saved
@@ -413,6 +414,7 @@ def test_extension_addition_needs_no_backend_receipt_after_restart(
 
     restarted = Store(path)
     with closing(restarted.conn):
+        restarted.conn.execute('PRAGMA synchronous=OFF')
         restarted.init_schema()
         assert restarted.playlists.reconcile_mirror(playlist, {}) == 'waiting_for_account'
         assert restarted.playlists.reconcile_mirror(playlist, {account: remote}) == 'pending_update'

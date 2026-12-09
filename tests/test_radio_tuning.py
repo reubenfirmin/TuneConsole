@@ -8,7 +8,7 @@ from tests.enrichment_support import seed_enrichment
 import numpy as np
 import pytest
 
-from tests.conftest import store as memory_store
+from tests.conftest import memory_store
 from tests.group_support import publish_keyed
 from yt_playlist.library import ratings
 from yt_playlist.rec import embedding_vectors as embed, musical_character, radio_tuning, rec_params

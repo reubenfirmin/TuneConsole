@@ -384,15 +384,15 @@ def test_retired_native_output_updates_presentation_without_mutating_the_selecte
     assert following['ok'] and following['entries'][0]['videoId'] == 'switch-3'
 
 
-@pytest.mark.parametrize('invalid', [
-    {'brand_id': 'another-account'}, {'brand_known': False}, {'playlist_ytm_id': 'OTHER'},
-    {'queue_item': {'index': 0}},
-    {'video_id': 'unrelated'}, {'paused': True}, {'output_ready': False},
-])
-def test_retired_queue_does_not_confuse_account_playlist_or_occurrence(switched_radio, invalid):
+def test_retired_queue_does_not_confuse_account_playlist_or_occurrence(switched_radio):
     h = switched_radio
     h.playing.update(video_id='switch-1', queue_item={'index': 1})
-    assert Ctx.playback_commands(h.ctx).native_radio_entry({**h.playing, **invalid}) is None
+    for invalid in (
+        {'brand_id': 'another-account'}, {'brand_known': False}, {'playlist_ytm_id': 'OTHER'},
+        {'queue_item': {'index': 0}},
+        {'video_id': 'unrelated'}, {'paused': True}, {'output_ready': False},
+    ):
+        assert Ctx.playback_commands(h.ctx).native_radio_entry({**h.playing, **invalid}) is None
     assert h.radio.session.position == 0 and h.radio.session.transition == 0
 
 

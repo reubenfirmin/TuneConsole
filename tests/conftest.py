@@ -261,27 +261,42 @@ def _pristine_empty_schema_unguarded():
 
 
 @pytest.fixture
-def store(_pristine_current_schema, request):
+def memory_store(_pristine_current_schema):
     s = Store(":memory:")
     try:
         initialize_consumer(s, _pristine_current_schema)
-        if 'genre_pools' in request.fixturenames:
-            # The DJ account and session fixtures must be added after cloning:
-            # restoring from genre_pools itself would erase their SQL state.
-            s._fixture_genre_pools = request.getfixturevalue('radio_genre_template').restore(s)
-        if 'poc' in request.fixturenames:
-            # Restore before downstream fixtures add accounts or custom seeds.
-            if 'genre_pools' in request.fixturenames:
-                from tests.radio_session_support import seed_pool
-
-                s._fixture_radio_pool = seed_pool(s)
-            else:
-                s._fixture_radio_pool = request.getfixturevalue('radio_catalog_template').restore(s)
-        if 'radio_ui' in request.fixturenames:
-            request.getfixturevalue('radio_browser_template').restore(s)
         yield s
     finally:
         s.conn.close()
+
+
+@pytest.fixture
+def store(_pristine_current_schema, request):
+    with TemporaryDirectory(prefix='tc-store-') as root:
+        s = Store(Path(root) / 'store.db')
+        try:
+            # Private disposable WAL store reuses the production reader pool
+            # without per-read :memory: sqlite3.backup() copies or host fsyncs.
+            s.conn.execute('PRAGMA synchronous=OFF')
+            initialize_consumer(s, _pristine_current_schema)
+            s.conn.execute('PRAGMA wal_autocheckpoint=0')
+            if 'genre_pools' in request.fixturenames:
+                # The DJ account and session fixtures must be added after cloning:
+                # restoring from genre_pools itself would erase their SQL state.
+                s._fixture_genre_pools = request.getfixturevalue('radio_genre_template').restore(s)
+            if 'poc' in request.fixturenames:
+                # Restore before downstream fixtures add accounts or custom seeds.
+                if 'genre_pools' in request.fixturenames:
+                    from tests.radio_session_support import seed_pool
+
+                    s._fixture_radio_pool = seed_pool(s)
+                else:
+                    s._fixture_radio_pool = request.getfixturevalue('radio_catalog_template').restore(s)
+            if 'radio_ui' in request.fixturenames:
+                request.getfixturevalue('radio_browser_template').restore(s)
+            yield s
+        finally:
+            s.conn.close()
 
 
 @pytest.fixture(scope='session')
@@ -671,7 +686,9 @@ def consumer_store(_pristine_current_schema, request):
 def file_backed_store(tmp_path, _pristine_current_schema):
     s = Store(tmp_path / "store.db")
     try:
+        s.conn.execute('PRAGMA synchronous=OFF')
         initialize_consumer(s, _pristine_current_schema)
+        s.conn.execute('PRAGMA wal_autocheckpoint=0')
         yield s
     finally:
         s.conn.close()

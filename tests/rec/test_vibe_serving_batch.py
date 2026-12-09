@@ -202,7 +202,7 @@ def test_all_presets_match_full_profile_selection_and_only_open_selected_profile
                    and track['serving_context']['vibe'] == preset for card in actual for track in card['tracks'])
         # Adaptive group mixes select Fresh on its own. Compare its lean read to
         # the complete profile and independent eligibility reads it replaces.
-        with store.read_view() as reader:
+        with store.read_view(pinned=True) as reader:
             previous_fresh = vibe_pools.eligible(reader, vibe_pools.candidates(reader, preset, 'fresh'),
                                                 1000, 'fresh')
             previous_fresh.sort(key=lambda item: home_vibe.order_key(item, preset))
@@ -245,7 +245,7 @@ def test_retained_comfort_rechecks_current_evidence(file_backed_store, vibe_menu
     store = file_backed_store
     lanes = vibe_menu_template.restore(store)
     head = store.recommendations.head('home')['id']
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         assert vibe_readiness.ready(reader, 1000, 0)
         assert any(card['lane'] == 'comfort' for card in vibe_serving.assemble(reader, 1000, 'relax'))
     if change == 'removed_favorites':
@@ -256,7 +256,7 @@ def test_retained_comfort_rechecks_current_evidence(file_backed_store, vibe_menu
         for track in lanes['comfort']:
             store.history.record_play_event(account, track['key'], track['video_id'], 1001,
                                             source_timezone='UTC')
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         assert not vibe_readiness.ready(reader, 1002, 0)
         for preset in home_vibe.PRESETS:
             actual = vibe_serving.assemble(reader, 1002, preset)
@@ -415,7 +415,7 @@ def test_explicit_selection_overrides_only_its_own_pinned_reader(store, monkeypa
     store.settings.set_setting(home_vibe.SETTING, 'relax')
     store.settings.set_setting(mix_tuning.VIBE_UPDATED_AT_SETTING, '1000')
     monkeypatch.setattr(home_vibe, '_access', lambda *_: False)
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         store.settings.set_setting(home_vibe.SETTING, 'concentrate')
         assert reader.settings.get_setting(home_vibe.SETTING) == 'relax'
         with home_vibe.authorized(store, 'concentrate'):
@@ -460,7 +460,8 @@ def test_new_catalog_reads_recheck_changed_membership_and_live_feedback(store, m
 
 
 def test_vibe_menu_copies_keep_scores_profiles_and_payloads_private(
-        store, file_backed_store, vibe_menu_template):
+        memory_store, file_backed_store, vibe_menu_template):
+    store = memory_store
     from tests.prepared_fixture_support import roots
 
     template = vibe_menu_template
@@ -562,7 +563,7 @@ def test_local_only_vibe_candidates_keep_their_own_duration(store, tmp_path, hyd
     items = [{**song, '_radio_fresh': False} for song in songs]
     store.settings.set_setting('rec_param:max_track_minutes', '5')
 
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         inputs = vibe_pools.eligibility_inputs(reader, items, 1000, hydrated=hydrated)
         eligible = list(vibe_pools.iter_eligible(reader, items, 1000, 'wheelhouse', inputs=inputs))
 
@@ -584,7 +585,7 @@ def test_local_vibe_genres_and_sources_follow_each_recording(store, tmp_path, hy
              else [{'key': song['key'], 'genre': song['genre']} for song in songs])
     expected = {song['key']: song for song in songs}
 
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         inputs = vibe_pools.eligibility_inputs(reader, items, 1000, hydrated=hydrated)
         def select(**filters):
             return list(vibe_pools.iter_eligible(reader, items, 1000, 'wheelhouse', inputs=inputs, **filters))
@@ -640,7 +641,7 @@ def test_library_recordings_keep_their_lane_when_playback_uses_another_video(sto
         return original(repo, keys)
 
     monkeypatch.setattr(DiscoveryRepo, 'candidate_tracks_by_keys', read)
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         inputs = vibe_pools.eligibility_inputs(reader, items, 1000)
         assert inputs[1][key]['video_id'] == 'owned-video'
         assert inputs[2] == {}
@@ -649,7 +650,7 @@ def test_library_recordings_keep_their_lane_when_playback_uses_another_video(sto
             reader, items, 1000, 'wheelhouse', inputs=inputs)] == [key]
     assert calls == [[]]
     mark_video_unavailable(store, 'owned-video', now=1001)
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         inputs = vibe_pools.eligibility_inputs(reader, items, 1001)
         assert inputs[1][key]['video_id'] == 'discovery-video'
         assert inputs[2] == {}
@@ -658,7 +659,7 @@ def test_library_recordings_keep_their_lane_when_playback_uses_another_video(sto
             reader, items, 1001, 'wheelhouse', inputs=inputs)] == ['discovery-video']
     assert calls == [[], []]
     assert store.tracks.remove_song_library_membership('owned-video')
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         inputs = vibe_pools.eligibility_inputs(reader, items, 1002)
         assert inputs[1] == {}
         assert inputs[2][key]['video_id'] == 'discovery-video'

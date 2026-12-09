@@ -180,10 +180,24 @@ class SQLiteDatabase:
                 return None
         return current
 
+    def _current_epoch(self):
+        source = getattr(self, '_evidence_source', self)
+        writer = source._connection
+        with getattr(writer, '_epoch_lock', nullcontext()):
+            return writer._write_epoch, getattr(source, '_database_generation', 0)
+
     def _pin_reader(self, conn):
-        """Establish a committed read snapshot, then stamp its synchronized epoch."""
+        """Establish a committed read snapshot and stamp its epoch only when uncontended.
+
+        A concurrent write committing while ``establish_committed_view`` runs
+        makes it ambiguous whether ``conn`` pinned the pre-commit or post-commit
+        WAL snapshot. Treat that racing read as uncacheable (``_pinned_epoch = None``)
+        rather than risking stamping stale rows under the newer live epoch.
+        """
+        before = self._current_epoch()
         establish_committed_view(conn, pinned=True)
-        conn._pinned_epoch = self._sync_data_version(conn)
+        after = self._sync_data_version(conn)
+        conn._pinned_epoch = after if after == before else None
         return conn._pinned_epoch
 
     def db_epoch(self, conn=None):

@@ -164,7 +164,8 @@ def test_explicitly_disabled_checkpoint_policy_is_preserved(database, monkeypatc
     assert database.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 0
 
 
-def test_in_memory_publication_does_not_attempt_a_file_checkpoint(store, monkeypatch):
+def test_in_memory_publication_does_not_attempt_a_file_checkpoint(memory_store, monkeypatch):
+    store = memory_store
     assert store._db_path is None
     assert store.conn.execute('PRAGMA journal_mode').fetchone()[0] == 'memory'
     policy = store.conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0]

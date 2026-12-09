@@ -16,7 +16,7 @@ from yt_playlist.repos.base import Repo, snapshot_read
 
 @pytest.fixture(params=['file', 'memory'])
 def database(request):
-    store = request.getfixturevalue('file_backed_store' if request.param == 'file' else 'store')
+    store = request.getfixturevalue('file_backed_store' if request.param == 'file' else 'memory_store')
     store.settings.set_setting('input', 'old')
     return store
 
@@ -277,8 +277,9 @@ def test_top_level_pinned_read_view_tracks_pinned_epoch(file_backed_store):
         store.conn.close()
 
 
-def test_memory_reader_db_epoch_invalidates_after_concurrent_write(store):
+def test_memory_reader_db_epoch_invalidates_after_concurrent_write(memory_store):
     """#2428: a :memory: reader copy must not return the writer's newer epoch or poison shared caches."""
+    store = memory_store
     with store.read_view() as reader:
         initial = store.db_epoch(reader.conn)
         assert initial is not None
@@ -290,3 +291,35 @@ def test_memory_reader_db_epoch_invalidates_after_concurrent_write(store):
         store._local_display_metadata = None
         reader.tracks.local_display_metadata()
         assert getattr(store, '_local_display_metadata', None) is None
+
+
+def test_pin_reader_does_not_stamp_stale_wal_snapshot_when_write_races_pin(file_backed_store, monkeypatch):
+    """#2423: if a local commit lands between establish_committed_view and _sync_data_version,
+    _pin_reader must leave _pinned_epoch=None so db_epoch never stamps stale v1 rows with the v2 epoch."""
+    from yt_playlist.core import sqlite_database
+
+    store = file_backed_store
+    try:
+        store.settings.set_setting('race_key', 'v1')
+        real_establish = sqlite_database.establish_committed_view
+        raced = []
+
+        def establish_with_concurrent_commit(conn, *, pinned):
+            real_establish(conn, pinned=pinned)
+            if pinned and not raced:
+                raced.append(True)
+                store.settings.set_setting('race_key', 'v2')
+
+        monkeypatch.setattr(sqlite_database, 'establish_committed_view', establish_with_concurrent_commit)
+        with store.read_view(pinned=True) as reader:
+            assert raced == [True]
+            assert reader.settings.get_setting('race_key') == 'v1'
+            assert reader.conn._pinned_epoch is None
+            assert store.db_epoch(reader.conn) is None
+        # Subsequent uncontended pinned read sees v2 and stamps the live epoch cleanly.
+        with store.read_view(pinned=True) as reader:
+            assert reader.settings.get_setting('race_key') == 'v2'
+            assert reader.conn._pinned_epoch is not None
+            assert store.db_epoch(reader.conn) == reader.conn._pinned_epoch
+    finally:
+        store.conn.close()

@@ -164,7 +164,7 @@ def test_reporting_composition_reads_new_commits_without_a_transaction(file_back
 @pytest.mark.parametrize('route', ['memory', 'available', 'owned', 'private'])
 @pytest.mark.parametrize('failure', [None, ValueError, WorkClosing])
 def test_lookup_owns_its_connection_and_releases_on_every_exit(request, route, failure):
-    store = request.getfixturevalue('store' if route == 'memory' else 'file_backed_store')
+    store = request.getfixturevalue('memory_store' if route == 'memory' else 'file_backed_store')
     store.settings.set_setting('probe', 'committed')
     observed = []
     try:

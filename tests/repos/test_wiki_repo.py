@@ -29,7 +29,8 @@ def test_get_absent_returns_none(store):
     ('read_view', lambda view: view),
     ('read_snapshot', attrgetter('store')),
 ])
-def test_memory_reader_keeps_captured_wikipedia_cards(store, reader, get_store):
+def test_memory_reader_keeps_captured_wikipedia_cards(memory_store, reader, get_store):
+    store = memory_store
     subject = 'artist:hit'
     wiki = store.wiki.repository
     wiki.put(subject, 'artist', 'Hit', {'extract': 'Original'}, 100, found=True, limit=512)
