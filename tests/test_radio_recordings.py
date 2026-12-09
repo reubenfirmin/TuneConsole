@@ -528,6 +528,7 @@ def test_recording_radio_recovers_initial_streams_after_transient_planning_failu
         assert started['ok'] and started['app_owned']
         radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])
         assert planned.wait(10)
+        assert radio.work.wait(10)
         radio.work.command(lambda: None)
         assert not radio.work.coordinator.current
         radio.prepare()

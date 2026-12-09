@@ -93,7 +93,10 @@ def test_on_air_starter_recovers_after_the_music_tab_is_closed(
     first, = started['entries']
     assert query['v'] == [first['videoId']]
     h.eventually(lambda: len(h.store.playlists.transfer_projection(started['local_id'])[0]) == 3)
-    h.eventually(lambda: music.evaluate("fixture.playlist === 'PL_MIRROR_1' && fixture.nativeIds.length === 3"))
+    # MirrorClient updates remote state outside extension/worker/playlists.js, so
+    # onReconciled does not fire; if radio-queue precedes radio-publish, the
+    # extension's private retry observes its 8s non-forced cooldown (first retry ~9.5s).
+    h.eventually(lambda: music.evaluate("fixture.playlist === 'PL_MIRROR_1' && fixture.nativeIds.length === 3"), timeout=15)
     projection, _ = h.store.playlists.transfer_projection(started['local_id'])
     assert len(projection) == 3
     assert music.evaluate('fixture.nativeIds') == [row['video_id'] for row in projection]

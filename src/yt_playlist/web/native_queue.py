@@ -9,7 +9,7 @@ from yt_playlist.composition.music_api_composition import music_api
 from yt_playlist.web.radio_playback import PlaybackRequest
 
 
-def native_queue_request(ctx, playlist_id, *, mirror=None, seed_playback=None, refresh=True):
+def native_queue_request(ctx, playlist_id, *, mirror=None, seed_playback=None):
     mirror = mirror or ctx.store.playlists.mirror_state(playlist_id)
     if not mirror or not mirror['provider_playlist_id']:
         return None
@@ -40,7 +40,7 @@ def native_queue_request(ctx, playlist_id, *, mirror=None, seed_playback=None, r
     # handoff: suppress native autoplay there until the shared player has
     # confirmed all Music tabs paused and acquired local audio.
     return PlaybackRequest(mirror['provider_playlist_id'],
-        tuple(item['video_id'] for item in projected), refresh=refresh,
+        tuple(item['video_id'] for item in projected), refresh=True,
         advance_from=(tuple(boundaries), account.brand_account_id or '') if account else None,
         local_after=tuple(local_after), seed_playback=seed_playback,
         video_id_groups=video_id_groups)

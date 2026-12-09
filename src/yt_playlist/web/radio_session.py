@@ -1163,20 +1163,24 @@ class PlaylistRadio:
             self._notify_ui(playback=True)
             return True, previous
 
+    @staticmethod
+    def _launch_window_filled(s):
+        tracks = getattr(s, 'tracks', None)
+        if tracks is None:
+            return True
+        return len(tracks) >= max(0, getattr(s, 'position', 0)) + 3
+
     def _schedule_recording_directions(self, s):
         with self.lock:
             if s.stop.is_set() or s is not self.session or not self.work.accepting:
                 return
             s.directions_initial_requested = True
             active = s.directions.active if s.directions is not None else None
-            tracks = getattr(s, 'tracks', None)
-            position = getattr(s, 'position', 0)
             initial_launch = bool(
                 s.directions is not None
                 and active is not None
-                and tracks is not None
                 and s.directions.slots[active] is None
-                and len(tracks) < max(0, position) + 3
+                and not self._launch_window_filled(s)
             )
         if initial_launch:
             # Stage 1: prepare Stream 1 first and defer Streams 2-4 until Stream 1
@@ -1194,8 +1198,8 @@ class PlaylistRadio:
             self._persist(s)
         if slot == s.directions.active:
             with self.lock:
-                needs_fill = len(s.tracks) < max(0, s.position) + 3
-            if needs_fill:
+                filled = self._launch_window_filled(s)
+            if not filled:
                 self._schedule_recording_fill(s)
             else:
                 self.direction_jobs.release_replacements(s)
@@ -1274,12 +1278,13 @@ class PlaylistRadio:
                                priority=BACKGROUND, parallel=True)
             # Release deferred Streams 2-4 only once the initial 2-track window
             # is saved and YouTube publish is scheduled ahead of/parallel to them.
-            if len(s.tracks) >= max(0, s.position) + 3:
+            filled = self._launch_window_filled(s)
+            if filled:
                 self.direction_jobs.release_replacements(s)
             # Appending changes which preview recordings are already scheduled.
             # Route this ordinary event back through preparation; no timer or
             # track-count detector is needed to discover consumed previews.
-            self.direction_jobs.request(s, defer_replacements=len(s.tracks) < max(0, s.position) + 3)
+            self.direction_jobs.request(s, defer_replacements=not filled)
 
     def _membership_lock(self, s):
         with self.lock:
@@ -1295,37 +1300,12 @@ class PlaylistRadio:
             self.work.schedule(f'radio-queue-{id(s)}', lambda: self._send_recording_queue(s),
                                priority=INTERACTIVE)
 
-    @staticmethod
-    def _membership_published(s, mirror):
-        """Return whether provider membership has been dispatched for mirror's current revision."""
-        revision = mirror.get('local_revision')
-        provider = mirror.get('provider_playlist_id')
-        if revision is None or not provider:
-            return True
-        if getattr(s, 'membership_command', None) == (provider, revision):
-            return True
-        for field, allowed_kinds in (('mirror_baseline', None), ('mirror_attempt', ('create', 'published'))):
-            raw = mirror.get(field)
-            if not raw:
-                continue
-            try:
-                parsed = json.loads(raw) if isinstance(raw, str) else raw
-            except (TypeError, ValueError):
-                continue
-            if (isinstance(parsed, dict) and parsed.get('local_revision') == revision
-                    and (allowed_kinds is None or parsed.get('kind') in allowed_kinds)):
-                return True
-        return False
-
     def _recording_queue_request(self, s, mirror):
         if (s is not self.session or s.stop.is_set() or
                 s.playback_intent is not None and
                 not self.ctx.bridge.playback_intent_current(s.playback_intent)):
             return None
-        request = native_queue_request(
-            self.ctx, s.local_id, mirror=mirror,
-            refresh=self._membership_published(s, mirror),
-        )
+        request = native_queue_request(self.ctx, s.local_id, mirror=mirror)
         if request is None:
             return None
         # Describe the requested seed, not observed output. The extension owns
