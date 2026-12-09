@@ -190,19 +190,20 @@ def test_album_chart_thumbnail_play_and_simplified_columns(song_app, page, reque
         assert started.value.post_data_json == {'kind': 'album', 'id': album_id}
         assert response.value.json()['status'] in {'playing', 'dispatched'}, response.value.json()
         assert len(sent) == 1 and sent[0]['url'] == 'https://music.youtube.com/watch?v=album-song'
+        assert sent[0]['playbackId']
+        page.evaluate('window.playbackStatus.refresh()')
+        page.wait_for_function('''albumId => {
+            const state = window.playbackController.state();
+            return state?.entry.albumId === albumId && state.entry.videoId === 'album-song'
+                && !state.starting && !state.paused;
+        }''', arg=album_id)
+        artwork = page.get_by_role('dialog', name='Chart Album', exact=True)
+        expect(artwork).to_be_visible()
+        expect(artwork.get_by_role('button', name='Pause', exact=True)).to_be_visible()
+        page.screenshot(path=Path(request.config.getoption('output')) / 'chart-albums-playing.png')
+        expect(page).to_have_url(song_app['base'] + '/charts?view=albums')
     finally:
         player_app.active = False
-    assert sent[0]['playbackId']
-    page.wait_for_function('''albumId => {
-        const state = window.playbackController.state();
-        return state?.entry.albumId === albumId && state.entry.videoId === 'album-song'
-            && !state.starting && !state.paused;
-    }''', arg=album_id)
-    artwork = page.get_by_role('dialog', name='Chart Album', exact=True)
-    expect(artwork).to_be_visible()
-    expect(artwork.get_by_role('button', name='Pause', exact=True)).to_be_visible()
-    page.screenshot(path=Path(request.config.getoption('output')) / 'chart-albums-playing.png')
-    expect(page).to_have_url(song_app['base'] + '/charts?view=albums')
 
 
 def test_playlist_chart_counts_own_playback_and_hides_marked_copy(song_app, page, request):

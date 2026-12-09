@@ -2,7 +2,7 @@
 // and retries stay inside the extension; they never complete an app handshake.
 // Ask Music to fetch the saved playlist; never supply playback items ourselves.
 (() => {
-  const VERSION = 29;
+  const VERSION = 30;
   if (window.__tcRadioSession?.version === VERSION) return;
   let expected = null;
   let advanceFrom = null;
@@ -233,9 +233,25 @@
     return allowed.length > 0 && nativeIdsAt(native, nativeIdx).some(id => allowed.includes(id));
   }
 
+  function playlistMatches(current, native, queue = expected) {
+    if (!queue) return false;
+    if (current.playlist_ytm_id === queue.playlist) return true;
+    // When playback starts as a bare song before playlist creation completes,
+    // handleQueueUpdateCommand attaches the saved playlist to ytmusic-player-queue
+    // while #movie_player.getPlaylistId() can remain "". Accept native queue
+    // ownership only when the player reports no conflicting playlist and the
+    // loaded queue belongs exclusively to queue.playlist.
+    return current.playlist_ytm_id === "" && !!native?.available &&
+      native.selectedItem?.playlist === queue.playlist &&
+      native.playlistIds.length > 0 &&
+      native.playlistIds.every(id => id === queue.playlist);
+  }
+
   function refresh(forceRefresh = false) {
     const current = player();
     if (!expected) return "different playlist playing";
+    const native = nativePlayback();
+    const matchedPlaylist = playlistMatches(current, native);
     const seed = expected.seedPlayback;
     // Music rewrites the watch URL as its single-page player settles. The
     // navigation entry identifies the document we actually launched, even
@@ -243,10 +259,10 @@
     // never authorize attaching an unrelated document's audio.
     const documentUrl = window.performance?.getEntriesByType?.('navigation')?.[0]?.name || location.href;
     const seedMatches = expectedIndicesFor([current.video_id]);
-    const attachingSeed = current.playlist_ytm_id !== expected.playlist &&
+    const attachingSeed = !matchedPlaylist && current.playlist_ytm_id !== expected.playlist &&
       seed?.playbackId && new URL(documentUrl).searchParams.get('tcPlayback') === seed.playbackId &&
       current.video_id === seed.videoId && seedMatches.length === 1 && !current.paused;
-    if (current.playlist_ytm_id !== expected.playlist && !attachingSeed) return "different playlist playing";
+    if (!matchedPlaylist && !attachingSeed) return "different playlist playing";
     if (playbackMatches()) {
       // A later stale response can make this saved version diverge again.
       // A confirmed refresh ends its retry budget so that drift is repairable.
@@ -255,12 +271,12 @@
       refreshError = null;
       return "confirmed";
     }
-    const native = nativePlayback();
     const slot = playbackSlot(current, native);
     const currentMatches = expectedIndicesFor([current.video_id]);
     // The watch endpoint below can anchor a unique saved song if Music's
     // selected row is absent. Private completion still requires native readback.
-    const missingRow = !native.selectedItem && current.video_id && currentMatches.length === 1 &&
+    const missingRow = current.playlist_ytm_id === expected.playlist && !native.selectedItem &&
+      current.video_id && currentMatches.length === 1 &&
       (!native.playlistIds || native.playlistIds.every(id => id === expected.playlist));
     if (!slot && !missingRow && !attachingSeed) {
       if (!native.available) return "native queue unavailable";
@@ -279,8 +295,14 @@
     // A bare-song endpoint omits playlistId or sets it to null, while the
     // player reports the same absence as "". Normalize that optional identity
     // without relaxing the launched-document token or exact sounding-song guard.
-    if ((endpoint?.watchEndpoint?.playlistId ?? '') !== (attachingSeed ? current.playlist_ytm_id : expected.playlist) ||
-        endpoint?.watchEndpoint?.videoId !== current.video_id) return "waiting for current playback endpoint";
+    const endpointPlaylist = endpoint?.watchEndpoint?.playlistId ?? '';
+    const endpointPlaylistOk = attachingSeed
+      ? endpointPlaylist === current.playlist_ytm_id
+      : current.playlist_ytm_id === expected.playlist
+        ? endpointPlaylist === expected.playlist
+        : (endpointPlaylist === expected.playlist || endpointPlaylist === '');
+    if (!endpointPlaylistOk || endpoint?.watchEndpoint?.videoId !== current.video_id)
+      return "waiting for current playback endpoint";
 
     const key = JSON.stringify([expected, current.video_id]);
     if (lastRefresh !== key) {
@@ -304,7 +326,7 @@
     const {index, startTimeSeconds, ...watch} = endpoint.watchEndpoint;
     // Seed playback has already begun. Fetch the saved
     // queue around that same song; never seek, navigate, pause or play it again.
-    const fetchEndpoint = attachingSeed
+    const fetchEndpoint = (attachingSeed || watch.playlistId !== expected.playlist)
       ? {watchEndpoint: {videoId: current.video_id, playlistId: expected.playlist}}
       : {...endpoint, watchEndpoint: watch};
     lastRefreshAt = Date.now();
@@ -324,7 +346,7 @@
 
   function playbackSlot(current, native, queue = expected) {
     const item = native.selectedItem;
-    if (!queue || current.playlist_ytm_id !== queue.playlist || !native.available ||
+    if (!queue || !playlistMatches(current, native, queue) || !native.available ||
         item?.playlist !== queue.playlist || !current.video_id) return null;
     const loadedIndex = native.selectedIndex;
     const directRowMatch = item.videoId === current.video_id || item.counterparts.includes(current.video_id);
@@ -377,9 +399,8 @@
   function playbackMatches() {
     if (!expected) return false;
     const current = player();
-    if (current.playlist_ytm_id !== expected.playlist) return false;
     const native = nativePlayback();
-    if (!native.available) return false;
+    if (!native.available || !playlistMatches(current, native)) return false;
     if (native.playlistIds.length && !native.playlistIds.includes(expected.playlist)) return false;
     const slot = playbackSlot(current, native);
     if (!slot) return false;
@@ -563,13 +584,14 @@
         videoIdGroups: frame.videoIdGroups ?? null, seedPlayback: frame.seedPlayback};
       advanceFrom = frame.advanceFrom ?? null;
       const current = player();
-      const matching = current.playlist_ytm_id === frame.playlist;
+      const native = nativePlayback();
+      const matching = current.playlist_ytm_id === frame.playlist || !!playbackSlot(current, native);
       const autoplay = matching ? autoplayOff() : "waiting for session playlist";
       const refreshed = frame.refresh ? refresh(frame.forceRefresh === true) : "not requested";
       // The native refresh and browse page have independent state. Wait for the
       // private native adoption before refreshing the visible playlist. This
       // execution state is never sent to the app as completion evidence.
-      const viewRefresh = matching && playbackMatches() ? refreshView() : "waiting for playback refresh";
+      const viewRefresh = playbackMatches() ? refreshView() : "waiting for playback refresh";
       return {...snapshot(), ok: true, autoplay, refresh: refreshed, viewRefresh};
     },
   };

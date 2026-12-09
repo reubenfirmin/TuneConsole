@@ -72,12 +72,19 @@ def test_drain_application_handles_already_stopping_coordinator():
 
 
 def test_drain_created_clients_preserves_active_lifespan_clients(store):
+    from fastapi.testclient import TestClient
     from tests.web_support import account_client, drain_created_clients
+    from yt_playlist.web.app import create_app
 
     unmanaged, _, _ = account_client(store, background_work=False)
     managed, _, _ = account_client(store, background_work=False)
-    with managed:
+    direct_unmanaged = TestClient(create_app(store, dict, background_work=False))
+    direct_managed = TestClient(create_app(store, dict, background_work=False))
+    with managed, direct_managed:
         drain_created_clients()
         assert unmanaged.app.state.ctx.work.coordinator.stopping is True
+        assert direct_unmanaged.app.state.ctx.work.coordinator.stopping is True
         assert managed.app.state.ctx.work.coordinator.stopping is False
+        assert direct_managed.app.state.ctx.work.coordinator.stopping is False
     assert managed.app.state.ctx.work.coordinator.stopping is True
+    assert direct_managed.app.state.ctx.work.coordinator.stopping is True

@@ -16,13 +16,56 @@ from tests.audio_model_support import disable_models
 # Host validation rejects non-loopback hosts on all HTTP requests (#2251). Default
 # Starlette's bare TestClient(app) to loopback while keeping explicit base_url values untouched.
 _orig_testclient_init = _StarletteTestClient.__init__
+_orig_testclient_enter = _StarletteTestClient.__enter__
+_orig_testclient_exit = _StarletteTestClient.__exit__
+_tracked_clients = []
 
 
 def _loopback_testclient_init(self, app, base_url="http://127.0.0.1", *args, **kwargs):
-    return _orig_testclient_init(self, app, base_url=base_url, *args, **kwargs)
+    self._lifespan_active = False
+    result = _orig_testclient_init(self, app, base_url=base_url, *args, **kwargs)
+    state = getattr(app, 'state', None)
+    ctx = getattr(state, 'ctx', None) if state is not None else None
+    work = getattr(ctx, 'work', None) if ctx is not None else None
+    if work is not None:
+        _tracked_clients.append((self, work))
+    return result
+
+
+def _tracked_testclient_enter(self):
+    result = _orig_testclient_enter(self)
+    self._lifespan_active = True
+    return result
+
+
+def _tracked_testclient_exit(self, *args):
+    try:
+        return _orig_testclient_exit(self, *args)
+    finally:
+        self._lifespan_active = False
+
+
+def drain_created_clients(*, timeout=5.0):
+    """Stop coordinator workers for TestClients created without an active lifespan."""
+    remaining = []
+    works = []
+    for client, work in _tracked_clients:
+        if getattr(client, '_lifespan_active', False):
+            remaining.append((client, work))
+        else:
+            works.append(work)
+    _tracked_clients[:] = remaining
+    for work in works:
+        work.close_admission('shutdown')
+        work.coordinator.shutdown()
+    for work in works:
+        work.wait(timeout)
+        work.coordinator.join(timeout)
 
 
 _StarletteTestClient.__init__ = _loopback_testclient_init
+_StarletteTestClient.__enter__ = _tracked_testclient_enter
+_StarletteTestClient.__exit__ = _tracked_testclient_exit
 from tests.genre_catalog_support import use_shipped_catalog
 from tests.store_fixture_support import bounded_consumer_schema, consumer_schema, initialize_consumer, native_sql_calls
 from yt_playlist.composition.store import Store
@@ -73,15 +116,11 @@ def pytest_runtest_teardown(item, nextitem):
     # Drain background coordinators for TestClients created without lifespan
     # before Store/app-home teardown removes their database or workspace, while
     # letting lifespan-managed clients shut down cleanly during fixture teardown.
-    web_support = sys.modules.get('tests.web_support')
-    if web_support is not None:
-        web_support.drain_created_clients()
+    drain_created_clients()
     try:
         return (yield)
     finally:
-        web_support = sys.modules.get('tests.web_support')
-        if web_support is not None:
-            web_support.drain_created_clients()
+        drain_created_clients()
 
 
 @pytest.fixture(autouse=True)

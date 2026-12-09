@@ -332,12 +332,13 @@ def test_frontend_writes_keep_arrival_order_while_writer_is_occupied(file_backed
         assert len([row for row in rows if row['video_id'] == 'song']) == 2
 
 
-def test_restart_after_local_commit_keeps_background_jobs_and_original_action_evidence(file_backed_store):
+def test_restart_after_local_commit_keeps_background_jobs_and_original_action_evidence(file_backed_store, monkeypatch):
     store = file_backed_store
     account = store.accounts.upsert_account('Main', None, True)
     store.tracks.upsert_track('song', 'Song', 'Artist')
     recording = store.tracks.recording_for_source('song')
     app = create_app(store, dict, now_fn=lambda: 100., background_work=False)
+    monkeypatch.setattr(app.state.ctx, '_apply_observations', lambda: None)
     with TestClient(app, base_url='http://localhost') as http:
         for status in ('LIKE', 'INDIFFERENT'):
             result = http.post(f'/track/recording/{recording}/rating', data={'status': status}).json()

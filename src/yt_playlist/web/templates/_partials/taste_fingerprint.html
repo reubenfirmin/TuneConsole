@@ -52,7 +52,7 @@
        :hidden="tab !== 'mixes'" hidden>
     <div class="fp-intro"><h2>What are we playing?</h2><p>Pick a few favorites, mix them together, or let a shuffle surprise you.</p></div>
     <p class="section-note" x-show="vibe" x-cloak>Your vibe finds matching music within your chosen genres.</p>
-    <form id="home-mix-form" class="fp-mix-form"
+    <form id="home-mix-form" class="fp-mix-form" data-write-recovery="local"
           hx-post="/home/mix-genres" hx-target="#home-mode-cards" hx-swap="outerHTML"
           hx-disabled-elt="#home-mix-fields, #home-make-mixes"
           hx-sync="#fingerprint:drop">

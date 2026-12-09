@@ -250,17 +250,26 @@ def test_genre_controls_make_mixes_in_the_tabbed_configurator(prepared_genre_app
         expect(button).to_be_in_viewport()
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         capture(page, path=tmp_path / f"mix-genres-{width}.png")
+    home_recoveries = []
+    def record_home_get(req):
+        if req.method == "GET" and req.url.rstrip("/") == live_app.rstrip("/"):
+            home_recoveries.append(req.url)
+    page.on("request", record_home_get)
     page.route("**/home/mix-genres", lambda route: route.fulfill(status=500, body="Unavailable"))
-    button.click()
-    expect(page.locator("#home-theme-summary")).to_have_text("Couldn’t make your mixes. Try again.")
-    expect(button).to_be_enabled()
-    expect(jazz).to_be_enabled()
-    expect(jazz).to_be_checked()
-    expect(panel.get_by_role("checkbox", name="techno", exact=True)).to_be_checked()
-    assert set(page.evaluate("homeOfferedGenres()")) == before
-    page.evaluate("document.dispatchEvent(new CustomEvent('htmx:afterSettle'))")
-    expect(page.locator("#home-theme-summary")).to_have_text("Couldn’t make your mixes. Try again.")
-    page.unroute("**/home/mix-genres")
+    try:
+        button.click()
+        expect(page.locator("#home-theme-summary")).to_have_text("Couldn’t make your mixes. Try again.")
+        expect(button).to_be_enabled()
+        expect(jazz).to_be_enabled()
+        expect(jazz).to_be_checked()
+        expect(panel.get_by_role("checkbox", name="techno", exact=True)).to_be_checked()
+        assert set(page.evaluate("homeOfferedGenres()")) == before
+        page.evaluate("document.dispatchEvent(new CustomEvent('htmx:afterSettle'))")
+        expect(page.locator("#home-theme-summary")).to_have_text("Couldn’t make your mixes. Try again.")
+        assert home_recoveries == []
+    finally:
+        page.remove_listener("request", record_home_get)
+        page.unroute("**/home/mix-genres")
     button.click()
     expect(panel.locator("dialog")).not_to_be_visible()
     assert set(page.evaluate("homeOfferedGenres()")) == {"jazz", "techno"}

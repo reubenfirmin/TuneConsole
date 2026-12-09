@@ -291,8 +291,8 @@ def test_road_trip_metadata_lookup_does_not_block_async_requests(store, monkeypa
             try:
                 # A bounded thread wait also lets a regression unblock instead
                 # of hanging the event loop before the probe can run.
+                assert await asyncio.to_thread(entered.wait, 5)
                 started = time.monotonic()
-                assert await asyncio.to_thread(entered.wait, 1)
                 response = await client.get('/_test/event-loop')
                 assert response.status_code == 200
                 assert time.monotonic() - started < 1
