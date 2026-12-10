@@ -441,7 +441,7 @@ def vibe_menus(store, vibe_menu_template):
 
 
 @pytest.fixture(scope='session')
-def recent_growth_vibes(_pristine_current_schema, tmp_path_factory):
+def recent_growth_vibes(tmp_path_factory):
     from tests.prepared_fixture_support import prepared_template
     from tests.store_fixture_support import reuse_reporting_reader, use_native_sql_calls
     from tests.test_growth_readiness import publish_vibe_menus
@@ -453,7 +453,7 @@ def recent_growth_vibes(_pristine_current_schema, tmp_path_factory):
             publish_vibe_menus(source, genre_reserves=False, retain_payload=False)
 
     database = tmp_path_factory.mktemp('recent-growth-vibes') / 'source.db'
-    with prepared_template(_pristine_current_schema, seed, database=database) as template:
+    with consumer_schema() as schema, prepared_template(schema, seed, database=database) as template:
         yield template
 
 

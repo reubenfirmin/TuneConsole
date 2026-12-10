@@ -129,7 +129,12 @@ def test_radio_starter_choices_keep_separate_offers_across_restart(route_poc, mo
         assert result['entries'][0]['videoId'] == request['video_id']
         wait_for_preparation(current)
         assert current.work.wait(5)
-        current.work.command(drain, store, limit=128)
+        for _ in range(16):
+            current.work.command(drain, store, limit=128)
+            assert current.work.wait(5)
+            if not store.playback_feedback.pending():
+                break
+        assert not store.playback_feedback.pending()
         return request, current.session.episode_id
 
     with TestClient(app_for(controller)) as first:
@@ -148,6 +153,7 @@ def test_radio_starter_choices_keep_separate_offers_across_restart(route_poc, mo
         assert restarted.bootstrap()['seeds'] == []
         assert restarted.bootstrap()['state']['used_seed_menu'] == original['menu_id']
         offer = second.get('/radio/seeds').json()
+        assert restarted.work.wait(5)
         assert offer['menu_id'] != original['menu_id']
         assert second.post('/radio/start', json={**first_request, 'launch_id': 'stale-tab'}).json() == {
             'ok': False, 'refresh_seeds': True}
