@@ -74,10 +74,11 @@ def test_catalog_references_ignore_saved_checks_and_dismissals(store, registered
 
 
 @pytest.mark.parametrize('action', ['check_catalog', 'dismiss_catalog', 'confirm_source'])
-def test_retired_catalog_decisions_are_rejected_by_the_route(store, registered, action):
+def test_retired_catalog_decisions_are_rejected_by_the_route(store, registered, monkeypatch, action):
     from fastapi.testclient import TestClient
     from yt_playlist.web.app import create_app
 
+    monkeypatch.setattr(LocalMusic, 'schedule_identification', lambda _: None)
     app = create_app(store, dict, background_work=False)
     with TestClient(app, base_url='http://localhost') as client:
         music = app.state.local_music

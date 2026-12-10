@@ -83,14 +83,35 @@ class LiveServer:
                     await asyncio.sleep(0.002)
             else:
                 await asyncio.sleep(0)
+            # When live_app tears down while a browser page is still open, an
+            # idle keep-alive transport can stay in server_state.connections
+            # (or block Python 3.12+ server.wait_closed()) even after all ASGI
+            # request tasks have finished. Abort only idle transports here;
+            # active requests still drain up to the bounded graceful timeout.
+            if not server.server_state.tasks:
+                for connection in list(server.server_state.connections):
+                    cycle = getattr(connection, 'cycle', None)
+                    if cycle is None or getattr(cycle, 'response_complete', False):
+                        transport = getattr(connection, 'transport', None)
+                        if transport is not None:
+                            transport.abort()
+            grace = server.config.timeout_graceful_shutdown
+            if grace is None:
+                grace = 15.0
             try:
                 await asyncio.wait_for(
                     server._wait_tasks_to_complete(),
-                    timeout=server.config.timeout_graceful_shutdown,
+                    timeout=grace,
                 )
             except asyncio.TimeoutError:
-                for task in server.server_state.tasks:
+                for connection in list(server.server_state.connections):
+                    transport = getattr(connection, 'transport', None)
+                    if transport is not None:
+                        transport.abort()
+                for task in list(server.server_state.tasks):
                     task.cancel(msg='Task cancelled, timeout graceful shutdown exceeded')
+                if server.server_state.tasks:
+                    await asyncio.gather(*list(server.server_state.tasks), return_exceptions=True)
             if not server.force_exit:
                 await server.lifespan.shutdown()
 

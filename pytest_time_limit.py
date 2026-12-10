@@ -429,10 +429,20 @@ class CaseTimeout:
 
     def __init__(self, seconds):
         self.seconds = seconds
+        # Duplicate real stderr before pytest's per-test fd capture redirects
+        # fd 2 into a hidden temp file, so a C-level timeout exit still prints
+        # all-thread tracebacks to the terminal / CI log.
+        self._dump_file = None
+        try:
+            fd = os.dup(sys.__stderr__.fileno())
+            self._dump_file = os.fdopen(fd, "w", buffering=1)
+        except Exception:
+            self._dump_file = None
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item, nextitem):
-        faulthandler.dump_traceback_later(self.seconds, repeat=False, file=sys.__stderr__, exit=True)
+        target = self._dump_file if self._dump_file is not None else sys.__stderr__
+        faulthandler.dump_traceback_later(self.seconds, repeat=False, file=target, exit=True)
         try:
             return (yield)
         finally:
@@ -440,3 +450,9 @@ class CaseTimeout:
 
     def cleanup(self):
         faulthandler.cancel_dump_traceback_later()
+        if self._dump_file is not None:
+            try:
+                self._dump_file.close()
+            except Exception:
+                pass
+            self._dump_file = None

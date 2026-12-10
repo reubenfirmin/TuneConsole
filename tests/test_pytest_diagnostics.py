@@ -756,18 +756,28 @@ def test_first_failure_finalizes_per_test_coverage(tmp_path, monkeypatch, damage
 
 def test_case_timeout_arms_and_cancels_and_rejects_non_positive_values(monkeypatch):
     import faulthandler
+    import sys
     import pytest_time_limit
 
     events = []
     monkeypatch.setattr(faulthandler, 'dump_traceback_later',
-                        lambda seconds, repeat=False, file=None, exit=False: events.append(('arm', seconds, repeat, exit)))
+                        lambda seconds, repeat=False, file=None, exit=False: events.append(('arm', seconds, repeat, exit, file)))
     monkeypatch.setattr(faulthandler, 'cancel_dump_traceback_later', lambda: events.append(('cancel',)))
     plugin = pytest_time_limit.CaseTimeout(30.0)
-    gen = plugin.pytest_runtest_protocol(SimpleNamespace(nodeid='test_example.py::test_ok'), None)
-    next(gen)
-    with pytest.raises(StopIteration):
+    try:
+        gen = plugin.pytest_runtest_protocol(SimpleNamespace(nodeid='test_example.py::test_ok'), None)
         next(gen)
-    assert events == [('arm', 30.0, False, True), ('cancel',)]
+        with pytest.raises(StopIteration):
+            next(gen)
+        assert len(events) == 2
+        assert events[0][:4] == ('arm', 30.0, False, True)
+        # Uses an independent duplicated fd so pytest fd-capture cannot hide timeout tracebacks.
+        assert events[0][4] is not None
+        assert events[0][4].fileno() != sys.__stderr__.fileno()
+        assert events[1] == ('cancel',)
+    finally:
+        plugin.cleanup()
+    assert plugin._dump_file is None
 
     class FakePluginManager:
         def __init__(self):
@@ -791,6 +801,10 @@ def test_case_timeout_arms_and_cancels_and_rejects_non_positive_values(monkeypat
         add_cleanup=cleanups.append,
     )
     pytest_time_limit.pytest_configure(ok_config)
-    assert any(name == 'test-case-timeout' and isinstance(p, pytest_time_limit.CaseTimeout)
-               for name, p in ok_config.pluginmanager.registered)
-    assert len(cleanups) == 1
+    try:
+        assert any(name == 'test-case-timeout' and isinstance(p, pytest_time_limit.CaseTimeout)
+                   for name, p in ok_config.pluginmanager.registered)
+        assert len(cleanups) == 1
+    finally:
+        for fn in cleanups:
+            fn()

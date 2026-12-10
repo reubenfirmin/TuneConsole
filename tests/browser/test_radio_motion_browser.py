@@ -251,19 +251,22 @@ def test_restored_junction_preserves_all_four_stream_shapes_without_loader_art(p
     session = page.locator('.radio-session')
     expect(session).to_be_visible(timeout=10000)
     page.clock.install()
-    for slot in range(4):
-        queue = session.locator(f'.radio-direction[data-slot="{slot}"]')
-        queue.scroll_into_view_if_needed()
-        queue.hover(force=True)
-        _settle_junction(page, session)
-        _assert_accepted_junction_shape(session)
-        for path in _junction_snapshot(session)['paths']:
-            assert path['clearance'] >= 1
-            assert path['underControl']
-            assert path['maxJoinAngle'] < .005
-        expect(page.locator('.radio-launch .gen-loader')).to_have_count(0)
-        capture(page, path=f'/tmp/tuneconsole-411-final-{width}-stream-{slot + 1}.png')
-    expect(session.locator('.radio-direction.is-active')).to_have_attribute('data-slot', '0')
+    try:
+        for slot in range(4):
+            queue = session.locator(f'.radio-direction[data-slot="{slot}"]')
+            queue.scroll_into_view_if_needed()
+            queue.hover(force=True)
+            _settle_junction(page, session)
+            _assert_accepted_junction_shape(session)
+            for path in _junction_snapshot(session)['paths']:
+                assert path['clearance'] >= 1
+                assert path['underControl']
+                assert path['maxJoinAngle'] < .005
+            expect(page.locator('.radio-launch .gen-loader')).to_have_count(0)
+            capture(page, path=f'/tmp/tuneconsole-411-final-{width}-stream-{slot + 1}.png')
+        expect(session.locator('.radio-direction.is-active')).to_have_attribute('data-slot', '0')
+    finally:
+        page.clock.resume()
 
 
 def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page, radio_ui):
