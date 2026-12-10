@@ -80,7 +80,15 @@ mcp_a = Analysis(
     pathex=["../../src"],
     binaries=[],
     datas=[],
-    hiddenimports=collect_submodules("mcp"),
+    hiddenimports=collect_submodules(
+        "mcp",
+        # mcp.cli exits with SystemExit(1) when optional mcp[cli] (typer) is absent,
+        # and mcp.server.fastmcp is a removed v1 stub in mcp 2.x.
+        filter=lambda name: (
+            name not in ("mcp.cli", "mcp.server.fastmcp")
+            and not name.startswith("mcp.cli.")
+        ),
+    ),
     hookspath=[],
     runtime_hooks=[],
     excludes=["tkinter"],

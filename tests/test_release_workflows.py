@@ -536,3 +536,61 @@ def test_locked_macos_dependencies_have_prebuilt_wheels_for_both_architectures()
             if not matched:
                 missing.append(f"{req.name}=={version}")
         assert not missing, f"No prebuilt macOS 15 {arch} wheel in uv.lock for: {missing}"
+
+
+def test_macos_pyinstaller_spec_collect_submodules_skips_uninstalled_optional_packages():
+    import ast
+    from collections import deque
+    import importlib
+    import pkgutil
+
+    spec_path = ROOT / "packaging/macos/yt-playlist.spec"
+    tree = ast.parse(spec_path.read_text(encoding="utf-8"), filename=str(spec_path))
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "collect_submodules"
+    ]
+    assert calls, "Expected collect_submodules calls in yt-playlist.spec"
+
+    collected_by_root = {}
+    for call in calls:
+        pkg = ast.literal_eval(call.args[0])
+        filter_fn = lambda _name: True
+        for kw in call.keywords:
+            if kw.arg == "filter":
+                filter_fn = eval(compile(ast.Expression(kw.value), str(spec_path), "eval"), {})
+        todo = deque([pkg])
+        collected = set()
+        while todo:
+            name = todo.popleft()
+            if name in collected:
+                continue
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                if pkg == "mcp":
+                    raise
+                continue
+            collected.add(name)
+            pkg_path = getattr(module, "__path__", None)
+            if not pkg_path:
+                continue
+            for info in pkgutil.iter_modules(pkg_path, prefix=f"{name}."):
+                if not filter_fn(info.name):
+                    continue
+                if info.ispkg:
+                    todo.append(info.name)
+                else:
+                    collected.add(info.name)
+        collected_by_root[pkg] = collected
+
+    assert "mcp" in collected_by_root
+    mcp_mods = collected_by_root["mcp"]
+    assert "mcp.server" in mcp_mods
+    assert "mcp.server.mcpserver" in mcp_mods
+    assert "mcp.types" in mcp_mods
+    assert "mcp.cli" not in mcp_mods
+    assert "mcp.server.fastmcp" not in mcp_mods
+    assert not any(m.startswith("mcp.cli.") for m in mcp_mods)
