@@ -141,7 +141,7 @@ with fixture.open('rb') as audio:
         inside("""
 from contextlib import closing
 from yt_playlist.core import paths
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 store = Store.open_current(paths.db_path())
 with closing(store.conn):
     store.settings.set_setting('flatpak_smoke', 'persisted')
@@ -150,7 +150,7 @@ with closing(store.conn):
     inside(f"""
 from contextlib import closing
 from yt_playlist.core import paths
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 store = Store.open_current(paths.db_path())
 with closing(store.conn):
     assert store.settings.get_setting('flatpak_smoke') == 'persisted'

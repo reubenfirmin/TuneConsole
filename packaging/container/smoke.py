@@ -94,7 +94,8 @@ with Path('/music/Fixture.wav').open('rb') as audio:
 
         info = json.loads(run("exec", name, "python", "-c", """
 import importlib.metadata, json, os
-from yt_playlist.core import paths, updatecheck
+from yt_playlist.composition import updatecheck
+from yt_playlist.core import paths
 from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 assert os.getuid() != 0, 'The app must run as a regular user'
 assert str(paths.data_dir()) == '/data'
@@ -112,7 +113,7 @@ print(json.dumps({'version': importlib.metadata.version('yt-playlist'),
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 from yt_playlist.repos import metadata_history
 
 with TemporaryDirectory(prefix='enrichment-smoke-') as directory:
@@ -155,7 +156,7 @@ with TemporaryDirectory(prefix='enrichment-smoke-') as directory:
 
         run("exec", name, "python", "-c", """
 from yt_playlist.core import paths
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 store = Store(paths.db_path())
 store.init_schema()
 store.settings.set_setting('container_smoke', 'persisted')
@@ -169,7 +170,7 @@ store.settings.set_setting('container_smoke', 'persisted')
         )
         run("exec", name, "python", "-c", """
 from yt_playlist.core import paths
-from yt_playlist.core.store import Store
+from yt_playlist.composition.store import Store
 store = Store(paths.db_path())
 store.init_schema()
 assert store.settings.get_setting('container_smoke') == 'persisted'

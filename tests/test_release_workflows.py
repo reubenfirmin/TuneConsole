@@ -442,3 +442,52 @@ def test_aggregate_cannot_ignore_failed_or_missing_shard_coverage(result):
                                for name in ("plan", "unit", "browser", "coverage")}),
     })
     assert completed.returncode != 0
+
+
+def test_directly_executed_workflow_scripts_are_executable():
+    import re
+
+    checked = set()
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        data = workflow(path.stem)
+        for job in data.get("jobs", {}).values():
+            for step in job.get("steps", []):
+                run = step.get("run", "")
+                for line in run.splitlines():
+                    for match in re.finditer(r"(?:^|\s--\s|\s&&\s|\s)(packaging/[^\s'\"]+\.sh|scripts/[^\s'\"]+\.sh)\b", line):
+                        rel = match.group(1)
+                        # Skip shell invocations that pass the script as an argument to bash/sh.
+                        prefix = line[:match.start(1)].rstrip()
+                        if prefix.endswith(("bash", "sh")):
+                            continue
+                        target = ROOT / rel
+                        assert target.is_file(), rel
+                        assert os.access(target, os.X_OK), f"{rel} is executed directly in {path.name} but lacks +x"
+                        checked.add(rel)
+    assert {"packaging/macos/build.sh", "packaging/macos/build-release.sh", "packaging/macos/smoke.sh"} <= checked
+
+
+def test_packaging_smoke_probes_import_existing_yt_playlist_symbols():
+    import ast
+    import importlib
+    import re
+
+    checked = 0
+    for rel in ("packaging/container/smoke.py", "packaging/flatpak/smoke.py"):
+        source = (ROOT / rel).read_text(encoding="utf-8")
+        for line in source.splitlines():
+            stripped = line.strip()
+            if not re.match(r"^(?:from|import)\s+yt_playlist\b", stripped):
+                continue
+            node = ast.parse(stripped).body[0]
+            if isinstance(node, ast.ImportFrom):
+                module = importlib.import_module(node.module)
+                for alias in node.names:
+                    checked += 1
+                    if not hasattr(module, alias.name):
+                        importlib.import_module(f"{node.module}.{alias.name}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    checked += 1
+                    importlib.import_module(alias.name)
+    assert checked >= 10
