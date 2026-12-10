@@ -46,8 +46,8 @@ const chrome = {
     onUpdated: event(), onRemoved: event(),
     sendMessage: async (id, msg) => {
       sends.push({id, type: msg.type, playlist: msg.playlist});
-      if (msg.type === 'sensor-ping') return {ok: true, receiverRevision: 32, documentToken:'document',
-        mainVersion: 4, mainRevision: 8, mainAgeMs: 0};
+      if (msg.type === 'sensor-ping') return {ok: true, receiverRevision: 33, documentToken:'document',
+        mainVersion: 4, mainRevision: 29, mainAgeMs: 0};
       if (['fetch', 'player-control', 'rate', 'next'].includes(msg.type)) {
         attempts += 1;
         if (['missing_receiver', 'failed_injection', 'lost_retry_reply', 'next_missing_receiver'].includes(scenario)

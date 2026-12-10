@@ -2,7 +2,7 @@
 // and retries stay inside the extension; they never complete an app handshake.
 // Ask Music to fetch the saved playlist; never supply playback items ourselves.
 (() => {
-  const VERSION = 30;
+  const VERSION = 31;
   if (window.__tcRadioSession?.version === VERSION) return;
   let expected = null;
   let advanceFrom = null;
@@ -15,6 +15,7 @@
   let refreshError = null;
   let lastViewRefresh = "";
   let viewRefreshError = null;
+  let lastEnforced = "";
   const lifetime = new AbortController();
   window.__tcRadioSession?.dispose?.();
 
@@ -288,21 +289,23 @@
     }
     const app = document.querySelector("ytmusic-app")?.polymerController;
     if (typeof app?.handleQueueUpdateCommand !== "function") return "native playlist refresh unavailable";
-    let endpoint;
+    let endpoint = null;
     try {
       endpoint = currentEndpoint(app);
-    } catch (_) { return "playback endpoint unavailable"; }
-    // A bare-song endpoint omits playlistId or sets it to null, while the
-    // player reports the same absence as "". Normalize that optional identity
-    // without relaxing the launched-document token or exact sounding-song guard.
-    const endpointPlaylist = endpoint?.watchEndpoint?.playlistId ?? '';
-    const endpointPlaylistOk = attachingSeed
-      ? endpointPlaylist === current.playlist_ytm_id
-      : current.playlist_ytm_id === expected.playlist
-        ? endpointPlaylist === expected.playlist
-        : (endpointPlaylist === expected.playlist || endpointPlaylist === '');
-    if (!endpointPlaylistOk || endpoint?.watchEndpoint?.videoId !== current.video_id)
-      return "waiting for current playback endpoint";
+    } catch (_) {}
+    const watchEndpoint = endpoint?.watchEndpoint || null;
+    const endpointPlaylist = watchEndpoint?.playlistId ?? '';
+    const endpointVideo = watchEndpoint?.videoId || '';
+    // Do not handshake or wait on YouTube's watch-next endpoint when it is absent
+    // (or omits playlistId while #movie_player already owns expected.playlist).
+    // Only refuse when YouTube's endpoint actively conflicts on another song or
+    // another non-empty playlist.
+    const hasEndpointConflict =
+      (endpointVideo && endpointVideo !== current.video_id) ||
+      (attachingSeed
+        ? endpointPlaylist !== current.playlist_ytm_id
+        : Boolean(endpointPlaylist) && endpointPlaylist !== expected.playlist);
+    if (hasEndpointConflict) return "waiting for current playback endpoint";
 
     const key = JSON.stringify([expected, current.video_id]);
     if (lastRefresh !== key) {
@@ -323,12 +326,15 @@
     // and reconciles its own playback items, retaining the selected item.
     // In this handler index selects a steering chip, so omit the track index.
     // No seek, play, pause, track array, or direct store mutation is involved.
-    const {index, startTimeSeconds, ...watch} = endpoint.watchEndpoint;
-    // Seed playback has already begun. Fetch the saved
-    // queue around that same song; never seek, navigate, pause or play it again.
-    const fetchEndpoint = (attachingSeed || watch.playlistId !== expected.playlist)
-      ? {watchEndpoint: {videoId: current.video_id, playlistId: expected.playlist}}
-      : {...endpoint, watchEndpoint: watch};
+    const useFullEndpoint = !attachingSeed && watchEndpoint && watchEndpoint.playlistId === expected.playlist;
+    let fetchEndpoint;
+    if (useFullEndpoint) {
+      const {index, startTimeSeconds, ...watch} = watchEndpoint;
+      fetchEndpoint = {...endpoint, watchEndpoint: watch};
+    } else {
+      // Enforce our desired playlist directly from the confirmed player song.
+      fetchEndpoint = {watchEndpoint: {videoId: current.video_id, playlistId: expected.playlist}};
+    }
     lastRefreshAt = Date.now();
     lastRefreshForced = forceRefresh;
     refreshAttempts++;
@@ -491,9 +497,70 @@
     }}}));
   }
 
-  document.addEventListener('ended', advanceSaved, {capture: true, signal: lifetime.signal});
-  // Manual Skip and native autoplay share the same saved boundary. A stale
-  // Music queue is repaired here; the app never waits or races it with Play.
+  function onEndedLocalGuard(event) {
+    // Only suppress Music's native autoplay when the next saved track is local audio.
+    // Ordinary YouTube-to-YouTube transitions are driven by playback_ended -> backend ->
+    // enforceNext so we never swallow ended events or guess YouTube state locally.
+    const video = document.querySelector('#movie_player video') ||
+      document.querySelector('ytmusic-player video') || document.querySelector('video');
+    if (!advanceFrom?.localAfter?.length || !video || !video.ended ||
+        (event && event.target !== video)) return;
+    const current = player(), native = nativePlayback();
+    let slot = playbackSlot(current, native);
+    if (!slot && expected && current.video_id) {
+      const matches = expectedIndicesFor([current.video_id]);
+      const missingRow = current.playlist_ytm_id === expected.playlist && !native.selectedItem &&
+        matches.length === 1 && (!native.playlistIds || native.playlistIds.every(id => id === expected.playlist));
+      if (missingRow) slot = {savedIndex: matches[0], loadedIndex: -1};
+    }
+    if (!slot ||
+        !current.brand_known || current.brand_id !== advanceFrom.brandId ||
+        document.querySelector('.ad-showing, .ad-interrupting')) return;
+    if (!advanceFrom.localAfter.includes(slot.savedIndex)) return;
+    // Notify our sensor before stopping propagation so playback_ended / mixed-ended always fire.
+    try { window.__tcNowPoller?.onEnded?.(event); } catch (_) {}
+    event?.preventDefault?.();
+    event?.stopImmediatePropagation();
+  }
+
+  function enforceNextPlayback(target, current, native) {
+    if (!target || !expected || !target.videoId) return {status: 'not requested', needed: false};
+    const targetIds = expectedIdsAt(target.index);
+    const allowed = targetIds.length ? targetIds : [target.videoId];
+    const onTarget = allowed.includes(current.video_id) && !current.ended &&
+      (current.playlist_ytm_id === expected.playlist || playlistMatches(current, native));
+    if (onTarget) {
+      lastEnforced = '';
+      return {status: 'confirmed', needed: false};
+    }
+    const conflictingPlaylist = current.playlist_ytm_id && current.playlist_ytm_id !== expected.playlist;
+    if (conflictingPlaylist) return {status: 'different playlist playing', needed: false};
+    if (document.querySelector('.ad-showing, .ad-interrupting')) return {status: 'ad playing', needed: false};
+    const stuckOnEnded = (current.ended || current.paused) &&
+      (!target.endedVideoId || current.video_id === target.endedVideoId || current.playlist_ytm_id === expected.playlist);
+    const wrongNextOnPlaylist = current.playlist_ytm_id === expected.playlist &&
+      current.video_id && !allowed.includes(current.video_id) && current.video_id !== target.endedVideoId;
+    if (!stuckOnEnded && !wrongNextOnPlaylist) return {status: 'waiting', needed: false};
+    const app = document.querySelector('ytmusic-app');
+    const url = '/watch?' + new URLSearchParams({v: target.videoId, list: expected.playlist, index: target.index});
+    const enforceKey = `${expected.playlist}:${target.index}:${target.videoId}:${target.endedVideoId || ''}`;
+    if (lastEnforced !== enforceKey) {
+      lastEnforced = enforceKey;
+      if (app?.polymerController) {
+        app.dispatchEvent(new CustomEvent('yt-navigate', {bubbles: true, composed: true, detail: {endpoint: {
+          watchEndpoint: {videoId: target.videoId, playlistId: expected.playlist, index: target.index},
+          commandMetadata: {webCommandMetadata: {url}},
+        }}}));
+        return {status: 'navigated', needed: true, url, fallbackReady: false};
+      }
+      return {status: 'fallback_needed', needed: true, url, fallbackReady: true};
+    }
+    return {status: 'fallback_needed', needed: true, url, fallbackReady: true};
+  }
+
+  document.addEventListener('ended', onEndedLocalGuard, {capture: true, signal: lifetime.signal});
+  // Manual Skip shares the saved boundary; automatic end-of-track advancement is
+  // handled via playback_ended -> backend -> enforceNext.
   window.addEventListener('tc-next', event => advanceSaved(event, true), {signal: lifetime.signal});
 
   function playlistRows() {
@@ -545,6 +612,16 @@
     }
   }
 
+  function endpointDiagnostic(current) {
+    let endpoint = null;
+    try { endpoint = currentEndpoint(); } catch (_) { return 'error'; }
+    const watch = endpoint?.watchEndpoint;
+    if (!watch) return 'missing';
+    if (watch.videoId && watch.videoId !== current.video_id) return 'video-mismatch';
+    if (watch.playlistId && expected && watch.playlistId !== expected.playlist) return 'playlist-mismatch';
+    return watch.playlistId ? 'match' : 'no-playlist';
+  }
+
   function snapshot() {
     const current = player(), native = nativePlayback();
     const slot = playbackSlot(current, native);
@@ -554,6 +631,7 @@
       savedIndex: slot ? slot.savedIndex : null,
       playback_synced: playbackMatches(),
       page_synced: pageMatches(),
+      endpointState: endpointDiagnostic(current),
       refreshRequest: {attempts: refreshAttempts, error: refreshError},
       viewRefreshError,
       pageVideoIds: playlistRows().map(rowVideoId).filter(Boolean),
@@ -568,6 +646,7 @@
       // A local source has acquired playback. Old queue hints cannot own
       // a later ended event or attach themselves to another Music song.
       expected = advanceFrom = null;
+      lastEnforced = "";
       observedAliases.clear();
       return {ok: true};
     },
@@ -579,20 +658,24 @@
     },
     refresh,
     update(frame) {
-      if (expected?.playlist && expected.playlist !== frame.playlist) observedAliases.clear();
+      if (expected?.playlist && expected.playlist !== frame.playlist) {
+        observedAliases.clear();
+        lastEnforced = "";
+      }
       expected = {playlist: frame.playlist, videoIds: frame.videoIds,
         videoIdGroups: frame.videoIdGroups ?? null, seedPlayback: frame.seedPlayback};
       advanceFrom = frame.advanceFrom ?? null;
       const current = player();
       const native = nativePlayback();
+      const enforce = frame.enforceNext ? enforceNextPlayback(frame.enforceNext, current, native) : {status: 'not requested', needed: false};
       const matching = current.playlist_ytm_id === frame.playlist || !!playbackSlot(current, native);
       const autoplay = matching ? autoplayOff() : "waiting for session playlist";
-      const refreshed = frame.refresh ? refresh(frame.forceRefresh === true) : "not requested";
+      const refreshed = enforce.needed ? "enforcing next song" : (frame.refresh ? refresh(frame.forceRefresh === true) : "not requested");
       // The native refresh and browse page have independent state. Wait for the
       // private native adoption before refreshing the visible playlist. This
       // execution state is never sent to the app as completion evidence.
       const viewRefresh = playbackMatches() ? refreshView() : "waiting for playback refresh";
-      return {...snapshot(), ok: true, autoplay, refresh: refreshed, viewRefresh};
+      return {...snapshot(), ok: true, autoplay, refresh: refreshed, viewRefresh, enforce};
     },
   };
 })();

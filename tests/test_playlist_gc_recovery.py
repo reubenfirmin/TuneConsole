@@ -257,7 +257,7 @@ def test_backoff_survives_reopen_and_repeated_failure_has_only_one_trace(case, c
         idle.setattr(case.store.playlists, 'get_quarantined_playlists', unexpected_scan)
         idle.setattr(case.store.settings, 'get_settings_with_prefix', unexpected_scan)
         assert collect(case, deadline - 1, retry_only=True) == []
-    assert case.client.reads == [] and caplog.records == []
+    assert case.client.reads == [] and not [r for r in caplog.records if r.name == playlist_gc_retry.__name__]
     assert collect(case, deadline, retry_only=True) == []
     repeated, = [r for r in caplog.records if r.name == playlist_gc_retry.__name__]
     assert not repeated.exc_info

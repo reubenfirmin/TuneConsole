@@ -511,3 +511,48 @@ def test_retuning_also_refreshes_the_native_tail_and_preserves_current_playback(
     assert requests[-1].advance_from == ((0, 1), '')
     assert h.radio.session.position == 0 and h.radio.session.transition == 0
     assert h.playing['position'] == 45 and h.playing['video_id'] == 'switch-0'
+
+
+def test_playback_ended_over_bridge_ws_dispatches_enforced_next_radio_session(switched_radio):
+    from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
+
+    h = switched_radio
+    # Replace current YouTube video IDs with valid 11-char IDs so /bridge/ws accepts playback_ended.
+    vids = ['7PQRWVqrST8', 'NextSong002', 'NextSong003']
+    current_vids = [track['video_id'] for track in h.radio.session.tracks[:3]]
+    for idx, (old_vid, vid) in enumerate(zip(current_vids, vids)):
+        h.ctx.store.conn.execute(
+            "UPDATE track_sources SET video_id=? WHERE video_id=?", (vid, old_vid))
+        h.radio.session.tracks[idx]['video_id'] = vid
+    h.ctx.store.conn.commit()
+    mirror = h.ctx.store.playlists.mirror_state(h.radio.session.local_id)
+    provider_playlist = mirror['provider_playlist_id']
+
+    with h.client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as ws:
+        # 1) Wrong playlist is ignored.
+        ws.send_json({
+            'type': 'playback_ended', 'videoId': vids[0], 'playlist': 'PL_OTHER',
+            'brandId': '', 'brandKnown': True, 'outputEnded': True,
+        })
+        # 2) Unknown brand is ignored.
+        ws.send_json({
+            'type': 'playback_ended', 'videoId': vids[0], 'playlist': provider_playlist,
+            'brandId': '', 'brandKnown': False, 'outputEnded': True,
+        })
+        # 3) Matching song 1 end triggers a NEW radio-session frame with enforceNext for song 2.
+        ws.send_json({
+            'type': 'playback_ended', 'videoId': vids[0], 'playlist': provider_playlist,
+            'brandId': '', 'brandKnown': True, 'outputEnded': True,
+        })
+        enforced = ws.receive_json()
+        assert enforced['type'] == 'radio-session'
+        assert enforced['playlist'] == provider_playlist
+        assert enforced['videoIds'] == vids
+        assert enforced['refresh'] is True
+        assert enforced['enforceNext'] == {
+            'videoId': vids[1], 'index': 1, 'endedVideoId': vids[0],
+        }
+        # 4) Stopped session ignores playback_ended.
+        assert h.radio.stop()['ok']
+        assert h.radio.handle_playback_ended(
+            video_id=vids[1], playlist=provider_playlist, brand_id='', brand_known=True) is False

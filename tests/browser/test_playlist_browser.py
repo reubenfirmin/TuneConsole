@@ -1,5 +1,6 @@
 """Persist a playlist rename through the rendered detail page."""
 import socket
+import time
 from pathlib import Path
 
 import pytest
@@ -345,6 +346,9 @@ def test_suggestion_metadata_survives_an_older_completion(
         window.originalSong = document.querySelector('tr[data-vid="v0"]');
         window.originalDock = document.querySelector('.global-now-playing');
     }''')
+    deadline = time.monotonic() + 10
+    while not initial and time.monotonic() < deadline:
+        page.wait_for_timeout(20)
     assert len(initial) == 1
     if completion_before_add:
         with page.expect_response(cells_url):

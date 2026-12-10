@@ -288,7 +288,8 @@ def stalled_page_routes(page):
     try:
         yield held
     finally:
-        for route in held:
+        while held:
+            route = held.pop(0)
             try:
                 route.abort()
             except Error as error:
@@ -298,7 +299,7 @@ def stalled_page_routes(page):
                 # Python's handler future unresolved. The driver has already
                 # handled this request; fallback releases that local future.
                 route.fallback()
-        page.unroute_all(behavior='wait')
+        page.unroute_all(behavior='ignoreErrors')
 
 
 @pytest.fixture

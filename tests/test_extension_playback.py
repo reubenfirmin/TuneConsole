@@ -102,10 +102,10 @@ const chrome = {
         return {playing:true,videoId:'song',playlist:'PL_new',
           playbackId:(scenario==='early_playback_stale'?'b':'a').repeat(32)};
       if (scenario.startsWith('next_account') && msg.type === 'sensor-ping')
-        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?32:14,
+        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?33:14,
           documentToken:'document'};
       if (scenario.startsWith('confirmed_')) {
-        if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?31:32};
+        if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?31:33};
         if (msg.type==='player-control') {
           const attempts = messages.filter(message=>message.type==='player-control').length;
           if (scenario==='confirmed_lost_reply') throw Error('The message port closed before a response was received.');
@@ -115,8 +115,8 @@ const chrome = {
         }
       }
       if(msg.type==='sensor-ping')return {ok:true,receiverRevision:scenario==='paused_legacy'?8:
-        scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:32,
-        documentToken:'document',mainVersion:4,mainRevision:28,mainAgeMs:0};
+        scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:33,
+        documentToken:'document',mainVersion:4,mainRevision:29,mainAgeMs:0};
       if(msg.type==='pause-for-tv')return {ok:true,paused:scenario!=='tv_pause_failed'};
       if(scenario==='rating_handoff' && msg.type==='rate')
         return {ok:msg.videoId===(id===2?'A':'B'),error:'The playing song changed'};

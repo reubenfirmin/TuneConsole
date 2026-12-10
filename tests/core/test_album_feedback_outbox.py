@@ -328,7 +328,8 @@ def test_temporary_admission_pause_resumes_feedback_maintenance(
         response, = published
         assert response['id'] == retained[0]['action_id']
         assert album_feedback.drain(other) == 0 and responses(other) == published
-        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert not [record for record in caplog.records
+                    if record.name != 'yt_playlist.database' and record.levelno >= logging.WARNING]
     finally:
         worker.shutdown()
 

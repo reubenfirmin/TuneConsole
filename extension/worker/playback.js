@@ -613,6 +613,24 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
         msg = Object.assign({}, msg, {type: "now-heartbeat"});
       }
     }
+    if (msg.type === "playback_ended") {
+      if (srcTabId == null) return;
+      const owner = await pickTab();
+      if (superseded()) return;
+      if (owner) playbackTabId = owner.id;
+      if (!owner || srcTabId !== playbackTabId) return;
+      send({
+        type: "playback_ended",
+        videoId: msg.videoId,
+        playlist: msg.playlist || "",
+        playbackId: msg.playbackId ?? null,
+        brandId: msg.brandId || "",
+        brandKnown: msg.brandKnown === true,
+        outputEnded: msg.outputEnded === true,
+        queueItem: msg.queueItem ?? null,
+      });
+      return;
+    }
     if (msg.type === "pevent" && msg.kind === "mixed-ended" &&
         (srcTabId == null || srcTabId !== playbackTabId)) return;
     if (msg.type === "pevent" && ["state", "tick", "bye"].includes(msg.kind)) {

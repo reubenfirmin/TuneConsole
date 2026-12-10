@@ -5,7 +5,7 @@
 // classifies skips/completions/sessions from the raw stream.
 (function () {
   var SENSOR_VERSION = 4;
-  var SENSOR_REVISION = 28; // Implementation changes can replace a compatible, healthy sensor.
+  var SENSOR_REVISION = 29; // Implementation changes can replace a compatible, healthy sensor.
   var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   var previous = window.__tcNowPoller;
   if (previous && previous.version === SENSOR_VERSION && Number.isSafeInteger(previous.revision) &&
@@ -15,6 +15,7 @@
 
   var TICK_MS = 30000;   // position heartbeat while playing (crash insurance)
   var last = { videoId: "", playlist: "", position: 0, duration: 0, furthestPosition: null };
+  var lastEndedKey = "";
   var lastTickAt = 0;
   var bindings = [];
   var boundVideo = null;
@@ -335,7 +336,10 @@
       post("track_exit", {});
     }
     measureListening(v, info);
-    if (info.videoId !== last.videoId) lastTickAt = 0;
+    if (info.videoId !== last.videoId) {
+      lastTickAt = 0;
+      lastEndedKey = "";
+    }
     last = { videoId: info.videoId, playlist: info.playlist,
              outputObserved: last.videoId === info.videoId && last.outputObserved,
              ended: info.ended === true && !info.bindingConflict && !adPlaying() &&
@@ -381,6 +385,39 @@
     bindings = [];
     boundVideo = null;
   }
+  function emitPlaybackEnded(videoId, playlist, outputEnded, queueItem) {
+    if (!videoId || adPlaying()) return;
+    var key = videoId + ":" + (playlist || "");
+    if (key === lastEndedKey) return;
+    lastEndedKey = key;
+    post("playback_ended", {
+      videoId: videoId,
+      playlist: playlist || "",
+      outputEnded: !!outputEnded,
+      queueItem: queueItem || null,
+    });
+  }
+  function handleVideoEnded(v, nativeEvent) {
+    if (poller.stopped || !v || v !== nativeVideo()) return;
+    var info = playerInfo();
+    var videoId = last.videoId || info.videoId;
+    if (!videoId) return;
+    var playlist = last.videoId ? last.playlist : info.playlist;
+    measureListening(v, {videoId: videoId, ended: true}, true);
+    reportListening();
+    last.position = v.currentTime || last.position;
+    last.duration = v.duration || last.duration;
+    // A poll can see video.ended before this event is delivered. Completion
+    // belongs to the output we observed, not its readiness after it stopped.
+    var outputEnded = nativeEvent?.isTrusted === true && last.outputObserved && !adPlaying();
+    post("ended", {outputEnded: outputEnded});
+    emitPlaybackEnded(videoId, playlist, outputEnded, info.queueItem);
+    if (outputEnded) {
+      last.outputObserved = false;
+      if (startedTrack === videoId + ":" + playlist) startedTrack = null;
+      last.furthestPosition = null;
+    }
+  }
   function bindVideo(v) {
     if (v === boundVideo) return;
     unbindVideo();
@@ -391,20 +428,8 @@
         if (poller.stopped || v !== boundVideo || v !== nativeVideo()) return;
         // YTM's own ended listener can already have advanced its API to the next song. Finish
         // the observed track before a later play event/poll adopts that new identity.
-        if (event === "ended" && last.videoId) {
-          measureListening(v, {videoId: last.videoId, ended: true}, true);
-          reportListening();
-          last.position = v.currentTime || last.position;
-          last.duration = v.duration || last.duration;
-          // A poll can see video.ended before this event is delivered. Completion
-          // belongs to the output we observed, not its readiness after it stopped.
-          var outputEnded = nativeEvent?.isTrusted === true && last.outputObserved && !adPlaying();
-          post(kind, {outputEnded: outputEnded});
-          if (outputEnded) {
-            last.outputObserved = false;
-            if (startedTrack === last.videoId + ":" + last.playlist) startedTrack = null;
-            last.furthestPosition = null;
-          }
+        if (event === "ended") {
+          handleVideoEnded(v, nativeEvent);
           return;
         }
         // Media events can happen between polls; sample their actual identity and position.
@@ -448,7 +473,13 @@
       if (v?.error?.code === 3) playbackFailure = 'media_decode';
       if (v?.error?.code === 4) playbackFailure = 'media_unsupported';
       if (!info.videoId || info.bindingConflict || adPlaying() || outputReady) playbackFailure = undefined;
-      if (outputReady) last.outputObserved = true;
+      if (outputReady) {
+        last.outputObserved = true;
+        if (!v.paused) lastEndedKey = "";
+      }
+      if (ended && info.videoId) {
+        emitPlaybackEnded(info.videoId, info.playlist, last.outputObserved, info.queueItem);
+      }
       // A document-idle sensor can miss the event on a fast navigation.
       if (!v || v.paused || v.readyState >= 3 && !v.seeking && v.currentTime > 0) {
         reportStart(v, info, now, "media-sample");
@@ -503,7 +534,8 @@
   function periodicSample() {
     if (typeof document !== "undefined" && document.hidden) {
       var v = nativeVideo();
-      if (!v || v.paused) return;
+      var info = playerInfo();
+      if (!v || (v.paused && !v.ended && !info.ended)) return;
     }
     sample();
   }
@@ -521,6 +553,7 @@
   // A legacy boolean marker cannot stop its old interval; content.js ignores its unversioned frames.
   var poller = window.__tcNowPoller = { version: SENSOR_VERSION, revision: SENSOR_REVISION,
     listening: listening,
+    onEnded: function (nativeEvent) { handleVideoEnded(nativeVideo(), nativeEvent); },
     lastSampleAt: null, stopped: false, stop: function () {
     poller.stopped = true;
     clearInterval(timer);

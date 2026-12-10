@@ -196,8 +196,10 @@ def test_bundle_failure_preserves_traceback_retry_and_last_good_pool(store, monk
     worker = RecWorker(SimpleNamespace(store=store, now_fn=lambda: 1000,
                                       logger=logging.getLogger('test')))
     try:
+        caplog.clear()
         assert worker._refresh_bundles() is None
-        warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        warnings = [record for record in caplog.records
+                    if record.name == 'test' and record.levelno >= logging.WARNING]
         assert len(warnings) == 1
         assert warnings[0].exc_info and 'retry_backoff=' in warnings[0].message
         assert 'forced preparation failure' in caplog.text

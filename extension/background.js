@@ -18,7 +18,8 @@ const tuneConsole = (() => {
     }});
   const requests = createRequestForwarder({origin: TC_CONFIG.musicOrigin, tabs, sensors});
   let playlists;
-  const radio = createRadioSession({pickTab: playback.pickTab, warn, report: frame => transport.send(frame),
+  const radio = createRadioSession({origin: TC_CONFIG.musicOrigin, pickTab: playback.pickTab, warn,
+    report: frame => transport.send(frame),
     hasPendingPlaylist: playlist => playlists?.hasPending?.(playlist) === true});
   playlists = createPlaylistRequirements({requests, origin: TC_CONFIG.musicOrigin, warn,
     report: frame => transport.send(frame),

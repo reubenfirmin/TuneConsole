@@ -434,6 +434,30 @@ def build(ctx, *, observations=None) -> APIRouter:
                         except Exception:
                             logger.warning("failed to persist play event", exc_info=True)
                     continue
+                if kind == "playback_ended":
+                    video_id = msg.get("videoId")
+                    playback_id = msg.get("playbackId")
+                    playlist = msg.get("playlist") if isinstance(msg.get("playlist"), str) else ""
+                    brand_id = msg.get("brandId") if isinstance(msg.get("brandId"), str) else ""
+                    brand_known = msg.get("brandKnown") is True
+                    output_ended = msg.get("outputEnded") is True
+                    if isinstance(video_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                        if output_ended:
+                            bridge.track_ended(video_id, playback_id)
+                        radio = getattr(ctx, "radio", None)
+                        if radio is not None and hasattr(radio, "handle_playback_ended"):
+                            try:
+                                await run_in_threadpool(
+                                    radio.handle_playback_ended,
+                                    video_id=video_id,
+                                    playlist=playlist,
+                                    playback_id=playback_id,
+                                    brand_id=brand_id,
+                                    brand_known=brand_known,
+                                )
+                            except Exception:
+                                logger.warning("failed to handle playback_ended", exc_info=True)
+                    continue
                 if kind == "pevent":
                     now = getattr(ctx, "now_fn", time.time)()
                     if msg.get("kind") == "mixed-ended":

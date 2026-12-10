@@ -995,3 +995,84 @@ window.__tcNowPoller.stop();
     result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
                             text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_playback_ended_emits_from_dom_ended_and_background_player_state_zero_once():
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is required to exercise the extension main-world sensor')
+    script = r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const source = fs.readFileSync('extension/nowplaying_main.js', 'utf8');
+const messages = [], timers = new Map();
+let nextTimer = 1, playerState = 1, currentVideo = '7PQRWVqrST8', currentPlaylist = 'PLCnjxPSV_j8A';
+const handlers = new Map();
+const video = {
+  paused: false, ended: false, muted: false, volume: 1, currentTime: 40, duration: 200,
+  readyState: 4, seeking: false, error: null,
+  addEventListener(name, fn) { handlers.set(name, fn); },
+  removeEventListener(name) { handlers.delete(name); },
+};
+const player = {
+  getVideoData: () => ({video_id: currentVideo, title: 'Song', author: 'Artist'}),
+  getPlaylistId: () => currentPlaylist,
+  getPlayerState: () => playerState,
+  getCurrentTime: () => video.currentTime,
+  getDuration: () => video.duration,
+  getPlayerResponse: () => ({videoDetails: {videoId: currentVideo, lengthSeconds: '200'}}),
+};
+const doc = {
+  hidden: false,
+  title: 'Song - YouTube Music',
+  querySelector: sel => sel === '#movie_player' ? player : sel.includes('video') ? video : null,
+  addEventListener() {}, removeEventListener() {},
+};
+const window = {
+  location: {origin: 'https://music.youtube.com'},
+  ytcfg: {get: key => key === 'LOGGED_IN' ? true : ''},
+  postMessage: msg => messages.push(msg),
+  addEventListener() {}, removeEventListener() {},
+};
+const context = vm.createContext({
+  window, document: doc, location: window.location, navigator: {},
+  setInterval(fn) { const id = nextTimer++; timers.set(id, fn); return id; },
+  clearInterval(id) { timers.delete(id); },
+  Date, Math, Number, String, Array, Object,
+});
+vm.runInContext(source, context);
+const poll = () => { for (const fn of timers.values()) fn(); };
+const endedFrames = () => messages.map(m => m.__tcPlayer).filter(e => e?.kind === 'playback_ended');
+
+// 1) Active playback -> DOM ended emits playback_ended once; subsequent polls do not duplicate.
+poll();
+video.ended = true;
+video.paused = true;
+handlers.get('ended')({isTrusted: true, target: video});
+assert.equal(endedFrames().length, 1);
+assert.deepEqual(
+  {videoId: endedFrames()[0].videoId, playlist: endedFrames()[0].playlist, outputEnded: endedFrames()[0].outputEnded},
+  {videoId: '7PQRWVqrST8', playlist: 'PLCnjxPSV_j8A', outputEnded: true}
+);
+poll();
+assert.equal(endedFrames().length, 1, 'polling an already-ended song must not duplicate playback_ended');
+
+// 2) Next song ends in a HIDDEN background tab via playerState === 0 without DOM ended firing.
+currentVideo = 'NextSong123';
+video.ended = false;
+video.paused = false;
+playerState = 1;
+poll();
+doc.hidden = true;
+video.paused = true;
+playerState = 0;
+poll();
+assert.equal(endedFrames().length, 2, 'hidden background tab must still emit playback_ended on playerState === 0');
+assert.equal(endedFrames()[1].videoId, 'NextSong123');
+assert.equal(endedFrames()[1].playlist, 'PLCnjxPSV_j8A');
+poll();
+assert.equal(endedFrames().length, 2, 'state === 0 polling must emit playback_ended only once per song');
+window.__tcNowPoller.stop();
+"""
+    result = subprocess.run([node, '-e', script], cwd=Path(__file__).resolve().parents[1],
+                            text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr

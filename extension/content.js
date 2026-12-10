@@ -7,7 +7,7 @@
 (() => {
   const SENSOR_VERSION = 4;
   const MIN_SENSOR_REVISION = 8;
-  const RECEIVER_REVISION = 32;
+  const RECEIVER_REVISION = 33;
   const targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   const previous = window.__tcBridgeLoaded;
   if (Number.isSafeInteger(previous?.revision) && previous.revision >= RECEIVER_REVISION && !previous.stopped) return;
@@ -849,6 +849,23 @@
     if ((ev.data.__tcPlayer || ev.data.__tcNow) && ev.data.__tcSensorVersion !== SENSOR_VERSION) return;
     if (ev.data.__tcPlayer) {
       const p = ev.data.__tcPlayer;
+      if (p.kind === "playback_ended") {
+        if (p.videoId && !unverifiedResume(p.videoId)) {
+          try {
+            chrome.runtime.sendMessage({
+              type: "playback_ended",
+              videoId: p.videoId,
+              playlist: p.playlist || "",
+              playbackId,
+              brandId: p.brandId || "",
+              brandKnown: p.brandKnown === true,
+              outputEnded: p.outputEnded === true,
+              queueItem: p.queueItem ?? null,
+            }).catch(() => {});
+          } catch {}
+        }
+        return;
+      }
       if (p.kind === "ended" && p.outputEnded === true && !unverifiedResume(p.videoId)) {
         if (p.brandKnown && p.videoId) endedPlayback = {
           videoId: p.videoId, playlist: p.playlist, brandId: p.brandId || ""

@@ -1433,6 +1433,63 @@ class PlaylistRadio:
                         s.queue_command = request
             return request
 
+    def handle_playback_ended(self, *, video_id, playlist='', playback_id=None,
+                              brand_id='', brand_known=False):
+        """Respond to extension playback_ended by dispatching desired next/queue state."""
+        with self.lock:
+            s = self.session
+            if s is None or not self._is_current(s):
+                return False
+            local_id = s.local_id
+            intent = s.playback_intent
+            seed_video_id, seed_playback_id = s.seed_video_id, s.seed_playback_id
+            position = s.position
+        if intent is not None and not self.ctx.bridge.playback_intent_current(intent):
+            return False
+        mirror = self.ctx.store.playlists.mirror_state(local_id)
+        if not mirror or not mirror.get('provider_playlist_id'):
+            return False
+        provider_playlist = mirror['provider_playlist_id']
+        playlist_matches = (playlist == provider_playlist) or (
+            not playlist and playback_id and playback_id == seed_playback_id and video_id == seed_video_id
+        )
+        if not playlist_matches:
+            return False
+        request = self._recording_queue_request(s, mirror)
+        if request is None:
+            return False
+        if request.advance_from is not None:
+            expected_brand = request.advance_from[1]
+            if not brand_known or brand_id != expected_brand:
+                return False
+        groups = request.video_id_groups or tuple((vid,) for vid in request.video_ids)
+        matches = [i for i, group in enumerate(groups) if video_id in group]
+        if not matches:
+            return False
+        if len(matches) == 1:
+            ended_index = matches[0]
+        elif position in matches:
+            ended_index = position
+        else:
+            ended_index = next((i for i in matches if i >= max(0, position)), matches[-1])
+        if ended_index in request.local_after:
+            return False
+        next_index = ended_index + 1
+        if next_index >= len(request.video_ids):
+            return False
+        next_video = request.video_ids[next_index]
+        enforced = replace(request, enforce_next=(next_video, next_index, video_id))
+        sent = self.playback.dispatch(enforced, intent=intent)
+        if sent:
+            with self.lock:
+                if s is self.session and intent == s.playback_intent:
+                    s.queue_command = enforced
+            logger.info(
+                'Radio playback ended; enforcing next song: playlist=%s ended=%s next=%s index=%d',
+                provider_playlist, video_id, next_video, next_index,
+            )
+        return sent
+
     def _send_recording_membership(self, s, mirror):
         """One-way delivery of the saved playlist's songs; non-blocking single-flight."""
         with self.lock:

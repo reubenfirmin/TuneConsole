@@ -18,6 +18,7 @@ class PlaybackRequest:
     seed_playback: tuple[str, str] | None = None
     local_after: tuple[int, ...] = ()
     video_id_groups: tuple[tuple[str, ...], ...] = ()
+    enforce_next: tuple[str, int, str] | None = None
 
 
 class RadioPlayback:
@@ -37,6 +38,13 @@ class RadioPlayback:
             payload['advanceFrom'] = {'indices': list(indices), 'brandId': brand}
             if request.local_after:
                 payload['advanceFrom']['localAfter'] = list(request.local_after)
+        if request.enforce_next is not None:
+            next_video, next_index, ended_video = request.enforce_next
+            payload['enforceNext'] = {
+                'videoId': next_video,
+                'index': next_index,
+                'endedVideoId': ended_video,
+            }
         return {"type": "radio-session", **payload}
 
     def dispatch(self, request: PlaybackRequest, *, intent=None):

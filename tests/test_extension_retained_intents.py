@@ -7,7 +7,8 @@ import pytest
 
 
 @pytest.mark.parametrize('scenario', [
-    'controls_restart', 'navigation_restart', 'navigation_lost_reply', 'queue_restart', 'queue_one_way', 'next_restart',
+    'controls_restart', 'navigation_restart', 'navigation_lost_reply', 'queue_restart', 'queue_one_way',
+    'queue_enforce_tab_fallback', 'next_restart',
     'next_document_changed', 'superseded', 'expired', 'local_handoff', 'context_restart', 'album_context_restart',
 ])
 def test_retained_extension_work(scenario):
@@ -39,7 +40,19 @@ const chrome = {storage: {local: {
   },
 }, scripting: {executeScript: async frame => {
   if (!ready) throw Error('Document is loading');
-  if (frame.args) applied.push(copy(frame.args[0]));
+  if (frame.args) {
+    applied.push(copy(frame.args[0]));
+    if (scenario === 'queue_enforce_tab_fallback') {
+      const attempt = applied.filter(item => item.playlist).length;
+      return [{result:{ok:true,playback_synced:attempt >= 3,
+        enforce: attempt === 1
+          ? {status:'navigated',needed:true,url:'/watch?v=next&list=PL&index=1',fallbackReady:false}
+          : attempt === 2
+            ? {status:'fallback_needed',needed:true,url:'/watch?v=next&list=PL&index=1',fallbackReady:true}
+            : {status:'confirmed',needed:false},
+        player:{video_id:attempt >= 3 ? 'next' : 'first',playlist_ytm_id:'PL'}}}];
+    }
+  }
   return [{result:{ok:true,playback_synced:true,refresh:'requested',savedIndex:0,
     expected:{unbounded:'not-forwarded'},events:['not-forwarded'],
     native:{available:true,videoIds:Array(4001).fill('first'),playlistIds:['PL'],selectedIndex:0,
@@ -58,7 +71,7 @@ const make = () => {
   const musicTabs={list:async()=>present?[tab]:[],coordinate:fn=>Promise.resolve().then(fn),
     suppressBeforeUnload:async()=>null,navigateLoaded:async()=>false};
   const sensors={ping:async()=>({ok:ready||scenario.startsWith('next'),reply:{receiverRevision:
-    ready||scenario.startsWith('next')?32:0,documentToken,mainRevision:28}}),inject:async()=>{}};
+    ready||scenario.startsWith('next')?33:0,documentToken,mainRevision:29}}),inject:async()=>{}};
   const output=[];
   const playback=vm.runInContext('createPlayback',context)({origin:'https://music.youtube.com',
     appOrigin:'http://127.0.0.1:8765',musicTabs,sensors,send:frame=>{output.push(frame);return true;},warn:()=>{}});
@@ -114,6 +127,20 @@ const observe = async (worker, extra={}) => {
     assert.deepEqual(applied[0].videoIds,['first','next']);
     assert.equal(saved['radio-intent'],null,'private native completion retires the retained intent');
     assert.equal(worker.output.length,0,'no completion receipt or native snapshot may reach the app');
+  } else if(scenario==='queue_enforce_tab_fallback') {
+    ready=true;
+    const enforceNext={videoId:'next',index:1,endedVideoId:'first'};
+    await worker.radio.update({playlist:'PL',videoIds:['first','next'],refresh:true,enforceNext});
+    assert.equal(applied.length,1);
+    assert.deepEqual(applied[0].enforceNext,enforceNext);
+    assert(saved['radio-intent'],'enforcing intent stays active until player moves to target');
+    // Survives past 2 minutes (previous 120s expiry) on long songs, then falls back to tabs.update.
+    clock+=180000;
+    await worker.radio.tick();
+    assert.equal(tab.url,'https://music.youtube.com/watch?v=next&list=PL&index=1');
+    assert(saved['radio-intent']);
+    await worker.radio.tick();
+    assert.equal(saved['radio-intent'],null,'intent retires once target playback and queue confirm');
   } else if(scenario.startsWith('next')) {
     await worker.playback.next('first','main',false,'PL',2);
     const first=sent.find(frame=>frame.type==='next');assert(first.intentId);

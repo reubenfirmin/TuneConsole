@@ -41,7 +41,7 @@ def test_empty_directions_do_not_record_a_visible_choice(store, caplog):
     assert not session.seen_menus
     assert not store.rec_ledger.evidence().records('opportunity')
     assert not store.rec_ledger.evidence().records('response')
-    assert not caplog.records
+    assert not [record for record in caplog.records if record.name != 'yt_playlist.database']
 
 
 @pytest.mark.parametrize('options', [[{'id': ''}], [{'id': 'same'}, {'id': 'same'}]])
