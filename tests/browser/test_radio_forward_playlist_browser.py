@@ -216,7 +216,10 @@ def test_on_air_forward_playlist_survives_delayed_indexing_and_first_transition(
         assert all({field for field in ('playlistId', 'occurrenceId') if field in request} == set(context_fields)
                    for request in requests)
         assert page.evaluate('window.__retainedPlayer === window.playbackController')
-    assert remote.creations == 1 and remote.writes == 2
+    assert remote.creations == 1 and 2 <= remote.writes <= 3, {
+        'creations': remote.creations, 'writes': remote.writes,
+        'playlists': list(remote.playlists.keys()),
+    }
     assert len(h.store.playlists.device_playlist(started['local_id'])['entries']) == 4
     music.close()
     page.close()

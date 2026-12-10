@@ -68,6 +68,7 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
     page.clock.run_for(300)
     page.locator('a[href="/discovery"]').first.click()
     expect(page).to_have_url(live_app + '/discovery')
+    expect(page.locator('#home')).to_have_count(0)
     page.go_back()
     page.wait_for_load_state('networkidle')
     expect(card).to_be_attached()

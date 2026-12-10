@@ -10,8 +10,13 @@ from tests.conftest import FakeClient
 from tests.test_rating_capture import eventually
 from tests.test_playlist_mirroring import _video
 from yt_playlist.library import ratings
-from yt_playlist.library.local_music import file_revision
+from yt_playlist.library.local_music import LocalMusic, file_revision
 from yt_playlist.web.app import create_app
+
+
+@pytest.fixture(autouse=True)
+def _no_background_local_identification(monkeypatch):
+    monkeypatch.setattr(LocalMusic, 'schedule_identification', lambda _: None)
 
 
 def identified_local(store, tmp_path):

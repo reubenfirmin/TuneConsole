@@ -165,14 +165,11 @@ def test_on_air_polls_while_streams_pending_during_hidden_tab_and_resumes_on_foc
     expect(session.locator('.radio-direction').nth(1).locator('.radio-direction-heading')).to_be_enabled()
 
     # Once streams are loaded, hiding pauses polling and returning via focus resumes it.
-    status_after_focus = []
-    page.on('request', lambda req: status_after_focus.append(req.url) if '/radio/status' in req.url else None)
-    page.evaluate('''() => {
-      window.__tcHidden = false;
-      window.dispatchEvent(new Event('focus'));
-    }''')
-    page.wait_for_timeout(400)
-    assert len(status_after_focus) >= 1
+    with page.expect_request('**/radio/status', timeout=6000):
+        page.evaluate('''() => {
+          window.__tcHidden = false;
+          window.dispatchEvent(new Event('focus'));
+        }''')
 
 
 def test_clicking_logo_on_home_hash_reloads_when_shell_or_assets_change(updating_home, page):

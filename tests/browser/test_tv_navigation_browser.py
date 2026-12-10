@@ -122,10 +122,12 @@ def test_tv_survives_pages_controls_history_and_return_to_tv(page, live_app, tv_
 def test_failed_page_navigation_leaves_tv_running_and_can_be_retried(page, live_app, tv_ui, store):
     start_tv(page, live_app, store)
     page.route('**/playlists', lambda route: route.fulfill(status=503, body='Unavailable'))
-    page.locator('.topbar').get_by_role('link', name='Playlists', exact=True).click()
+    with page.expect_response('**/playlists') as failed:
+        page.locator('.topbar').get_by_role('link', name='Playlists', exact=True).click()
+    assert failed.value.status == 503
     expect(page.locator('main')).not_to_have_attribute('aria-busy', 'true')
     expect(page.locator('#toasts [role="alert"]')).to_have_count(0)
-    assert page.url == live_app + '/#tv'
+    expect(page).to_have_url(live_app + '/#tv')
     assert_same_player(page)
     page.unroute('**/playlists')
     expect(page.locator('main h1')).to_have_text('Playlists', timeout=10000)

@@ -185,7 +185,7 @@ def test_rating_http_boundary_keeps_diagnostics_in_logs_and_reports_confirmation
         eventually(lambda: (store.tracks.item_rating(owner, 'song') or {}).get('status') == 'LIKE')
         assert remote.rated == ([('song', 'LIKE')] if failed_at == 'player' else [])
         assert len(commands) == (1 if failed_at == 'player' else 0)
-        assert bool(list(store.choice_capture.file.rows(kind='recording_rating'))) == (failed_at == 'provider')
+        eventually(lambda: bool(list(store.choice_capture.file.rows(kind='recording_rating'))) == (failed_at == 'provider'))
 
 
 def test_held_native_control_cannot_block_http_or_newer_local_intent(store):

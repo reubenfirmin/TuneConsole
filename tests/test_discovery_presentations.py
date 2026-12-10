@@ -129,7 +129,10 @@ def test_visible_recording_endpoint_persists_and_logs_exact_subject_once(store, 
     assert 'added=1' in caplog.text and 'added=0' in caplog.text
 
 
-def test_local_listen_uses_the_same_presentation_and_retains_its_original_clock(store, tmp_path):
+def test_local_listen_uses_the_same_presentation_and_retains_its_original_clock(store, tmp_path, monkeypatch):
+    from yt_playlist.library.local_music import LocalMusic
+
+    monkeypatch.setattr(LocalMusic, 'schedule_identification', lambda _: None)
     recording = identified_local(store, tmp_path)
     entry = store.conn.execute('SELECT id FROM track_sources WHERE local_id=?', ('local-song',)).fetchone()[0]
     store.discovery.repository.add_track_membership(recording, entry, 20)

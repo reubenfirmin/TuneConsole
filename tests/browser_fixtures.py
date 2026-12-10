@@ -66,12 +66,22 @@ def _skip_passing_only_on_failure_artifacts():
     unneeded Chromium IPC on every passing browser case.
     """
     try:
+        from playwright.sync_api import Clock
         from pytest_playwright.pytest_playwright import ArtifactsRecorder
     except ImportError:
         yield
         return
+    import weakref
+
     original_create = ArtifactsRecorder.on_did_create_browser_context
     original_close = ArtifactsRecorder.on_will_close_browser_context
+    original_clock_install = Clock.install
+    installed_clocks = weakref.WeakSet()
+
+    def _clock_install(self, *args, **kwargs):
+        result = original_clock_install(self, *args, **kwargs)
+        installed_clocks.add(self)
+        return result
 
     def _on_did_create_browser_context(self, context):
         original_create(self, context)
@@ -87,6 +97,16 @@ def _skip_passing_only_on_failure_artifacts():
         })();""")
 
     def _on_will_close_browser_context(self, context):
+        # Always resume any paused fake clocks before context teardown so
+        # Playwright never closes a page stuck with a frozen fake clock.
+        for open_page in list(context.pages):
+            clock = getattr(open_page, 'clock', None)
+            if clock is not None and clock in installed_clocks:
+                installed_clocks.discard(clock)
+                try:
+                    clock.resume()
+                except Exception:
+                    pass
         node = getattr(self._request, 'node', None)
         rep_call = getattr(node, 'rep_call', None)
         rep_setup = getattr(node, 'rep_setup', None)
@@ -99,11 +119,13 @@ def _skip_passing_only_on_failure_artifacts():
             return
         return original_close(self, context)
 
+    Clock.install = _clock_install
     ArtifactsRecorder.on_did_create_browser_context = _on_did_create_browser_context
     ArtifactsRecorder.on_will_close_browser_context = _on_will_close_browser_context
     try:
         yield
     finally:
+        Clock.install = original_clock_install
         ArtifactsRecorder.on_did_create_browser_context = original_create
         ArtifactsRecorder.on_will_close_browser_context = original_close
 

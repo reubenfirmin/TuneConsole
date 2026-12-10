@@ -1094,6 +1094,8 @@ def test_save_keeps_loader_until_playlist_opens_without_a_confirmation_screen(ge
     assert page.evaluate('sessionStorage.getItem("tc-generated-playback")') is None
     assert page.evaluate('window.confirmationScreens') == 0
     expect(page.locator('.gen-done, [data-generated-playback]')).to_have_count(0)
+    if not popups[0].is_closed():
+        popups[0].wait_for_event('close', timeout=5000)
     assert popups[0].is_closed() and not errors
     assert len(provider.created) == 1 and len(frames) == 1
     assert bridge.now_playing['video_id'] == selected[0]
@@ -1193,6 +1195,8 @@ def test_unknown_mix_save_preserves_offer_without_duplicate_save(generation_app,
     expect(page.locator('.gen-focus:visible, .gen-back:visible')).to_have_count(0)
     expect(page.get_by_text('This mix may already be saved.', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='Check saved mix')).to_have_count(0)
+    if not transition.value.is_closed():
+        transition.value.wait_for_event('close', timeout=5000)
     assert transition.value.is_closed()
     assert requests == [None]
     assert len(provider.created) == 1 and len(frames) == 1
@@ -1257,6 +1261,8 @@ def test_rejected_mix_keeps_the_offer_available_without_a_result_screen(generati
         card.locator('.gen-play').click()
     expect(card.locator('[data-generation-error]')).to_contain_text('No songs were saved.')
     expect(card.locator('.gen-play')).to_be_enabled()
+    if not transition.value.is_closed():
+        transition.value.wait_for_event('close', timeout=5000)
     assert _selected(card) == selected and transition.value.is_closed()
     expect(page.locator('.gen-focus:visible, .gen-done')).to_have_count(0)
     assert len(provider.created) == 1 and len(frames) == 1

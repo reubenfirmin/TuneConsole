@@ -228,14 +228,27 @@ def test_status_polls_project_saved_session_without_loading_seed_menu(route_poc,
 
     monkeypatch.setattr(controller, 'bootstrap', no_seed_work)
     monkeypatch.setattr(controller, '_eligible_seeds', no_seed_work)
-    with TestClient(app_for(controller)) as client:
-        for _ in range(2):
-            state = client.get('/radio/status').json()
-            assert state['episode_id'] == before['episode_id']
-            assert [row['key'] for row in state['history']] == [row['key'] for row in before['history']]
-            assert state['title'] == before['title']
+    prepared = []
+    with monkeypatch.context() as status_only:
+        if restored:
+            # /radio/status schedules background warm-up via prepare(); pause it
+            # during the polls so the assertion checks status() projection itself
+            # rather than racing the background join() thread.
+            status_only.setattr(controller, 'prepare', lambda: prepared.append(True))
+        with TestClient(app_for(controller)) as client:
+            for _ in range(2):
+                state = client.get('/radio/status').json()
+                assert state['episode_id'] == before['episode_id']
+                assert [row['key'] for row in state['history']] == [row['key'] for row in before['history']]
+                assert state['title'] == before['title']
+        if restored:
+            assert prepared and controller.session is None
     if restored:
-        assert controller.session is None
+        # Also verify the real background prepare() restores the saved session
+        # without loading starter-menu seeds or replaying audio.
+        controller.prepare()
+        assert controller.work.wait(5)
+        controller.work.command(controller.stop_workers)
     no_audio_replay(frames)
 
 

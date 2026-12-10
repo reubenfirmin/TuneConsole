@@ -571,6 +571,7 @@ def test_home_star_retires_without_prior_story_views(store, page, monkeypatch, r
     if recent:
         clock['now'] += account_growth.MAIN_UNLOCKS_GRACE_S - 1
         page.reload(wait_until='domcontentloaded')
+        page.wait_for_function("Alpine.$data(document.querySelector('.home-growth'))?.growth?.nodes?.length > 0")
         assert not page.evaluate("Alpine.$data(document.querySelector('.home-growth')).growth.unlock_retired")
         expect(star).to_be_visible()
         clock['now'] += 1

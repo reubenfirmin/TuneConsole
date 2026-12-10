@@ -441,6 +441,8 @@ def test_failed_save_closes_loading_screen_and_keeps_the_draft(live_road_trip_ap
         release.set()
     expect(page.locator(".gen-done")).to_contain_text("Couldn't save")
     expect(page.get_by_role("button", name="Save playlist")).to_be_enabled()
+    if not loading.is_closed():
+        loading.wait_for_event("close", timeout=5000)
     assert loading.is_closed()
     expect(page).to_have_url(f"{base_url}/road_trip")
     expect(page.locator(".rt-row")).to_have_count(len(state["picked"]))

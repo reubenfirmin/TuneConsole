@@ -315,30 +315,37 @@ def test_tv_uses_prepared_pool_without_preview_and_shared_controls_own_video(pag
 
 
 def test_tv_waits_for_audio_pause_confirmation_and_rejects_failed_takeover(page, live_app, tv_ui, action_evidence):
+    import time
+
     pending = []
     page.route('**/home/tv/takeover', lambda route: pending.append(route))
+
+    def next_takeover():
+        deadline = time.monotonic() + 5
+        while not pending and time.monotonic() < deadline:
+            page.wait_for_timeout(10)
+        assert pending, 'Expected /home/tv/takeover request'
+        return pending.pop()
+
     page.goto(live_app + '/#tv')
     page.get_by_role('button', name='Play TV', exact=True).click()
     page.wait_for_function('window.tvPlayer')
     expect(page.locator('.tv-player iframe')).to_be_visible()
-    page.wait_for_timeout(150)
-    assert pending and page.evaluate('window.tvCalls') == []
+    first = next_takeover()
+    assert page.evaluate('window.tvCalls') == []
     page.evaluate('window.tvPlaybackControls.release()')
-    pending.pop().fulfill(json={'ok': True})
-    page.wait_for_timeout(100)
+    first.fulfill(json={'ok': True})
+    page.wait_for_function('window.tvCalls.length === 1 && window.tvCalls[0][0] === "pause"')
     assert page.evaluate('window.tvCalls') == [['pause', 'visual00000']]
     assert not page.evaluate('window.tvPlaybackControls.active()')
     # The same mounted player can be resumed deliberately, but still requires
     # a fresh confirmed handoff before it plays.
     page.evaluate('void window.tvPlaybackControls.command("toggle")')
-    page.wait_for_timeout(100)
-    assert pending
-    pending.pop().fulfill(status=409, json={'error': DIAGNOSTIC})
+    next_takeover().fulfill(status=409, json={'error': DIAGNOSTIC})
     expect(page.get_by_role('status').filter(has_text='Couldn’t start this video. Press play to try again.')).to_be_visible()
     assert_quiet_action(page)
     page.screenshot(path=action_evidence + '.png')
     assert page.evaluate('window.tvCalls') == [['pause', 'visual00000']]
     page.evaluate('void window.tvPlaybackControls.command("toggle")')
-    page.wait_for_timeout(100)
-    pending.pop().fulfill(json={'ok': True})
+    next_takeover().fulfill(json={'ok': True})
     page.wait_for_function('window.tvPlaybackControls.active() && window.tvCalls.at(-1)[0] === "play"')

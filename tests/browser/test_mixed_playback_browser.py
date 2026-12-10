@@ -1804,7 +1804,7 @@ def test_another_tab_can_resume_after_the_local_audio_owner_closes(mixed_app, pa
         assert attempt.locator('#playback-error').count() == 0
         attempt.get_by_role('table', name='All local tracks').get_by_role('button', name='Play First local', exact=True).click()
         expect(attempt.locator('.global-now-playing').get_by_role('button', name='Pause', exact=True)).to_be_visible()
-        assert page.evaluate('document.querySelector("audio")?.paused ?? true')
+        page.wait_for_function('document.querySelector("audio")?.paused ?? true')
     finally:
         attempt.close()
 
