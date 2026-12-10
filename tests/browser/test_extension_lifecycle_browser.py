@@ -755,6 +755,9 @@ def test_radio_launch_dispatches_in_the_loaded_tab_and_traces_playback(installed
             target = f'https://music.youtube.com/watch?playing=true&v={starting}&list=PL_radio'
             h.bridge.send_control({'type': 'navigate', 'url': target, 'radioLaunchId': launch_id})
             music.wait_for_url(target, wait_until='load')
+            if path == 'ignored':
+                music.wait_for_function('window.fixture && window.__tcNowPoller')
+                _sample(h, music)
             h.eventually(lambda: any(play['video_id'] == starting and play['playlist_ytm_id'] == 'PL_radio'
                                      for play in _plays(h)))
             h.eventually(lambda: any(launch_id in record.getMessage() and 'stage=playing' in record.getMessage()

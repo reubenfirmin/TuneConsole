@@ -47,7 +47,7 @@ def test_loading_and_paused_saved_playlist_is_protected_until_stop_or_disconnect
             assert not store.conn.execute('SELECT 1 FROM play_events').fetchone()
             assert gc_generated_playlists(store, {}, NOW, protected_playlists=player.protected_playlists) == []
 
-            page.wait_for_function('document.querySelector("audio").src.includes("local-audio")')
+            page.wait_for_function('Boolean(document.querySelector("audio")?.src?.includes("local-audio"))')
             page.unroute('**/local-audio/**')
             page.wait_for_function('!window.playbackController.state()?.starting')
             page.evaluate("window.playbackController.command('pause')")

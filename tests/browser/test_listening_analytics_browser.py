@@ -39,6 +39,7 @@ def prepare(store):
                     NOW-100*86400, store.discovery._origin('discovery'))
         store.playlists.mark_generated_playlist('PLZ')
         radio_provenance.remember(store.conn, 'radio')
+        player_rows = []
         for ago in range(84):
             for i in range(len(artists)):
                 count = max(0,round(2 + 2*math.sin(ago/(4+i%5) + i) - (ago%7 == 0)))
@@ -47,11 +48,17 @@ def prepare(store):
                     at = NOW-ago*86400-i*1000-j*100
                     playlist = ['PLZ', 'OLAK5uy_album', 'radio', 'LM'][(ago+i) % 4]
                     video = f'video-{i}-{song}'
-                    store.history.record_play_event(1,f'song-{i}-{song}',video,at,playlist_ytm_id=playlist)
-                    store.player_events.record_player_event(1,'listen_start',video,None,None,playlist,
-                        json.dumps({'rating':'LIKE' if ago%3 else 'INDIFFERENT'}),at)
+                    store.history.record_play_event(1,f'song-{i}-{song}',video,at,playlist_ytm_id=playlist,
+                                                    publish_progress=False)
+                    player_rows.append((1, 'listen_start', video, None, None, playlist,
+                                        json.dumps({'rating':'LIKE' if ago%3 else 'INDIFFERENT'}), at))
                     for offset in (0,30):
-                        store.player_events.record_player_event(1,'tick',video,offset,200,playlist,'{}',at+offset)
+                        player_rows.append((1, 'tick', video, offset, 200, playlist, '{}', at+offset))
+        store.conn.executemany(
+            'INSERT INTO player_events(account_id, kind, video_id, position, duration, '
+            'playlist_ytm_id, payload, at) VALUES (?,?,?,?,?,?,?,?)',
+            player_rows,
+        )
     ratings.record_confirmed(store,1,'video-0-0','LIKE',NOW-86400)
     ratings.record_confirmed(store,1,'video-1-0','DISLIKE',NOW-86400)
     assert listening_analytics.build(store,NOW+60)
@@ -66,7 +73,9 @@ def charts_history_template(_pristine_current_schema):
         identity = source.accounts.upsert_account('main', None, True)
         assert identity == 1
         source.playlists.upsert_playlist(identity, 'PLZ', 'Old Mix', 3, 'h', 0.0)
+        from tests.store_fixture_support import use_native_sql_calls
         with pytest.MonkeyPatch.context() as patch:
+            use_native_sql_calls(patch)
             patch.setenv('YT_PLAYLIST_LISTENING_CHARTS', '1')
             prepare(source)
         assert source.tracks.repository.source_count() == 144
@@ -729,6 +738,12 @@ def test_preparing_retry_and_empty_state(live_app,page,pending):
         else:
             route.fulfill(status=503, headers={'X-Read-Pending':'true', 'Retry-After':'1'})
 
+    page.route('**/static/listening-analytics.js*', lambda route: (
+        lambda resp: route.fulfill(
+            response=resp,
+            body=resp.body().replace(b'this.scheduleLoad(5000)', b'this.scheduleLoad(150)'),
+        )
+    )(route.fetch()))
     page.route('**/charts/listening-data', respond)
     page.goto(live_app + '/charts?view=analytics')
     charts = page.locator('[data-listening-analytics]')

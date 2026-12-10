@@ -107,6 +107,7 @@ def browser_store(tmp_path, _pristine_current_schema):
     """Exercise live serving and background writes through installed WAL readers."""
     database = Store(tmp_path / 'home.db')
     try:
+        database.conn.execute('PRAGMA synchronous=OFF')
         initialize_consumer(database, _pristine_current_schema)
         yield database
     finally:

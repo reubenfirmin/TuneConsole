@@ -63,7 +63,13 @@ def fake_extension(page, fail_capture=False, result=None, initially_stale=False)
     # Controlled source/transport for card tests. Sample replies are synthetic;
     # the real collection worker, storage, delivery and card UI remain active.
     owner_source = (EXT / 'worker/audio_sampler.js').read_text() + '\n' + (
-        EXT / 'worker/audio_collection.js').read_text()
+        EXT / 'worker/audio_collection.js').read_text().replace('5000 * 2', '200 * 2')
+    page.route('**/static/audio-vibe-collection.js*', lambda route: (
+        lambda resp: route.fulfill(
+            response=resp,
+            body=resp.body().replace(b'setInterval(tick, 2000)', b'setInterval(tick, 200)'),
+        )
+    )(route.fetch()))
     page.add_init_script('(() => {\n' + owner_source + '\n' + '''
       window.vibeCaptures=[];
       window.vibeCollectionMessages=[];
@@ -99,7 +105,7 @@ def fake_extension(page, fail_capture=False, result=None, initially_stale=False)
                   playbackStatus.snapshot?.now_playing?.position ?? 30,
                 source_position_at_start: playbackStatus.audioSnapshot?.now_playing?.position ??
                   playbackStatus.snapshot?.now_playing?.position ?? 30}};
-            setTimeout(()=>listeners.forEach(fn=>fn(result)),60);
+            setTimeout(()=>listeners.forEach(fn=>fn(result)),10);
           }};
         setTimeout(()=>window.vibeExtensionReady
           ? listeners.forEach(fn=>fn({type:'ready'})) : port.disconnect(),0);
@@ -124,7 +130,7 @@ def fake_extension(page, fail_capture=False, result=None, initially_stale=False)
           muted:playing.muted,tabMuted:playing.tab_muted,volume:playing.volume});
       }
       window.addEventListener('bridge-status',observe);
-      setInterval(observe,500);
+      setInterval(observe,100);
       chrome.runtime.connect=(_id,options)=>{
         if(options.name!=='tc-audio-collection') return sourceConnect();
         const listeners=[],commands=[],disconnects=[];
@@ -535,6 +541,12 @@ def test_cards_keep_the_close_button_in_place_across_the_stack(vibes_enabled, li
 
 def test_close_all_preserves_pending_labels_and_allows_later_plays(vibes_enabled, live_app, page, store):
     first, state = saved_banner(page, live_app, store)
+    page.route('**/static/audio-vibe-cards.js*', lambda route: (
+        lambda resp: route.fulfill(
+            response=resp,
+            body=resp.body().replace(b'5000 * 2', b'200 * 2').replace(b'2000 * 2', b'200 * 2'),
+        )
+    )(route.fetch()))
     page.route('**/audio-vibes/feedback', lambda route: route.fulfill(status=503, json={}))
     page.goto(live_app)
     dismiss_welcome(page)

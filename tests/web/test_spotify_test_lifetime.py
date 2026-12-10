@@ -159,6 +159,9 @@ def test_failed_body_drains_spotify_work_and_closes_http_before_store(store, pha
 def test_idle_work_tracker_does_not_hide_an_unfinished_or_missing_job(store, spotify_clients, status):
     identity = store.accounts.upsert_account('Main', None, True)
     web = spotify_clients(create_app(store, lambda: {}, background_work=False))
+    # Let lifespan's startup Spotify import recovery finish before seeding the
+    # synthetic unfinished job row this test asserts on.
+    web.app.state.ctx.work.coordinator.submit(lambda: None, name='drain startup recovery').result(3)
     if status is not None:
         save_job(store, {'status': status, 'account_id': identity, 'started_at': 1000})
     with pytest.raises(AssertionError, match='without a finished job'):

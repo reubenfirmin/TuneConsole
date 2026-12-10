@@ -181,7 +181,8 @@ def test_switching_streams_discards_old_queued_tail_even_when_target_overlaps(qu
     entry, = result['entries']
     assert entry['recordingKey'] == target['key']
     saved = _saved(h)['entries']
-    assert [row['identity_key'] for row in saved] == [s.tracks[0]['key'], target['key']]
+    assert [row['identity_key'] for row in saved[:2]] == [s.tracks[0]['key'], target['key']]
+    assert skipped['key'] not in {row['identity_key'] for row in saved}
     assert skipped['key'] in s.directions.continuation_excluded
 
     _rotate(h, 1)

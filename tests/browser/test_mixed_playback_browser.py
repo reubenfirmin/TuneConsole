@@ -229,9 +229,26 @@ def fixture_acoustid(monkeypatch, recordings_by_duration):
     ] if duration in recordings_by_duration else [])
 
 
-def connect_acoustid(page):
-    response = page.request.post(urljoin(page.url, '/settings/acoustid-key'), form={'key': 'fixture'})
+def connect_acoustid(page, base=None):
+    target = urljoin(base or page.url, '/settings/acoustid-key')
+    response = page.request.post(target, form={'key': 'fixture'})
     assert response.status == 204
+
+
+def scan_folder(page, base, music):
+    response = page.request.post(
+        f'{base}/setup/local-music',
+        form={'folder': str(music)},
+        headers={'HX-Request': 'true'},
+    )
+    assert response.ok
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        status = page.request.get(f'{base}/setup/local-music')
+        if 'Folder scanned.' in status.text():
+            return
+        page.wait_for_timeout(15)
+    pytest.fail('Local folder scan did not complete')
 
 
 @pytest.mark.parametrize('sources', [
@@ -708,11 +725,8 @@ def wait_for_tagged_file(page):
 def test_local_tracks_use_playlist_columns_and_song_actions(mixed_app, page, request, width):
     base, _, music = mixed_app
     page.set_viewport_size({'width': width, 'height': 900})
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    page.goto(f'{base}/library/local')
     wait_for_tagged_file(page)
 
     table = page.get_by_role('table', name='All local tracks')
@@ -887,10 +901,8 @@ def test_generated_redirect_without_a_mirror_starts_the_complete_local_playlist(
     base, _, music = mixed_app
     for index, path in enumerate(sorted(music.rglob('*.wav'))):
         path.write_bytes(audio_fixture(60 + index))
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
+    scan_folder(page, base, music)
+    page.goto(f'{base}/library/local')
     recording_selection.prepare(store)
     tracks = sorted(store.tracks.repository.local_playback_sources(), key=lambda row: row['id'])
     assert len(tracks) == 2
@@ -923,13 +935,10 @@ def test_generated_redirect_without_a_mirror_starts_the_complete_local_playlist(
 def test_local_metadata_uses_shared_genre_lookup(mixed_app, page, store, monkeypatch, request, identified):
     base, _, music = mixed_app
     page.set_viewport_size({'width': 1440, 'height': 1000})
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
+    scan_folder(page, base, music)
     if identified:
-        connect_acoustid(page)
-    open_local_tracks(page)
+        connect_acoustid(page, base)
+    page.goto(f'{base}/library/local')
     row = page.get_by_role('row').filter(has=page.get_by_role('link', name='First local', exact=True))
     expect(row).to_be_visible()
     if identified:
@@ -1102,10 +1111,7 @@ def test_flatpak_folder_recovery_is_available_in_local_and_setup(mixed_app, page
 
 def test_related_local_and_youtube_versions_render_without_editor(mixed_app, page, store, request):
     base, _, music = mixed_app
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_role('tabpanel', name='Local music').get_by_role('status')).to_have_text('Folder scanned.')
+    scan_folder(page, base, music)
     local = store.tracks.repository.local_playback_sources()[0]
     store.tracks.edit_recording_relationships('video-a', 'link', now=20,
                                                kind='remix_of', other_recording=local['recording_id'])
@@ -1129,12 +1135,9 @@ def test_identification_progress_leaves_local_file_controls_available(mixed_app,
         return lookup(*args, **kwargs)
 
     monkeypatch.setattr(musicbrainz, 'recording_details', wait_for_lookup)
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    connect_acoustid(page)
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    connect_acoustid(page, base)
+    page.goto(f'{base}/library/local')
 
     try:
         expect(page.get_by_text('Identifying local tracks…', exact=True)).to_be_visible(timeout=10_000)
@@ -1191,12 +1194,9 @@ def test_local_identification_shows_candidates_and_confirms_selected_recording(m
 
     monkeypatch.setattr(musicbrainz, 'recording_details', review_details)
     page.set_viewport_size({'width': width, 'height': 1000})
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    connect_acoustid(page)
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    connect_acoustid(page, base)
+    page.goto(f'{base}/library/local')
 
     row = page.get_by_role('row').filter(has_text='Second local')
     expect(row.get_by_role('button', name='Recording match needs review. Identification details for Second local')).to_be_visible(timeout=10_000)
@@ -1288,12 +1288,9 @@ def test_untagged_artist_conflict_is_visible_before_confirmation(mixed_app, page
     monkeypatch.setattr(acoustid, 'lookup', candidate)
     monkeypatch.setattr(musicbrainz, 'recording_details', recording)
     page.set_viewport_size({'width': 1440, 'height': 900})
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    connect_acoustid(page)
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    connect_acoustid(page, base)
+    page.goto(f'{base}/library/local')
     row = page.get_by_role('row').filter(has_text='Sia - Chandelier')
     row.get_by_role('button', name='Recording match needs review. Identification details for Sia - Chandelier').click()
     review = page.get_by_role('dialog', name='Which recording is this?')
@@ -1346,12 +1343,9 @@ def test_file_review_waits_for_recording_details_then_confirms_the_reviewed_cand
 
     monkeypatch.setattr(acoustid, 'lookup', ambiguous)
     monkeypatch.setattr(musicbrainz, 'recording_details', delayed)
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    connect_acoustid(page)
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    connect_acoustid(page, base)
+    page.goto(f'{base}/library/local')
     row = page.get_by_role('row').filter(has_text='Second local')
     row.get_by_role('button', name=re.compile('Identification details for Second local')).click()
     review = page.get_by_role('dialog', name='Which recording is this?')
@@ -1382,11 +1376,8 @@ def test_file_review_waits_for_recording_details_then_confirms_the_reviewed_cand
 
 def test_retry_local_playback_after_startup_and_media_failures(mixed_app, page, pytestconfig):
     base, _, music = mixed_app
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    page.goto(f'{base}/library/local')
 
     fail_request = True
     pending_audio = []
@@ -1436,11 +1427,8 @@ def test_local_dock_seeks_and_resumes_at_the_saved_position(mixed_app, page):
     page.on('console', lambda message: browser_errors.append(message.text) if message.type == 'error' else None)
     # Seeking and reloading need a track long enough to remain active during UI waits.
     (music / 'disc' / 'First local.wav').write_bytes(audio_fixture(15))
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    page.goto(f'{base}/library/local')
     # The dock must have a seek range even if Pause beats the first progress event.
     page.evaluate("""() => window.addEventListener('playback-local-progress',
         event => event.stopImmediatePropagation(), true)""")
@@ -1473,12 +1461,9 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
                              thumbnail='/static/vibes/relax.webp')
     reference = '4068ba5d-9d37-4fed-880c-f4b9987274d3'
     monkeypatch.setattr(musicbrainz, '_get', lambda path, params: {'id': reference, 'relations': []})
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    connect_acoustid(page)
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    connect_acoustid(page, base)
+    page.goto(f'{base}/library/local')
     wait_for_tagged_file(page)
 
     page.goto(f'{base}/track/video-a')
@@ -1629,12 +1614,9 @@ def test_confirmed_sources_share_one_track_and_saved_playlist_uses_available_aud
 
 def test_confirmed_local_album_plays_from_library_and_survives_artist_navigation(mixed_app, page, store, request, record_property):
     base, _, music = mixed_app
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    connect_acoustid(page)
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    connect_acoustid(page, base)
+    page.goto(f'{base}/library/local')
     wait_for_tagged_file(page)
 
     page.get_by_role('link', name='Albums', exact=True).click()
@@ -1699,12 +1681,9 @@ def test_confirmed_local_album_plays_from_library_and_survives_artist_navigation
 def test_unavailable_youtube_video_uses_local_copy_without_source_controls(mixed_app, page, store, request, width):
     base, _, music = mixed_app
     page.set_viewport_size({'width': width, 'height': 900})
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    connect_acoustid(page)
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    connect_acoustid(page, base)
+    page.goto(f'{base}/library/local')
     wait_for_tagged_file(page)
     reference = '4068ba5d-9d37-4fed-880c-f4b9987274d3'
     store.tracks.upsert_track('matching-video', 'Verified video', 'Artist', '', 3)
@@ -1739,11 +1718,8 @@ def test_unavailable_youtube_video_uses_local_copy_without_source_controls(mixed
 def test_playback_does_not_start_without_cross_tab_ownership(mixed_app, page, store):
     base, _, music = mixed_app
     page.add_init_script("Object.defineProperty(navigator, 'locks', {value: undefined});")
-    page.goto(f'{base}/setup?tab=local-music')
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    page.goto(f'{base}/library/local')
     page.get_by_role('button', name='Play First local').click()
     expect(page.get_by_text('Use Chrome on localhost to play this track.', exact=True)).to_be_visible()
     assert page.evaluate('[...document.querySelectorAll("audio")].every(audio => audio.paused)')
@@ -1753,11 +1729,8 @@ def test_playback_does_not_start_without_cross_tab_ownership(mixed_app, page, st
 def test_another_tab_can_resume_after_the_local_audio_owner_closes(mixed_app, page):
     base, _, music = mixed_app
     setup = f'{base}/setup?tab=local-music'
-    page.goto(setup)
-    page.get_by_label('Music folder', exact=True).fill(str(music))
-    page.get_by_role('button', name='Scan folder').click()
-    expect(page.get_by_text('Folder scanned.', exact=True)).to_be_visible()
-    open_local_tracks(page)
+    scan_folder(page, base, music)
+    page.goto(f'{base}/library/local')
 
     other = page.context.new_page()
     other.goto(f'{base}/library/local')

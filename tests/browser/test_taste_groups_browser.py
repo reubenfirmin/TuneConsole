@@ -24,13 +24,18 @@ def test_music_groups_header_pins_below_navigation_while_scrolling(store, monkey
     monkeypatch.setattr(group_serving, 'view', lambda _store: grouping)
     live_app = request.getfixturevalue('live_app')
     page.set_viewport_size({'width': width, 'height': 900})
-    page.goto(live_app + '/taste#groups')
+    with page.expect_response('**/taste/grouping-preview'):
+        page.goto(live_app + '/taste#groups')
     table = page.get_by_role('table', name='Music groups')
     expect(table.locator('tbody tr')).to_have_count(60)
-    page.evaluate("async () => { await document.fonts.ready; await Promise.all(document.querySelector('main').getAnimations().map(animation => animation.finished)); }")
+    page.wait_for_function("() => document.documentElement.style.getPropertyValue('--setup-banner-height') !== ''")
+    page.evaluate("async () => { await document.fonts.ready; await Promise.all(document.querySelector('main').getAnimations().map(animation => animation.finished)); await new Promise(requestAnimationFrame); }")
     heading = table.get_by_role('columnheader', name='Group', exact=True)
     for distance in (180, 480):
-        table.evaluate("(table, distance) => window.scrollTo({top: table.getBoundingClientRect().top + scrollY + distance, behavior: 'instant'})", distance)
+        table.evaluate("""async (table, distance) => {
+            window.scrollTo({top: table.getBoundingClientRect().top + scrollY + distance, behavior: 'instant'});
+            await new Promise(requestAnimationFrame);
+        }""", distance)
         geometry = heading.evaluate("""header => {
             const nav = document.querySelector('.topbar');
             const setup = document.querySelector('.setup-banner');

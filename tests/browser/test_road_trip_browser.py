@@ -40,16 +40,28 @@ def _free_port():
     return port
 
 
+@pytest.fixture(scope='module')
+def road_trip_template(_pristine_current_schema):
+    from tests.prepared_fixture_support import prepared_template
+
+    def build(source):
+        source.genres.configure_catalog()
+        iid = source.accounts.upsert_account("Main", None, True)
+        # A handful of songs of your own, not one: your side of the mix is the whole collection, so a
+        # one-song library leaves nothing to swap in when a slot is crossed out.
+        pid = source.playlists.upsert_playlist(iid, "PL1", "Mix", 6, "h", 1.0)
+        mine = [source.tracks.upsert_track(f"v{i}", f"My Song {i}", f"My Artist {i}", "Alb", 200, 1)
+                for i in range(6)]
+        source.playlists.set_playlist_tracks(pid, mine)
+        return iid
+
+    with prepared_template(_pristine_current_schema, build) as template:
+        yield template
+
+
 @pytest.fixture
-def live_road_trip_app(monkeypatch, unlocked_home_controls, store):
-    store.genres.configure_catalog()
-    iid = store.accounts.upsert_account("Main", None, True)
-    # A handful of songs of your own, not one: your side of the mix is the whole collection, so a
-    # one-song library leaves nothing to swap in when a slot is crossed out.
-    pid = store.playlists.upsert_playlist(iid, "PL1", "Mix", 6, "h", 1.0)
-    mine = [store.tracks.upsert_track(f"v{i}", f"My Song {i}", f"My Artist {i}", "Alb", 200, 1)
-            for i in range(6)]
-    store.playlists.set_playlist_tracks(pid, mine)
+def live_road_trip_app(monkeypatch, unlocked_home_controls, store, road_trip_template):
+    iid = road_trip_template.restore(store)
     # The server runs in this process, so patching the Deezer facts lookup here keeps the build
     # (which enriches every "theirs" candidate) entirely offline.
     monkeypatch.setattr(candidates, "_facts",
@@ -214,17 +226,10 @@ def test_progress_preserves_queued_and_uncommitted_edits_then_resumes(
     assert not page.evaluate('form => form.isConnected', saved_form)
 
 
-def test_build_curate_then_save_road_trip_recipe(request, browser_name):
+def test_build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypatch, request):
     report = _journey_report(request)
-    if not supervise_journey(request, browser_name, report):
-        return
-    # Fixtures, every interaction, and teardown belong to the supervised
-    # worker. The parent never opens the worker's Playwright transport.
-    live_app = request.getfixturevalue('live_road_trip_app')
-    page = request.getfixturevalue('page')
-    monkeypatch = request.getfixturevalue('monkeypatch')
     with browser_diagnostics(page, report) as checkpoint:
-        _build_curate_then_save_road_trip_recipe(live_app, page, monkeypatch, checkpoint)
+        _build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypatch, checkpoint)
 
 
 def _build_curate_then_save_road_trip_recipe(live_road_trip_app, page, monkeypatch, road_trip_journey):

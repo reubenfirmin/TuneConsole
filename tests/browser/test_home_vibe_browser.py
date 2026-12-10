@@ -380,7 +380,7 @@ def readiness_fragment(html, *, preparing, notice='', vibe=None):
     if vibe is not None:
         attrs['data-vibe'] = vibe
     if preparing:
-        attrs.update({'hx-get': '/home/cards?prepare_attempt=1', 'hx-trigger': 'every 3s', 'hx-swap': 'outerHTML'})
+        attrs.update({'hx-get': '/home/cards?prepare_attempt=1', 'hx-trigger': 'every 150ms', 'hx-swap': 'outerHTML'})
     else:
         for name in ['hx-get', 'hx-trigger', 'hx-swap']:
             attrs.pop(name, None)

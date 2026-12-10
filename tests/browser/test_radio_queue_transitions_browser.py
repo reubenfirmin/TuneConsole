@@ -68,17 +68,9 @@ def _local_snapshot(folder, count=4, *, duration_s=4, prefix='restart-local'):
     (True, True, True),
 ], ids=['reloaded-timeout-end-during-rejoin'])
 def test_native_radio_ends_after_backend_restart_while_planning_is_blocked(
-        request, slow_reply, end_before_join, reload_page, bridge_bootstrap, pytestconfig):
-    from tests.browser_deadline import supervise_journey
-
-    # Keep the real backend restart and actual media endings inside an owned
-    # process group. A blocked server must not strand pytest teardown.
-    report = Path('build/on-air-backend-restart-reports') / request.node.name
-    if not supervise_journey(request, 'chromium', report, seconds=110):
-        return
+        installed_bridge, monkeypatch, tmp_path, slow_reply, end_before_join, reload_page, bridge_bootstrap, pytestconfig):
     _radio_ends_after_backend_restart_while_planning_is_blocked(
-        request.getfixturevalue('installed_bridge'), request.getfixturevalue('monkeypatch'),
-        request.getfixturevalue('tmp_path'), slow_reply, end_before_join, reload_page, pytestconfig)
+        installed_bridge, monkeypatch, tmp_path, slow_reply, end_before_join, reload_page, pytestconfig)
 
 
 def _radio_ends_after_backend_restart_while_planning_is_blocked(

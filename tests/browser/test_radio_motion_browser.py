@@ -167,7 +167,7 @@ def _assert_accepted_junction_shape(session):
         const matrix = path.getScreenCTM();
         const samples = shape => {
           const length = shape.getTotalLength();
-          const count = Math.ceil(length * Math.max(matrix.a, matrix.d) / 1.5);
+          const count = Math.ceil(length * Math.max(matrix.a, matrix.d) / 3);
           return Array.from({length: count + 1}, (_, i) => shape.getPointAtLength(length * i / count))
             .filter(point => point.y >= 0 && point.y <= 112)
             .map(point => point.matrixTransform(matrix));

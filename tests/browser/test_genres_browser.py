@@ -29,11 +29,22 @@ def _free_port():
     return port
 
 
+@pytest.fixture(scope='module')
+def genres_catalog_template(_pristine_current_schema):
+    from tests.prepared_fixture_support import prepared_template
+
+    def build(source):
+        # Background catalog preparation is disabled in these isolated app tests.
+        source.genres.configure_catalog()
+        return source.accounts.upsert_account("main", None, True)
+
+    with prepared_template(_pristine_current_schema, build) as template:
+        yield template
+
+
 @pytest.fixture
-def live_app(store):
-    # Background catalog preparation is disabled in these isolated app tests.
-    store.genres.configure_catalog()
-    iid = store.accounts.upsert_account("main", None, True)
+def live_app(store, genres_catalog_template):
+    iid = genres_catalog_template.restore(store)
     app = create_app(store, lambda: {iid: FakeClient()}, now_fn=lambda: 1.0)
     port = _free_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))

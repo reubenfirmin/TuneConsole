@@ -420,18 +420,9 @@ def test_seed_grid_has_one_play_overlay_and_keeps_title_links(
     (True, True, True),
 ], ids=['paused-renamed-reloaded'])
 def test_mix_replaces_on_air_and_returns_to_chooser(
-        request, browser_name, pytestconfig, paused, renamed, reload_session):
-    from pathlib import Path
-    from tests.browser_deadline import supervise_journey
-
-    # Reports must live outside Playwright's output root: its session cleanup
-    # replaces that root, including while an isolated child starts.
-    report = Path('build/on-air-restart-reports') / request.node.name
-    if not supervise_journey(request, browser_name, report, seconds=120):
-        return
+        generation_app, generated_board_app, page, store, pytestconfig, paused, renamed, reload_session):
     _mix_replaces_on_air_and_returns_to_chooser(
-        request.getfixturevalue('generation_app'), request.getfixturevalue('generated_board_app'),
-        request.getfixturevalue('page'), request.getfixturevalue('store'), pytestconfig,
+        generation_app, generated_board_app, page, store, pytestconfig,
         paused, renamed, reload_session)
 
 

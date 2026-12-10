@@ -71,6 +71,101 @@ from tests.store_fixture_support import bounded_consumer_schema, consumer_schema
 from yt_playlist.composition.store import Store
 
 
+@pytest.fixture(scope='session', autouse=True)
+def _cache_fastapi_dependants():
+    """Reuse immutable FastAPI parameter/Dependant analysis across per-test create_app() calls.
+
+    Every route closure built inside build_all(ctx) shares the same function
+    __code__, annotations and defaults; only the bound closure object (`call`)
+    changes. Caching parameterless-dependency analysis avoids re-running
+    Pydantic TypeAdapter schema generation ~350 times per test app.
+    """
+    from fastapi import routing as fa_routing
+    from fastapi.dependencies import utils as dep_utils
+    from fastapi.dependencies.models import Dependant
+
+    orig_get_dep = dep_utils.get_dependant
+    cache = {}
+
+    def _clone_dependant(cached, call):
+        dep = Dependant(
+            path_params=list(cached.path_params),
+            query_params=list(cached.query_params),
+            header_params=list(cached.header_params),
+            cookie_params=list(cached.cookie_params),
+            body_params=list(cached.body_params),
+            dependencies=[_clone_dependant(sub, sub.call) for sub in cached.dependencies],
+            name=cached.name,
+            call=call,
+            request_param_name=cached.request_param_name,
+            websocket_param_name=cached.websocket_param_name,
+            http_connection_param_name=cached.http_connection_param_name,
+            response_param_name=cached.response_param_name,
+            background_tasks_param_name=cached.background_tasks_param_name,
+            security_scopes_param_name=cached.security_scopes_param_name,
+            own_oauth_scopes=list(cached.own_oauth_scopes) if cached.own_oauth_scopes else None,
+            parent_oauth_scopes=list(cached.parent_oauth_scopes) if cached.parent_oauth_scopes else None,
+            use_cache=cached.use_cache,
+            path=cached.path,
+            scope=cached.scope,
+        )
+        dep.__dict__['is_gen_callable'] = cached.is_gen_callable
+        dep.__dict__['is_async_gen_callable'] = cached.is_async_gen_callable
+        dep.__dict__['is_coroutine_callable'] = cached.is_coroutine_callable
+        dep.__dict__['_is_security_scheme'] = cached._is_security_scheme
+        return dep
+
+    def _cacheable_subs(dep):
+        for sub in dep.dependencies:
+            if getattr(sub.call, '__closure__', None) is not None:
+                return False
+            if not _cacheable_subs(sub):
+                return False
+            _ = (sub.is_gen_callable, sub.is_async_gen_callable,
+                 sub.is_coroutine_callable, sub._is_security_scheme)
+        return True
+
+    def cached_get_dependant(*, path, call, name=None, use_cache=True, scope=None, **kwargs):
+        code = getattr(call, '__code__', None)
+        if code is not None and name is None and not kwargs:
+            defaults = getattr(call, '__defaults__', None)
+            kwdefaults = getattr(call, '__kwdefaults__', None)
+            ann = getattr(call, '__annotations__', None)
+            try:
+                key = (
+                    path,
+                    code,
+                    tuple(sorted(ann.items())) if ann else None,
+                    tuple(repr(d) for d in defaults) if defaults else None,
+                    tuple(sorted((k, repr(v)) for k, v in kwdefaults.items())) if kwdefaults else None,
+                    use_cache,
+                    scope,
+                )
+                cached = cache.get(key)
+            except TypeError:
+                cached = None
+                key = None
+            if cached is not None:
+                return _clone_dependant(cached, call)
+            res = orig_get_dep(path=path, call=call, name=name, use_cache=use_cache, scope=scope, **kwargs)
+            if key is not None and _cacheable_subs(res):
+                # Prime code-only cached properties and snapshot BEFORE FastAPI
+                # appends router-level dependencies onto `res` in-place.
+                _ = (res.is_gen_callable, res.is_async_gen_callable,
+                     res.is_coroutine_callable, res._is_security_scheme)
+                cache[key] = _clone_dependant(res, None)
+            return res
+        return orig_get_dep(path=path, call=call, name=name, use_cache=use_cache, scope=scope, **kwargs)
+
+    dep_utils.get_dependant = cached_get_dependant
+    fa_routing.get_dependant = cached_get_dependant
+    try:
+        yield
+    finally:
+        dep_utils.get_dependant = orig_get_dep
+        fa_routing.get_dependant = orig_get_dep
+
+
 @pytest.fixture
 def gpg_home():
     # Unix agent sockets must fit sun_path even when pytest's fixture root is
@@ -346,18 +441,19 @@ def vibe_menus(store, vibe_menu_template):
 
 
 @pytest.fixture(scope='session')
-def recent_growth_vibes(tmp_path_factory):
+def recent_growth_vibes(_pristine_current_schema, tmp_path_factory):
     from tests.prepared_fixture_support import prepared_template
-    from tests.store_fixture_support import reuse_reporting_reader
+    from tests.store_fixture_support import reuse_reporting_reader, use_native_sql_calls
     from tests.test_growth_readiness import publish_vibe_menus
 
     def seed(source):
         source.accounts.upsert_account('main', None, True)
         with pytest.MonkeyPatch.context() as patch, reuse_reporting_reader(source, patch):
+            use_native_sql_calls(patch)
             publish_vibe_menus(source, genre_reserves=False, retain_payload=False)
 
     database = tmp_path_factory.mktemp('recent-growth-vibes') / 'source.db'
-    with consumer_schema() as schema, prepared_template(schema, seed, database=database) as template:
+    with prepared_template(_pristine_current_schema, seed, database=database) as template:
         yield template
 
 
