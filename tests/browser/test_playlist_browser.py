@@ -94,7 +94,9 @@ def test_playlist_plays_update_live_and_survive_refresh(live_playlist_app, page,
     local = store.conn.execute("SELECT id FROM track_sources WHERE local_id='local-file-0'").fetchone()[0]
     source_ids = [store.tracks.metadata_for_video(video)['track_id'] for video in ('v0', 'v1')]
     store.playlists.set_playlist_tracks(pid, [*source_ids, local])
-    page.goto(f'{base}/playlist/{pid}')
+    page.clock.install()
+    with page.expect_response('**/album/track-plays'):
+        page.goto(f'{base}/playlist/{pid}')
     rows = page.locator('#playlist-track-body tr')
     expect(rows).to_have_count(3)
     expect(rows.locator('.track-plays')).to_have_text(['', '', ''])
@@ -102,12 +104,21 @@ def test_playlist_plays_update_live_and_survive_refresh(live_playlist_app, page,
     for row, at in zip([records[0], records[1], records[0], records[2]], [1000, 1400, 1800, 2200]):
         store.history.record_play_event(playlist.account_id, row['identity_key'], row['video_id'] or None,
                                         at, playlist_ytm_id='PL1', source_timezone='UTC')
+    with page.expect_response('**/album/track-plays'):
+        page.clock.fast_forward(2600)
     expect(rows.locator('.track-plays')).to_have_text(['2', '1', '1'], timeout=10000)
     expect(page.locator('#playlist-total-plays')).to_have_text('4')
     assert rows.evaluate_all('(rows) => rows.map(row => row.dataset.plays)') == ['2', '1', '1']
-    page.reload()
+    with page.expect_response('**/album/track-plays'):
+        page.reload()
     expect(rows.locator('.track-plays')).to_have_text(['2', '1', '1'])
     expect(page.locator('#playlist-total-plays')).to_have_text('4')
+    # Pause the polling clock after reload's initial read settles so no in-flight
+    # or scheduled /album/track-plays poll can race the 503 route override.
+    now = page.evaluate('Date.now() / 1000')
+    page.clock.set_fixed_time(now)
+    page.clock.pause_at(now)
+    page.clock.set_system_time(now)
     # A failed read preserves confirmed content and the next normal poll recovers.
     page.route('**/album/track-plays', lambda route: route.fulfill(status=503))
     row = records[1]
@@ -117,6 +128,8 @@ def test_playlist_plays_update_live_and_survive_refresh(live_playlist_app, page,
         page.evaluate("dispatchEvent(new Event('pageshow'))")
     expect(rows.locator('.track-plays')).to_have_text(['2', '1', '1'])
     page.unroute('**/album/track-plays')
+    with page.expect_response('**/album/track-plays'):
+        page.clock.fast_forward(2600)
     expect(rows.locator('.track-plays')).to_have_text(['2', '2', '1'], timeout=10000)
     expect(page.locator('#playlist-total-plays')).to_have_text('5')
 

@@ -248,9 +248,16 @@ def test_preparing_on_air_session_does_not_present_its_hidden_songs(
                for track in api.tracks)
     assert reports == []
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'on-air-hidden-preparing.png', full_page=True)
+    # Freeze the fake clock before revealing the session so the 750ms dwell
+    # cannot fire during Playwright round-trips on a busy runner.
+    now = page.evaluate('Date.now() / 1000')
+    page.clock.set_fixed_time(now)
+    page.clock.pause_at(now)
+    page.clock.set_system_time(now)
     api.hold_playlist = False
     for route in api.playlists:
         route.fulfill(content_type='text/html', body=api.playlist)
+    page.clock.run_for(50)
     expect(session).to_be_visible()
     tile.scroll_into_view_if_needed()
     discovery_dwell(page, tile)

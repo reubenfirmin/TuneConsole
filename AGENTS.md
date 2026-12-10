@@ -85,7 +85,11 @@ THIS IS NOT AN ENTERPRISE PRODUCT. DO NOT CREATE ENTERPRISE INFRASTRUCTURE. IT I
   retain its claim, present the findings, and wait for the user's direction. Do
   not treat the presentation as completion or a review handoff, move the ticket
   to **In review**, continue implementation, or pick up another ticket while
-  awaiting discussion.
+  awaiting discussion. **Exception: test-only fixes do not require asking the
+  owner for approval.** When a ticket or reopened failure only requires test or
+  test-fixture changes (no production code, schema, or UI changes), implement,
+  verify, and release it directly to **In review** without stopping for chat
+  signoff.
 - When implementation and focused checks are complete, record the changes,
   check commands and results, and remaining acceptance gaps in a ticket comment.
   Then use `./scripts/agent-tickets.py release NUMBER [NUMBER ...]` to move owned
@@ -107,11 +111,18 @@ THIS IS NOT AN ENTERPRISE PRODUCT. DO NOT CREATE ENTERPRISE INFRASTRUCTURE. IT I
 - Perform each status update on the project board and verify the returned state.
   A statement in chat or a ticket comment does not update the board.
 
-# Ticket writing
+# Ticket writing and owner chat presentations
 
 - Write clear, specific ticket descriptions and comments. Use technical detail
   when it helps explain the problem, proposed change, or evidence. Do not attempt
   to sound impressive or write more just to look good. Clarity is key.
+- When presenting findings and plans in the owner's chat for approval:
+  - Keep it short and scannable (a few concise bullets; never a wall of text).
+  - Write in plain English at an architectural/product level, not line-by-line
+    code dumps.
+  - Do not use internal symbol names, method/variable jargon, or vague
+    shorthand like "(per spec)" — explain what actually changed or broke, why,
+    the impact/safety, and the plan in terms the owner can act on immediately.
 
 # Ticket filing and screenshots
 
@@ -119,16 +130,18 @@ THIS IS NOT AN ENTERPRISE PRODUCT. DO NOT CREATE ENTERPRISE INFRASTRUCTURE. IT I
   implementation specifications or prescribe solutions. Keep reports to the
   observed problem, expected existing behavior, reproduction and evidence.
   Label suspected causes as suspicions rather than instructions to implement.
-- Every agent-filed problem ticket, including test failures and reopened problem
-  reports, requires the owner's explicit signoff before implementation. Filing
-  through the owner's GitHub account, a Ready status, assignment or an agent's
-  proposed solution does not supply that approval.
-- Include this instruction explicitly in every such ticket: **Analyze the
-  problem, make a plan, present the findings and plan in the owner's chat, and
-  stop for feedback. Do not implement until the owner explicitly approves.**
-  The agent taking the ticket must follow that sequence and keep it **In
-  progress** while awaiting feedback; a ticket comment alone is not presentation
-  in chat or owner signoff.
+- Every agent-filed problem ticket affecting production code, schema, or UI —
+  including reopened problem reports — requires the owner's explicit signoff
+  before implementation. Filing through the owner's GitHub account, a Ready
+  status, assignment or an agent's proposed solution does not supply that
+  approval. **Test-only fixes do not require owner approval or stopping for
+  feedback.**
+- Include this instruction explicitly in every such ticket requiring owner
+  signoff: **Analyze the problem, make a plan, present the findings and plan in
+  the owner's chat, and stop for feedback. Do not implement until the owner
+  explicitly approves.** The agent taking the ticket must follow that sequence
+  and keep it **In progress** while awaiting feedback; a ticket comment alone is
+  not presentation in chat or owner signoff.
 - **IMPORTANT: New reports need targeted tickets.** Never reopen an old ticket
   merely because it concerns the same screen, feature, component or a similar
   symptom. Reopen only when the report clearly matches that ticket's specific

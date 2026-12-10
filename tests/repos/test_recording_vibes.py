@@ -269,10 +269,16 @@ def test_vibe_card_boundaries_reuse_one_response_and_refresh_after_scores_or_sco
         assert reader.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
         assert reader.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
         assert calls == [2]
+    # An uncontended pinned snapshot shares the current committed epoch, so a
+    # subsequent read with no intervening write reuses the cached boundaries.
     assert store.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
-    assert calls == [2, 2]
-    with store.conn:
-        save_measured_vibe(store.conn, recordings['high'], 'relax', .90)
+    assert calls == [2]
+    with store.read_view(pinned=True) as older:
+        with store.conn:
+            save_measured_vibe(store.conn, recordings['high'], 'relax', .90)
+        # An older pinned snapshot stays isolated and never pollutes the shared cache.
+        assert older.vibe_predictions.categorize(prediction)['vibes'] == ['relax']
+        assert calls == [2, 2]
     assert store.vibe_predictions.categorize(prediction)['vibes'] == []
     assert calls == [2, 2, 2]
     with store.conn:
