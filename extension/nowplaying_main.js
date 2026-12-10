@@ -5,7 +5,7 @@
 // classifies skips/completions/sessions from the raw stream.
 (function () {
   var SENSOR_VERSION = 4;
-  var SENSOR_REVISION = 29; // Implementation changes can replace a compatible, healthy sensor.
+  var SENSOR_REVISION = 30; // Implementation changes can replace a compatible, healthy sensor.
   var targetOrigin = typeof location !== "undefined" && location.origin ? location.origin : "https://music.youtube.com";
   var previous = window.__tcNowPoller;
   if (previous && previous.version === SENSOR_VERSION && Number.isSafeInteger(previous.revision) &&
@@ -539,6 +539,18 @@
     }
     sample();
   }
+  function onPlayerNext(ev) {
+    if (poller.stopped) return;
+    try {
+      var host = document.querySelector("ytmusic-player");
+      var player = document.querySelector("#movie_player");
+      if (!player || typeof player.nextVideo !== "function") player = host && host.playerApi;
+      if (player && typeof player.nextVideo === "function") {
+        player.nextVideo();
+        ev.preventDefault();
+      }
+    } catch (e) {}
+  }
   function onVisibility() {
     if (typeof document !== "undefined" && !document.hidden && !poller.stopped) sample();
   }
@@ -546,6 +558,7 @@
   window.addEventListener("message", onProbe);
   window.addEventListener("click", onNext, true);
   window.addEventListener("playing", onPlaying, true);
+  window.addEventListener("tc-player-next", onPlayerNext);
   if (typeof document !== "undefined" && document.addEventListener) {
     document.addEventListener("visibilitychange", onVisibility);
   }
@@ -560,6 +573,7 @@
     window.removeEventListener("message", onProbe);
     window.removeEventListener("click", onNext, true);
     window.removeEventListener("playing", onPlaying, true);
+    window.removeEventListener("tc-player-next", onPlayerNext);
     if (typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", onVisibility);
     }

@@ -67,12 +67,10 @@
     const playing = data.connected && data.now_playing;
     sample = playing?.video_id ? {
       videoId: playing.video_id,
-      // An advancing media clock can still be silent after a failed resume.
-      // Do not display that clock as listening progress.
-      position: !playing.resume_unverified && number(playing.position) && playing.position >= 0 ? playing.position : null,
+      position: number(playing.position) && playing.position >= 0 ? playing.position : null,
       duration: number(playing.duration) && playing.duration > 0 ? playing.duration : null,
       paused: playing.paused !== false || playing.advancing === false || playing.output_ready === false ||
-        playing.ended === true || playing.muted || playing.tab_muted || playing.resume_unverified,
+        playing.ended === true || playing.muted || playing.tab_muted,
       receivedAt: clock(),
       age: number(playing.snapshot_age) ? Math.max(0, playing.snapshot_age) : 0,
     } : null;

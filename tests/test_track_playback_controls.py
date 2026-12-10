@@ -99,26 +99,28 @@ dock.applyQueue({entry, paused:false});
 """, storage)
 
 
-@pytest.mark.parametrize('scenario', ['paused', 'playing', 'changed', 'changed_during_seek',
+@pytest.mark.parametrize('scenario', ['paused', 'playing', 'changed', 'lagging_queue_item',
+                                      'binding_conflict', 'wrong_queue_index',
                                       'duplicate', 'wrong_account', 'unknown_account'])
 def test_cloud_seek_keeps_playback_state_and_checks_current_identity(scenario):
     run_node(r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const scenario = process.argv[1], handlers = {}, runtime = {}, messages = [];
-let videoId = scenario === 'changed' ? 'other' : 'song', position = 10, seeks = 0;
+let videoId = scenario === 'changed' ? 'other' : 'song', position = 10, seeks = 0, probes = 0;
 const video = {paused:scenario !== 'playing', duration:200, seeking:false,
   get currentTime() {return position;}, set currentTime(value) {
     seeks++;position = value;
-    if (scenario === 'changed_during_seek') videoId='other';
   }};
 const window = {addEventListener: (name, fn) => {handlers[name]=fn;},
   postMessage: msg => {
     if (!msg.__tcSensorProbe) return;
+    probes++;
     queueMicrotask(() => handlers.message({source:window,origin:'https://music.youtube.com',data:{__tcSensorVersion:4,
       __tcSensorRevision:8,__tcSensorProbeId:msg.__tcSensorProbe.id,
       __tcNow:{videoId, paused:video.paused, playlist:'PL', brandKnown:scenario!=='unknown_account',
         brandId:scenario==='wrong_account'?'other':'brand',
-        queueItem:{videoId, index:3}}}}));
+        bindingConflict:scenario==='binding_conflict',
+        queueItem:scenario==='lagging_queue_item'?undefined:{videoId, index:scenario==='wrong_queue_index'?1:3}}}}));
   }};
 const document = {addEventListener() {}, querySelector: query => query === 'video' ? video : null};
 vm.runInNewContext(fs.readFileSync('extension/content.js','utf8'), {
@@ -132,11 +134,15 @@ vm.runInNewContext(fs.readFileSync('extension/content.js','utf8'), {
   const command={type:'player-control',action:'seek',confirm:true,intentId:'retained-seek',
     videoId:'song',brandId:'brand',playlist:'PL',queueIndex:3,position:45};
   const result = await new Promise(resolve => runtime.receive(command, {}, resolve));
-  assert.equal(result.ok,['paused','playing','duplicate'].includes(scenario));
+  const accepted = ['paused','playing','duplicate','lagging_queue_item','binding_conflict'].includes(scenario);
+  assert.equal(result.ok, accepted);
   assert.equal(video.paused,scenario !== 'playing','seek does not play or pause');
-  if (['changed','wrong_account','unknown_account'].includes(scenario))
+  if (!accepted)
     assert.equal(position,10,'a stale or unbound control does not seek another output');
-  if (result.ok) assert.equal(result.position,45);
+  if (result.ok) {
+    assert.equal(result.position,45);
+    assert.equal(probes,1,'seek must settle immediately without a 2s polling loop');
+  }
   if(scenario==='duplicate') {
     position=55;
     const duplicate=await new Promise(resolve=>runtime.receive(command,{},resolve));
@@ -145,4 +151,88 @@ vm.runInNewContext(fs.readFileSync('extension/content.js','utf8'), {
     assert.equal(position,55,'playback can progress while a seek response is recovered');
   }
 })().catch(error => {console.error(error);process.exitCode=1;});
+""", scenario)
+
+
+@pytest.mark.parametrize('scenario', [
+    'play_silent_drm_no_meter', 'play_binding_conflict', 'play_lagging_queue_item',
+    'play_direct_fallback_when_button_missing', 'pause_direct_fallback_when_button_missing',
+    'play_wrong_song_rejected', 'play_wrong_queue_index_rejected',
+])
+def test_cloud_play_pause_enforces_directly_without_webaudio_metering(scenario):
+    run_node(r"""
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+const scenario = process.argv[1], handlers = {}, runtime = {}, messages = [];
+let buttonClicks = 0, directPlays = 0, directPauses = 0;
+const isPause = scenario.startsWith('pause_');
+const video = {
+  paused: !isPause,
+  ended: false,
+  seeking: false,
+  readyState: 1,
+  currentTime: 0,
+  duration: 200,
+  mediaKeys: {drm: true},
+  captureStream() { throw Error('WebAudio metering must never be called'); },
+  play() { directPlays++; video.paused = false; return Promise.resolve(); },
+  pause() { directPauses++; video.paused = true; },
+};
+const buttonAvailable = !scenario.endsWith('when_button_missing');
+const playPauseButton = {
+  disabled: false,
+  getAttribute: () => null,
+  querySelector: () => null,
+  click() { buttonClicks++; video.paused = !video.paused; },
+};
+const window = {
+  addEventListener: (name, fn) => { handlers[name] = fn; },
+  postMessage: msg => {
+    if (!msg.__tcSensorProbe) return;
+    queueMicrotask(() => handlers.message({source: window, origin: 'https://music.youtube.com', data: {
+      __tcSensorVersion: 4, __tcSensorRevision: 30, __tcSensorProbeId: msg.__tcSensorProbe.id,
+      __tcNow: {
+        videoId: scenario === 'play_wrong_song_rejected' ? 'other' : 'song',
+        paused: video.paused, playlist: 'PL', brandKnown: true, brandId: 'brand',
+        bindingConflict: scenario === 'play_binding_conflict',
+        queueItem: scenario === 'play_lagging_queue_item' ? undefined
+          : {videoId: 'song', index: scenario === 'play_wrong_queue_index_rejected' ? 1 : 3},
+      },
+    }}));
+  },
+};
+const document = {
+  addEventListener() {},
+  removeEventListener() {},
+  querySelector: query => query === 'video' ? video
+    : query === 'ytmusic-player-bar #play-pause-button' && buttonAvailable ? playPauseButton : null,
+};
+vm.runInNewContext(fs.readFileSync('extension/content.js', 'utf8'), {
+  window, document, performance, URL, Date, Intl, console,
+  location: new URL('https://music.youtube.com/watch?v=song'),
+  chrome: {runtime: {
+    onMessage: {addListener: fn => { runtime.receive = fn; }},
+    sendMessage: msg => { messages.push(msg); return Promise.resolve(); },
+  }},
+  setTimeout, clearTimeout, setInterval: () => 0,
+});
+(async () => {
+  const result = await new Promise(resolve => runtime.receive({
+    type: 'player-control', action: isPause ? 'pause' : 'play', confirm: true,
+    videoId: 'song', brandId: 'brand', playlist: 'PL', queueIndex: 3,
+  }, {}, resolve));
+  const accepted = !scenario.endsWith('_rejected');
+  assert.equal(result.ok, accepted);
+  assert.equal(messages.some(m => m.type === 'native-playback-output'), false,
+    'must not perform WebAudio/output handshake');
+  if (accepted) {
+    assert.equal(video.paused, isPause);
+    assert.equal(buttonClicks, buttonAvailable ? 1 : 0);
+    assert.equal(directPlays, !buttonAvailable && !isPause ? 1 : 0);
+    assert.equal(directPauses, !buttonAvailable && isPause ? 1 : 0);
+  } else {
+    assert.equal(buttonClicks, 0);
+    assert.equal(directPlays, 0);
+    assert.equal(directPauses, 0);
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
 """, scenario)

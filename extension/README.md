@@ -231,8 +231,7 @@ and request headers; routine activity stays quiet.
 | Worker to isolated | `sensor-ping` reports receiver/MAIN revisions and bounded diagnostics; `main: false` checks fetch readiness. `fetch` returns status/body/timezone. |
 | Isolated to worker | `play`, `now-heartbeat` and `pevent`; resolve tab ownership before forwarding. |
 | Local bridge | `/bridge/ws`, authenticated extension origin. Requests `{id,url,method,body}` return `{id,status,body,timeZone?}`. `{ping:1}` is keepalive. |
-| Controls | One-way `navigate`, `next`, `playpause`, `rate` and `radio-session`. Execution checks and retries remain inside Chrome. Only a YouTube/local source crossing uses acknowledged `pause-for-tv` and state monitoring. Deferred: `refresh-view` and `resync-now`. |
-| Native rating execution | `ratingId`/absolute `expiresAt` and `cancel-rating` remain private execution guards. Revalidate player/account immediately before a click. |
+| Controls | One-way `navigate`, `next`, `playpause`, `rate-song` and `radio-session`. Execution checks and retries remain inside Chrome. Only a YouTube/local source crossing uses acknowledged `pause-for-tv` and state monitoring. Deferred: `refresh-view` and `resync-now`. |
 | Radio companion | `__tcRadioSession.update({playlist,videoIds,refresh})` inspects native/page adoption inside Chrome and borrows the existing playback tab owner. No completion report goes to the app. |
 | Public site | Exact-origin `local-player-status` and `open-local-player` only. |
 

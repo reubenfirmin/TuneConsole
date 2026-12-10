@@ -55,8 +55,8 @@ def test_dislike_dispatches_account_bound_next_without_a_capability_report(file_
         ctx._schedule_journal('rating delivery', ctx._deliver_ratings)
         eventually(lambda: playback_feedback.inbox(store).pending() == 0)
         assert remote.rated == [('song', 'DISLIKE')]
-        assert commands == [{'type': 'rate', 'action': 'dislike', 'videoId': 'song',
-                             'likeStatus': 'DISLIKE', 'brandId': 'main-brand', 'skip': True}]
+        assert commands == [{'type': 'next', 'videoId': 'song',
+                             'brandId': 'main-brand', 'ratingAdvance': True}]
         assert ctx.bridge._pending == {}
         control.assert_not_called()
         assert radio_calls == [], 'An unbound Radio fallback would bypass the account fence'
@@ -90,8 +90,8 @@ def test_native_dislike_can_advance_without_teaching_a_skip(file_backed_store, m
                 'videoId': 'song', 'action': 'dislike', 'likeStatus': 'DISLIKE'}).json()
             assert result == {'ok': True, 'recording_id': 1, 'status': 'DISLIKE'}
             eventually(lambda: len(commands) == 1)
-            assert commands == [{'type': 'rate', 'action': 'dislike', 'videoId': 'song',
-                                 'likeStatus': 'DISLIKE', 'brandId': 'main-brand', 'playlist': 'PL', 'skip': True}]
+            assert commands == [{'type': 'next', 'videoId': 'song',
+                                 'brandId': 'main-brand', 'ratingAdvance': True, 'playlist': 'PL'}]
             # These independent history frames cannot complete a command or
             # dispatch a fallback Next. A native thumb may advance by itself.
             if advance_path == 'explicit-next':
@@ -196,8 +196,8 @@ def test_dislike_intent_and_skip_exemption_survive_provider_failure(file_backed_
             ctx._schedule_journal('rating delivery', ctx._deliver_ratings)
             eventually(lambda: not list(store.choice_capture.file.rows(kind='recording_rating')))
             eventually(lambda: len(frames) == 1)
-            assert frames[0] == {'type': 'rate', 'action': 'dislike', 'videoId': 'song',
-                                 'likeStatus': 'DISLIKE', 'brandId': 'main-brand', 'playlist': 'PL', 'skip': True}
+            assert frames[0] == {'type': 'next', 'videoId': 'song',
+                                 'brandId': 'main-brand', 'ratingAdvance': True, 'playlist': 'PL'}
             assert provider.rated == [('song', 'DISLIKE')]
             assert len(store.player_events.player_events_since(0, kind='next')) == 1
             assert ctx.bridge._pending == {}

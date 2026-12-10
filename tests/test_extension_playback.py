@@ -10,7 +10,6 @@ import pytest
 @pytest.mark.parametrize("scenario", [
     "audible", "heartbeat", "pending", "concurrent", "no_music", "leaving", "tab_muted", "media_muted",
     "sole_tab_muted", "sole_media_muted", "sole_zero_volume", "selected_muted", "native_video",
-    "rating_handoff",
     "next_account", "next_account_legacy", "next_account_upgrade",
     "paused_resume", "paused_closed", "paused_legacy",
     "tv_pause", "tv_pause_failed", "tv_pause_legacy", "tv_pause_no_music",
@@ -102,10 +101,10 @@ const chrome = {
         return {playing:true,videoId:'song',playlist:'PL_new',
           playbackId:(scenario==='early_playback_stale'?'b':'a').repeat(32)};
       if (scenario.startsWith('next_account') && msg.type === 'sensor-ping')
-        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?33:14,
+        return {ok:true,receiverRevision:scenario==='next_account' || receiverUpgraded?34:14,
           documentToken:'document'};
       if (scenario.startsWith('confirmed_')) {
-        if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?31:33};
+        if (msg.type==='sensor-ping') return {ok:true,receiverRevision:scenario==='confirmed_legacy'?31:34};
         if (msg.type==='player-control') {
           const attempts = messages.filter(message=>message.type==='player-control').length;
           if (scenario==='confirmed_lost_reply') throw Error('The message port closed before a response was received.');
@@ -115,11 +114,9 @@ const chrome = {
         }
       }
       if(msg.type==='sensor-ping')return {ok:true,receiverRevision:scenario==='paused_legacy'?8:
-        scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:33,
-        documentToken:'document',mainVersion:4,mainRevision:29,mainAgeMs:0};
+        scenario.startsWith('tv_')?scenario==='tv_pause_legacy'?9:11:34,
+        documentToken:'document',mainVersion:4,mainRevision:30,mainAgeMs:0};
       if(msg.type==='pause-for-tv')return {ok:true,paused:scenario!=='tv_pause_failed'};
-      if(scenario==='rating_handoff' && msg.type==='rate')
-        return {ok:msg.videoId===(id===2?'A':'B'),error:'The playing song changed'};
       return {ok: true};
     },
     onUpdated: event(), onRemoved: event(),
@@ -494,15 +491,6 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     assert.equal(frames.length, count, 'a paused/browsed tab cannot replace or clear Now Playing');
     await report(2, {type: 'now-heartbeat', title: 'Autoplay', paused: true});
   }
-  if(scenario==='rating_handoff') {
-    old.mutedInfo={muted:true};browsing.audible=true;
-    await sockets[0].onmessage({data:JSON.stringify({id:77,type:'rate',action:'like',videoId:'A'})});
-    assert.equal(messages.at(-1).id,3);
-    assert.equal(messages.at(-1).videoId,'A','handoff must not retarget the displayed song');
-    assert.equal(frames.at(-1).id,77);
-    assert.equal(JSON.parse(frames.at(-1).body).ok,false);
-    return;
-  }
   if (['tab_muted', 'media_muted'].includes(scenario)) {
     const count = frames.length;
     for (const type of ['play', 'now-heartbeat']) {
@@ -512,10 +500,9 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
     await report(3, {type: 'pevent', kind: 'state', state: 'playing'});
     assert.equal(frames.length, count, 'muted playback must not replace the audible card');
     await playback.playPause({action:'pause'});
-    await playback.rate('like', 'v');
     await playback.next('v');
     assert.deepEqual(messages.filter(m=>m.type!=='sensor-ping').map(m => [m.id, m.type]),
-      [[2, 'player-control'], [2, 'rate'], [2, 'next']]);
+      [[2, 'player-control'], [2, 'next']]);
     assert.equal(messages.at(-1).videoId,'v');
     // A real ownership change follows current mute state, then preserves that owner while paused.
     old.mutedInfo = {muted: true};
@@ -549,11 +536,10 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
   }
   if (['audible', 'heartbeat'].includes(scenario)) {
     await playback.playPause({action:'pause'});
-    await playback.rate('like', 'v');
     const before = frames.length;
     await sockets[0].onmessage({data:JSON.stringify({type:'next',videoId:'v'})});
     assert.deepEqual(messages.filter(m=>m.type!=='sensor-ping').map(m => [m.id, m.type]),
-      [[2, 'player-control'], [2, 'rate'], [2, 'next']]);
+      [[2, 'player-control'], [2, 'next']]);
     assert.equal(frames.length,before,'Skip dispatch has no reply handshake');
   }
   if (scenario === 'pending') {
@@ -590,102 +576,3 @@ const next = 'https://music.youtube.com/watch?list=PL_new';
                             text=True, capture_output=True, check=False, timeout=10)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout) if result.stdout else None
-
-
-@pytest.mark.parametrize("scenario", [
-    "ready", "missing_sensor", "missing_receiver", "old_receiver", "newer_rating", "song_changed",
-    "account_changed", "tab_closed", "tab_selection_changed", "uncertain_delivery", "expired", "legacy_toggle",
-    "persistent_binding", "deadline_inflight", "old_exit_event",
-])
-def test_native_rating_recovers_only_explicitly_undispatched_desired_states(scenario):
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required to exercise the extension service worker")
-    script = r"""
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const scenario=process.argv[1],timers=new Map(),messages=[],injected=[],frames=[];
-let serial=0,clock=1000,selected=2,release;
-const context=vm.createContext({URL,Date:class extends Date{static now(){return clock;}},
-  setTimeout(fn){const id=++serial;timers.set(id,fn);return id;},clearTimeout(id){timers.delete(id);},
-  isMissingReceiver:error=>error.message==='missing receiver',
-  chrome:{tabs:{async sendMessage(id,message){
-    if(message.type==='cancel-rating')return;
-    messages.push({tabId:id,...message});
-    if(messages.length===1){
-      if(scenario==='missing_receiver')throw Error('missing receiver');
-      return {ok:false,retryable:true,error:'No rating binding',diagnostics:{control:''}};
-    }
-    if(scenario==='uncertain_delivery')throw new Error('Reply channel closed');
-    if(scenario==='deadline_inflight')return new Promise(resolve=>release=resolve);
-    if(scenario==='song_changed')return {ok:false,error:'The playing song changed'};
-    if(scenario==='persistent_binding')return {ok:false,retryable:true,error:'No rating binding',diagnostics:{control:''}};
-    return {ok:true};
-  }}},
-});
-vm.runInContext(fs.readFileSync('extension/worker/ratings.js','utf8'),context);
-const playback=vm.runInContext('createNativeRatings',context)({
-  pickTab:async()=>({id:selected}),
-  sensors:{inject:async id=>injected.push(id),ping:async(id,requireMain,options)=>{
-    assert.equal(requireMain,true);
-    assert.equal(options.nativeRating,true,'native commands require more than connection health');
-    if(scenario==='old_receiver')return {ok:false,outdatedReceiver:true,error:'Outdated receiver'};
-    return {ok:!(['missing_sensor','missing_receiver'].includes(scenario)&&!injected.length&&
-      (scenario==='missing_sensor'||messages.length>0))};
-  }},send:frame=>frames.push(frame),
-});
-(async()=>{
-  const result=await playback.rate('like','A',scenario==='legacy_toggle'?undefined:'LIKE',false,'brand');
-  if(['legacy_toggle','old_receiver'].includes(scenario)){
-    assert.equal(result.ok,false);
-    assert.equal(timers.size,0,'a toggle or obsolete receiver has no safe retry state');
-    if(scenario==='old_receiver')assert.equal(messages.length,0,'never dispatch to an obsolete receiver');
-    return;
-  }
-  assert.equal(result.ok,true);
-  assert.equal(result.pending,true,'deferred native updates do not block the saved rating or skip');
-  assert.equal(timers.size,1);
-  const [timer,attempt]=[...timers.entries()][0];
-  timers.delete(timer);
-  if(scenario==='newer_rating'){
-    await playback.rate('like','A','INDIFFERENT',false,'brand');
-    await attempt();
-    assert.equal(messages.length,2,'cancel an older retry even if its timer was already dispatched');
-    assert.equal(messages.at(-1).likeStatus,'INDIFFERENT');
-  }else if(['account_changed','tab_closed'].includes(scenario)){
-    if(scenario==='account_changed')playback.observe({type:'now-heartbeat',videoId:'A',brandKnown:true,brandId:'other'},2);
-    else playback.removed(2);
-    await attempt();
-    assert.equal(messages.length,1,'cancel without another delivery');
-    assert.equal(frames.length,0,'private cancellation cannot become an app receipt');
-  }else if(scenario==='deadline_inflight'){
-    const waiting=attempt();
-    await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(typeof release,'function');
-    clock+=31000;
-    const [id,expire]=[...timers.entries()][0];timers.delete(id);expire();
-    release({ok:true});await waiting;
-    assert.equal(timers.size,0,'ignore a late success after the deadline');
-  }else if(scenario==='persistent_binding'){
-    await attempt();
-    while(timers.size){
-      const [id,fn]=[...timers.entries()][0];timers.delete(id);clock+=2000;await fn();
-    }
-    assert(messages.length>2,'missing bindings still retry privately until expiry');
-    assert.equal(frames.length,0,'neither pending nor terminal execution is reported to the app');
-  }else{
-    if(scenario==='expired')clock+=31000;
-    if(scenario==='tab_selection_changed')selected=3;
-    if(scenario==='old_exit_event')playback.observe({type:'pevent',kind:'track_exit',videoId:'preceding'},2);
-    await attempt();
-    assert.equal(messages.length,scenario==='expired'?1:2);
-    assert(messages.every(message=>message.videoId==='A'&&message.brandId==='brand'&&message.likeStatus==='LIKE'));
-    assert(messages.every(message=>message.tabId===2),'recovery stays in its original tab');
-  }
-  assert.equal(timers.size,0,'settled, changed, expired, or uncertain commands cannot keep retrying');
-  assert.deepEqual(injected,['missing_sensor','missing_receiver'].includes(scenario)?[2]:[]);
-  assert.equal(frames.length,0,'rating execution has no app acknowledgement');
-})().catch(error=>{console.error(error);process.exitCode=1;});
-"""
-    result = subprocess.run([node, "-e", script, scenario], cwd=Path(__file__).resolve().parents[1],
-                            text=True, capture_output=True, check=False, timeout=10)
-    assert result.returncode == 0, result.stderr

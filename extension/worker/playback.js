@@ -12,7 +12,6 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
   const controls = createRetainedIntent({key: 'playback-intent', apply: applyControl, warn});
   const seeking = createRetainedIntent({key: 'seek-intent', apply: applyControl, warn});
   const skipping = createRetainedIntent({key: 'next-intent', apply: applyNext, warn});
-  const ratings = createNativeRatings({pickTab, sensors});
   const RESCUE_WAIT_MS = 2500, RESCUE_DWELL_MS = 600, RESCUE_RETRY_MS = 500, RESCUE_TIMEOUT_MS = 6000;
 
   function loadContext() {
@@ -409,7 +408,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
       const ready = ({reply}) => reply?.receiverRevision >= minimum &&
         (!confirmedPlay || reply.mainRevision >= TC_CONFIG.sensorRevision);
       const checked = await ensureReadySensor({
-        tabId: tab.id, probe: () => sensors.ping(tab.id, confirmedPlay, {nativeRating: false}),
+        tabId: tab.id, probe: () => sensors.ping(tab.id, confirmedPlay),
         ready, inject: id => sensors.inject(id), current,
       });
       if (checked.aborted) return {ok: false};
@@ -577,11 +576,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
     if (superseded()) return;
     if ((msg.type === "play" || msg.type === "now-heartbeat") && srcTabId != null) {
       msg = Object.assign({}, msg, {muted: !!msg.muted || msg.volume === 0});
-      // A pre-upgrade receiver may send a tab-audibility candidate. It can
-      // refresh presence but cannot become a recorded play.
-      if (msg.requiresAudibility) msg = Object.assign({}, msg, {type: "now-heartbeat", resumeUnverified: true});
       if (msg.type === "play") pendingPlays.set(srcTabId, msg);
-      if (msg.resumeUnverified) pendingPlays.delete(srcTabId);
       if (msg.muted) mediaMutedTabs.add(srcTabId);
       else mediaMutedTabs.delete(srcTabId);
       if (msg.paused || msg.muted) playingTabs.delete(srcTabId);
@@ -673,22 +668,14 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
       if (delivered) pendingPlays.delete(srcTabId);
     } else if (msg.type === "now-heartbeat") {
       send(playbackPayload("now-heartbeat", {
-        resumeUnverified: msg.resumeUnverified === true, brandKnown: msg.brandKnown === true,
+        brandKnown: msg.brandKnown === true,
       }));
     } else if (msg.type === "pevent") send(msg);
   }
 
   function receive(msg, sender, reply) {
-    if (msg?.type === "native-playback-output") {
-      if (!sender?.url?.startsWith(origin + "/") || sender.tab?.id == null) return;
-      chrome.tabs.get(sender.tab.id).then(tab => {
-        reply({unmuted: !!tab && !tab.mutedInfo?.muted});
-      }, () => reply({unmuted: false}));
-      return true;
-    }
     if (!msg || !["play", "now-heartbeat", "pevent", "playback_ended"].includes(msg.type)) return;
     if (!sender?.url?.startsWith(origin + "/")) return;
-    ratings.observe(msg, sender?.tab?.id);
     const received = ++observation;
     if (msg.type === 'pevent' && msg.kind === 'bye' && rescue && sender?.documentId && sender.tab?.id === rescue.tabId &&
         sender.documentId === rescue.departingDocument) {
@@ -702,7 +689,6 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
   }
 
   function removed(tabId) {
-    ratings.removed(tabId);
     playingTabs.delete(tabId);
     mediaMutedTabs.delete(tabId);
     pendingPlays.delete(tabId);
@@ -716,7 +702,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
     if (rescue && rescue.tabId === tabId) cancelRescue();
   }
 
-  return {pickTab, navigate, stageNavigate, rate: ratings.rate, next, stageNext, playPause, stagePlayPause,
+  return {pickTab, navigate, stageNavigate, next, stageNext, playPause, stagePlayPause,
     pauseForTv, refreshView, receive, removed, cancelRescue, tick,
     get drained() { return relay; }};
 }

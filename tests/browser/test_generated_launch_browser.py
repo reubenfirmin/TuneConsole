@@ -97,7 +97,7 @@ def _generation_session(monkeypatch, generated_board_app, page, *, open_home=Tru
         if frame['type'] == 'playpause':
             await control(frame, timeout=3)
             return
-        if frame['type'] in ('refresh-view', 'ensure-playlist-items', 'rate', 'rate-song'):
+        if frame['type'] in ('refresh-view', 'ensure-playlist-items', 'rate-song'):
             # One-way extension commands: Chrome executes them independently.
             return
         if frame['type'] == 'radio-session':

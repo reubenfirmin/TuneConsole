@@ -64,7 +64,7 @@ test('a failed rate-song survives extension restart and retries cleanly', async 
   assert.deepEqual(f.storage['song-ratings'], []);
 });
 
-test('production worker accepts one-way rate-song and rate frames with zero socket replies', async () => {
+test('production worker accepts one-way rate-song frames with zero socket replies', async () => {
   const {loadWorker} = require('./extension_worker.cjs');
   const storage = {}, replies = [], fetched = [];
   const event = () => ({addListener() {}});
@@ -80,7 +80,7 @@ test('production worker accepts one-way rate-song and rate frames with zero sock
     runtime: {onMessage: event(), onStartup: event(), onInstalled: event(),
       getManifest: () => ({version: 'test'}), getURL: name => `https://extension.test/${name}`},
     tabs: {async query() {return [{id: 7, url: 'https://music.youtube.com/'}];},
-      async sendMessage() {return {ok: true, receiverRevision: 10, mainVersion: 4, mainRevision: 10, mainAgeMs: 0};},
+      async sendMessage() {return {ok: true, receiverRevision: 34, mainVersion: 4, mainRevision: 30, mainAgeMs: 0};},
       onRemoved: event(), onUpdated: event()},
     alarms: {create() {}, onAlarm: event()},
     scripting: {async executeScript() {return [{result: {ok: true}}];}},
@@ -100,11 +100,6 @@ test('production worker accepts one-way rate-song and rate frames with zero sock
   assert.equal(fetched[0].body.context.user.onBehalfOfUser, 'account');
   assert.deepEqual(replies, []);
   assert.deepEqual(storage['song-ratings'], []);
-
-  // One-way native rate control frames (mirror_rating) must also be accepted without an id or reply.
-  await socket.onmessage({data: JSON.stringify({type: 'rate', action: 'like', videoId: 'v1',
-    likeStatus: 'LIKE', brandId: 'account', skip: false})});
-  assert.deepEqual(replies, []);
 });
 
 test('permanently failing song rating expires after bounded attempts', async () => {

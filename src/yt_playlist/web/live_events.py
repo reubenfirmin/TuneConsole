@@ -25,7 +25,7 @@ HEARTBEAT_COALESCE_S = 4.0
 NOW_PLAYING_EXPIRY_S = 8.0
 _SIGNIFICANT_PLAYBACK_KEYS = (
     'video_id', 'paused', 'ended', 'output_ready', 'muted', 'tab_muted',
-    'resume_unverified', 'playlist_ytm_id', 'playlist_context', 'queue_item',
+    'playlist_ytm_id', 'playlist_context', 'queue_item',
     'likeStatus', 'brand_id', 'brand_known', 'title', 'artist', 'thumbnail',
     'album_browse_id', 'album_context',
     'duration', 'duration_verified', 'playback_id', 'playback_failure',

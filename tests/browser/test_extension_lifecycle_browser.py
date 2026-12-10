@@ -87,7 +87,7 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
     parameters = getattr(getattr(request.node, 'callspec', None), 'params', {})
     bootstrap = getattr(request, "param", parameters.get('bridge_bootstrap', 'current'))
     clients = {}
-    if bootstrap in ('full_app', 'full_app_prior_resume_relay'):
+    if bootstrap == 'full_app':
         from tests.conftest import FakeClient
         # The remote account survives separate requests and backend restarts.
         # Recreating it on every lookup loses just-created playlists/readbacks.
@@ -98,7 +98,7 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
 
     def start_backend(port=0):
         bridge = Bridge()
-        if bootstrap in ('full_app', 'full_app_prior_resume_relay'):
+        if bootstrap == 'full_app':
             from yt_playlist.web.app import create_app
             app = create_app(store, lambda: clients, now_fn=lambda: 1, bridge=bridge)
         else:
@@ -121,13 +121,7 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
     shutil.copytree(EXT, extension, ignore=shutil.ignore_patterns("vendor"))
     config = extension / "worker" / "config.js"
     config.write_text(config.read_text().replace(":8765", f":{port}"))
-    if bootstrap == 'full_app_prior_resume_relay':
-        # Keep the worker currently installed before #1897: it receives the
-        # resume marker but omits it from the heartbeat sent to the app.
-        playback = extension / 'worker' / 'playback.js'
-        playback.write_text(playback.read_text().replace(
-            '        resumeUnverified: msg.resumeUnverified === true,\n', ''))
-    if bootstrap not in ("current", "full_app", "full_app_prior_resume_relay"):
+    if bootstrap not in ("current", "full_app"):
         background = extension / "background.js"
         source = background.read_text().replace("receiverRevision: TC_CONFIG.receiverRevision, ", "")
         if bootstrap == "legacy_bootstrap":
@@ -204,7 +198,7 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
         def eventually(predicate, message="extension condition timed out", timeout=8):
             from yt_playlist.composition import playback_feedback
 
-            bare_bridge = bootstrap not in ('full_app', 'full_app_prior_resume_relay')
+            bare_bridge = bootstrap != 'full_app'
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if bare_bridge and store.playback_feedback.pending():
@@ -700,15 +694,9 @@ def test_multiple_tabs_control_routing_navigation_and_removal(installed_bridge):
     # Native Chrome audible flags can lag; send ordered samples before selecting controls.
     _sample(h, owner)
     h.worker.evaluate("tuneConsole.playback.drained")
-    h.bridge.send_control({
-        "type": "rate", "action": "like", "videoId": "owner", "likeStatus": "LIKE"})
-    h.eventually(lambda: h.store.tracks.item_rating(h.brand, "owner") is not None)
-    assert owner.evaluate("fixture.clicks") == ["like"]
-    assert browsing.evaluate("fixture.clicks") == []
-    assert h.store.tracks.item_rating(h.brand, "browsing") is None
-
     h.bridge.send_control({"type": "playpause", "action": "pause"})
     owner.wait_for_function("document.querySelector('video').paused")
+    assert owner.evaluate("fixture.clicks") == ["playpause"]
     assert browsing.evaluate("fixture.clicks") == []
     owner.goto("https://music.youtube.com/?playing=true&v=after_navigation")
     owner.wait_for_function("window.__tcNowPoller && !document.querySelector('video').paused")
@@ -858,24 +846,28 @@ def test_playlist_continuation_recovers_a_paused_track_without_switching_tabs(in
     assert len(observed.today) == 3
 
 
-def test_dislike_updates_native_thumb_then_skips_the_radio_queue(installed_bridge):
+def test_dislike_rates_via_api_and_skips_the_radio_queue(installed_bridge):
     h = installed_bridge
     owner = _music(h, "?playing=true&v=radio-song&list=PL_radio")
     h.eventually(lambda: len(_plays(h)) == 1)
     _sample(h, owner)
     h.bridge.send_control({
-        "type": "rate", "action": "dislike", "videoId": "radio-song",
-        "likeStatus": "DISLIKE", "brandId": "brand-A", "skip": True,
+        "type": "rate-song", "videoId": "radio-song", "rating": "DISLIKE",
+        "context": {"client": {"clientName": "WEB_REMIX"}, "user": {"onBehalfOfUser": "brand-A"}},
+    })
+    h.bridge.send_control({
+        "type": "next", "videoId": "radio-song", "brandId": "brand-A", "ratingAdvance": True,
     })
     h.eventually(lambda: (h.bridge.now_playing or {}).get("video_id") == "radio-song-next")
-    assert owner.evaluate("fixture.clicks") == ["dislike", "next"]
-    h.eventually(lambda: h.store.tracks.item_rating(h.brand, "radio-song") is not None)
-    assert h.store.tracks.item_rating(h.brand, "radio-song")["status"] == "DISLIKE"
-    assert h.store.tracks.item_rating(h.brand, "radio-song-next") is None
+    h.eventually(lambda: any(
+        req["url"].endswith("/youtubei/v1/like/dislike") and req["body"].get("target", {}).get("videoId") == "radio-song"
+        for req in h.requests
+    ))
+    assert owner.evaluate("fixture.clicks") == ["next"]
     assert owner.evaluate("fixture.playlist") == "PL_radio"
     h.bridge.send_control({"type": "next", "videoId": "radio-song"})
     _sample(h, owner)
-    assert owner.evaluate("fixture.clicks") == ["dislike", "next"]
+    assert owner.evaluate("fixture.clicks") == ["next"]
 
 
 @pytest.mark.parametrize("first", ["launch"])

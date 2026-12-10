@@ -460,7 +460,7 @@ def test_rich_now_playing_heartbeat_restores_expired_ui_without_recording_play(s
             "title": "Recovered", "artist": "Artist", "thumbnail": "art",
             "likeStatus": "LIKE", "video_id": "v-recovered", "paused": False,
             "metadata_verified": None,
-            "position": None, "duration": None, "duration_verified": False, "resume_unverified": False,
+            "position": None, "duration": None, "duration_verified": False,
             "playlist_ytm_id": "OLAK5uy_album", "album_browse_id": "MPRE_album",
         }
         assert store.history.play_events_since(0) == []
@@ -983,15 +983,6 @@ def test_untargeted_toggle_resolves_live_state_track_advance_and_resumable_fallb
             "playlist": "PL1", "queueIndex": 2,
         }
 
-        # Unverified resume treats the song as needing play.
-        ws.send_json({"type": "now-heartbeat", "title": "Song 1", "videoId": "v1",
-                      "paused": False, "resumeUnverified": True, "metadataVerified": True})
-        _ws_barrier(ws, bridge)
-        assert client.post("/now-playing/toggle?action=toggle").json() == {"ok": True}
-        assert ws.receive_json() == {
-            "type": "playpause", "action": "play", "videoId": "v1", "playlist": "PL1",
-        }
-
         # Native track advance updates live videoId without requiring a fresh client poll.
         ws.send_json({"type": "now-heartbeat", "title": "Song 2", "videoId": "v2",
                       "paused": False, "metadataVerified": True})
@@ -1109,26 +1100,30 @@ def test_saved_rating_dispatches_exact_native_intent_without_a_reply(store, like
         worker = threading.Thread(target=lambda: result.append(client.post("/now-playing/rate", json={
             "action": action, "videoId": "radio-song", "likeStatus": like_status}).json()))
         worker.start()
-        frame = _receive_json(ws)
-        assert remote.rated == [("radio-song", like_status)]
-        assert store.tracks.item_rating(main, "radio-song")["status"] == like_status
-        # Provider delivery retains the explicit desired state; INDIFFERENT
-        # may originate from either toggle and must not become a new dislike.
-        mirror_action = 'like' if like_status == 'LIKE' else 'dislike'
-        expected = {"type": "rate", "action": mirror_action,
-                    "videoId": "radio-song", "likeStatus": like_status,
-                    "brandId": "main-brand", "skip": like_status == 'DISLIKE'}
-        if observation == 'matching':
-            expected['playlist'] = 'PLRADIO'
-        assert frame == expected
-        # The receiver stays silent. No native thumb/Next completion controls
-        # backend progress, and no second skip can be triggered by a reply.
+        if like_status == "DISLIKE":
+            frame = _receive_json(ws)
+            expected = {"type": "next", "videoId": "radio-song", "brandId": "main-brand", "ratingAdvance": True}
+            if observation == 'matching':
+                expected['playlist'] = 'PLRADIO'
+            assert frame == expected
         worker.join(timeout=5)
         assert not worker.is_alive()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and remote.rated != [("radio-song", like_status)]:
+            time.sleep(0.01)
+        assert remote.rated == [("radio-song", like_status)]
+        assert store.tracks.item_rating(main, "radio-song")["status"] == like_status
         assert result[0]["ok"] is True
         assert result[0]['status'] == like_status
         assert bridge._pending == {}
         assert store.tracks.item_rating(main, "radio-song")["status"] == like_status
+        if like_status != "DISLIKE":
+            # Non-advancing ratings use rate-song directly and emit no native DOM rate control frame.
+            bridge.now_playing = {'video_id': 'radio-song', 'brand_known': True,
+                                  'brand_id': 'main-brand', 'playlist_ytm_id': 'PLRADIO'}
+            assert client.post("/now-playing/next", json={"videoId": "radio-song"}).json() == {"ok": True}
+            assert _receive_json(ws) == {'type': 'next', 'videoId': 'radio-song', 'brandId': 'main-brand',
+                                         'playlist': 'PLRADIO'}
         if like_status == "DISLIKE":
             bridge.now_playing = {'video_id': 'radio-song', 'brand_known': True,
                                   'brand_id': 'main-brand', 'playlist_ytm_id': 'PLRADIO'}

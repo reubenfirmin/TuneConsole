@@ -103,9 +103,6 @@ async function snapshot(changes={}, connected=true) {
     assert.equal(dock.timing.position,10,'unready, ended or muted output cannot animate');
     assert.equal(progressTimers.size,0);
   }
-  await snapshot({resume_unverified:true}); tick(500);
-  assert.equal(dock.timing.position,null,'a failed resume clock is not playback progress');
-  assert.equal(dock.controlPaused(),true,'an unconfirmed resume keeps the Play control');
   await snapshot({},false); tick(1000);
   assert.equal(dock.timing.position,null); assert.equal(progressTimers.size,0);
   status = {connected:true,now_playing:null};

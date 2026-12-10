@@ -122,7 +122,7 @@ const {radio, sensors, audioCapture, audioCollection} = require('./tests/extensi
       forceRefresh:false,...guards,enforceNext:null}]);
   assert.equal((await sensors.probe()).healthy,true,
     'the packaged bootstrap must accept its own sensor revisions');
-  assert.equal((await sensors.ping(7,true,{nativeRating:true})).ok,true);
+  assert.equal((await sensors.ping(7,true)).ok,true);
   const replies = [];
   await audioCollection.loaded;
   assert.equal(audioCollection.connect({name:'tc-audio-collection',

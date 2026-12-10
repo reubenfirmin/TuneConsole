@@ -152,21 +152,23 @@ class Ctx:
         from yt_playlist.core.worker_coordinator import Again
         from yt_playlist.library.rating_actions import deliver
 
-        def mirror(video, status, account, advance, *, playlist=None, queue_index=None):
+        def advance_skip(video, status, account, advance, *, playlist=None, queue_index=None):
+            if not advance or status != 'DISLIKE':
+                return
             loop = getattr(self.bridge, '_loop', None)
             if loop is None or loop.is_closed():
                 return
-            future = asyncio.run_coroutine_threadsafe(self.playback_commands().mirror_rating(
-                'like' if status == 'LIKE' else 'dislike', video, status, account,
-                advance=advance, playlist=playlist, queue_index=queue_index), loop)
+            future = asyncio.run_coroutine_threadsafe(self.playback_commands().skip(
+                video, account_id=account, rating_advance=True,
+                playlist=playlist, queue_index=queue_index), loop)
             try:
                 future.result(timeout=25)
             except Exception:
                 future.cancel()
-                self.logger.warning('Native rating delivery unavailable: video=%s', video, exc_info=True)
+                self.logger.warning('Rating advance dispatch unavailable: video=%s', video, exc_info=True)
 
         try:
-            completed = deliver(self.store, self.clients(), mirror=mirror)
+            completed = deliver(self.store, self.clients(), mirror=advance_skip)
         except Exception:
             self.logger.warning('Rating delivery retained for retry', exc_info=True)
             return Again(5)

@@ -132,7 +132,6 @@ function playerStatus() {
         if (!this.statusPending) window.tcRatings.observe(subject, next.likeStatus, d.ratingVersion ?? 0);
         next.likeStatus = window.tcRatings.current(subject) || next.likeStatus;
       }
-      if (next?.resume_unverified) next.paused = true;
       if (next) Object.assign(next, this.metadataOverrides['recording:' + next.recording_id] ||
         this.metadataOverrides[next.video_id]);
       this.nowPlaying = next;

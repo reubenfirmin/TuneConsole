@@ -495,7 +495,7 @@ const context = {
 const source = fs.readFileSync('extension/nowplaying_main.js', 'utf8');
 vm.runInNewContext(source, context);
 const checkWindowListeners = () =>
-  assert.deepEqual([...windowHandlers.keys()].sort(), ['click', 'message', 'playing']);
+  assert.deepEqual([...windowHandlers.keys()].sort(), ['click', 'message', 'playing', 'tc-player-next']);
 checkWindowListeners();
 const sensorRevision = window.__tcNowPoller.revision;
 const tick = () => [...timers.values()].forEach(fn => fn());

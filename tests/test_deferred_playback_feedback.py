@@ -84,12 +84,7 @@ def test_late_confirmed_like_uses_the_original_verified_choice(library):
     app = create_app(store, lambda: {main: remote}, now_fn=lambda: 1000, background_work=False)
     bridge = app.state.ctx.bridge
 
-    async def confirm_native(frame, timeout=10):
-        assert frame['type'] == 'rate'
-        return 200, '{"ok":true}'
-
     bridge._send = lambda _: None
-    bridge.request_control = confirm_native
     bridge.now_playing = playing()
     bridge.now_playing_seen_at = time.monotonic()
     with TestClient(app, base_url='http://127.0.0.1') as client:
@@ -245,8 +240,9 @@ def test_skull_does_not_advance_another_accounts_matching_video(library, monkeyp
         eventually(lambda: remote.rated == [('known', 'DISLIKE')])
         eventually(lambda: not store.playback_feedback.pending())
     assert not wrong_account.rated
-    assert [frame['type'] for frame in commands] == ['rate']
+    assert [frame['type'] for frame in commands] == ['next']
     assert commands[0]['brandId'] == ''
+    assert commands[0]['ratingAdvance'] is True
     assert ratings.main_item_rating(store, main, 'known')['status'] == 'DISLIKE'
     assert ratings.main_item_rating(store, other, 'known') is None
 

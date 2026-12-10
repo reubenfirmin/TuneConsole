@@ -1,13 +1,19 @@
-// Membership and exact sequence reconciliation belong to the browser. Nothing here
-// replies to the app: provider responses only determine the extension's remaining work.
+// Write-only playlist membership and sequence enforcement. No YouTube browse
+// scraping or readback handshakes: adds capture returned setVideoId handles
+// locally so subsequent removes and reorders work directly. Nothing replies to
+// the app.
 function createPlaylistRequirements({requests, origin, warn = () => {}, report = () => false,
     onReconciled = () => {}, onSettled = () => {},
     maxAttempts = 12, lifetimeMs = 3600000, baseRetryMs = 5000, maxRetryMs = 60000}) {
   const storageKey = 'playlist-requirements';
+  const handlesKey = 'playlist-handles';
   const MAX_REPORTED = 256;
+  const MAX_LEDGER = 128;
   const jobs = new Map();
+  const ledger = new Map();
   let loaded, running, rescan = false, rescanAll = false, timer, saving = Promise.resolve();
   const reported = new Map();
+
   // Log-only diagnostic for the application log. The app never reads it to
   // decide, retry, complete or acknowledge anything.
   function note(job, stage, error) {
@@ -21,28 +27,44 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
       stage, error: message, pending: job.items.length});
   }
 
+  function setLedger(key, rows) {
+    ledger.delete(key);
+    while (ledger.size >= MAX_LEDGER) ledger.delete(ledger.keys().next().value);
+    ledger.set(key, rows);
+  }
+
   function finishJob(job) {
     jobs.delete(job.key);
     reported.delete(job.playlist);
   }
 
   function load() {
-    return loaded ||= chrome.storage.local.get(storageKey).then(saved => {
+    return loaded ||= (async () => {
+      const saved = await chrome.storage.local.get(storageKey);
       for (const job of saved[storageKey] || []) jobs.set(job.key, job);
-    });
+      const savedHandles = await chrome.storage.local.get(handlesKey);
+      for (const entry of savedHandles[handlesKey] || []) {
+        if (typeof entry?.key === 'string' && Array.isArray(entry.rows)) {
+          setLedger(entry.key, entry.rows);
+        }
+      }
+    })();
   }
 
   function save() {
     const snapshot = [...jobs.values()].map(job => structuredClone(job));
+    const handleSnapshot = [...ledger.entries()].map(([key, rows]) => ({key, rows: structuredClone(rows)}));
     // An earlier save must not overwrite a requirement received during a fetch.
-    const result = saving.catch(() => {}).then(() => chrome.storage.local.set({[storageKey]: snapshot}));
+    const result = saving.catch(() => {}).then(() => chrome.storage.local.set({
+      [storageKey]: snapshot,
+      [handlesKey]: handleSnapshot,
+    }));
     saving = result;
     return result;
   }
 
-  async function request(job, endpoint, body, read = false) {
+  async function request(job, endpoint, body) {
     const context = structuredClone(job.context);
-    if (read) Object.assign(context.client, {clientName: 'WEB', clientVersion: '2.20260708.00.00'});
     const reply = await requests.handle({method: 'POST', timeoutMs: 15000, url: `${origin}/youtubei/v1/${endpoint}`,
       body: {...body, context}});
     if (reply.status !== 200) throw Error('Playlist request unavailable');
@@ -52,160 +74,30 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
     return data;
   }
 
-  function firstItems(data, playlist) {
-    const tabs = data.contents?.twoColumnBrowseResultsRenderer?.tabs;
-    const selected = tabs?.filter(tab => tab.tabRenderer?.selected === true || tabs.length === 1);
-    if (selected?.length !== 1) throw Error('Playlist tab unavailable');
-    const sections = selected[0].tabRenderer.content?.sectionListRenderer?.contents;
-    // Music can return more than one section (for example a header or an
-    // empty companion section). Rows come from every item section; the
-    // playlist identity checks below still reject a wrong or incomplete read.
-    if (!Array.isArray(sections) || !sections.length) {
-      const content = selected[0].tabRenderer.content;
-      throw Error(`Playlist section unavailable (content=${Object.keys(content || {}).join(',').slice(0, 60)})`);
-    }
-    const lists = sections.map(section => section.itemSectionRenderer?.contents).filter(Array.isArray);
-    if (!lists.length) {
-      throw Error(`Playlist rows unavailable (sections=${sections.length};` +
-        `${sections.map(section => Object.keys(section)[0]).join(',').slice(0, 80)})`);
-    }
-    const rows = lists.flat();
-    const shelves = rows.filter(row => row.playlistVideoListRenderer).map(row => row.playlistVideoListRenderer);
-    if (shelves.length) {
-      if (shelves.length !== 1 || shelves[0].playlistId !== playlist || shelves[0].continuations)
-        throw Error('Playlist identity unavailable');
-      return shelves[0].contents;
-    }
-    if (data.header?.playlistHeaderRenderer?.playlistId === playlist)
-      return rows;
-    if (rows.some(row => row.lockupViewModel))
-      return rows;
-    throw Error('Playlist identity unavailable');
-  }
-
-  function continuationItems(data) {
-    const lists = ['onResponseReceivedActions', 'onResponseReceivedEndpoints'].flatMap(key =>
-      (data[key] || []).filter(action => action.appendContinuationItemsAction)
-        .map(action => action.appendContinuationItemsAction.continuationItems));
-    if (lists.length !== 1) throw Error('Playlist continuation unavailable');
-    return lists[0];
-  }
-
-  async function membership(job) {
-    const rows = [], tokens = new Set();
-    let body = {browseId: `VL${job.playlist}`, params: 'wgYCCAA='};
-    for (let page = 0; page < 100; page++) {
-      const data = await request(job, 'browse', body, true);
-      const items = page ? continuationItems(data) : firstItems(data, job.playlist);
-      if (!Array.isArray(items)) throw Error('Playlist rows unavailable');
-      let next;
-      for (const [index, row] of items.entries()) {
-        const kinds = ['playlistVideoRenderer', 'lockupViewModel',
-          'continuationItemRenderer', 'continuationItemViewModel'].filter(key => key in row);
-        if (kinds.length !== 1) throw Error('Playlist row unavailable');
-        if (row.continuationItemRenderer || row.continuationItemViewModel) {
-          next = row.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token ||
-            row.continuationItemViewModel?.continuationCommand?.innertubeCommand?.continuationCommand?.token;
-          if (typeof next !== 'string' || !next || index !== items.length - 1 || tokens.has(next))
-            throw Error('Playlist continuation unavailable');
-          tokens.add(next);
-        } else {
-          const view = row.lockupViewModel;
-          const renderer = row.playlistVideoRenderer;
-          const video = renderer?.videoId || view?.contentId;
-          if (typeof video !== 'string' || !video) throw Error('Playlist video unavailable');
-          if (view) {
-            const watch = view.rendererContext?.commandContext?.onTap?.innertubeCommand?.watchEndpoint;
-            if (view.contentType !== 'LOCKUP_CONTENT_TYPE_VIDEO' || watch?.videoId !== video ||
-                watch.playlistId !== job.playlist) throw Error('Playlist video identity unavailable');
-          }
-          const setVideoId = typeof renderer?.setVideoId === 'string' && renderer.setVideoId
-            ? renderer.setVideoId : null;
-          rows.push({videoId: video, setVideoId, editVideoId: video, matchIds: [video]});
-        }
+  function addedRowsFromResult(result, batch) {
+    const raw = Array.isArray(result?.playlistEditResults) ? result.playlistEditResults : [];
+    const extracted = raw
+      .map(entry => entry?.playlistEditVideoAddedResultData)
+      .filter(data => data && typeof data.setVideoId === 'string' && data.setVideoId);
+    const used = new Set();
+    return batch.map((item, idx) => {
+      let matchIdx = -1;
+      if (idx < extracted.length && !used.has(idx) &&
+          (!extracted[idx].videoId || item.videoIds.includes(extracted[idx].videoId))) {
+        matchIdx = idx;
+      } else {
+        matchIdx = extracted.findIndex((data, i) => !used.has(i) &&
+          data.videoId && item.videoIds.includes(data.videoId));
       }
-      if (!next) return rows;
-      body = {continuation: next};
-    }
-    throw Error('Playlist pagination unfinished');
-  }
-
-  function musicPageItems(data, page) {
-    if (!page) {
-      const sections = data.contents?.twoColumnBrowseResultsRenderer?.secondaryContents
-        ?.sectionListRenderer?.contents;
-      if (!Array.isArray(sections)) throw Error('Playlist music section unavailable');
-      const shelves = sections.map(section => section?.musicPlaylistShelfRenderer).filter(Boolean);
-      if (shelves.length !== 1) throw Error('Playlist music shelf unavailable');
-      const shelf = shelves[0];
-      if (shelf.continuations) throw Error('Playlist music continuation unavailable');
-      if (!Array.isArray(shelf.contents)) return [];
-      return shelf.contents;
-    }
-    const lists = ['onResponseReceivedActions', 'onResponseReceivedEndpoints'].flatMap(key =>
-      (data[key] || []).filter(action => action.appendContinuationItemsAction)
-        .map(action => action.appendContinuationItemsAction.continuationItems));
-    if (lists.length === 1 && Array.isArray(lists[0])) return lists[0];
-    const cont = data.continuationContents?.musicPlaylistShelfContinuation?.contents;
-    if (Array.isArray(cont)) return cont;
-    throw Error('Playlist music continuation unavailable');
-  }
-
-  function musicRowIdentity(raw) {
-    const playlistVideo = raw.playlistItemData?.videoId || '';
-    const watchVideo = raw.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
-      ?.playNavigationEndpoint?.watchEndpoint?.videoId || '';
-    const titleWatch = raw.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
-      ?.navigationEndpoint?.watchEndpoint?.videoId || '';
-    const videoId = playlistVideo || watchVideo || titleWatch;
-    if (!videoId) throw Error('Playlist music video unavailable');
-    const setVideoId = typeof raw.playlistItemData?.playlistSetVideoId === 'string' &&
-      raw.playlistItemData.playlistSetVideoId ? raw.playlistItemData.playlistSetVideoId : null;
-    const matchIds = new Set([videoId]);
-    if (watchVideo) matchIds.add(watchVideo);
-    if (titleWatch) matchIds.add(titleWatch);
-    let editVideoId = watchVideo || videoId;
-    const menu = raw.menu?.menuRenderer;
-    for (const button of menu?.topLevelButtons || []) {
-      const target = button?.likeButtonRenderer?.target?.videoId;
-      if (typeof target === 'string' && target) matchIds.add(target);
-    }
-    for (const item of menu?.items || []) {
-      const actions = item?.menuServiceItemRenderer?.serviceEndpoint?.playlistEditEndpoint?.actions || [];
-      for (const action of actions) {
-        if (action?.action === 'ACTION_REMOVE_VIDEO' && setVideoId && action.setVideoId === setVideoId &&
-            typeof action.removedVideoId === 'string' && action.removedVideoId) {
-          editVideoId = action.removedVideoId;
-          matchIds.add(action.removedVideoId);
-        }
-      }
-    }
-    return {videoId, setVideoId, editVideoId, matchIds: [...matchIds]};
-  }
-
-  async function musicRows(job) {
-    const rows = [], tokens = new Set();
-    let body = {browseId: `VL${job.playlist}`};
-    for (let page = 0; page < 100; page++) {
-      const data = await request(job, 'browse', body, false);
-      const items = musicPageItems(data, page);
-      let next;
-      for (const [index, row] of items.entries()) {
-        if (row.continuationItemRenderer) {
-          next = row.continuationItemRenderer.continuationEndpoint?.continuationCommand?.token;
-          if (typeof next !== 'string' || !next || index !== items.length - 1 || tokens.has(next))
-            throw Error('Playlist music continuation unavailable');
-          tokens.add(next);
-        } else if (row.musicResponsiveListItemRenderer) {
-          rows.push(musicRowIdentity(row.musicResponsiveListItemRenderer));
-        } else if (!(page === 0 && items.length === 1 && row.messageRenderer)) {
-          throw Error('Playlist music row unavailable');
-        }
-      }
-      if (!next) return rows;
-      body = {continuation: next};
-    }
-    throw Error('Playlist music pagination unfinished');
+      if (matchIdx < 0 && idx < extracted.length && !used.has(idx)) matchIdx = idx;
+      const hit = matchIdx >= 0 ? (used.add(matchIdx), extracted[matchIdx]) : null;
+      const matchIds = [...new Set([...item.videoIds, item.videoId, ...(hit?.videoId ? [hit.videoId] : [])])];
+      return {
+        videoId: hit?.videoId || item.videoId,
+        setVideoId: hit?.setVideoId || null,
+        matchIds,
+      };
+    });
   }
 
   function matchExact(rows, desired) {
@@ -224,61 +116,69 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
     return {matched, extras, missing};
   }
 
-  async function exactRows(job) {
-    try {
-      return await musicRows(job);
-    } catch (musicError) {
-      if (jobs.get(job.key) !== job) throw musicError;
-      try { return await membership(job); }
-      catch (webError) { throw webError || musicError; }
-    }
-  }
-
   async function applyExact(job) {
-    let rows;
-    try { rows = await exactRows(job); }
-    catch (error) { note(job, 'membership-read', error); throw error; }
-    if (jobs.get(job.key) !== job) return;
+    let rows = structuredClone(ledger.get(job.key) || []);
     let {matched, extras, missing} = matchExact(rows, job.items);
     let mutated = false;
+    let incomplete = false;
 
-    if (extras.length) {
-      if (extras.some(row => !row.setVideoId)) {
-        try { rows = await musicRows(job); }
-        catch (error) { note(job, 'handle-read', error); throw error; }
+    // Phase 1: Remove known extras whose setVideoId handle we captured from prior adds.
+    // Rows without a local handle (e.g. after reinstall) are skipped without reading YouTube.
+    const removable = extras.filter(row => typeof row.setVideoId === 'string' && row.setVideoId);
+    if (removable.length) {
+      const removedHandles = new Set();
+      for (let start = 0; start < removable.length; start += 100) {
         if (jobs.get(job.key) !== job) return;
+        const batch = removable.slice(start, start + 100);
+        try {
+          const result = await request(job, 'browse/edit_playlist', {
+            playlistId: job.playlist,
+            actions: batch.map(row => ({
+              action: 'ACTION_REMOVE_VIDEO', setVideoId: row.setVideoId,
+              removedVideoId: row.videoId,
+            })),
+          });
+          if (jobs.get(job.key) !== job) return;
+          if (result.status === 'STATUS_SUCCEEDED') {
+            mutated = true;
+            for (const row of batch) removedHandles.add(row.setVideoId);
+          } else if (batch.length > 1) {
+            note(job, 'remove-rejected', result.status);
+            for (const row of batch) {
+              if (jobs.get(job.key) !== job) return;
+              try {
+                const single = await request(job, 'browse/edit_playlist', {
+                  playlistId: job.playlist,
+                  actions: [{action: 'ACTION_REMOVE_VIDEO', setVideoId: row.setVideoId, removedVideoId: row.videoId}],
+                });
+                if (jobs.get(job.key) !== job) return;
+                if (single.status === 'STATUS_SUCCEEDED') mutated = true;
+                else note(job, 'remove-rejected', single.status);
+                removedHandles.add(row.setVideoId);
+              } catch (error) {
+                note(job, 'remove-failed', error);
+                incomplete = true;
+              }
+            }
+          } else {
+            note(job, 'remove-rejected', result.status);
+            removedHandles.add(batch[0].setVideoId);
+          }
+        } catch (error) {
+          note(job, 'remove-failed', error);
+          incomplete = true;
+        }
+      }
+      if (removedHandles.size) {
+        rows = rows.filter(row => !removedHandles.has(row.setVideoId));
+        setLedger(job.key, rows);
         ({matched, extras, missing} = matchExact(rows, job.items));
       }
-      if (extras.some(row => !row.setVideoId)) {
-        note(job, 'remove-handles', 'Playlist handles unavailable');
-        throw Error('Playlist handles unavailable');
-      }
-      const removedHandles = new Set();
-      for (let start = 0; start < extras.length; start += 100) {
-        if (jobs.get(job.key) !== job) return;
-        const batch = extras.slice(start, start + 100);
-        const result = await request(job, 'browse/edit_playlist', {
-          playlistId: job.playlist,
-          actions: batch.map(row => ({
-            action: 'ACTION_REMOVE_VIDEO', setVideoId: row.setVideoId,
-            removedVideoId: row.editVideoId || row.videoId,
-          })),
-        });
-        if (jobs.get(job.key) !== job) return;
-        if (result.status !== 'STATUS_SUCCEEDED') {
-          note(job, 'remove-rejected', result.status);
-          throw Error(`Playlist remove rejected: ${result.status}`);
-        }
-        mutated = true;
-        for (const row of batch) removedHandles.add(row.setVideoId);
-      }
-      rows = rows.filter(row => !removedHandles.has(row.setVideoId));
-      ({matched, extras, missing} = matchExact(rows, job.items));
     }
 
+    // Phase 2: Add missing recordings directly and capture returned setVideoId handles.
     if (missing.length) {
-      // Never send DEDUPE_OPTION_SKIP: only add recordings not already present
-      // in the playlist (deliberate repeated occurrences stay with mirror recovery).
+      // Never send DEDUPE_OPTION_SKIP: YouTube rejects duplicates on its own.
       const presentNow = new Set(rows.flatMap(row => row.matchIds));
       const addable = [];
       const seenAdd = new Set();
@@ -287,7 +187,6 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
         seenAdd.add(item.recordingId);
         addable.push(item);
       }
-      let incomplete = false;
       const size = job.single ? 1 : 100;
       for (let start = 0; start < addable.length; start += size) {
         if (jobs.get(job.key) !== job) return;
@@ -312,10 +211,14 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
                   if (jobs.get(job.key) !== job) return;
                   if (singleResult.status === 'STATUS_SUCCEEDED') {
                     mutated = true;
+                    rows.push(...addedRowsFromResult(singleResult, [item]));
                   } else {
+                    // Explicit single-item STATUS_FAILED (e.g. seed already in playlist or unaddable):
+                    // record without handle so we don't spin on duplicate rejections.
                     note(job, 'add-rejected', singleResult.status);
-                    incomplete = true;
+                    rows.push({videoId: item.videoId, setVideoId: null, matchIds: [...item.videoIds]});
                   }
+                  setLedger(job.key, rows);
                 } catch (error) {
                   note(job, 'add-failed', error);
                   warn('Playlist membership remains pending');
@@ -323,11 +226,14 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
                 }
               }
             } else {
-              incomplete = true;
+              rows.push({videoId: batch[0].videoId, setVideoId: null, matchIds: [...batch[0].videoIds]});
+              setLedger(job.key, rows);
             }
             continue;
           }
           mutated = true;
+          rows.push(...addedRowsFromResult(result, batch));
+          setLedger(job.key, rows);
         } catch (error) {
           note(job, 'add-failed', error);
           warn('Playlist membership remains pending');
@@ -339,76 +245,57 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
         if (mutated) onReconciled(job.playlist);
         return;
       }
-      const prefixOrdered = addable.length > 0 && rows.length + addable.length === job.items.length &&
-        rows.every((row, index) => row.matchIds.some(video => job.items[index].videoIds.includes(video))) &&
-        addable.every((item, offset) => item === job.items[rows.length + offset]);
-      if (prefixOrdered) {
-        if (jobs.get(job.key) === job) finishJob(job);
-        await save();
-        if (mutated) onReconciled(job.playlist);
-        else onSettled(job.playlist);
-        return;
-      }
-      if (addable.length) {
-        try { rows = await exactRows(job); }
-        catch (error) {
-          if (mutated) onReconciled(job.playlist);
-          note(job, 'membership-read', error);
-          throw error;
-        }
+      ({matched, extras, missing} = matchExact(rows, job.items));
+    }
+
+    // Phase 3: Reorder matched entries that have known setVideoId handles.
+    const matchedRows = matched.filter(idx => idx >= 0).map(idx => rows[idx]);
+    const movableTarget = matchedRows.filter(row => typeof row.setVideoId === 'string' && row.setVideoId);
+    if (!incomplete && movableTarget.length > 1) {
+      const currentOrder = rows
+        .filter(row => typeof row.setVideoId === 'string' && row.setVideoId)
+        .map(row => row.setVideoId);
+      const targetOrder = movableTarget.map(row => row.setVideoId);
+      for (let i = targetOrder.length - 2; i >= 0; i--) {
+        const curIdx = currentOrder.indexOf(targetOrder[i]);
+        const succIdx = currentOrder.indexOf(targetOrder[i + 1]);
+        if (curIdx < 0 || succIdx < 0 || curIdx === succIdx - 1) continue;
         if (jobs.get(job.key) !== job) return;
-        ({matched, extras, missing} = matchExact(rows, job.items));
-      }
-      if (extras.length || missing.some(item => !item.videoIds.some(v => rows.some(r => r.matchIds.includes(v))))) {
-        await save();
-        if (mutated) onReconciled(job.playlist);
-        return;
+        try {
+          const result = await request(job, 'browse/edit_playlist', {
+            playlistId: job.playlist,
+            actions: [{
+              action: 'ACTION_MOVE_VIDEO_BEFORE',
+              setVideoId: targetOrder[i],
+              movedSetVideoIdSuccessor: targetOrder[i + 1],
+            }],
+          });
+          if (jobs.get(job.key) !== job) return;
+          if (result.status !== 'STATUS_SUCCEEDED') {
+            note(job, 'move-rejected', result.status);
+            break;
+          }
+          mutated = true;
+          currentOrder.splice(curIdx, 1);
+          currentOrder.splice(currentOrder.indexOf(targetOrder[i + 1]), 0, targetOrder[i]);
+          const fromRow = rows.findIndex(r => r.setVideoId === targetOrder[i]);
+          const [movedRow] = rows.splice(fromRow, 1);
+          const toRow = rows.findIndex(r => r.setVideoId === targetOrder[i + 1]);
+          rows.splice(toRow, 0, movedRow);
+          setLedger(job.key, rows);
+        } catch (error) {
+          note(job, 'move-failed', error);
+          incomplete = true;
+          break;
+        }
       }
     }
 
-    const ordered = !missing.length && matched.length === rows.length && matched.every((idx, i) => idx === i);
-    if (!missing.length && !ordered) {
-      if (rows.some(row => !row.setVideoId)) {
-        try { rows = await musicRows(job); }
-        catch (error) {
-          if (mutated) onReconciled(job.playlist);
-          note(job, 'handle-read', error);
-          throw error;
-        }
-        if (jobs.get(job.key) !== job) return;
-        ({matched, extras, missing} = matchExact(rows, job.items));
-      }
-      if (extras.length || missing.length || rows.some(row => !row.setVideoId)) {
-        if (mutated) onReconciled(job.playlist);
-        throw Error('Playlist handles unavailable');
-      }
-      const current = rows.map(row => row.setVideoId);
-      const target = matched.map(idx => rows[idx].setVideoId);
-      for (let i = target.length - 2; i >= 0; i--) {
-        const curIdx = current.indexOf(target[i]);
-        const succIdx = current.indexOf(target[i + 1]);
-        if (curIdx === succIdx - 1) continue;
-        if (jobs.get(job.key) !== job) return;
-        const result = await request(job, 'browse/edit_playlist', {
-          playlistId: job.playlist,
-          actions: [{
-            action: 'ACTION_MOVE_VIDEO_BEFORE',
-            setVideoId: target[i],
-            movedSetVideoIdSuccessor: target[i + 1],
-          }],
-        });
-        if (jobs.get(job.key) !== job) return;
-        if (result.status !== 'STATUS_SUCCEEDED') {
-          note(job, 'move-rejected', result.status);
-          if (mutated) onReconciled(job.playlist);
-          throw Error(`Playlist move rejected: ${result.status}`);
-        }
-        mutated = true;
-        current.splice(curIdx, 1);
-        current.splice(current.indexOf(target[i + 1]), 0, target[i]);
-      }
+    if (incomplete) {
+      await save();
+      if (mutated) onReconciled(job.playlist);
+      return;
     }
-
     if (jobs.get(job.key) === job) finishJob(job);
     await save();
     if (mutated) onReconciled(job.playlist);
@@ -417,12 +304,9 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
 
   async function apply(job) {
     if (job.exact === true) return applyExact(job);
-    let rows;
-    try { rows = await membership(job); }
-    catch (error) { note(job, 'membership-read', error); throw error; }
-    if (jobs.get(job.key) !== job) return;
-    const present = new Set(rows.map(row => row.videoId));
-    // A local file and every known YouTube source still name the same recording.
+    const rows = structuredClone(ledger.get(job.key) || []);
+    const present = new Set(rows.flatMap(row => row.matchIds));
+    // Skip recordings already recorded in our local ledger (including aliases).
     job.items = job.items.filter(item => !item.videoIds.some(video => present.has(video)));
     await save();
     const pending = [...job.items];
@@ -451,26 +335,36 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
                 if (jobs.get(job.key) !== job) return;
                 if (singleResult.status === 'STATUS_SUCCEEDED') {
                   mutated = true;
-                  job.items = job.items.filter(current => current.recordingId !== item.recordingId);
-                  await save();
+                  rows.push(...addedRowsFromResult(singleResult, [item]));
                 } else {
                   note(job, 'add-rejected', singleResult.status);
+                  rows.push({videoId: item.videoId, setVideoId: null, matchIds: [...item.videoIds]});
                 }
+                setLedger(job.key, rows);
+                job.items = job.items.filter(current => current.recordingId !== item.recordingId);
+                await save();
               } catch (error) {
                 note(job, 'add-failed', error);
                 warn('Playlist membership remains pending');
               }
             }
+          } else {
+            rows.push({videoId: batch[0].videoId, setVideoId: null, matchIds: [...batch[0].videoIds]});
+            setLedger(job.key, rows);
+            job.items = job.items.filter(current => current.recordingId !== batch[0].recordingId);
+            await save();
           }
           continue;
         }
         mutated = true;
+        rows.push(...addedRowsFromResult(result, batch));
+        setLedger(job.key, rows);
         const done = new Set(batch.map(item => item.recordingId));
         job.items = job.items.filter(item => !done.has(item.recordingId));
         await save();
       } catch (error) {
-        // A lost reply retains the requirement. A later pass checks membership
-        // again and uses the same duplicate-rejecting add if still necessary.
+        // A lost reply retains the requirement. A later pass retries the same
+        // duplicate-rejecting add without ever scraping YouTube's playlist page.
         note(job, 'add-failed', error);
         warn('Playlist membership remains pending');
       }
@@ -584,6 +478,7 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
       // unless an identical exact requirement is already active.
       if (!frame.items.length) {
         jobs.delete(key);
+        ledger.delete(key);
         reported.delete(frame.playlist);
       } else {
         const items = frame.items.map(item => ({
@@ -632,6 +527,7 @@ function createPlaylistRequirements({requests, origin, warn = () => {}, report =
     }
     if (!job.items.length) {
       jobs.delete(key);
+      ledger.delete(key);
       reported.delete(frame.playlist);
     }
     await save();

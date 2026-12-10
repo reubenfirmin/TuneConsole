@@ -2,7 +2,7 @@
 // This extension owner retains it and privately verifies/retries native work;
 // no queue result or snapshot is sent back to drive application decisions.
 function createRadioSession({origin = 'https://music.youtube.com', pickTab, warn, report = () => false, hasPendingPlaylist = () => false}) {
-  const RETRY_DELAYS_MS = [400, 600, 1000, 1500, 3000, 6000, 10000];
+  const RETRY_DELAYS_MS = [400, 600, 1000, 1500, 3000, 3000, 5000];
   let lastReport = '';
   let forceRefreshPlaylist = null;
   let lastTabEnforced = '';

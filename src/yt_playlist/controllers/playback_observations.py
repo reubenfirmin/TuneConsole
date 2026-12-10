@@ -44,14 +44,6 @@ def player_snapshot(msg, previous=None):
         snapshot['playback_failure'] = msg['playbackFailure']
     if 'ended' in msg:
         snapshot['ended'] = msg['ended'] is True
-    # Already-running workers may omit this newer sensor field. Retain a
-    # pending command's verification until its reply or an explicit sample.
-    same_output = (previous and previous.get('video_id') == msg.get('videoId')
-                   and previous.get('playback_id') == msg.get('playbackId')
-                   and (previous.get('playlist_ytm_id') or '') == (msg.get('playlist') or '')
-                   and (previous.get('queue_item') or {}).get('index') == (msg.get('queueItem') or {}).get('index'))
-    snapshot['resume_unverified'] = (msg['resumeUnverified'] is True if 'resumeUnverified' in msg
-                                     else bool(same_output and previous.get('resume_unverified')))
     playback_id = msg.get('playbackId')
     if isinstance(playback_id, str) and len(playback_id) == 32:
         snapshot['playback_id'] = playback_id

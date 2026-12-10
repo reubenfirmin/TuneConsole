@@ -148,8 +148,7 @@ const fs = require('node:fs'), vm = require('node:vm');
 const [mute, sole] = process.argv.slice(1), frames = [];
 const tabs = [{id: 2, audible: false, active: true, mutedInfo: {muted: mute === 'tab'}}];
 if (sole === 'False') tabs.unshift({id: 1, audible: true, active: false});
-const context = vm.createContext({URL, setTimeout, clearTimeout, chrome:{},
-  createNativeRatings: () => ({observe() {}, removed() {}})});
+const context = vm.createContext({URL, setTimeout, clearTimeout, chrome:{}});
 vm.runInContext(fs.readFileSync('extension/worker/intents.js', 'utf8'), context);
 vm.runInContext(fs.readFileSync('extension/worker/playback.js', 'utf8'), context);
 context.options = {origin: 'https://music.youtube.com', appOrigin: 'http://127.0.0.1:8765',

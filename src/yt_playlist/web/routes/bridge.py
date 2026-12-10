@@ -159,7 +159,7 @@ def build(ctx, *, observations=None) -> APIRouter:
                     and time.monotonic() - retained_at < 300):
                 playing, seen = retained, retained_at
         fields = ("video_id", "playback_id", "paused", "position", "muted", "tab_muted", "output_ready", "ended",
-                  "resume_unverified", "playlist_ytm_id", "playback_failure")
+                  "playlist_ytm_id", "playback_failure")
         sample = {field: playing.get(field) for field in fields} if playing else None
         if sample is not None:
             with sql_only_request_read():

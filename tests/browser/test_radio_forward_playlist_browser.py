@@ -446,3 +446,111 @@ def test_failed_on_air_occurrence_remains_in_the_visible_native_queue(installed_
         'failedq0000', 'failedq0001', 'failedq0002']
     music.close()
     page.close()
+
+
+@pytest.mark.parametrize('installed_bridge', ['full_app'], indirect=True)
+def test_on_air_advances_when_native_queue_empty_and_watch_endpoint_missing(installed_bridge, monkeypatch):
+    """Regression for #2449: empty native queue + missing currentVideoEndpoint must still refresh and advance via playback_ended -> enforceNext."""
+    from playwright.sync_api import expect
+
+    h = installed_bridge
+    ctx = h.app.state.ctx
+    returning_listener(h.store, 'radio')
+    remote = DelayedMirror()
+    monkeypatch.setattr(ctx, 'client_provider', lambda: {h.main: remote})
+    for index in range(4):
+        h.store.tracks.upsert_track(f'emptyq{index:05d}', f'Empty queue song {index}', f'Artist {index}',
+                                    duration_s=180, available=True)
+    rows = {row['video_id']: row for row in h.store.radio_catalog.starter_library_tracks(600)}
+    successors = tuple(rows[f'emptyq{index:05d}'] for index in range(1, 4))
+    monkeypatch.setattr(ctx.radio.policy, 'next_track', lambda view: next(
+        (row for row in successors if row['key'] not in {saved['key'] for saved in view.selected}), None))
+    base = h.worker.evaluate('TC_CONFIG.appOrigin')
+    page = h.context.new_page()
+    page.goto(base + '/#radio')
+    music = _music(h, '?playing=true&v=prior')
+    primary_player = Path('tests/browser/fixtures/music_player.html').read_text().replace(
+        "params.get('brand') || 'brand-A'", "params.get('brand') || ''")
+    # Simulate YouTube Music launching with nativeSongs=0 and missing currentVideoEndpoint,
+    # and never populating nativeIds even after handleQueueUpdateCommand so song 1 finishes
+    # with an empty native queue.
+    empty_queue_script = '''<script>
+      fixture.title = 'Empty queue song ' + Number(fixture.videoId.slice(-5));
+      fixture.setBar(); fixture.setMedia();
+      fixture.refreshCommands = [];
+      fixture.watchCommands = [];
+      const queue = document.createElement('ytmusic-player-queue');
+      queue.queue = {store: {store: {getState: () => ({queue: {
+        selectedItemIndex: -1, autoplay: false, items: []
+      }})}}};
+      document.body.append(queue);
+      const app = document.createElement('ytmusic-app');
+      app.polymerController = {
+        getState: () => ({playerPage: {playerPageWatchNextResponse: {}}}),
+        handleQueueUpdateCommand(command) {
+          fixture.refreshCommands.push(command);
+        }
+      };
+      app.addEventListener('yt-navigate', async event => {
+        const watch = event.detail.endpoint.watchEndpoint;
+        fixture.watchCommands.push(watch);
+        fixture.videoId = watch.videoId;
+        fixture.playlist = watch.playlistId;
+        fixture.title = 'Empty queue song ' + Number(watch.videoId.slice(-5));
+        const url = new URL(location.href);
+        url.searchParams.set('v', watch.videoId);
+        url.searchParams.set('list', watch.playlistId);
+        url.searchParams.set('index', watch.index);
+        history.replaceState({}, '', url);
+        const video = document.querySelector('video');
+        video.playbackRate = 1;
+        video.currentTime = 0;
+        fixture.setBar(); fixture.setRating(); fixture.setMedia(); fixture.sample();
+        await video.play();
+      });
+      document.body.append(app);
+    </script>'''
+    music.route('https://music.youtube.com/watch?*', lambda route: route.fulfill(
+        content_type='text/html', body=primary_player + empty_queue_script))
+    started = ctx.radio.start(recording_key=rows['emptyq00000']['key'])
+    page.evaluate('entries => { void window.playbackController.play(entries); }', started['entries'])
+    music.wait_for_url('**/watch?v=emptyq00000&list=PL_MIRROR_1&index=0&tcPlayback=*', timeout=20000)
+    music.wait_for_function('window.fixture && window.__tcNowPoller')
+    _sample(h, music)
+    page.wait_for_function('window.playbackController.state()?.paused === false')
+    h.eventually(lambda: ctx.radio.session.position == 0 and len(remote.playlists['PL_MIRROR_1']['tracks']) >= 2)
+    # 1. Extension must issue handleQueueUpdateCommand directly instead of waiting on currentVideoEndpoint.
+    music.wait_for_function('fixture.refreshCommands.length >= 1', timeout=15000)
+    watch = music.evaluate('fixture.refreshCommands[0].queueUpdateCommand.fetchContentsCommand.watchEndpoint')
+    assert watch == {'videoId': 'emptyq00000', 'playlistId': 'PL_MIRROR_1'}
+    # 2. When song 1 reaches natural `ended` with nativeSongs=0, extension emits playback_ended
+    #    and backend replies with enforceNext so song 2 starts playing automatically.
+    music.evaluate('''() => {
+      const video = document.querySelector('video');
+      video.loop = false;
+      video.playbackRate = 16;
+    }''')
+    try:
+        music.wait_for_function('fixture.videoId === "emptyq00001" && !document.querySelector("video").paused', timeout=15000)
+    except Exception:
+        diag = {
+            'music': music.evaluate('''() => ({
+                videoId: fixture.videoId, playlist: fixture.playlist,
+                paused: document.querySelector('video').paused, ended: document.querySelector('video').ended,
+                currentTime: document.querySelector('video').currentTime, duration: document.querySelector('video').duration,
+                refreshCommands: fixture.refreshCommands, watchCommands: fixture.watchCommands,
+                companion: window.__tcRadioSession?.inspect?.(),
+            })'''),
+            'bridge': h.bridge.now_playing,
+            'queue_command': repr(getattr(ctx.radio.session, 'queue_command', None)),
+            'session_pos': ctx.radio.session.position if ctx.radio.session else None,
+        }
+        raise AssertionError(f'Empty-queue transition timed out: {diag}')
+    page.wait_for_function('window.playbackController.state()?.entry.videoId === "emptyq00001"', timeout=15000)
+    expect(page.locator('.hs-now-title')).to_have_text('Empty queue song 1')
+    h.eventually(lambda: ctx.radio.session.position == 1)
+    watches = music.evaluate('fixture.watchCommands')
+    assert len(watches) == 1
+    assert watches[0] == {'videoId': 'emptyq00001', 'playlistId': 'PL_MIRROR_1', 'index': 1}
+    music.close()
+    page.close()

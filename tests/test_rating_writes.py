@@ -178,13 +178,15 @@ def test_rating_http_boundary_keeps_diagnostics_in_logs_and_reports_confirmation
         bridge.now_playing = {'video_id': 'song'}
         bridge._loop = client.portal.call(asyncio.get_running_loop)
         response = client.post('/now-playing/rate', json={
-            'videoId': 'song', 'action': 'like', 'likeStatus': 'LIKE'})
+            'videoId': 'song', 'action': 'dislike', 'likeStatus': 'DISLIKE'})
         assert response.status_code == 200
-        assert response.json() == {'ok': True, 'recording_id': None, 'status': 'LIKE'}
+        assert response.json() == {'ok': True, 'recording_id': None, 'status': 'DISLIKE'}
         eventually(lambda: diagnostic in caplog.text)
-        eventually(lambda: (store.tracks.item_rating(owner, 'song') or {}).get('status') == 'LIKE')
-        assert remote.rated == ([('song', 'LIKE')] if failed_at == 'player' else [])
+        eventually(lambda: (store.tracks.item_rating(owner, 'song') or {}).get('status') == 'DISLIKE')
+        assert remote.rated == ([('song', 'DISLIKE')] if failed_at == 'player' else [])
         assert len(commands) == (1 if failed_at == 'player' else 0)
+        if failed_at == 'player':
+            assert commands[0]['type'] == 'next' and commands[0]['ratingAdvance'] is True
         eventually(lambda: bool(list(store.choice_capture.file.rows(kind='recording_rating'))) == (failed_at == 'provider'))
 
 
@@ -200,7 +202,7 @@ def test_held_native_control_cannot_block_http_or_newer_local_intent(store):
 
         async def control(payload):
             native.append(payload)
-            if payload['likeStatus'] == 'LIKE':
+            if payload['type'] == 'next':
                 entered.set()
                 await release.wait()
 
@@ -208,17 +210,16 @@ def test_held_native_control_cannot_block_http_or_newer_local_intent(store):
         bridge._send = control
         bridge.now_playing = {'video_id': 'song'}
         bridge._loop = client.portal.call(asyncio.get_running_loop)
-        payload = {'action': 'like', 'videoId': 'song', 'likeStatus': 'LIKE'}
+        payload = {'action': 'dislike', 'videoId': 'song', 'likeStatus': 'DISLIKE'}
         try:
             assert client.post('/now-playing/rate', json=payload).json() == {
-                'ok': True, 'recording_id': None, 'status': 'LIKE'}
+                'ok': True, 'recording_id': None, 'status': 'DISLIKE'}
             assert entered.wait(5)
             assert client.post('/now-playing/rate', json={**payload, 'likeStatus': 'INDIFFERENT'}).json() == {
                 'ok': True, 'recording_id': None, 'status': 'INDIFFERENT'}
             eventually(lambda: (store.tracks.item_rating(owner, 'song') or {}).get('status') == 'INDIFFERENT')
-            eventually(lambda: remote.rated == [('song', 'LIKE'), ('song', 'INDIFFERENT')])
+            eventually(lambda: remote.rated == [('song', 'DISLIKE'), ('song', 'INDIFFERENT')])
         finally:
             client.portal.call(release.set)
-        eventually(lambda: [p['likeStatus'] for p in native] == ['LIKE', 'INDIFFERENT'])
-        assert all(p['videoId'] == 'song' and not p['skip'] for p in native)
-        assert remote.rated == [('song', 'LIKE'), ('song', 'INDIFFERENT')]
+        assert native == [{'type': 'next', 'videoId': 'song', 'brandId': '', 'ratingAdvance': True}]
+        assert remote.rated == [('song', 'DISLIKE'), ('song', 'INDIFFERENT')]

@@ -137,12 +137,10 @@ def test_now_playing_resumes_idle_radio_episode(installed_bridge):
         music.wait_for_function("!document.querySelector('video').paused", timeout=20000)
         _sample(h, music)
         h.eventually(lambda: h.app.state.ctx.radio.session.position == 0 and
-                     (h.bridge.now_playing or {}).get('paused') is False and
-                     not (h.bridge.now_playing or {}).get('resume_unverified'), timeout=20)
+                     (h.bridge.now_playing or {}).get('paused') is False, timeout=20)
         page.wait_for_function('window.resumeResult !== undefined')
         assert h.bridge.now_playing['video_id'] == videos[0]
         assert h.bridge.now_playing['output_ready'] is True
-        assert not h.bridge.now_playing.get('resume_unverified')
         assert music.evaluate("!document.querySelector('video').paused")
         assert music.url == before_url, 'resume must keep the current playable video'
         assert h.bridge.now_playing.get('playback_id') == before_token

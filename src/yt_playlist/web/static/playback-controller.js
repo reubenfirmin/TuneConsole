@@ -1099,7 +1099,7 @@
         }
         if (current.awaitingOutput && !this.#pauseRequested && !current.pauseCommand) {
           if (playing.output_ready && playing.paused === false && !playing.ended &&
-              !playing.muted && !playing.tab_muted && playing.volume !== 0 && !playing.resume_unverified) {
+              !playing.muted && !playing.tab_muted && playing.volume !== 0) {
             current.awaitingOutput = false;
             current.started = true;
             current.paused = false;
@@ -1214,7 +1214,7 @@
           const recovering = local.failed || local.pauseFromFailure;
           if (recovering && playing.ended !== true &&
               (!local.pauseFromFailure || playing.video_id !== local.entry.videoId ||
-                !playing.output_ready || playing.paused || playing.resume_unverified ||
+                !playing.output_ready || playing.paused ||
                 playing.muted || playing.tab_muted || playing.volume === 0)) return;
           if (await this.#nativeYouTube(local, {connected: data.connected, playing})) return;
           local.contextPaused = false;
@@ -1232,11 +1232,6 @@
             local.awaitingOutput = false;
             local.paused = true;
             if (Number.isFinite(playing.position)) local.position = playing.position;
-            this.#publish();
-            return;
-          }
-          if (playing.resume_unverified) {
-            local.paused = true;
             this.#publish();
             return;
           }
@@ -1351,7 +1346,7 @@
       if (!playing?.video_id || (expectedVideo && playing.video_id !== expectedVideo)) return false;
       if (action === 'next' && !status.now_playing) return false;
       const untargetedToggle = action === 'toggle' && !expectedVideo;
-      if ((action === 'play' && playing.paused === false && !playing.resume_unverified) ||
+      if ((action === 'play' && playing.paused === false) ||
           (action === 'pause' && playing.paused === true)) return true;
       if (this.#nativeAction) return this.#nativeAction;
       this.#nativeAction = this.#enqueue(() => {
@@ -1362,7 +1357,8 @@
         if (!untargetedToggle && (target.video_id !== playing.video_id ||
             target.playback_id !== playing.playback_id ||
             (playing.playlist_ytm_id && target.playlist_ytm_id !== playing.playlist_ytm_id) ||
-            (playing.queue_item?.index != null && target.queue_item?.index !== playing.queue_item?.index))) return false;
+            (playing.queue_item?.index != null && target.queue_item?.index != null &&
+             target.queue_item.index !== playing.queue_item.index))) return false;
         return this.#controlNative(action, current, target, expectedVideo);
       })
         .catch(error => { console.debug('Playback command dispatch unavailable', error); return false; })

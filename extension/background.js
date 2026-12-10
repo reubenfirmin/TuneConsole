@@ -82,14 +82,12 @@ const tuneConsole = (() => {
         run => run().catch(error => warn('Next failed', error)));
       return;
     }
-    if (frame && ["rate", "pause-for-tv"].includes(frame.type)) {
+    if (frame?.type === "pause-for-tv") {
       let result;
       try {
         result = await serializeControl(async () => {
-          if (frame.type === 'pause-for-tv') await radio.cancel();
-          return frame.type === "rate"
-            ? playback.rate(frame.action, frame.videoId, frame.likeStatus, frame.skip, frame.brandId)
-            : playback.pauseForTv();
+          await radio.cancel();
+          return playback.pauseForTv();
         });
       } catch (e) { result = {ok: false, error: String(e)}; }
       if ('id' in frame) return {id: frame.id, status: 200, body: JSON.stringify(result)};
