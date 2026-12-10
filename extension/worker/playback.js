@@ -686,7 +686,7 @@ function createPlayback({origin, appOrigin, musicTabs, sensors, send, warn, radi
       }, () => reply({unmuted: false}));
       return true;
     }
-    if (!msg || !["play", "now-heartbeat", "pevent"].includes(msg.type)) return;
+    if (!msg || !["play", "now-heartbeat", "pevent", "playback_ended"].includes(msg.type)) return;
     if (!sender?.url?.startsWith(origin + "/")) return;
     ratings.observe(msg, sender?.tab?.id);
     const received = ++observation;

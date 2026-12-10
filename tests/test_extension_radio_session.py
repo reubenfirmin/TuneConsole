@@ -15,6 +15,7 @@ import pytest
     "missing_row_absent_endpoint", "missing_row_no_playlist_endpoint",
     "malformed_automix", "malformed_counterpart", "playability_identity",
     "advance_local_handoff", "ended_not_swallowed_for_youtube_next",
+    "ended_suppresses_stale_native_next_and_notifies_sensor",
     "enforce_ended_navigates_then_falls_back", "enforce_already_on_target_does_not_interrupt",
     "enforce_wrong_next_on_playlist", "enforce_conflicting_playlist_does_not_hijack",
     "enforce_ad_does_not_interrupt", "enforce_still_playing_does_not_interrupt",
@@ -489,11 +490,16 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
   now += 1;
   assert.equal(update().refresh, 'requested');
   assert.equal(commands.length, 4);
-} else if (scenario === 'advance_local_handoff' || scenario === 'ended_not_swallowed_for_youtube_next') {
+} else if (scenario === 'advance_local_handoff' ||
+           scenario === 'ended_not_swallowed_for_youtube_next' ||
+           scenario === 'ended_suppresses_stale_native_next_and_notifies_sensor') {
   let brand = 'main';
   window.ytcfg = {get: key => key === 'LOGGED_IN' ? true : key === 'DELEGATED_SESSION_ID' ? brand : undefined};
   let sensorEndedCalls = 0;
   window.__tcNowPoller = {onEnded: () => { sensorEndedCalls++; }};
+  if (scenario === 'ended_not_swallowed_for_youtube_next') {
+    nativeIds = ['v1', 'v2', 'v3', 'v4'];
+  }
   const frame = {playlist, videoIds: expected, refresh: true,
     advanceFrom: scenario === 'advance_local_handoff'
       ? {indices: [], localAfter: [1], brandId: brand}
@@ -507,8 +513,11 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
   if (scenario === 'advance_local_handoff') {
     assert.equal(stopped, 1, 'localAfter must still suppress Music autoplay');
     assert.equal(sensorEndedCalls, 1, 'localAfter must notify our sensor before stopping propagation');
+  } else if (scenario === 'ended_suppresses_stale_native_next_and_notifies_sensor') {
+    assert.equal(stopped, 1, 'stale native next row must be prevented from playing discarded track');
+    assert.equal(sensorEndedCalls, 1, 'stale native next guard must notify our sensor immediately');
   } else {
-    assert.equal(stopped, 0, 'YouTube-to-YouTube ended must never be swallowed from our sensor');
+    assert.equal(stopped, 0, 'synced YouTube-to-YouTube ended must not be stopped');
   }
   assert.equal(navigations.length, 0);
 } else if (scenario.startsWith('enforce_')) {

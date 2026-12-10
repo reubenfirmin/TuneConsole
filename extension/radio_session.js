@@ -497,26 +497,34 @@
     }}}));
   }
 
-  function onEndedLocalGuard(event) {
-    // Only suppress Music's native autoplay when the next saved track is local audio.
-    // Ordinary YouTube-to-YouTube transitions are driven by playback_ended -> backend ->
-    // enforceNext so we never swallow ended events or guess YouTube state locally.
+  function onEndedGuard(event) {
+    // Suppress Music's native autoplay on `ended` ONLY when:
+    // 1. The next saved track is local audio (`localAfter`), OR
+    // 2. Music's loaded native queue has a known-stale next row that disagrees
+    //    with `expected` (e.g. after a stream switch while /next is pending).
+    // Always notify our sensor first so `playback_ended` fires immediately and
+    // the backend drives the next track via `enforceNext`.
     const video = document.querySelector('#movie_player video') ||
       document.querySelector('ytmusic-player video') || document.querySelector('video');
-    if (!advanceFrom?.localAfter?.length || !video || !video.ended ||
+    if (!expected || !video || !video.ended ||
         (event && event.target !== video)) return;
     const current = player(), native = nativePlayback();
     let slot = playbackSlot(current, native);
-    if (!slot && expected && current.video_id) {
+    if (!slot && current.video_id) {
       const matches = expectedIndicesFor([current.video_id]);
       const missingRow = current.playlist_ytm_id === expected.playlist && !native.selectedItem &&
         matches.length === 1 && (!native.playlistIds || native.playlistIds.every(id => id === expected.playlist));
       if (missingRow) slot = {savedIndex: matches[0], loadedIndex: -1};
     }
-    if (!slot ||
-        !current.brand_known || current.brand_id !== advanceFrom.brandId ||
-        document.querySelector('.ad-showing, .ad-interrupting')) return;
-    if (!advanceFrom.localAfter.includes(slot.savedIndex)) return;
+    if (!slot || document.querySelector('.ad-showing, .ad-interrupting')) return;
+    const brandOk = !advanceFrom || (current.brand_known && current.brand_id === advanceFrom.brandId);
+    if (!brandOk) return;
+    const isLocalNext = Boolean(advanceFrom?.localAfter?.includes(slot.savedIndex));
+    const hasNativeNext = slot.loadedIndex >= 0 && slot.loadedIndex + 1 < (native.videoIds?.length || 0);
+    const hasExpectedNext = slot.savedIndex + 1 < expected.videoIds.length;
+    const isStaleNativeNext = hasNativeNext && hasExpectedNext &&
+      !slotMatches(native, slot.loadedIndex + 1, slot.savedIndex + 1);
+    if (!isLocalNext && !isStaleNativeNext) return;
     // Notify our sensor before stopping propagation so playback_ended / mixed-ended always fire.
     try { window.__tcNowPoller?.onEnded?.(event); } catch (_) {}
     event?.preventDefault?.();
@@ -558,7 +566,7 @@
     return {status: 'fallback_needed', needed: true, url, fallbackReady: true};
   }
 
-  document.addEventListener('ended', onEndedLocalGuard, {capture: true, signal: lifetime.signal});
+  document.addEventListener('ended', onEndedGuard, {capture: true, signal: lifetime.signal});
   // Manual Skip shares the saved boundary; automatic end-of-track advancement is
   // handled via playback_ended -> backend -> enforceNext.
   window.addEventListener('tc-next', event => advanceSaved(event, true), {signal: lifetime.signal});

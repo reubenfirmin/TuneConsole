@@ -441,8 +441,8 @@ def build(ctx, *, observations=None) -> APIRouter:
                     brand_id = msg.get("brandId") if isinstance(msg.get("brandId"), str) else ""
                     brand_known = msg.get("brandKnown") is True
                     output_ended = msg.get("outputEnded") is True
-                    if isinstance(video_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-                        if output_ended:
+                    if isinstance(video_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id):
+                        if output_ended and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
                             bridge.track_ended(video_id, playback_id)
                         radio = getattr(ctx, "radio", None)
                         if radio is not None and hasattr(radio, "handle_playback_ended"):
