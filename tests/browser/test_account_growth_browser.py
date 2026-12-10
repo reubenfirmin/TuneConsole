@@ -314,13 +314,16 @@ def test_integration_notices_and_highlighted_setup_destinations(live_app, store,
     page.set_viewport_size({'width': 1440, 'height': 1000})
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
-    page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
+    with page.expect_response('**/home/growth'):
+        page.goto(live_app + '/#unlocks', wait_until='domcontentloaded')
     model = "Alpine.$data(document.querySelector('.home-growth'))"
+    page.wait_for_function(f"{model} && !{model}.refreshing")
     notice = page.locator('.growth-unlock-notice')
     expect(notice).to_be_hidden()
 
     clock['now'] = first + 86400
-    page.evaluate(f'{model}.refresh()')
+    with page.expect_response('**/home/growth'):
+        page.evaluate(f'{model}.refresh()')
     expect(notice).to_contain_text('Last.fm')
     expect(page.get_by_role('tab', name='Your unlocks')).to_have_class(re.compile('has-new'))
     notice.get_by_role('button', name='See what’s new', exact=True).click()

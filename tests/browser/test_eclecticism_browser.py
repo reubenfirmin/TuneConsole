@@ -84,9 +84,13 @@ def test_eclecticism_empty_unknown_populated_and_changed(store, page, request):
         }, true);
       }
     }''')
-    request.addfinalizer(lambda: (output / 'eclecticism-popover-events.json').write_text(
-        json.dumps(page.evaluate('''({events: window.eclecticismPopoverEvents,
-                                     dismissals: window.eclecticismTipDismissals})'''), indent=2)))
+    def _save_popover_events():
+        output.mkdir(parents=True, exist_ok=True)
+        (output / 'eclecticism-popover-events.json').write_text(
+            json.dumps(page.evaluate('''({events: window.eclecticismPopoverEvents,
+                                         dismissals: window.eclecticismTipDismissals})'''), indent=2))
+
+    request.addfinalizer(_save_popover_events)
     section.evaluate("el => el.scrollIntoView({block: 'end', behavior: 'instant'})")
     energy = section.locator('.taste-eclecticism-axis').nth(2)
     # Use the visible label's coordinates. Locator.hover's automatic SVG

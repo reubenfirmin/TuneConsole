@@ -1,6 +1,7 @@
 """Mix Tape launches preserve their whole order in the ordinary playlist UI."""
 
 import asyncio
+from contextlib import contextmanager
 import json
 import re
 import threading
@@ -86,8 +87,8 @@ def generated_board_app(store, generated_board_template):
             yield f'http://127.0.0.1:{port}', app.state.ctx, provider
 
 
-@pytest.fixture
-def generation_transport(monkeypatch, generated_board_app, page):
+@contextmanager
+def _generation_session(monkeypatch, generated_board_app, page, *, open_home=True):
     base, ctx, provider = generated_board_app
     bridge, frames = ctx.bridge, []
     bridge.queue_frames = []
@@ -137,6 +138,8 @@ def generation_transport(monkeypatch, generated_board_app, page):
     monkeypatch.setattr(bridge, 'request_control', control)
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
     try:
+        if open_home:
+            page.goto(base)
         yield base, provider, bridge, frames
     finally:
         bridge.disconnect(connection)
@@ -147,10 +150,15 @@ def generation_transport(monkeypatch, generated_board_app, page):
 
 
 @pytest.fixture
-def generation_app(generation_transport, page):
-    base, provider, bridge, frames = generation_transport
-    page.goto(base)
-    return base, provider, bridge, frames
+def generation_transport(monkeypatch, generated_board_app, page):
+    with _generation_session(monkeypatch, generated_board_app, page, open_home=False) as session:
+        yield session
+
+
+@pytest.fixture
+def generation_app(monkeypatch, generated_board_app, page):
+    with _generation_session(monkeypatch, generated_board_app, page, open_home=True) as session:
+        yield session
 
 
 def _selected(card):

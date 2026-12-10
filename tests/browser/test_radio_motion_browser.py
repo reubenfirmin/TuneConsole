@@ -315,9 +315,12 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
     assert abs(offsets[3] - offsets[0]) < .01
     expect(page.locator('#radio-landscape-0')).to_have_css('transition-duration', '0s')
     initial = page.locator('#radio-landscape-0').evaluate('el => getComputedStyle(el).d')
+    page.clock.pause_at(page.evaluate('Date.now()') + 100)
+    page.clock.run_for(16)
     phase = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
     page.clock.run_for(500)
     elapsed = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') - phase
+    page.clock.resume()
     assert .0041 < elapsed < .0046  # The fastest fold takes twelve minutes.
     expect(page.locator('#radio-landscape-0')).not_to_have_css('d', initial)
     expect(flow).not_to_have_css('stroke-dashoffset', '0px')

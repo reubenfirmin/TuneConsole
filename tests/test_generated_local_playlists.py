@@ -257,6 +257,9 @@ def test_youtube_playlist_listen_survives_cleanup_after_playback_stops(store, lo
             for frame in direct_frames:
                 socket.send_json(frame)
         assert bridge.now_playing is None
+    # Drain the standalone direct play captured on disconnect before running GC.
+    while store.playback_feedback.pending():
+        assert playback_feedback.drain(store)
     # No active-player protection is supplied: persisted listening alone keeps it.
     collected = generated_acquisition.gc_generated_playlists(store, {account: provider} if provider else {}, NOW + 1)
     assert store.playlists.get_playlist(pid) is not None

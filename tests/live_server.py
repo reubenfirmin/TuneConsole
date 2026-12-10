@@ -27,6 +27,7 @@ class LiveServer:
             if config.log_config is LOGGING_CONFIG:
                 config.log_config = None
         self._install_fast_loop(server)
+        self._install_fast_shutdown(server)
         self.thread = threading.Thread(target=self._run, args=(sockets,), name='test-asgi-server')
         self.thread.start()
         try:
@@ -61,6 +62,39 @@ class LiveServer:
                 should_exit = await server.on_tick(counter)
 
         server.main_loop = fast_main_loop
+
+    def _install_fast_shutdown(self, server):
+        if not hasattr(server, 'shutdown') or not hasattr(server, 'server_state'):
+            return
+
+        async def fast_shutdown(sockets=None):
+            for listening in server.servers:
+                listening.close()
+            for sock in sockets or []:
+                sock.close()
+            for connection in list(server.server_state.connections):
+                connection.shutdown()
+            # uvicorn unconditionally sleeps 0.1s even after all connections
+            # have closed. Yield once immediately and wait only while active
+            # connections are still draining.
+            if server.server_state.connections:
+                deadline = time.monotonic() + 0.1
+                while server.server_state.connections and time.monotonic() < deadline:
+                    await asyncio.sleep(0.002)
+            else:
+                await asyncio.sleep(0)
+            try:
+                await asyncio.wait_for(
+                    server._wait_tasks_to_complete(),
+                    timeout=server.config.timeout_graceful_shutdown,
+                )
+            except asyncio.TimeoutError:
+                for task in server.server_state.tasks:
+                    task.cancel(msg='Task cancelled, timeout graceful shutdown exceeded')
+            if not server.force_exit:
+                await server.lifespan.shutdown()
+
+        server.shutdown = fast_shutdown
 
     def _run(self, sockets):
         try:

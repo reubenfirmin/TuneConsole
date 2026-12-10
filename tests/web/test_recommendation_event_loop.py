@@ -102,7 +102,8 @@ def form_routes(path, monkeypatch, without_metadata_providers):
     ('/now-playing/rate', {'action': 'like', 'videoId': 'song', 'likeStatus': 'LIKE'}),
     ('/track/recording/1/rating', {'status': 'LIKE', 'advance': 'false'}),
 ])
-def test_forms_wait_for_database_outside_event_loop(store, monkeypatch, request, tmp_path, path, data, form_routes):
+def test_forms_wait_for_database_outside_event_loop(memory_store, monkeypatch, request, tmp_path, path, data, form_routes):
+    store = memory_store
     existing_draft = data.get('id') == 'existing'
     if existing_draft:
         from tests.web.test_road_trip_routes import _recipe, _recipe_form, _stub_pools

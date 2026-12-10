@@ -388,6 +388,9 @@ def test_table_heart_waits_for_a_recording_match(song_app, page, tmp_path, reque
     with music.lock:
         music._publish(snapshot)
     page.set_viewport_size({'width': width, 'height': 900})
+    page.route('**/library/local**', lambda route: (
+        lambda resp: route.fulfill(response=resp, body=resp.body().replace(b'every 4s', b'every 150ms'))
+    )(route.fetch()))
     page.goto(song_app['base'] + '/library/local')
     table_row = page.locator('.local-track-table tbody tr')
     expect(table_row).to_contain_text('Sia - Chandelier')

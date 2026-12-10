@@ -895,6 +895,7 @@ def test_generated_collection_keeps_active_on_air_mirror_across_restart_gap(stor
         monkeypatch.setattr(radio, 'collection_protected_playlist', lambda: None)
         assert remote in protected()
         radio.stop(episode_id=started['episode_id'])
+        assert radio.work.wait(5)
         assert remote not in protected()
 
 

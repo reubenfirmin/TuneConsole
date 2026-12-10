@@ -279,7 +279,6 @@ def store(_pristine_current_schema, request):
             # without per-read :memory: sqlite3.backup() copies or host fsyncs.
             s.conn.execute('PRAGMA synchronous=OFF')
             initialize_consumer(s, _pristine_current_schema)
-            s.conn.execute('PRAGMA wal_autocheckpoint=0')
             if 'genre_pools' in request.fixturenames:
                 # The DJ account and session fixtures must be added after cloning:
                 # restoring from genre_pools itself would erase their SQL state.
@@ -688,7 +687,6 @@ def file_backed_store(tmp_path, _pristine_current_schema):
     try:
         s.conn.execute('PRAGMA synchronous=OFF')
         initialize_consumer(s, _pristine_current_schema)
-        s.conn.execute('PRAGMA wal_autocheckpoint=0')
         yield s
     finally:
         s.conn.close()

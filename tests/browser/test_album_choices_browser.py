@@ -60,6 +60,9 @@ def album_fragment(url):
 
 
 def capture_home(page, request, name):
+    import os
+    if os.getenv('TUNECONSOLE_VISUAL_REVIEW') != '1':
+        return
     page.locator('#app-page').evaluate('''async element => {
         await Promise.all(element.getAnimations({subtree: true})
             .filter(animation => Number.isFinite(animation.effect.getTiming().iterations))

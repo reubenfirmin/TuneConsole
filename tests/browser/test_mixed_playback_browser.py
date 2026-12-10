@@ -613,6 +613,19 @@ def mixed_app(store, tmp_path, monkeypatch):
         store.tracks.upsert_track('video-b', 'Second YouTube', 'Artist', '', 1, 1),
     ])
     app = create_app(store, dict, background_work=False)
+
+    @app.middleware('http')
+    async def _fast_local_polling(request, call_next):
+        response = await call_next(request)
+        if ((request.url.path.startswith('/library/local') or '/recording-review' in request.url.path)
+                and 'text/html' in response.headers.get('content-type', '')):
+            from starlette.responses import Response
+            chunks = [chunk async for chunk in response.body_iterator]
+            body = b''.join(chunks).replace(b'every 4s', b'every 150ms')
+            headers = {k: v for k, v in response.headers.items() if k.lower() != 'content-length'}
+            return Response(body, status_code=response.status_code, headers=headers, media_type=response.media_type)
+        return response
+
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -1675,6 +1688,8 @@ def test_confirmed_local_album_plays_from_library_and_survives_artist_navigation
         expect(dock.locator('.hs-now-title')).to_have_text('First local')
         assert page.evaluate('!document.querySelector("audio").paused')
     assert heard.value.status == 204
+    from tests.test_music_search import wait_for_projection
+    wait_for_projection(store.playback_feedback.pending, 0)
     listen, = store.history.listening_window_plays(0, 10**12)
     assert listen['account_id'] is None and listen['local_entry_id'] is not None
     assert listen['audible_s'] >= 1.5 and not listen['generated']

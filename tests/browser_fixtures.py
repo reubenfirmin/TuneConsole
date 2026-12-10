@@ -55,13 +55,147 @@ def _gate_diagnostic_screenshots():
         Locator.screenshot = orig_locator
 
 
+@pytest.fixture(scope='session', autouse=True)
+def _skip_passing_only_on_failure_artifacts():
+    """Avoid capturing and discarding screenshots/traces on passing tests.
+
+    pytest-playwright screenshots every page and calls ``context.tracing.stop``
+    when closing a context even with ``--screenshot=only-on-failure`` and no
+    tracing enabled, then deletes the PNG after a passing test. Checking the
+    test report preserves failure screenshots identically while skipping that
+    unneeded Chromium IPC on every passing browser case.
+    """
+    try:
+        from pytest_playwright.pytest_playwright import ArtifactsRecorder
+    except ImportError:
+        yield
+        return
+    original_create = ArtifactsRecorder.on_did_create_browser_context
+    original_close = ArtifactsRecorder.on_will_close_browser_context
+
+    def _on_did_create_browser_context(self, context):
+        original_create(self, context)
+        # Skip only <main>'s 0.5s entrance translateY animation during browser
+        # tests so Playwright click/hover stability checks do not stall ~0.5-1s
+        # after every page navigation or reload. Uses adoptedStyleSheets so DOM
+        # elements and document.styleSheets remain untouched.
+        context.add_init_script("""(() => {
+            if (typeof CSSStyleSheet === 'undefined' || !('adoptedStyleSheets' in document)) return;
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync('main { animation-name: none !important; }');
+            document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+        })();""")
+
+    def _on_will_close_browser_context(self, context):
+        node = getattr(self._request, 'node', None)
+        rep_call = getattr(node, 'rep_call', None)
+        rep_setup = getattr(node, 'rep_setup', None)
+        passed = (rep_call is not None and not rep_call.failed
+                  and (rep_setup is None or not rep_setup.failed))
+        screenshot_option = self._pytestconfig.getoption('--screenshot')
+        if not self._capture_trace and (
+                screenshot_option == 'off'
+                or (screenshot_option == 'only-on-failure' and passed)):
+            return
+        return original_close(self, context)
+
+    ArtifactsRecorder.on_did_create_browser_context = _on_did_create_browser_context
+    ArtifactsRecorder.on_will_close_browser_context = _on_will_close_browser_context
+    try:
+        yield
+    finally:
+        ArtifactsRecorder.on_did_create_browser_context = original_create
+        ArtifactsRecorder.on_will_close_browser_context = original_close
+
+
+@pytest.fixture(scope='session')
+def _browser_static_cache():
+    """Session-scoped immutable static asset and bundle cache for browser tests."""
+    from email.utils import formatdate
+    import hashlib
+    import mimetypes
+    import stat as stat_mod
+
+    from starlette.datastructures import Headers
+    from starlette.responses import Response
+    from starlette.staticfiles import NotModifiedResponse
+    from yt_playlist.web import app as webapp
+    from yt_playlist.web.fao_static import ManagedStaticFiles, STATIC_BUNDLES, _cache_control
+
+    static_dir = (pathlib.Path(webapp.__file__).parent / 'static').resolve()
+    shared_bundles = {}
+    shared_files = {}
+    shared_fao_reads = {}
+
+    class _CachedBrowserStaticFiles(ManagedStaticFiles):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._is_package_static = (
+                self.directory is not None and pathlib.Path(self.directory).resolve() == static_dir
+            )
+
+        def bundle(self, path):
+            if not self._is_package_static:
+                return super().bundle(path)
+            cached = shared_bundles.get(path)
+            if cached is None:
+                cached = shared_bundles[path] = super().bundle(path)
+            return cached
+
+        async def get_response(self, path, scope):
+            if not self._is_package_static or scope['method'] not in ('GET', 'HEAD'):
+                return await super().get_response(path, scope)
+            if path in STATIC_BUNDLES:
+                return self.bundle_response(path, scope)
+            request_headers = Headers(scope=scope)
+            if request_headers.get('range') is not None:
+                return await super().get_response(path, scope)
+            entry = shared_files.get(path)
+            if entry is None:
+                full_path, stat_result = self.lookup_path(path)
+                if stat_result is None or not stat_mod.S_ISREG(stat_result.st_mode):
+                    return await super().get_response(path, scope)
+                content = pathlib.Path(full_path).read_bytes()
+                media_type = mimetypes.guess_type(full_path)[0] or 'application/octet-stream'
+                if pathlib.Path(full_path).name == 'app-styles.css':
+                    etag = f'"{hashlib.sha256(content).hexdigest()}"'
+                    last_modified = None
+                else:
+                    etag = '"' + hashlib.md5(
+                        f'{stat_result.st_mtime_ns}:{stat_result.st_size}'.encode(),
+                        usedforsecurity=False,
+                    ).hexdigest() + '"'
+                    last_modified = formatdate(stat_result.st_mtime_ns // 10**9, usegmt=True)
+                entry = shared_files[path] = (content, media_type, etag, last_modified)
+            content, media_type, etag, last_modified = entry
+            headers = {
+                'etag': etag,
+                'content-length': str(len(content)),
+            }
+            if last_modified is not None:
+                headers['last-modified'] = last_modified
+            if path == 'app-styles.css' or b'v=' in (scope.get('query_string') or b''):
+                headers['cache-control'] = _cache_control(scope)
+            if self.is_not_modified(headers, request_headers):
+                return NotModifiedResponse(headers)
+            return Response(
+                content if scope['method'] == 'GET' else b'',
+                media_type=media_type,
+                headers=headers,
+            )
+
+    return static_dir, _CachedBrowserStaticFiles, shared_fao_reads
+
+
 @pytest.fixture(autouse=True)
-def _browser_app_fast_paths(request, monkeypatch, browser_template_bytecode):
-    """Share source-checked Jinja bytecode and skip cold genre-matcher rebuilds in browser tests."""
+def _browser_app_fast_paths(request, monkeypatch, browser_template_bytecode, _browser_static_cache):
+    """Share source-checked Jinja bytecode, immutable static assets, and skip cold genre-matcher rebuilds."""
     if _BROWSER_DIR not in request.node.path.parents:
         return
+    from yt_playlist.core import fao
     from yt_playlist.web import app as webapp
 
+    static_dir, cached_static_cls, shared_fao_reads = _browser_static_cache
     templates = webapp.Jinja2Templates
 
     def compiled_templates(*args, **kwargs):
@@ -69,7 +203,23 @@ def _browser_app_fast_paths(request, monkeypatch, browser_template_bytecode):
         result.env.bytecode_cache = browser_template_bytecode
         return result
 
+    orig_fao_read = fao.read
+
+    def cached_static_fao_read(path, *args, **kwargs):
+        if not args and not kwargs:
+            p = pathlib.Path(path)
+            if p.parent == static_dir:
+                key = str(p)
+                cached = shared_fao_reads.get(key)
+                if cached is None:
+                    cached = shared_fao_reads[key] = orig_fao_read(path)
+                return cached
+        return orig_fao_read(path, *args, **kwargs)
+
     monkeypatch.setattr(webapp, 'Jinja2Templates', compiled_templates)
+    monkeypatch.setattr(webapp, 'ManagedStaticFiles', cached_static_cls)
+    monkeypatch.setattr(webapp, 'preload_home_templates', lambda _env: None)
+    monkeypatch.setattr(fao, 'read', cached_static_fao_read)
     if request.node.path.name not in _REAL_GENRE_PROVIDER_MODULES:
         request.getfixturevalue('without_metadata_providers')
 

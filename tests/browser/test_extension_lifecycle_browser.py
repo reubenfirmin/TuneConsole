@@ -177,6 +177,12 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
                       "MAP lh3.googleusercontent.com ~NOTFOUND"],
             )
             browser_context.route("https://lh3.googleusercontent.com/**", lambda route: route.fulfill(status=204))
+            browser_context.add_init_script("""(() => {
+                if (typeof CSSStyleSheet === 'undefined' || !('adoptedStyleSheets' in document)) return;
+                const sheet = new CSSStyleSheet();
+                sheet.replaceSync('main { animation-name: none !important; }');
+                document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+            })();""")
             return browser_context
 
         context = launch()

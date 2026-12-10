@@ -59,7 +59,7 @@ def test_seed_and_stream_click_rotate_app_slots_without_youtube_feedback(page, r
 
     # Pause publishes the same logical slot. It must not be mistaken for a
     # rotation or require an extension acknowledgement to finish the control.
-    page.evaluate('window.playbackController.command("pause")')
+    page.evaluate('() => window.playbackController.command("pause")')
     assert rotations == [{'episode_id': 'test-radio-episode', 'occurrence_id': 1}]
     selected = {**api.entry(api.tracks[1]), 'playlistId': 1, 'occurrenceId': 2,
                 'radio': {'episode_id': 'test-radio-episode'}}
@@ -76,7 +76,8 @@ def test_seed_and_stream_click_rotate_app_slots_without_youtube_feedback(page, r
     page.route('**/radio/select', choose)
     proposed = page.locator('.radio-proposed-art').first
     expect(proposed).to_be_visible()
-    proposed.click()
+    with page.expect_response('**/play'):
+        proposed.click()
     page.wait_for_function('window.playbackController.state()?.entry.occurrenceId === 2')
     page.wait_for_function('window.queueSlots.some(entry => entry?.occurrenceId === 2)')
     assert len(selections) == 1 and selections[0]['recording_key'] == api.tracks[1]['key']

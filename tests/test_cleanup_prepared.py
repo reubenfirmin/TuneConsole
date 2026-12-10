@@ -136,8 +136,10 @@ def test_page_and_home_summary_share_one_analysis(store, monkeypatch):
     monkeypatch.setattr(type(store.playlists), 'cleanup_memberships', bulk)
     monkeypatch.setattr(type(store.playlists), 'get_playlist_track_keys', no_individual_reads)
     monkeypatch.setattr(type(store.playlists), 'playlist_kind', no_individual_reads)
-    client = TestClient(create_app(store, lambda: {}, now_fn=lambda: 1000))
-    response = client.get('/cleanup')
-    assert response.status_code == 200
-    assert calls == 1
+    app = create_app(store, lambda: {}, now_fn=lambda: 1000)
+    with TestClient(app) as client:
+        response = client.get('/cleanup')
+        assert response.status_code == 200
+        assert calls == 1
+        app.state.ctx.work.coordinator.submit(lambda: None, name='drain cleanup summary').result()
     assert store.rec_proposals.get_proposals('cleanup')['count'] == 10
