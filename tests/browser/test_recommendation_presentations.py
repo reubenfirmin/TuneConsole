@@ -58,7 +58,7 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
     tiles = card.locator('.gen-poster-cell')
     expect(tiles).to_have_count(4)
     tiles.first.scroll_into_view_if_needed()
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     expect(card.locator('[data-discovery-recording-id]')).to_have_count(0)
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'mix-card-without-song-impressions.png',
                     full_page=True)
@@ -74,11 +74,11 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
     page.wait_for_function('discoveryExposure?.home === document.getElementById("home")')
     expect(tiles).to_have_count(4)
     tiles.first.scroll_into_view_if_needed()
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     page.reload()
     expect(tiles).to_have_count(4)
     tiles.first.scroll_into_view_if_needed()
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     recordings = {track['recording_id'] for track in offers[-1]['tracks']}
     assert not any(recordings.intersection(report.get('recording_ids', [])) for report in reports)
     for recording in recordings:
@@ -98,7 +98,7 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
         row = page.locator(f'#playlist-track-body tr[data-discovery-recording-id="{recording}"]')
         expect(row).to_contain_text(offers[-1]['tracks'][0]['title'])
         row.scroll_into_view_if_needed()
-        page.clock.run_for(1000)
+        page.clock.fast_forward(1000)
     wait_feedback(store, recording=recording, count=1)
     assert presentation(store, recording)['discovery_offered_count'] == 1
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'opened-mix-song-impressions.png',
@@ -107,7 +107,7 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
     with page.expect_response(lambda response: reports_recording(response, recording)):
         page.reload()
         row.scroll_into_view_if_needed()
-        page.clock.run_for(1000)
+        page.clock.fast_forward(1000)
     wait_feedback(store)
     assert presentation(store, recording) == first
 
@@ -117,7 +117,7 @@ def test_mix_card_does_not_present_songs_until_the_playlist_is_opened(
     with page.expect_response(lambda response: reports_recording(response, recording)):
         page.goto(f'{live_app}/playlist/{second}')
         row.scroll_into_view_if_needed()
-        page.clock.run_for(1000)
+        page.clock.fast_forward(1000)
     wait_feedback(store, recording=recording, count=2)
     assert presentation(store, recording)['discovery_offered_count'] == 2
 
@@ -144,7 +144,7 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
     with page.expect_response(lambda response: reports_recording(response, api.tracks[0]['recording_id'])):
         page.reload()
         expect(tile).to_be_visible()
-        page.clock.run_for(1000)
+        page.clock.fast_forward(1000)
     wait_feedback(store)
     assert presentation(store, api.tracks[0]['recording_id'])['discovery_offered_count'] == 1
 
@@ -157,13 +157,13 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
     api.ready['directions'][0]['tracks'] = [replacement]
     api.state = api.ready
     page.evaluate('state => Alpine.$data(document.querySelector(".radio-home")).applyState(state)', api.state)
-    page.clock.run_for(1500)
+    page.clock.fast_forward(1500)
     assert presentation(store, recording)['discovery_first_shown'] is None
     with page.expect_response(lambda response: reports_recording(response, recording)):
         page.get_by_role('tab', name='On air', exact=True).click()
         tile = page.locator(f'.radio-proposed-track[data-discovery-recording-id="{recording}"]')
         tile.scroll_into_view_if_needed()
-        page.clock.run_for(1000)
+        page.clock.fast_forward(1000)
     wait_feedback(store, recording=recording, count=1)
     assert presentation(store, recording)['discovery_offered_count'] == 1
     page.screenshot(path=Path(pytestconfig.getoption('--output')) / 'on-air-presentations.png', full_page=True)
@@ -173,7 +173,7 @@ def test_on_air_counts_foreground_songs_and_new_stream_previews(radio_ui, store,
         page.reload()
         expect(tile).to_be_visible()
         tile.scroll_into_view_if_needed()
-        page.clock.run_for(1000)
+        page.clock.fast_forward(1000)
     wait_feedback(store, recording=recording, count=1)
     assert presentation(store, recording)['discovery_offered_count'] == 1
 
@@ -220,7 +220,7 @@ def test_preparing_on_air_session_does_not_present_its_hidden_songs(
     page.get_by_role('tab', name='Mix tapes', exact=True).click()
     expect(page.locator('.radio-home')).to_be_hidden()
     page.clock.install()
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     caplog.set_level('INFO', logger='yt_playlist.controllers.discovery')
     previous_history_key = api.tracks[0]['key']
     for index, track in enumerate(api.tracks):
@@ -243,7 +243,7 @@ def test_preparing_on_air_session_does_not_present_its_hidden_songs(
     tile.evaluate("tile => tile.scrollIntoView({block: 'center'})")
     page.wait_for_function('tile => discoveryExposure?.visible.has(tile)',
                            arg=tile.element_handle(), polling=20)
-    page.clock.run_for(1500)
+    page.clock.fast_forward(1500)
     assert all(presentation(store, track['recording_id'])['discovery_first_shown'] is None
                for track in api.tracks)
     assert reports == []
@@ -279,12 +279,12 @@ def test_played_on_air_history_is_not_another_recommendation(radio_ui, live_app,
     row = page.locator('.radio-history tr').first
     expect(row).to_be_visible()
     row.scroll_into_view_if_needed()
-    page.clock.run_for(1500)
+    page.clock.fast_forward(1500)
     assert row.get_attribute('data-discovery-kind') is None
     assert presentation(store, heard['recording_id'])['discovery_offered_count'] == 0
     page.reload()
     expect(row).to_be_visible()
-    page.clock.run_for(1500)
+    page.clock.fast_forward(1500)
     assert presentation(store, heard['recording_id'])['discovery_offered_count'] == 0
 
     page.goto(live_app + '/discovery')

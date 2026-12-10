@@ -292,7 +292,7 @@ def store(_pristine_current_schema, request):
                     s._fixture_radio_pool = seed_pool(s)
                 else:
                     s._fixture_radio_pool = request.getfixturevalue('radio_catalog_template').restore(s)
-            if 'radio_ui' in request.fixturenames:
+            if 'radio_ui' in request.fixturenames or 'radio_ui_routes' in request.fixturenames:
                 request.getfixturevalue('radio_browser_template').restore(s)
             yield s
         finally:

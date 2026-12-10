@@ -86,7 +86,7 @@ def test_record_uses_loaded_original_when_google_enlargement_fails(page, radio_u
     radio_ui.playlist = template.render(session=radio_ui.state, tracks=tracks)
     if failure == 'timeout':
         with page.expect_request('https://lh3.googleusercontent.com/radio-0=w544-h544-l90-rj'):
-            page.clock.run_for(2100)
+            page.clock.fast_forward(2100)
         page.wait_for_function('''() => Alpine.$data(document.querySelector('.radio-home'))
           .state.active && document.querySelector('.radio-record-cover')''')
         assert held

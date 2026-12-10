@@ -7,6 +7,7 @@ import pathlib
 import logging
 import os
 import socket
+import sys
 import tempfile
 from contextlib import contextmanager
 
@@ -18,6 +19,59 @@ from tests.home_fixture_support import (  # noqa: F401 - shared fixtures
 )
 
 _BROWSER_DIR = pathlib.Path(__file__).parent / 'browser'
+_REAL_GENRE_PROVIDER_MODULES = frozenset({'test_genres_browser.py', 'test_road_trip_browser.py'})
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _gate_diagnostic_screenshots():
+    """Skip unasserted path-based review screenshots unless TUNECONSOLE_VISUAL_REVIEW=1.
+
+    Pixel-assertion calls that omit `path` (returning PNG bytes) and Playwright's
+    own `--screenshot=only-on-failure` hook always execute normally.
+    """
+    if os.getenv('TUNECONSOLE_VISUAL_REVIEW') == '1':
+        yield
+        return
+    try:
+        from playwright.sync_api import Locator, Page
+    except ImportError:
+        yield
+        return
+    orig_page, orig_locator = Page.screenshot, Locator.screenshot
+
+    def _gated(original):
+        def wrapper(self, *args, **kwargs):
+            if kwargs.get('path') is not None and 'pytest_playwright' not in sys._getframe(1).f_code.co_filename:
+                return b''
+            return original(self, *args, **kwargs)
+        return wrapper
+
+    Page.screenshot = _gated(orig_page)
+    Locator.screenshot = _gated(orig_locator)
+    try:
+        yield
+    finally:
+        Page.screenshot = orig_page
+        Locator.screenshot = orig_locator
+
+
+@pytest.fixture(autouse=True)
+def _browser_app_fast_paths(request, monkeypatch, browser_template_bytecode):
+    """Share source-checked Jinja bytecode and skip cold genre-matcher rebuilds in browser tests."""
+    if _BROWSER_DIR not in request.node.path.parents:
+        return
+    from yt_playlist.web import app as webapp
+
+    templates = webapp.Jinja2Templates
+
+    def compiled_templates(*args, **kwargs):
+        result = templates(*args, **kwargs)
+        result.env.bytecode_cache = browser_template_bytecode
+        return result
+
+    monkeypatch.setattr(webapp, 'Jinja2Templates', compiled_templates)
+    if request.node.path.name not in _REAL_GENRE_PROVIDER_MODULES:
+        request.getfixturevalue('without_metadata_providers')
 
 
 @pytest.fixture(scope='session')

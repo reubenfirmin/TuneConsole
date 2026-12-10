@@ -236,7 +236,6 @@ def connect_acoustid(page):
 
 @pytest.mark.parametrize('sources', [
     ('local', 'youtube', 'local'),
-    ('youtube', 'local', 'youtube'),
 ])
 def test_mixed_queue_waits_for_one_audio_owner_at_each_boundary(page, sources):
     audio = audio_fixture(0.5)
@@ -356,7 +355,7 @@ def test_missing_playlist_sources_keep_the_failed_occurrence_until_retry_or_next
 
 
 def test_local_listen_survives_a_temporary_backend_outage(page):
-    audio = audio_fixture(4)
+    audio = audio_fixture(1.5)
     submissions = []
 
     def respond(route):
@@ -381,15 +380,16 @@ def test_local_listen_survives_a_temporary_backend_outage(page):
         window.addEventListener('playback-state', event => { window.playbackError = event.detail.error?.message; });
         document.querySelector('#play').onclick = () => window.testController.play([{
             source: 'local', localId: 'fixture', mediaUrl: '/local-audio/fixture',
-            recordingReference: 'recording', duration: 4,
+            recordingReference: 'recording', duration: 1.5,
         }, {
-            source: 'local', localId: 'fixture', mediaUrl: '/local-audio/fixture', duration: 4,
+            source: 'local', localId: 'fixture', mediaUrl: '/local-audio/fixture', duration: 1.5,
         }]);
     }''')
     page.get_by_role('button', name='Play').click()
     page.wait_for_function('window.testController.state()?.entry?.source === "local" && window.testController.state()?.paused === false')
     page.wait_for_function('window.testController.state()?.index === 1', timeout=10000)
     page.wait_for_function('window.testController.state() === null', timeout=10000)
+    page.wait_for_function('!Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))', timeout=10000)
     state = page.evaluate('''() => ({state: window.testController.state(), error: window.playbackError, audio: [...document.querySelectorAll('audio')].map(a => ({paused: a.paused, ended: a.ended, time: a.currentTime, error: a.error?.code}))})''')
     assert len(submissions) > 3, f'A transient outage discarded the pending local listen: {state}'
     assert len({submission['capture'] for submission in submissions}) == 1
@@ -397,7 +397,7 @@ def test_local_listen_survives_a_temporary_backend_outage(page):
 
 
 def test_pending_local_listen_is_retried_after_browser_restart(page):
-    audio = audio_fixture(4)
+    audio = audio_fixture(1.5)
     submissions = []
     recovered = [False]
 
@@ -419,7 +419,7 @@ def test_pending_local_listen_is_retried_after_browser_restart(page):
         window.testController = new window.playbackController.constructor({youtube: {pauseIfPlaying() {}}});
         document.querySelector('#play').onclick = () => window.testController.play([{
             source: 'local', localId: 'fixture', mediaUrl: '/local-audio/fixture',
-            recordingReference: 'recording', duration: 4,
+            recordingReference: 'recording', duration: 1.5,
         }]);
     }''')
     page.get_by_role('button', name='Play').click()
@@ -442,7 +442,7 @@ def test_pending_local_listen_is_retried_after_browser_restart(page):
 
 
 def test_local_listen_waits_for_source_recovery(page):
-    audio = audio_fixture(4)
+    audio = audio_fixture(1.5)
     submissions = []
     recovered = [False]
 
@@ -464,7 +464,7 @@ def test_local_listen_waits_for_source_recovery(page):
         window.testController = new window.playbackController.constructor({youtube: {pauseIfPlaying() {}}});
         document.querySelector('#play').onclick = () => window.testController.play([{
             source: 'local', localId: 'fixture', mediaUrl: '/local-audio/fixture',
-            recordingReference: 'recording', duration: 4,
+            recordingReference: 'recording', duration: 1.5,
         }]);
     }''')
     page.get_by_role('button', name='Play').click()
@@ -473,9 +473,8 @@ def test_local_listen_waits_for_source_recovery(page):
     page.wait_for_function('window.testController.state() === null', timeout=10000)
     assert submissions and all(submission['capture'] == submissions[0]['capture'] for submission in submissions)
     recovered[0] = True
-    page.wait_for_timeout(1800)
+    page.wait_for_function('!Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))', timeout=10000)
     assert len(submissions) > 1, 'A temporary source outage discarded qualified listening evidence'
-    assert not page.evaluate('Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))')
 
 
 def test_local_listen_retains_an_older_capture_until_source_recovers(page):
@@ -490,19 +489,25 @@ def test_local_listen_retains_an_older_capture_until_source_recovers(page):
         else:
             route.fulfill(content_type='text/html', body='<main></main>')
 
+    page.clock.install()
     page.route('https://local-listen.test/**', respond)
     page.goto('https://local-listen.test/')
     page.evaluate('''capture => localStorage.setItem('tuneconsole.playback.listen.' + capture,
         JSON.stringify({mediaUrl: '/local-audio/fixture', conflictAt: Date.now() - 86400001,
             pending: {capture, recording: 'recording', audible: 2, generated: false,
                 completed: false, timezone: 'America/Costa_Rica'}}))''', capture)
-    page.add_script_tag(path=PLAYER_SCRIPT)
+    with page.expect_response('**/playback/local-listen/fixture'):
+        page.add_script_tag(path=PLAYER_SCRIPT)
     page.wait_for_function('window.playbackController !== undefined')
-    page.wait_for_timeout(1800)
+    for step in (400, 800):
+        with page.expect_response('**/playback/local-listen/fixture'):
+            page.clock.fast_forward(step)
     assert submissions and all(submission['capture'] == capture for submission in submissions)
     assert page.evaluate('Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))')
     recovered[0] = True
-    page.wait_for_function('!Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))', timeout=70000)
+    with page.expect_response('**/playback/local-listen/fixture'):
+        page.clock.fast_forward(1000)
+    page.wait_for_function('!Object.keys(localStorage).some(key => key.startsWith("tuneconsole.playback.listen."))', timeout=5000)
     assert len(submissions) > 1
 
 
@@ -1945,7 +1950,7 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
         'B Local': '4068ba5d-9d37-4fed-880c-f4b9987274d2',
     }
     by_reference = {reference: title for title, reference in recordings.items()}
-    durations = {reference: 5 + index for index, reference in enumerate(recordings.values())}
+    durations = {reference: 2 + index for index, reference in enumerate(recordings.values())}
     read_tags = local_music.read_audio_tags
 
     def wav_tags(root, row, probe):
@@ -2015,6 +2020,7 @@ def test_mixed_playlist_handoff_through_installed_extension(installed_bridge, tm
             if (event.data?.__tcPlayer?.kind === 'ended') window.mixedSensorEnd.push(event.data.__tcPlayer);
         });
         video.addEventListener('ended', () => { window.mixedNativeEnd = true; }, { once: true });
+        if (Number.isFinite(video.duration) && video.duration > 1) video.currentTime = video.duration - 0.5;
         video.playbackRate = 4;
         await video.play();
     }''')

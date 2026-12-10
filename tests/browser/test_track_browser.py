@@ -899,12 +899,8 @@ def test_track_library_tables_align_artwork_and_show_album_details(song_app, pag
     page.screenshot(path=Path(request.config.getoption('output')) / f'track-empty-playlists-{width}.png', full_page=True)
 
 
-@pytest.mark.parametrize('zone,dates,clocks', [
-    ('America/Costa_Rica', ['Oct 23, 2026', 'Oct 24, 2026'], ['07:00 PM', '07:00 PM']),
-    ('Europe/Berlin', ['Oct 24, 2026', 'Oct 25, 2026'], ['03:00 AM', '02:00 AM']),
-])
 @pytest.mark.parametrize('width', [1440])
-def test_listening_history_chart_uses_browser_timezone_and_observed_dates(song_app, browser, request, zone, dates, clocks, width):
+def test_listening_history_chart_uses_browser_timezone_and_observed_dates(song_app, browser, request, width):
     from datetime import datetime, timezone
 
     store = song_app['store']
@@ -920,33 +916,39 @@ def test_listening_history_chart_uses_browser_timezone_and_observed_dates(song_a
             (song_app['main_id'], track['identity_key'], track['recording_id'], observed, observed, 1, 1))
     store.history.record_play_event(song_app['main_id'], track['identity_key'], 'owned-song', played + 3600,
                                     source_timezone='UTC')
-    context = browser.new_context(timezone_id=zone, locale='en-US', viewport={'width': width, 'height': 900})
-    try:
-        page = context.new_page()
-        page.goto(song_app['base'] + '/track/owned-song')
-        history = page.get_by_role('group', name='Listening history by date', exact=True)
-        days = history.locator('.track-history-day')
-        expect(days).to_have_count(2)
-        for index, (date, clock) in enumerate(zip(dates, clocks)):
-            expect(days.nth(index)).to_have_attribute('aria-label', re.compile(re.escape(date) + '.+' + re.escape(clock)))
-            expect(days.nth(index)).to_have_attribute('data-count', '2' if index == 0 else '1')
-        expect(history.locator('.track-history-axis')).to_contain_text(['0', '1', '2', *dates])
-        expect(page.locator('#track-history')).not_to_contain_text('unknown')
-        expect(page.locator('#track-history')).not_to_contain_text('UTC')
-        expect(page.locator('#track-history')).not_to_contain_text('History observation')
-        history.scroll_into_view_if_needed()
-        days.first.focus()
-        expect(page.get_by_role('tooltip')).to_contain_text(dates[0])
-        expect(page.get_by_role('tooltip')).to_have_css('opacity', '1')
-        page.screenshot(path=Path(request.config.getoption('output')) / f'track-history-{zone.replace("/", "-")}-{width}.png', full_page=True)
-        # The regularly refreshed fragment must initialize its local formatting too.
-        days.first.blur()
-        with page.expect_response(lambda response: '/history' in response.url):
-            pass
-        expect(days.first).to_have_attribute('data-count', '2')
-        expect(days.first).to_have_attribute('aria-label', re.compile(re.escape(dates[0])))
-    finally:
-        context.close()
+    zones = [
+        ('America/Costa_Rica', ['Oct 23, 2026', 'Oct 24, 2026'], ['07:00 PM', '07:00 PM']),
+        ('Europe/Berlin', ['Oct 24, 2026', 'Oct 25, 2026'], ['03:00 AM', '02:00 AM']),
+    ]
+    for zone, dates, clocks in zones:
+        context = browser.new_context(timezone_id=zone, locale='en-US', viewport={'width': width, 'height': 900})
+        try:
+            page = context.new_page()
+            page.clock.install()
+            page.goto(song_app['base'] + '/track/owned-song')
+            history = page.get_by_role('group', name='Listening history by date', exact=True)
+            days = history.locator('.track-history-day')
+            expect(days).to_have_count(2)
+            for index, (date, clock) in enumerate(zip(dates, clocks)):
+                expect(days.nth(index)).to_have_attribute('aria-label', re.compile(re.escape(date) + '.+' + re.escape(clock)))
+                expect(days.nth(index)).to_have_attribute('data-count', '2' if index == 0 else '1')
+            expect(history.locator('.track-history-axis')).to_contain_text(['0', '1', '2', *dates])
+            expect(page.locator('#track-history')).not_to_contain_text('unknown')
+            expect(page.locator('#track-history')).not_to_contain_text('UTC')
+            expect(page.locator('#track-history')).not_to_contain_text('History observation')
+            history.scroll_into_view_if_needed()
+            days.first.focus()
+            expect(page.get_by_role('tooltip')).to_contain_text(dates[0])
+            expect(page.get_by_role('tooltip')).to_have_css('opacity', '1')
+            page.screenshot(path=Path(request.config.getoption('output')) / f'track-history-{zone.replace("/", "-")}-{width}.png', full_page=True)
+            # The regularly refreshed fragment must initialize its local formatting too.
+            days.first.blur()
+            with page.expect_response(lambda response: '/history' in response.url):
+                page.clock.fast_forward(2100)
+            expect(days.first).to_have_attribute('data-count', '2')
+            expect(days.first).to_have_attribute('aria-label', re.compile(re.escape(dates[0])))
+        finally:
+            context.close()
 
 
 @pytest.mark.parametrize('width', [1440])
@@ -988,7 +990,7 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
 
     # While the listener is inspecting a day, polling must not remove its focus.
     store.history.record_play_event(song_app['main_id'], track['identity_key'], 'owned-song', played + 3600)
-    page.clock.run_for(2100)
+    page.clock.fast_forward(2100)
     expect(days.first).to_be_focused()
     expect(tooltip).to_have_css('opacity', '1')
     page.keyboard.press('Tab')
@@ -996,7 +998,7 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
     expect(tooltip).to_have_text(days.last.get_attribute('aria-label'))
     days.last.blur()
     with page.expect_response(lambda response: '/history' in response.url):
-        page.clock.run_for(2100)
+        page.clock.fast_forward(2100)
     expect(days.first).to_have_attribute('data-count', '2')
     expect(tooltip).to_have_css('opacity', '0')
     days.first.focus()
@@ -1008,7 +1010,8 @@ def test_listening_history_chart_keeps_keyboard_inspection_during_background_wor
     page.route('**/history', lambda route: pending.append(route))
     days.first.blur()
     with page.expect_request(lambda request: '/history' in request.url):
-        page.clock.run_for(2100)
+        page.clock.fast_forward(2100)
+    page.clock.run_for(50)
     assert len(pending) == 1
     days.first.focus()
     with page.expect_response(lambda response: '/history' in response.url):

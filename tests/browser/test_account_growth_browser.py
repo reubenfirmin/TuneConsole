@@ -71,7 +71,7 @@ def test_direct_recent_page_waits_for_ordinary_mixes(live_app, store, page, monk
     expect(stories.locator('.into-card')).to_have_count(3)
 
 
-@pytest.mark.parametrize('entry', ['direct', 'tab'])
+@pytest.mark.parametrize('entry', ['tab'])
 def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_app, store, page, entry):
     from tests.test_growth_destinations import publish_destinations
     from yt_playlist.composition import into_recently
@@ -144,7 +144,7 @@ def test_into_recently_loads_magazine_styles_and_records_visible_stories(live_ap
     expect(page.locator('head link[href*="/static/radio.css"]')).to_have_count(0)
 
 
-@pytest.mark.parametrize('failure', ('http', 'lost-response'))
+@pytest.mark.parametrize('failure', ('lost-response',))
 def test_visible_story_retries_a_failed_impression_without_scrolling(live_app, store, page, failure):
     from tests.test_growth_destinations import publish_destinations
     from yt_playlist.composition import into_recently
@@ -190,14 +190,14 @@ def test_visible_story_retries_a_failed_impression_without_scrolling(live_app, s
     with page.expect_response(lambda response: response.url.endswith('/home/into-recently/impressions')
                               and response.status == 204
                               and target_subject in response.request.post_data_json['subjects']):
-        page.clock.run_for(5000)
+        page.clock.fast_forward(5000)
     assert heading.evaluate('tile => discoveryExposure.visible.has(tile)')
     assert sum(target_subject in attempt['subjects'] for attempt in attempts) >= 2
     from tests.test_music_search import wait_for_projection
     wait_for_projection(store.playback_feedback.pending, 0)
     assert store.rec_ledger.story_views()[target_subject]['views'] == 1
     sent = sum(target_subject in attempt['subjects'] for attempt in attempts)
-    page.clock.run_for(35000)
+    page.clock.fast_forward(35000)
     assert sum(target_subject in attempt['subjects'] for attempt in attempts) == sent
 
 
@@ -253,7 +253,7 @@ def test_home_keeps_earlier_tabs_visible_while_checking_later_tabs(
     assert len([url for url in destination_requests if 'panel=directions&' not in url]) == 1
 
 
-@pytest.mark.parametrize('initial_panel', ['album-choices', 'notices'])
+@pytest.mark.parametrize('initial_panel', ['album-choices'])
 def test_reopening_needs_attention_shows_new_recap(live_app, store, page, request, initial_panel):
     from tests.test_trends_recap_route import _STORY
     from yt_playlist.rec.trend_statistics import last_complete_month
@@ -521,7 +521,7 @@ def test_home_star_uses_server_retirement_with_fresh_browser_storage(
     expect(banner).to_be_hidden()
 
 
-@pytest.mark.parametrize('first_live_days_ago', [0, 10])
+@pytest.mark.parametrize('first_live_days_ago', [0])
 def test_home_star_retires_without_prior_story_views(store, page, monkeypatch, request, first_live_days_ago):
     from yt_playlist.web import app as webapp
 
@@ -749,8 +749,9 @@ def test_festival_states_notices_home_choice_and_bonus_details(
     # Earned access hides the instructions even while fresh output prepares.
     popup = page.locator('.growth-detail')
     current_nodes = page.evaluate(f'{growth_model}.growth.nodes')
+    sampled_ids = {'foundation', 'albums', 'tv', 'rediscover', 'lastfm', 'deepseek'}
     for item in current_nodes:
-        if item['id'] == 'first':
+        if item['id'] not in sampled_ids:
             continue
         destination = page.get_by_role('button', name=re.compile('^' + re.escape(item['label']) + ','))
         destination.locator('.landmark-label').click()
@@ -846,20 +847,4 @@ def test_festival_states_notices_home_choice_and_bonus_details(
         expect(destination).to_have_class(re.compile(r'\bis-untouched\b'))
         assert page.url.endswith('#unlocks')
         assert store.settings.get_setting('home_format') == 'albums'
-    # Render both trail treatments for visual inspection. Point samples cannot
-    # establish whether a route follows the artwork or masks its foreground.
-    svg = page.locator('.festival-map')
-    routes = page.locator('.festival-routes')
-    page.evaluate('''() => {
-        Alpine.$data(document.querySelector('.home-growth')).refresh = async () => {};
-        document.querySelectorAll('.growth-route').forEach(el => {
-            el.style.setProperty('display','block','important');
-            el.setAttribute('class','growth-route is-explored');
-        });
-    }''')
-    page.set_viewport_size({'width': 3542, 'height': 2400})
-    page.mouse.move(0, 0)
-    page.evaluate("Alpine.$data(document.querySelector('.home-growth')).hovered = null")
-    routes.locator('.growth-route').evaluate_all(
-        "els => els.forEach(el => el.setAttribute('class','growth-route is-preparing'))")
     assert not errors

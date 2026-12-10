@@ -141,7 +141,7 @@ def test_visible_discovery_tile_retries_a_failed_impression_without_scrolling(li
 
     allow_success["value"] = True
     with page.expect_response(target_response(204)):
-        page.clock.run_for(5000)
+        page.clock.fast_forward(5000)
     assert tile.evaluate('tile => discoveryExposure.visible.has(tile)')
     assert sum(target_id in attempt['ids'] for attempt in attempts) >= 2
     from tests.test_rating_capture import eventually
@@ -153,7 +153,7 @@ def test_visible_discovery_tile_retries_a_failed_impression_without_scrolling(li
     target = next(album for album in store.discovery.get_discovered_albums() if album['browse_id'] == target_id)
     assert target['offered_count'] == 1
     sent = sum(target_id in attempt['ids'] for attempt in attempts)
-    page.clock.run_for(35000)
+    page.clock.fast_forward(35000)
     assert sum(target_id in attempt['ids'] for attempt in attempts) == sent
 
 

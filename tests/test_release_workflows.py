@@ -393,7 +393,7 @@ def test_serial_shards_keep_minimum_runtime_resolution_checks_and_diagnostics(tm
     assert len(selected) == len(set(selected)) == len(nodes)
     assert set(selected) == set(nodes)
     assert any(step.get("uses", "").startswith("actions/setup-node") for step in jobs["unit"]["steps"])
-    assert "--tracing=retain-on-failure" in "\n".join(step.get("run", "") for step in jobs["browser"]["steps"])
+    assert "--screenshot=only-on-failure" in "\n".join(step.get("run", "") for step in jobs["browser"]["steps"])
 
 
 def test_browser_image_matches_locked_playwright_and_avoids_per_shard_os_installation():

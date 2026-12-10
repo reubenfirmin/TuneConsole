@@ -202,12 +202,12 @@ def test_partial_batch_retry_retains_actual_added_count_and_complete_order(
     saved, = spotify_app.store.playlists.get_playlists()
     assert [entry['primary_video_id'] for entry in spotify_app.store.playlists.device_playlist(
         saved.id)['entries']] == expected
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     page.screenshot(path=destination / 'spotify-resumed-batch.png', full_page=True)
     spotify_app.restart()
     page.goto(spotify_app.base + '/import/spotify-library/report')
     expect(page.get_by_role('cell', name='Existing import completed', exact=True)).to_have_count(0)
     assert spotify_app.store.settings.spotify_import_job()['report'] == report
     assert [entry['videoId'] for entry in spotify_app.second._tracks[remote]] == expected
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     page.screenshot(path=destination / 'spotify-resumed-batch-restarted.png', full_page=True)

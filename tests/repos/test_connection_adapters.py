@@ -28,7 +28,8 @@ def observe_waiter(monkeypatch, store):
 
 
 @pytest.mark.parametrize('name', ['settings', 'profile'])
-def test_adapter_waits_for_the_serving_transaction_to_rollback(store, monkeypatch, name):
+def test_adapter_waits_for_the_serving_transaction_to_rollback(memory_store, monkeypatch, name):
+    store = memory_store
     store.settings.set_setting('adapter-test', 'before')
     query = operation(store, name)
     expected = query()

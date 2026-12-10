@@ -40,7 +40,8 @@ def exposure(page, request):
 
 def fail_first(exposure):
     page = exposure.page
-    page.clock.run_for(1000)
+    with page.expect_request('**' + exposure.endpoint):
+        page.clock.fast_forward(1000)
     page.wait_for_function('discoveryExposure.retries.size > 0', polling=20)
     assert len(exposure.attempts) == 1
 
@@ -50,11 +51,11 @@ def test_visible_impression_retries_once_then_remains_acknowledged(exposure, fai
     exposure.mode = failure
     fail_first(exposure)
     exposure.fail = False
-    exposure.page.clock.run_for(2500)
+    exposure.page.clock.fast_forward(2500)
     exposure.page.wait_for_function('discoveryExposure.retries.size === 0', polling=20)
     assert len(exposure.attempts) == 2
     assert exposure.attempts[0] == exposure.attempts[1]
-    exposure.page.clock.run_for(35000)
+    exposure.page.clock.fast_forward(35000)
     assert len(exposure.attempts) == 2
 
 
@@ -66,16 +67,16 @@ def test_hidden_document_cancels_retry_and_return_requires_a_new_dwell(exposure)
       document.dispatchEvent(new Event('visibilitychange'));
     }''')
     exposure.fail = False
-    page.clock.run_for(35000)
+    page.clock.fast_forward(35000)
     assert len(exposure.attempts) == 1
     page.evaluate('''() => {
       Object.defineProperty(document, 'hidden', {configurable: true, get: () => false});
       document.dispatchEvent(new Event('visibilitychange'));
     }''')
     page.wait_for_function('discoveryExposure.timers.size > 0', polling=20)
-    page.clock.run_for(500)
+    page.clock.fast_forward(500)
     assert len(exposure.attempts) == 1
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     page.wait_for_function('discoveryExposure.retries.size === 0', polling=20)
     assert len(exposure.attempts) == 2
 
@@ -86,13 +87,13 @@ def test_leaving_the_viewport_cancels_retry_until_a_new_dwell(exposure):
     page.locator('#tile').evaluate("tile => tile.style.display = 'none'")
     page.wait_for_function('discoveryExposure.visible.size === 0', polling=20)
     exposure.fail = False
-    page.clock.run_for(35000)
+    page.clock.fast_forward(35000)
     assert len(exposure.attempts) == 1
     page.locator('#tile').evaluate("tile => tile.style.display = ''")
     page.wait_for_function('discoveryExposure.timers.size > 0', polling=20)
-    page.clock.run_for(500)
+    page.clock.fast_forward(500)
     assert len(exposure.attempts) == 1
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     page.wait_for_function('discoveryExposure.retries.size === 0', polling=20)
     assert len(exposure.attempts) == 2
 
@@ -100,7 +101,8 @@ def test_leaving_the_viewport_cancels_retry_until_a_new_dwell(exposure):
 def test_fragment_replacement_retries_the_still_visible_subject(exposure):
     page = exposure.page
     exposure.hold = True
-    page.clock.run_for(1000)
+    with page.expect_request('**' + exposure.endpoint):
+        page.clock.fast_forward(1000)
     page.wait_for_function('discoveryExposure.seen.size > 0', polling=20)
     assert exposure.held is not None
     page.locator('#tile').evaluate('tile => tile.replaceWith(tile.cloneNode(true))')
@@ -109,7 +111,7 @@ def test_fragment_replacement_retries_the_still_visible_subject(exposure):
     exposure.hold, exposure.fail = False, False
     exposure.held.fulfill(status=503)
     page.wait_for_function('discoveryExposure.retries.size > 0', polling=20)
-    page.clock.run_for(2500)
+    page.clock.fast_forward(2500)
     page.wait_for_function('discoveryExposure.retries.size === 0', polling=20)
     assert len(exposure.attempts) == 2
     assert exposure.attempts[0] == exposure.attempts[1]
@@ -120,7 +122,7 @@ def test_leaving_home_cancels_pending_retry(exposure):
     exposure.page.evaluate('''document.dispatchEvent(new CustomEvent('htmx:beforeCleanupElement', {
       detail: {elt: document.getElementById('home')}
     }))''')
-    exposure.page.clock.run_for(35000)
+    exposure.page.clock.fast_forward(35000)
     assert len(exposure.attempts) == 1
 
 
@@ -134,7 +136,7 @@ def test_css_hidden_ancestor_requires_a_fresh_visible_dwell(exposure, concealmen
       if (concealment === 'preparing') home.classList.add('radio-session', 'is-preparing');
       else home.style[concealment] = {visibility: 'hidden', opacity: '0', display: 'none'}[concealment];
     }''', concealment)
-    page.clock.run_for(1500)
+    page.clock.fast_forward(1500)
     assert exposure.attempts == []
     page.locator('#home').evaluate('''home => {
       home.classList.remove('is-preparing');
@@ -143,9 +145,10 @@ def test_css_hidden_ancestor_requires_a_fresh_visible_dwell(exposure, concealmen
       home.style.display = '';
     }''')
     page.wait_for_function('discoveryExposure.timers.size > 0', polling=20)
-    page.clock.run_for(500)
+    page.clock.fast_forward(500)
     assert exposure.attempts == []
-    page.clock.run_for(500)
+    with page.expect_response('**' + exposure.endpoint):
+        page.clock.fast_forward(500)
     page.wait_for_function('discoveryExposure.seen.size > 0', polling=20)
     assert len(exposure.attempts) == 1
 
@@ -153,14 +156,15 @@ def test_css_hidden_ancestor_requires_a_fresh_visible_dwell(exposure, concealmen
 def test_css_visibility_interrupts_an_incomplete_dwell(exposure):
     page = exposure.page
     exposure.fail = False
-    page.clock.run_for(300)
+    page.clock.fast_forward(300)
     page.locator('#home').evaluate("home => home.style.visibility = 'hidden'")
-    page.clock.run_for(200)
+    page.clock.fast_forward(200)
     page.locator('#home').evaluate("home => home.style.visibility = ''")
     page.wait_for_function('discoveryExposure.timers.size > 0', polling=20)
-    page.clock.run_for(500)
+    page.clock.fast_forward(500)
     assert exposure.attempts == []
-    page.clock.run_for(500)
+    with page.expect_response('**' + exposure.endpoint):
+        page.clock.fast_forward(500)
     page.wait_for_function('discoveryExposure.seen.size > 0', polling=20)
     assert len(exposure.attempts) == 1
 
@@ -172,13 +176,14 @@ def test_ancestor_fade_reveals_without_another_dom_mutation(exposure):
     ancestor = page.locator('body')
     ancestor.evaluate("ancestor => ancestor.style.opacity = '0'")
     expect(ancestor).to_have_css('opacity', '0')
-    page.clock.run_for(1000)
+    page.clock.fast_forward(1000)
     assert exposure.attempts == []
     ancestor.evaluate("ancestor => ancestor.style.opacity = '1'")
     expect(ancestor).to_have_css('opacity', '1')
     page.wait_for_function('discoveryExposure.timers.size > 0', polling=20)
-    page.clock.run_for(500)
+    page.clock.fast_forward(500)
     assert exposure.attempts == []
-    page.clock.run_for(500)
+    with page.expect_response('**' + exposure.endpoint):
+        page.clock.fast_forward(500)
     page.wait_for_function('discoveryExposure.seen.size > 0', polling=20)
     assert len(exposure.attempts) == 1

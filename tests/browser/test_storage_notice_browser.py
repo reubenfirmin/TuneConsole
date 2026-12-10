@@ -100,7 +100,7 @@ def test_single_line_notice_with_sidebar_and_without_polling(
         nonlocal polls
         def deliver():
             with page.expect_response(lambda response: response.url.endswith('/storage-maintenance/status')) as response:
-                measured('poll_clock_delivery', page.clock.run_for, 2000)
+                measured('poll_clock_delivery', page.clock.fast_forward, 2000)
             return response.value.json()
         state = measured('status_poll', deliver)
         polls += 1

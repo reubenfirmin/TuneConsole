@@ -546,7 +546,7 @@ def test_model_health_checks_can_retry_without_reloading_the_tab(live_app, store
     expect(page.locator("[role=alert]:visible, .toast-err, #navigation-error")).to_have_count(0)
     page.unroute("**/taste/recall")
     with page.expect_response("**/taste/recall") as retried:
-        page.clock.run_for(2100)
+        page.clock.fast_forward(2100)
     assert retried.value.status == 200
     expect(page.get_by_text("Not enough history", exact=True)).to_be_visible()
     expect(page.get_by_text("Not enough playlist data", exact=True)).to_be_visible()

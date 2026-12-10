@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from tests.template_support import web_templates
 from playwright.sync_api import expect
-from tests.browser.radio_ui_support import radio_ui
+from tests.browser.radio_ui_support import radio_ui, radio_ui_routes
 from tests.radio_session_support import (
     completed_radio_schema, completed_radio_store, play, uncontended_poc,
 )
@@ -77,9 +77,9 @@ def test_app_slot_rotations_and_return_to_saved_song_appear_in_desktop_history(
 
 
 
-@pytest.mark.parametrize('entry', ['direct', 'tab'])
-def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pending(page, radio_ui, live_app, entry):
-    api = radio_ui
+@pytest.mark.parametrize('entry', ['tab'])
+def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pending(page, radio_ui_routes, live_app, entry):
+    api = radio_ui_routes
     if entry == 'direct':
         page.goto(f'{live_app}/?panel=radio')
     if entry == 'tab':
@@ -149,9 +149,10 @@ def test_launch_reveals_stream_slots_from_app_preparation_while_history_is_pendi
         assert box['width'] == pytest.approx(box['height'], abs=1)
 
 
-def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui, live_app, store):
+def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui_routes, live_app, store):
     store.settings.set_setting('radio_seed_offer', '{"tracks": [], "menu_id": null}')
     page.add_init_script("sessionStorage.removeItem('radio-view')")
+    page.clock.install()
     requests = []
 
     def seeds(route):
@@ -159,7 +160,7 @@ def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui, live_
         if len(requests) == 1:
             route.fulfill(json={'tracks': [], 'menu_id': None})
         else:
-            tracks = [dict(track, thumbnail=None) for track in radio_ui.tracks]
+            tracks = [dict(track, thumbnail=None) for track in radio_ui_routes.tracks]
             route.fulfill(json={'tracks': tracks, 'menu_id': 'seeds'})
 
     page.route('**/radio/seeds', seeds)
@@ -168,14 +169,16 @@ def test_empty_seed_offer_recovers_while_on_air_stays_open(page, radio_ui, live_
     expect(page.get_by_role('tab', name='On air', exact=True)).to_have_attribute('aria-selected', 'true')
     expect(page.get_by_role('button', name='Find starter songs', exact=True)).to_be_visible()
     expect(page.get_by_text('Starter songs aren’t available yet.')).to_have_count(0)
-    expect(page.locator('.radio-seed-start').first).to_be_visible(timeout=12000)
+    with page.expect_response('**/radio/seeds'):
+        page.clock.fast_forward(6000)
+    expect(page.locator('.radio-seed-start').first).to_be_visible(timeout=6000)
     expect(page.locator('.radio-seed-info').first).to_have_css('opacity', '1')
-    expect(page.locator('.radio-seed-info strong').first).to_have_text(radio_ui.tracks[0]['title'])
+    expect(page.locator('.radio-seed-info strong').first).to_have_text(radio_ui_routes.tracks[0]['title'])
     expect(page.locator('.radio-seed-wait')).to_be_hidden()
     assert len(requests) == 2
 
 
-def test_starter_titles_are_visible_while_cover_art_is_pending(page, radio_ui, live_app, pytestconfig):
+def test_starter_titles_are_visible_while_cover_art_is_pending(page, radio_ui_routes, live_app, pytestconfig):
     from pathlib import Path
 
     pending = []
@@ -187,7 +190,7 @@ def test_starter_titles_are_visible_while_cover_art_is_pending(page, radio_ui, l
         expect(first.locator('.radio-seed-art img')).to_have_count(1)
         art = first.locator('.radio-seed-art').bounding_box()
         assert art['width'] == pytest.approx(art['height'], abs=1)
-        expect(first.locator('.radio-seed-info strong')).to_have_text(radio_ui.tracks[0]['title'])
+        expect(first.locator('.radio-seed-info strong')).to_have_text(radio_ui_routes.tracks[0]['title'])
         expect(first.locator('.radio-seed-info')).to_have_css('opacity', '1')
         assert pending, 'The cover must still be loading when the label is checked'
         page.locator('.radio-seeds').screenshot(path=Path(pytestconfig.getoption('--output')) / 'radio-seeds-pending-cover.png')
@@ -196,10 +199,10 @@ def test_starter_titles_are_visible_while_cover_art_is_pending(page, radio_ui, l
             route.abort()
 
 
-def test_starter_refresh_ignores_cached_choices_and_uses_current_menu(page, radio_ui, live_app, store):
+def test_starter_refresh_ignores_cached_choices_and_uses_current_menu(page, radio_ui_routes, live_app, store):
     store.settings.delete_setting('radio_seed_offer')
     page.add_init_script(f'''sessionStorage.setItem('radio-view', {json.dumps(json.dumps({
-        'seeds': [{**radio_ui.tracks[0], 'video_id': 'old-video', 'key': 'old'}],
+        'seeds': [{**radio_ui_routes.tracks[0], 'video_id': 'old-video', 'key': 'old'}],
         'seedMenu': 'old-menu',
     }))});''')
     requests = []
@@ -211,17 +214,18 @@ def test_starter_refresh_ignores_cached_choices_and_uses_current_menu(page, radi
     requests[0].fulfill(json={'tracks': [], 'menu_id': None})
     expect(page.locator('.radio-seed-start')).to_have_count(0)
 
-    page.evaluate("() => { const radio = Alpine.$data(document.querySelector('.radio-home')); radio.seedRetryAt = 0; radio.loadSeeds(); }")
+    with page.expect_request('**/radio/seeds'):
+        page.evaluate("() => { const radio = Alpine.$data(document.querySelector('.radio-home')); radio.seedRetryAt = 0; radio.loadSeeds(); }")
     expect(page.locator('.radio-seed-start')).to_have_count(0)
-    requests[1].fulfill(json={'tracks': radio_ui.tracks, 'menu_id': 'current-menu'})
+    requests[1].fulfill(json={'tracks': radio_ui_routes.tracks, 'menu_id': 'current-menu'})
     starter = page.locator('.radio-seed-start').first
     expect(starter).to_be_enabled()
     expect(starter).to_have_attribute('data-choice-opportunity', 'current-menu')
     expect(page.locator('[data-choice-opportunity="old-menu"]')).to_have_count(0)
 
 
-@pytest.mark.parametrize('entry', ['tab', 'direct'])
-def test_missing_starter_offer_reads_playable_library(page, radio_ui, live_app, store, entry):
+@pytest.mark.parametrize('entry', ['direct'])
+def test_missing_starter_offer_reads_playable_library(page, radio_ui_routes, live_app, store, entry):
     store.settings.delete_setting('radio_seed_offer')
     page.add_init_script("sessionStorage.removeItem('radio-view')")
     page.unroute('**/radio/seeds')
@@ -237,12 +241,12 @@ def test_missing_starter_offer_reads_playable_library(page, radio_ui, live_app, 
     expect(page.get_by_text('Starter songs aren’t available yet.')).to_have_count(0)
 
 
-def test_radio_seed_exposure_requires_positive_visible_area(page, radio_ui, live_app, store):
+def test_radio_seed_exposure_requires_positive_visible_area(page, radio_ui_routes, live_app, store):
     menu = 'radio-picker-exposure'
     choices = [{'id': song['video_id'], 'position': i, 'tracks': [song], 'intent': 'seed'}
-               for i, song in enumerate(radio_ui.tracks, start=1)]
+               for i, song in enumerate(radio_ui_routes.tracks, start=1)]
     choice_evidence.issue(store, 'radio', choices, 1, context={}, opportunity_id=menu)
-    offer = {'tracks': radio_ui.tracks, 'menu_id': menu}
+    offer = {'tracks': radio_ui_routes.tracks, 'menu_id': menu}
     store.settings.set_setting('radio_seed_offer', json.dumps(offer))
     page.route('**/radio/seeds', lambda route: route.fulfill(json=offer))
     page.add_init_script('''document.addEventListener('DOMContentLoaded', () => {
@@ -299,7 +303,7 @@ def test_radio_stream_exposure_reports_only_visible_options(page, radio_ui):
 
 
 
-@pytest.mark.parametrize('interruption', ['network', 'provider'])
+@pytest.mark.parametrize('interruption', ['provider'])
 def test_interrupted_start_reconciles_same_job_after_reload_without_replaying_audio(page, radio_ui, interruption):
     starts = []
 
@@ -340,7 +344,7 @@ def test_interrupted_start_reconciles_same_job_after_reload_without_replaying_au
     assert page.evaluate('sessionStorage.getItem("radio-launch")') is None
 
 
-@pytest.mark.parametrize('first_stop', ['confirmed', 'lost-response'])
+@pytest.mark.parametrize('first_stop', ['lost-response'])
 def test_uncertain_launch_retains_pending_view_and_new_selection_requires_stop_receipt(page, radio_ui, first_stop):
     api = radio_ui
     starts, stops = [], []

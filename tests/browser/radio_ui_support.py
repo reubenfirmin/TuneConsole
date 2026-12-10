@@ -1,4 +1,5 @@
 """Function-scoped Radio browser API fixture with strict request assertions."""
+from contextlib import contextmanager
 import json
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -10,8 +11,8 @@ from playwright.sync_api import expect
 from tests.home_fixture_support import returning_listener
 
 
-@pytest.fixture
-def radio_ui(home_pages_only, live_app, store, page):
+@contextmanager
+def _radio_ui_session(home_pages_only, live_app, store, page, *, open_radio=True):
     store.settings.set_setting("last_sync_at", "1")
     # The Store fixture privately restores the genuine prepared mix before the
     # live app starts. All routing, remote state and browser context stay local.
@@ -196,8 +197,21 @@ def radio_ui(home_pages_only, live_app, store, page):
     page.route("**/bridge/status", lambda route: route.fulfill(json={
         "connected": True, "now_playing": {**api.playing, 'snapshot_age': 0} if api.playing else None}))
     page.set_viewport_size({"width": 1440, "height": 1000})
-    page.goto(f"{live_app}/#radio")
-    expect(page.locator(".radio-seed")).to_have_count(16)
+    if open_radio:
+        page.goto(f"{live_app}/#radio")
+        expect(page.locator(".radio-seed")).to_have_count(16)
     api._live_push = True
     yield api
     assert not api.errors, api.errors
+
+
+@pytest.fixture
+def radio_ui_routes(home_pages_only, live_app, store, page):
+    with _radio_ui_session(home_pages_only, live_app, store, page, open_radio=False) as api:
+        yield api
+
+
+@pytest.fixture
+def radio_ui(home_pages_only, live_app, store, page):
+    with _radio_ui_session(home_pages_only, live_app, store, page, open_radio=True) as api:
+        yield api

@@ -60,7 +60,7 @@ def test_note_write_failure_does_not_acknowledge_request_or_erase_last_good(stor
 def test_note_cache_eviction_keeps_visible_demand_and_reader_snapshot(store):
     store.album_notes.publish(ALBUM['browse_id'], {'label': 'Original'}, 100)
     store.album_notes.request([ALBUM], 101, visible=True)
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         for number in range(128):
             store.album_notes.publish(f'other-{number}', {'label': str(number)}, 102)
         assert len(store.rec_proposals.get_proposals('album_notes')) == 128

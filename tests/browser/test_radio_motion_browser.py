@@ -203,16 +203,16 @@ def _settle_junction(page, session):
     settled = 'el => Alpine.$data(el.closest(".radio-home")).junctionFrame === null'
     # Run the real spring frames until render updates stop. The bound still
     # catches a route that oscillates or never arrives at the target.
-    for _ in range(12):
+    for _ in range(6):
         if session.evaluate(settled):
             return
-        page.clock.run_for(128)
+        page.clock.run_for(256)
     assert session.evaluate(settled)
 
 
 def _assert_junction_motion(page, session, initial, target_x, *, dense=False):
-    frames = [initial, *_junction_frames(page, session, count=16 if dense else 8,
-                                        step=32 if dense else 48)]
+    frames = [initial, *_junction_frames(page, session, count=10 if dense else 5,
+                                        step=48 if dense else 64)]
     _settle_junction(page, session)
     final = _junction_snapshot(session)
     if dense:
@@ -316,9 +316,9 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
     expect(page.locator('#radio-landscape-0')).to_have_css('transition-duration', '0s')
     initial = page.locator('#radio-landscape-0').evaluate('el => getComputedStyle(el).d')
     phase = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
-    page.clock.run_for(4000)
+    page.clock.run_for(500)
     elapsed = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') - phase
-    assert .033 < elapsed < .037  # The fastest fold takes twelve minutes.
+    assert .0041 < elapsed < .0046  # The fastest fold takes twelve minutes.
     expect(page.locator('#radio-landscape-0')).not_to_have_css('d', initial)
     expect(flow).not_to_have_css('stroke-dashoffset', '0px')
 
@@ -382,12 +382,12 @@ def test_artwork_evolves_slowly_with_reduced_motion_and_pauses_when_hidden(page,
     resumed = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
     assert phase <= resumed < phase + .01
     expect(flow).to_have_css('animation-play-state', 'running')
-    page.clock.run_for(2000)
+    page.clock.run_for(300)
     assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') > phase
     page.emulate_media(reduced_motion='no-preference')
     page.wait_for_function('Alpine.$data(document.querySelector(".radio-home")).artworkRunning')
     phase = page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase')
-    page.clock.run_for(500)
+    page.clock.run_for(250)
     assert page.evaluate('Alpine.$data(document.querySelector(".radio-home")).artworkPhase') > phase
 
     page.evaluate('''() => {

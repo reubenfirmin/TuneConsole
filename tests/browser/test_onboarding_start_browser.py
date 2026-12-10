@@ -74,7 +74,7 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     expect(page.locator('.global-now-playing')).to_contain_text('Still playing')
     expect(page.get_by_role('tab', name='Mix tapes', exact=True)).to_have_attribute('aria-selected', 'true')
     page.evaluate('window.startupDocument = document; window.startupPlayer = document.querySelector(".global-now-playing")')
-    page.clock.run_for(2000)
+    page.clock.fast_forward(2000)
 
     # Preparation is still pending after several minutes and beyond the old
     # ten-request cutoff. The browser keeps its recovery timer attached.
@@ -82,7 +82,7 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
         page.clock.fast_forward(180_000)
     # Response delivery precedes HTMX's asynchronous swap/settle timers. Advance
     # them before the next poll so its replacement element owns the timer.
-    page.clock.run_for(2000)
+    page.clock.fast_forward(2000)
     expect(board).to_have_attribute('hx-trigger', 'every 30s')
     publish_live_mix_inputs(store, now=1, count=1)
     with page.expect_response('**/home/cards?prepare_attempt=10') as recovered:
@@ -99,7 +99,7 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     # board keeps polling for its remaining lanes.
     expect(board).to_have_attribute('hx-get', '/home/cards?prepare_attempt=10')
     expect(board).to_have_attribute('hx-trigger', 'every 30s')
-    page.clock.run_for(2000)
+    page.clock.fast_forward(2000)
 
     # Publish the remaining ranks so the next ordinary request can assemble all four cards.
     publish_live_mix_inputs(store, now=2)
@@ -120,7 +120,7 @@ def test_returning_home_recovers_a_late_mix_without_restarting_setup(live_app, s
     page.get_by_role('tab', name='Mix tapes', exact=True).click()
     # Settle HTMX's JavaScript timers, then await the actual CSS timeline. The
     # simulated clock does not establish that browser animations have finished.
-    page.clock.run_for(2000)
+    page.clock.fast_forward(2000)
     page.locator('main').evaluate('''el => Promise.all(
         el.getAnimations({subtree: true})
           .filter(animation => animation.effect.getComputedTiming().iterations !== Infinity)

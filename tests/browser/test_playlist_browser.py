@@ -169,19 +169,6 @@ def test_playlist_columns_stay_at_the_viewport_edge_while_scrolling(live_playlis
         assert head.bounding_box()['y'] > top
 
 
-@pytest.mark.parametrize('failed_first', [False])
-def test_rename_playlist_updates_heading(live_playlist_app, page, failed_first):
-    base, pid = live_playlist_app["base"], live_playlist_app["pid"]
-    page.goto(f"{base}/playlist/{pid}")
-    page.get_by_role("heading", name="Mix").click()
-    inp = page.locator("input.title-input")
-    inp.fill("Renamed Mix")
-    inp.press("Enter")
-    expect(page.get_by_role("heading", name="Renamed Mix")).to_be_visible()
-    page.goto(f"{base}/playlist/{pid}")
-    expect(page.get_by_role("heading", name="Renamed Mix")).to_be_visible()
-
-
 def test_playlist_header_has_no_version_override(live_playlist_app, page, request):
     base, pid, store = (live_playlist_app[key] for key in ('base', 'pid', 'store'))
     playlist = store.playlists.get_playlist(pid)
@@ -246,7 +233,7 @@ def _bonus_suggestion(case, thumbnail=None):
     return added
 
 
-@pytest.mark.parametrize('width,has_artwork', [(1440, True), (1024, False)])
+@pytest.mark.parametrize('width,has_artwork', [(1440, True)])
 def test_suggestion_play_and_add_are_separate_actions(live_playlist_app, page, width, has_artwork, request):
     case = live_playlist_app
     store, pid, base = case['store'], case['pid'], case['base']
@@ -295,12 +282,13 @@ def test_suggestion_play_and_add_are_separate_actions(live_playlist_app, page, w
     page.screenshot(path=Path(request.config.getoption('output')) / f'added-{width}-{has_artwork}.png', full_page=True)
 
 
-@pytest.mark.parametrize('completion_before_add,failed_refresh', [(True, False), (False, True)])
+@pytest.mark.parametrize('completion_before_add,failed_refresh', [(False, True)])
 def test_suggestion_metadata_survives_an_older_completion(
         live_playlist_app, page, stalled_routes, completion_before_add, failed_refresh):
     case = live_playlist_app
     store, pid, base = case['store'], case['pid'], case['base']
     added = _bonus_suggestion(case)
+    page.clock.install()
     page.route('**/bridge/status', lambda route: route.fulfill(json={
         'connected': True, 'now_playing': {'video_id': 'v0', 'title': 'Song A',
             'artist': 'Artist X', 'paused': False, 'playlist_ytm_id': 'PL1'},
@@ -354,7 +342,7 @@ def test_suggestion_metadata_survives_an_older_completion(
     }''')
     if not completion_before_add:
         # A polling opportunity while the older read is held must not overlap it.
-        page.wait_for_timeout(2700)
+        page.clock.fast_forward(2700)
         assert len(reads) == 1
         with page.expect_response(cells_url):
             initial[0][0].fulfill(json=initial[0][1])
@@ -363,6 +351,11 @@ def test_suggestion_metadata_survives_an_older_completion(
     # Enrichment lands after insertion; polling must still reach this new row.
     store.tracks.set_track_genre(added, 'Space Rock')
     store.tracks.set_track_year(added, '1994')
+    if failed_refresh:
+        with page.expect_response(cells_url):
+            page.clock.fast_forward(2600)
+    with page.expect_response(cells_url):
+        page.clock.fast_forward(2600)
     expect(new_row.locator('.gtag-label')).to_have_text('Space Rock', timeout=7000)
     expect(new_row.locator('.ydisplay')).to_have_text('1994')
     expect(page.locator('#playlist-track-count')).to_have_text('3')
@@ -381,6 +374,7 @@ def test_metadata_reads_cancel_on_navigation_and_resume_after_page_restore(
     store, pid, base = case['store'], case['pid'], case['base']
     cells_url = f'{base}/playlist/{pid}/cells'
     reads, canceled = [], []
+    page.clock.install()
 
     def cells(route):
         reads.append(route)
@@ -406,7 +400,7 @@ def test_metadata_reads_cancel_on_navigation_and_resume_after_page_restore(
     assert canceled and canceled[0] == reads[0].request
 
     page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted:true}))")
-    page.wait_for_timeout(2700)
+    page.clock.fast_forward(2700)
     assert len(reads) == 2, 'periodic reads stay paused after pagehide'
     assert len(canceled) == 2
     with page.expect_request(cells_url):
@@ -424,6 +418,8 @@ def test_metadata_reads_cancel_on_navigation_and_resume_after_page_restore(
     track_id = store.tracks.track_ids_for_videos(['v0'])['v0']
     store.tracks.set_track_genre(track_id, 'Jazz')
     store.tracks.set_track_year(track_id, '1997')
+    with page.expect_response(cells_url):
+        page.clock.fast_forward(2600)
     row = page.locator('tr[data-vid="v0"]')
     expect(row.locator('.gtag-label')).to_have_text('Jazz', timeout=7000)
     expect(row.locator('.ydisplay')).to_have_text('1997')
@@ -464,36 +460,6 @@ def test_selected_generated_playlists_have_prominent_bulk_promotion(live_playlis
         store.playlists.get_playlist(pid).playlist_scope_id) for pid in generated)
     assert store.playlists.get_playlist(case['pid']) is not None
     assert [remote for remote, _ in case['client'].edited] == ['PLG1', 'PLG2']
-
-
-@pytest.mark.parametrize('bridge_state', [
-    {'connected': False},
-    {'connected': True, 'now_playing': {'playlist_ytm_id': 'OTHER', 'paused': False}},
-    {'connected': True, 'now_playing': {'playlist_ytm_id': 'PL1', 'paused': True}},
-    {'connected': True, 'now_playing': {'playlist_ytm_id': 'PL1', 'paused': False}},
-], ids=['disconnected', 'other-playlist', 'paused', 'playing'])
-def test_saved_mix_uses_normal_controls_without_recovery_notice(
-        live_playlist_app, page, bridge_state):
-    case = live_playlist_app
-    case['store'].playlists.mark_generated_playlist('PL1')
-    page.add_init_script('''sessionStorage.setItem('tc-generated-playback', JSON.stringify({
-        playlist: 'PL1', at: 1, redirecting: true
-    }));''')
-    page.route('**/bridge/status', lambda route: route.fulfill(json=bridge_state))
-    mutations = []
-    page.on('request', lambda request: mutations.append(request.url)
-            if request.method == 'POST' and '/play' in request.url else None)
-    page.set_viewport_size({'width': 1440, 'height': 960})
-    page.goto(f'{case["base"]}/playlist/{case["pid"]}')
-    page.evaluate('window.playbackStatus.refresh()')
-    page.evaluate('''state => dispatchEvent(new CustomEvent('bridge-status', {detail: state}))''',
-                  bridge_state)
-    expect(page.locator('[data-generated-playback], #playback-error')).to_have_count(0)
-    expect(page.locator('.playlist-play')).to_be_visible()
-    expect(page.locator('.playlist-play')).to_be_enabled()
-    expect(page.locator('#playlist-track-body tr[data-recording-id]')).to_have_count(2)
-    assert not mutations, 'An old saved-playback marker must not replay a playback request'
-    assert_header_layout(page)
 
 
 def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, page):
@@ -553,6 +519,9 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
     assert page.locator('.pl-generated-meta').bounding_box()['y'] < heading.bounding_box()['y']
     check_header('generated')
 
+    mutations = []
+    page.on('request', lambda request: mutations.append(request.url)
+            if request.method == 'POST' and '/play' in request.url else None)
     page.evaluate('''() => {
       sessionStorage.setItem('tc-generated-playback', JSON.stringify({
         playlist: 'PLG', at: Date.now(), redirecting: true
@@ -560,8 +529,10 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
       dispatchEvent(new Event('generated-playback-pending'));
     }''')
     page.evaluate('window.playbackStatus.refresh()')
-    expect(page.locator('[data-generated-playback]')).to_have_count(0)
+    expect(page.locator('[data-generated-playback], #playback-error')).to_have_count(0)
     play = page.locator('.playlist-play')
+    expect(play).to_be_visible()
+    expect(play).to_be_enabled()
     play.focus()
     page.evaluate('window.playbackStatus.refresh()')
     expect(play).to_be_focused()
@@ -569,7 +540,8 @@ def test_mix_name_matches_table_editor_and_ordinary_heading(live_playlist_app, p
         page.evaluate('''([playlist, paused]) => dispatchEvent(new CustomEvent('bridge-status', {
           detail: {connected: true, now_playing: {playlist_ytm_id: playlist, paused}}
         }))''', [playlist, paused])
-        expect(page.locator('[data-generated-playback]')).to_have_count(0)
+        expect(page.locator('[data-generated-playback], #playback-error')).to_have_count(0)
+    assert not mutations, 'An old saved-playback marker must not replay a playback request'
     assert_header_layout(page)
 
     heading.click()

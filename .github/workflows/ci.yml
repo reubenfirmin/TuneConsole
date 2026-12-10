@@ -113,7 +113,7 @@ jobs:
       - name: Run the live-browser suite
         env:
           SHARD_BASELINE: ${{ needs.plan.outputs.timing_artifact != '' && 'shard-baseline' || '.github/test-durations.json' }}
-        run: uv run pytest tests/browser -m browser --test-progress=evidence/progress.jsonl --test-case-timeout=120 --ci-suite=browser --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml --tracing=retain-on-failure --output=evidence/browser-traces
+        run: uv run pytest tests/browser -m browser --test-progress=evidence/progress.jsonl --test-case-timeout=120 --ci-suite=browser --ci-shard=${{ matrix.shard }}/$SHARD_TOTAL --ci-shard-report=evidence/shard.json --ci-duration-baseline="$SHARD_BASELINE" --junitxml=evidence/junit.xml --screenshot=only-on-failure --output=evidence/browser-traces
       - uses: actions/upload-artifact@v4
         if: always()
         with:

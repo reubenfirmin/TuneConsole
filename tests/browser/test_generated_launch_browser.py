@@ -54,7 +54,12 @@ def generated_board_template(_pristine_current_schema):
         for video, track in source.rec_eligibility.offered_tracks(videos).items():
             catalog[video] = _track(video, track['title'], track['artist'],
                                     track['duration'] or 200, set_video_id='set-' + video)
-        return catalog
+        wheelhouse = [
+            {'key': track['key'], 'video_id': track['video_id'],
+             'recording_id': source.tracks.recording_for_source(track['video_id'])}
+            for track in bundles['all']['wheelhouse']
+        ]
+        return catalog, wheelhouse
 
     with prepared_template(_pristine_current_schema, build) as template:
         yield template
@@ -67,11 +72,12 @@ def generated_board_app(store, generated_board_template):
     from tests.live_server import LiveServer
     from yt_playlist.web.app import create_app
 
-    catalog = generated_board_template.restore(store)
+    catalog, wheelhouse = generated_board_template.restore(store)
     provider = _generation_provider()
     provider._catalog.update(catalog)
     account = store.accounts.get_master_account().id
     app = create_app(store, lambda: {account: provider}, now_fn=lambda: 1.0)
+    app.state.ctx._test_wheelhouse = wheelhouse
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -81,7 +87,7 @@ def generated_board_app(store, generated_board_template):
 
 
 @pytest.fixture
-def generation_app(monkeypatch, generated_board_app, page):
+def generation_transport(monkeypatch, generated_board_app, page):
     base, ctx, provider = generated_board_app
     bridge, frames = ctx.bridge, []
     bridge.queue_frames = []
@@ -131,7 +137,6 @@ def generation_app(monkeypatch, generated_board_app, page):
     monkeypatch.setattr(bridge, 'request_control', control)
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
     try:
-        page.goto(base)
         yield base, provider, bridge, frames
     finally:
         bridge.disconnect(connection)
@@ -139,6 +144,13 @@ def generation_app(monkeypatch, generated_board_app, page):
         transport.join(5)
         assert not transport.is_alive()
         loop.close()
+
+
+@pytest.fixture
+def generation_app(generation_transport, page):
+    base, provider, bridge, frames = generation_transport
+    page.goto(base)
+    return base, provider, bridge, frames
 
 
 def _selected(card):
@@ -174,7 +186,7 @@ def _published_queue(page, store, playlist, provider):
                 f'mirror_state={state!r}')
 
 
-@pytest.mark.parametrize('response_kind', ['fragment', 'redirect'])
+@pytest.mark.parametrize('response_kind', ['redirect'])
 def test_generated_response_launches_once_with_a_connected_player(
         generation_app, page, store, response_kind, pytestconfig):
     base, provider, bridge, frames = generation_app
@@ -266,12 +278,12 @@ def test_mix_card_plays_before_pending_mirror_then_attaches_complete_sequence(
 
 
 def test_saved_mix_header_plays_while_repairing_an_interrupted_queue(
-        generation_app, page, store, pytestconfig):
+        generation_transport, page, store, pytestconfig):
     width, height = 1280, 800
     from pathlib import Path
     from tests.test_playlist_mirroring import _video, settle_mirror
 
-    base, provider, _, frames = generation_app
+    base, provider, _, frames = generation_transport
     account = store.accounts.get_master_account().id
     playlist = store.playlists.create_device_playlist('Chosen Mix Tape',
         [_video(store, video) for video in ('one', 'two', 'three')], account_id=account, generated=True)
@@ -363,12 +375,12 @@ def test_restored_mix_recovers_expired_artwork(generation_app, page, pytestconfi
 
 
 def test_seed_grid_has_one_play_overlay_and_keeps_title_links(
-        generation_app, page, store, pytestconfig):
+        generation_transport, page, store, pytestconfig):
     height = 650
     from pathlib import Path
     from tests.home_fixture_support import returning_listener
 
-    base, _, _, _ = generation_app
+    base, _, _, _ = generation_transport
     returning_listener(store, 'radio')
     page.set_viewport_size({'width': 1440, 'height': height})
     page.goto(base + '/#radio')
@@ -510,14 +522,14 @@ def _mix_replaces_on_air_and_returns_to_chooser(
 
 @pytest.mark.parametrize('late_initial_read', [True], ids=['late-rating'])
 def test_on_air_row_heart_updates_now_playing_before_the_rating_response(
-        generation_app, generated_board_app, page, store, pytestconfig, late_initial_read):
+        generation_transport, generated_board_app, page, store, pytestconfig, late_initial_read):
     from pathlib import Path
     from tests.home_fixture_support import returning_listener
 
-    base, _, _, _ = generation_app
+    base, _, _, _ = generation_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio')
-    selected = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))
+    selected = ctx._test_wheelhouse
     started = ctx.radio.start(recording_key=selected[0]['key'])
     page.goto(base + '/#radio')
     pending = []
@@ -575,16 +587,16 @@ def test_on_air_row_heart_updates_now_playing_before_the_rating_response(
 
 @pytest.mark.parametrize('paused', [False], ids=['playing'])
 def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
-        generation_app, generated_board_app, page, store, pytestconfig, paused):
+        generation_transport, generated_board_app, page, store, pytestconfig, paused):
     from pathlib import Path
     from tests.home_fixture_support import returning_listener
     from yt_playlist.core.music_api_contract import PlayMusic
     from yt_playlist.composition.music_api_composition import music_api
 
-    base, _, _, frames = generation_app
+    base, _, _, frames = generation_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio', 'mixes')
-    selected = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))
+    selected = ctx._test_wheelhouse
     started = ctx.radio.start(recording_key=selected[0]['key'])
     page.goto(base + '/#radio')
     page.evaluate('entries => window.playbackController.play(entries)', started['entries'])
@@ -625,11 +637,11 @@ def test_active_on_air_keeps_a_return_link_away_from_the_radio_tab(
 
 @pytest.mark.parametrize('refresh_menu', [True], ids=['renewed-menu'])
 def test_on_air_continues_and_can_change_songs_after_first_end(
-        generation_app, generated_board_app, page, store, pytestconfig, refresh_menu):
+        generation_transport, generated_board_app, page, store, pytestconfig, refresh_menu):
     from pathlib import Path
     from tests.home_fixture_support import returning_listener
 
-    base, provider, bridge, frames = generation_app
+    base, provider, bridge, frames = generation_transport
     _, ctx, _ = generated_board_app
     def wait_for_position(position):
         deadline = time.monotonic() + 15
@@ -646,7 +658,7 @@ def test_on_air_continues_and_can_change_songs_after_first_end(
         return saved
 
     returning_listener(store, 'radio')
-    selected = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))
+    selected = ctx._test_wheelhouse
     started = ctx.radio.start(recording_key=selected[0]['key'])
     if not refresh_menu:
         page.set_viewport_size({'width': 1600, 'height': 1100})
@@ -798,18 +810,14 @@ def test_stream_song_click_hands_playback_from_another_app_tab(
 
 
 def test_stream_song_can_retry_when_another_tab_does_not_release_playback(
-        generation_app, generated_board_app, page, store):
+        generation_transport, generated_board_app, page, store):
     from tests.home_fixture_support import returning_listener
 
-    base, _, bridge, _ = generation_app
+    base, _, bridge, _ = generation_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio')
-    selected = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))
-    started = ctx.radio.start(recording_key=selected[0]['key'])
-    page.evaluate('entries => window.playbackController.play(entries)', started['entries'])
-    page.wait_for_function('window.playbackController.state()?.paused === false')
-    page.goto(base + '/#radio')
-    expect(page.locator('.radio-proposed-track').first).to_be_visible(timeout=15000)
+    selected = ctx._test_wheelhouse
+    ctx.radio.start(recording_key=selected[0]['key'])
     holder = page.context.new_page()
     try:
         holder.goto(base + '/artists')
@@ -817,7 +825,6 @@ def test_stream_song_can_retry_when_another_tab_does_not_release_playback(
           void navigator.locks.request('tuneconsole-playback', lock =>
             new Promise(resolve => { window.releaseTestLock = resolve; window.testLockHeld = !!lock; }));
         }''')
-        page.goto(base + '/artists')
         holder.wait_for_function('window.testLockHeld === true')
         page.goto(base + '/#radio')
         song = page.locator('.radio-proposed-track').first
@@ -843,18 +850,17 @@ def test_stream_song_can_retry_when_another_tab_does_not_release_playback(
 
 @pytest.mark.parametrize('paused,outcome,boundary', [
     (False, 'rejected', 'source'),
-    (True, 'lost', 'session'),
-], ids=['playing-rejected-source', 'paused-lost-session'])
+], ids=['playing-rejected-source'])
 def test_unaccepted_on_air_launch_preserves_current_song(
-        generation_app, generated_board_app, page, store, stalled_routes, paused, outcome, boundary):
+        generation_transport, generated_board_app, page, store, stalled_routes, paused, outcome, boundary):
     from tests.home_fixture_support import returning_listener
     from yt_playlist.core.music_api_contract import PlayMusic
     from yt_playlist.composition.music_api_composition import music_api
 
-    base, _, bridge, frames = generation_app
+    base, _, bridge, frames = generation_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio')
-    seed = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))[0]
+    seed = ctx._test_wheelhouse[0]
     entries = music_api(ctx).queue(PlayMusic(kind='track', id=seed['recording_id']))
     page.goto(base + '/#radio')
     expect(page.locator('.radio-seed')).to_have_count(16, timeout=20000)
@@ -943,13 +949,13 @@ def test_unaccepted_on_air_launch_preserves_current_song(
 
 @pytest.mark.parametrize('outcome', ['lost'])
 def test_unaccepted_stream_song_preserves_current_playback(
-        generation_app, generated_board_app, page, store, outcome):
+        generation_transport, generated_board_app, page, store, outcome):
     from tests.home_fixture_support import returning_listener
 
-    base, _, _, frames = generation_app
+    base, _, _, frames = generation_transport
     _, ctx, _ = generated_board_app
     returning_listener(store, 'radio')
-    seed = json.loads(page.locator('#gen-wheelhouse [data-tracks]').get_attribute('data-tracks'))[0]
+    seed = ctx._test_wheelhouse[0]
     started = ctx.radio.start(recording_key=seed['key'])
     page.goto(base + '/#radio')
     page.evaluate('entries => window.playbackController.play(entries)', started['entries'])

@@ -232,7 +232,7 @@ def test_current_protection_expiry_snapshot_and_independent_restore(store, tmp_p
     assert vibe_history.maintain(store, 200 * DAY) == 0
     with atomic_write(store):
         store.conn.execute('DELETE FROM recording_vibes WHERE recording_id=?', (rid,))
-    with store.read_view() as reader:
+    with store.read_view(pinned=True) as reader:
         assert owner.read(reader.conn, pid)['inputs'] == mids
         assert store.retention.maintain_prediction_provenance(40 * DAY) == 1
         assert owner.read(reader.conn, pid)['inputs'] == mids

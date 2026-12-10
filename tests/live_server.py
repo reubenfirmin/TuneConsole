@@ -21,6 +21,11 @@ class LiveServer:
         self._started = threading.Event()
         self._loop = None
         self._exit_event = None
+        config = getattr(server, 'config', None)
+        if config is not None and getattr(config, 'log_config', None) is not None:
+            from uvicorn.config import LOGGING_CONFIG
+            if config.log_config is LOGGING_CONFIG:
+                config.log_config = None
         self._install_fast_loop(server)
         self.thread = threading.Thread(target=self._run, args=(sockets,), name='test-asgi-server')
         self.thread.start()

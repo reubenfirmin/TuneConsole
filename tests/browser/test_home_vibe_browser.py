@@ -185,54 +185,51 @@ def test_live_home_and_vibe_return_cards_without_a_separate_mix_screen(
     assert not any(path.startswith(('/home/vibe/status', '/home/cards')) for path in paths)
 
 
-@pytest.mark.parametrize(('entry', 'viewport'), [
-    ('artwork', (1440, 1000)), ('keyboard', (1920, 1080)),
-])
 def test_mix_preview_opens_without_saving_or_playing_and_returns_to_all_mixes(
-        live_mix_tapes, live_app, page, output_path, entry, viewport):
-    page.set_viewport_size(dict(zip(('width', 'height'), viewport)))
-    artwork = sorted((Path(__file__).resolve().parents[2]
+        live_mix_tapes, live_app, page, output_path):
+    artwork_files = sorted((Path(__file__).resolve().parents[2]
         / 'src/yt_playlist/web/static/vibes').glob('*.webp'))
     page.route('https://i.ytimg.com/**', lambda route: route.fulfill(
-        content_type='image/webp', path=artwork[sum(route.request.url.encode()) % len(artwork)]))
+        content_type='image/webp', path=artwork_files[sum(route.request.url.encode()) % len(artwork_files)]))
     mutations = []
     page.on('request', lambda request: mutations.append(request.url)
             if request.url.endswith(('/home/generate', '/play', '/api/music/play')) else None)
+    page.set_viewport_size({'width': 1440, 'height': 1000})
     page.goto(live_app)
     page.get_by_role('tab', name='Mix tapes', exact=True).click()
     card = page.locator('#home-mode-cards > .gen-card').first
     tracks = card.locator('[data-tracks]').evaluate('body => JSON.parse(body.dataset.tracks)')
     assert tracks
-    if entry == 'artwork':
-        card.locator('.gen-poster-cell').first.click()
-    elif entry == 'description':
-        card.locator('.gen-theme').click()
-    else:
-        card.locator('.gen-concept').focus()
-        page.keyboard.press('Enter')
-    expect(card.locator('.gen-focus')).to_be_visible()
-    expect(page.locator('#home-mode-cards > .gen-card:visible')).to_have_count(1)
-    expect(card.locator('.gen-title')).to_have_text([track['title'] for track in tracks])
-    expect(card.locator('.gen-artist')).to_have_text([track['artist'] for track in tracks])
-    expect(card.locator('.gen-th[data-thumbnail-kind="track"]')).to_have_count(len(tracks))
-    artwork = card.locator('.gen-th').evaluate_all('''nodes => nodes.map(node => {
-        const rect = node.getBoundingClientRect();
-        const row = node.closest('.gen-row').getBoundingClientRect();
-        return {width: rect.width, height: rect.height, row_height: row.height};
-    })''')
-    assert all(item['width'] > 0 and abs(item['width'] - item['height']) < 1
-               for item in artwork), artwork
-    assert all(item['row_height'] >= item['height'] for item in artwork), artwork
-    assert card.locator('[data-tracks]').evaluate('body => JSON.parse(body.dataset.tracks)') == tracks
-    expect(card.locator('.gen-play')).to_be_focused()
-    header, play = card.locator('.gen-head').bounding_box(), card.locator('.gen-play').bounding_box()
-    assert header['y'] <= play['y'] and play['y'] + play['height'] <= header['y'] + header['height']
-    page.screenshot(path=Path(output_path) / f'mix-preview-{entry}.png', full_page=True)
-    assert not mutations
-    card.get_by_role('button', name='Back to all mixes', exact=True).click()
-    expect(page.locator('#home-mode-cards > .gen-card:visible')).to_have_count(4)
-    expect(card.locator('.gen-focus')).not_to_be_visible()
-    expect(card.locator('.gen-poster')).to_be_focused()
+    for entry, viewport in (('artwork', (1440, 1000)), ('keyboard', (1920, 1080))):
+        page.set_viewport_size(dict(zip(('width', 'height'), viewport)))
+        if entry == 'artwork':
+            card.locator('.gen-poster-cell').first.click()
+        else:
+            card.locator('.gen-concept').focus()
+            page.keyboard.press('Enter')
+        expect(card.locator('.gen-focus')).to_be_visible()
+        expect(page.locator('#home-mode-cards > .gen-card:visible')).to_have_count(1)
+        expect(card.locator('.gen-title')).to_have_text([track['title'] for track in tracks])
+        expect(card.locator('.gen-artist')).to_have_text([track['artist'] for track in tracks])
+        expect(card.locator('.gen-th[data-thumbnail-kind="track"]')).to_have_count(len(tracks))
+        artwork = card.locator('.gen-th').evaluate_all('''nodes => nodes.map(node => {
+            const rect = node.getBoundingClientRect();
+            const row = node.closest('.gen-row').getBoundingClientRect();
+            return {width: rect.width, height: rect.height, row_height: row.height};
+        })''')
+        assert all(item['width'] > 0 and abs(item['width'] - item['height']) < 1
+                   for item in artwork), artwork
+        assert all(item['row_height'] >= item['height'] for item in artwork), artwork
+        assert card.locator('[data-tracks]').evaluate('body => JSON.parse(body.dataset.tracks)') == tracks
+        expect(card.locator('.gen-play')).to_be_focused()
+        header, play = card.locator('.gen-head').bounding_box(), card.locator('.gen-play').bounding_box()
+        assert header['y'] <= play['y'] and play['y'] + play['height'] <= header['y'] + header['height']
+        page.screenshot(path=Path(output_path) / f'mix-preview-{entry}.png', full_page=True)
+        assert not mutations
+        card.get_by_role('button', name='Back to all mixes', exact=True).click()
+        expect(page.locator('#home-mode-cards > .gen-card:visible')).to_have_count(4)
+        expect(card.locator('.gen-focus')).not_to_be_visible()
+        expect(card.locator('.gen-poster')).to_be_focused()
     assert not mutations
 
 
@@ -329,8 +326,7 @@ def test_live_vibe_applies_when_an_unconfirmed_mix_save_ends(live_mix_tapes, liv
     expect(board.locator('.gen-card')).to_have_count(4)
 
 
-@pytest.mark.parametrize('outcome', ['success', 'abort'])
-def test_live_vibe_banner_is_visible_only_during_the_request(live_mix_tapes, live_app, page, outcome):
+def test_live_vibe_banner_is_visible_only_during_the_request(live_mix_tapes, live_app, page):
     page.route('https://i.ytimg.com/**', lambda route: route.abort())
     polls = []
     page.on('request', lambda request: polls.append(request.url) if '/home/vibe/status' in request.url else None)
@@ -341,26 +337,28 @@ def test_live_vibe_banner_is_visible_only_during_the_request(live_mix_tapes, liv
     feedback = page.locator('#home-vibe-feedback')
     expect(feedback).not_to_be_visible()
 
-    page.get_by_role('button', name='Tune these mixes', exact=True).click()
-    page.get_by_role('radio', name='Lift my mood', exact=True).check()
-    expect(feedback).to_be_visible()
+    for outcome in ('abort', 'success'):
+        page.get_by_role('button', name='Tune these mixes', exact=True).click()
+        page.get_by_role('radio', name='Lift my mood', exact=True).check()
+        expect(feedback).to_be_visible()
 
-    if outcome == 'success':
-        with page.expect_response('**/home/vibe') as response:
-            requests[0].continue_()
-        assert response.value.ok
-        expect(board).to_have_attribute('data-vibe', 'uplift')
-    else:
-        with page.expect_event('requestfailed', lambda request: request.url.endswith('/home/vibe')):
-            requests[0].abort()
-        expect(board).to_have_attribute('data-vibe', '')
-    expect(feedback).not_to_be_visible()
-    # Even if a separate handler leaves its visibility flag set, the banner
-    # must disappear when HTMX releases the request indicator.
-    feedback.evaluate('banner => { banner.hidden = false; }')
-    expect(feedback).not_to_be_visible()
-    expect(board.locator('.gen-card')).to_have_count(4)
-    assert not polls
+        route = requests.pop()
+        if outcome == 'success':
+            with page.expect_response('**/home/vibe') as response:
+                route.continue_()
+            assert response.value.ok
+            expect(board).to_have_attribute('data-vibe', 'uplift')
+        else:
+            with page.expect_event('requestfailed', lambda request: request.url.endswith('/home/vibe')):
+                route.abort()
+            expect(board).to_have_attribute('data-vibe', '')
+        expect(feedback).not_to_be_visible()
+        # Even if a separate handler leaves its visibility flag set, the banner
+        # must disappear when HTMX releases the request indicator.
+        feedback.evaluate('banner => { banner.hidden = false; }')
+        expect(feedback).not_to_be_visible()
+        expect(board.locator('.gen-card')).to_have_count(4)
+        assert not polls
 
 
 def readiness_fragment(html, *, preparing, notice='', vibe=None):

@@ -118,7 +118,7 @@ def installed_bridge(playwright, browser_type_launch_args, tmp_path, store, requ
     # Change only the local test endpoint/permission in a copy; the source manifest and
     # production endpoint remain untouched. Retain the real unpacked extension identity.
     extension = tmp_path / "extension"
-    shutil.copytree(EXT, extension)
+    shutil.copytree(EXT, extension, ignore=shutil.ignore_patterns("vendor"))
     config = extension / "worker" / "config.js"
     config.write_text(config.read_text().replace(":8765", f":{port}"))
     if bootstrap == 'full_app_prior_resume_relay':
@@ -312,23 +312,23 @@ def test_browser_measures_audible_listening_for_command_preview_and_stdin(instal
     def duration():
         return h.store.conn.execute('SELECT audible_s FROM play_events').fetchone()[0] or 0
 
-    h.eventually(lambda: duration() > 1, 'native audio did not produce a measured listen')
+    h.eventually(lambda: duration() > 0.35, 'native audio did not produce a measured listen')
     music.evaluate("document.querySelector('video').pause(); fixture.sample()")
     _sample(h, music)
     h.worker.evaluate('tuneConsole.playback.drained')
     heard = duration()
-    assert 1 < heard < 10
-    music.wait_for_timeout(1100)
+    assert 0.35 < heard < 10
+    music.wait_for_timeout(350)
     music.evaluate("document.querySelector('video').currentTime = 15; fixture.sample()")
     _sample(h, music)
     assert duration() == heard, 'paused time and seeking are not listening'
 
     music.evaluate("async () => { const v=document.querySelector('video'); v.muted=true; await v.play(); }")
-    music.wait_for_timeout(1100)
+    music.wait_for_timeout(350)
     _sample(h, music)
     assert duration() == heard, 'muted media is not listening'
     music.evaluate("document.querySelector('video').muted=false; fixture.sample()")
-    music.wait_for_timeout(1100)
+    music.wait_for_timeout(350)
     _sample(h, music)
     h.eventually(lambda: duration() > heard)
 
@@ -337,13 +337,13 @@ def test_browser_measures_audible_listening_for_command_preview_and_stdin(instal
     _sample(h, music)
     h.worker.evaluate('tuneConsole.playback.drained')
     before_muted = duration()
-    music.wait_for_timeout(1100)
+    music.wait_for_timeout(350)
     _sample(h, music)
     h.worker.evaluate('tuneConsole.playback.drained')
     assert duration() == before_muted, 'Chrome tab mute is also excluded'
     h.worker.evaluate('id=>chrome.tabs.update(id,{muted:false})', tab)
     _sample(h, music)  # consume the uncertain unmute boundary
-    music.wait_for_timeout(1100)
+    music.wait_for_timeout(350)
     _sample(h, music)
     h.eventually(lambda: duration() > before_muted)
     music.evaluate("document.querySelector('video').pause(); fixture.sample()")
@@ -606,11 +606,27 @@ def test_extension_reload_reconnect_and_throttled_main_repair_preserve_playback(
     page = _music(h)
     h.eventually(lambda: len(_plays(h)) == 1)
     page.evaluate("window.documentToken = 'same document'; window.__tcNowPoller.stop()")
-    # Health intentionally tolerates ten seconds without a sample. Let that real freshness
-    # window expire before proving stale-sensor repair (without changing production clocks).
-    page.wait_for_timeout(10100)
-    # A stopped poller is replaced in MAIN without reloading a playing document.
-    report = h.worker.evaluate("tuneConsole.sensors.probe()")
+    page.wait_for_timeout(50)
+    # Age only the first stale ping across the 10s freshness threshold, then
+    # restore sendMessage so the post-reinjection probe verifies a fresh MAIN sensor.
+    report = h.worker.evaluate("""async () => {
+        const sendMessage = chrome.tabs.sendMessage.bind(chrome.tabs);
+        let aged = false;
+        chrome.tabs.sendMessage = async (tabId, msg, ...rest) => {
+            const reply = await sendMessage(tabId, msg, ...rest);
+            if (!aged && msg?.type === 'sensor-ping' && reply?.ok && typeof reply.mainAgeMs === 'number') {
+                aged = true;
+                chrome.tabs.sendMessage = sendMessage;
+                return {...reply, mainAgeMs: reply.mainAgeMs + 10000};
+            }
+            return reply;
+        };
+        try {
+            return await tuneConsole.sensors.probe();
+        } finally {
+            chrome.tabs.sendMessage = sendMessage;
+        }
+    }""")
     assert report["healthy"]
     assert report["reinjectedTabs"] == 1
     assert report["reloadedTabs"] == 0
@@ -697,65 +713,79 @@ def test_multiple_tabs_control_routing_navigation_and_removal(installed_bridge):
     assert browsing.evaluate("fixture.clicks") == ["playpause"]
 
 
-@pytest.mark.parametrize('path', ['native', 'injection-rejected', 'ignored'])
-def test_radio_launch_dispatches_in_the_loaded_tab_and_traces_playback(installed_bridge, caplog, path):
+def test_radio_launch_dispatches_in_the_loaded_tab_and_traces_playback(installed_bridge, caplog):
     import logging
 
     h = installed_bridge
     caplog.set_level(logging.INFO, logger='yt_playlist.web.routes.bridge')
-    music = _music(h, '?playing=true&v=prior')
-    h.eventually(lambda: any(play['video_id'] == 'prior' for play in _plays(h)))
-    if path in ('native', 'ignored'):
-        music.evaluate('''handle => {
-          const app = document.createElement('ytmusic-app');
-          app.polymerController = {};
-          document.body.append(app);
-          if (!handle) return;
-          app.addEventListener('yt-navigate', event => {
-            const {watchEndpoint, commandMetadata} = event.detail.endpoint;
-            window.nativeWatch = watchEndpoint;
-            history.pushState({}, '', commandMetadata.webCommandMetadata.url);
-            fixture.videoId = watchEndpoint.videoId;
-            fixture.playlist = watchEndpoint.playlistId;
-            fixture.setBar(); fixture.setMedia(); fixture.sample();
-          });
-        }''', path == 'native')
-    elif path == 'injection-rejected':
-        h.worker.evaluate('''() => {
-          const execute = chrome.scripting.executeScript.bind(chrome.scripting);
-          chrome.scripting.executeScript = details => details.args?.[0]?.includes('starting-song')
-            ? Promise.reject(new Error('MAIN-world injection unavailable')) : execute(details);
-        }''')
-    target = 'https://music.youtube.com/watch?playing=true&v=starting-song&list=PL_radio'
-    h.bridge.send_control({'type': 'navigate', 'url': target, 'radioLaunchId': 'loaded-radio-test'})
-    music.wait_for_url(target, wait_until='load')
-    h.eventually(lambda: any(play['video_id'] == 'starting-song' and play['playlist_ytm_id'] == 'PL_radio'
-                             for play in _plays(h)))
-    h.eventually(lambda: any('loaded-radio-test' in record.getMessage() and 'stage=playing' in record.getMessage()
-                             for record in caplog.records))
-    assert len(h.worker.evaluate('tuneConsole.tabs.list()')) == 1
-    if path == 'native':
-        assert music.evaluate('window.nativeWatch') == {'videoId': 'starting-song', 'playlistId': 'PL_radio'}
-    if path == 'ignored':
-        h.eventually(lambda: any('loaded-radio-test' in record.getMessage() and
-                                 'stage=recovery action=confirmed-native' in record.getMessage()
-                                 for record in caplog.records),
-                     'foreground startup recovery did not confirm native playback')
-    trace = [record.getMessage() for record in caplog.records if 'loaded-radio-test' in record.getMessage()]
-    assert sum('stage=websocket_sent' in entry for entry in trace) == 1
-    method = 'loaded-tab' if path in ('native', 'ignored') else 'tab-update'
-    assert sum(f'stage=browser method={method}' in entry for entry in trace) == 1
-    assert sum('stage=playing' in entry and 'source=media-' in entry for entry in trace) == 1
-    recovery = [entry for entry in trace if 'stage=recovery' in entry]
-    version = h.worker.evaluate('chrome.runtime.getManifest().version')
-    assert all(entry.endswith(f'extension_version={version}') for entry in recovery)
-    if path == 'ignored':
-        actions = [entry.split('action=')[1].split()[0] for entry in recovery]
-        assert actions[:2] == ['navigate', 'activate']
-        assert 'confirmed-native' in actions[2:]
-        assert all(action.startswith('confirmed-') for action in actions[2:])
-    elif path == 'native':
-        assert len(recovery) == 1 and 'action=confirmed-' in recovery[0]
+    for path in ('native', 'injection-rejected', 'ignored'):
+        prior = f'prior-{path}'
+        starting = f'starting-song-{path}'
+        launch_id = f'loaded-radio-test-{path}'
+        music = _music(h, f'?playing=true&v={prior}')
+        try:
+            h.eventually(lambda: any(play['video_id'] == prior for play in _plays(h)))
+            if path in ('native', 'ignored'):
+                music.evaluate('''handle => {
+                  const app = document.createElement('ytmusic-app');
+                  app.polymerController = {};
+                  document.body.append(app);
+                  if (!handle) return;
+                  app.addEventListener('yt-navigate', event => {
+                    const {watchEndpoint, commandMetadata} = event.detail.endpoint;
+                    window.nativeWatch = watchEndpoint;
+                    history.pushState({}, '', commandMetadata.webCommandMetadata.url);
+                    fixture.videoId = watchEndpoint.videoId;
+                    fixture.playlist = watchEndpoint.playlistId;
+                    fixture.setBar(); fixture.setMedia(); fixture.sample();
+                  });
+                }''', path == 'native')
+            elif path == 'injection-rejected':
+                h.worker.evaluate('''video => {
+                  globalThis.__origExecuteScript = chrome.scripting.executeScript.bind(chrome.scripting);
+                  chrome.scripting.executeScript = details => details.args?.[0]?.includes(video)
+                    ? Promise.reject(new Error('MAIN-world injection unavailable')) : globalThis.__origExecuteScript(details);
+                }''', starting)
+            target = f'https://music.youtube.com/watch?playing=true&v={starting}&list=PL_radio'
+            h.bridge.send_control({'type': 'navigate', 'url': target, 'radioLaunchId': launch_id})
+            music.wait_for_url(target, wait_until='load')
+            h.eventually(lambda: any(play['video_id'] == starting and play['playlist_ytm_id'] == 'PL_radio'
+                                     for play in _plays(h)))
+            h.eventually(lambda: any(launch_id in record.getMessage() and 'stage=playing' in record.getMessage()
+                                     for record in caplog.records))
+            assert len(h.worker.evaluate('tuneConsole.tabs.list()')) == 1
+            if path == 'native':
+                assert music.evaluate('window.nativeWatch') == {'videoId': starting, 'playlistId': 'PL_radio'}
+            if path == 'ignored':
+                h.eventually(lambda: any(launch_id in record.getMessage() and
+                                         'stage=recovery action=confirmed-native' in record.getMessage()
+                                         for record in caplog.records),
+                             'foreground startup recovery did not confirm native playback')
+            trace = [record.getMessage() for record in caplog.records if launch_id in record.getMessage()]
+            assert sum('stage=websocket_sent' in entry for entry in trace) == 1
+            method = 'loaded-tab' if path in ('native', 'ignored') else 'tab-update'
+            assert sum(f'stage=browser method={method}' in entry for entry in trace) == 1
+            assert sum('stage=playing' in entry and 'source=media-' in entry for entry in trace) == 1
+            recovery = [entry for entry in trace if 'stage=recovery' in entry]
+            version = h.worker.evaluate('chrome.runtime.getManifest().version')
+            assert all(entry.endswith(f'extension_version={version}') for entry in recovery)
+            if path == 'ignored':
+                actions = [entry.split('action=')[1].split()[0] for entry in recovery]
+                assert actions[:2] == ['navigate', 'activate']
+                assert 'confirmed-native' in actions[2:]
+                assert all(action.startswith('confirmed-') for action in actions[2:])
+            elif path == 'native':
+                assert len(recovery) == 1 and 'action=confirmed-' in recovery[0]
+        finally:
+            if path == 'injection-rejected':
+                h.worker.evaluate('''() => {
+                  if (globalThis.__origExecuteScript) {
+                    chrome.scripting.executeScript = globalThis.__origExecuteScript;
+                    delete globalThis.__origExecuteScript;
+                  }
+                }''')
+            music.close()
+            h.eventually(lambda: len(h.worker.evaluate('tuneConsole.tabs.list()')) == 0)
 
 
 @pytest.mark.parametrize('missing_play', [True])

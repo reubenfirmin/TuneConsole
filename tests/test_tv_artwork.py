@@ -17,7 +17,7 @@ def test_existing_artist_photo_and_independent_alternatives_are_cached(store, mo
     assert not tv_artwork.prepare(store, client, ['Artist'], 2)
     # A playlist's shared view keeps one consistent artwork generation. Its
     # detached results must not leak mutations or hide updates from later views.
-    with store.read_view() as view:
+    with store.read_view(pinned=True) as view:
         photos, prepared = tv_artwork.images(view, 'Artist')
         assert photos == images
         assert tv_artwork.images(view, 'Other artist')[0] == []
@@ -28,7 +28,7 @@ def test_existing_artist_photo_and_independent_alternatives_are_cached(store, mo
             search_squash('Other artist'): {'images': ['https://img/other.jpg'], 'retry_at': 86402}}, 2)
         assert tv_artwork.images(view, 'Artist')[0] == images
         assert tv_artwork.images(view, 'Other artist')[0] == []
-    with store.read_view() as view:
+    with store.read_view(pinned=True) as view:
         assert tv_artwork.images(view, 'Artist')[0] == ['https://img/artist.jpg', 'https://img/new.jpg']
         assert tv_artwork.images(view, 'Other artist')[0] == ['https://img/other.jpg']
 
