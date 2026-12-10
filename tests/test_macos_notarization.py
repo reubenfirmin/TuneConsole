@@ -52,7 +52,7 @@ def test_receipt_requires_accepted_notarization_and_verification(tmp_path, monke
     commands = []
 
     def execute(*args, timeout=None):
-        commands.append(args)
+        commands.append((args, timeout))
         if args[:2] == ("codesign", "--verify") and failure == "signature":
             raise subprocess.CalledProcessError(1, args)
         if args[:2] == ("codesign", "--display"):
@@ -87,13 +87,21 @@ def test_receipt_requires_accepted_notarization_and_verification(tmp_path, monke
             notarize.notarize(dmg, arch, TEAM, tmp_path / "signing.keychain")
         assert not receipt.exists()
         if failure in {"submission", "submission mismatch", "wait"}:
-            assert any(c[:3] == ("xcrun", "notarytool", "log") for c in commands)
-            assert all(c[:2] != ("xcrun", "stapler") for c in commands)
+            assert any(c[:3] == ("xcrun", "notarytool", "log") for c, _ in commands)
+            assert all(c[:2] != ("xcrun", "stapler") for c, _ in commands)
         if failure in {"architecture", "runtime", "app assessment"}:
-            assert commands[-1][:2] == ("hdiutil", "detach")
+            assert commands[-1][0][:2] == ("hdiutil", "detach")
         return
 
     notarize.notarize(dmg, arch, TEAM, tmp_path / "signing.keychain")
     assert notarize.verify_receipt(tmp_path, arch, notarize.image_digest(dmg)) == TEAM
     assert json.loads(receipt.read_text())["submission_id"] == SUBMISSION
-    assert len([c for c in commands if c[:2] == ("spctl", "--assess")]) == 2
+    assert len([c for c, _ in commands if c[:2] == ("spctl", "--assess")]) == 2
+    wait_cmd, wait_timeout = next((c, t) for c, t in commands if c[:3] == ("xcrun", "notarytool", "wait"))
+    assert wait_cmd[wait_cmd.index("--timeout") + 1] == "25m"
+    assert wait_timeout == 1560
+
+
+def test_release_build_keychain_lock_timeout_exceeds_notarization_wait():
+    script = (ROOT / "packaging/macos/build-release.sh").read_text(encoding="utf-8")
+    assert "security set-keychain-settings -lut 3600" in script

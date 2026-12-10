@@ -392,8 +392,11 @@ acceptance for the DMG and its app.
 and [GitHub runner certificate setup](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications)
 describe these steps.
 
-The signing script logs the submission ID before waiting up to six minutes for
+The signing script logs the submission ID before waiting up to 25 minutes for
 Apple. Candidate jobs retain Apple's notarization logs even after a failure.
+To run just the signed/notarized macOS builds on any branch without PR test
+shards, dispatch `macos.yml` manually with a `tag` input (for example,
+`gh workflow run macos.yml --ref <branch> -f tag=vX.Y.Z`).
 For a rejection, fix the files reported by Apple before rebuilding. For
 a timeout, use
 `xcrun notarytool info <submission-id> --keychain-profile <local-profile>` on a

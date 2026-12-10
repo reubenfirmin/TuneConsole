@@ -82,8 +82,8 @@ def notarize(dmg, arch, team_id, keychain):
     if not SUBMISSION_ID.fullmatch(submission_id):
         raise ValueError("Unexpected notarization submission ID")
     try:
-        status = json.loads(execute(*notarytool, "wait", submission_id, *credentials, "--timeout", "6m",
-                                    "--output-format", "json", timeout=380))
+        status = json.loads(execute(*notarytool, "wait", submission_id, *credentials, "--timeout", "25m",
+                                    "--output-format", "json", timeout=1560))
     finally:
         try:
             execute(*notarytool, "log", submission_id, *credentials, dmg.with_suffix(".notary-log.json"), timeout=30)

@@ -31,7 +31,7 @@ trap cleanup EXIT
 
 keychain_password=$(openssl rand -hex 32)
 security create-keychain -p "$keychain_password" "$keychain"
-security set-keychain-settings -lut 1800 "$keychain"
+security set-keychain-settings -lut 3600 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
 (umask 077; printf '%s' "$MACOS_CERTIFICATE_P12" | base64 -D -o "$signing_dir/certificate.p12")
 security import "$signing_dir/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" \

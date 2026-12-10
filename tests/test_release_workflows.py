@@ -594,3 +594,40 @@ def test_macos_pyinstaller_spec_collect_submodules_skips_uninstalled_optional_pa
     assert "mcp.cli" not in mcp_mods
     assert "mcp.server.fastmcp" not in mcp_mods
     assert not any(m.startswith("mcp.cli.") for m in mcp_mods)
+
+
+@pytest.mark.parametrize("tag,expected", [
+    ("v0.1.22", "0.1.22"),
+    ("v0.1.22-rc.1", "0.1.22rc1"),
+    ("0.1.22", None),
+])
+def test_macos_manual_dispatch_supports_signed_builds_and_extended_timeout(tmp_path, tag, expected):
+    macos = workflow("macos")
+    dispatch_inputs = macos["on"]["workflow_dispatch"]["inputs"]
+    assert set(dispatch_inputs) == {"tag", "version"}
+    for name in ("tag", "version"):
+        assert dispatch_inputs[name]["required"] == "false"
+        assert dispatch_inputs[name]["default"] == ""
+
+    steps = macos["jobs"]["build"]["steps"]
+    resolve = next(step for step in steps if step.get("name") == "Resolve version from manual release tag")
+    prepare = next(step for step in steps if "build.sh --prepare-only" in step.get("run", ""))
+    signed = next(step for step in steps if "packaging/macos/build-release.sh" in step.get("run", ""))
+    assert steps.index(resolve) < steps.index(prepare) < steps.index(signed)
+    assert resolve["if"] == "inputs.tag != '' && inputs.version == ''"
+    assert int(signed["timeout-minutes"]) >= 40
+
+    github_env = tmp_path / "github_env"
+    completed = subprocess.run(
+        ["bash", "-e", "-c", resolve["run"]],
+        cwd=ROOT,
+        env={**os.environ, "RELEASE_TAG": tag, "GITHUB_ENV": str(github_env)},
+        capture_output=True,
+        text=True,
+    )
+    if expected is None:
+        assert completed.returncode != 0
+        assert not github_env.exists()
+    else:
+        assert completed.returncode == 0, completed.stderr
+        assert github_env.read_text(encoding="utf-8") == f"SETUPTOOLS_SCM_PRETEND_VERSION={expected}\n"

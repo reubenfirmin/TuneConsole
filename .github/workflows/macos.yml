@@ -1,6 +1,17 @@
 name: macOS candidate
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag (e.g. v0.1.22) for a Developer ID signed and notarized build
+        required: false
+        default: ''
+        type: string
+      version:
+        description: Optional package version (defaults to the tag version, or 0.0.0.dev0 when untagged)
+        required: false
+        default: ''
+        type: string
   workflow_call:
     inputs:
       version:
@@ -45,6 +56,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Resolve version from manual release tag
+        if: inputs.tag != '' && inputs.version == ''
+        run: |
+          output=$(python3 packaging/release_policy.py "$RELEASE_TAG")
+          version=$(printf '%s\n' "$output" | awk -F= '$1 == "version" {print $2; exit}')
+          test -n "$version"
+          printf 'SETUPTOOLS_SCM_PRETEND_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -68,7 +86,7 @@ jobs:
           packaging/macos/build.sh --build-only
       - name: Build, notarize and verify the Developer ID release
         if: inputs.tag != ''
-        timeout-minutes: 14
+        timeout-minutes: 40
         env:
           MACOS_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
           MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
