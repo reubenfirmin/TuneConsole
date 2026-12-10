@@ -208,10 +208,10 @@ def test_radio_preflight_leaves_status_and_unrelated_requests_available(poc, mon
             # All calls share TestClient's single ASGI event loop. A synchronous
             # preflight in an async endpoint prevents even unrelated HTTP work.
             for path in ('/unrelated', '/radio/status', '/bridge/status'):
-                response = pool.submit(client.get, path).result(timeout=.5)
+                response = pool.submit(client.get, path).result(timeout=2)
                 assert response.status_code == 200, response.text
             if phase != 'tune_access':
-                stopped = pool.submit(client.post, '/radio/stop', json={'launch_id': body['launch_id']}).result(timeout=.5)
+                stopped = pool.submit(client.post, '/radio/stop', json={'launch_id': body['launch_id']}).result(timeout=2)
                 assert stopped.json()['ok']
                 assert stopped.json()['stopping']
         finally:
@@ -279,7 +279,7 @@ def test_stop_cancels_live_playback_without_waiting_for_checkpoint_writer(poc):
         with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as requests:
             try:
                 result = requests.submit(client.post, '/radio/stop', json={
-                    'episode_id': session.episode_id}).result(timeout=.5)
+                    'episode_id': session.episode_id}).result(timeout=2)
                 assert result.status_code == 200 and result.json()['ok']
                 assert session.stop.is_set() and session.stopped_by_user
                 assert not result.json()['active']

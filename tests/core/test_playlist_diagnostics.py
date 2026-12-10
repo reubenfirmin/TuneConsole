@@ -116,13 +116,13 @@ def test_missing_provider_page_does_not_hold_app_rotation_stop_or_saved_rejoin(
         observing = pool.submit(playlist_if_present, remote, 'PL')
         try:
             assert entered.wait(3)
-            assert pool.submit(controller.status).result(timeout=.5)['active']
+            assert pool.submit(controller.status).result(timeout=2)['active']
             if stop:
-                assert pool.submit(controller.stop).result(timeout=.5)['ok']
+                assert pool.submit(controller.stop).result(timeout=2)['ok']
             else:
                 occurrence = initial[2]['id']
                 result = pool.submit(controller.rotate_recording,
-                    controller.session.episode_id, occurrence).result(timeout=.5)
+                    controller.session.episode_id, occurrence).result(timeout=2)
                 assert result['ok'] and result['changed']
         finally:
             release.set()

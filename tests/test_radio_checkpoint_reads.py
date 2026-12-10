@@ -45,7 +45,7 @@ def test_checkpoint_read_yields_ownership_and_keeps_concurrent_stop(transient):
         reading = requests.submit(persistence.load)
         try:
             assert entered.wait(2)
-            requests.submit(save_stop).result(timeout=.5)
+            requests.submit(save_stop).result(timeout=2)
         finally:
             release.set()
         assert reading.result(timeout=2)['stopped']

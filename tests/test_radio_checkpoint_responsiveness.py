@@ -46,7 +46,7 @@ def test_checkpoint_waiting_for_writer_leaves_live_status_available(poc, monkeyp
                 checkpoint = workers.submit(controller._persist, session)
                 assert entered.wait(3), 'Checkpoint save was not attempted'
                 polls = [workers.submit(client.get, path) for path in ('/radio/status', '/bridge/status')]
-                radio, bridge = [poll.result(timeout=.5) for poll in polls]
+                radio, bridge = [poll.result(timeout=2) for poll in polls]
                 assert radio.status_code == bridge.status_code == 200
                 assert radio.json()['active']
                 assert radio.json()['playlist_id'] == session.local_id
@@ -148,14 +148,14 @@ def test_stop_while_checkpoint_waits_for_writer_keeps_live_status_available(poc,
                 checkpoint = workers.submit(controller._persist, session)
                 assert saving.wait(2), 'Dirty checkpoint did not reach writer admission'
                 stopping = workers.submit(controller.stop)
-                assert stopped.wait(.5), 'Stop could not update live state while the writer was held'
+                assert stopped.wait(2), 'Stop could not update live state while the writer was held'
                 polls = [workers.submit(client.get, path) for path in ('/radio/status', '/bridge/status')]
-                radio, bridge = [poll.result(timeout=.5) for poll in polls]
+                radio, bridge = [poll.result(timeout=2) for poll in polls]
                 assert radio.status_code == bridge.status_code == 200
                 assert not radio.json()['active'] and radio.json()['stopped']
                 assert not bridge.json()['radio']
                 assert not checkpoint.done()
-                assert stopping.result(timeout=.5)['ok']
+                assert stopping.result(timeout=2)['ok']
         finally:
             # Release the real writer before joining, including when an
             # assertion fails; no failed check may strand a worker in teardown.

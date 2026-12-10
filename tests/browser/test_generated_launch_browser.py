@@ -503,20 +503,22 @@ def _mix_replaces_on_air_and_returns_to_chooser(
         browser = page.context.browser
         page.close()
         fresh_context = browser.new_context()
-        fresh = fresh_context.new_page()
-        fresh.goto(base + playlist_url)
-        assert fresh.evaluate('window.playbackController.state()?.entry?.radio?.episode_id ?? null') is None
-        assert ctx.radio.status()['episode_id'] == second_radio['episode_id']
-        assert ctx.radio.status()['active']
-        with fresh.expect_response(lambda response: response.url.endswith('/radio/stop')) as stopped:
-            fresh.locator('.pl-actions > .playlist-play').click()
-        assert stopped.value.status == 200 and stopped.value.json()['ok']
-        _await_playback(fresh, remote)
-        launched = parse_qs(urlsplit(frames[-1]['url']).query)
-        assert launched['list'] == [remote]
-        assert launched['v'] == [provider._tracks[remote][0]['videoId']]
-        assert not ctx.radio.status()['active']
-        fresh_context.close()
+        try:
+            fresh = fresh_context.new_page()
+            fresh.goto(base + playlist_url)
+            assert fresh.evaluate('window.playbackController.state()?.entry?.radio?.episode_id ?? null') is None
+            assert ctx.radio.status()['episode_id'] == second_radio['episode_id']
+            assert ctx.radio.status()['active']
+            with fresh.expect_response(lambda response: response.url.endswith('/radio/stop')) as stopped:
+                fresh.locator('.pl-actions > .playlist-play').click()
+            assert stopped.value.status == 200 and stopped.value.json()['ok']
+            _await_playback(fresh, remote)
+            launched = parse_qs(urlsplit(frames[-1]['url']).query)
+            assert launched['list'] == [remote]
+            assert launched['v'] == [provider._tracks[remote][0]['videoId']]
+            assert not ctx.radio.status()['active']
+        finally:
+            fresh_context.close()
 
 
 @pytest.mark.parametrize('late_initial_read', [True], ids=['late-rating'])

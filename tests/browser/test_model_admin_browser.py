@@ -375,7 +375,8 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     assert zoomed_areas[0]['width'] > old_areas[0]['width']
     assert all(node['contained'] for area in zoomed_areas for node in area['members'])
     assert inspect(page, 'viewport')['scrollY'] == 0
-    page.wait_for_timeout(200)  # d3 completes a wheel gesture 150ms after its last event.
+    page.wait_for_timeout(400)  # d3 completes a wheel gesture 150ms after its last event.
+    wait_for(page, 'stableView')
     origin = inspect(page, 'origin')
     background = inspect(page, 'background')
     page.mouse.move(background['x'], background['y'])

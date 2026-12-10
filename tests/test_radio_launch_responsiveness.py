@@ -35,6 +35,7 @@ def test_initial_direction_jobs_leave_status_stop_and_frontend_available(poc, mo
             assert controller.ctx.bridge.now_playing is None
             if stop:
                 assert pool.submit(controller.stop).result(2)['ok']
+                controller.work.command(lambda: None)
                 assert controller.persistence.load()['stopped']
     finally:
         release.set()

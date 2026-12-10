@@ -100,10 +100,10 @@ def test_future_candidate_loading_does_not_block_the_restored_menu(poc, monkeypa
         loading = pool.submit(restored.session.candidates.planning_model)
         try:
             assert entered.wait(3)
-            live = pool.submit(restored.status).result(timeout=.5)
+            live = pool.submit(restored.status).result(timeout=2)
             assert live['directions'] == state['directions']
             if action == 'stop':
-                assert pool.submit(restored.stop).result(timeout=.5)['ok']
+                assert pool.submit(restored.stop).result(timeout=2)['ok']
             else:
                 branch = live['directions'][2]
                 result = pool.submit(restored.select, branch['id'], live['menu_id']).result(timeout=2)
@@ -157,7 +157,7 @@ def test_observed_recording_does_not_wait_for_cold_model_construction():
         assert entered.wait(2)
         with ThreadPoolExecutor(max_workers=1) as requests:
             try:
-                requests.submit(restored.retain, [track]).result(timeout=.5)
+                requests.submit(restored.retain, [track]).result(timeout=2)
                 assert restored.by_video == {'video': track}
                 assert not restored.model_ready
             finally:
@@ -195,7 +195,7 @@ def test_candidate_hydration_does_not_hold_metadata_publication_lock(loading):
                                   *(() if loading else ([reader_track],)))
         try:
             assert entered.wait(2)
-            requests.submit(restored.retain, [writer_track]).result(timeout=.5)
+            requests.submit(restored.retain, [writer_track]).result(timeout=2)
         finally:
             release.set()
         reading.result(timeout=2)

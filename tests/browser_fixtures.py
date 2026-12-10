@@ -97,9 +97,22 @@ def _skip_passing_only_on_failure_artifacts():
         })();""")
 
     def _on_will_close_browser_context(self, context):
+        # Detach active page/context route handlers first so in-flight
+        # route.fetch() callbacks cannot reject with TargetClosedError during
+        # teardown (or fire again when frozen fake clocks are resumed below).
+        pages = list(context.pages)
+        for open_page in pages:
+            try:
+                open_page.unroute_all(behavior='ignoreErrors')
+            except Exception:
+                pass
+        try:
+            context.unroute_all(behavior='ignoreErrors')
+        except Exception:
+            pass
         # Always resume any paused fake clocks before context teardown so
         # Playwright never closes a page stuck with a frozen fake clock.
-        for open_page in list(context.pages):
+        for open_page in pages:
             clock = getattr(open_page, 'clock', None)
             if clock is not None and clock in installed_clocks:
                 installed_clocks.discard(clock)

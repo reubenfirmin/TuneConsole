@@ -55,6 +55,7 @@ def test_provider_recovery_lookup_runs_off_writer_and_cannot_hold_status_or_stop
             assert radio.operation.acquire(blocking=False)
             radio.operation.release()
             assert radio.stop()['ok']
+            radio.work.command(lambda: None)
             assert radio.persistence.load()['stopped']
         finally:
             release.set()

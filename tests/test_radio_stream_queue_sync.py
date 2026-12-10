@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.home_fixture_support import returning_listener
+from tests.radio_session_support import wait_for_preparation
 from tests.test_playlist_mirroring import MirrorClient, settle_mirror
 from yt_playlist.web.app import create_app
 from yt_playlist.web.context import Ctx
@@ -42,11 +43,7 @@ def switched_radio(store, monkeypatch):
             (row for row in following if row['key'] not in {saved['key'] for saved in view.selected}), None))
         started = radio.start(recording_key=rows['switch-0']['key'])
         assert radio.rotate_recording(started['episode_id'], started['entries'][0]['occurrenceId'])['ok']
-        assert radio.work.wait(10)
-        prepared_by = time.monotonic() + 10
-        while radio.session.directions_worker_active and time.monotonic() < prepared_by:
-            time.sleep(.01)
-        assert not radio.session.directions_worker_active
+        wait_for_preparation(radio)
         assert radio.work.start_worker(settle_mirror,
             args=(store.playlists, started['local_id'], {account: remote})).result(10) == 'confirmed'
         # Capture the queue that actually existed before the switch. Future

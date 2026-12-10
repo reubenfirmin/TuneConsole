@@ -174,12 +174,33 @@ def test_space_toggles_reliably_within_poll_window_and_updates_dock(live_artist_
         # (~250ms) updates the dock icon promptly without waiting for a periodic poll.
         page.unroute('**/bridge/status', stale_route)
         page.evaluate('() => window.playbackStatus.stop()')
-        with page.expect_response('**/now-playing/toggle?*', timeout=3000) as advanced:
-            page.keyboard.press('Space')
-        assert advanced.value.json() == {'ok': True}
-        assert next_frame() == {'type': 'playpause', 'action': 'pause', 'videoId': 'v2'}
-        extension.send(json.dumps({
-            'type': 'pevent', 'kind': 'state', 'state': 'paused',
-            'videoId': 'v2', 'position': 1, 'duration': 200,
-        }))
-        expect(player.get_by_role('button', name='Play', exact=True)).to_be_visible(timeout=1500)
+        released = False
+        held_status = []
+
+        def hold_status(route):
+            if released:
+                route.continue_()
+            else:
+                held_status.append(route)
+
+        page.route('**/bridge/status', hold_status)
+        try:
+            with page.expect_response('**/now-playing/toggle?*', timeout=5000) as advanced:
+                page.keyboard.press('Space')
+            assert advanced.value.json() == {'ok': True}
+            assert next_frame() == {'type': 'playpause', 'action': 'pause', 'videoId': 'v2'}
+            extension.send(json.dumps({
+                'type': 'pevent', 'kind': 'state', 'state': 'paused',
+                'videoId': 'v2', 'position': 1, 'duration': 200,
+            }))
+            wait_server_status(lambda d: (d.get('now_playing') or {}).get('paused') is True)
+            released = True
+            while held_status:
+                held_status.pop(0).continue_()
+            page.unroute('**/bridge/status', hold_status)
+        finally:
+            released = True
+            while held_status:
+                held_status.pop(0).abort()
+            page.unroute('**/bridge/status', hold_status)
+        expect(player.get_by_role('button', name='Play', exact=True)).to_be_visible(timeout=5000)

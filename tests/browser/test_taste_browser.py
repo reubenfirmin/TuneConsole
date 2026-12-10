@@ -628,21 +628,25 @@ def test_overview_updates_itself_when_background_genre_repair_finishes(store, pa
             body=resp.body().replace(b'every 3s', b'every 150ms'),
         )
     )(route.fetch()))
-    page.goto(live_app + "/taste")
-    overview = page.locator("#taste-overview-panel")
-    expect(overview.get_by_role("status")).to_contain_text("Updating your music groups automatically")
-    publish_keyed(store, [('Techno', keys, .9)], now=2.)
-    repairing["busy"] = False
-    expect(overview.locator(".taste-shift-row")).to_have_count(1, timeout=7000)
-    expect(overview.locator('[hx-trigger^="every "]')).to_have_count(0)
-    comparison = overview.get_by_role("table", name="Today’s listening compared with library music groups")
-    expect(comparison.get_by_role("rowheader")).to_have_text("Techno")
-    expect(comparison.get_by_role("cell")).to_contain_text(["Library 100%", "Today 100%"])
-    expect(overview.get_by_role("status")).to_have_count(0)
-    expect(overview.get_by_role("link", name=re.compile("^Model not built yet"))).to_have_count(0)
-    expect(overview.locator(".taste-summary")).to_have_count(3)
-    expect(page.locator("#taste-profile-panel .taste-panel-content")).to_contain_text("Loading taste profile")
-    page.screenshot(path=Path(request.config.getoption('output')) / 'overview-after-background-repair.png', full_page=True)
+    try:
+        page.goto(live_app + "/taste")
+        overview = page.locator("#taste-overview-panel")
+        expect(overview.get_by_role("status")).to_contain_text("Updating your music groups automatically")
+        publish_keyed(store, [('Techno', keys, .9)], now=2.)
+        repairing["busy"] = False
+        expect(overview.locator(".taste-shift-row")).to_have_count(1, timeout=7000)
+        expect(overview.locator('[hx-trigger^="every "]')).to_have_count(0)
+        page.unroute('**/taste/panels/overview*')
+        comparison = overview.get_by_role("table", name="Today’s listening compared with library music groups")
+        expect(comparison.get_by_role("rowheader")).to_have_text("Techno")
+        expect(comparison.get_by_role("cell")).to_contain_text(["Library 100%", "Today 100%"])
+        expect(overview.get_by_role("status")).to_have_count(0)
+        expect(overview.get_by_role("link", name=re.compile("^Model not built yet"))).to_have_count(0)
+        expect(overview.locator(".taste-summary")).to_have_count(3)
+        expect(page.locator("#taste-profile-panel .taste-panel-content")).to_contain_text("Loading taste profile")
+        page.screenshot(path=Path(request.config.getoption('output')) / 'overview-after-background-repair.png', full_page=True)
+    finally:
+        page.unroute_all(behavior='ignoreErrors')
 
 
 @pytest.mark.parametrize('width', [1440])

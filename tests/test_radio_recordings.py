@@ -5,19 +5,11 @@ from threading import Event, Thread, current_thread, main_thread
 
 import pytest
 
+from tests.radio_session_support import wait_for_preparation
 from tests.recommendation_support import publish_bundles
 from tests.test_local_source_storage import snapshot
 from yt_playlist.rec.radio_startup import _pick_startup, eligible_seeds, starter_tracks
 from yt_playlist.repos import track_sources
-
-
-def wait_for_preparation(radio):
-    """Wait for the scheduled reader turn, independently of urgent writes."""
-    deadline = time.monotonic() + 10
-    while radio.session.directions_worker_active and time.monotonic() < deadline:
-        time.sleep(.01)
-    assert not radio.session.directions_worker_active, 'Radio preparation did not finish'
-    radio.work.command(lambda: None)
 
 
 def test_radio_starters_and_ranked_pool_include_unmatched_files_once(store, tmp_path):
@@ -430,6 +422,7 @@ def test_radio_unplayable_occurrence_continues_without_a_false_listen(store, tmp
         assert client.post('/radio/continue', json=data).json()['entries'] == continued['entries']
         playlist = store.playlists.device_playlist(started['local_id'])
         assert len(playlist['entries']) == 2
+        radio.work.command(lambda: None)
         saved = radio.persistence.load()
         assert saved['tracks'][0]['unplayed']
 
@@ -610,6 +603,7 @@ def test_application_rotation_immediately_removes_current_song_from_up_next(
         try:
             rotated = radio.rotate_recording(episode, second['occurrenceId'])
             assert rotated['ok'] and attempted.wait(5)
+            radio.work.command(lambda: None)
             current = second['recordingKey']
             for state in (radio.status(), saved_view(radio.persistence.load(), active=True)):
                 assert state['position'] == 1
@@ -856,6 +850,7 @@ def test_mirror_account_does_not_break_on_air_checkpoint_or_playback_handoff(sto
         stopped = client.post('/radio/stop', json={'episode_id': started['episode_id']})
         assert stopped.status_code == 200
         assert stopped.json()['ok'] and stopped.json()['stopped']
+        assert radio.work.wait(5)
         saved, _ = store.radio_checkpoints.load()
         assert saved['local_id'] == playlist_id and saved['stopped']
 

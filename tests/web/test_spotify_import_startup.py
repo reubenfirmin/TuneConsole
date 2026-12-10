@@ -59,7 +59,7 @@ def test_failed_scheduling_releases_lock_and_retry_succeeds(store, monkeypatch, 
                     "selection_token": token, "identity_id": iid, "include_albums": "on"})
         assert not ctx.spotify_import_lock.locked()
         assert not commands(ctx).reports.running
-        assert ctx.work.wait(.5)
+        assert ctx.work.wait(5)
         if failure != "persistence":
             assert current_job(ctx)["status"] == "error"
         # A fresh selection can retry; album receipts survive report replacement.

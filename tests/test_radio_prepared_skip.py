@@ -5,6 +5,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.radio_session_support import wait_for_preparation
 from tests.test_local_source_storage import snapshot
 from yt_playlist.web.app import create_app
 
@@ -24,10 +25,7 @@ def test_committed_successor_does_not_wait_for_planner_or_append(store, tmp_path
         started = radio.start(recording_key=rows[0]['key'])
         first = started['entries'][0]
         assert radio.rotate_recording(started['episode_id'], first['occurrenceId'])['ok']
-        deadline = time.monotonic() + 10
-        while radio.session.directions_worker_active and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert not radio.session.directions_worker_active
+        wait_for_preparation(radio)
         saved = store.playlists.device_playlist(started['local_id'])
         assert len(saved['entries']) >= 2
         expected = saved['entries'][1]['id']
@@ -78,10 +76,7 @@ def test_transition_fallback_and_resume_never_deadlock_against_finalizer(store, 
         started = radio.start(recording_key=rows[0]['key'])
         first = started['entries'][0]
         assert radio.rotate_recording(started['episode_id'], first['occurrenceId'])['ok']
-        deadline = time.monotonic() + 10
-        while radio.session.directions_worker_active and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert not radio.session.directions_worker_active
+        wait_for_preparation(radio)
         saved = store.playlists.device_playlist(started['local_id'])
         tail_occurrence = saved['entries'][-1]['id']
 

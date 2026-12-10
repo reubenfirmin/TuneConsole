@@ -232,6 +232,12 @@ def test_prepared_discovery_album_tiles_follow_confirmed_identity(store, same_re
             assert client.post('/discovery/impressions', json={
                 'kind': 'album', 'ids': [browse], 'view_id': view_id,
                 'offer_id': 'home-discover:1'}).status_code == 204
+        from yt_playlist.composition import playback_feedback
+        deadline = time.monotonic() + 5
+        while store.playback_feedback.pending() and time.monotonic() < deadline:
+            if not playback_feedback.drain(store):
+                time.sleep(0.01)
+        assert not store.playback_feedback.pending()
         assert {row['browse_id']: row['offered_count'] for row in
                 store.discovery.get_discovered_albums()} == {canonical: 1, other: 0}
     else:

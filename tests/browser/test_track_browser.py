@@ -391,31 +391,35 @@ def test_table_heart_waits_for_a_recording_match(song_app, page, tmp_path, reque
     page.route('**/library/local**', lambda route: (
         lambda resp: route.fulfill(response=resp, body=resp.body().replace(b'every 4s', b'every 150ms'))
     )(route.fetch()))
-    page.goto(song_app['base'] + '/library/local')
-    table_row = page.locator('.local-track-table tbody tr')
-    expect(table_row).to_contain_text('Sia - Chandelier')
-    expect(table_row.locator('.like-btn')).to_have_count(0)
-    expect(table_row.locator('.local-track-play')).to_be_visible()
-    expect(page.locator('main')).to_have_css('opacity', '1')
-    page.screenshot(path=Path(request.config.getoption('output')) / f'unmatched-table-heart-{width}.png')
+    try:
+        page.goto(song_app['base'] + '/library/local')
+        table_row = page.locator('.local-track-table tbody tr')
+        expect(table_row).to_contain_text('Sia - Chandelier')
+        expect(table_row.locator('.like-btn')).to_have_count(0)
+        expect(table_row.locator('.local-track-play')).to_be_visible()
+        expect(page.locator('main')).to_have_css('opacity', '1')
+        page.screenshot(path=Path(request.config.getoption('output')) / f'unmatched-table-heart-{width}.png')
 
-    matched = {**row, 'identification': {'verified': True,
-               'recording_id': '11111111-1111-4111-8111-111111111111',
-               'title': 'Chandelier', 'artist': 'Sia'}}
-    with music.lock:
-        music._publish({**snapshot, 'files': {'unmatched-table-file': matched}})
-    # The existing table refresh must reveal the newly working control.
-    heart = table_row.locator('.like-btn')
-    expect(heart).to_be_visible(timeout=10000)
-    with page.expect_response(lambda response: '/rating' in response.url and response.request.method == 'POST') as rated:
-        heart.click()
-    assert rated.value.ok and rated.value.json().get('ok'), rated.value.text()
-    expect(heart).to_have_attribute('aria-pressed', 'true')
-    page.reload()
-    expect(heart).to_have_attribute('aria-pressed', 'true')
-    expect(page.locator('main')).to_have_css('opacity', '1')
-    page.screenshot(path=Path(request.config.getoption('output')) / f'matched-table-heart-{width}.png')
-    assert not errors, errors
+        matched = {**row, 'identification': {'verified': True,
+                   'recording_id': '11111111-1111-4111-8111-111111111111',
+                   'title': 'Chandelier', 'artist': 'Sia'}}
+        with music.lock:
+            music._publish({**snapshot, 'files': {'unmatched-table-file': matched}})
+        # The existing table refresh must reveal the newly working control.
+        heart = table_row.locator('.like-btn')
+        expect(heart).to_be_visible(timeout=10000)
+        page.unroute('**/library/local**')
+        with page.expect_response(lambda response: '/rating' in response.url and response.request.method == 'POST') as rated:
+            heart.click()
+        assert rated.value.ok and rated.value.json().get('ok'), rated.value.text()
+        expect(heart).to_have_attribute('aria-pressed', 'true')
+        page.reload()
+        expect(heart).to_have_attribute('aria-pressed', 'true')
+        expect(page.locator('main')).to_have_css('opacity', '1')
+        page.screenshot(path=Path(request.config.getoption('output')) / f'matched-table-heart-{width}.png')
+        assert not errors, errors
+    finally:
+        page.unroute_all(behavior='ignoreErrors')
 
 
 def test_track_info_does_not_attribute_recording_identification_to_youtube(song_app, page):
@@ -925,6 +929,7 @@ def test_listening_history_chart_uses_browser_timezone_and_observed_dates(song_a
     ]
     for zone, dates, clocks in zones:
         context = browser.new_context(timezone_id=zone, locale='en-US', viewport={'width': width, 'height': 900})
+        page = None
         try:
             page = context.new_page()
             page.clock.install()
@@ -951,6 +956,11 @@ def test_listening_history_chart_uses_browser_timezone_and_observed_dates(song_a
             expect(days.first).to_have_attribute('data-count', '2')
             expect(days.first).to_have_attribute('aria-label', re.compile(re.escape(dates[0])))
         finally:
+            if page is not None:
+                try:
+                    page.clock.resume()
+                except Exception:
+                    pass
             context.close()
 
 

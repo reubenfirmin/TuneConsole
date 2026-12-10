@@ -21,7 +21,8 @@ def wait_for_preparation(controller, timeout=10):
         if controller.work.wait(.02):
             controller.work.command(lambda: None)
             if session is None or (not session.directions_worker_active
-                    and id(session) not in controller._recording_fills):
+                    and id(session) not in controller._recording_fills
+                    and id(session) not in controller._recording_fill_pending):
                 return
         time.sleep(.005)
     raise AssertionError('App-owned Radio preparation did not finish')

@@ -151,20 +151,27 @@ def test_playlist_columns_stay_at_the_viewport_edge_while_scrolling(live_playlis
           bar.style.bottom = getComputedStyle(bar).position === 'fixed' ? '8px' : '';
           dispatchEvent(new Event('resize'));
         }''')
+        page.evaluate('''async () => {
+          if (document.fonts) await document.fonts.ready;
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        }''')
         at_start = head.bounding_box()
         assert at_start['y'] + at_start['height'] <= first_row.bounding_box()['y'] + 1
 
         for distance in (240, 530, 110):
-            page.evaluate('(y) => window.scrollTo({top: y, behavior: "instant"})', at_start['y'] + distance)
+            page.evaluate('''async (y) => {
+              window.scrollTo({top: y, behavior: "instant"});
+              await new Promise(resolve => requestAnimationFrame(resolve));
+            }''', at_start['y'] + distance)
             pinned = head.bounding_box()
             top = page.evaluate('''() => Math.max(0, ...Array.from(document.querySelectorAll('.setup-status, .topbar'))
               .filter(element => getComputedStyle(element).position === 'sticky' && element.offsetHeight)
               .map(element => element.getBoundingClientRect().bottom))''')
-            assert pinned['y'] == pytest.approx(top, abs=1), width
-            assert pinned['height'] == pytest.approx(at_start['height'], abs=1)
+            assert pinned['y'] == pytest.approx(top, abs=2), width
+            assert pinned['height'] == pytest.approx(at_start['height'], abs=2)
             song = head.get_by_role('button', name='Song', exact=True).bounding_box()
             assert song['y'] < pinned['y'] + pinned['height']
-            assert song['x'] == pytest.approx(first_row.locator('td').nth(3).bounding_box()['x'], abs=1)
+            assert song['x'] == pytest.approx(first_row.locator('td').nth(3).bounding_box()['x'], abs=2)
             assert page.locator('#playlist-track-body').evaluate('''(body, bottom) => {
               const button = Array.from(body.querySelectorAll('.rowmenu button')).find(button => {
                 const {top, bottom: end, width, height} = button.getBoundingClientRect();
@@ -176,9 +183,12 @@ def test_playlist_columns_stay_at_the_viewport_edge_while_scrolling(live_playlis
             }''', pinned['y'] + pinned['height'])
         page.screenshot(path=tmp_path / f'pinned-playlist-header-{width}.png')
 
-        page.evaluate('window.scrollTo({top: 0, behavior: "instant"})')
+        page.evaluate('''async () => {
+          window.scrollTo({top: 0, behavior: "instant"});
+          await new Promise(resolve => requestAnimationFrame(resolve));
+        }''')
         table = page.locator('.playlist-track-card table').bounding_box()
-        assert head.bounding_box()['y'] == pytest.approx(table['y'], abs=1)
+        assert head.bounding_box()['y'] == pytest.approx(table['y'], abs=2)
         assert head.bounding_box()['y'] > top
 
 

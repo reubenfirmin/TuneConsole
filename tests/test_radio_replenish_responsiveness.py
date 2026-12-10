@@ -29,6 +29,7 @@ def test_stop_and_status_remain_available_during_active_stream_refill(poc, monke
             assert callers.submit(radio.status).result(2)['active']
             assert radio.work.submit(lambda: 'next action').result(2) == 'next action'
             assert callers.submit(radio.stop).result(2)['ok']
+        radio.work.command(lambda: None)
         assert radio.persistence.load()['stopped']
         saved = radio.ctx.store.playlists.device_playlist(session.local_id)
         dispatched = list(frames)

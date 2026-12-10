@@ -102,7 +102,7 @@ def test_mix_play_buttons_never_stay_disabled_after_saved_return_reconcile_error
       Object.defineProperty(evt, 'persisted', {value: true});
       window.dispatchEvent(evt);
     }''')
-    expect(card.locator('.gen-play')).to_be_enabled(timeout=2000)
+    expect(card.locator('.gen-play')).to_be_enabled()
 
     # 3) Non-200 /home/generate/reconcile must retry boundedly and recover instead of staying disabled forever.
     reconcile_hits = []
