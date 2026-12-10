@@ -939,6 +939,10 @@ class LocalMusic:
         offline_root = None
         with self.lock:
             if self.progress is not None:
+                if (self.progress.get('phase') == 'scan'
+                        and self.progress.get('folder') == str(root)
+                        and not self._scan_cancel.is_set()):
+                    return None
                 return 'Wait for the current Local music task to finish.'
             folders = self._published[0].get('folders', {})
             if folder_text in folders and folder_text != str(root):

@@ -491,3 +491,48 @@ def test_packaging_smoke_probes_import_existing_yt_playlist_symbols():
                     checked += 1
                     importlib.import_module(alias.name)
     assert checked >= 10
+
+
+def test_locked_macos_dependencies_have_prebuilt_wheels_for_both_architectures():
+    import tomllib
+    from urllib.parse import unquote, urlsplit
+    from packaging.markers import default_environment
+    from packaging.requirements import Requirement
+    from packaging.tags import compatible_tags, cpython_tags, mac_platforms
+    from packaging.utils import canonicalize_name, parse_wheel_filename
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    exported = subprocess.run(
+        ["uv", "export", "--frozen", "--no-dev", "--group", "build", "--group", "macos",
+         "--no-emit-project", "--no-hashes", "--no-header", "--no-annotate"],
+        cwd=ROOT, check=True, capture_output=True, text=True,
+    ).stdout
+    packages = {(canonicalize_name(p["name"]), p["version"]): p
+                for p in lock["package"] if "version" in p}
+    for arch in ("arm64", "x86_64"):
+        env = {**default_environment(), "sys_platform": "darwin", "os_name": "posix",
+               "platform_system": "Darwin", "platform_machine": arch,
+               "implementation_name": "cpython", "platform_python_implementation": "CPython",
+               "python_version": "3.12", "python_full_version": "3.12.0", "extra": ""}
+        platforms = list(mac_platforms((15, 0), arch))
+        tags = set(cpython_tags((3, 12), platforms=platforms))
+        tags.update(compatible_tags((3, 12), interpreter="cp312", platforms=platforms))
+        missing = []
+        for line in exported.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            req = Requirement(line)
+            if req.marker and not req.marker.evaluate(env):
+                continue
+            version = next(iter(req.specifier)).version
+            pkg = packages[(canonicalize_name(req.name), version)]
+            matched = False
+            for wheel in pkg.get("wheels", []):
+                filename = unquote(Path(urlsplit(wheel["url"]).path).name)
+                _, _, _, wheel_tags = parse_wheel_filename(filename)
+                if tags.intersection(wheel_tags):
+                    matched = True
+                    break
+            if not matched:
+                missing.append(f"{req.name}=={version}")
+        assert not missing, f"No prebuilt macOS 15 {arch} wheel in uv.lock for: {missing}"

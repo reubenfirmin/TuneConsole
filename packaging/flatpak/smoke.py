@@ -174,9 +174,12 @@ with closing(store.conn):
         assert b'TuneConsole still has permission to read it' in page
         assert request(f"/local-audio/{media_id}")[0] == 404
     with server():
-        status, _ = request("/setup/local-music", {"Content-Type": "application/x-www-form-urlencoded"},
-                            method="POST", body=urlencode({"folder": str(music)}))
-        assert status == 303, f"Folder registration after restoring grant returned HTTP {status}"
+        status, body = request("/setup/local-music", {"Content-Type": "application/x-www-form-urlencoded"},
+                               method="POST", body=urlencode({"folder": str(music)}))
+        assert status == 303, (
+            f"Folder registration after restoring grant returned HTTP {status}: "
+            f"{body.decode('utf-8', 'replace')[:400]}"
+        )
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             status, page = request("/setup/local-music")

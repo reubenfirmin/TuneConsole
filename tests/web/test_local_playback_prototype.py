@@ -515,6 +515,42 @@ def test_folder_monitor_checks_on_start_and_each_minute(store, monkeypatch):
     assert checks == ['check', 'schedule']
 
 
+def test_rescanning_same_folder_during_active_scan_redirects_while_other_folders_wait(store, tmp_path, monkeypatch):
+    first = tmp_path / 'first'
+    second = tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+    (first / 'a.mp3').write_bytes(b'audio-a')
+    (second / 'b.mp3').write_bytes(b'audio-b')
+    began, finish = Event(), Event()
+
+    def held_tags(root, row, probe):
+        began.set()
+        assert finish.wait(10)
+        return {'title': 'Song', 'duration': 180}
+
+    monkeypatch.setattr(local_music, 'read_audio_tags', held_tags)
+    app = create_app(store, dict, background_work=False)
+    with TestClient(app, base_url='http://localhost') as client:
+        started = client.post('/setup/local-music', data={'folder': str(first)}, follow_redirects=False)
+        assert started.status_code == 303
+        try:
+            assert began.wait(10)
+            same = client.post('/setup/local-music', data={'folder': str(first)}, follow_redirects=False)
+            assert same.status_code == 303
+            assert same.headers['location'] == '/setup?tab=local-music'
+            other = client.post('/setup/local-music', data={'folder': str(second)}, follow_redirects=False)
+            assert other.status_code == 200
+            assert 'Wait for the current Local music task to finish.' in other.text
+            app.state.local_music.cancel_scan()
+            while_canceling = client.post('/setup/local-music', data={'folder': str(first)}, follow_redirects=False)
+            assert while_canceling.status_code == 200
+            assert 'Wait for the current Local music task to finish.' in while_canceling.text
+        finally:
+            finish.set()
+        wait_for_scan(app)
+
+
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='requires FFmpeg audio tools')
 @pytest.mark.parametrize('extension,codec,container', [
     ('.oga', 'libvorbis', 'ogg'), ('.weba', 'libopus', 'webm'), ('.m4b', 'aac', 'mp4'),
