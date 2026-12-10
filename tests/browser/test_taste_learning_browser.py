@@ -455,7 +455,8 @@ def test_learning_settings_share_compact_layout_and_preserve_edits(live_app, sto
     influence.click()
     expect(similarity).to_have_value('0.8')
     settings.screenshot(path=str(reports / f"recent-influence-controls-{width}.png"))
-    settings.get_by_role('button', name='Reset Recent music similarity influence to default', exact=True).click()
+    with page.expect_response(lambda response: response.url.endswith('/taste/reset-param') and response.ok):
+        settings.get_by_role('button', name='Reset Recent music similarity influence to default', exact=True).click()
     expect(similarity).to_have_value('0.35')
     memory.click()
     with page.expect_response(lambda response: response.url.endswith("/taste/reset-param")):
@@ -483,7 +484,8 @@ def test_recent_readings_follow_saved_settings_without_closing_controls(live_app
     page.get_by_role("tab", name="Settings", exact=True).click()
     page.get_by_role("tab", name="Learning", exact=True).click()
     settings.get_by_role("tab", name="Recent memory", exact=True).click()
-    page.get_by_role("button", name="Reset Time for plays to fade halfway (days) to default", exact=True).click()
+    with page.expect_response(lambda response: response.url.endswith("/taste/reset-param") and response.ok):
+        page.get_by_role("button", name="Reset Time for plays to fade halfway (days) to default", exact=True).click()
     page.goto(live_app + "/taste#learning")
     expect(reading).to_have_text("Half the influence after 3 days")
 

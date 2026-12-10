@@ -281,7 +281,11 @@ def test_mix_tape_skull_advances_across_in_flight_status_adoption(
 
         # 2) Resolving the held dislike POST after playback already moved to song 2 must not double-skip.
         rating_release.set()
-        page.wait_for_timeout(400)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(
+                frame['videoId'] == selected[0] and frame['likeStatus'] == 'DISLIKE'
+                and frame['skip'] is False for frame in rate_frames):
+            page.wait_for_timeout(20)
         assert [frame['videoId'] for frame in next_frames] == [selected[0]]
         assert any(frame['videoId'] == selected[0] and frame['likeStatus'] == 'DISLIKE'
                    and frame['skip'] is False for frame in rate_frames)

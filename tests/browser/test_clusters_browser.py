@@ -89,10 +89,22 @@ def test_seed_songs_wrapping_and_restore(page, cluster_library, action_evidence,
     assert page.evaluate(f"{DATA}.nodes.filter(n => n.kind === 'track').every(n => n.label !== {SONG!r})")
     page.get_by_role("region", name="Edit central cluster").get_by_role("button", name="Done").click()
     saved_seed = page.evaluate(f"{DATA}.randomSeed")
+    import time
+
     page.wait_for_function(f"!{DATA}._autofit && {DATA}._fg.zoom() <= 1.21")
-    page.wait_for_timeout(450)  # let the 400ms fit animation finish before capturing its saved view
+    # Wait for the 400ms fit animation to stop moving before persisting its settled zoom.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        stable = page.evaluate(f"""async () => {{
+            const before = {DATA}._fg.zoom();
+            for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame);
+            return Math.abs({DATA}._fg.zoom() - before) < 1e-6;
+        }}""")
+        if stable:
+            break
+        page.wait_for_timeout(20)
     saved_zoom = page.evaluate(f"{DATA}._fg.zoom()")
-    page.evaluate(f"{DATA}._flushState()")
+    page.evaluate(f"{DATA}.persist(); {DATA}._flushState()")
     page.reload()
     expect(page.locator(".cluster-center .cn-seed")).to_have_count(3)
     expect(name).to_have_value(expected_name)

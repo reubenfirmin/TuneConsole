@@ -121,10 +121,14 @@ def test_taste_controls_survive_topic_switches_and_reload(live_app, store, page,
     expect(genre).to_have_value("1")
     with page.expect_response(lambda r: r.url.endswith("/taste/genre-preference") and r.status == 200):
         genre.evaluate("el => { el.value = '2'; el.dispatchEvent(new Event('change', {bubbles: true})); }")
+    # /taste/genre-preference swaps .genre-preference via outerHTML; wait for
+    # server-rendered aria-valuetext so the next action targets the new DOM node.
+    expect(genre).to_have_attribute("aria-valuetext", "More often")
     expect(genre).to_have_value("2")
     assert store.rec_model.get_weights(now=1.0)["genre:techno"] == 3.0
     with page.expect_response(lambda r: r.url.endswith("/taste/genre-preference") and r.status == 200):
         genre.evaluate("el => { el.value = '0'; el.dispatchEvent(new Event('change', {bubbles: true})); }")
+    expect(genre).to_have_attribute("aria-valuetext", "Less often")
     expect(genre).to_have_value("0")
     assert store.rec_model.get_weights(now=1.0)["genre:techno"] == pytest.approx(1.92)
     page.get_by_role("button", name="Exclude Techno for this session", exact=True).click()

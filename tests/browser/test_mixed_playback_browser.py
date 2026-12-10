@@ -206,10 +206,20 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
             dock = page.locator('.global-now-playing')
             expect(dock.get_by_role('button', name='Like', exact=True)).to_be_visible()
             recording = page.evaluate('window.playbackController.state().entry.recordingId')
+            def _wait_rating(expected_status):
+                deadline = monotonic() + 5
+                while monotonic() < deadline:
+                    if page.evaluate(
+                        '''async id => (await (await fetch(`/track/recording/${id}/rating`)).json()).status''',
+                        recording,
+                    ) == expected_status:
+                        return
+                    page.wait_for_timeout(20)
+                raise AssertionError(f'Rating for {recording} did not reach {expected_status}')
+
             dock.get_by_role('button', name='Like', exact=True).click()
             expect(dock.get_by_role('button', name='Like', exact=True)).to_have_attribute('aria-pressed', 'true')
-            page.wait_for_function('''async id => (await (await fetch(`/track/recording/${id}/rating`)).json()).status === 'LIKE' ''',
-                                   arg=recording)
+            _wait_rating('LIKE')
             seek = dock.get_by_role('slider', name='Seek track')
             seek.evaluate('(input) => { input.value = 20; input.dispatchEvent(new Event("change", {bubbles:true})); }')
             page.wait_for_function('''() => [...document.querySelectorAll('audio')].some(
@@ -217,8 +227,7 @@ def test_existing_music_features_play_unmatched_local_audio(store, tmp_path, mon
             page.screenshot(path=str(Path(pytestconfig.getoption('--output')) / 'ordinary-track-playback.png'))
             dock.get_by_role('button', name='Dislike and skip').click()
             page.wait_for_function('id => window.playbackController.state()?.entry.recordingId !== id', arg=recording)
-            page.wait_for_function('''async id => (await (await fetch(`/track/recording/${id}/rating`)).json()).status === 'DISLIKE' ''',
-                                   arg=recording)
+            _wait_rating('DISLIKE')
             assert len(page.context.pages) == 1 and not store.accounts.get_accounts()
 
 

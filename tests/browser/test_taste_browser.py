@@ -462,10 +462,13 @@ def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, pag
 
     capture('Initial settings')
     open_preference_controls()
-    change_setting('axis_weight_cap', '2')
+    with page.expect_response(lambda r: r.url.endswith('/taste/experiment-profiles') and r.request.method == 'GET' and r.ok):
+        change_setting('axis_weight_cap', '2')
     open_learning_controls()
-    change_setting('facet_gain', '0.55')
+    with page.expect_response(lambda r: r.url.endswith('/taste/experiment-profiles') and r.request.method == 'GET' and r.ok):
+        change_setting('facet_gain', '0.55')
     page.get_by_role('tab', name='Experiment', exact=True).click()
+    expect(form).to_be_visible()
     capture('Higher preferences')
     initial = page.locator('.taste-experiment-profile').filter(has=page.get_by_role('heading', name='Initial settings'))
     expect(initial.get_by_text('Preference strength')).to_be_visible()
@@ -475,11 +478,13 @@ def test_preview_and_compare_named_profiles_and_play_tracks(live_app, store, pag
     rename = initial.get_by_role('textbox', name='Rename Initial settings')
     expect(rename).to_be_visible()
     rename.fill('First capture')
-    rename.press('Enter')
+    with page.expect_response(lambda r: r.url.endswith('/taste/experiment-profiles/selection') and r.ok):
+        rename.press('Enter')
     expect(page.get_by_role('heading', name='First capture', exact=True)).to_be_visible()
     page.screenshot(path=Path(request.config.getoption('output')) / f'taste-profiles-inline-rename-{width}.png')
 
     page.get_by_role('tab', name='Preview & compare').click()
+    expect(page.get_by_role('checkbox', name='First capture')).to_be_visible()
     expect(page.get_by_role('checkbox', name='Current settings')).to_have_count(0)
     page.get_by_role('button', name='Compare profiles').click()
     settings = page.get_by_role('table', name='Parameter differences')

@@ -400,7 +400,10 @@ def test_rapid_song_return_preserves_each_browser_listen(installed_bridge):
     h.eventually(lambda: len(_plays(h)) == 3)
     second_id = music.evaluate('window.__tcNowPoller.listening.id')
     assert second_id != first_id
-    music.wait_for_timeout(350)
+    music.wait_for_function(
+        "window.__tcNowPoller.listening.seconds > 0 || document.querySelector('video').currentTime > 0.05",
+        timeout=5000,
+    )
     music.evaluate("document.querySelector('video').pause(); fixture.sample()")
     _sample(h, music)
     h.worker.evaluate('tuneConsole.playback.drained')

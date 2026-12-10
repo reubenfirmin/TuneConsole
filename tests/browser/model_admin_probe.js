@@ -1,5 +1,5 @@
 // Browser-side observations for the model-map tests. UI actions stay in Playwright.
-async ({action, id, zoom, expected}) => {
+({action, id, zoom, expected}) => {
   const root = document.querySelector('#model-map'), host = document.querySelector('#mm-canvas');
   const graph = root?.modelGraph;
   const view = () => ({zoom: graph.zoom(), center: graph.centerAt()});

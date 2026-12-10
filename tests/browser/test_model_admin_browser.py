@@ -21,8 +21,20 @@ def inspect(page, action, **arguments):
     return page.evaluate(PROBE, {'action': action, **arguments})
 
 
-def wait_for(page, action, **arguments):
-    page.wait_for_function(PROBE, arg={'action': action, **arguments})
+def wait_for(page, action, *, timeout=10.0, **arguments):
+    import time
+
+    # Playwright's wait_for_function treats returned Promises as truthy without
+    # awaiting them. Poll via page.evaluate (which awaits Promises) for async
+    # probes like stableView, and wait_for_function for synchronous predicates.
+    if action in ('stableView', 'frame'):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if inspect(page, action, **arguments):
+                return
+            page.wait_for_timeout(20)
+        raise AssertionError(f'Timed out waiting for model-admin probe {action!r}')
+    page.wait_for_function(PROBE, arg={'action': action, **arguments}, timeout=timeout * 1000)
 
 
 def settled(page):
@@ -181,7 +193,7 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     assert feature['fill'] != feature['outline'] and backend['fill'] != backend['outline']
     assert feature['caption'] == 'FEATURE' and backend['caption'] == 'BACKEND'
     root.get_by_role('button', name='Fit graph', exact=True).click()
-    page.wait_for_timeout(400)
+    wait_for(page, 'stableView')
     point = canvas_node(page, 'musicnn')
     page.mouse.move(point['x'], point['y'])
     expect(root).to_have_attribute('data-selected', 'musicnn')
@@ -340,9 +352,10 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
         page.screenshot(path=str(destination / f'model-force-{node}-sources-{width}.png'))
         page.keyboard.press('Escape')
     root.get_by_role('button', name='Reset', exact=True).click()
+    settled(page)
     wait_for(page, 'reset', expected=initial_view)
     root.get_by_role('button', name='Fit graph', exact=True).click()
-    page.wait_for_timeout(400)
+    wait_for(page, 'stableView')
 
     point = canvas_node(page, 'contexts')
     page.mouse.move(point['x'], point['y'])
@@ -373,7 +386,7 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     shifted = inspect(page, 'origin')
     assert abs(shifted['x'] - origin['x']) > 50
     root.get_by_role('button', name='Fit graph', exact=True).click()
-    page.wait_for_timeout(400)  # Finish the renderer's 350ms camera transition before hit testing.
+    wait_for(page, 'stableView')
     page.screenshot(path=str(destination / f'model-force-overview-{width}.png'))
     click_node(page, 'track-svd')
     popup = page.get_by_role('dialog', name='Track co-occurrence · SVD', exact=True)
@@ -411,12 +424,14 @@ def test_force_graph_popup_tracing_filters_and_wheel(live_app, page, request):
     expect(page).to_have_url(live_app + '/model-admin#album-notes')
     page.get_by_role('button', name='Close model details', exact=True).click()
     root.get_by_role('button', name='Reset', exact=True).click()
+    settled(page)
     wait_for(page, 'reset', expected=initial_view)
     wait_for(page, 'stableView')
     camera = inspect(page, 'view')
     root.get_by_label('Time layer', exact=True).select_option('now')
     assert 'now' in visible_ids(page) and 'deepseek' not in visible_ids(page)
     settled(page)
+    wait_for(page, 'stableView')
     after = inspect(page, 'view')
     assert after['zoom'] == pytest.approx(camera['zoom'], abs=.001)
     assert after['center'] == pytest.approx(camera['center'], abs=.01)
