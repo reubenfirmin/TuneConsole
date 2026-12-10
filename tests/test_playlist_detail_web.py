@@ -252,7 +252,10 @@ def test_remove_track_from_liked_music_unlikes(store):
     assert fc.rated == [("v0", "INDIFFERENT")]              # unliked on YouTube
     assert fc.removed == []                                 # not a playlist-item removal
     ctx = c.app.state.ctx
-    ctx.work.start_worker(ctx._apply_observations, name='apply confirmed unlike').result(timeout=5)
+    assert ctx.work.wait(5)
+    while store.playback_feedback.pending():
+        ctx.work.start_worker(ctx._apply_observations, name='apply confirmed unlike').result(timeout=5)
+        assert ctx.work.wait(5)
     assert store.charts.playlist_tracks_detail(lm) == []           # dropped from local LM membership
     assert store.playlists.get_playlist(lm).track_count == 0
 

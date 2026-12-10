@@ -444,3 +444,54 @@ def test_schedule_runtime_error_while_closing_cancels_lane():
     assert not s.directions_pending
     assert not s.directions.pending
     assert not jobs._lanes
+
+
+def test_active_replacing_tracks_forced_active_rebuild_only(monkeypatch):
+    s, listening = session()
+    work = Activity()
+    entered, release = threading.Event(), threading.Event()
+    unforced_done, forced_done = threading.Event(), threading.Event()
+    observed_during_prepare = []
+    observed_during_publish = []
+    prepare = listening.prepare_direction
+
+    def held_prepare(current, slot, **kwargs):
+        if slot == 0:
+            observed_during_prepare.append((bool(kwargs.get('force')), jobs.active_replacing(current)))
+        result = prepare(current, slot, **kwargs)
+        if slot == 0 and kwargs.get('force'):
+            entered.set()
+            assert release.wait(5)
+        return result
+
+    def published(current, slot):
+        if slot == 0:
+            observed_during_publish.append(jobs.active_replacing(current))
+            (forced_done if entered.is_set() else unforced_done).set()
+
+    monkeypatch.setattr(listening, 'prepare_direction', held_prepare)
+    jobs = RadioDirectionJobs(work, listening, lambda current: current is s, published)
+    try:
+        # Unforced active refill does not mark the active stream as replacing.
+        jobs.request(s, slots=[0], force=False)
+        assert unforced_done.wait(5)
+        assert not jobs.active_replacing(s)
+        assert observed_during_prepare == [(False, False)]
+        assert observed_during_publish == [False]
+
+        # Forced active rebuild holds active_replacing True until publication runs.
+        observed_during_prepare.clear()
+        observed_during_publish.clear()
+        jobs.request(s, slots=[0], force=True)
+        assert entered.wait(5)
+        assert jobs.active_replacing(s)
+        release.set()
+        assert forced_done.wait(5)
+        assert not jobs.active_replacing(s)
+        assert observed_during_prepare == [(True, True)]
+        assert observed_during_publish == [False]
+    finally:
+        release.set()
+        jobs.cancel(s)
+        work.coordinator.shutdown()
+        assert work.coordinator.join(5)

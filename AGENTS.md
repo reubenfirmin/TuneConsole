@@ -358,13 +358,22 @@ gh api 'https://uploads.github.com/user-attachments/assets?name=SCREENSHOT.png&c
   coverage, and UI behavior. Move accepted tickets to **Verified** and reopen
   tickets with demonstrated defects to **Ready**.
 - Run focused checks by tracing the real blast radius — never pick tests by
-  guessing filenames. Before handing work off to **In review**, grep `tests/`
-  (including ticket-numbered files like `test_*_<number>.py` and subdirectories
+  guessing filenames or cherry-picking grep hits. Before handing work off to
+  **In review** (and during independent review), grep `tests/` (including
+  ticket-numbered files like `test_*_<number>.py` and subdirectories
   `tests/core/`, `tests/repos/`, `tests/controllers/`, `tests/providers/`,
   `tests/web/`, `tests/browser/`) for every modified production module, changed
-  function/class/exception/key name, route path, template, and static JS/CSS
-  asset, and run all matching tests. Always run the fast repo-wide invariant
-  checks (`tests/core/test_import_boundaries.py`, `tests/test_architecture.py`,
+  function/class/exception/key name, route path, template, static JS/CSS asset,
+  and every modified test fixture/helper name plus any fixture parameter it
+  newly requests (to catch missing fixtures and scope-shadowing overrides). Run
+  **all** matching tests without filtering out hits that look unrelated.
+- Whenever a change modifies a shared `autouse` or default test fixture
+  (`tests/conftest.py`, `tests/browser_fixtures.py`, `tests/live_server.py`, or
+  shared `tests/*_support.py`), grep cannot narrow the blast radius — run the
+  full affected local suite (unit and/or browser) before pushing instead of
+  sampling a handful of files and relying on CI to catch regressions.
+- Always run the fast repo-wide invariant checks
+  (`tests/core/test_import_boundaries.py`, `tests/test_architecture.py`,
   `tests/core/test_fao_adoption.py`, `tests/test_theming.py`) on every change;
   whenever app lifespan/shutdown, middleware, or `WorkerCoordinator` is touched,
   also run representative `TestClient` lifespan route suites (e.g.,

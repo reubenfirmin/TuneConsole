@@ -24,6 +24,7 @@ class _Lane:
     requested: dict = field(default_factory=dict)
     retries: dict = field(default_factory=dict)
     running: int | None = None
+    running_force: bool = False
     deferred: bool = False
 
 
@@ -104,6 +105,15 @@ class RadioDirectionJobs:
         for name, _kind in schedule:
             self._schedule_lane(s, name)
 
+    def active_replacing(self, s):
+        """True while a forced rebuild of the active stream is queued or running."""
+        with self.lock:
+            lane = self._lanes.get(self._name(s, REFILL))
+            if lane is None or lane.session is not s or s.directions is None:
+                return False
+            active = s.directions.active
+            return bool(lane.queued.get(active) or (lane.running == active and lane.running_force))
+
     def release_replacements(self, s):
         """Schedule deferred alternative stream slots after initial queue fill."""
         name = self._name(s, REPLACEMENT)
@@ -150,6 +160,7 @@ class RadioDirectionJobs:
                 force = lane.queued.pop(slot)
                 requested_at = lane.requested.pop(slot)
                 lane.running = slot
+                lane.running_force = bool(force)
                 started_at = time.monotonic()
         if cleared_pending:
             if self.notify is not None:
@@ -190,6 +201,7 @@ class RadioDirectionJobs:
             published = self.listening.publish_direction(s, result) if result is not None else ()
             changed = bool(published) and published[0] is not None
             lane.running = None
+            lane.running_force = False
             delay = 0
             if result is None:
                 attempts = lane.retries.get(slot, 0) + 1

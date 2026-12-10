@@ -455,7 +455,7 @@ class RecordingRadioPlayback:
         directions.candidates = candidates
         if candidates.tuning['energy'] != previous.tuning['energy'] or directions.energy_start is None:
             directions.energy_start = len(s.heard)
-        self._discard_future(s, preserve_selection=True)
+        self._discard_future(s, preserve_selection=True, dispatch=False)
         # prepare_tuning() already hydrated s.tracks off the writer thread;
         # only merge any newly appended references in memory on the writer.
         by_key = getattr(candidates, 'by_key', None)

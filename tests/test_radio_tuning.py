@@ -1089,3 +1089,42 @@ def test_feedback_preserves_countdowns_and_valid_previews_at_song_eight(kind):
                  status_view(restored, active=True, connected=True, now=10.)):
         assert sorted((branch['decay_remaining'], branch['decay_total'])
                       for branch in view['directions'] if not branch['active']) == [(1, 5), (2, 5), (3, 5)]
+
+
+def test_retune_does_not_requeue_discarded_tracks_before_active_rebuild(store, monkeypatch):
+    import threading
+    from tests.radio_session_support import radio_controller, seed_completed_pool, wait_for_preparation
+
+    pool = seed_completed_pool(store)
+    with radio_controller(monkeypatch, store, pool) as (c, _remote, _frames, _workers, _pool):
+        assert c.start(seed_video_id='v1')['ok']
+        wait_for_preparation(c)
+        assert [t['video_id'] for t in c.session.tracks] == ['v1', 'v2', 'v3']
+
+        entered, release = threading.Event(), threading.Event()
+        prepare = c.listening.prepare_direction
+
+        def hold_forced_active(s, slot, *, force=False, cancelled):
+            result = prepare(s, slot, force=force, cancelled=cancelled)
+            if slot == s.directions.active and force and not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            return result
+
+        monkeypatch.setattr(c.listening, 'prepare_direction', hold_forced_active)
+        try:
+            assert c.tune({**radio_tuning.DEFAULTS, 'comfort': 0.0})['ok']
+            assert entered.wait(5)
+            assert [t['video_id'] for t in c.session.tracks] == ['v1']
+            # A leftover queue fill running before the forced active stream
+            # publishes must not resurrect discarded pre-tuning preview tracks.
+            c._fill_recording_queue(c.session)
+            c._schedule_recording_fill(c.session)
+            assert [t['video_id'] for t in c.session.tracks] == ['v1']
+            release.set()
+            wait_for_preparation(c)
+            assert [t['video_id'] for t in c.session.tracks] == ['v1', 'v32', 'v31']
+            active = c.session.directions.slots[c.session.directions.active]
+            assert [t['video_id'] for t in active['tracks'][:2]] == ['v32', 'v31']
+        finally:
+            release.set()

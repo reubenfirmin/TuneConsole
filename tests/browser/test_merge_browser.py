@@ -149,8 +149,9 @@ def test_leaving_merge_stops_polling_without_canceling_the_accepted_edit(live_me
         released.set()
         holding.result(5)
         page.wait_for_url('**/cleanup')
+        expect(page.locator('#merge-body')).to_have_count(0)
         case['ctx'].work.command(lambda: None)
-        assert page.locator('#merge-body').count() == 0
+        expect(page.locator('#merge-body')).to_have_count(0)
         page.goto(f"{case['base']}/merge?ids={case['ids']}")
         expect(page.get_by_text('1 / 2', exact=True)).to_be_visible()
     finally:

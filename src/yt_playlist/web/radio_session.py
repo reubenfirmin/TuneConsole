@@ -967,6 +967,7 @@ class PlaylistRadio:
     @finalizer
     def _publish_recording_tuning(self, s, prepared, serial, *, adopted=None, retired=None):
         """Apply one current control change, then schedule independent streams."""
+        truncated = False
         with self.operation, self.lock:
             if (s is not self.session or serial != self.tuning_serial or not self._is_current(s)
                     or prepared is not None and s.candidates is not prepared[0]):
@@ -974,7 +975,9 @@ class PlaylistRadio:
             retired_candidates = None
             if prepared is not None:
                 self.direction_jobs.cancel(s)
+                before_tracks = len(s.tracks)
                 retired_candidates = self.recordings.apply_tuning(s, prepared)
+                truncated = len(s.tracks) < before_tracks
                 if adopted is not None:
                     adopted[0] = True
                 if retired is not None:
@@ -983,6 +986,10 @@ class PlaylistRadio:
                 # run independently. Active completion replenishes the saved
                 # tail; Apply never waits for an alternative stream to finish.
                 self.direction_jobs.request(s, force=True)
+        if truncated and s is self.session and self._is_current(s) and self.work.accepting:
+            self._schedule_recording_queue(s)
+            self.work.schedule(f'radio-publish-{id(s)}', lambda: self._sync_recording_queue(s),
+                               priority=BACKGROUND, parallel=True)
         # Retrying the same controls must still repair an earlier failed
         # checkpoint write. The live model may already hold those values;
         # preparation returning None does not establish durable storage.
@@ -1262,7 +1269,8 @@ class PlaylistRadio:
 
     def _schedule_recording_fill(self, s):
         with self.lock:
-            if s is not self.session or s.stop.is_set() or not self.work.accepting:
+            if (s is not self.session or s.stop.is_set() or not self.work.accepting
+                    or self.direction_jobs.active_replacing(s)):
                 return
             key = id(s)
             if key in self._recording_fills:
@@ -1290,7 +1298,8 @@ class PlaylistRadio:
 
     def _fill_recording_queue(self, s):
         """Save current plus two without waiting for alternative streams."""
-        cancelled = lambda: s is not self.session or s.stop.is_set() or not self.work.accepting
+        cancelled = lambda: (s is not self.session or s.stop.is_set()
+                             or not self.work.accepting or self.direction_jobs.active_replacing(s))
         try:
             if cancelled():
                 return
