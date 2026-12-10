@@ -2,7 +2,7 @@
 // and retries stay inside the extension; they never complete an app handshake.
 // Ask Music to fetch the saved playlist; never supply playback items ourselves.
 (() => {
-  const VERSION = 31;
+  const VERSION = 32;
   if (window.__tcRadioSession?.version === VERSION) return;
   let expected = null;
   let advanceFrom = null;
@@ -16,6 +16,7 @@
   let lastViewRefresh = "";
   let viewRefreshError = null;
   let lastEnforced = "";
+  const retiredEnforce = new Set();
   const lifetime = new AbortController();
   window.__tcRadioSession?.dispose?.();
 
@@ -533,37 +534,38 @@
 
   function enforceNextPlayback(target, current, native) {
     if (!target || !expected || !target.videoId) return {status: 'not requested', needed: false};
+    const enforceKey = `${expected.playlist}:${target.index}:${target.videoId}:${target.endedVideoId || ''}`;
+    if (retiredEnforce.has(enforceKey)) return {status: 'confirmed', needed: false};
     const targetIds = expectedIdsAt(target.index);
     const allowed = targetIds.length ? targetIds : [target.videoId];
-    const onTarget = allowed.includes(current.video_id) && !current.ended &&
-      (current.playlist_ytm_id === expected.playlist || playlistMatches(current, native));
-    if (onTarget) {
-      lastEnforced = '';
+    const onPlaylist = current.playlist_ytm_id === expected.playlist || playlistMatches(current, native);
+    const onTarget = allowed.includes(current.video_id) && !current.ended && onPlaylist;
+    // If playback has already moved past target.index on this playlist, retire without yanking back.
+    const pastTarget = onPlaylist && current.video_id &&
+      expectedIndicesFor([current.video_id]).some(i => i > target.index);
+    if (onTarget || pastTarget) {
+      retiredEnforce.add(enforceKey);
+      if (lastEnforced === enforceKey) lastEnforced = '';
       return {status: 'confirmed', needed: false};
     }
     const conflictingPlaylist = current.playlist_ytm_id && current.playlist_ytm_id !== expected.playlist;
     if (conflictingPlaylist) return {status: 'different playlist playing', needed: false};
     if (document.querySelector('.ad-showing, .ad-interrupting')) return {status: 'ad playing', needed: false};
     const stuckOnEnded = (current.ended || current.paused) &&
-      (!target.endedVideoId || current.video_id === target.endedVideoId || current.playlist_ytm_id === expected.playlist);
+      (target.endedVideoId ? current.video_id === target.endedVideoId : current.playlist_ytm_id === expected.playlist);
     const wrongNextOnPlaylist = current.playlist_ytm_id === expected.playlist &&
       current.video_id && !allowed.includes(current.video_id) && current.video_id !== target.endedVideoId;
     if (!stuckOnEnded && !wrongNextOnPlaylist) return {status: 'waiting', needed: false};
     const app = document.querySelector('ytmusic-app');
+    if (lastEnforced === enforceKey) return {status: 'navigated', needed: true};
+    if (!app?.polymerController) return {status: 'unavailable', needed: true};
     const url = '/watch?' + new URLSearchParams({v: target.videoId, list: expected.playlist, index: target.index});
-    const enforceKey = `${expected.playlist}:${target.index}:${target.videoId}:${target.endedVideoId || ''}`;
-    if (lastEnforced !== enforceKey) {
-      lastEnforced = enforceKey;
-      if (app?.polymerController) {
-        app.dispatchEvent(new CustomEvent('yt-navigate', {bubbles: true, composed: true, detail: {endpoint: {
-          watchEndpoint: {videoId: target.videoId, playlistId: expected.playlist, index: target.index},
-          commandMetadata: {webCommandMetadata: {url}},
-        }}}));
-        return {status: 'navigated', needed: true, url, fallbackReady: false};
-      }
-      return {status: 'fallback_needed', needed: true, url, fallbackReady: true};
-    }
-    return {status: 'fallback_needed', needed: true, url, fallbackReady: true};
+    lastEnforced = enforceKey;
+    app.dispatchEvent(new CustomEvent('yt-navigate', {bubbles: true, composed: true, detail: {endpoint: {
+      watchEndpoint: {videoId: target.videoId, playlistId: expected.playlist, index: target.index},
+      commandMetadata: {webCommandMetadata: {url}},
+    }}}));
+    return {status: 'navigated', needed: true};
   }
 
   document.addEventListener('ended', onEndedGuard, {capture: true, signal: lifetime.signal});
@@ -655,6 +657,7 @@
       // a later ended event or attach themselves to another Music song.
       expected = advanceFrom = null;
       lastEnforced = "";
+      retiredEnforce.clear();
       observedAliases.clear();
       return {ok: true};
     },
@@ -669,6 +672,7 @@
       if (expected?.playlist && expected.playlist !== frame.playlist) {
         observedAliases.clear();
         lastEnforced = "";
+        retiredEnforce.clear();
       }
       expected = {playlist: frame.playlist, videoIds: frame.videoIds,
         videoIdGroups: frame.videoIdGroups ?? null, seedPlayback: frame.seedPlayback};

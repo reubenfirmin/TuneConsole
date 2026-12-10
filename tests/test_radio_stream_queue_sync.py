@@ -517,14 +517,9 @@ def test_playback_ended_over_bridge_ws_dispatches_enforced_next_radio_session(sw
     from yt_playlist.web.routes.bridge import EXTENSION_ORIGIN
 
     h = switched_radio
-    # Replace current YouTube video IDs with valid 11-char IDs so /bridge/ws accepts playback_ended.
-    vids = ['7PQRWVqrST8', 'NextSong002', 'NextSong003']
-    current_vids = [track['video_id'] for track in h.radio.session.tracks[:3]]
-    for idx, (old_vid, vid) in enumerate(zip(current_vids, vids)):
-        h.ctx.store.conn.execute(
-            "UPDATE track_sources SET video_id=? WHERE video_id=?", (vid, old_vid))
-        h.radio.session.tracks[idx]['video_id'] = vid
-    h.ctx.store.conn.commit()
+    # Use the fixture's existing saved track IDs directly without mutating SQLite
+    # from the test thread while the live background worker is active.
+    vids = [track['video_id'] for track in h.radio.session.tracks[:3]]
     mirror = h.ctx.store.playlists.mirror_state(h.radio.session.local_id)
     provider_playlist = mirror['provider_playlist_id']
 

@@ -948,6 +948,13 @@ def test_playback_mirror_recovers_uncertain_writes_without_duplicates(store, los
         with client.websocket_connect('/bridge/ws', headers={'origin': EXTENSION_ORIGIN}) as extension:
             _, first = _dispatch(client, extension, entry)
             assert first == {'v': ['one']}  # Playback proceeds without waiting for the addition.
+            # Let the background mirror write triggered by /play actually hit
+            # the injected uncertain failure before recovery runs in _settle.
+            deadline = time.monotonic() + 5
+            while getattr(remote, f'fail_after_{lost_reply}') and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert not getattr(remote, f'fail_after_{lost_reply}'), (
+                f'background mirror write did not hit injected {lost_reply} failure before _settle')
             # Simulate the recurring mirror observation, independent of the
             # command. The next dispatch retains the same native playlist.
             _settle(client, store, playlist, {account: remote})

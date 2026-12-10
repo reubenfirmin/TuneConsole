@@ -1,22 +1,22 @@
 // The app sends desired queue state once, without a completion handshake.
 // This extension owner retains it and privately verifies/retries native work;
 // no queue result or snapshot is sent back to drive application decisions.
-function createRadioSession({origin = 'https://music.youtube.com', pickTab, warn, report = () => false, hasPendingPlaylist = () => false}) {
+function createRadioSession({pickTab, warn, report = () => false, hasPendingPlaylist = () => false}) {
   const RETRY_DELAYS_MS = [400, 600, 1000, 1500, 3000, 3000, 5000];
   let lastReport = '';
   let forceRefreshPlaylist = null;
-  let lastTabEnforced = '';
   const intent = createRetainedIntent({
     key: 'radio-intent', apply, warn, lifetimeMs: 15 * 60 * 1000,
     retryMs: attempt => RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)],
   });
 
-  async function apply(frame, {current}) {
+  async function apply(frame, {current, checkpoint, state}) {
     let result;
     const forceRefresh = !!(forceRefreshPlaylist &&
       (forceRefreshPlaylist === '*' || forceRefreshPlaylist === frame.playlist));
     if (forceRefresh) forceRefreshPlaylist = null;
     const deferRefresh = !forceRefresh && !!frame.refresh && hasPendingPlaylist(frame.playlist);
+    const enforceNext = state?.enforceRetired ? null : (frame.enforceNext ?? null);
     try {
       const tab = await pickTab();
       if (!tab) throw Error("No YouTube Music tab is open.");
@@ -33,16 +33,11 @@ function createRadioSession({origin = 'https://music.youtube.com', pickTab, warn
           refresh: !!frame.refresh && !deferRefresh, forceRefresh,
           advanceFrom: frame.advanceFrom ?? null,
           seedPlayback: frame.seedPlayback ?? null,
-          enforceNext: frame.enforceNext ?? null}],
+          enforceNext}],
       });
       result = results[0]?.result || {ok: false, error: "The playlist observer returned no result."};
-      if (result.enforce?.fallbackReady && result.enforce?.url && current()) {
-        const enforceUrl = origin + result.enforce.url;
-        const enforceKey = `${tab.id}:${enforceUrl}:${frame.enforceNext?.endedVideoId || ''}`;
-        if (lastTabEnforced !== enforceKey) {
-          lastTabEnforced = enforceKey;
-          await chrome.tabs.update(tab.id, {url: enforceUrl});
-        }
+      if (enforceNext && result.enforce?.status === 'confirmed' && current()) {
+        await checkpoint({enforceRetired: true});
       }
     } catch (error) {
       result = {ok: false, error: String(error?.message || error)};

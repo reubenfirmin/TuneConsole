@@ -16,7 +16,10 @@ import pytest
     "malformed_automix", "malformed_counterpart", "playability_identity",
     "advance_local_handoff", "ended_not_swallowed_for_youtube_next",
     "ended_suppresses_stale_native_next_and_notifies_sensor",
-    "enforce_ended_navigates_then_falls_back", "enforce_already_on_target_does_not_interrupt",
+    "enforce_retires_after_confirmation_and_never_yanks_or_loops",
+    "enforce_skips_if_already_past_target",
+    "enforce_ended_only_matches_ended_video_id",
+    "enforce_already_on_target_does_not_interrupt",
     "enforce_wrong_next_on_playlist", "enforce_conflicting_playlist_does_not_hijack",
     "enforce_ad_does_not_interrupt", "enforce_still_playing_does_not_interrupt",
     "seed_attach", "seed_playlist_omitted", "seed_playlist_null", "seed_playlist_empty",
@@ -522,23 +525,23 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
   assert.equal(navigations.length, 0);
 } else if (scenario.startsWith('enforce_')) {
   nativeIds = [];
-  if (scenario === 'enforce_ended_navigates_then_falls_back') {
+  if (scenario === 'enforce_retires_after_confirmation_and_never_yanks_or_loops') {
     video.ended = true;
     const first = observer.update({playlist, videoIds: expected, refresh: true,
       enforceNext: {videoId: 'v3', index: 2, endedVideoId: 'v2'}});
     assert.equal(first.enforce.status, 'navigated');
     assert.equal(first.enforce.needed, true);
-    assert.equal(first.enforce.fallbackReady, false);
+    assert.equal(first.enforce.fallbackReady, undefined, 'no full-tab reload fallback');
     assert.equal(navigations.length, 1);
     assert.deepEqual(navigations[0].watchEndpoint, {videoId: 'v3', playlistId: 'PLSESSION', index: 2});
-    // Still stuck ended on v2 -> worker gets fallbackReady=true to force tab navigation.
-    const second = observer.update({playlist, videoIds: expected, refresh: true,
+    // Retry while SPA navigation is still in flight must NOT dispatch a second navigate or tab reload.
+    const inflight = observer.update({playlist, videoIds: expected, refresh: true,
       enforceNext: {videoId: 'v3', index: 2, endedVideoId: 'v2'}});
-    assert.equal(second.enforce.status, 'fallback_needed');
-    assert.equal(second.enforce.needed, true);
-    assert.equal(second.enforce.fallbackReady, true);
-    assert.equal(second.enforce.url, '/watch?v=v3&list=PLSESSION&index=2');
-    // Once player moves to v3, enforce confirms and never navigates again.
+    assert.equal(inflight.enforce.status, 'navigated');
+    assert.equal(inflight.enforce.needed, true);
+    assert.equal(inflight.enforce.fallbackReady, undefined);
+    assert.equal(navigations.length, 1);
+    // Once player moves to v3, enforce confirms and retires.
     current = 'v3';
     video.ended = false;
     endpoint.watchEndpoint.videoId = 'v3';
@@ -547,6 +550,45 @@ if (scenario === 'seed_bare_player_playlist_stays_empty') {
     assert.equal(done.enforce.status, 'confirmed');
     assert.equal(done.enforce.needed, false);
     assert.equal(navigations.length, 1);
+    // Later, if playback advances to v4 while playback_synced is still false and stale enforceNext arrives,
+    // it MUST stay retired and never yank backwards to v3.
+    current = 'v4';
+    endpoint.watchEndpoint.videoId = 'v4';
+    const afterAdvance = observer.update({playlist, videoIds: expected, refresh: true,
+      enforceNext: {videoId: 'v3', index: 2, endedVideoId: 'v2'}});
+    assert.equal(afterAdvance.enforce.status, 'confirmed');
+    assert.equal(afterAdvance.enforce.needed, false);
+    assert.equal(navigations.length, 1);
+    // And if v3 ends before a fresh backend frame arrives, it MUST NOT restart v3.
+    current = 'v3';
+    video.ended = true;
+    endpoint.watchEndpoint.videoId = 'v3';
+    const afterTargetEnds = observer.update({playlist, videoIds: expected, refresh: true,
+      enforceNext: {videoId: 'v3', index: 2, endedVideoId: 'v2'}});
+    assert.equal(afterTargetEnds.enforce.status, 'confirmed');
+    assert.equal(afterTargetEnds.enforce.needed, false);
+    assert.equal(navigations.length, 1);
+    video.ended = false;
+    current = initialVideo;
+  } else if (scenario === 'enforce_skips_if_already_past_target') {
+    current = 'v4';
+    endpoint.watchEndpoint.videoId = 'v4';
+    const res = observer.update({playlist, videoIds: expected, refresh: true,
+      enforceNext: {videoId: 'v3', index: 2, endedVideoId: 'v2'}});
+    assert.equal(res.enforce.status, 'confirmed');
+    assert.equal(res.enforce.needed, false);
+    assert.equal(navigations.length, 0, 'must never yank playback backwards when already past target.index');
+    current = initialVideo;
+  } else if (scenario === 'enforce_ended_only_matches_ended_video_id') {
+    current = 'v3';
+    video.ended = true;
+    endpoint.watchEndpoint.videoId = 'v3';
+    const res = observer.update({playlist, videoIds: expected, refresh: true,
+      enforceNext: {videoId: 'v3', index: 2, endedVideoId: 'v2'}});
+    assert.equal(res.enforce.status, 'waiting');
+    assert.equal(res.enforce.needed, false);
+    assert.equal(navigations.length, 0, 'ended v3 must not re-trigger enforceNext meant for ended v2');
+    video.ended = false;
     current = initialVideo;
   } else if (scenario === 'enforce_already_on_target_does_not_interrupt') {
     current = 'v3';

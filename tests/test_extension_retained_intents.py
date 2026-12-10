@@ -8,7 +8,7 @@ import pytest
 
 @pytest.mark.parametrize('scenario', [
     'controls_restart', 'navigation_restart', 'navigation_lost_reply', 'queue_restart', 'queue_one_way',
-    'queue_enforce_tab_fallback', 'next_restart',
+    'queue_enforce_retires_on_confirmation_across_restart', 'next_restart',
     'next_document_changed', 'superseded', 'expired', 'local_handoff', 'context_restart', 'album_context_restart',
 ])
 def test_retained_extension_work(scenario):
@@ -42,15 +42,15 @@ const chrome = {storage: {local: {
   if (!ready) throw Error('Document is loading');
   if (frame.args) {
     applied.push(copy(frame.args[0]));
-    if (scenario === 'queue_enforce_tab_fallback') {
+    if (scenario === 'queue_enforce_retires_on_confirmation_across_restart') {
       const attempt = applied.filter(item => item.playlist).length;
-      return [{result:{ok:true,playback_synced:attempt >= 3,
+      return [{result:{ok:true,playback_synced:attempt >= 4,
         enforce: attempt === 1
-          ? {status:'navigated',needed:true,url:'/watch?v=next&list=PL&index=1',fallbackReady:false}
+          ? {status:'navigated',needed:true}
           : attempt === 2
-            ? {status:'fallback_needed',needed:true,url:'/watch?v=next&list=PL&index=1',fallbackReady:true}
-            : {status:'confirmed',needed:false},
-        player:{video_id:attempt >= 3 ? 'next' : 'first',playlist_ytm_id:'PL'}}}];
+            ? {status:'confirmed',needed:false}
+            : {status:'not requested',needed:false},
+        player:{video_id:attempt >= 2 ? 'next' : 'first',playlist_ytm_id:'PL'}}}];
     }
   }
   return [{result:{ok:true,playback_synced:true,refresh:'requested',savedIndex:0,
@@ -127,20 +127,26 @@ const observe = async (worker, extra={}) => {
     assert.deepEqual(applied[0].videoIds,['first','next']);
     assert.equal(saved['radio-intent'],null,'private native completion retires the retained intent');
     assert.equal(worker.output.length,0,'no completion receipt or native snapshot may reach the app');
-  } else if(scenario==='queue_enforce_tab_fallback') {
+  } else if(scenario==='queue_enforce_retires_on_confirmation_across_restart') {
     ready=true;
     const enforceNext={videoId:'next',index:1,endedVideoId:'first'};
     await worker.radio.update({playlist:'PL',videoIds:['first','next'],refresh:true,enforceNext});
     assert.equal(applied.length,1);
     assert.deepEqual(applied[0].enforceNext,enforceNext);
     assert(saved['radio-intent'],'enforcing intent stays active until player moves to target');
-    // Survives past 2 minutes (previous 120s expiry) on long songs, then falls back to tabs.update.
+    // Survives past 2 minutes (previous 120s expiry) on long songs; never reloads the tab via tabs.update.
     clock+=180000;
     await worker.radio.tick();
-    assert.equal(tab.url,'https://music.youtube.com/watch?v=next&list=PL&index=1');
+    assert.equal(tab.url,'https://music.youtube.com/watch?v=first','must never force full-tab reload');
+    assert.equal(saved['radio-intent'].state.enforceRetired,true,'confirmed enforceNext is retired in retained state');
+    // Even after a service-worker restart while playback_synced is still false, retries strip enforceNext.
+    worker=make();
+    await worker.radio.tick();
+    assert.equal(applied[2].enforceNext,null,'retired enforceNext must not be re-sent on queue retries');
     assert(saved['radio-intent']);
     await worker.radio.tick();
-    assert.equal(saved['radio-intent'],null,'intent retires once target playback and queue confirm');
+    assert.equal(applied[3].enforceNext,null);
+    assert.equal(saved['radio-intent'],null,'intent retires once queue sync confirms');
   } else if(scenario.startsWith('next')) {
     await worker.playback.next('first','main',false,'PL',2);
     const first=sent.find(frame=>frame.type==='next');assert(first.intentId);
